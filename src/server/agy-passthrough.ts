@@ -40,6 +40,7 @@ import {
 import { forceRefreshOAuthAccessSnapshot, getValidAccessSnapshotForAccount } from "../oauth";
 import { rotateGenericOAuthAccountOn429 } from "../oauth/generic-account-failover";
 import { extractProjectId } from "../oauth/google-antigravity";
+import { parseRetryAfterMs } from "../combos";
 import { oauthAccountLogLabel } from "../codex/account-label";
 import { nativeHarnessOnly } from "../lib/native-harness";
 import { deriveRequestFailureCause } from "../lib/request-failure-attribution";
@@ -145,17 +146,25 @@ function choiceRefusal(choice: Exclude<AgyAccountChoice, { kind: "account" }>): 
 }
 
 /** The path after `/agy/<key>`, and the key; undefined when the path is not that shape. */
-/** `CLOUD_CODE_URL=<hub>/agy/<key>/recheck` marks a recheck run (`chooseAgyRecheckAccount`); agy keeps the prefix. */
-const RECHECK_SEGMENT = "/recheck";
+/**
+ * `CLOUD_CODE_URL=<hub>/agy/<key>/recheck/<run id>` marks one recheck run (`chooseAgyRecheckAccount`); agy keeps the
+ * prefix on every call, and the launcher (`agy-recheck`) gives each invocation its own id.
+ */
+const RECHECK_PATH = /^\/recheck\/([A-Za-z0-9-]{8,64})(\/.*)$/;
+/**
+ * The only calls a recheck run may send: what `agy models` was seen sending live (start-up, account and quota reads).
+ * Anything else, including agy's other inference and quota-changing calls, is refused before an account is chosen.
+ */
+const RECHECK_METHOD = /^\/v1internal:(?:loadCodeAssist|fetchAdminControls|fetchUserInfo|retrieveUserQuotaSummary|fetchAvailableModels|listExperiments)$/;
 
-function splitAgyPath(pathname: string): { key: string; method: string; recheck: boolean } | undefined {
+function splitAgyPath(pathname: string): { key: string; method: string; recheckRun: string | undefined } | undefined {
   const rest = pathname.slice("/agy/".length);
   const slash = rest.indexOf("/");
   if (slash <= 0) return undefined;
   const tail = rest.slice(slash);
-  const recheck = tail.startsWith(`${RECHECK_SEGMENT}/`);
+  const recheck = RECHECK_PATH.exec(tail);
   try {
-    return { key: decodeURIComponent(rest.slice(0, slash)), method: recheck ? tail.slice(RECHECK_SEGMENT.length) : tail, recheck };
+    return { key: decodeURIComponent(rest.slice(0, slash)), method: recheck ? recheck[2]! : tail, recheckRun: recheck?.[1] };
   } catch {
     return undefined;
   }
@@ -614,7 +623,12 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
   if (method === "fetchAvailableModels" && kept?.customWindows?.some(window => window.modelId === undefined)) return;
   const spentBefore = spentGeminiLabels(accountId);
   const heldBefore = remainingAgyHoldSeconds(accountId) !== undefined || agySpentHoldSeconds(accountId) !== undefined;
-  recordPassiveAccountQuota(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, quota, writerGeneration, login);
+  // An answer that leaves out a spent bucket says nothing about it: keep that bucket until it resets or an answer
+  // reports it, so repeated partial answers can never wear the evidence away and release the account.
+  const omitted = (kept?.customWindows ?? [])
+    .filter(window => spentBefore.has(window.label) && !(quota.customWindows ?? []).some(fresh => fresh.label === window.label));
+  const merged = omitted.length > 0 ? { ...quota, customWindows: [...(quota.customWindows ?? []), ...omitted] } : quota;
+  recordPassiveAccountQuota(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, merged, writerGeneration, login);
   // agy just read this account spent: hold it now, so its caller moves at the next turn instead of meeting a 429.
   // A reading that proves a held account has capacity again is the one thing that releases it early.
   const hold = agySpentHoldSeconds(accountId);
@@ -699,10 +713,12 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   if (body === null) return refuse(415, "unsupported request content-encoding");
   const project = body.project;
   // A recheck run reads quota only: a turn on a held account would spend what the check exists to protect.
-  if (parts.recheck && PROJECT_REQUIRED.test(parts.method)) return refuse(403, "a recheck run reads quota and never sends a model turn");
+  if (parts.recheckRun !== undefined && !RECHECK_METHOD.test(parts.method)) {
+    return refuse(403, "a recheck run sends only agy's start-up and quota calls");
+  }
   if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return refuse(400, "a generation call must name its Cloud Code project");
 
-  const choice = parts.recheck ? chooseAgyRecheckAccount({ project, callerKey: caller }) : chooseAgyAccount({
+  const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
     project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist",
   });
   if (choice.kind !== "account") return choiceRefusal(choice);
@@ -845,7 +861,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   // so the body check below can lengthen it but never shorten it.
   if (upstream.status === 429) {
     const header = upstream.headers.get("retry-after");
-    const statedSeconds = header !== null && /^\d+$/.test(header.trim()) ? Number(header.trim()) : undefined;
+    const statedMs = parseRetryAfterMs(header, Date.now(), { preserveServerDelay: true });
+    const statedSeconds = statedMs === undefined ? undefined : Math.ceil(statedMs / 1000);
     const seconds = statedSeconds !== undefined ? extendAgyHold(choice.accountId, statedSeconds) : remainingAgyHoldSeconds(choice.accountId);
     coolAgyAccount(config, choice.accountId, seconds !== undefined ? String(seconds) : header);
   }

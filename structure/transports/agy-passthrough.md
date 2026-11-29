@@ -90,13 +90,18 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   and it is written back to the stored credential only while that sign-in still holds the slot. The caller map is process-local and
   bounded; a restart, or agy refreshing its own token (about hourly), starts a new caller, whose next
   `loadCodeAssist` may land on another account.
-- A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/<key>/recheck`, scheduled outside the hub
-  (`agy-recheck`). `chooseAgyRecheckAccount` gives each run the held or spent account that has waited longest, once per
-  `SPENT_RECHECK_MS` less that account's stagger, so a schedule checks one account at a time; a run keeps that account
-  for all its calls and never touches the caller map, so sessions on the same sign-in stay put. The path refuses model
-  turns (403) and answers 409 when no account is due. The relayed quota answer then renews the hold, or releases it only
-  when the reading shows every bucket that was spent below 100% (`agyReadingShowsCapacity`). This is how the pool learns
-  that Google restored an account early without the hub sending Google anything of its own.
+- A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/<key>/recheck/<run id>`, scheduled outside the
+  hub (`agy-recheck`, which gives each invocation its own id). The path admits only the calls `agy models` was seen
+  sending (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `fetchAvailableModels`,
+  `listExperiments`) and refuses every other method, model turns and quota-changing calls included, with 403 before an
+  account is chosen. `chooseAgyRecheckAccount` starts a run only at a project-less first call and gives it the held or
+  spent account read longest ago (the later of this process's last recheck and the saved reading, so the order survives
+  a restart), once per `SPENT_RECHECK_MS` less that account's stagger, so a schedule checks one account at a time. A run
+  keeps that account for 15 minutes, an expired run id gets 409, and the caller map is never touched, so sessions on the
+  same sign-in stay put; 409 also means no account is due. The relayed quota answer renews the hold, or releases it only
+  when the reading shows every bucket that was spent below 100% (`agyReadingShowsCapacity`); an answer that omits a
+  spent bucket keeps that bucket from the earlier reading, so repeated partial answers never release the account. This
+  is how the pool learns that Google restored an account early without the hub sending Google anything of its own.
 - The Accounts tab shows which account serves agy: `agyServing` reports, from these choices alone,
   whether an account served an agy sign-in in the last 10 minutes and when it last served one
   (process-local, so empty after a restart). agy's own screen shows its local sign-in's email, which
