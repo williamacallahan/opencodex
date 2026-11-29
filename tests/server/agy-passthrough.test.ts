@@ -498,14 +498,13 @@ describe("agy pass-through public HTTP lane", () => {
     expect(await turn()).toBe(bearer(2));
   });
 
-  test("at a turn boundary a caller moves to a clearly less-used account whose project is not known yet, and learns it", async () => {
+  /** Two accounts own `shared-project`; the third was imported under nativeHarnessOnly with no project. */
+  async function withUnknownProjectAccount(probeProject: string) {
     await launch();
     const { mergeAccountCredential } = await import("../../src/oauth/store");
     const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
     const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
-    const initial = getAccountSet("google-antigravity")!.accounts;
-    // Two accounts own the callers' shared project; the third was imported under nativeHarnessOnly, with no project.
-    for (const [index, row] of initial.entries()) {
+    for (const [index, row] of getAccountSet("google-antigravity")!.accounts.entries()) {
       await mergeAccountCredential("google-antigravity", row.id, { ...row.credential, projectId: index < 2 ? "shared-project" : undefined });
     }
     const rows = getAccountSet("google-antigravity")!.accounts;
@@ -513,21 +512,47 @@ describe("agy pass-through public HTTP lane", () => {
     const usage = (percents: number[]) => rows.forEach((row, index) => recordPassiveAccountQuota("google-antigravity", row.id,
       { customWindows: [{ label: "Gem (Weekly)", percent: percents[index]! }], updatedAt: Date.now() }, Number.MAX_SAFE_INTEGER,
       antigravityLoginIdentity(row.id, row.credential)));
-    reply = () => Response.json({ cloudaicompanionProject: "shared-project" });
-    const send = async (method: string, body: string) => {
+    const sentWith = (index: number) => calls.filter(call => call.headers.get("authorization") === bearer(index)).length;
+    reply = captured => Response.json({
+      cloudaicompanionProject: captured.headers.get("authorization") === bearer(2) ? probeProject : "shared-project",
+    });
+    // A turn boundary: the bearers its loadCodeAssist reached Google with so far, the background probe's included.
+    const turn = async () => {
       const before = calls.length;
-      expect((await post(method, body, { authorization: "Bearer one-signin" })).status).toBe(200);
-      expect(calls).toHaveLength(before + 1);
-      return calls.at(-1)!.headers.get("authorization");
+      expect((await post("loadCodeAssist", "{}", { authorization: "Bearer one-signin" })).status).toBe(200);
+      return calls.slice(before).map(call => call.headers.get("authorization"));
     };
+    const probeAnswered = async () => {
+      for (let waited = 0; sentWith(2) === 0 && waited < 2_000; waited += 10) await Bun.sleep(10);
+      await Bun.sleep(30);
+    };
+    return { bearer, usage, sentWith, turn, probeAnswered };
+  }
+
+  test("a caller never moves to an account whose project is unknown; a background copy of its loadCodeAssist learns it, then balancing moves the caller", async () => {
+    const { bearer, usage, sentWith, turn, probeAnswered } = await withUnknownProjectAccount("shared-project");
     usage([5, 60, 50]);
-    expect(await send("loadCodeAssist", "{}")).toBe(bearer(0));
-    // The caller's account fills up. The other shared-project owner is within the margin; the unknown one is not.
+    expect(await turn()).toContain(bearer(0));
+    await probeAnswered();
+    expect(sentWith(0)).toBe(1);
+    expect(sentWith(2)).toBe(1);
+    // The caller's account fills up. The other owner is within the margin; the probed account now owns the project.
     usage([70, 65, 20]);
-    expect(await send("loadCodeAssist", "{}")).toBe(bearer(2));
-    // Its answer taught the hub its project, so agy's next generate call naming that project stays on it.
+    expect(await turn()).toEqual([bearer(2)]);
     reply = () => new Response(sse, { headers: { "content-type": "text/event-stream" } });
-    expect(await send("streamGenerateContent?alt=sse", '{"project":"shared-project"}')).toBe(bearer(2));
+    expect((await post("streamGenerateContent?alt=sse", '{"project":"shared-project"}', { authorization: "Bearer one-signin" })).status).toBe(200);
+    expect(calls.at(-1)!.headers.get("authorization")).toBe(bearer(2));
+  });
+
+  test("an account the probe finds on another project never takes a caller of the shared project", async () => {
+    const { bearer, usage, sentWith, turn, probeAnswered } = await withUnknownProjectAccount("other-project");
+    usage([5, 60, 50]);
+    expect(await turn()).toContain(bearer(0));
+    await probeAnswered();
+    usage([70, 65, 20]);
+    // Its project is known now, so no second probe is sent and the caller stays.
+    expect(await turn()).toEqual([bearer(0)]);
+    expect(sentWith(2)).toBe(1);
   });
 
   test("the Accounts tab shows which account sent agy's requests to Google, and nothing for a refused one", async () => {
