@@ -651,6 +651,16 @@ describe("agy pass-through public HTTP lane", () => {
   ] as const) {
     test(label, async () => {
       await launch();
+      if (!held) {
+        // Every account carries an older spent reading: a short-lived 429 still must not turn it into a long hold.
+        const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+        const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+        for (const row of getAccountSet("google-antigravity")!.accounts) {
+          recordPassiveAccountQuota("google-antigravity", row.id,
+            { customWindows: [{ label: "Gem (Weekly)", percent: 100, resetAt: Date.now() + 80 * 60 * 60_000 }], updatedAt: Date.now() - 60 * 60_000 },
+            Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(row.id, row.credential));
+        }
+      }
       let served = "";
       reply = captured => {
         served = captured.headers.get("authorization")!;
@@ -674,11 +684,13 @@ describe("agy pass-through public HTTP lane", () => {
       expect((await eligibleAt(tenMinutesLater)).includes(refused)).toBe(false);
       // Once the hold ends, an account Google refused for quota is eligible but still ranks full: with no
       // reading since, it is never assumed unused, so new callers keep going to accounts that are not known spent.
+      // A refusal with no stated delay and no spent reading may name one model, so it holds for one hour.
       const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
-      const nineHoursLater = Date.now() + 9 * 60 * 60_000;
-      expect((await eligibleAt(nineHoursLater)).includes(refused)).toBe(true);
+      expect((await eligibleAt(Date.now() + 59 * 60_000)).includes(refused)).toBe(false);
+      const afterHold = Date.now() + 61 * 60_000;
+      expect((await eligibleAt(afterHold)).includes(refused)).toBe(true);
       for (const caller of ["a", "b", "c", "d"]) {
-        const choice = chooseAgyAccount({ project: undefined, callerKey: `after-hold-${caller}`, mayRotate: true }, nineHoursLater);
+        const choice = chooseAgyAccount({ project: undefined, callerKey: `after-hold-${caller}`, mayRotate: true }, afterHold);
         expect(choice.kind === "account" && choice.accountId).not.toBe(refused);
       }
     });
@@ -717,6 +729,59 @@ describe("agy pass-through public HTTP lane", () => {
     // A newer reading that shows capacity puts it back in line at once.
     read(0, 10, 0);
     expect(pick(now, "fresh-c")).toBe(rows[0]!.id);
+  });
+
+  test("a recheck run reads the spent account, sends no turn, moves no caller, and a capacity reading restores it", async () => {
+    await launch();
+    const { observedAntigravityAccountQuota, recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const spent = getAccountSet("google-antigravity")!.accounts[0]!;
+    recordPassiveAccountQuota("google-antigravity", spent.id,
+      { customWindows: [{ label: "Gem (Weekly)", percent: 100, resetAt: Date.now() + 80 * 60 * 60_000 }], updatedAt: Date.now() - 60_000 },
+      Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(spent.id, spent.credential));
+    const spentBearer = `Bearer ${spent.credential.access}`;
+    const recheck = (method: string) => `/agy/${hubKey}/recheck/v1internal:${method}`;
+    let served = "";
+    reply = captured => { served = captured.headers.get("authorization")!; return Response.json({}); };
+    // A session on this sign-in is placed on an account with capacity.
+    expect((await post("loadCodeAssist", "{}")).status).toBe(200);
+    const session = served;
+    expect(session).not.toBe(spentBearer);
+    // A recheck run from the same sign-in reads the spent account.
+    expect((await post("loadCodeAssist", "{}", {}, hubKey, recheck("loadCodeAssist"))).status).toBe(200);
+    expect(served).toBe(spentBearer);
+    // It never sends a model turn.
+    const sent = calls.length;
+    const turn = JSON.stringify({ project: spent.credential.projectId, request: {} });
+    expect((await post("streamGenerateContent", turn, {}, hubKey, recheck("streamGenerateContent"))).status).toBe(403);
+    expect(calls).toHaveLength(sent);
+    // Hold the account the way production does: a quota 429 on a turn that names its project.
+    reply = () => new Response(JSON.stringify({ error: { code: 429, message: "You have exhausted your capacity on this model.", status: "RESOURCE_EXHAUSTED" } }),
+      { status: 429, headers: { "content-type": "application/json" } });
+    expect((await post("streamGenerateContent", turn, { authorization: "Bearer session-on-spent-account" })).status).toBe(429);
+    const tenMinutesLater = Date.now() + 10 * 60_000;
+    for (let wait = 0; wait < 50 && (await eligibleAt(tenMinutesLater)).includes(spent.id); wait++) await Bun.sleep(10);
+    expect((await eligibleAt(tenMinutesLater)).includes(spent.id)).toBe(false);
+    const summary = (buckets: Array<{ window: string; remainingFraction: number }>) => {
+      reply = captured => { served = captured.headers.get("authorization")!; return Response.json({ groups: [{ displayName: "Gemini", buckets }] }); };
+      return post("retrieveUserQuotaSummary", JSON.stringify({ project: spent.credential.projectId }), {}, hubKey, recheck("retrieveUserQuotaSummary"));
+    };
+    // A reading without the weekly bucket that was spent proves nothing, so the hold stays.
+    expect((await summary([{ window: "5h", remainingFraction: 0.9 }])).status).toBe(200);
+    expect(served).toBe(spentBearer);
+    await Bun.sleep(100);
+    expect((await eligibleAt(tenMinutesLater)).includes(spent.id)).toBe(false);
+    // A reading showing the weekly bucket with room again releases it.
+    expect((await summary([{ window: "5h", remainingFraction: 0.9 }, { window: "weekly", remainingFraction: 0.7 }])).status).toBe(200);
+    for (let wait = 0; wait < 50 && !(await eligibleAt(tenMinutesLater)).includes(spent.id); wait++) await Bun.sleep(10);
+    expect((await eligibleAt(tenMinutesLater)).includes(spent.id)).toBe(true);
+    expect((observedAntigravityAccountQuota(spent.id)?.customWindows ?? []).every(window => window.percent < 100)).toBe(true);
+    // The session stayed on its own account throughout.
+    reply = captured => { served = captured.headers.get("authorization")!; return Response.json({}); };
+    expect((await post("loadCodeAssist", "{}")).status).toBe(200);
+    expect(served).toBe(session);
+    // With nothing held any more, the next run finds no account due.
+    expect((await post("loadCodeAssist", "{}", { authorization: "Bearer next-run" }, hubKey, recheck("loadCodeAssist"))).status).toBe(409);
   });
 
   test("agy reading its own account spent moves the caller at its next turn, before any 429", async () => {

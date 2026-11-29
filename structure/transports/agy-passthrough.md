@@ -90,6 +90,13 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   and it is written back to the stored credential only while that sign-in still holds the slot. The caller map is process-local and
   bounded; a restart, or agy refreshing its own token (about hourly), starts a new caller, whose next
   `loadCodeAssist` may land on another account.
+- A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/<key>/recheck`, scheduled outside the hub
+  (`agy-recheck`). `chooseAgyRecheckAccount` gives each run the held or spent account that has waited longest, once per
+  `SPENT_RECHECK_MS` less that account's stagger, so a schedule checks one account at a time; a run keeps that account
+  for all its calls and never touches the caller map, so sessions on the same sign-in stay put. The path refuses model
+  turns (403) and answers 409 when no account is due. The relayed quota answer then renews the hold, or releases it only
+  when the reading shows every bucket that was spent below 100% (`agyReadingShowsCapacity`). This is how the pool learns
+  that Google restored an account early without the hub sending Google anything of its own.
 - The Accounts tab shows which account serves agy: `agyServing` reports, from these choices alone,
   whether an account served an agy sign-in in the last 10 minutes and when it last served one
   (process-local, so empty after a restart). agy's own screen shows its local sign-in's email, which

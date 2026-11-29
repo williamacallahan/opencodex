@@ -51,6 +51,8 @@ const GOOGLE_TRANSIENT_RATE_LIMIT_PATTERNS = [
   "per minute",
   "per-minute",
   "per min",
+  "per second",
+  "per-second",
   "rpm",
   "requests per minute",
   "too many requests",

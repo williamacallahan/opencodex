@@ -52,6 +52,12 @@ const UNSTATED_REFUSAL_HOLD_MS = 60 * 60_000;
 const quotaRefusals = new Map<string, { at: number; until: number }>();
 /** When the longest hold set on each account ends, so a later, shorter cooldown never cuts it short. */
 const heldUntil = new Map<string, number>();
+/** One recheck run (`agy models`, a few seconds) keeps the account it was given for this long. */
+const RECHECK_RUN_MS = 10 * 60_000;
+/** The account each recheck run reads, keyed like `callerAccounts` but kept apart so a run never moves a caller. */
+const recheckRuns = new Map<string, { accountId: string; at: number }>();
+/** When a recheck run last read each account. */
+const lastRecheck = new Map<string, number>();
 
 /** The project Google returned to a slot, with the sign-in it was returned to; a new sign-in in the slot voids it. */
 const learnedProjects = new Map<string, { project: string; login: string }>();
@@ -65,7 +71,8 @@ export type AgyAccountChoice =
   | { kind: "project-unowned" }
   | { kind: "project-account-unavailable" }
   | { kind: "pool-empty" }
-  | { kind: "pool-exhausted"; retryAfterSeconds: number | null };
+  | { kind: "pool-exhausted"; retryAfterSeconds: number | null }
+  | { kind: "recheck-idle" };
 
 export interface AgyAccountRequest {
   readonly project: string | undefined;
@@ -165,6 +172,24 @@ export function agySpentHoldSeconds(accountId: string, now = Date.now(),
     : refused ? Math.min(refused.until, refused.at + (Number.isFinite(refused.until) ? cap : UNSTATED_REFUSAL_HOLD_MS)) : undefined;
   const seconds = until === undefined ? 0 : Math.ceil((until - now) / 1000);
   return seconds > 0 ? seconds : undefined;
+}
+
+/** The labels of the account's whole-family Gemini buckets that its current reading shows spent. */
+export function spentGeminiLabels(accountId: string, now = Date.now()): ReadonlySet<string> {
+  return new Set((observedAntigravityAccountQuota(accountId)?.customWindows ?? [])
+    .filter(window => spentGeminiFamily(window, now)).map(window => window.label));
+}
+
+/**
+ * Whether the account's current reading proves capacity: every bucket in `spentBefore` (what held it) is present and
+ * below 100%, and at least one whole-family Gemini bucket is. A reading that leaves out the bucket that was spent
+ * (a 5-hour-only answer for a weekly-spent account) proves nothing about it.
+ */
+export function agyReadingShowsCapacity(accountId: string, spentBefore: ReadonlySet<string>, now = Date.now()): boolean {
+  const family = (observedAntigravityAccountQuota(accountId)?.customWindows ?? [])
+    .filter(window => window.modelId === undefined && liveGeminiWindow(window, now));
+  return family.some(window => window.percent < 100)
+    && [...spentBefore].every(label => family.some(window => window.label === label && window.percent < 100));
 }
 
 /** Record a hold of `seconds` and return the seconds to send: the longer of it and a hold still running. */
@@ -272,6 +297,37 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
 }
 
 /**
+ * The account a recheck run reads: genuine `agy models` on the `/agy/<key>/recheck` path, which sends agy's own
+ * start-up calls and its quota read but no turn. The hub sends Google nothing of its own, so this is how a held or
+ * spent account learns that Google restored it early. Each run takes the due account that has waited longest; an
+ * account is due once per `SPENT_RECHECK_MS` less its stagger, so a scheduled run checks one account at a time.
+ * A run keeps its account for all its calls, and never touches the caller map, so agy sessions on the same sign-in
+ * stay where they are. The relayed quota answer then releases the account or renews its hold as usual.
+ */
+export function chooseAgyRecheckAccount(request: { readonly project: string | undefined; readonly callerKey: string },
+  now = Date.now()): AgyAccountChoice {
+  const roster = listAccounts(ANTIGRAVITY_OAUTH_STORE_KEY);
+  if (roster.length === 0) return { kind: "pool-empty" };
+  const rosterById = new Map(roster.map(row => [row.id, row]));
+  const run = recheckRuns.get(request.callerKey);
+  let accountId = run && now - run.at < RECHECK_RUN_MS && rosterById.has(run.accountId) ? run.accountId : undefined;
+  if (accountId === undefined) {
+    const due = roster.filter(row => row.paused !== true && row.needsReauth !== true
+      && (bindingUsage(row.id, now, rosterById) >= 100 || remainingAgyHoldSeconds(row.id, now) !== undefined)
+      && now - (lastRecheck.get(row.id) ?? 0) >= SPENT_RECHECK_MS - recheckStaggerMs(row.id))
+      .sort((a, b) => (lastRecheck.get(a.id) ?? 0) - (lastRecheck.get(b.id) ?? 0));
+    if (due.length === 0) return { kind: "recheck-idle" };
+    accountId = due[0]!.id;
+    lastRecheck.set(accountId, now);
+    for (const [key, entry] of recheckRuns) if (now - entry.at >= RECHECK_RUN_MS) recheckRuns.delete(key);
+    recheckRuns.set(request.callerKey, { accountId, at: now });
+  }
+  const row = rosterById.get(accountId)!;
+  if (request.project !== undefined && projectOf(row) !== request.project) return { kind: "project-unowned" };
+  return { kind: "account", accountId };
+}
+
+/**
  * Record the project Google returned on a relayed `loadCodeAssist`, and store it, only while the slot
  * still holds `login`, the sign-in whose token the request was sent with.
  */
@@ -309,5 +365,7 @@ export function resetAgyAccountState(): void {
   lastServed.clear();
   quotaRefusals.clear();
   heldUntil.clear();
+  recheckRuns.clear();
+  lastRecheck.clear();
   rotationCursor = 0;
 }
