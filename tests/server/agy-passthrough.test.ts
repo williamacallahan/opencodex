@@ -658,10 +658,20 @@ describe("agy pass-through public HTTP lane", () => {
       };
       expect((await post("loadCodeAssist", "{}")).status).toBe(429);
       const refused = accountIdFor(served);
+      // Either way the account is cooled at once, so agy's next turn moves the caller.
+      expect((await eligibleAt(Date.now() + 10_000)).includes(refused)).toBe(false);
       const tenMinutesLater = Date.now() + 10 * 60_000;
       for (let wait = 0; wait < 50 && (await eligibleAt(tenMinutesLater)).includes(refused); wait++) await Bun.sleep(10);
+      if (!held) await Bun.sleep(100);
       expect((await eligibleAt(tenMinutesLater)).includes(refused)).toBe(!held);
       if (!held) return;
+      // A later short-lived 429 on the held account (a call naming its project still reaches it) never cuts the hold.
+      const project = Object.keys(tokens).find(id => tokens[id] === served)!;
+      reply = () => new Response(JSON.stringify({ error: { code: 429, message: "Too many requests per minute.", status: "RESOURCE_EXHAUSTED" } }),
+        { status: 429, headers: { "retry-after": "30", "content-type": "application/json" } });
+      expect((await post("streamGenerateContent", JSON.stringify({ project, request: {} }))).status).toBe(429);
+      await Bun.sleep(100);
+      expect((await eligibleAt(tenMinutesLater)).includes(refused)).toBe(false);
       // Once the hold ends, an account Google refused for quota is eligible but still ranks full: with no
       // reading since, it is never assumed unused, so new callers keep going to accounts that are not known spent.
       const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
@@ -678,7 +688,7 @@ describe("agy pass-through public HTTP lane", () => {
     await launch();
     const { agySpentHoldSeconds } = await import("../../src/server/agy-passthrough-accounts");
     const now = Date.now();
-    const holds = getAccountSet("google-antigravity")!.accounts.map(row => agySpentHoldSeconds(row.id, now, { statedSeconds: undefined }));
+    const holds = getAccountSet("google-antigravity")!.accounts.map(row => agySpentHoldSeconds(row.id, now, { statedSeconds: 20 * 60 * 60 }));
     for (const hold of holds) expect(hold).toBeGreaterThan(7 * 60 * 60);
     for (const hold of holds) expect(hold).toBeLessThanOrEqual(8 * 60 * 60);
     expect(new Set(holds).size).toBe(holds.length);

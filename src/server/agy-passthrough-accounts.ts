@@ -43,8 +43,15 @@ const BALANCE_MARGIN_PERCENT = 10;
  * restores capacity before the reset it states, and the hub sends Google no quota call of its own.
  */
 const SPENT_RECHECK_MS = 8 * 60 * 60_000;
+/**
+ * The hold after a quota refusal with neither a stated delay nor a reading showing a whole Gemini bucket spent. The
+ * refusal may name one model, so it does not park the account for the full interval; it still ranks last until a reading.
+ */
+const UNSTATED_REFUSAL_HOLD_MS = 60 * 60_000;
 /** Accounts Google refused for quota with no reading showing them spent: when, and until Google's stated delay. */
 const quotaRefusals = new Map<string, { at: number; until: number }>();
+/** When the longest hold set on each account ends, so a later, shorter cooldown never cuts it short. */
+const heldUntil = new Map<string, number>();
 
 /** The project Google returned to a slot, with the sign-in it was returned to; a new sign-in in the slot voids it. */
 const learnedProjects = new Map<string, { project: string; login: string }>();
@@ -155,9 +162,27 @@ export function agySpentHoldSeconds(accountId: string, now = Date.now(),
   const refused = activeRefusal(accountId, quota, now);
   const cap = SPENT_RECHECK_MS - recheckStaggerMs(accountId);
   const until = resets.length > 0 ? Math.min(Math.max(...resets), now + cap)
-    : refused ? Math.min(refused.until, refused.at + cap) : undefined;
+    : refused ? Math.min(refused.until, refused.at + (Number.isFinite(refused.until) ? cap : UNSTATED_REFUSAL_HOLD_MS)) : undefined;
   const seconds = until === undefined ? 0 : Math.ceil((until - now) / 1000);
   return seconds > 0 ? seconds : undefined;
+}
+
+/** Record a hold of `seconds` and return the seconds to send: the longer of it and a hold still running. */
+export function extendAgyHold(accountId: string, seconds: number, now = Date.now()): number {
+  const until = Math.max(heldUntil.get(accountId) ?? 0, now + seconds * 1000);
+  heldUntil.set(accountId, until);
+  return Math.ceil((until - now) / 1000);
+}
+
+/** Seconds left on the account's running hold, if any. */
+export function remainingAgyHoldSeconds(accountId: string, now = Date.now()): number | undefined {
+  const until = heldUntil.get(accountId);
+  return until !== undefined && until > now ? Math.ceil((until - now) / 1000) : undefined;
+}
+
+/** A reading showed capacity again: forget the hold so nothing re-applies it. */
+export function releaseAgyHold(accountId: string): void {
+  heldUntil.delete(accountId);
 }
 
 /** The least-used of `candidates`; equally used accounts take turns. Call it only for a selection that is used. */
@@ -283,5 +308,6 @@ export function resetAgyAccountState(): void {
   callerAccounts.clear();
   lastServed.clear();
   quotaRefusals.clear();
+  heldUntil.clear();
   rotationCursor = 0;
 }

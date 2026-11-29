@@ -27,7 +27,10 @@ import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
 import { beginInferenceAttempt } from "./inference/attempt";
 import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, type RequestLogContext } from "./request-log";
 import { attributePhysicalAttempt } from "./request-log-failure-attribution";
-import { agySpentHoldSeconds, chooseAgyAccount, learnAgyAccountProject, noteAgySent, type AgyAccountChoice } from "./agy-passthrough-accounts";
+import {
+  agySpentHoldSeconds, chooseAgyAccount, extendAgyHold, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
+  type AgyAccountChoice,
+} from "./agy-passthrough-accounts";
 import {
   createSettledPassthroughBody,
   logPassthroughUpstreamFailure,
@@ -55,7 +58,7 @@ import { observedAntigravityAccountQuota, recordPassiveAccountQuota } from "../p
 import { antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
 import { getAccountCredential, markAccountNeedsReauthIfGeneration } from "../oauth/store";
 import { classifyAntigravityRefusal } from "../adapters/antigravity-refusal";
-import { extractGoogleRetryAfterSeconds, isQuotaExhaustedBody } from "../adapters/google-errors";
+import { extractGoogleRetryAfterSeconds, isQuotaExhaustedBody, isTransientRateLimitBody } from "../adapters/google-errors";
 import { antigravityQuotaFromRelayedAnswer } from "../providers/quota/antigravity";
 import { captureConfigGeneration } from "../lib/state-store-sweeper";
 import type { OcxConfig, OcxProviderConfig } from "../types";
@@ -607,8 +610,11 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
   // agy just read this account spent: hold it now, so its caller moves at the next turn instead of meeting a 429.
   // A reading that shows a held account has capacity again is the one thing that releases it early.
   const hold = agySpentHoldSeconds(accountId);
-  if (hold !== undefined) coolAgyAccount(config, accountId, String(hold));
-  else if (wasSpent) coolAgyAccount(config, accountId, "0");
+  if (hold !== undefined) coolAgyAccount(config, accountId, String(extendAgyHold(accountId, hold)));
+  else if (wasSpent) {
+    releaseAgyHold(accountId);
+    coolAgyAccount(config, accountId, "0");
+  }
 }
 
 /** Cool an account in the generic OAuth pool; it needs no translatable provider row, only the OAuth row it keys on. */
@@ -621,15 +627,17 @@ function coolAgyAccount(config: OcxConfig, accountId: string, retryAfterSeconds:
 /**
  * A quota 429 means the account is used up, not briefly busy: hold it until its spent window resets (or Google's
  * stated delay), at most a few hours, instead of the minute a transient rate limit gets. A body that names a
- * transient limit, or an unreadable one, keeps the cooldown already applied.
+ * short-lived limit keeps the cooldown already applied, even when an older reading shows the account spent: Google
+ * may have restored it, and this answer says nothing about quota. An unreadable body falls back to that reading.
  */
 async function holdSpentAccountOn429(copy: ReadableStream<Uint8Array>, contentEncoding: string | null, accountId: string,
   config: OcxConfig): Promise<void> {
   const text = await readRelayedText(copy, contentEncoding);
+  if (text !== undefined && isTransientRateLimitBody(text)) return;
   const refusal = text !== undefined && isQuotaExhaustedBody(text)
     ? { statedSeconds: Number(extractGoogleRetryAfterSeconds(text)) || undefined } : undefined;
   const hold = agySpentHoldSeconds(accountId, Date.now(), refusal);
-  if (hold !== undefined) coolAgyAccount(config, accountId, String(hold));
+  if (hold !== undefined) coolAgyAccount(config, accountId, String(extendAgyHold(accountId, hold)));
 }
 
 /**
@@ -823,10 +831,10 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   }
 
   // Cool at once, so agy's next loadCodeAssist already moves the caller; holdSpentAccountOn429 may lengthen it.
-  // An account already known spent keeps its hold: a short Retry-After never cuts it.
+  // A hold still running is re-sent rather than cut short by this answer's Retry-After.
   if (upstream.status === 429) {
-    const known = agySpentHoldSeconds(choice.accountId);
-    coolAgyAccount(config, choice.accountId, known !== undefined ? String(known) : upstream.headers.get("retry-after"));
+    const running = remainingAgyHoldSeconds(choice.accountId);
+    coolAgyAccount(config, choice.accountId, running !== undefined ? String(running) : upstream.headers.get("retry-after"));
   }
   // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
   if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});

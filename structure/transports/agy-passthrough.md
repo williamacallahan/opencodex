@@ -27,8 +27,10 @@ prefix on the public listener only, through one dynamic-import line in
   429 is then read: a quota-exhausted body (`isQuotaExhaustedBody`), or a kept reading of any age that shows a whole
   Gemini bucket spent, lengthens the hold (`agySpentHoldSeconds`) until that bucket resets, else for Google's stated
   delay, at most `SPENT_RECHECK_MS` (8 hours) less a fixed per-account stagger of up to an hour, so accounts held
-  together come back one at a time. A 429 on an account already known spent keeps that hold rather than a shorter
-  `Retry-After`. A transient rate limit keeps the short cooldown. After the hold the account is eligible but still ranks
+  together come back one at a time. A quota refusal with no stated delay and no spent reading may name one model, so it
+  holds the account for 1 hour (`UNSTATED_REFUSAL_HOLD_MS`). A running hold is never cut short by a later, shorter
+  cooldown (`extendAgyHold`). A body naming a short-lived limit (per minute, "too many requests") keeps the short
+  cooldown even when an older reading shows the account spent, because it says nothing about quota. After the hold the account is eligible but still ranks
   full (it is never assumed unused) until its spent bucket resets or a newer reading shows capacity; a quota answer
   that shows capacity also ends the hold at once. So a used-up account is retried only when no account with known
   capacity is left, in case Google restored it early. A 403 passes through while a bounded copy of its body is read: when

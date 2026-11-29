@@ -62,9 +62,14 @@ const GOOGLE_TRANSIENT_RATE_LIMIT_PATTERNS = [
   "concurrent request limit",
 ];
 
-export function isGoogleQuotaExhaustedText(text: string): boolean {
+function isGoogleTransientRateLimitText(text: string): boolean {
   const lower = text.toLowerCase();
-  if (GOOGLE_TRANSIENT_RATE_LIMIT_PATTERNS.some(needle => lower.includes(needle))) return false;
+  return GOOGLE_TRANSIENT_RATE_LIMIT_PATTERNS.some(needle => lower.includes(needle));
+}
+
+export function isGoogleQuotaExhaustedText(text: string): boolean {
+  if (isGoogleTransientRateLimitText(text)) return false;
+  const lower = text.toLowerCase();
   return GOOGLE_QUOTA_EXHAUSTED_NEEDLES.some(needle => lower.includes(needle));
 }
 
@@ -143,6 +148,11 @@ export function isQuotaExhaustedBody(payloadText: string): boolean {
   const { message, status } = googleErrorDetail(payloadText);
   if (status && status !== "RESOURCE_EXHAUSTED") return false;
   return isGoogleQuotaExhaustedText(message ?? payloadText);
+}
+
+/** True when a 429 body names a short-lived limit (per minute, concurrency, "too many requests"), not spent quota. */
+export function isTransientRateLimitBody(payloadText: string): boolean {
+  return isGoogleTransientRateLimitText(googleErrorDetail(payloadText).message ?? payloadText);
 }
 
 /**
