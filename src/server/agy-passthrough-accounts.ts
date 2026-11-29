@@ -151,7 +151,9 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   // Accounts owning the caller's current project: a move among them keeps agy's cached project and its
   // open trajectories valid on the new token (measured live: every moved writeTrajectoryAcls 200). An account
   // whose project is not known yet is never one: the caller's other sessions would send their trajectory
-  // writes to it before its answer showed whether it owns their project.
+  // writes to it before its answer showed whether it owns their project. A new account therefore waits for a
+  // caller with no binding, up to about an hour; that wait is intended (structure/transports/agy-passthrough.md
+  // §Account choice says why and which faster designs were rejected).
   const current = previous ? rosterById.get(previous.accountId) : undefined;
   const project = current && projectOf(current);
   const sameProject = project === undefined ? []
