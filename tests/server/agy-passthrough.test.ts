@@ -784,6 +784,27 @@ describe("agy pass-through public HTTP lane", () => {
     expect((await post("loadCodeAssist", "{}", { authorization: "Bearer next-run" }, hubKey, recheck("loadCodeAssist"))).status).toBe(409);
   });
 
+  test("scheduled recheck runs on one sign-in read different held accounts, one each", async () => {
+    await launch();
+    const { chooseAgyRecheckAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const now = Date.now();
+    for (const row of getAccountSet("google-antigravity")!.accounts) {
+      recordPassiveAccountQuota("google-antigravity", row.id,
+        { customWindows: [{ label: "Gem (Weekly)", percent: 100, resetAt: now + 80 * 60 * 60_000 }], updatedAt: now - 60_000 },
+        Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(row.id, row.credential));
+    }
+    // Every scheduled run presents the same agy sign-in; these come 5 minutes apart (a manual run beside the schedule).
+    const read = [0, 1, 2].map(run => {
+      const choice = chooseAgyRecheckAccount({ project: undefined, callerKey: "scheduled-sign-in" }, now + run * 5 * 60_000);
+      return choice.kind === "account" ? choice.accountId : choice.kind;
+    });
+    expect(new Set(read).size).toBe(3);
+    // A fourth run before any account is due again finds nothing to read.
+    expect(chooseAgyRecheckAccount({ project: undefined, callerKey: "scheduled-sign-in" }, now + 15 * 60_000).kind).toBe("recheck-idle");
+  });
+
   test("agy reading its own account spent moves the caller at its next turn, before any 429", async () => {
     await launch();
     let served = "";

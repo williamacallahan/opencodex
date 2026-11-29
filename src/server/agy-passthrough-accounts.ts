@@ -52,8 +52,12 @@ const UNSTATED_REFUSAL_HOLD_MS = 60 * 60_000;
 const quotaRefusals = new Map<string, { at: number; until: number }>();
 /** When the longest hold set on each account ends, so a later, shorter cooldown never cuts it short. */
 const heldUntil = new Map<string, number>();
-/** One recheck run (`agy models`, a few seconds) keeps the account it was given for this long. */
-const RECHECK_RUN_MS = 10 * 60_000;
+/**
+ * One recheck run (`agy models`, about 5 seconds) keeps the account it was given for this long. Scheduled runs share
+ * one agy sign-in, so a longer window handed the next run the same account (live 2026-11-29: two runs 6.5 minutes
+ * apart both read one account).
+ */
+const RECHECK_RUN_MS = 60_000;
 /** The account each recheck run reads, keyed like `callerAccounts` but kept apart so a run never moves a caller. */
 const recheckRuns = new Map<string, { accountId: string; at: number }>();
 /** When a recheck run last read each account. */
