@@ -40,12 +40,7 @@ const BALANCE_MARGIN_PERCENT = 10;
 const learnedProjects = new Map<string, { project: string; login: string }>();
 const callerAccounts = new Map<string, { accountId: string; at: number }>();
 /** When each slot last sent an agy request to Google, with the pooled sign-in whose token it sent. */
-const lastServed = new Map<string, { at: number; login: string | undefined }>();
-/** A failed project probe of an account waits this long before the next one. */
-const PROJECT_PROBE_RETRY_MS = 10 * 60_000;
-/** The last project probe of each account whose project is not known yet, and whether it is still in flight. */
-const projectProbes = new Map<string, { at: number; inFlight: boolean }>();
-// A random start spreads callers after a restart instead of sending the first one to account zero.
+const lastServed = new Map<string, { at: number; login: string | undefined }>();// A random start spreads callers after a restart instead of sending the first one to account zero.
 let rotationCursor = randomInt(1_000_000);
 
 export type AgyAccountChoice =
@@ -156,7 +151,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   // Accounts owning the caller's current project: a move among them keeps agy's cached project and its
   // open trajectories valid on the new token (measured live: every moved writeTrajectoryAcls 200). An account
   // whose project is not known yet is never one: the caller's other sessions would send their trajectory
-  // writes to it before its answer showed whether it owns their project. `claimAgyProjectProbe` learns it.
+  // writes to it before its answer showed whether it owns their project.
   const current = previous ? rosterById.get(previous.accountId) : undefined;
   const project = current && projectOf(current);
   const sameProject = project === undefined ? []
@@ -199,35 +194,6 @@ export function learnAgyAccountProject(accountId: string, project: string, login
   });
 }
 
-/**
- * An eligible account whose project is not known yet, claimed for one background copy of a caller's
- * `loadCodeAssist`, so the hub learns its project from Google's answer without moving any caller to it.
- * Under nativeHarnessOnly an imported account has no project until it answers one, and no caller moves to
- * an unknown project (see `chooseAgyAccount`). Before this copy existed such an account waited for a caller
- * with no binding, a hub restart or agy's hourly token refresh; on 2026-11-28 every agy session shared one
- * sign-in and stayed on five nearly full accounts while a new sixth one sat unused. One copy per account is
- * in flight; a failed one waits PROJECT_PROBE_RETRY_MS. Call `settleAgyProjectProbe` when the copy ends.
- */
-export function claimAgyProjectProbe(now = Date.now()): string | undefined {
-  const roster = listAccounts(ANTIGRAVITY_OAUTH_STORE_KEY);
-  if (roster.length === 0) return undefined;
-  const rosterById = new Map(roster.map(row => [row.id, row]));
-  const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, { activeAccountId: roster[0]!.id, accounts: roster });
-  const accountId = eligible.find(id => {
-    const row = rosterById.get(id);
-    const probe = projectProbes.get(id);
-    return row !== undefined && projectOf(row) === undefined
-      && (probe === undefined || (!probe.inFlight && now - probe.at >= PROJECT_PROBE_RETRY_MS));
-  });
-  if (accountId !== undefined) projectProbes.set(accountId, { at: now, inFlight: true });
-  return accountId;
-}
-
-/** End a claimed project probe; an account whose project is still unknown is probed again after the retry wait. */
-export function settleAgyProjectProbe(accountId: string, now = Date.now()): void {
-  projectProbes.set(accountId, { at: now, inFlight: false });
-}
-
 /** Record that `accountId` sent an agy request to Google (whatever Google answered) with `login`'s token. */
 export function noteAgySent(accountId: string, login: string | undefined, now = Date.now()): void {
   lastServed.set(accountId, { at: now, login });
@@ -249,6 +215,5 @@ export function resetAgyAccountState(): void {
   learnedProjects.clear();
   callerAccounts.clear();
   lastServed.clear();
-  projectProbes.clear();
   rotationCursor = 0;
 }

@@ -27,14 +27,7 @@ import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
 import { beginInferenceAttempt } from "./inference/attempt";
 import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, type RequestLogContext } from "./request-log";
 import { attributePhysicalAttempt } from "./request-log-failure-attribution";
-import {
-  chooseAgyAccount,
-  claimAgyProjectProbe,
-  learnAgyAccountProject,
-  noteAgySent,
-  settleAgyProjectProbe,
-  type AgyAccountChoice,
-} from "./agy-passthrough-accounts";
+import { chooseAgyAccount, learnAgyAccountProject, noteAgySent, type AgyAccountChoice } from "./agy-passthrough-accounts";
 import {
   createSettledPassthroughBody,
   logPassthroughUpstreamFailure,
@@ -70,8 +63,6 @@ const MAX_AGY_REQUEST_BYTES = 32 * 1024 * 1024;
 /** Bound on a relayed answer copied for reading; a larger one is not read (agy still gets it whole). */
 const MAX_OBSERVED_ANSWER_BYTES = 4 * 1024 * 1024;
 const MAX_AGY_503_SENDS = 2;
-/** A background project probe gives up after this long; it holds no caller. */
-const AGY_PROJECT_PROBE_TIMEOUT_MS = 30_000;
 const AGY_503_RETRY_BASE_DELAY_MS = 400;
 const AGY_503_RETRY_MAX_DELAY_MS = 5_000;
 /** agy's own quota calls; Google's answers to them are this pool's only quota reading. */
@@ -619,43 +610,6 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
  * translated lane writes (`needs-reauth(verify)`), fenced to the sign-in that was sent and cleared by a new sign-in;
  * any other 403 (a model or project refusal) leaves the account in the pool.
  */
-/**
- * Send a copy of agy's own `loadCodeAssist` bytes with `accountId`'s token, only to learn the project Google
- * hands that account (`claimAgyProjectProbe`). Nothing reaches the caller; a verification refusal takes the
- * account out of the pool as a relayed one would.
- */
-async function probeAccountProject(accountId: string, url: URL, callerHeaders: Headers, bytes: Uint8Array): Promise<void> {
-  const label = oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), AGY_PROJECT_PROBE_TIMEOUT_MS);
-  try {
-    const login = agyLogin(accountId);
-    const writerGeneration = captureConfigGeneration();
-    const snapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, { requireUsableAccount: true });
-    const headers = new Headers(callerHeaders);
-    headers.set("authorization", `Bearer ${snapshot.accessToken}`);
-    const answer = await sendExactly(url, headers, bytes, controller.signal);
-    const encoding = answer.headers.get("content-encoding");
-    if (answer.status === 403) {
-      await quarantineVerifyRefusal(answer.body, encoding, accountId, snapshot.generation, writerGeneration);
-    } else if (answer.status >= 200 && answer.status < 300) {
-      const body = await readRelayedJson(answer.body, encoding);
-      const project = extractProjectId(body);
-      if (project) learnAgyAccountProject(accountId, project, login);
-      console.info(`[agy-passthrough] project probe of ${label}: ${project ? "project learned" : "answer named no project"}`);
-      return;
-    } else {
-      await releaseResponseBodyBestEffort(answer.body, controller.signal);
-    }
-    console.warn(`[agy-passthrough] project probe of ${label}: HTTP ${answer.status}`);
-  } catch (error) {
-    console.warn(`[agy-passthrough] project probe of ${label} failed: ${error instanceof Error ? error.name : "unknown"}`);
-  } finally {
-    clearTimeout(timer);
-    settleAgyProjectProbe(accountId);
-  }
-}
-
 async function quarantineVerifyRefusal(copy: ReadableStream<Uint8Array>, contentEncoding: string | null, accountId: string,
   sentGeneration: string, writerGeneration: number): Promise<void> {
   const text = await readRelayedText(copy, contentEncoding);
@@ -724,12 +678,6 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     if (name === "authorization" || name === "cookie" || name.startsWith("x-opencodex-")) headers.delete(name);
   }
   headers.set("authorization", `Bearer ${snapshot.accessToken}`);
-  if (parts.method === "/v1internal:loadCodeAssist") {
-    const probeId = claimAgyProjectProbe();
-    // An account chosen for this caller learns its project from the relayed answer itself.
-    if (probeId === choice.accountId) settleAgyProjectProbe(probeId);
-    else if (probeId !== undefined) void probeAccountProject(probeId, new URL(cloudCodeOrigin(config) + parts.method + url.search), headers, bytes);
-  }
 
   const start = Date.now();
   const requestId = nextRequestLogId(start);
