@@ -27,7 +27,7 @@ import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
 import { beginInferenceAttempt } from "./inference/attempt";
 import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, type RequestLogContext } from "./request-log";
 import { attributePhysicalAttempt } from "./request-log-failure-attribution";
-import { chooseAgyAccount, learnAgyAccountProject, noteAgySent, type AgyAccountChoice } from "./agy-passthrough-accounts";
+import { agySpentHoldSeconds, chooseAgyAccount, learnAgyAccountProject, noteAgySent, type AgyAccountChoice } from "./agy-passthrough-accounts";
 import {
   createSettledPassthroughBody,
   logPassthroughUpstreamFailure,
@@ -55,6 +55,7 @@ import { observedAntigravityAccountQuota, recordPassiveAccountQuota } from "../p
 import { antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
 import { getAccountCredential, markAccountNeedsReauthIfGeneration } from "../oauth/store";
 import { classifyAntigravityRefusal } from "../adapters/antigravity-refusal";
+import { extractGoogleRetryAfterSeconds, isQuotaExhaustedBody } from "../adapters/google-errors";
 import { antigravityQuotaFromRelayedAnswer } from "../providers/quota/antigravity";
 import { captureConfigGeneration } from "../lib/state-store-sweeper";
 import type { OcxConfig, OcxProviderConfig } from "../types";
@@ -585,7 +586,7 @@ async function readRelayedText(copy: ReadableStream<Uint8Array>, contentEncoding
  * or the account's quota (agy's own quota calls). The client's bytes are never touched.
  */
 async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEncoding: string | null, accountId: string,
-  method: string, writerGeneration: number, login: string | undefined): Promise<void> {
+  method: string, writerGeneration: number, login: string | undefined, config: OcxConfig): Promise<void> {
   const body = await readRelayedJson(copy, contentEncoding);
   if (!body) return;
   if (method === "loadCodeAssist") {
@@ -602,6 +603,30 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
   // what usage balancing ranks by (a summary within the routing horizon replaces it instead).
   if (method === "fetchAvailableModels" && kept?.customWindows?.some(window => window.modelId === undefined)) return;
   recordPassiveAccountQuota(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, quota, writerGeneration, login);
+  // agy just read this account spent: hold it now, so its caller moves at the next turn instead of meeting a 429.
+  const hold = agySpentHoldSeconds(accountId);
+  if (hold !== undefined) coolAgyAccount(config, accountId, String(hold));
+}
+
+/** Cool an account in the generic OAuth pool; it needs no translatable provider row, only the OAuth row it keys on. */
+function coolAgyAccount(config: OcxConfig, accountId: string, retryAfterSeconds: string | null): void {
+  const poolRow: OcxProviderConfig = { adapter: "google", authMode: "oauth", baseUrl: REGISTRY_ORIGIN };
+  const poolView: OcxConfig = { ...config, providers: { ...config.providers, [ANTIGRAVITY_OAUTH_STORE_KEY]: poolRow } };
+  rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfterSeconds, Date.now(), null, false);
+}
+
+/**
+ * A quota 429 means the account is used up, not briefly busy: hold it until its spent window resets (or Google's
+ * stated delay), at most a few hours, instead of the minute a transient rate limit gets. A body that names a
+ * transient limit, or an unreadable one, keeps the cooldown already applied.
+ */
+async function holdSpentAccountOn429(copy: ReadableStream<Uint8Array>, contentEncoding: string | null, accountId: string,
+  config: OcxConfig): Promise<void> {
+  const text = await readRelayedText(copy, contentEncoding);
+  const refusal = text !== undefined && isQuotaExhaustedBody(text)
+    ? { statedSeconds: Number(extractGoogleRetryAfterSeconds(text)) || undefined } : undefined;
+  const hold = agySpentHoldSeconds(accountId, Date.now(), refusal);
+  if (hold !== undefined) coolAgyAccount(config, accountId, String(hold));
 }
 
 /**
@@ -794,19 +819,19 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     return refuse(503, "could not reach Google Cloud Code");
   }
 
-  if (upstream.status === 429) {
-    // The pool needs no translatable provider row; give the cooldown owner the OAuth row it keys on.
-    const poolRow: OcxProviderConfig = { adapter: "google", authMode: "oauth", baseUrl: REGISTRY_ORIGIN };
-    const poolView: OcxConfig = { ...config, providers: { ...config.providers, [ANTIGRAVITY_OAUTH_STORE_KEY]: poolRow } };
-    rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, choice.accountId, upstream.headers.get("retry-after"), Date.now(), null, false);
-  }
+  // Cool at once, so agy's next loadCodeAssist already moves the caller; holdSpentAccount may lengthen it.
+  if (upstream.status === 429) coolAgyAccount(config, choice.accountId, upstream.headers.get("retry-after"));
   // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
   if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});
   let clientBody = upstream.body;
   if (upstream.status >= 200 && upstream.status < 300 && (method === "loadCodeAssist" || isQuotaMethod(method))) {
     const [forClient, forObserver] = upstream.body.tee();
     clientBody = forClient;
-    void observeRelayedAnswer(forObserver, upstream.headers.get("content-encoding"), choice.accountId, method, quotaWriterGeneration, quotaLogin);
+    void observeRelayedAnswer(forObserver, upstream.headers.get("content-encoding"), choice.accountId, method, quotaWriterGeneration, quotaLogin, config);
+  } else if (upstream.status === 429) {
+    const [forClient, forObserver] = upstream.body.tee();
+    clientBody = forClient;
+    void holdSpentAccountOn429(forObserver, upstream.headers.get("content-encoding"), choice.accountId, config);
   } else if (upstream.status === 403) {
     const [forClient, forObserver] = upstream.body.tee();
     clientBody = forClient;

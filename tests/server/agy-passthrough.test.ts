@@ -642,6 +642,70 @@ describe("agy pass-through public HTTP lane", () => {
     expect(calls).toHaveLength(before + 2);
   });
 
+  const accountIdFor = (bearer: string) => getAccountSet("google-antigravity")!.accounts.find(row => `Bearer ${row.credential.access}` === bearer)!.id;
+  const eligibleAt = async (at: number) => (await import("../../src/oauth/generic-account-failover")).eligibleFailoverAccounts("google-antigravity", at);
+
+  for (const [label, message, held] of [
+    ["a quota 429 keeps the account out of rotation for hours, not a minute", "You have exhausted your capacity on this model.", true],
+    ["a transient 429 cools the account only for the delay Google states", "Too many requests per minute.", false],
+  ] as const) {
+    test(label, async () => {
+      await launch();
+      let served = "";
+      reply = captured => {
+        served = captured.headers.get("authorization")!;
+        return new Response(JSON.stringify({ error: { code: 429, message, status: "RESOURCE_EXHAUSTED" } }), { status: 429, headers: { "retry-after": "30", "content-type": "application/json" } });
+      };
+      expect((await post("loadCodeAssist", "{}")).status).toBe(429);
+      const refused = accountIdFor(served);
+      const tenMinutesLater = Date.now() + 10 * 60_000;
+      for (let wait = 0; wait < 50 && (await eligibleAt(tenMinutesLater)).includes(refused); wait++) await Bun.sleep(10);
+      expect((await eligibleAt(tenMinutesLater)).includes(refused)).toBe(!held);
+    });
+  }
+
+  test("a spent reading keeps the account last for eight hours, then one new caller rechecks it", async () => {
+    await launch();
+    const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const now = Date.now();
+    const rows = getAccountSet("google-antigravity")!.accounts;
+    const read = (index: number, percent: number, ageMs: number) => recordPassiveAccountQuota("google-antigravity", rows[index]!.id,
+      { customWindows: [{ label: "Gem (Weekly)", percent, resetAt: now + 80 * 60 * 60_000 }], updatedAt: now - ageMs },
+      Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(rows[index]!.id, rows[index]!.credential));
+    read(0, 100, 7 * 60 * 60_000);
+    read(1, 50, 0);
+    read(2, 60, 0);
+    const pick = (at: number, caller: string) => {
+      const choice = chooseAgyAccount({ project: undefined, callerKey: caller, mayRotate: true }, at);
+      return choice.kind === "account" ? choice.accountId : choice.kind;
+    };
+    // Seven hours after agy read it spent, the account still ranks full instead of unused.
+    expect(pick(now, "fresh-a")).toBe(rows[1]!.id);
+    // Past the eight-hour recheck interval the reading no longer counts, so one new caller tries it again.
+    expect(pick(now + 2 * 60 * 60_000, "fresh-b")).toBe(rows[0]!.id);
+  });
+
+  test("agy reading its own account spent moves the caller at its next turn, before any 429", async () => {
+    await launch();
+    let served = "";
+    reply = captured => { served = captured.headers.get("authorization")!; return Response.json({}); };
+    expect((await post("loadCodeAssist", "{}")).status).toBe(200);
+    const spent = served;
+    const project = Object.keys(tokens).find(id => tokens[id] === spent)!;
+    reply = captured => {
+      served = captured.headers.get("authorization")!;
+      return Response.json({ groups: [{ displayName: "Gemini", buckets: [{ window: "5h", remainingFraction: 0 }] }] });
+    };
+    expect((await post("retrieveUserQuotaSummary", JSON.stringify({ project }))).status).toBe(200);
+    expect(served).toBe(spent);
+    for (let wait = 0; wait < 50 && (await eligibleAt(Date.now())).includes(accountIdFor(spent)); wait++) await Bun.sleep(10);
+    reply = captured => { served = captured.headers.get("authorization")!; return Response.json({}); };
+    expect((await post("loadCodeAssist", "{}")).status).toBe(200);
+    expect(served).not.toBe(spent);
+  });
+
   for (const [label, message, quarantined] of [
     ["Google's verification demand marks the account needs-reauth(verify) and moves its callers", "Please verify your account to continue using Antigravity.", true],
     ["any other 403 passes through and leaves the account in the pool", "Permission denied on model gemini-3.8-pro for this tier.", false],
