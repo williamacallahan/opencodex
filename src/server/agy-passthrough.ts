@@ -602,10 +602,13 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
   // A models answer carries per-model rows only; it never replaces a kept family reading, which is
   // what usage balancing ranks by (a summary within the routing horizon replaces it instead).
   if (method === "fetchAvailableModels" && kept?.customWindows?.some(window => window.modelId === undefined)) return;
+  const wasSpent = agySpentHoldSeconds(accountId) !== undefined;
   recordPassiveAccountQuota(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, quota, writerGeneration, login);
   // agy just read this account spent: hold it now, so its caller moves at the next turn instead of meeting a 429.
+  // A reading that shows a held account has capacity again is the one thing that releases it early.
   const hold = agySpentHoldSeconds(accountId);
   if (hold !== undefined) coolAgyAccount(config, accountId, String(hold));
+  else if (wasSpent) coolAgyAccount(config, accountId, "0");
 }
 
 /** Cool an account in the generic OAuth pool; it needs no translatable provider row, only the OAuth row it keys on. */
@@ -819,8 +822,12 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     return refuse(503, "could not reach Google Cloud Code");
   }
 
-  // Cool at once, so agy's next loadCodeAssist already moves the caller; holdSpentAccount may lengthen it.
-  if (upstream.status === 429) coolAgyAccount(config, choice.accountId, upstream.headers.get("retry-after"));
+  // Cool at once, so agy's next loadCodeAssist already moves the caller; holdSpentAccountOn429 may lengthen it.
+  // An account already known spent keeps its hold: a short Retry-After never cuts it.
+  if (upstream.status === 429) {
+    const known = agySpentHoldSeconds(choice.accountId);
+    coolAgyAccount(config, choice.accountId, known !== undefined ? String(known) : upstream.headers.get("retry-after"));
+  }
   // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
   if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});
   let clientBody = upstream.body;

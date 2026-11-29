@@ -661,10 +661,30 @@ describe("agy pass-through public HTTP lane", () => {
       const tenMinutesLater = Date.now() + 10 * 60_000;
       for (let wait = 0; wait < 50 && (await eligibleAt(tenMinutesLater)).includes(refused); wait++) await Bun.sleep(10);
       expect((await eligibleAt(tenMinutesLater)).includes(refused)).toBe(!held);
+      if (!held) return;
+      // Once the hold ends, an account Google refused for quota is eligible but still ranks full: with no
+      // reading since, it is never assumed unused, so new callers keep going to accounts that are not known spent.
+      const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+      const nineHoursLater = Date.now() + 9 * 60 * 60_000;
+      expect((await eligibleAt(nineHoursLater)).includes(refused)).toBe(true);
+      for (const caller of ["a", "b", "c", "d"]) {
+        const choice = chooseAgyAccount({ project: undefined, callerKey: `after-hold-${caller}`, mayRotate: true }, nineHoursLater);
+        expect(choice.kind === "account" && choice.accountId).not.toBe(refused);
+      }
     });
   }
 
-  test("a spent reading keeps the account last for eight hours, then one new caller rechecks it", async () => {
+  test("held accounts come back staggered, not all at the same moment", async () => {
+    await launch();
+    const { agySpentHoldSeconds } = await import("../../src/server/agy-passthrough-accounts");
+    const now = Date.now();
+    const holds = getAccountSet("google-antigravity")!.accounts.map(row => agySpentHoldSeconds(row.id, now, { statedSeconds: undefined }));
+    for (const hold of holds) expect(hold).toBeGreaterThan(7 * 60 * 60);
+    for (const hold of holds) expect(hold).toBeLessThanOrEqual(8 * 60 * 60);
+    expect(new Set(holds).size).toBe(holds.length);
+  });
+
+  test("a spent reading keeps the account last until it resets or a newer reading shows capacity", async () => {
     await launch();
     const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
     const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
@@ -681,10 +701,12 @@ describe("agy pass-through public HTTP lane", () => {
       const choice = chooseAgyAccount({ project: undefined, callerKey: caller, mayRotate: true }, at);
       return choice.kind === "account" ? choice.accountId : choice.kind;
     };
-    // Seven hours after agy read it spent, the account still ranks full instead of unused.
+    // Seven and then nine hours after agy read it spent, the account still ranks full instead of unused.
     expect(pick(now, "fresh-a")).toBe(rows[1]!.id);
-    // Past the eight-hour recheck interval the reading no longer counts, so one new caller tries it again.
-    expect(pick(now + 2 * 60 * 60_000, "fresh-b")).toBe(rows[0]!.id);
+    expect(pick(now + 2 * 60 * 60_000, "fresh-b")).not.toBe(rows[0]!.id);
+    // A newer reading that shows capacity puts it back in line at once.
+    read(0, 10, 0);
+    expect(pick(now, "fresh-c")).toBe(rows[0]!.id);
   });
 
   test("agy reading its own account spent moves the caller at its next turn, before any 429", async () => {

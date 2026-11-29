@@ -17,7 +17,7 @@
  * Caller identity is a digest; the token itself is never stored. The caller map is process-local:
  * a restart forgets it, and agy's next `loadCodeAssist` rebuilds it.
  */
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { credentialGeneration, listAccounts, mergeAccountCredential } from "../oauth/store";
 import { eligibleFailoverAccounts, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
@@ -37,11 +37,14 @@ const SERVING_NOW_MS = 10 * 60_000;
  */
 const BALANCE_MARGIN_PERCENT = 10;
 /**
- * How long a used-up account stays out of rotation before agy's own traffic tries it again. Google sometimes
- * restores capacity before the reset it states, so the hold re-checks a few times a day (user order 2026-11-29);
- * the hub sends Google no quota call of its own, so the check is the next agy turn the account serves.
+ * The longest a used-up account is held out of rotation. After it the account is eligible again but still ranks
+ * full until a newer reading shows capacity or its spent window resets (user order 2026-11-29: never assume an
+ * unknown account is unused), so agy tries it only when no account with known capacity is left. Google sometimes
+ * restores capacity before the reset it states, and the hub sends Google no quota call of its own.
  */
 const SPENT_RECHECK_MS = 8 * 60 * 60_000;
+/** Accounts Google refused for quota with no reading showing them spent: when, and until Google's stated delay. */
+const quotaRefusals = new Map<string, { at: number; until: number }>();
 
 /** The project Google returned to a slot, with the sign-in it was returned to; a new sign-in in the slot voids it. */
 const learnedProjects = new Map<string, { project: string; login: string }>();
@@ -97,9 +100,10 @@ function spentGeminiFamily(window: ProviderQuotaWindow, now: number): boolean {
 /**
  * An account's most-used current Gemini window (excluding Claude windows and stale readings),
  * from agy's own reading of the slot's current sign-in. A reading counts for the routing horizon
- * (six hours); a spent window counts until it resets, at most `SPENT_RECHECK_MS`, because an
+ * (six hours); a spent window counts until it resets or a newer reading replaces it, because an
  * account nobody uses gets no newer reading and would otherwise look unused and draw every new caller.
- * An account with no such reading counts as unused, so it is chosen and agy reads it next.
+ * A quota refusal with no newer reading counts as full until Google's stated delay passes.
+ * An account with neither counts as unused, so it is chosen and agy reads it next.
  */
 function bindingUsage(
   accountId: string,
@@ -108,27 +112,52 @@ function bindingUsage(
 ): number {
   const knownCredential = rosterById ? (rosterById.get(accountId)?.credential ?? null) : undefined;
   const quota = observedAntigravityAccountQuota(accountId, knownCredential);
+  if (activeRefusal(accountId, quota, now)) return 100;
   if (!quota) return 0;
   const age = now - quota.updatedAt;
   return (quota.customWindows ?? []).reduce((most, window) => liveGeminiWindow(window, now)
-    && age <= (spentGeminiFamily(window, now) ? SPENT_RECHECK_MS : DISK_MAX_AGE_MS)
+    && (spentGeminiFamily(window, now) || age <= DISK_MAX_AGE_MS)
     ? Math.max(most, window.percent) : most, 0);
 }
 
+/** A quota refusal that still stands: its stated delay has not passed and no reading has come in since. */
+function activeRefusal(accountId: string, quota: ReturnType<typeof observedAntigravityAccountQuota>, now: number) {
+  const refusal = quotaRefusals.get(accountId);
+  return refusal && now < refusal.until && !(quota && quota.updatedAt > refusal.at) ? refusal : undefined;
+}
+
 /**
- * Seconds to hold a used-up account out of rotation, at most `SPENT_RECHECK_MS`: until the last of its spent
- * Gemini windows resets, else, after Google refused it for quota (`refusal`), for Google's stated delay or the
- * full recheck interval. Undefined when nothing shows the account spent. A reading of any kept age counts here:
- * the caller asks because Google just refused the account or agy just read it spent.
+ * A fixed per-account offset of up to an hour off the hold cap, so accounts held at the same moment (a burst of
+ * 429s, or a restart) come back one at a time instead of all drawing callers together.
+ */
+function recheckStaggerMs(accountId: string): number {
+  return Number.parseInt(createHash("sha256").update(accountId).digest("hex").slice(0, 8), 16) % (60 * 60_000);
+}
+
+/**
+ * Seconds to hold a used-up account out of rotation: until the last of its spent Gemini windows resets, else,
+ * after Google refused it for quota (`refusal`, remembered until a newer reading), for Google's stated delay or
+ * the full cap. The cap is `SPENT_RECHECK_MS` less the account's stagger. Undefined when nothing shows the
+ * account spent. A reading of any kept age counts here: the caller asks because Google just refused the account,
+ * agy just read it, or a 429 must not cut an existing hold short.
  */
 export function agySpentHoldSeconds(accountId: string, now = Date.now(),
   refusal?: { readonly statedSeconds: number | undefined }): number | undefined {
-  const resets = (observedAntigravityAccountQuota(accountId)?.customWindows ?? [])
-    .filter(window => spentGeminiFamily(window, now))
+  const quota = observedAntigravityAccountQuota(accountId);
+  const resets = (quota?.customWindows ?? []).filter(window => spentGeminiFamily(window, now))
     .map(window => window.resetAt ?? now + SPENT_RECHECK_MS);
-  const until = resets.length > 0 ? Math.max(...resets)
-    : refusal ? now + (refusal.statedSeconds !== undefined ? refusal.statedSeconds * 1000 : SPENT_RECHECK_MS) : undefined;
-  return until === undefined ? undefined : Math.ceil(Math.min(until - now, SPENT_RECHECK_MS) / 1000);
+  if (refusal && resets.length === 0) {
+    quotaRefusals.set(accountId, {
+      at: now,
+      until: refusal.statedSeconds !== undefined ? now + refusal.statedSeconds * 1000 : Number.POSITIVE_INFINITY,
+    });
+  }
+  const refused = activeRefusal(accountId, quota, now);
+  const cap = SPENT_RECHECK_MS - recheckStaggerMs(accountId);
+  const until = resets.length > 0 ? Math.min(Math.max(...resets), now + cap)
+    : refused ? Math.min(refused.until, refused.at + cap) : undefined;
+  const seconds = until === undefined ? 0 : Math.ceil((until - now) / 1000);
+  return seconds > 0 ? seconds : undefined;
 }
 
 /** The least-used of `candidates`; equally used accounts take turns. Call it only for a selection that is used. */
@@ -253,5 +282,6 @@ export function resetAgyAccountState(): void {
   learnedProjects.clear();
   callerAccounts.clear();
   lastServed.clear();
+  quotaRefusals.clear();
   rotationCursor = 0;
 }
