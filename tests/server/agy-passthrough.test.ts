@@ -498,6 +498,38 @@ describe("agy pass-through public HTTP lane", () => {
     expect(await turn()).toBe(bearer(2));
   });
 
+  test("at a turn boundary a caller moves to a clearly less-used account whose project is not known yet, and learns it", async () => {
+    await launch();
+    const { mergeAccountCredential } = await import("../../src/oauth/store");
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const initial = getAccountSet("google-antigravity")!.accounts;
+    // Two accounts own the callers' shared project; the third was imported under nativeHarnessOnly, with no project.
+    for (const [index, row] of initial.entries()) {
+      await mergeAccountCredential("google-antigravity", row.id, { ...row.credential, projectId: index < 2 ? "shared-project" : undefined });
+    }
+    const rows = getAccountSet("google-antigravity")!.accounts;
+    const bearer = (index: number) => `Bearer ${rows[index]!.credential.access}`;
+    const usage = (percents: number[]) => rows.forEach((row, index) => recordPassiveAccountQuota("google-antigravity", row.id,
+      { customWindows: [{ label: "Gem (Weekly)", percent: percents[index]! }], updatedAt: Date.now() }, Number.MAX_SAFE_INTEGER,
+      antigravityLoginIdentity(row.id, row.credential)));
+    reply = () => Response.json({ cloudaicompanionProject: "shared-project" });
+    const send = async (method: string, body: string) => {
+      const before = calls.length;
+      expect((await post(method, body, { authorization: "Bearer one-signin" })).status).toBe(200);
+      expect(calls).toHaveLength(before + 1);
+      return calls.at(-1)!.headers.get("authorization");
+    };
+    usage([5, 60, 50]);
+    expect(await send("loadCodeAssist", "{}")).toBe(bearer(0));
+    // The caller's account fills up. The other shared-project owner is within the margin; the unknown one is not.
+    usage([70, 65, 20]);
+    expect(await send("loadCodeAssist", "{}")).toBe(bearer(2));
+    // Its answer taught the hub its project, so agy's next generate call naming that project stays on it.
+    reply = () => new Response(sse, { headers: { "content-type": "text/event-stream" } });
+    expect(await send("streamGenerateContent?alt=sse", '{"project":"shared-project"}')).toBe(bearer(2));
+  });
+
   test("the Accounts tab shows which account sent agy's requests to Google, and nothing for a refused one", async () => {
     await launch();
     const { managementFetch } = await import("../helpers/management-auth");

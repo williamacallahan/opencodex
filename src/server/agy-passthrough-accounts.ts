@@ -149,28 +149,34 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   }
   const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, accountSet);
   const previous = callerAccounts.get(request.callerKey);
-  // Accounts owning the caller's current project: a move among them keeps agy's cached project and its
-  // open trajectories valid on the new token (measured live: every moved writeTrajectoryAcls 200).
+  // Accounts a caller with a known project may move to: owners of that project, where a move keeps agy's
+  // cached project and its open trajectories valid on the new token (measured live: every moved
+  // writeTrajectoryAcls 200), and accounts whose project is not known yet. Under nativeHarnessOnly an
+  // imported account has no project until it relays its first loadCodeAssist, so without them a new account
+  // waited for a caller with a fresh token, about hourly (2026-11-28: every agy session shared one sign-in
+  // and stayed on the full accounts while the new one sat unused; once it relayed one answer, Google handed
+  // it the callers' shared project and every caller moved to it). Its first answer teaches its project.
   const current = previous ? rosterById.get(previous.accountId) : undefined;
   const project = current && projectOf(current);
-  const sameProject = project === undefined ? []
+  const movable = project === undefined ? []
     : eligible.filter(id => {
       if (id === previous?.accountId) return false;
       const row = rosterById.get(id);
-      return row !== undefined && projectOf(row) === project;
+      const owned = row && projectOf(row);
+      return row !== undefined && (owned === project || owned === undefined);
     });
   if (previous && now - previous.at < CALLER_AFFINITY_TTL_MS
     && (request.mayRotate ? eligible.includes(previous.accountId) : usable(previous.accountId))) {
-    // A turn boundary (`loadCodeAssist`) may move the caller to a clearly less-used same-project account.
-    const emptiest = request.mayRotate && sameProject.length > 0 ? Math.min(...sameProject.map(id => bindingUsage(id, now, rosterById))) : undefined;
+    // A turn boundary (`loadCodeAssist`) may move the caller to a clearly less-used movable account.
+    const emptiest = request.mayRotate && movable.length > 0 ? Math.min(...movable.map(id => bindingUsage(id, now, rosterById))) : undefined;
     const accountId = emptiest !== undefined && bindingUsage(previous.accountId, now, rosterById) - emptiest >= BALANCE_MARGIN_PERCENT
-      ? leastUsed(sameProject, now, rosterById) ?? previous.accountId : previous.accountId;
+      ? leastUsed(movable, now, rosterById) ?? previous.accountId : previous.accountId;
     rememberCaller(request.callerKey, accountId, now);
     return { kind: "account", accountId };
   }
-  // A new caller, or one whose account is cooling: an owner of its project first, else any account
+  // A new caller, or one whose account is cooling: a movable account first, else any account
   // (that loadCodeAssist answer hands agy the new account's project).
-  const accountId = leastUsed(sameProject.length > 0 ? sameProject : eligible, now, rosterById);
+  const accountId = leastUsed(movable.length > 0 ? movable : eligible, now, rosterById);
   if (accountId === undefined) {
     return { kind: "pool-exhausted", retryAfterSeconds: genericFailoverRetryAfterSeconds(ANTIGRAVITY_OAUTH_STORE_KEY, now) };
   }
