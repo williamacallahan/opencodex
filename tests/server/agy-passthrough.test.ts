@@ -760,7 +760,7 @@ describe("agy pass-through public HTTP lane", () => {
     // Hold the account the way production does: a quota 429 on a turn that names its project.
     reply = () => new Response(JSON.stringify({ error: { code: 429, message: "You have exhausted your capacity on this model.", status: "RESOURCE_EXHAUSTED" } }),
       { status: 429, headers: { "content-type": "application/json" } });
-    expect((await post("streamGenerateContent", turn, { authorization: "Bearer session-on-spent-account" })).status).toBe(429);
+    expect((await post("streamGenerateContent", turn, { authorization: "Bearer spent-session" })).status).toBe(429);
     const tenMinutesLater = Date.now() + 10 * 60_000;
     for (let wait = 0; wait < 50 && (await eligibleAt(tenMinutesLater)).includes(spent.id); wait++) await Bun.sleep(10);
     expect((await eligibleAt(tenMinutesLater)).includes(spent.id)).toBe(false);
