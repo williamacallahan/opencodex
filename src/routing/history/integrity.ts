@@ -93,7 +93,7 @@ export class RequestHistoryIntegrityMonitor {
       }
       return { state: "pending", promise: this.active.promise };
     }
-    if (this.now() >= generation.nextCheckAt) {
+    if (!this.draining.size && this.now() >= generation.nextCheckAt) {
       const check = this.start(generation);
       if (check && !generation.verified) return { state: "pending", promise: check.promise };
     }

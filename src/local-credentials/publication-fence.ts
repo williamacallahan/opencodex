@@ -18,6 +18,10 @@ export const CREDENTIAL_FENCE_WRITER_WAIT_MS = 10_000;
 
 const held = new Map<string, { db: Database; holders: number }>();
 
+export function isCredentialPublicationFenceHeld(home: string): boolean {
+  return held.has(home);
+}
+
 function acquire(home: string, waitMs: number): () => void {
   const current = held.get(home);
   if (current) current.holders += 1;
@@ -55,8 +59,8 @@ export function withCredentialPublicationFence<T>(home: string, fn: () => T, wai
  * handler, a failed attempt does not keep SQLite's PENDING lock, so a continuous stream of shared
  * readers can hold a writer off until its deadline; the writer then fails closed with SQLITE_BUSY.
  */
-export async function withCredentialPublicationFenceAsync<T>(home: string, fn: () => Promise<T>): Promise<T> {
-  const deadline = performance.now() + CREDENTIAL_FENCE_WRITER_WAIT_MS;
+export async function withCredentialPublicationFenceAsync<T>(home: string, fn: () => Promise<T>, waitMs = CREDENTIAL_FENCE_WRITER_WAIT_MS): Promise<T> {
+  const deadline = performance.now() + waitMs;
   let retryDelayMs = 25;
   let release: () => void;
   for (;;) {

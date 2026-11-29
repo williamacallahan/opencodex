@@ -426,9 +426,9 @@ describe("Google Antigravity OAuth upstream 401 replay", () => {
     ]);
     const server = startServer(0);
     const authPath = getAuthStorePath();
-    const atomicWrite = atomicWrites.atomicWriteFileStreamed;
+    const atomicWrite = atomicWrites.atomicWriteFileAsync;
     let failedWrites = 0;
-    const writeSpy = spyOn(atomicWrites, "atomicWriteFileStreamed").mockImplementation((...args) => {
+    const writeSpy = spyOn(atomicWrites, "atomicWriteFileAsync").mockImplementation(async (...args) => {
       if (args[0] === authPath) {
         failedWrites += 1;
         throw new Error(`EACCES ${POSIX_PATH_CANARY} persist-secret-canary`);

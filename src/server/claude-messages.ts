@@ -793,6 +793,8 @@ async function handleClaudeMessagesWithBudget(
 
   let anthropicBody: unknown;
   let internalBody: Rec;
+  let internalBodyBytes = 0;
+  let internalBodyMutated = false;
   let cacheKeySource: ClaudeCacheKeySource = null;
   const claudeAgentId = claudeCodeAgentId(req.headers);
   const admission = logIds?.admission ?? ingress.admission;
@@ -1029,7 +1031,7 @@ async function handleClaudeMessagesWithBudget(
     // fields only, so the caller intent is applied to the TRANSLATED body rather than the
     // inbound one.
     if (fastRow) internalBody.service_tier = "priority";
-    const internalBodyBytes = jsonUtf8Bytes(internalBody);
+    internalBodyBytes = jsonUtf8Bytes(internalBody);
     translatorBudget.chargeRetained(internalBodyBytes, { kind: "request_copies" });
     if (directPlan) directSettingsBodyBytes = internalBodyBytes;
     cacheKeySource = translation.cacheKeySource;
@@ -1063,7 +1065,10 @@ async function handleClaudeMessagesWithBudget(
   let requestTokenFloorKey: string | undefined;
   // Routed adapters only support streamed turns; always stream internally and fold
   // the translated Anthropic SSE into a message JSON for non-streaming clients.
-  internalBody.stream = true;
+  if (internalBody.stream !== true) {
+    internalBody.stream = true;
+    internalBodyMutated = true;
+  }
 
   let clientEncoder: ClientEncoderOption | undefined;
   // Native ChatGPT passthrough (openai-responses forward) accepts only Codex-shaped
@@ -1101,8 +1106,10 @@ async function handleClaudeMessagesWithBudget(
       const translation = messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId);
       internalBody = translation.body;
       if (fastRow) internalBody.service_tier = "priority";
-      internalBody.stream = true;
-      translatorBudget.chargeRetained(jsonUtf8Bytes(internalBody), { kind: "request_copies" });
+      if (internalBody.stream !== true) internalBody.stream = true;
+      internalBodyBytes = jsonUtf8Bytes(internalBody);
+      internalBodyMutated = false;
+      translatorBudget.chargeRetained(internalBodyBytes, { kind: "request_copies" });
       cacheKeySource = translation.cacheKeySource;
       nativeReasoningReplay = translation.nativeReasoningReplay;
       return undefined;
@@ -1149,6 +1156,9 @@ async function handleClaudeMessagesWithBudget(
     if (ingressTargetIsFinal && route.provider.adapter === "openai-responses") {
       // max_output_tokens is the caller's spend cap: the adapter strips it only for the canonical
       // ChatGPT backend that rejects it (#5753), so other Responses gateways keep the cap.
+      if ("temperature" in internalBody || "top_p" in internalBody || "stop" in internalBody || "user" in internalBody) {
+        internalBodyMutated = true;
+      }
       delete internalBody.temperature;
       delete internalBody.top_p;
       delete internalBody.stop;
@@ -1169,7 +1179,10 @@ async function handleClaudeMessagesWithBudget(
     if (ingressTargetIsFinal && internalBody.reasoning !== undefined) {
       const { supportedLadderFor } = await import("./effort-policy");
       const ladder = supportedLadderFor({ provider: route.provider, modelId: route.modelId });
-      if (ladder !== undefined && ladder.length === 0) delete internalBody.reasoning;
+      if (ladder !== undefined && ladder.length === 0) {
+        delete internalBody.reasoning;
+        internalBodyMutated = true;
+      }
     }
   } catch (err) {
     if (err instanceof AdmissionModelDeniedError) {
@@ -1442,8 +1455,11 @@ async function handleClaudeMessagesWithBudget(
   let preParsedBodyBytes: number;
   try {
     // Only the outbound upstream serialization remains once Messages hands the body in-memory.
-    if (nativeReasoningReplay) nativeReasoningReplay = fitNativeReasoningReplayToBudget(internalBody, nativeReasoningReplay, translatorBudget, 1);
-    preParsedBodyBytes = jsonUtf8Bytes(internalBody);
+    if (nativeReasoningReplay) {
+      nativeReasoningReplay = fitNativeReasoningReplayToBudget(internalBody, nativeReasoningReplay, translatorBudget, 1);
+      internalBodyMutated = true;
+    }
+    preParsedBodyBytes = internalBodyMutated ? jsonUtf8Bytes(internalBody) : internalBodyBytes;
     internalReq = new Request("http://localhost/v1/responses", {
       method: "POST",
       headers,

@@ -654,10 +654,18 @@ describe("serializedJsonByteLength", () => {
     expect(serializedJsonByteLength(parsed)).toBe(2 * depth);
   });
 
-  test("measures wide and mixed containers exactly", () => {
-    const wide = JSON.parse("[" + Array(1_000_000).fill("0").join(",") + "]");
-    expect(serializedJsonByteLength(wide)).toBe(Buffer.byteLength(JSON.stringify(wide), "utf8"));
-    const mixed = JSON.parse(JSON.stringify({ a: Array.from({ length: 50_000 }, (_, i) => ({ [`k${i}`]: [i, "é", null] })) }));
-    expect(serializedJsonByteLength(mixed)).toBe(Buffer.byteLength(JSON.stringify(mixed), "utf8"));
+  test("measures wide and mixed containers without JSON.stringify allocations", () => {
+    const stringify = spyOn(JSON, "stringify");
+    try {
+      const wide = JSON.parse("[" + Array(100_000).fill("0").join(",") + "]");
+      const mixed = { a: Array.from({ length: 10_000 }, (_, i) => ({ [`k${i}\"\n`]: [i, "é😀\ud800", -0, true, false, null] })) };
+      const wideMeasured = serializedJsonByteLength(wide);
+      const mixedMeasured = serializedJsonByteLength(mixed);
+      expect(stringify).not.toHaveBeenCalled();
+      expect(wideMeasured).toBe(Buffer.byteLength(JSON.stringify(wide), "utf8"));
+      expect(mixedMeasured).toBe(Buffer.byteLength(JSON.stringify(mixed), "utf8"));
+    } finally {
+      stringify.mockRestore();
+    }
   });
 });

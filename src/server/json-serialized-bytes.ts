@@ -1,8 +1,43 @@
-import { Buffer } from "node:buffer";
-
 type Frame =
   | { items: readonly unknown[]; index: number }
   | { record: Record<string, unknown>; keys: readonly string[]; index: number };
+
+/** Count UTF-8 bytes of `JSON.stringify(text)` without allocating a serialized string or Buffer copy. */
+function jsonStringUtf8ByteLength(text: string): number {
+  let bytes = 2; // Opening and closing JSON quotes.
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x20 && code < 0x80) {
+      bytes += code === 0x22 || code === 0x5c ? 2 : 1;
+    } else if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) {
+      bytes += 2;
+    } else if (code < 0x20) {
+      bytes += 6;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes += 6;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function primitiveJsonByteLength(item: unknown): number {
+  if (typeof item === "string") return jsonStringUtf8ByteLength(item);
+  if (typeof item === "boolean") return item ? 4 : 5;
+  if (typeof item === "number") return Number.isFinite(item) ? String(item).length : 4;
+  return 4;
+}
 
 /**
  * UTF-8 byte length of JSON.stringify(value) for a JSON.parse result, computed without
@@ -15,7 +50,7 @@ export function serializedJsonByteLength(value: unknown): number {
   const stack: Frame[] = [];
   const visit = (item: unknown): void => {
     if (item === null || typeof item !== "object") {
-      bytes += Buffer.byteLength(JSON.stringify(item) ?? "null", "utf8");
+      bytes += primitiveJsonByteLength(item);
     } else if (Array.isArray(item)) {
       bytes += 2 + Math.max(0, item.length - 1);
       stack.push({ items: item, index: 0 });
@@ -34,7 +69,7 @@ export function serializedJsonByteLength(value: unknown): number {
       else stack.pop();
     } else if (frame.index < frame.keys.length) {
       const key = frame.keys[frame.index++]!;
-      bytes += Buffer.byteLength(JSON.stringify(key), "utf8") + 1;
+      bytes += jsonStringUtf8ByteLength(key) + 1;
       visit(frame.record[key]);
     } else {
       stack.pop();

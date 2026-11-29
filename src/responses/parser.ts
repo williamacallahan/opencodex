@@ -143,45 +143,7 @@ function ensureAssistantPlaceholder(messages: OcxMessage[], modelId: string, now
   return placeholder;
 }
 
-
-function findToolById(messages: OcxMessage[], callId: string): { name: string; namespace?: string } {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role !== "assistant") continue;
-    for (const part of m.content) {
-      if (part.type === "toolCall" && part.id === callId) return { name: part.name, namespace: part.namespace };
-    }
-  }
-  return { name: "" };
-}
-
-/**
- * Attach pending reasoning to the assistant turn that owns the given call id.
- * Reconstructed histories (resume/retry/synthetic) can order a `reasoning`
- * item AFTER the `function_call` it belongs to; without this, the pending
- * buffer is cleared at the tool output and the turn serializes without
- * `reasoning_content`, which DeepSeek thinking mode rejects with HTTP 400
- * (issue #950).
- */
-function attachPendingReasoningToCallOwner(
-  messages: OcxMessage[],
-  callId: string,
-  pendingReasoning: Array<{ part: OcxThinkingContent; envelopeSigned: boolean }>,
-): void {
-  if (pendingReasoning.length === 0 || !callId) return;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role !== "assistant") continue;
-    for (const part of m.content) {
-      if (part.type === "toolCall" && part.id === callId) {
-        // Prepend so thinking still precedes tool_use for adapters that require
-        // that ordering (Anthropic-style replay).
-        m.content = [...pendingReasoning.map(entry => entry.part), ...m.content];
-        return;
-      }
-    }
-  }
-}
+type ToolCallOwner = { message: OcxAssistantMessage; name: string; namespace?: string };
 
 const REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -236,6 +198,13 @@ export function parseRequest(
   const data = frameCompactionHistory(parsed.data);
   const now = Date.now();
   const messages: OcxMessage[] = [];
+  // O(1) lookup by call_id preserves latest-assistant-turn, first-matching-part precedence.
+  const toolCallsById = new Map<string, ToolCallOwner>();
+  const recordToolCall = (message: OcxAssistantMessage, id: string, name: string, namespace?: string): void => {
+    const existing = toolCallsById.get(id);
+    if (existing?.message === message) return;
+    toolCallsById.set(id, { message, name, namespace });
+  };
   // Built before the item loop: a custom_tool_call echoed back in `input` needs the
   // namespace from the request's own tool catalog to survive the round trip.
   const customToolNamespacesByName = customToolNamespaces(data.tools);
@@ -534,7 +503,9 @@ export function parseRequest(
             ? replayThoughtSignatureMetadata(call.call_id, replayCacheScope)
             : undefined);
         if (providerMetadata) toolCall.providerMetadata = providerMetadata;
-        assistantHolderWithReasoning().content.push(toolCall);
+        const holder = assistantHolderWithReasoning();
+        holder.content.push(toolCall);
+        recordToolCall(holder, call.call_id, call.name, call.namespace);
         continue;
       }
 
@@ -552,7 +523,9 @@ export function parseRequest(
           ...(customNamespace ? { namespace: customNamespace } : {}),
           ...(remembered ? { providerMetadata: remembered } : {}),
         };
-        assistantHolderWithReasoning().content.push(toolCall);
+        const holder = assistantHolderWithReasoning();
+        holder.content.push(toolCall);
+        recordToolCall(holder, call.call_id, call.name, customNamespace);
         continue;
       }
 
@@ -564,11 +537,13 @@ export function parseRequest(
         if (callId) {
           const command = Array.isArray(call.action?.command) ? call.action.command : [];
           const remembered = replayThoughtSignatureMetadata(callId, replayCacheScope);
-          assistantHolderWithReasoning().content.push({
+          const holder = assistantHolderWithReasoning();
+          holder.content.push({
             type: "toolCall", id: callId, name: "shell",
             arguments: command.length > 0 ? { command } : {},
             ...(remembered ? { providerMetadata: remembered } : {}),
           });
+          recordToolCall(holder, callId, "shell");
         }
         continue;
       }
@@ -587,11 +562,13 @@ export function parseRequest(
         const call = item as { id?: string; call_id?: string; arguments?: unknown };
         const callId = call.call_id ?? call.id ?? "";
         const remembered = callId ? replayThoughtSignatureMetadata(callId, replayCacheScope) : undefined;
-        assistantHolderWithReasoning().content.push({
+        const holder = assistantHolderWithReasoning();
+        holder.content.push({
           type: "toolCall", id: callId, name: "tool_search",
           arguments: isObj(call.arguments) ? call.arguments : {},
           ...(remembered ? { providerMetadata: remembered } : {}),
         });
+        recordToolCall(holder, callId, "tool_search");
         continue;
       }
 
@@ -633,9 +610,12 @@ export function parseRequest(
           continue;
         }
         const output = item as { call_id: string; output?: string | unknown[] };
-        attachPendingReasoningToCallOwner(messages, output.call_id, pendingReasoning);
+        const owner = toolCallsById.get(output.call_id);
+        if (pendingReasoning.length > 0 && output.call_id && owner) {
+          owner.message.content = [...pendingReasoning.map(entry => entry.part), ...owner.message.content];
+        }
         pendingReasoning.length = 0;
-        const toolInfo = findToolById(messages, output.call_id);
+        const toolInfo = owner ? { name: owner.name, namespace: owner.namespace } : { name: "" };
         messages.push({
           role: "toolResult", toolCallId: output.call_id,
           toolName: toolInfo.name, toolNamespace: toolInfo.namespace,
@@ -647,9 +627,12 @@ export function parseRequest(
 
       if (effectiveType === "custom_tool_call_output") {
         const output = item as { call_id: string; output: string | unknown[] };
-        attachPendingReasoningToCallOwner(messages, output.call_id, pendingReasoning);
+        const owner = toolCallsById.get(output.call_id);
+        if (pendingReasoning.length > 0 && output.call_id && owner) {
+          owner.message.content = [...pendingReasoning.map(entry => entry.part), ...owner.message.content];
+        }
         pendingReasoning.length = 0;
-        const toolInfo = findToolById(messages, output.call_id);
+        const toolInfo = owner ? { name: owner.name, namespace: owner.namespace } : { name: "" };
         messages.push({
           role: "toolResult", toolCallId: output.call_id,
           toolName: toolInfo.name, toolNamespace: toolInfo.namespace,

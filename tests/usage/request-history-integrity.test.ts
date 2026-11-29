@@ -138,7 +138,7 @@ function healthQueryIndex(handle: Database): string {
 }
 
 describe("request-history integrity lifecycle (#7966)", () => {
-  test("a silent scanner times out for readers but retains the replacement barrier", async () => {
+  test("a silent scanner times out for readers without spawning a duplicate draining worker and retains the replacement barrier", async () => {
     let clock = 0;
     let fire: (() => void) | undefined;
     const exits: Array<() => void> = [];
@@ -172,23 +172,73 @@ describe("request-history integrity lifecycle (#7966)", () => {
     expect(disposals).toBe(1);
     expect(monitor.inspect(handle, "index.sqlite").state).toBe("unavailable");
     expect(jobs).toBe(1);
+    // Past cooldown, a timed-out scanner still draining native I/O blocks starting a second concurrent scan.
     clock = 150;
-    expect(monitor.inspect(handle, "index.sqlite").state).toBe("pending");
-    expect(jobs).toBe(2);
+    expect(monitor.inspect(handle, "index.sqlite").state).toBe("unavailable");
+    expect(jobs).toBe(1);
     const barrier = monitor.quiesce();
     expect(barrier).not.toBeNull();
     let released = false;
     void barrier!.then(() => { released = true; });
-    await Promise.resolve();
+    await until(() => exits.length === 1);
     expect(released).toBe(false);
     exits[0]!();
-    await Promise.resolve();
-    expect(released).toBe(false);
-    // Let cancellation schedule the second worker's exit callback.
-    await Promise.resolve();
-    exits[1]!();
     await barrier;
     expect(released).toBe(true);
+    // After the timed-out worker exits cleanly on a live monitor, cooldown retry resumes single-flight checks.
+    const nextHandle = {};
+    const second = monitor.inspect(nextHandle, "index.sqlite");
+    expect(second.state).toBe("pending");
+    expect(jobs).toBe(2);
+    monitor.reset();
+    await until(() => exits.length === 2);
+    exits[1]!();
+    await monitor.quiesce();
+  }, 1000);
+
+  test("a timed-out periodic check on a verified index keeps serving ready reads without stacking a third worker while draining", async () => {
+    let clock = 0;
+    const fires: Array<() => void> = [];
+    const answers: Array<(healthy: boolean) => void> = [];
+    const exits: Array<() => void> = [];
+    let jobs = 0;
+    const monitor = new RequestHistoryIntegrityMonitor({
+      now: () => clock,
+      intervalMs: 1000,
+      failureCooldownMs: 100,
+      checkTimeoutMs: 50,
+      scheduleTimeout: callback => { fires.push(callback); return () => {}; },
+      createJob: () => {
+        jobs++;
+        return {
+          check: () => new Promise<boolean>(resolve => { answers.push(resolve); }),
+          dispose: async () => {},
+          afterExit: async (cleanup: () => void) => { exits.push(cleanup); },
+        };
+      },
+    });
+    const handle = {};
+    monitor.acceptRebuilt(handle, "index.sqlite");
+    clock = 1000;
+    expect(monitor.inspect(handle, "index.sqlite").state).toBe("ready");
+    expect(jobs).toBe(1);
+    await Promise.resolve();
+    clock = 1050;
+    fires[0]!();
+    await until(() => exits.length === 1);
+    expect(monitor.inspect(handle, "index.sqlite").state).toBe("ready");
+    clock = 1200;
+    expect(monitor.inspect(handle, "index.sqlite").state).toBe("ready");
+    expect(jobs).toBe(1);
+    exits[0]!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(monitor.inspect(handle, "index.sqlite").state).toBe("ready");
+    expect(jobs).toBe(2);
+    await until(() => answers.length === 2);
+    answers[1]!(true);
+    await until(() => exits.length === 2);
+    exits[1]!();
   }, 1000);
 
   test("a verdict arriving after the timeout never changes the generation's state", async () => {

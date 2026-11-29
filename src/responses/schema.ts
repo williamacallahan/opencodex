@@ -42,10 +42,14 @@ const reasoningTextSchema = z.object({ type: z.literal("reasoning_text"), text: 
 // codex-rs FunctionCallOutputContentItem (protocol/src/models.rs): input_text | input_image | encrypted_content.
 const encryptedContentBlockSchema = z.object({ type: z.literal("encrypted_content"), encrypted_content: z.string() });
 
-const inputContentBlockSchema = z.union([inputTextSchema, plainTextSchema, inputImageBlockSchema, inputVideoBlockSchema, inputAudioBlockSchema, inputFileBlockSchema]);
-const outputContentBlockSchema = z.union([outputTextSchema, plainTextSchema, outputRefusalSchema]);
+const inputContentBlockSchema = z.discriminatedUnion("type", [
+  inputTextSchema, plainTextSchema, inputImageBlockSchema, inputVideoBlockSchema, inputAudioBlockSchema, inputFileBlockSchema,
+]);
+const outputContentBlockSchema = z.discriminatedUnion("type", [
+  outputTextSchema, plainTextSchema, outputRefusalSchema,
+]);
 // Tool outputs on the wire mix codex-rs FunctionCallOutputContentItem with legacy output blocks.
-const toolOutputContentBlockSchema = z.union([
+const toolOutputContentBlockSchema = z.discriminatedUnion("type", [
   outputTextSchema, plainTextSchema, outputRefusalSchema,
   inputTextSchema, inputImageBlockSchema, inputAudioBlockSchema, encryptedContentBlockSchema,
 ]);
@@ -131,7 +135,9 @@ const customToolCallOutputItemSchema = z.object({
   output: toolOutputSchema,
 });
 
-export const inputItemSchema = z.union([
+const looseTypedItemSchema = z.object({ type: z.string() }).loose();
+
+const fallbackInputItemSchema = z.union([
   userMessageItemSchema,
   systemMessageItemSchema,
   assistantMessageItemSchema,
@@ -140,8 +146,54 @@ export const inputItemSchema = z.union([
   functionCallOutputItemSchema,
   customToolCallItemSchema,
   customToolCallOutputItemSchema,
-  z.object({ type: z.string() }).loose(),
+  looseTypedItemSchema,
 ]);
+
+type InputItem = z.infer<typeof fallbackInputItemSchema>;
+
+function selectInputItemSchema(raw: Record<string, unknown>) {
+  const itemType = raw.type;
+  if (itemType === undefined || itemType === "message") {
+    if (raw.role === "user" || raw.role === "developer") return userMessageItemSchema;
+    if (raw.role === "system") return systemMessageItemSchema;
+    if (raw.role === "assistant") return assistantMessageItemSchema;
+    return undefined;
+  }
+  switch (itemType) {
+    case "reasoning":
+      return reasoningItemSchema;
+    case "function_call":
+      return functionCallItemSchema;
+    case "function_call_output":
+      return functionCallOutputItemSchema;
+    case "custom_tool_call":
+      return customToolCallItemSchema;
+    case "custom_tool_call_output":
+      return customToolCallOutputItemSchema;
+    default:
+      return typeof itemType === "string" ? looseTypedItemSchema : undefined;
+  }
+}
+
+export const inputItemSchema: z.ZodType<InputItem> = z.unknown().transform((val, ctx): InputItem => {
+  if (val !== null && typeof val === "object" && !Array.isArray(val)) {
+    const candidate = selectInputItemSchema(val as Record<string, unknown>);
+    if (candidate) {
+      const fast = candidate.safeParse(val);
+      if (fast.success) return fast.data;
+    }
+  }
+  const fallback = fallbackInputItemSchema.safeParse(val);
+  if (fallback.success) return fallback.data;
+  for (const issue of fallback.error.issues) {
+    ctx.addIssue({
+      code: "custom",
+      message: issue.message,
+      path: issue.path,
+    });
+  }
+  return z.NEVER;
+});
 
 export const toolSchema = z.object({
   type: z.literal("function"),

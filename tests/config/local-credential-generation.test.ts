@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import * as fs from "node:fs";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { withLocalCredentialFixture } from "../helpers/local-credentials";
@@ -602,5 +603,44 @@ test("an unknown entry in the shared native-profile vault still reaches the obse
     } else {
       expect(await generationOf(f.inventory)).toBeDefined();
     }
+  });
+});
+
+test("runtime OAuth store rotations persist auth.json and generation metadata without blocking the event loop with fsyncSync", async () => {
+  await withLocalCredentialFixture(async f => {
+    f.start();
+    const initial = await f.inventory.collectLocalCredentials();
+    const { saveCredential, mergeAccountCredential, getAccountSet } = await import("../../src/oauth/store");
+    const fsyncSpy = spyOn(fs, "fsyncSync");
+    try {
+      await saveCredential("fixture-oauth", {
+        access: "access-1",
+        refresh: "refresh-1",
+        expires: Date.now() + 60_000,
+        accountId: "acct-1",
+      });
+      const set = getAccountSet("fixture-oauth");
+      const accountId = set?.activeAccountId;
+      expect(accountId).toBeDefined();
+      const merged = await mergeAccountCredential("fixture-oauth", accountId!, {
+        access: "access-2",
+        refresh: "refresh-2",
+        expires: Date.now() + 120_000,
+        accountId: "acct-1",
+      });
+      expect(merged.superseded).toBe(false);
+      await settleGeneration(f.inventory);
+      expect(fsyncSpy).not.toHaveBeenCalled();
+    } finally {
+      fsyncSpy.mockRestore();
+    }
+    const stored = JSON.parse(readFileSync(join(f.home, "auth.json"), "utf8")) as Record<string, { accounts: Array<{ credential: { access: string } }> }>;
+    expect(stored["fixture-oauth"]?.accounts[0]?.credential.access).toBe("access-2");
+    if (process.platform !== "win32") {
+      expect(lstatSync(join(f.home, "auth.json")).mode & 0o777).toBe(0o600);
+    }
+    const after = await f.inventory.collectLocalCredentials();
+    expect(after?.count).toBe(1);
+    expect(after?.generation).not.toBe(initial?.generation);
   });
 });

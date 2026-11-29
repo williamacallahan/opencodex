@@ -1,4 +1,4 @@
-import { publishCredentialSync } from "../local-credentials/generation";
+import { publishCredentialAsync, publishCredentialSync } from "../local-credentials/generation";
 /**
  * OAuth token store at ~/.opencodex/auth.json, keyed by provider name.
  *
@@ -32,7 +32,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir, atomicWriteFile, backupInvalidConfig, hardenConfigDir, hardenExistingSecret, withConfigMutationLockSync, loadConfig } from "../config";
-import { atomicWriteFileNoFollowUnclaimed, atomicWriteFileStreamed } from "../config/atomic-write";
+import { atomicWriteFileAsync, atomicWriteFileNoFollowUnclaimed, atomicWriteFileStreamed } from "../config/atomic-write";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
 import { recordOwnedConfigPath, registerOwnedConfigPath, type OwnedPathRegistration } from "../lib/config-ownership";
 import { statTimeMs } from "../lib/file-identity";
@@ -542,8 +542,7 @@ export function peekAuthStoreUnreadableReason(): AuthStoreUnreadableReason | nul
   catch { return raw === undefined && !existsSync(path) ? null : authStoreUnreadableReason(raw); }
 }
 
-/** Atomically write the auth store with owner-only permissions, then hand it to the opt-in decision-quota slot. */
-function persist(store: AuthStore): void {
+function preparePersistDir(): string {
   const dir = getConfigDir();
   assertNotRealHomeUnderTest(dir);
   if (!existsSync(dir)) {
@@ -552,8 +551,23 @@ function persist(store: AuthStore): void {
     try { chmodSync(dir, 0o700); } catch { /* best-effort on existing dir */ }
   }
   hardenConfigDir();
-  const path = getAuthStorePath();
+  return getAuthStorePath();
+}
+
+/** Atomically write the auth store with owner-only permissions, then hand it to the opt-in decision-quota slot. */
+function persist(store: AuthStore): void {
+  const path = preparePersistDir();
   publishCredentialSync(() => atomicWriteFileStreamed(path, fd => writeFileSync(fd, JSON.stringify(store, null, 2) + "\n")));
+  captureAuthStoreCache(path, store, false);
+  clearUnreadableAuthStoreRecord();
+  notifyAuthStoreLoaded(store);
+}
+
+/** Async off-event-loop durable write for serialized runtime OAuth rotations and mutations. */
+async function persistAsync(store: AuthStore): Promise<void> {
+  const path = preparePersistDir();
+  const payload = JSON.stringify(store, null, 2) + "\n";
+  await publishCredentialAsync(() => atomicWriteFileAsync(path, payload, undefined, undefined, { durable: true }));
   captureAuthStoreCache(path, store, false);
   clearUnreadableAuthStoreRecord();
   notifyAuthStoreLoaded(store);
@@ -1047,8 +1061,11 @@ export function mutateStore<T>(fn:(store:AuthStore)=>T|Promise<T>, retainedValue
     // Receipt-producing mutations need the revision assigned by the bookkeeping above, not the
     // provisional value visible inside their callback. Finalization cannot await or mutate disk.
     options?.finalizeResult?.(result, store);
-    const publish = () => { if (options?.withConfigLock) options.assertBeforePersist?.(); persist(store); };
-    if (options?.withConfigLock) withConfigMutationLockSync(publish); else publish();
+    if (options?.withConfigLock) {
+      withConfigMutationLockSync(() => { options.assertBeforePersist?.(); persist(store); });
+    } else {
+      await persistAsync(store);
+    }
     if (scrubbedProviders.length > 0) scrubLegacyBackup(scrubbedProviders);
     // A committed observer may establish ordering before the generic selection
     // publication, but its failure can never turn a durable write into a reported failure.

@@ -1336,3 +1336,30 @@ test("parser leaf seams preserve tool and format contracts without importing the
     expect(readFileSync(repoPath("src", "responses", leaf), "utf8")).not.toMatch(/from\s+["\x27]\.\/parser["\x27]/);
   }
 });
+
+test("parseRequest pairs tool outputs and late reasoning by latest turn and preserves loose input item fallback", () => {
+  const parsed = parseRequest({
+    model: "test-model",
+    input: [
+      { type: "function_call", call_id: "call_dup", name: "first_tool", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_dup", output: "first" },
+      { type: "message", role: "user", content: [{ type: "input_text", text: "next" }], extraKey: "stripped" },
+      { type: "function_call", call_id: "call_dup", name: "second_tool", arguments: "{}" },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "late thinking" }] },
+      { type: "function_call_output", call_id: "call_dup", output: "second" },
+      { type: "tool_search_call", arguments: { query: "docs" } },
+      { type: "message", role: "user", content: 123 },
+      { type: "custom_unrecognized_event", payload: true },
+    ],
+  });
+  const toolResults = parsed.context.messages.filter(m => m.role === "toolResult");
+  expect(toolResults).toHaveLength(2);
+  expect(toolResults[0]).toMatchObject({ toolCallId: "call_dup", toolName: "first_tool" });
+  expect(toolResults[1]).toMatchObject({ toolCallId: "call_dup", toolName: "second_tool" });
+  const assistants = parsed.context.messages.filter(m => m.role === "assistant");
+  expect(assistants[1]?.content[0]).toMatchObject({ type: "thinking", thinking: "late thinking" });
+  expect(assistants[1]?.content[1]).toMatchObject({ type: "toolCall", id: "call_dup", name: "second_tool" });
+  expect(parsed.context.messages.some(m => m.role === "assistant" && m.content.some(p => p.type === "toolCall" && p.id === "" && p.name === "tool_search"))).toBe(true);
+  expect(parsed._rawBody).toMatchObject({ model: "test-model" });
+  expect(() => parseRequest({ model: "test-model", input: [{ role: "invalid_role", content: "hi" }] })).toThrow();
+});

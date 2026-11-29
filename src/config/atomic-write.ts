@@ -13,6 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { chmod as chmodAsync, lstat as lstatAsync, open as openAsync, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { assertNotRealCodexHomeUnderTest, assertNotRealHomeUnderTest } from "../lib/test-home-guard";
@@ -300,26 +301,58 @@ function writePrivateTempFileWith(
   carryHardenAcrossContentWrite(path);
 }
 
+async function assertPrivateTempHandleAsync(path: string, handle: FileHandle): Promise<void> {
+  const [opened, linked] = await Promise.all([
+    handle.stat({ bigint: true }),
+    lstatAsync(path, { bigint: true }),
+  ]);
+  if (!opened.isFile() || !linked.isFile() || opened.dev !== linked.dev || opened.ino !== linked.ino) {
+    throw new Error("atomic temporary file identity changed before write");
+  }
+  if (process.platform !== "win32" && (opened.mode & 0o777n) !== 0o600n) {
+    throw new Error("atomic temporary file permissions are not owner-only");
+  }
+}
+
+async function syncParentDirectoryAsync(target: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let handle: FileHandle | undefined;
+  try {
+    handle = await openAsync(dirname(target), "r");
+    await handle.sync();
+  } catch {
+    /* best-effort directory sync after atomic rename */
+  } finally {
+    if (handle !== undefined) {
+      try { await handle.close(); } catch { /* already closed */ }
+    }
+  }
+}
+
 async function writePrivateTempFileAsync(
   path: string,
   content: string,
   timeoutMemoKey: string,
-  onCreated: (descriptor: number) => void,
+  onCreated: () => void,
+  durable = false,
 ): Promise<void> {
-  const descriptor = openSync(path, "wx", 0o600);
+  const handle = await openAsync(path, "wx", 0o600);
   try {
-    onCreated(descriptor);
+    onCreated();
     if (windowsHardeningApplies()) {
       await hardenSecretPathAsync(path, { required: true, timeoutMemoKey, retryTimedOutOnce: true });
     }
     if (process.platform !== "win32") {
-      fchmodSync(descriptor, 0o600);
+      await handle.chmod(0o600);
     }
-    assertPrivateTempDescriptor(path, descriptor);
-    writeFileSync(descriptor, content, { encoding: "utf-8" });
-    assertPrivateTempDescriptor(path, descriptor);
+    await assertPrivateTempHandleAsync(path, handle);
+    await handle.writeFile(content, { encoding: "utf-8" });
+    await assertPrivateTempHandleAsync(path, handle);
+    if (durable) {
+      await handle.sync();
+    }
   } finally {
-    closeSync(descriptor);
+    await handle.close();
   }
   carryHardenAcrossContentWrite(path);
 }
@@ -542,18 +575,22 @@ export async function atomicWriteFileAsync(
   content: string,
   io?: AtomicWriteAsyncIO,
   testSeam?: AtomicWriteAsyncTestSeam,
+  options: { durable?: boolean; recordOwnership?: boolean } = {},
 ): Promise<void> {
+  if (options.durable && (options.recordOwnership ?? true)) {
+    recordOwnedConfigPath(getConfigDir(), path);
+  }
   let ownsTemp = false;
   let cleanupHarden = false;
   const effective: AtomicWriteAsyncIO = io ?? {
-    write: (tempPath, value) => writePrivateTempFileAsync(tempPath, value, path, () => { ownsTemp = true; }),
+    write: (tempPath, value) => writePrivateTempFileAsync(tempPath, value, path, () => { ownsTemp = true; }, options.durable === true),
     harden: async tempPath => {
       // Same reasoning as the synchronous writer above.
       if (windowsHardeningApplies()) {
         await hardenSecretPathAsync(tempPath, { required: true, timeoutMemoKey: path, retryTimedOutOnce: !cleanupHarden });
         return;
       }
-      try { chmodSync(tempPath, 0o600); } catch { /* platform may ignore chmod */ }
+      try { await chmodAsync(tempPath, 0o600); } catch { /* platform may ignore chmod */ }
     },
     // The read-only catalog repair (#8358) is wired only into the sync writer; no async
     // caller writes the Codex catalog today. Route one through publishWithReadOnlyRepair too.
@@ -575,6 +612,9 @@ export async function atomicWriteFileAsync(
     await effective.harden(tmp);
     hardened = true;
     await effective.rename(tmp, target);
+    if (options.durable) {
+      await syncParentDirectoryAsync(target);
+    }
     forgetEphemeralSecretPath(tmp);
   } catch (cause) {
     if (!ownsTemp) throw cause;

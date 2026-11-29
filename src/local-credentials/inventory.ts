@@ -8,7 +8,7 @@ import { countLocalOAuthCredentialSlots } from "../oauth/store";
 import { inspectLocalCodexCredentialSlots } from "../codex/account-store";
 import {
   claimCredentialObservation, generationToken, observationAlive, readCredentialGeneration,
-  registerCredentialObserver, updateCredentialObservation,
+  registerCredentialObserver, updateCredentialObservation, updateCredentialObservationAsync,
 } from "./generation";
 
 /**
@@ -363,7 +363,7 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
         const watcher = watch(parent, { persistent: false }, (event, name) => {
           const action = credentialWatchEventAction(parent, entry, event, name === null ? null : String(name));
           if (action === "fail") fail();
-          else if (action === "reconcile") reconcile();
+          else if (action === "reconcile") void reconcileAsync(false);
         });
         watcher.on("error", fail);
         next.push(watcher);
@@ -385,21 +385,49 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
   };
   let retries = 0;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let asyncFlight: Promise<void> | null = null;
+  let asyncQueued = false;
+  const scheduleRetry = () => {
+    // A peer holding the config lock only delays this; the stale vector withholds attestation meanwhile.
+    if (++retries > RECONCILE_RETRIES) { fail(); return; }
+    retry ??= setTimeout(() => { retry = undefined; void reconcileAsync(false); }, RECONCILE_RETRY_MS);
+    (retry as { unref?: () => void }).unref?.();
+  };
   const reconcile = () => {
     if (failed || !owner) return;
     try { updateCredentialObservation(home, owner, observe); retries = 0; }
-    catch {
-      // A peer holding the config lock only delays this; the stale vector withholds attestation meanwhile.
-      if (++retries > RECONCILE_RETRIES) { fail(); return; }
-      retry ??= setTimeout(() => { retry = undefined; reconcile(); }, RECONCILE_RETRY_MS);
-      (retry as { unref?: () => void }).unref?.();
+    catch { scheduleRetry(); }
+  };
+  const reconcileAsync = (fromPublication = false): Promise<void> => {
+    if (failed || !owner) return Promise.resolve();
+    if (fromPublication) {
+      return (async () => {
+        if (failed || !owner) return;
+        try {
+          await updateCredentialObservationAsync(home, owner, observe, { fromPublication: true });
+          retries = 0;
+          if (retry) { clearTimeout(retry); retry = undefined; }
+        } catch { scheduleRetry(); }
+      })();
     }
+    if (asyncFlight) { asyncQueued = true; return asyncFlight; }
+    asyncFlight = (async () => {
+      do {
+        asyncQueued = false;
+        if (failed || !owner) return;
+        try {
+          await updateCredentialObservationAsync(home, owner, observe);
+          retries = 0;
+        } catch { scheduleRetry(); return; }
+      } while (asyncQueued && !failed && owner);
+    })().finally(() => { asyncFlight = null; });
+    return asyncFlight;
   };
   try {
     const claim = claimCredentialObservation(home, observe);
     owner = claim.owner;
     releaseLease = claim.close;
-    unregister = registerCredentialObserver(home, reconcile);
+    unregister = registerCredentialObserver(home, reconcile, () => reconcileAsync(true));
     return { stop: fail, reconcile };
   } catch (error) { fail(); throw error; }
 }

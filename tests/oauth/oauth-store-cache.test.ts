@@ -107,8 +107,8 @@ describe("OAuth store stat-validated read cache", () => {
     const authPath = join(home, "auth.json");
     const past = new Date(Date.now() - 5_000);
     utimesSync(authPath, past, past);
-    const write = atomicWrites.atomicWriteFileStreamed;
-    const writeSpy = spyOn(atomicWrites, "atomicWriteFileStreamed").mockImplementation((...args) => {
+    const write = atomicWrites.atomicWriteFileAsync;
+    const writeSpy = spyOn(atomicWrites, "atomicWriteFileAsync").mockImplementation(async (...args) => {
       if (args[0] === authPath) throw new Error("EACCES");
       return write(...args);
     });

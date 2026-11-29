@@ -26,7 +26,7 @@ import {
 } from "../lib/claude-request-projection";
 import { redactSecretString } from "../lib/redact";
 import { sseFieldValue } from "../lib/sse-decoder";
-import { estimateTokens } from "../lib/token-estimate";
+import { countCjk, estimateTokensFromCharacterCounts } from "../lib/token-estimate";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
 import { httpStatusFromTerminalError } from "../lib/errors";
 import { AnthropicRequestError, isRec, type Rec } from "../claude/inbound-records";
@@ -683,18 +683,41 @@ export function estimateClaudeRequestTokens(
       return block;
     }
     if (b.type === "tool_result" && Array.isArray(b.content)) {
-      return { ...b, content: (b.content as unknown[]).map(sanitizeBlock) };
+      const orig = b.content as unknown[];
+      let copy: unknown[] | null = null;
+      for (let i = 0; i < orig.length; i++) {
+        const sanitized = sanitizeBlock(orig[i]);
+        if (sanitized !== orig[i] && copy === null) copy = orig.slice(0, i);
+        if (copy !== null) copy.push(sanitized);
+      }
+      return copy !== null ? { ...b, content: copy } : block;
     }
     return block;
   };
-  const sanitizedMessages = (messages: unknown): unknown =>
-    Array.isArray(messages)
-      ? messages.map(message => {
-          if (!message || typeof message !== "object") return message;
-          const m = message as Record<string, unknown>;
-          return Array.isArray(m.content) ? { ...m, content: (m.content as unknown[]).map(sanitizeBlock) } : message;
-        })
-      : messages;
+  const sanitizedMessages = (messages: unknown): unknown => {
+    if (!Array.isArray(messages)) return messages;
+    let copy: unknown[] | null = null;
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i];
+      let nextMessage = message;
+      if (message && typeof message === "object") {
+        const m = message as Record<string, unknown>;
+        if (Array.isArray(m.content)) {
+          const origContent = m.content as unknown[];
+          let contentCopy: unknown[] | null = null;
+          for (let j = 0; j < origContent.length; j++) {
+            const sanitized = sanitizeBlock(origContent[j]);
+            if (sanitized !== origContent[j] && contentCopy === null) contentCopy = origContent.slice(0, j);
+            if (contentCopy !== null) contentCopy.push(sanitized);
+          }
+          if (contentCopy !== null) nextMessage = { ...m, content: contentCopy };
+        }
+      }
+      if (nextMessage !== message && copy === null) copy = messages.slice(0, i);
+      if (copy !== null) copy.push(nextMessage);
+    }
+    return copy ?? messages;
+  };
   const parts: string[] = [];
   if (raw.system !== undefined) parts.push(typeof raw.system === "string" ? raw.system : JSON.stringify(raw.system));
   if (raw.messages !== undefined) {
@@ -702,5 +725,15 @@ export function estimateClaudeRequestTokens(
     parts.push(JSON.stringify(sanitizedMessages(projected.messages)));
   }
   if (raw.tools !== undefined) parts.push(JSON.stringify(raw.tools));
-  return Math.max(1, estimateTokens(parts.join("\n"), modelId) + attachmentTokens);
+  if (parts.length === 0) return Math.max(1, attachmentTokens);
+  let totalChars = parts.length - 1; // Matches "\n" join separators as non-CJK chars.
+  let totalCjk = 0;
+  for (const part of parts) {
+    totalChars += part.length;
+    totalCjk += countCjk(part);
+  }
+  const textTokens = totalChars === 0
+    ? 0
+    : estimateTokensFromCharacterCounts(totalChars - totalCjk, totalCjk, modelId);
+  return Math.max(1, textTokens + attachmentTokens);
 }

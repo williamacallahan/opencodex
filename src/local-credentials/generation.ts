@@ -2,8 +2,12 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir } from "../config/paths";
-import { atomicWriteFileStreamed } from "../config/atomic-write";
-import { withCredentialPublicationFence, withCredentialPublicationFenceAsync } from "./publication-fence";
+import { atomicWriteFileAsync, atomicWriteFileStreamed } from "../config/atomic-write";
+import {
+  isCredentialPublicationFenceHeld,
+  withCredentialPublicationFence,
+  withCredentialPublicationFenceAsync,
+} from "./publication-fence";
 import { configuredOsStoreAccounts } from "./references";
 import { readBoundedRegularFileSync } from "../lib/bounded-file-read";
 import { acquireCredentialObservationLease, credentialObservationLeaseAlive, sweepDeadCredentialObservationLeases } from "./observation-lease";
@@ -37,7 +41,7 @@ function accountList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= MAX_ACCOUNTS && new Set(value).size === value.length
     && value.every(k => typeof k === "string" && k.length > 0 && k.length <= 1024);
 }
-const observers = new Map<string, () => void>();
+const observers = new Map<string, { sync: () => void; async: () => void | Promise<void> }>();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const uuid = /^[0-9a-f-]{36}$/;
 const pathFor = (home: string) => join(home, "local-credentials.json");
@@ -92,6 +96,9 @@ function loadForWrite(home: string): CredentialGeneration {
 function save(home: string, state: CredentialGeneration): void {
   atomicWriteFileStreamed(pathFor(home), fd => writeFileSync(fd, JSON.stringify(state) + "\n"));
 }
+async function saveAsync(home: string, state: CredentialGeneration): Promise<void> {
+  await atomicWriteFileAsync(pathFor(home), JSON.stringify(state) + "\n", undefined, undefined, { durable: true });
+}
 function advance(state: CredentialGeneration): void {
   if (state.sequence >= Number.MAX_SAFE_INTEGER) { state.epoch = randomUUID(); state.sequence = 0; }
   else state.sequence += 1;
@@ -123,7 +130,7 @@ export function generationToken(state: CredentialGeneration): string {
  * publication before it writes. Without metadata no observer has ever attested, so a file write
  * needs no ticket; a keychain write still creates the metadata to record its account first.
  */
-function begin(home: string, accounts: readonly string[], references: readonly string[]): Ticket | null {
+function prepareBeginTicket(home: string, accounts: readonly string[], references: readonly string[]): { ticket: Ticket; state: CredentialGeneration } | null {
   if (accounts.length === 0 && references.length === 0 && !exists(pathFor(home))) return null;
   const state = loadForWrite(home);
   if (state.pending.length >= 1024) throw new Error("Too many pending credential publications");
@@ -131,25 +138,49 @@ function begin(home: string, accounts: readonly string[], references: readonly s
   state.pending.push(ticket);
   register(state, accounts, references);
   advance(state);
-  save(home, state);
-  return ticket;
+  return { ticket, state };
+}
+function begin(home: string, accounts: readonly string[], references: readonly string[]): Ticket | null {
+  const prepared = prepareBeginTicket(home, accounts, references);
+  if (!prepared) return null;
+  save(home, prepared.state);
+  return prepared.ticket;
+}
+async function beginAsync(home: string, accounts: readonly string[], references: readonly string[]): Promise<Ticket | null> {
+  const prepared = prepareBeginTicket(home, accounts, references);
+  if (!prepared) return null;
+  await saveAsync(home, prepared.state);
+  return prepared.ticket;
+}
+
+function prepareFinishState(home: string, ticket: Ticket, removed: readonly string[]): CredentialGeneration | null {
+  const state = loadForWrite(home);
+  if (!state.pending.some(t => t.id === ticket.id && t.pid === ticket.pid)) return null;
+  state.pending = state.pending.filter(t => t.id !== ticket.id);
+  state.keyAccounts = state.keyAccounts.filter(k => !removed.includes(k));
+  state.absentAccounts = [...new Set([...state.absentAccounts, ...removed])].slice(-MAX_ACCOUNTS);
+  advance(state);
+  return state;
 }
 
 /** Inside the fence. Never throws: a ticket that cannot be closed keeps withholding attestation. */
 function finish(home: string, ticket: Ticket | null, removed: readonly string[]): void {
   if (ticket) {
     try {
-      const state = loadForWrite(home);
-      if (state.pending.some(t => t.id === ticket.id && t.pid === ticket.pid)) {
-        state.pending = state.pending.filter(t => t.id !== ticket.id);
-        state.keyAccounts = state.keyAccounts.filter(k => !removed.includes(k));
-        state.absentAccounts = [...new Set([...state.absentAccounts, ...removed])].slice(-MAX_ACCOUNTS);
-        advance(state);
-        save(home, state);
-      }
+      const state = prepareFinishState(home, ticket, removed);
+      if (state) save(home, state);
     } catch { /* the pending ticket keeps the field omitted until a runtime restart clears it */ }
   }
-  observers.get(home)?.();
+  observers.get(home)?.sync();
+}
+async function finishAsync(home: string, ticket: Ticket | null, removed: readonly string[]): Promise<void> {
+  if (ticket) {
+    try {
+      const state = prepareFinishState(home, ticket, removed);
+      if (state) await saveAsync(home, state);
+    } catch { /* the pending ticket keeps the field omitted until a runtime restart clears it */ }
+  }
+  await observers.get(home)?.async();
 }
 
 export interface CredentialPublication {
@@ -179,12 +210,20 @@ export function publishCredentialSync<T>(write: () => T, publication: Credential
     }
   });
 }
-export async function publishCredentialAsync<T>(write: () => Promise<T>): Promise<T> {
+export async function publishCredentialAsync<T>(write: () => Promise<T>, publication: CredentialPublication = {}): Promise<T> {
   const home = getConfigDir();
   return await withCredentialPublicationFenceAsync(home, async () => {
-    const ticket = begin(home, [], []);
-    try { return await write(); }
-    finally { finish(home, ticket, []); }
+    const ticket = await beginAsync(home, publication.accounts ?? [], publication.references ?? []);
+    let completed = false;
+    try {
+      const result = await write();
+      completed = true;
+      return result;
+    } finally {
+      let removed: readonly string[] = [];
+      try { removed = publication.absent?.(completed) ?? []; } catch { /* unverified stays counted */ }
+      await finishAsync(home, ticket, removed);
+    }
   });
 }
 
@@ -219,24 +258,53 @@ export function claimCredentialObservation(home: string, scan: (accounts: readon
  * but not an ancestor directory's last-write tick from ordinary child churn, which reports no
  * credential change and would re-arm the observer's own save forever.
  */
+function prepareObservationState(
+  home: string,
+  owner: string,
+  scan: ((accounts: readonly string[]) => string) | null,
+): CredentialGeneration | null {
+  const state = loadForWrite(home);
+  if (state.coverage?.owner !== owner) return null;
+  advance(state);
+  if (scan === null) state.coverage = null;
+  else {
+    try {
+      seedConfiguredAccounts(home, state);
+      state.coverage.vector = scan(state.keyAccounts);
+    }
+    catch { state.coverage.vector = ""; }
+  }
+  return state;
+}
+
 export function updateCredentialObservation(home: string, owner: string, scan: ((accounts: readonly string[]) => string) | null): void {
   withCredentialPublicationFence(home, () => {
-    const state = loadForWrite(home);
-    if (state.coverage?.owner !== owner) return;
-    advance(state);
-    if (scan === null) state.coverage = null;
-    else {
-      try {
-        seedConfiguredAccounts(home, state);
-        state.coverage.vector = scan(state.keyAccounts);
-      }
-      catch { state.coverage.vector = ""; }
-    }
-    save(home, state);
+    const state = prepareObservationState(home, owner, scan);
+    if (state) save(home, state);
   }, 0);
 }
-export function registerCredentialObserver(home: string, reconcile: () => void): () => void {
+
+export async function updateCredentialObservationAsync(
+  home: string,
+  owner: string,
+  scan: ((accounts: readonly string[]) => string) | null,
+  options: { fromPublication?: boolean } = {},
+): Promise<void> {
+  if (!options.fromPublication && isCredentialPublicationFenceHeld(home)) {
+    throw Object.assign(new Error("Credential publication in flight"), { code: "SQLITE_BUSY" });
+  }
+  await withCredentialPublicationFenceAsync(home, async () => {
+    const state = prepareObservationState(home, owner, scan);
+    if (state) await saveAsync(home, state);
+  }, 0);
+}
+
+export function registerCredentialObserver(
+  home: string,
+  reconcile: () => void,
+  reconcileAsync: () => void | Promise<void> = reconcile,
+): () => void {
   if (observers.has(home)) throw new Error("Credential observer already registered");
-  observers.set(home, reconcile);
-  return () => { if (observers.get(home) === reconcile) observers.delete(home); };
+  observers.set(home, { sync: reconcile, async: reconcileAsync });
+  return () => { if (observers.get(home)?.sync === reconcile) observers.delete(home); };
 }

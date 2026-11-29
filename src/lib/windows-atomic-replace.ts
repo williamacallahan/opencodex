@@ -18,6 +18,7 @@
  */
 
 import { renameSync } from "node:fs";
+import { rename as renameAsync } from "node:fs/promises";
 
 /**
  * Which durable publisher retried. A closed union on purpose: the value is a
@@ -162,7 +163,7 @@ export async function renameAtomicFileAsync(
   for (let attempt = 0; ; attempt += 1) {
     hooks.validateBeforeRename?.(destination);
     try {
-      renameSync(source, destination);
+      await renameAsync(source, destination);
       return;
     } catch (error) {
       const code = transientWindowsReplaceCode(process.platform, error);
