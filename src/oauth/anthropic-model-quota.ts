@@ -1,5 +1,6 @@
 /** Model-scoped passive quota evidence. Reimplemented from documented behavior, not ported code. */
 import { credentialGeneration, getAccountCredential } from "./store";
+import { fallbackCodexAccountLogLabel } from "../codex/account-label";
 import { getCachedProviderAccountQuota } from "../providers/quota/account-cache";
 import type { ProviderQuota, ProviderQuotaWindow } from "../providers/quota-types";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
@@ -52,6 +53,9 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
       if (window.scope !== "model") continue;
       const key = keyFor(id, window.label);
       if (!window.rejected) { observations.delete(key); continue; }
+      // Once per spent window: this hold moves a session's requests for that family and has no other record.
+      if (!observations.has(key)) console.warn(`[${instance}-pool] ${window.label} usage limit on ${fallbackCodexAccountLogLabel(id)};`
+        + ` requests for ${window.label} models go to another account until it resets`);
       observations.set(key, { generation: credentialGeneration(credential), seenAt: now, resetAt: window.resetAt, busy: false });
     }
   }
