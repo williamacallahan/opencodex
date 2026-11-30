@@ -9,9 +9,18 @@
  */
 import { statfsSync } from "node:fs";
 import { dirname } from "node:path";
+import { usageBindingMarkerPresent } from "../lib/config-ownership-removal";
+import { activateFencedLedgerAppends } from "../usage/ledger-append";
 import { currentUsageLogRevision, setUsageLedgerAppendHook, usageLedgerAppendFailureStats, usageLogPath } from "../usage/log";
-import { enforceUsageLedgerSizeLimit, usageLedgerLimitApplies } from "../usage/ledger-retention";
-import type { UsageLedgerDiskSample, UsageLedgerRetentionStatus } from "../usage/retention-contract";
+import {
+  cancelLedgerTrim, enforceUsageLedgerSizeLimit, runLedgerStartup, settleLedgerTrim, usageLedgerLimitApplies, type LedgerTrimTestOptions,
+} from "../usage/ledger-retention";
+import {
+  USAGE_LEDGER_STARTUP_REASONS, usageLedgerStartupReasonIsTransient, type UsageLedgerDiskSample, type UsageLedgerRetentionStatus, type UsageLedgerStartupReason,
+} from "../usage/retention-contract";
+import { onSpendLedgerOwnerReleased } from "../lib/spend-ledger-owner";
+import { hydrateLocatedRequestLogs, hydrateRequestLogsFromDisk } from "./request-log";
+import { setUsageLedgerAdmissionStatus, usageLedgerAdmissionStatus } from "../usage/ledger-admission";
 
 let configuredMaxBytes: number | undefined;
 let scheduledEnforcement: ReturnType<typeof setTimeout> | null = null;
@@ -66,6 +75,198 @@ export function setUsageLedgerRetention(maxBytes: number | undefined): void {
   }
   setUsageLedgerAppendHook(maxBytes === undefined ? null : scheduleEnforcement);
   if (maxBytes !== undefined) scheduleEnforcement();
+}
+
+interface StartupState {
+  readonly phase: "starting" | "idle" | "fenced";
+  readonly reason?: UsageLedgerStartupReason;
+}
+
+/** Undefined on a home with no binding and no applicable limit: nothing was inspected, so nothing is reported. */
+let startup: StartupState | undefined;
+/** Bumped by a stop, a timeout or a new owner, so a startup that finishes after it changes nothing. */
+let startupGeneration = 0;
+let startupTurn: ReturnType<typeof setImmediate> | null = null;
+let decisionTimer: ReturnType<typeof setTimeout> | null = null;
+let retryTimer: { readonly timer: ReturnType<typeof setTimeout>; readonly wake: () => void } | null = null;
+/** The one owner per process: servers of the same home share it, and only the last stop cancels it. */
+let holder: { readonly home: string; refs: number } | undefined;
+/** Whether this process activated the fenced appender for the home the owner serves. */
+let boundActivated = false;
+let boundWatchRegistered = false;
+let lastStopExited = true;
+/** Matches `shutdownTimeoutMs`'s default: the longest a stop waits for the startup worker before releasing its own lease reference. */
+const DEFAULT_STOP_DEADLINE_MS = 5_000;
+
+const STARTUP_TIMING = {
+  /** Delays between attempts at a transient refusal, then `steadyDelayMs`, until `retryBudgetMs` in total has passed. */
+  retryDelaysMs: [1_000, 2_000, 5_000] as readonly number[], steadyDelayMs: 10_000, retryBudgetMs: 5 * 60_000,
+  /** With no outcome after this long the ledger is fenced; the worker is left to finish or be cancelled by stop. */
+  decisionMs: 5 * 60_000,
+};
+let startupTiming = STARTUP_TIMING;
+
+/** Worker factory, deadlines and retry timing for tests that run startup against a probe-patched worker; production never sets them. */
+let startupTestOptions: LedgerTrimTestOptions | undefined;
+export function setUsageLedgerStartupTestOptions(options: LedgerTrimTestOptions | undefined, timing?: Partial<typeof STARTUP_TIMING>): void {
+  startupTestOptions = options;
+  startupTiming = { ...STARTUP_TIMING, ...timing };
+}
+
+const closedReason = (reason: string | undefined): UsageLedgerStartupReason =>
+  USAGE_LEDGER_STARTUP_REASONS.find(known => known === reason) ?? "startup-refused";
+
+function clearStartupTimers(): void {
+  if (startupTurn !== null) clearImmediate(startupTurn);
+  startupTurn = null;
+  if (decisionTimer !== null) clearTimeout(decisionTimer);
+  decisionTimer = null;
+  if (retryTimer !== null) { clearTimeout(retryTimer.timer); retryTimer.wake(); }
+  retryTimer = null;
+}
+
+function fenceUsageLedger(reason: UsageLedgerStartupReason): void {
+  clearStartupTimers();
+  startup = { phase: "fenced", reason };
+  setUsageLedgerAdmissionStatus("failed");
+  console.warn(`[usage-retention] the usage ledger was refused at startup (${reason}); usage rows are refused and no plain writer takes over`);
+}
+
+/** Resolves true after `delayMs`, false when a stop or timeout cut it short. */
+function pause(delayMs: number): Promise<boolean> {
+  return new Promise(resolve => {
+    const entry = { timer: setTimeout(() => { retryTimer = null; resolve(true); }, delayMs), wake: () => resolve(false) };
+    entry.timer.unref?.();
+    retryTimer = entry;
+  });
+}
+
+/** A late release of the lease leaves a bound home with no appender: rows are refused, never written by a plain one. */
+function watchBoundAppender(): void {
+  if (boundWatchRegistered) return;
+  boundWatchRegistered = true;
+  onSpendLedgerOwnerReleased(() => { if (boundActivated) setUsageLedgerAdmissionStatus("failed"); });
+}
+
+async function runStartup(home: string, allowBind: boolean, generation: number): Promise<void> {
+  const began = Date.now();
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const outcome = await runLedgerStartup({ home, allowBind }, startupTestOptions);
+      if (generation !== startupGeneration) return;
+      if (outcome.kind === "refused") {
+        const reason = closedReason(outcome.reason);
+        const delay = startupTiming.retryDelaysMs[attempt] ?? startupTiming.steadyDelayMs;
+        if (!usageLedgerStartupReasonIsTransient(reason) || Date.now() - began + delay > startupTiming.retryBudgetMs) return fenceUsageLedger(reason);
+        // The previous worker has exited before this point: `runLedgerStartup` returns only after it.
+        if (!(await pause(delay)) || generation !== startupGeneration) return;
+        continue;
+      }
+      if (outcome.kind === "bound") {
+        // The grant the run issued is for exactly this binding object; the appender is installed before any row is accepted.
+        activateFencedLedgerAppends(outcome.binding);
+        boundActivated = true;
+        watchBoundAppender();
+        hydrateLocatedRequestLogs(outcome.tail);
+        startup = { phase: "idle" };
+      } else {
+        hydrateRequestLogsFromDisk();
+        startup = { phase: "idle", ...(outcome.reason === undefined ? {} : { reason: closedReason(outcome.reason) }) };
+      }
+      clearStartupTimers();
+      setUsageLedgerAdmissionStatus("ready");
+      return;
+    }
+  } catch {
+    if (generation === startupGeneration) fenceUsageLedger("startup-refused");
+  }
+}
+
+/**
+ * The one startup call for the usage ledger's retention, made before any listener exists. A home with no archive binding
+ * marker and no applicable limit takes today's path unchanged: plain appender, ring hydrated from disk, nothing loaded. Any
+ * other home (a marker of any state, or a limit that would bind) holds the data plane at `pending` and is resolved, replayed
+ * and activated by the worker on a later turn; an existing binding is handled even when the limit is unset. A second start
+ * for a home already started joins the existing state and changes nothing.
+ */
+export function startUsageLedgerRetention(home: string, maxBytes: number | undefined): void {
+  if (holder?.home === home) { holder.refs += 1; return; }
+  // Another home cannot reach here while the lease is held (its acquisition is refused first); a fresh owner replaces a stale one.
+  holder = { home, refs: 1 };
+  clearStartupTimers();
+  lastStopExited = true;
+  boundActivated = false;
+  setUsageLedgerRetention(maxBytes);
+  const allowBind = usageLedgerLimitApplies(maxBytes);
+  startup = undefined;
+  const generation = ++startupGeneration;
+  if (!allowBind && !usageBindingMarkerPresent(home)) {
+    setUsageLedgerAdmissionStatus("ready");
+    hydrateRequestLogsFromDisk();
+    return;
+  }
+  setUsageLedgerAdmissionStatus("pending");
+  startup = { phase: "starting" };
+  decisionTimer = setTimeout(() => {
+    decisionTimer = null;
+    if (generation !== startupGeneration) return;
+    startupGeneration += 1;
+    fenceUsageLedger("startup-timeout");
+  }, startupTiming.decisionMs);
+  decisionTimer.unref?.();
+  startupTurn = setImmediate(() => {
+    startupTurn = null;
+    void runStartup(home, allowBind, generation);
+  });
+}
+
+/** Whether the last stop saw the retention worker exit within its bound; a restart that cannot say so hands the lease over through the parent's exit. */
+export function usageLedgerStopWasClean(): boolean {
+  return lastStopExited;
+}
+
+/**
+ * Release this server's hold on the retention owner. The last hold for the home stops scheduling, cancels the worker, and waits
+ * for it to exit, so the lease the caller releases next cannot be the last reference while a worker still mutates. The wait is
+ * bounded by `deadlineMs` (the shutdown deadline): past it the worker's own lease reference keeps the home owned until it exits,
+ * and the result is false. Admission is left as it is until the caller has stopped its listeners.
+ */
+export async function stopUsageLedgerRetention(deadlineMs: number = DEFAULT_STOP_DEADLINE_MS): Promise<boolean> {
+  if (holder && --holder.refs > 0) return true;
+  holder = undefined;
+  startupGeneration += 1;
+  clearStartupTimers();
+  if (scheduledEnforcement !== null) clearTimeout(scheduledEnforcement);
+  scheduledEnforcement = null;
+  setUsageLedgerAppendHook(null);
+  cancelLedgerTrim();
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
+    settleLedgerTrim().then(() => true),
+    new Promise<boolean>(resolve => { deadline = setTimeout(() => resolve(false), Math.max(0, deadlineMs)); }),
+  ]);
+  clearTimeout(deadline);
+  lastStopExited = settled;
+  if (!settled) console.warn(`[usage-retention] the retention worker had not exited ${deadlineMs} ms after stop; its lease reference keeps the home owned until it does`);
+  return settled;
+}
+
+const READER_PATHS: readonly { readonly path: string; readonly children: boolean }[] = [
+  { path: "/api/usage", children: true },
+  { path: "/api/request-history", children: true },
+  { path: "/api/logs", children: false },
+  { path: "/api/debug/usage-logs", children: false },
+];
+
+/**
+ * The management readers of the ledger and of the Logs ring seeded from it answer 503 until startup has proved the ledger,
+ * so no figure is served from a ledger that is still being resolved or that was refused. `starting` asks for a retry.
+ */
+export function usageLedgerReaderRefusal(method: string, pathname: string): { readonly error: "usage_ledger_starting" | "usage_ledger_unavailable" } | null {
+  const status = usageLedgerAdmissionStatus();
+  if (status === "ready" || (method !== "GET" && method !== "HEAD")) return null;
+  if (!READER_PATHS.some(entry => pathname === entry.path || (entry.children && pathname.startsWith(`${entry.path}/`)))) return null;
+  return { error: status === "pending" ? "usage_ledger_starting" : "usage_ledger_unavailable" };
 }
 
 /** The first minute after listen belongs to startup work and the first requests, not a segment scan. */
@@ -160,6 +361,7 @@ export function usageLedgerRetentionStatus(maxBytes: number | undefined = config
     ...(maxBytes !== undefined ? { maxBytes } : {}),
     currentBytes,
     ...(usageLedgerLimitApplies(maxBytes) && currentBytes > maxBytes ? { enforcement: "suspended" as const } : {}),
+    ...(startup ? { phase: startup.phase, ...(startup.reason === undefined ? {} : { reason: startup.reason }) } : {}),
     disk: sampleLiveLedgerDisk(),
     appendFailures: usageLedgerAppendFailureStats(),
   };

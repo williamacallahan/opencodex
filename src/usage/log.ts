@@ -13,6 +13,7 @@ import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics } from "../server/request-log-terminal-status";
 import { recordUsageLedgerAppendFailure } from "./ledger-append-accounting";
 import { appendFencedLedgerRow, fencedLedgerAppendsActive, type LandedUsageRow } from "./ledger-append";
+import { usageLedgerAdmissionStatus } from "./ledger-admission";
 import { currentLedgerPublication, type LedgerPublication } from "./ledger-publication";
 import { readLocatedUsageTail } from "./usage-tail";
 import { usageDisplayTotalTokens } from "./totals";
@@ -1222,6 +1223,12 @@ export function appendUsageEntry(entry: PersistedUsageEntry, onLanded?: (row: La
   if (fencedLedgerAppendsActive()) {
     appendFencedLedgerRow(line, onLanded ? row => { try { onLanded(row); } finally { afterUsageLedgerAppend?.(); } } : () => afterUsageLedgerAppend?.());
     return;
+  }
+  if (usageLedgerAdmissionStatus() !== "ready") {
+    // Startup has not proved this ledger (or refused it): a plain append here could land inside the journal replay or on a ledger the binding does not own.
+    const error = Object.assign(new Error("the usage ledger is not ready for appends"), { code: "ELEDGER_NOT_READY" });
+    recordUsageLedgerAppendFailure(error, Date.now());
+    throw error;
   }
   const path = usageLogPath();
   const now = Date.now();

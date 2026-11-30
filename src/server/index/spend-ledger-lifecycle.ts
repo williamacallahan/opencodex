@@ -9,6 +9,7 @@ import {
   waitForSharedSpendReporterDrain,
 } from "../../lib/spend-reservation-ledger";
 import { warnIfSyncedStateDirectory } from "../../lib/synced-state-location";
+import { startUsageLedgerRetention, stopUsageLedgerRetention } from "../usage-ledger-retention";
 
 const failedStartRollbacks = new WeakMap<object, Promise<void>>();
 
@@ -31,6 +32,10 @@ export interface SpendLedgerServerLifecycle {
   track<T extends { stop(closeActiveConnections?: boolean): void | Promise<void> }>(server: T): T;
   release(): void;
   releaseAfterFailedStart(): Promise<void>;
+  /** This server's hold on the usage ledger's retention owner; released once, by `stopRetention` or a failed start. */
+  startRetention(home: string, maxBytes: number | undefined): void;
+  /** Resolves false when the worker had not exited within `deadlineMs`. */
+  stopRetention(deadlineMs: number): Promise<boolean>;
 }
 
 /** Acquire before config loading so every later startup failure has one rollback owner. */
@@ -45,6 +50,13 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
   // compile while statically erasing the promise it needs to await.
   const failedStartStops: Array<() => void | Promise<void>> = [];
   let released = false;
+  let retentionStop: Promise<boolean> | undefined;
+  let retentionHeld = false;
+  const stopRetention = (deadlineMs: number): Promise<boolean> => {
+    if (!retentionHeld) return retentionStop ?? Promise.resolve(true);
+    retentionHeld = false;
+    return retentionStop = stopUsageLedgerRetention(deadlineMs);
+  };
   const release = (): void => {
     if (released) return;
     released = true;
@@ -66,6 +78,11 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
       return server;
     },
     release,
+    startRetention(home, maxBytes): void {
+      startUsageLedgerRetention(home, maxBytes);
+      retentionHeld = true;
+    },
+    stopRetention,
     releaseAfterFailedStart(): Promise<void> {
       // Every listener that came up is stopped, newest first, and the lease is held until those
       // stops have actually SETTLED. Bun's Server.stop(true) returns a promise that resolves
@@ -78,6 +95,8 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
       // remains synchronous. Rollback failures are reported beside the startup error by the
       // outer ownership transaction, without claiming the listener is gone.
       const settling: Promise<unknown>[] = [];
+      // The retention worker holds its own lease reference, so a start that failed after startup began must see it exit first.
+      if (retentionHeld) settling.push(stopRetention(5_000));
       const failures: unknown[] = [];
       for (const stop of failedStartStops.splice(0).reverse()) {
         try {

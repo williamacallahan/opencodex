@@ -119,7 +119,7 @@ import {
   type RequestLogContext,
   type RequestLogEntry,
 } from "./request-log";
-import { setUsageLedgerRetention } from "./usage-ledger-retention";
+import { usageLedgerAdmissionStatus } from "../usage/ledger-admission";
 export {
   addFinalRequestLog,
   filterRequestLogs, queryRequestLogs,
@@ -301,9 +301,6 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   // purpose: a lazy "arm on first save" loses exactly the hand edit made before that
   // first save, which is the case the guard exists for.
   armClaudeCodeBaseline(config);
-  // usage.jsonl already persists every request; rehydrate the in-memory Logs ring so
-  // /api/logs (and the GUI) survive `ocx stop` / `ocx start` process restarts.
-  hydrateRequestLogsFromDisk();
   registerDefaultAppOwnedMemoryStores();
   registerDefaultAppOwnedObservedBuffers();
   registerAppOwnedMemorySweepFallback();
@@ -313,7 +310,9 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   spendLedgerLifecycle.configure(config.spend, config.spendPoolAliases, Object.keys(config.providers));
   // After ownership: a second server on the same home is refused above, so the process running
   // this line is the only one appending to usage.jsonl and the only one that may compact it.
-  setUsageLedgerRetention(config.usageLedgerMaxBytes);
+  // Also rehydrates the in-memory Logs ring from disk (immediately, or once a bound ledger is proved),
+  // so /api/logs survives `ocx stop` / `ocx start`.
+  spendLedgerLifecycle.startRetention(startupConfigDir, config.usageLedgerMaxBytes);
   registerCodexCooldownRecoveryProbeWorker(config);
   // Issue #42 Phase 3: opt-in archived auto-cleanup (default OFF). Unref'd hourly
   // tick for daily/weekly; startup evaluation is fire-and-forget after listen.
@@ -480,6 +479,13 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   // Drain and busy run BEFORE auth/origin checks: use the receiving listener's policy
   // (#1102), because shared public `config` could echo a rebinding origin on loopback.
   function drainingResponse(req: Request, policy: RequestPolicyView): Response {
+    if (!isDraining()) {
+      // Refused only because the usage ledger is unproved: not a restart, so no restart code, wording or replay marker.
+      const starting = usageLedgerAdmissionStatus() === "pending";
+      return withCors(new Response(JSON.stringify({
+        error: { type: "server_error", code: "usage_ledger_not_ready", message: starting ? "The usage ledger is starting; retry this request." : "The usage ledger is unavailable." },
+      }), { status: 503, headers: { "Content-Type": "application/json", ...(starting ? { "Retry-After": "1" } : {}) } }), req, policy);
+    }
     return withCors(new Response(JSON.stringify({
       error: { type: "server_error", code: "server_restarting", message: "OpenCodex is restarting; retry this request." },
     }), {
@@ -740,6 +746,8 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   Object.defineProperty(server, "stop", {
     configurable: true,
     value: async (closeActiveConnections?: boolean): Promise<void> => {
+      // Scheduling stops and the worker is cancelled now; the wait for its exit joins the listener shutdown below.
+      const usageRetentionStopped = spendLedgerLifecycle.stopRetention(config.shutdownTimeoutMs ?? 5000);
       backgroundLifecycle?.revokeClientFanout();
       remoteWorkspaceStopping = true;
       liveCallBindings.clear();
@@ -774,6 +782,7 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
         ],
         async listenersStopped => {
           try {
+            await usageRetentionStopped;
             await backgroundLifecycle.release();
             await releaseNativeMainStartupLifecycle(server);
           } finally {

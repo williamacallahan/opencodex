@@ -26,6 +26,7 @@ import {
 import type { CodexAccountSelectionAdmission } from "../codex/auth-context";
 import { releaseNativeMainStartupLifecycle } from "../codex/native-profile-startup";
 import { ServerShutdownError } from "../lib/abort";
+import { usageLedgerAdmissionStatus } from "../usage/ledger-admission";
 
 // ---------------------------------------------------------------------------
 // Active turn tracking + graceful shutdown drain
@@ -175,7 +176,15 @@ export function resetLifecycleDrainStateForTests(): void {
   serverStartupReleaseFlights = new WeakMap<ReturnType<typeof Bun.serve>, Promise<void>>();
   releaseServerStartupLifecycleImpl = releaseNativeMainStartupLifecycle;
 }
+/** What `/readyz` reports before the startup sync's own verdict: `pending` while draining or while the ledger starts, `failed` once the ledger was refused. */
+export function inferenceGateStatus(): "ready" | "pending" | "failed" { return isDraining() ? "pending" : usageLedgerAdmissionStatus(); }
+
+/** Admission of an inference turn: refused while the usage ledger is unproved as well as while draining. */
 export function tryAdmitTurn(sessionLaneId?: string, clientSignal?: AbortSignal, cancellationContext?: { cancellationReason?: unknown }): ActiveTurnLease | null {
+  return inferenceRefused() ? null : admitTurnLease(sessionLaneId, clientSignal, cancellationContext);
+}
+
+function admitTurnLease(sessionLaneId?: string, clientSignal?: AbortSignal, cancellationContext?: { cancellationReason?: unknown }): ActiveTurnLease | null {
   if (isDraining()) return null;
   let opaqueSessionLaneId = sessionLaneId
     ? createHash("sha256").update(sessionLaneId).digest("hex").slice(0, SESSION_LANE_ID_BYTES)
@@ -346,7 +355,8 @@ export function tryClaimNativeMainProfileForTurn(lease?: AdmissionLease): boolea
 
 /** Acquire standalone native-main ownership for management/background work. */
 export function tryAcquireNativeMainProfileClaim(): AdmissionLease | null {
-  const turn = tryAdmitTurn();
+  // Not an inference turn: it appends no usage row, so the ledger's state is not its business.
+  const turn = admitTurnLease();
   if (!turn) return null;
   if (tryClaimNativeMainProfileForTurn(turn)) return turn;
   turn.release();
@@ -368,6 +378,8 @@ export function unregisterTurn(ac: AbortController): void {
 /** Marks a 503 sent before the request was read, which a holding gate may safely replay. */
 export const RESTARTING_HEADER = "X-OpenCodex-Restarting";
 export function isDraining(): boolean { return shutdownDraining || temporaryDrainOwners.size > 0; }
+/** A real drain, or a usage ledger that is not proved fit to take rows: the question every inference dispatch asks, as opposed to work that never appends a usage row. */
+export function inferenceRefused(): boolean { return isDraining() || usageLedgerAdmissionStatus() !== "ready"; }
 export function getActiveTurnCount(): number { return turnGate.metrics().active; }
 export interface SessionLaneMetrics {
   active: number;

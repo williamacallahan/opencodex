@@ -85,7 +85,8 @@ export async function startupCommand(request: Extract<RetentionRequest, { type: 
   }
   if (state.state !== "bound") return refused("binding-invalid");
   const resolution = await resolvePendingTrim(state, lease);
-  if (resolution.kind === "refused") return refused(resolution.refusal);
+  // The resolver's transaction found another connection on the catalog: the same passing condition as a busy open, so startup retries it.
+  if (resolution.kind === "refused") return refused(resolution.refusal === "busy" ? "catalog-busy" : resolution.refusal);
   if (resolution.kind === "cutover-uncertain") return refused("cutover-uncertain");
   if (resolution.kind === "aborted" && resolution.defect) return refused("cleanup-failed");
   try {

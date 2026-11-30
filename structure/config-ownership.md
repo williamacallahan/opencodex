@@ -110,23 +110,19 @@ before the tombstone can still create its file afterwards; see the last item bel
 
 ## Usage history survives uninstall
 
-When the home holds `usage-store.json` (an `lstat` of that literal name; a corrupt, linked or unreadable
-marker counts), the remover skips the usage-history set before it opens, lists, follows or unlinks anything:
+On every home, bound or not, the remover skips the usage-history set before it opens, lists, follows or unlinks anything:
 `isUsageHistoryPath` in `src/lib/config-ownership-removal.ts` matches `usage.jsonl`, `usage-archive` (with
 every descendant) and any top-level name starting `usage.jsonl.`, `usage-replay` or `usage-store`. The
 prefixes reserve the replay and trim-artifact names before they exist. The run removes the other owned state,
 deletes the metadata, and ends `partial` with the preserved entries as residual paths; a repeat run on a home
-holding only those entries returns the same partial result. A home without the marker is removed as before. The elevated-run walk prunes those names at the root
+holding only those entries returns the same partial result. The elevated-run walk prunes those names at the root
 without listing or stat-ing them, and refuses a non-history link that resolves into them. A repeat run with
-no metadata left reports the same partial result when the marker (matched case-insensitively, as the first run's
-`lstat` is) and at least one other history entry are present and every other entry is the config mutation lock
-database, its sidecars or a leftover `.opencodex-uninstall.lock` file (`historyOnlyListing` in
+no metadata left reports the same partial result when at least one history entry is present and every other entry is
+the config mutation lock database, its sidecars or a leftover `.opencodex-uninstall.lock` file (`historyOnlyListing` in
 `src/lib/config-ownership.ts`). That branch deletes nothing: a file name is not authority to unlink a lock
-database another process may hold; otherwise the home stays refused. While the elevated-run walk resolves a link
-on a marked home, a path component that is a root-level history entry ends the walk before it is read, and the
-link is refused like one that leaves the root.
-Known gap: nothing serializes marker publication against a running uninstall; the change that makes
-preservation unconditional closes it.
+database another process may hold; otherwise the home stays refused. While the elevated-run walk resolves a link,
+a path component that is a root-level history entry ends the walk before it is read, and the link is refused like
+one that leaves the root.
 Details of the history itself: [Usage Archive](usage-archive.md).
 
 ## Removal stays inside the root
