@@ -189,6 +189,46 @@ test("a store:false orphan result with no handle or owner is terminal, and the c
   expect(log.attempts?.filter(attempt => attempt.sendCount).map(attempt => attempt.wireModel)).toEqual(["gpt-reserve"]);
 });
 
+const shell = { type: "local_shell_call", call_id: "call_shell", action: { type: "exec", command: ["ls"] }, status: "completed" };
+const shellResult = { type: "function_call_output", call_id: "call_shell", output: "found shell" };
+const secondResult = { ...output("native"), output: "found native later" };
+test.each([
+  ["a local shell call answered by function_call_output", [question, reasoning("native"), shell, shellResult], [shell, shellResult]],
+  ["two results for one call, the second after another complete pair",
+    [question, reasoning("native"), call("native"), output("native"), call("other"), output("other"), secondResult],
+    [call("native"), output("native"), call("other"), output("other"), secondResult]],
+] as const)("a handle-less store:false transcript with %s starts on Reserve", async (_, input, pairs) => {
+  expect((await post([question])).text).toContain(reasoning("native").encrypted_content);
+  clearThreadAccountMap();
+  nativeReply = () => completed("lenient", []);
+  const log: RequestLogContext = { provider: "", model: "" };
+  const result = await post([...input], log);
+  expect(result.status).toBe(200);
+  expect(result.text).toContain("resp_lenient");
+  expect(log.attempts?.filter(attempt => attempt.sendCount).map(attempt => attempt.wireModel)).toEqual(["gpt-reserve"]);
+  expect(nativeBody?.input.filter(entry => entry.call_id)).toEqual(pairs);
+});
+
+test.each([
+  ["an orphan computer result", { type: "computer_call_output", call_id: "call_pc", output: { type: "computer_screenshot" } }],
+  ["an orphan approval response", { type: "mcp_approval_response", approval_request_id: "mcpr_gone", approve: true }],
+  ["a result without output", { type: "function_call_output", call_id: "call_native" }],
+] as const)("a handle-less store:false transcript with %s stays bound to its missing owner", async (_, extra) => {
+  const input = [question, reasoning("native"), call("native"), ...(extra.type === "function_call_output" ? [extra] : [output("native"), extra])];
+  const result = await post(input);
+  expect(result.status).toBe(409);
+  expect(nativeRequest).toBeUndefined();
+  expect(relayInput).toEqual([]);
+});
+
+test("a handle-less store:false call with no result stays bound to its missing owner", async () => {
+  const result = await post([question, reasoning("native"), call("native")]);
+  expect(result.status).toBe(409);
+  expect(result.headers.get("x-should-retry")).toBe("false");
+  expect(nativeRequest).toBeUndefined();
+  expect(relayInput).toEqual([]);
+});
+
 test("a live but unavailable owner refused with no send retries the only seat once as Reserve", async () => {
   const oneSeat: OcxConfig = { ...config, combos: { luna: { strategy: "failover", targets: [native] } } };
   expect((await post([question], undefined, {}, {}, oneSeat)).status).toBe(200);
@@ -235,6 +275,7 @@ test.each([
   ["stored turn", nativeHistory, { store: true }],
   ["unresolved response id", nativeHistory, { previous_response_id: "resp_missing" }],
   ["item reference", [...nativeHistory, { type: "item_reference", id: "msg_missing" }], {}],
+  ["two results for one call", [...nativeHistory, secondResult], {}],
   ["orphan result", [question, output("native")], {}],
   ["pending tool call", [question, call("native")], {}],
   ["missing tool arguments", [question, { ...call("native"), arguments: undefined }, output("native")], {}],

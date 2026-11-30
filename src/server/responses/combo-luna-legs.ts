@@ -98,21 +98,34 @@ export function prepareLunaReplay(body: unknown, expanded: boolean, headers: Hea
     ? { kind: "portable", body: scrubbed, ownerBody: full } : { kind: "bound", reason: "encrypted-reasoning" };
 }
 
-/** Every tool call has exactly one result of its own type, and no result lacks an earlier call. */
+/**
+ * Every result answers an earlier call and every call has at least one result. Codex sends shell results as
+ * `function_call_output` and code mode yields several results for one call, so more than one result is complete.
+ */
 export function hasCompleteToolPairs(input: unknown[]): boolean {
-  const calls = new Map<string, string>();
+  const open = new Map<string, boolean>();
+  const approvals = new Set<string>();
+  let computerCalls = 0;
+  const answers: Record<string, string[]> = {
+    function_call_output: ["function_call", "local_shell_call"], custom_tool_call_output: ["custom_tool_call"],
+  };
   for (const item of input) {
     if (!isPlainObject(item)) continue;
-    if (item.type === "function_call" || item.type === "custom_tool_call") {
-      if (typeof item.call_id !== "string" || !item.call_id.trim() || calls.has(item.call_id) || typeof item.name !== "string"
-        || !item.name.trim() || typeof (item.type === "function_call" ? item.arguments : item.input) !== "string") return false;
-      calls.set(item.call_id, `${item.type}_output`);
+    if (item.type === "function_call" || item.type === "custom_tool_call" || item.type === "local_shell_call") {
+      // Codex expects a result only for a shell call that carries a call id.
+      if (item.type === "local_shell_call" && item.call_id == null) continue;
+      if (typeof item.call_id !== "string" || !item.call_id.trim()) return false;
+      open.set(`${item.type}:${item.call_id}`, false);
     } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
-      if (typeof item.call_id !== "string" || calls.get(item.call_id) !== item.type) return false;
-      calls.set(item.call_id, "completed");
-    }
+      const key = typeof item.call_id === "string" ? answers[item.type]!.find(type => open.has(`${type}:${item.call_id}`)) : undefined;
+      if (!key || item.output == null) return false;
+      open.set(`${key}:${item.call_id}`, true);
+    } else if (item.type === "computer_call") computerCalls += 1;
+    else if (item.type === "computer_call_output") { if (computerCalls === 0) return false; }
+    else if (item.type === "mcp_approval_request") { if (typeof item.id === "string") approvals.add(item.id); }
+    else if (item.type === "mcp_approval_response" && !approvals.has(String(item.approval_request_id))) return false;
   }
-  return [...calls.values()].every(state => state === "completed");
+  return [...open.values()].every(Boolean);
 }
 
 export function portSpentLunaReasoning(body: unknown, expanded: boolean, headers: Headers): unknown | undefined {
@@ -145,13 +158,18 @@ export function portUnavailableLunaTurn(body: unknown, headers: Headers): unknow
     && ((part.type === "input_text" || part.type === "output_text") && typeof part.text === "string"
       || part.type === "refusal" && typeof part.refusal === "string"
       || part.type === "input_image" && typeof part.image_url === "string" && part.image_url.startsWith("data:image/")));
-  if (!hasCompleteToolPairs(body.input)) return;
+  const calls = new Map<string, string>();
   let hasUserInput = false;
   for (const item of body.input) {
     if (!isPlainObject(item)) return;
-    if (item.type === "function_call" || item.type === "custom_tool_call") continue;
-    if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
-      if (typeof item.output !== "string" && !inlineParts(item.output)) return;
+    if (item.type === "function_call" || item.type === "custom_tool_call") {
+      if (typeof item.call_id !== "string" || !item.call_id.trim() || calls.has(item.call_id) || typeof item.name !== "string"
+        || !item.name.trim() || typeof (item.type === "function_call" ? item.arguments : item.input) !== "string") return;
+      calls.set(item.call_id, `${item.type}_output`);
+    } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+      if (typeof item.call_id !== "string" || calls.get(item.call_id) !== item.type
+        || (typeof item.output !== "string" && !inlineParts(item.output))) return;
+      calls.set(item.call_id, "completed");
     } else if (item.type === undefined || item.type === "message") {
       if (typeof item.content !== "string" && !inlineParts(item.content)) return;
       if (item.role === "user" && (typeof item.content === "string" ? item.content.trim()
@@ -159,7 +177,7 @@ export function portUnavailableLunaTurn(body: unknown, headers: Headers): unknow
           && typeof part.text === "string" && part.text.trim()))) hasUserInput = true;
     } else if (item.type !== "reasoning") return;
   }
-  if (!hasUserInput) return;
+  if (!hasUserInput || [...calls.values()].some(state => state !== "completed")) return;
   const clientMetadata = isPlainObject(body.client_metadata) ? { ...body.client_metadata } : undefined;
   if (clientMetadata) delete clientMetadata[CODEX_TURN_STATE_HEADER];
   const freshHeaders = new Headers(headers);
