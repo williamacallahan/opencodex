@@ -1179,21 +1179,24 @@ export async function collectAnthropicMessage(
   const content: Rec[] = [];
   let openBlock: Rec | null = null;
   type Field = "text" | "thinking" | "toolJson";
-  type Parts = { chunks: string[]; joinedBytes: number; savings: number };
+  type Parts = { chunks: string[]; joinedBytes: number; savings: number; charged: number };
   let fields: Partial<Record<Field, Parts>> = {};
   let stopReason: string | null = "end_turn";
   let usage: Rec = anthropicUsage(undefined);
   let error: Rec | null = null;
+  // What this collector still holds in the budget for blocks it has closed, so an early failure can hand it back.
+  let closedBlockBytes = 0;
   const append = (field: Field, delta: string) => {
     let parts = fields[field];
     if (!parts) {
       const initial = field !== "toolJson" && openBlock?.[field];
       const seed = typeof initial === "string" ? initial : "";
-      fields[field] = parts = { chunks: seed ? [seed] : [], joinedBytes: Buffer.byteLength(seed), savings: 0 };
+      fields[field] = parts = { chunks: seed ? [seed] : [], joinedBytes: Buffer.byteLength(seed), savings: 0, charged: 0 };
     }
     if (!delta) return;
     const bytes = Buffer.byteLength(delta);
     translatorBudget.chargeRetained(bytes, collector);
+    parts.charged += bytes;
     const last = parts.chunks.at(-1);
     const savings = boundarySavings(last?.charCodeAt(last.length - 1), delta);
     parts.savings += savings;
@@ -1210,6 +1213,7 @@ export async function collectAnthropicMessage(
       // refund its share of the new copy along with the separately encoded delta parts.
       overlap.commitRetained();
       translatorBudget.releaseRetained(parts.joinedBytes + parts.savings, collector);
+      parts.charged = 0;
       return joined;
     } finally { overlap.release(); }
   };
@@ -1221,7 +1225,9 @@ export async function collectAnthropicMessage(
     if (openBlock.type === "tool_use" || openBlock.type === "server_tool_use") {
       try { openBlock.input = toolJson.length > 0 ? JSON.parse(toolJson) : {}; } catch { openBlock.input = {}; }
     }
-    translatorBudget.chargeRetained(Buffer.byteLength(JSON.stringify(openBlock)), { kind: "retained_collectors" });
+    const blockBytes = Buffer.byteLength(JSON.stringify(openBlock));
+    translatorBudget.chargeRetained(blockBytes, collector);
+    closedBlockBytes += blockBytes;
     content.push(openBlock);
     openBlock = null;
     fields = {};
@@ -1283,6 +1289,8 @@ export async function collectAnthropicMessage(
     if (isRec(data)) handle(name || (typeof data.type === "string" ? data.type : ""), data);
   });
   const reader = stream.getReader(), decoder = new TextDecoder();
+  let failed = false;
+  let failure: unknown;
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -1290,7 +1298,21 @@ export async function collectAnthropicMessage(
       frames.push(decoder.decode(value, { stream: true }));
     }
     frames.finish();
-  } finally { frames.clear(); reader.releaseLock(); }
+  } catch (cause) {
+    failed = true;
+    failure = cause;
+    throw cause;
+  } finally {
+    frames.clear();
+    if (failed) {
+      // The caller is already answering with this failure; a producer left paused behind backpressure
+      // would never learn that nobody is reading. Not awaited: a tee'd source can hold cancel open.
+      void reader.cancel(failure).catch(() => undefined);
+      for (const parts of Object.values(fields)) translatorBudget.releaseRetained(parts.charged, collector);
+      translatorBudget.releaseRetained(closedBlockBytes, collector);
+    }
+    reader.releaseLock();
+  }
   // Error is authoritative. In particular, do not allocate another copy of an
   // unfinished thinking block after the translator reported closure overflow.
   if (error) return error;
