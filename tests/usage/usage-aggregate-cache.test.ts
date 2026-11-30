@@ -228,7 +228,7 @@ describe("retained usage aggregate cache", () => {
     const path = join(testDir, "usage.jsonl");
     writeFileSync(path, line("a"));
     // A directory where the index file belongs makes the index unusable, so the filter streams.
-    mkdirSync(join(testDir, "usage-filter-index.sqlite"));
+    mkdirSync(usageFilterIndexPath(testDir));
     const filter = { provider: "openai" };
     const scans = spyOn(usageLedgerScannerModule, "scanUsageLedgerCooperatively");
     try {
@@ -272,7 +272,7 @@ describe("retained usage aggregate cache", () => {
   test("an append observed on a streaming answer leaves it dated until a new build publishes", async () => {
     const path = join(testDir, "usage.jsonl");
     writeFileSync(path, line("a"));
-    mkdirSync(join(testDir, "usage-filter-index.sqlite"));
+    mkdirSync(usageFilterIndexPath(testDir));
     const filter = { provider: "openai" };
     await expect(getFilteredUsageAggregate(filter, undefined, "background")).rejects.toBeInstanceOf(UsageColdReadPendingError);
     await settleUsageColdRebuildForTests();
@@ -324,7 +324,7 @@ describe("retained usage aggregate cache", () => {
     const indexDb = () => new Database(usageFilterIndexPath(testDir), { readonly: true });
     const rowsOf = (generation: string) => {
       const db = indexDb();
-      try { return (db.query("SELECT COUNT(*) AS n FROM usage_rows WHERE generation = ?").get(generation) as { n: number }).n; }
+      try { return (db.query("SELECT COUNT(*) AS n FROM usage_rows r JOIN usage_filter_index_generations g USING (generation_id) WHERE g.generation = ?").get(generation) as { n: number }).n; }
       finally { db.close(); }
     };
     const published = () => {

@@ -590,6 +590,8 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/client.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/usage/cost.ts` | [`pricing.md`](pricing.md) |
 | `src/usage/error-detail.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
+| `src/usage/filter-index-reader.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
+| `src/usage/filter-index-schema.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/usage/ledger-retention.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-scanner.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/source-filter.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |

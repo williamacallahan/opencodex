@@ -1,4 +1,4 @@
-import type { UsageFilterIndexQuery, UsageFilterIndexSnapshot } from "./filter-index";
+import type { UsageFilterIndexQuery } from "./filter-index";
 import { LINKED_CLIENT_FOLDED_CLIENTS, USAGE_CODEX_CLIENT_LABELS } from "./source-filter";
 
 interface CandidateBranch {
@@ -12,7 +12,7 @@ interface CandidateBranch {
  * Plan independent candidate selects. Paged statements append a keyset cursor and ordered row
  * limit; the caller binds those after each branch's filter values.
  *
- * Every branch is served by an index whose key order is `(generation, <equality prefix>,
+ * Every branch is served by an index whose key order is `(generation_id, <equality prefix>,
  * byte_offset, ...)`, so `ORDER BY byteOffset` walks the index and the `LIMIT` stops the scan.
  * That is the whole point of the split: a compound `UNION` cannot keep that order, because
  * SQLite sorts each compound operand, so the previous single-statement pager re-materialized and
@@ -21,7 +21,7 @@ interface CandidateBranch {
  */
 export function usageCandidateStatements(
   query: UsageFilterIndexQuery,
-  snapshot: Pick<UsageFilterIndexSnapshot, "generation" | "indexedOffset">,
+  snapshot: { generationId: number; indexedOffset: number },
   paged: boolean,
 ): CandidateBranch[] {
   const pageOrder = paged ? " ORDER BY byteOffset LIMIT ?" : "";
@@ -114,8 +114,8 @@ export function usageCandidateStatements(
       const clauses = [...rowClauses, ...alternative.clauses];
       return {
         label: `row[${ordinal}]${index ? ` ${index}` : " primary key"}`,
-        sql: `SELECT r.byte_offset AS byteOffset FROM usage_rows r${index ? ` INDEXED BY ${index}` : ""} WHERE r.generation = ? AND ${clauses.join(" AND ")}${cursor}${pageOrder}`,
-        values: [snapshot.generation, ...rowValues, ...alternative.values],
+        sql: `SELECT r.byte_offset AS byteOffset FROM usage_rows r${index ? ` INDEXED BY ${index}` : ""} WHERE r.generation_id = ? AND ${clauses.join(" AND ")}${cursor}${pageOrder}`,
+        values: [snapshot.generationId, ...rowValues, ...alternative.values],
       };
     });
   }
@@ -134,9 +134,9 @@ export function usageCandidateStatements(
   return [
     {
       label: `attribution ${attrIndex}`,
-      sql: `SELECT DISTINCT a.byte_offset AS byteOffset FROM usage_attributions a INDEXED BY ${attrIndex} WHERE a.generation = ? AND ${attrClauses.join(" AND ")} AND a.byte_offset < ? AND EXISTS (SELECT 1 FROM usage_rows r WHERE r.generation = a.generation AND r.byte_offset = a.byte_offset AND ${rowSql})${paged ? " AND a.byte_offset > ?" : ""}${pageOrder}`,
+      sql: `SELECT DISTINCT a.byte_offset AS byteOffset FROM usage_attributions a INDEXED BY ${attrIndex} WHERE a.generation_id = ? AND ${attrClauses.join(" AND ")} AND a.byte_offset < ? AND EXISTS (SELECT 1 FROM usage_rows r WHERE r.generation_id = a.generation_id AND r.byte_offset = a.byte_offset AND ${rowSql})${paged ? " AND a.byte_offset > ?" : ""}${pageOrder}`,
       values: [
-        snapshot.generation,
+        snapshot.generationId,
         ...attrValues,
         snapshot.indexedOffset,
         ...rowValues,
@@ -145,9 +145,9 @@ export function usageCandidateStatements(
     },
     {
       label: "unattributable",
-      sql: `SELECT r.byte_offset AS byteOffset FROM usage_rows r INDEXED BY idx_usage_rows_unattributable WHERE r.generation = ? AND r.unattributable = 1 AND ${rowSql}${paged ? " AND r.byte_offset > ?" : ""}${pageOrder}`,
+      sql: `SELECT r.byte_offset AS byteOffset FROM usage_rows r INDEXED BY idx_usage_rows_unattributable WHERE r.generation_id = ? AND r.unattributable = 1 AND ${rowSql}${paged ? " AND r.byte_offset > ?" : ""}${pageOrder}`,
       values: [
-        snapshot.generation,
+        snapshot.generationId,
         ...rowValues,
         ...clientAlternatives.flatMap(alternative => alternative.values),
       ],

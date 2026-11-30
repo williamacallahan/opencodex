@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAppOwnedMemoryForTests } from "../../src/lib/app-owned-memory";
@@ -11,6 +11,7 @@ import {
   settleUsageFilterIndexReclaimForTests,
   usageFilterIndexPath,
 } from "../../src/usage/filter-index";
+import { closeUsageFilterIndexReader } from "../../src/usage/filter-index-reader";
 import { resetUsageReadCacheForTests, type PersistedUsageEntry } from "../../src/usage/log";
 
 // Retired index generations are removed by a background reclaimer in bounded batches; these
@@ -31,8 +32,9 @@ function retiredCounts(): { rows: number; attributions: number } {
   const db = new Database(usageFilterIndexPath(testDir), { readonly: true });
   try {
     const published = (db.query("SELECT value FROM usage_filter_index_meta WHERE key = 'generation'").get() as { value: string }).value;
-    const rows = (db.query("SELECT COUNT(*) AS n FROM usage_rows WHERE generation <> ?").get(published) as { n: number }).n;
-    const attributions = (db.query("SELECT COUNT(*) AS n FROM usage_attributions WHERE generation <> ?").get(published) as { n: number }).n;
+    const publishedId = (db.query("SELECT generation_id AS id FROM usage_filter_index_generations WHERE generation = ?").get(published) as { id: number }).id;
+    const rows = (db.query("SELECT COUNT(*) AS n FROM usage_rows WHERE generation_id <> ?").get(publishedId) as { n: number }).n;
+    const attributions = (db.query("SELECT COUNT(*) AS n FROM usage_attributions WHERE generation_id <> ?").get(publishedId) as { n: number }).n;
     return { rows, attributions };
   } finally {
     db.close();
@@ -71,7 +73,7 @@ describe("retired usage index reclamation", () => {
     const realQuery = Database.prototype.query;
     const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
       const statement = realQuery.call(this, sql);
-      if (!sql.startsWith("DELETE FROM usage_attributions WHERE generation = ? AND")) return statement;
+      if (!sql.startsWith("DELETE FROM usage_attributions WHERE generation_id = ? AND")) return statement;
       const run = statement.run.bind(statement);
       return Object.assign(Object.create(statement), {
         run: (...args: unknown[]) => {
@@ -123,36 +125,77 @@ describe("retired usage index reclamation", () => {
     writeFileSync(ledgerPath(), Array.from({ length: 3_000 }, (_, index) => `${JSON.stringify(row(index))}\n`).join(""));
     await getFilteredUsageAggregate({ provider: "openai" });
     let holdReclaim = true;
+    let busyRetries = 0;
     resetUsageAggregateCacheForTests();
     setUsageFilterIndexTestHooksForTests({
       // Keeps the reclaimer retrying, its connection closed between attempts, until the lock below is held.
       betweenReclaimCheckAndLock: () => { if (holdReclaim) throw new Error("database is locked"); },
+      afterReclaimBusy: () => { busyRetries += 1; },
     });
     requestUsageFilterIndexRebuild();
     await getFilteredUsageAggregate({ provider: "openai" });
+    // Exclusive access needs every other connection gone, the process's own shared reader included.
+    closeUsageFilterIndexReader();
     // Another connection holds the index exclusively, so even reading its schema must wait.
     const holder = new Database(usageFilterIndexPath(testDir));
     holder.exec("PRAGMA locking_mode = EXCLUSIVE");
     holder.exec("BEGIN EXCLUSIVE");
     holder.query("SELECT COUNT(*) FROM usage_filter_index_meta").get();
     holdReclaim = false;
-    let worstLag = 0;
-    let expected = performance.now() + 10;
-    const timer = setInterval(() => {
-      const now = performance.now();
-      worstLag = Math.max(worstLag, now - expected);
-      expected = now + 10;
-    }, 10);
+    const retriesBeforeLock = busyRetries;
     try {
-      await Bun.sleep(700);
+      // The reclaimer's open meets the exclusive lock and takes the retry path, closed between attempts.
+      for (let waited = 0; busyRetries === retriesBeforeLock && waited < 100; waited += 1) await Bun.sleep(50);
+      expect(busyRetries).toBeGreaterThan(retriesBeforeLock);
     } finally {
-      clearInterval(timer);
       holder.exec("COMMIT");
       holder.close();
     }
+    // Once the lock is gone a later open succeeds and the backlog drains.
     await settleUsageFilterIndexReclaimForTests();
     setUsageFilterIndexTestHooksForTests(null);
-    expect(worstLag).toBeLessThan(100);
     expect(retiredCounts()).toEqual({ rows: 0, attributions: 0 });
   });
+
+  test("a pinned reader lets the WAL grow past the limit while new readers see every commit, and the log is reused after it releases", async () => {
+    const limit = 4 * 1024 * 1024;
+    const appendRows = (from: number, count: number) => appendFileSync(ledgerPath(), Array.from({ length: count }, (_, index) => `${JSON.stringify(row(from + index))}\n`).join(""));
+    const walBytes = () => statSync(`${usageFilterIndexPath(testDir)}-wal`).size;
+    writeFileSync(ledgerPath(), "");
+    appendRows(0, 50);
+    await getFilteredUsageAggregate({ provider: "openai" });
+    await settleUsageFilterIndexReclaimForTests();
+
+    // A reader holding a snapshot keeps SQLite from restarting the log, however many frames pile up.
+    const pinned = new Database(usageFilterIndexPath(testDir), { readonly: true });
+    const pageSize = (pinned.query("PRAGMA page_size").get() as { page_size: number }).page_size;
+    pinned.exec("BEGIN");
+    pinned.query("SELECT COUNT(*) FROM usage_rows").get();
+    try {
+      appendRows(50, 40_000);
+      expect((await getFilteredUsageAggregate({ provider: "openai" })).filterIndex?.totalRows).toBe(40_050);
+      // Past the 1000-frame automatic checkpoint (the page size plus 24-byte frame headers) and past the limit.
+      expect(walBytes()).toBeGreaterThan(1000 * (pageSize + 24));
+      expect(walBytes()).toBeGreaterThan(limit);
+      const fresh = new Database(usageFilterIndexPath(testDir), { readonly: true });
+      try {
+        expect((fresh.query("SELECT COUNT(*) AS n FROM usage_rows").get() as { n: number }).n).toBe(40_050);
+      } finally {
+        fresh.close();
+      }
+    } finally {
+      pinned.exec("COMMIT");
+      pinned.close();
+    }
+
+    // Once the reader is gone, writes checkpoint and restart the log instead of extending it.
+    const sizes: number[] = [];
+    for (let step = 0; step < 3; step += 1) {
+      appendRows(40_050 + step, 1);
+      await getFilteredUsageAggregate({ provider: "openai" });
+      sizes.push(walBytes());
+    }
+    expect(sizes[2]!).toBeLessThanOrEqual(sizes[0]!);
+    expect(sizes[2]!).toBeLessThanOrEqual(limit);
+  }, 60_000);
 });

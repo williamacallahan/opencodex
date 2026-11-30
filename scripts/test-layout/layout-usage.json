@@ -8,6 +8,8 @@
   "usage-filter-index.test.ts": "usage",
   "usage-filter-index-reclaim.test.ts": "usage",
   "usage-filter-index-trust.test.ts": "usage",
+  "usage-filter-index-schema.test.ts": "usage",
+  "usage-filter-index-reader.test.ts": "usage",
   "usage-filter-paging.test.ts": "usage",
   "request-log.test.ts": "usage",
   "request-log-normalization.test.ts": "usage",
