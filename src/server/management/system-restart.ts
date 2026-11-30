@@ -36,6 +36,7 @@
  *   and starts the replacement itself, so it keeps owning, stopping and quitting it.
  *   Checked before the service rule: that app, not a service manager, is the parent.
  */
+import { usageLedgerStopWasClean } from "../usage-ledger-retention";
 import {
   abortAndReleaseAllTurns,
   acquireTemporaryDrain,
@@ -507,7 +508,8 @@ export function acceptSystemRestart(io: SystemRestartIo = restartIo, admission: 
         // A rejected drain has uncertain cleanup ownership, so it uses the same
         // parent-exit handoff as a deadline. Only a fully completed drain waits
         // for replacement health in the old process.
-        await (io.spawnStart ?? spawnDetachedStart)(restartPort, drainOutcome === "completed");
+        // A worker still holding the lease cannot be waited out by the child: take the parent-exit handoff, as for an uncertain drain.
+        await (io.spawnStart ?? spawnDetachedStart)(restartPort, drainOutcome === "completed" && usageLedgerStopWasClean());
       } catch (err) {
         console.warn(
           `⚠️  Drain-and-restart spawn failed (${spawnFailureCode(err)}); exiting without replacement`,

@@ -1096,6 +1096,7 @@
         "src/usage/ledger-retention-run.ts",
         "src/usage/ledger-retention-worker.ts",
         "src/usage/ledger-scanner.ts",
+        "src/usage/ledger-admission.ts",
         "src/server/usage-ledger-retention.ts"
       ]
     },

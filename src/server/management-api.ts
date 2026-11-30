@@ -98,6 +98,7 @@ import { normalizeCatalogDisposition } from "../codex/catalog-refresh-status";
 import { managementBodyTooLargeResponse } from "./management/body";
 import { handleSessionRoutes, SESSION_REMEMBER_PATH } from "./management/session-routes";
 import { siblingRefusesManagementRequest } from "./management/sibling-guard";
+import { usageLedgerReaderRefusal } from "./usage-ledger-retention";
 import { siblingOfLivePort, siblingSkipMessage } from "../codex/sibling-start";
 import { packageVersion } from "../lib/package-version";
 import { isLocalAccountSwitchPath } from "../lib/local-account-switch-capability";
@@ -362,6 +363,13 @@ export async function handleManagementAPI(
   // Before any route module, including the link, native-main and codex-auth dispatch below.
   if (siblingRefusesManagementRequest(req.method, url.pathname)) {
     return jsonResponse({ error: siblingSkipMessage(), code: "sibling_instance" }, 409, req, config);
+  }
+  const ledgerUnproved = usageLedgerReaderRefusal(req.method, url.pathname);
+  if (ledgerUnproved) {
+    const refusal = jsonResponse(ledgerUnproved, 503, req, config);
+    refusal.headers.set("cache-control", "no-store");
+    if (ledgerUnproved.error === "usage_ledger_starting") refusal.headers.set("retry-after", "1");
+    return refusal;
   }
   let routed: Response | null | undefined;
   try {

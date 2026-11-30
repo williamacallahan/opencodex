@@ -347,8 +347,6 @@ export function removeOwnedEntry(rootPath: string, parts: readonly string[], opt
 function rootTree(
   rootPath: string,
   resolveLink: (link: string) => { path: string; visited: string[] } | null,
-  /** Usage history is pruned by name at the root, never listed or stat'ed; a link into it is refused. */
-  skipUsageHistory = false,
 ): { directories: string[]; links: string[] } | null {
   const directories: string[] = [];
   const links: string[] = [];
@@ -357,13 +355,14 @@ function rootTree(
     const directory = pending.pop()!;
     directories.push(directory);
     for (const name of readdirSync(directory)) {
-      if (skipUsageHistory && directory === rootPath && isUsageHistoryPath([name])) continue;
+      // Usage history is pruned by name at the root, never listed or stat'ed; a link into it is refused.
+      if (directory === rootPath && isUsageHistoryPath([name])) continue;
       const child = join(directory, name);
       const entry = lstatSync(child);
       if (isLinkEntry(child, entry)) {
         const resolved = resolveLink(child);
         if (resolved === null || !isAtOrInsideRoot(rootPath, resolved.path)) return null;
-        if (skipUsageHistory && linksIntoUsageHistory(rootPath, resolved.path)) return null;
+        if (linksIntoUsageHistory(rootPath, resolved.path)) return null;
         links.push(...resolved.visited);
       } else if (entry.isDirectory()) {
         pending.push(child);
@@ -439,7 +438,7 @@ function onlyThisAccountCanChange(configDir: string): boolean {
     }
     const rootPath = realpathSync.native(configDir);
     // An elevated Windows run accepts no link or reparse point anywhere in the tree.
-    const tree = rootTree(rootPath, () => null, usageBindingMarkerPresent(configDir));
+    const tree = rootTree(rootPath, () => null);
     if (tree === null) return false;
     return windowsAclAllows([
       ...rootAncestors(rootPath).map(path => ({ path, directory: true, policy: "trusted-ancestry" as const })),
@@ -455,12 +454,11 @@ function onlyThisAccountCanChange(configDir: string): boolean {
   const rootPath = realpathSync.native(configDir);
   // Each link is resolved the way the kernel does, through trusted directories and links only, so a
   // link that leaves the root on the way back into it is refused as well.
-  const marked = usageBindingMarkerPresent(configDir);
   const tree = rootTree(rootPath, link => {
     const linkVisited: Visited = new Set();
-    const walked = walkTrusted(dirname(link), [basename(link)], euid, 0, linkVisited, true, marked ? rootPath : undefined);
+    const walked = walkTrusted(dirname(link), [basename(link)], euid, 0, linkVisited, true, rootPath);
     return walked.complete ? { path: realpathSync.native(walked.path), visited: [...linkVisited] } : null;
-  }, marked);
+  });
   if (tree === null) return false;
   const ancestors = rootAncestors(rootPath);
   if (!ancestors.every(path => posixTrustedAncestor(lstatSync(path), euid))) return false;

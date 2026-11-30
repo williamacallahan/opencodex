@@ -591,13 +591,19 @@ describe("uninstall and usage history", () => {
     } finally { removeTreeWithRetry(parent); }
   });
 
-  test("a home without a binding marker is uninstalled as before, ledger included", () => {
+  test("Uninstall preserves history before the first bind", () => {
+    // An older manifest naming the ledger and archive, and a home that never had a binding marker.
     const { parent, dir, history, other } = historyHome();
     try {
-      const result = removeOwnedConfigState(dir);
-      expect(result.status).toBe("removed");
-      for (const path of [...history, other]) expect(existsSync(path)).toBe(false);
-      expect(existsSync(dir)).toBe(false);
+      expect(existsSync(join(dir, "usage-store.json"))).toBe(false);
+      const first = removeOwnedConfigState(dir);
+      expect(first.status).toBe("partial");
+      expect(first.residualPaths).toEqual(expect.arrayContaining([history[0]!, history[1]!]));
+      expect(readFileSync(history[0]!, "utf8")).toBe("{\"row\":1}\n");
+      expect(readFileSync(history[2]!, "utf8")).toBe("{\"row\":0}\n");
+      expect(existsSync(other)).toBe(false);
+      expect(removeOwnedConfigState(dir)).toEqual(first);
+      expect(readFileSync(history[0]!, "utf8")).toBe("{\"row\":1}\n");
     } finally { removeTreeWithRetry(parent); }
   });
 
@@ -672,11 +678,11 @@ describe("uninstall and usage history", () => {
     } finally { removeTreeWithRetry(parent); }
   });
 
-  test("the history-only listing rule matches the marker case-insensitively and needs another history entry", () => {
+  test("the history-only listing rule needs at least one history entry and tolerates only this program's lock residue beside it", () => {
     expect(historyOnlyListing(["USAGE-STORE.JSON", "usage.jsonl", "config-mutation.sqlite"])).toEqual(["USAGE-STORE.JSON", "usage.jsonl"]);
-    expect(historyOnlyListing(["usage-store.json"])).toBeNull();
-    expect(historyOnlyListing(["USAGE-STORE.JSON", CONFIG_OWNERSHIP_LOCK])).toBeNull();
-    expect(historyOnlyListing(["usage.jsonl"])).toBeNull();
+    expect(historyOnlyListing(["usage.jsonl"])).toEqual(["usage.jsonl"]);
+    expect(historyOnlyListing(["USAGE-STORE.JSON", CONFIG_OWNERSHIP_LOCK])).toEqual(["USAGE-STORE.JSON"]);
+    expect(historyOnlyListing([CONFIG_OWNERSHIP_LOCK])).toBeNull();
     expect(historyOnlyListing(["usage-store.json", "usage.jsonl", "foreign.txt"])).toBeNull();
   });
 
@@ -690,8 +696,8 @@ describe("uninstall and usage history", () => {
       writeFileSync(join(dir, "other-state.json"), "owned");
       symlinkSync("usage-archive/../other-state.json", join(dir, "alias"));
       const archiveId = identityOf(join(dir, "usage-archive"));
-      // Without a marker the link stays inside the home and is accepted.
-      expect(elevatedRemovalRefusal(dir)).toBeNull();
+      // Bound or not, history is never read, so a link through it is refused.
+      expect(elevatedRemovalRefusal(dir)).toBe(ELEVATED_UNINSTALL_REFUSAL);
       writeFileSync(join(dir, "usage-store.json"), "{}");
       expect(elevatedRemovalRefusal(dir)).toBe(ELEVATED_UNINSTALL_REFUSAL);
       expect(identityOf(join(dir, "usage-archive"))).toBe(archiveId);
@@ -711,15 +717,13 @@ describe("uninstall and usage history", () => {
     } finally { removeTreeWithRetry(parent); }
   });
 
-  noPlatformWindows("a metadata-free home with history but no marker keeps the refused result", () => {
+  noPlatformWindows("a metadata-free home holding only a ledger reports it as preserved history", () => {
     const parent = mkdtempSync(join(tmpdir(), "ocx-config-history-"));
     const dir = join(parent, "config");
     mkdirSync(dir);
     try {
       writeFileSync(join(dir, "usage.jsonl"), "x");
-      expect(removeOwnedConfigState(dir)).toEqual({
-        status: "refused", reason: "config ownership metadata is missing or invalid", residualPaths: [dir],
-      });
+      expect(removeOwnedConfigState(dir)).toMatchObject({ status: "partial", residualPaths: [join(dir, "usage.jsonl")] });
       expect(readFileSync(join(dir, "usage.jsonl"), "utf8")).toBe("x");
     } finally { removeTreeWithRetry(parent); }
   });
@@ -737,8 +741,8 @@ describe("uninstall and usage history", () => {
       writeFileSync(other, "owned");
       writeFileSync(join(outside, "segment.jsonl"), "outside");
       symlinkSync(outside, join(dir, "usage-archive"), "dir");
-      // Without a marker the link leaving the home is refused, as before.
-      expect(elevatedRemovalRefusal(dir)).toBe(ELEVATED_UNINSTALL_REFUSAL);
+      // Preserved history is pruned by name whether or not a marker exists.
+      expect(elevatedRemovalRefusal(dir)).toBeNull();
       writeFileSync(join(dir, "usage-store.json"), "{}");
       expect(elevatedRemovalRefusal(dir)).toBeNull();
       const result = removeOwnedConfigState(dir);
