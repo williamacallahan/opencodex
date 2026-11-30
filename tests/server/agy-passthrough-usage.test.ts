@@ -143,6 +143,22 @@ describe("agy generation usage", () => {
     expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
   });
 
+  test("gives up usage for compressed JSON past the reader's limit and for a body that is neither SSE nor JSON", async () => {
+    // 600 KiB of decoded JSON, over the 512 KiB the reader may hold, with the usage at the very end.
+    const large = JSON.stringify([{ response: { candidates: [{ text: "x".repeat(600 * 1024) }] } }, { response: { usageMetadata: metadata } }]);
+    const compressed = gzipSync(Buffer.from(large));
+    reply = () => new Response(compressed, { headers: { "content-type": "application/json", "content-encoding": "gzip" } });
+    const oversized = await send("generateContent");
+    expect(oversized.bytes).toEqual(compressed);
+    expect(oversized.row.usage).toBeUndefined();
+
+    const text = event(metadata);
+    reply = () => new Response(text, { headers: { "content-type": "text/plain" } });
+    const plain = await send();
+    expect(plain.bytes).toEqual(Buffer.from(text));
+    expect(plain.row.usage).toBeUndefined();
+  });
+
   test("drops usage when an unterminated SSE line outgrows what the reader may retain", async () => {
     const body = event(metadata) + `data: ${"x".repeat(200_000)}`;
     reply = () => new Response(body, { headers: { "content-type": "text/event-stream" } });
