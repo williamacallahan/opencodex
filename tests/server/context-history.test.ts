@@ -372,7 +372,7 @@ test("missing usable stored credentials fail before upstream I/O in bearer mode"
     accountMode = mode;
     materializationError = mode === "direct"
       ? new errors.CodexMainSubstitutionUnavailableError()
-      : new errors.CodexPoolAuthenticationError();
+      : new errors.CodexPoolAuthenticationError(undefined, { refusal: "pool-no-usable-credential" });
     const response = await handleContextHistory(contextRequest('{"context":{"session_id":"root"}}', admissionHeaders), config, logContext(), "alpha/notes/v2/read_file", undefined, bearerAdmission);
     expect(response.status).toBe(401);
     expect(materializationOptions?.substituteMainCredential).toBe(true);

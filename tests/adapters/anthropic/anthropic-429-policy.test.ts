@@ -193,6 +193,29 @@ test("a strict headerless refusal with no eligible sibling leaves admission open
   expect(anthropicRatePauseUntil(a!)).toBeUndefined();
 });
 
+test("a Responses turn from a session bound elsewhere leaves the operator's selected account active", async () => {
+  const [a, b] = await seed(2);
+  const config = configFor(() => answer(false));
+  config.anthropicAccountPool = { enabled: true };
+  const turn = (session: string) => handleResponses(new Request("http://localhost/v1/responses", {
+    method: "POST", headers: { "content-type": "application/json", session_id: session },
+    body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "Answer briefly", stream: false }),
+  }), config, { model: "", provider: "" });
+  expect((await turn("running-session")).status).toBe(200);
+  expect(sent.at(-1)!.authorization).toBe(`Bearer ${credential(0).access}`);
+
+  await setActiveAccount("anthropic", b!);
+  const { resetAnthropicRoutingForManualSelection } = await import("../../../src/oauth/anthropic-routing");
+  resetAnthropicRoutingForManualSelection(b!);
+  expect((await turn("running-session")).status).toBe(200);
+  expect(sent.at(-1)!.authorization).toBe(`Bearer ${credential(0).access}`);
+  expect(getAccountSet("anthropic")!.activeAccountId).toBe(b!);
+  expect(a).not.toBe(b);
+
+  expect((await turn("new-session")).status).toBe(200);
+  expect(sent.at(-1)!.authorization).toBe(`Bearer ${credential(1).access}`);
+});
+
 test("strict headerless refusals leave other sessions on the account, through a repeat and its admission pause", async () => {
   const [a, b] = await seed(2);
   const config = configFor(() => answer(false));

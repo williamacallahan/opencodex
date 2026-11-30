@@ -1213,6 +1213,7 @@
     "request-log-served-model.test.ts": "usage", "request-log-model-filter.test.ts": "usage",
     "request-log-generation-window.test.ts": "usage", "upstream-failure-diagnostics.test.ts": "usage",
     "compact-alternate-attempt-status.test.ts": "usage",
+    "prompt-cache-breaks.test.ts": "server",
     "prompt-cache-compact-forward.test.ts": "usage",
     "prompt-cache-native-namespace.test.ts": "usage",
     "request-outcome-agreement.test.ts": "usage",
@@ -1701,6 +1702,7 @@
     "responses-spill-async-posix.test.ts": "responses",
     "agy-passthrough-resilience.test.ts": "server",
     "oauth-store-cache.test.ts": "oauth",
-    "claude-messages-preparsed-budget.test.ts": "claude-integration"
+    "claude-messages-preparsed-budget.test.ts": "claude-integration",
+    "server-combo-luna-local-refusal.test.ts": "server"
   }
 }

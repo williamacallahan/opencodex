@@ -4,6 +4,7 @@
     "prompt-cache-reuse-paths.test.ts": "usage",
     "prompt-cache-claude-shape.test.ts": "usage",
     "prompt-cache-continuity.test.ts": "usage",
+    "prompt-cache-breaks.test.ts": "server",
     "codex-installation-live-content.test.ts": "codex-integration",
     "codex-installation-invalid-account.test.ts": "codex-integration",
     "codex-installation-sidecars.test.ts": "codex-integration",
@@ -1740,5 +1741,6 @@
   "oauth-store-cache.test.ts": "oauth",
   "claude-messages-preparsed-budget.test.ts": "claude-integration",
   "responses-outbound-body-inspection.test.ts": "responses",
-  "claude-replayed-server-blocks.test.ts": "claude-integration"
+  "claude-replayed-server-blocks.test.ts": "claude-integration",
+  "server-combo-luna-local-refusal.test.ts": "server"
 }

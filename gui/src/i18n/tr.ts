@@ -1,3 +1,4 @@
+import { promptCacheBreakCopy } from "./prompt-cache-break-copy";
 import { desktopCompatibilityCopy } from "./desktop-compatibility-copy";
 import { shellV2Copy } from "./shell-v2-copy";
 import { codexCliUpdateCopy } from "./codex-cli-update-copy";
@@ -18,6 +19,7 @@ import type { TKey } from "./en";
  * Turkish i18n catalog. Must match the `TKey` set (compile-checked).
  */
 export const tr: Record<TKey, string> = {
+  ...promptCacheBreakCopy['tr'],
   "tokens.sent": "Gönderilen", "tokens.received": "Alınan", "tokens.cacheRead": "Önbellek okuma", "tokens.cacheWrite": "Önbellek yazma",
   "tokens.ofSent": "gönderilenlerin {percent} kadarı", "tokens.cacheWriteNotReported": "Önbellek yazma: bildirilmedi",
   "tokens.cacheIncludedNote": "Önbellek tokenları gönderilen tokenlara dahildir.", "tokens.breakdownAria": "Gönderilen {sent}, alınan {received}, önbellek okuma {read} ({readShare}), önbellek yazma {write} ({writeShare})",

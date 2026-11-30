@@ -8,6 +8,7 @@ import { KEY_ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log-account-rotation";
 export { sealRequestAttemptIdentity };
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
+import { attemptLocalRefusalOf } from "../codex/local-refusal";
 import { captureUpstreamTerminalDiagnostics, warnUpstreamFailures, upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics, type UpstreamErrorPayload } from "./request-log-terminal-status";
 export { noteUpstreamRequestId } from "./request-log-terminal-status";
 import { readBoundedResponseBody } from "../lib/bounded-body";
@@ -1494,7 +1495,7 @@ function writeFinalRequestLog(
   warnUpstreamFailures({
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
-    attempts, diagnostics: logCtx,
+    attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
   });
   const isCombo = logCtx.comboId !== undefined && (attempts?.length ?? 0) > 0;
@@ -1612,20 +1613,22 @@ function writeFinalRequestLog(
   }));
   // A retry's failed sends were also billed prompts but could never hit the cache: the rate reads the
   // attempt that answered, not the sum.
-  const answeringUsage = (attempts?.length ?? 0) > 1
-    ? attempts!.filter(attempt => attempt.status < 400 && attempt.usage).at(-1)?.usage ?? loggedUsage : loggedUsage;
+  const answering = (attempts?.length ?? 0) > 1 ? attempts!.filter(attempt => attempt.status < 400 && attempt.usage).at(-1) : undefined;
   console.info(promptCacheOutcomeLine({
     provider: isCombo ? "combo" : logCtx.provider,
     requestedModel: logCtx.requestedModel ?? logCtx.model,
     servedModel: logCtx.model,
     nativeCacheWire: providerReportsNativeCache(logCtx.provider, logCtx.providerAdapter, logCtx.nativeCacheProvider, logCtx.sentProvider),
-    usage: answeringUsage,
-    usageStatus,
+    usage: answering?.usage ?? loggedUsage,
+    // The answering attempt's own status: an earlier failed attempt reported nothing, and the
+    // aggregate would call the turn that answered unmeasured.
+    usageStatus: answering?.usageStatus ?? usageStatus,
     wireParsed: logCtx.usageWireParsed === true,
     succeeded: effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete",
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     comboParent: isCombo,
     startedAt: start,
+    finishedAt: start + durationMs,
     ...(logCtx.conversationId ? { conversationId: logCtx.conversationId } : {}),
   }, logCtx));
   // Formatted from the finalized snapshot, so the ring shows exactly what the ledger holds.

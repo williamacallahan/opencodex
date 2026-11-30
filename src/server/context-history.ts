@@ -131,7 +131,7 @@ async function relayContextHistory(
       releaseCodexAuthContextProbeLease(authContext);
       return formatErrorResponse(503, "upstream_error", "Model quota recovery is pending; retry context operation later");
     }
-    if (!isCodexAuthContextUsable(authContext, config)) throw new CodexPoolAuthenticationError("Selected Codex account is unavailable");
+    if (!isCodexAuthContextUsable(authContext, config)) throw new CodexPoolAuthenticationError("Selected Codex account is unavailable", { refusal: "selected-account-unavailable" });
     logCtx.provider = formatCodexProviderForLog(candidate.providerName, codexLogAccountId(authContext), config);
     // Materialization rechecks the current account policy after async selection.
     // Synthetic lane IDs are local selection metadata, never upstream headers.

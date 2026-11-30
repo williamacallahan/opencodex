@@ -1046,7 +1046,10 @@ export function resolveCodexAccountForThreadDetailed(
         && !shouldFailover(config, expiredDetour, now)
         && !isCodexAccountSoftAvoided(expiredDetour, now)
       ) {
-        if (!isIndependentCodexQuotaScope(quotaScope) && sharesActiveSelection(expiredDetour, selectionOptions)) {
+        // The thread settles on the account that has been serving it. That is this thread's own
+        // history, not a pool decision, so it does not replace an operator selection made meanwhile.
+        if (!isIndependentCodexQuotaScope(quotaScope) && sharesActiveSelection(expiredDetour, selectionOptions)
+          && !manualPreferenceBlocks(POOL_KEY_CODEX, expiredDetour)) {
           promoteActiveCodexAccount(config, expiredDetour);
         }
         bindThreadAffinity(threadId, expiredDetour, now, quotaScope);

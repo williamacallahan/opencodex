@@ -13,6 +13,7 @@ import { outboundCredentials, type OutboundCredentialRegistry } from "../lib/out
 import { configuredCredentials, type ConfiguredCredentials } from "./configured-credentials";
 import { codexWsWrapperStatus } from "./responses/codex-ws-wire";
 import { REQUEST_FAILURE_CAUSES, type RequestFailureCause } from "../usage/telemetry-contract";
+import type { CodexLocalRefusalCode } from "../codex/local-refusal";
 
 /** First bounded upstream diagnostics shared by request contexts and final rows. */
 export interface UpstreamErrorDiagnostics {
@@ -145,6 +146,8 @@ export function warnUpstreamFailures(input: {
   provider: string;
   model: string;
   attempts: readonly FailedAttemptView[] | undefined;
+  /** The account-selection refusal that ended each attempt, by the same index, when the hub built the refusal itself. */
+  localRefusals?: readonly (CodexLocalRefusalCode | undefined)[] | undefined;
   diagnostics: UpstreamErrorDiagnostics;
   /** The request's attribution, for the synthetic attempt of a request that recorded none. */
   failureCause?: RequestFailureCause | undefined;
@@ -165,7 +168,7 @@ export function warnUpstreamFailures(input: {
     // operator that the account is spent rather than briefly throttled.
     const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode))
       ? rawCode : undefined;
-    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} attempt=${attempt.ordinal} provider=${attributionLabel(attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : "unknown"} final=${input.finalStatus}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}`);
+    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} attempt=${attempt.ordinal} provider=${attributionLabel(attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : "unknown"}${input.localRefusals?.[index] ? ` local=${input.localRefusals[index]}` : ""} final=${input.finalStatus}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}`);
   });
 }
 
