@@ -67,6 +67,8 @@ import {
   type RequestFailureStage,
   type UsageStatus,
 } from "../usage/log";
+import { getConfigDir } from "../config/paths";
+import { currentLedgerPublication, type LedgerPublication } from "../usage/ledger-publication";
 import type { RequestExecutionBudget } from "../lib/request-execution-budget";
 import type { WorkflowSpendDenialDetail } from "../lib/workflow-budget";
 import { attributeFinalRequest, attributePhysicalAttempt, attributeSealedAttempt } from "./request-log-failure-attribution";
@@ -414,6 +416,10 @@ const requestLogEntryBytes = new WeakMap<RequestLogEntry, number>();
 let requestLogBytes = 0;
 /** True after hydrateRequestLogsFromDisk ran once in this process. */
 let requestLogsHydratedFromDisk = false;
+/** Rows imported from the ledger, as opposed to events this process logged; they are the ring's oldest rows. */
+const hydratedRequestLogEntries = new WeakSet<RequestLogEntry>();
+/** The published ledger the hydrated rows were read from; a later cutover retires them. */
+let hydratedPublication: LedgerPublication | undefined;
 
 function retainedRequestLogBytes(entry: RequestLogEntry): number {
   return Buffer.byteLength(JSON.stringify(entry), "utf8");
@@ -605,6 +611,7 @@ export function hydrateRequestLogsFromDisk(
     return 0;
   }
   try {
+    hydratedPublication = currentLedgerPublication(getConfigDir);
     const persisted = reader();
     requestLogsHydratedFromDisk = true;
     if (persisted.length === 0) return 0;
@@ -612,7 +619,11 @@ export function hydrateRequestLogsFromDisk(
       ? persisted.slice(persisted.length - MAX_LOG_SIZE)
       : persisted;
     const projectDiagnostics = upstreamDiagnosticLogProjection();
-    for (const entry of slice) retainRequestLogEntry(requestLogEntryFromPersistedUsage(entry, { projectDiagnostics }));
+    for (const entry of slice) {
+      const hydrated = requestLogEntryFromPersistedUsage(entry, { projectDiagnostics });
+      hydratedRequestLogEntries.add(hydrated);
+      retainRequestLogEntry(hydrated);
+    }
     return slice.length;
   } catch (err) {
     requestLogsHydratedFromDisk = true;
@@ -1756,7 +1767,16 @@ export function recordAttemptCredentialSource(
   }
 }
 
-export function getRequestLogEntries(): RequestLogEntry[] { return requestLog; }
+export function getRequestLogEntries(): RequestLogEntry[] {
+  // Rows imported from a ledger a cutover has since replaced are history that ledger no longer holds; events logged
+  // since stay.
+  const publication = currentLedgerPublication(getConfigDir);
+  if (publication !== hydratedPublication) {
+    hydratedPublication = publication;
+    while (requestLog[0] && hydratedRequestLogEntries.has(requestLog[0])) removeOldestRequestLogEntry();
+  }
+  return requestLog;
+}
 
 /** Test-only process-state reset for isolated integration harnesses. */
 export function clearRequestLogsForTests(): void {

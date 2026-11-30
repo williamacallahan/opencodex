@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, fstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, fstatSync, readFileSync, renameSync, statSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
-import { activateFencedLedgerAppends, appendFencedLedgerRow, deactivateFencedLedgerAppends, fencedLedgerAppendsActive, heldLedgerAppends, heldLedgerAppendsDrained } from "../../src/usage/ledger-append";
+import { servingThreadLease } from "../../src/usage/archive-lease";
+import { activateFencedLedgerAppends, appendFencedLedgerRow, deactivateFencedLedgerAppends, fencedLedgerAppendsActive, freezeLedgerAppends, heldLedgerAppends, heldLedgerAppendsDrained } from "../../src/usage/ledger-append";
+import { currentLedgerPublication } from "../../src/usage/ledger-publication";
+import { prepareTrim } from "../../src/usage/ledger-retention-engine";
 import { cancelLedgerTrim, runLedgerTrim, runLedgerTrimResolution, settleLedgerTrim, type LedgerTrimOutcome } from "../../src/usage/ledger-retention";
 import type { RetentionReply, RetentionRequest } from "../../src/usage/ledger-retention-protocol";
 import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, idsIn, row, rowsFrom, testWorker } from "../helpers/trim-home";
@@ -292,5 +295,87 @@ describe("a worker that fails", () => {
     stage();
     const run = runLedgerTrim({ home: fixture.home, maxBytes: MAX_BYTES }, { spawn: () => { throw new Error("no thread"); } });
     expect(await expectCleanAfter(run, "never-started")).toEqual({ kind: "deferred", reason: "worker-failed" });
+  });
+});
+
+describe("a published cutover is installed for the readers of the home", () => {
+  /** The token must name the file the ledger path holds now, whichever route the cutover took. */
+  const expectInstalled = (): ReturnType<typeof currentLedgerPublication> => {
+    const token = currentLedgerPublication(fixture.home);
+    expect(token).toMatchObject({ epoch: 1, live: { ino: statSync(fixture.ledger, { bigint: true }).ino.toString() } });
+    return token;
+  };
+
+  test("a normal trim installs it once, and a repeated resolution keeps the same token", async () => {
+    stage();
+    expect(currentLedgerPublication(fixture.home)).toBeUndefined();
+    expect((await runLedgerTrim({ home: fixture.home, maxBytes: MAX_BYTES }, { spawn: testWorker })).kind).toBe("published");
+    const token = expectInstalled();
+    expect(await runLedgerTrimResolution({ home: fixture.home }, { spawn: testWorker })).toMatchObject({ kind: "nothing-pending", epoch: 1 });
+    expect(currentLedgerPublication(fixture.home)).toBe(token);
+  });
+
+  test("a resolution that finishes a cutover interrupted after the rename installs it, and the held row lands once", async () => {
+    const binding = stage();
+    const catalog = fixture.ownerCatalog(binding);
+    const prepared = await prepareTrim({ binding, catalog, lease: servingThreadLease(fixture.home), maxBytes: MAX_BYTES, bootNonce: "interrupted", checkpoint: name => { if (name === "renamed") throw new Error("interrupted after the rename"); } });
+    if (prepared.kind !== "prepared") throw new Error(JSON.stringify(prepared));
+    expect(prepared.trim.finalize(undefined).kind).toBe("cutover-uncertain");
+    catalog.close();
+    expect(currentLedgerPublication(fixture.home)).toBeUndefined();
+
+    freezeLedgerAppends();
+    let seenWhenLanded: ReturnType<typeof currentLedgerPublication> | "never landed" = "never landed";
+    appendFencedLedgerRow(row("held"), () => { seenWhenLanded = currentLedgerPublication(fixture.home); });
+    expect(await runLedgerTrimResolution({ home: fixture.home }, { spawn: testWorker })).toMatchObject({ kind: "finished" });
+    await heldLedgerAppendsDrained();
+    // The resumed appender drains on a later turn than the resume: the token must already be visible to the row it lands.
+    expect(seenWhenLanded).toBe(expectInstalled());
+    expect(idsIn(readFileSync(fixture.ledger)).filter(id => id === "held")).toHaveLength(1);
+  });
+
+  test("a resolution that finds the commit whose acknowledgement was lost installs it", async () => {
+    stage();
+    const lostAck = (): Worker => {
+      const worker = testWorker();
+      const listen = worker.addEventListener.bind(worker);
+      worker.addEventListener = ((type: string, handler: (event: MessageEvent<RetentionReply>) => void, options?: unknown) => {
+        if (type !== "message") return listen(type, handler as never, options as never);
+        // The worker commits and answers; the serving thread sees the worker fail instead.
+        return listen(type, event => {
+          if (event.data.type === "finalized") worker.dispatchEvent(new Event("error"));
+          else handler(event);
+        }, options as never);
+      }) as Worker["addEventListener"];
+      return worker;
+    };
+    expect((await runLedgerTrim({ home: fixture.home, maxBytes: MAX_BYTES }, { spawn: lostAck })).kind).toBe("cutover-uncertain");
+    expect(currentLedgerPublication(fixture.home)).toBeUndefined();
+    let seenWhenLanded: ReturnType<typeof currentLedgerPublication> | "never landed" = "never landed";
+    appendFencedLedgerRow(row("held"), () => { seenWhenLanded = currentLedgerPublication(fixture.home); });
+
+    expect(await runLedgerTrimResolution({ home: fixture.home }, { spawn: testWorker })).toMatchObject({ kind: "nothing-pending", epoch: 1 });
+    await heldLedgerAppendsDrained();
+    expect(seenWhenLanded).toBe(expectInstalled());
+    expect(idsIn(readFileSync(fixture.ledger)).filter(id => id === "held")).toHaveLength(1);
+  });
+
+  test("a trim run with the canonical path reaches readers that spell the home through a symlink", async () => {
+    stage();
+    const alias = `${fixture.home}-link`;
+    symlinkSync(fixture.home, alias);
+    const configured = process.env.OPENCODEX_HOME;
+    try {
+      // The process is configured through the symlinked spelling; the trim is given the canonical one.
+      process.env.OPENCODEX_HOME = alias;
+      expect((await runLedgerTrim({ home: fixture.home, maxBytes: MAX_BYTES }, {
+        // The worker's storage probe is keyed on the real directory, so it starts under it.
+        spawn: () => { process.env.OPENCODEX_HOME = fixture.home; try { return testWorker(); } finally { process.env.OPENCODEX_HOME = alias; } },
+      })).kind).toBe("published");
+      expect(currentLedgerPublication(alias)).toBe(expectInstalled());
+    } finally {
+      process.env.OPENCODEX_HOME = configured;
+      rmSync(alias, { force: true });
+    }
   });
 });

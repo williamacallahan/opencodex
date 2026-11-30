@@ -36,6 +36,8 @@ import {
   type ArchiveTotalsFile,
 } from "./archive-totals";
 import { verifiedUsageLedgerMinimum } from "./filter-index";
+import { currentLedgerPublication } from "./ledger-publication";
+import { UsageLedgerRebuildRequiredError } from "./ledger-scanner";
 import { exactFileIdentity, usageLogPath } from "./log";
 
 /** A listing this young is served without looking at the directory again. */
@@ -209,6 +211,12 @@ const totalsPathOf = (entry: { path: string; name: string }): string => join(dir
 export async function readArchiveListing(configDir = getConfigDir(), signal?: AbortSignal): Promise<ArchiveListing> {
   signal?.throwIfAborted();
   const directory = usageArchiveDirectory(configDir);
+  // The live head is read from the process's own directory, so the token is taken from that one.
+  const publication = currentLedgerPublication(getConfigDir);
+  // A head and minimum that straddle a cutover describe two ledgers; the caller reads again.
+  const assertSameLedger = (): void => {
+    if (currentLedgerPublication(getConfigDir) !== publication) throw new UsageLedgerRebuildRequiredError("content_changed");
+  };
   const live = liveLedgerHead();
   const now = Date.now();
   let cache = listingCache?.directory === directory && listingCache.generation === archiveChangeGeneration() ? listingCache : null;
@@ -221,6 +229,7 @@ export async function readArchiveListing(configDir = getConfigDir(), signal?: Ab
       if (signal?.aborted) throw error;
       if (!isMissing(error)) throw error;
       listingCache = null;
+      assertSameLedger();
       return { segments: [], ambiguous: [], missing: [], liveLedgerSince: null, liveLedgerPresent: live !== null, liveLedgerVerified: false };
     }
     if (cache && cache.directoryMtimeMs === directoryMtimeMs && now - cache.listedAt < LISTING_MAX_AGE_MS) cache.checkedAt = now;
@@ -228,6 +237,7 @@ export async function readArchiveListing(configDir = getConfigDir(), signal?: Ab
     signal?.throwIfAborted();
     listingCache = cache;
   }
+  assertSameLedger();
   const minimum = live ? verifiedUsageLedgerMinimum() : undefined;
   const { counted, ambiguous } = countedArchiveSegments(cache.entries, live?.head ?? null);
   const byLabelTime = (left: ArchiveSegmentEntry, right: ArchiveSegmentEntry): number =>

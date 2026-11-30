@@ -100,6 +100,11 @@ export function scheduleArchiveTotalsStartupBuild(
       })
       .catch(error => {
         if (generation === archiveTotalsPassGeneration) archiveTotalsStartupTimer = null;
+        // A cutover during the listing retires this pass only; the next one reads the successor.
+        if (error instanceof Error && error.name === "UsageLedgerRebuildRequiredError") {
+          if (generation === archiveTotalsPassGeneration) scheduleArchiveTotalsStartupBuild(pass.intervalMs, pass);
+          return;
+        }
         console.warn(`[usage-archive] hourly totals for existing segments could not be built: ${error instanceof Error ? error.message : String(error)}`);
       });
   }, delayMs);

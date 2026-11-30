@@ -13,6 +13,7 @@ import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics } from "../server/request-log-terminal-status";
 import { recordUsageLedgerAppendFailure } from "./ledger-append-accounting";
 import { appendFencedLedgerRow, fencedLedgerAppendsActive } from "./ledger-append";
+import { currentLedgerPublication, type LedgerPublication } from "./ledger-publication";
 import { usageDisplayTotalTokens } from "./totals";
 import { normalizeRecordedClient, type UsageClient } from "./client";
 import {
@@ -1309,6 +1310,7 @@ export interface ManagementUsageSnapshot {
 let managementUsageReadInflight: {
   key: string;
   openedSize: number;
+  publication: LedgerPublication | undefined;
   promise: Promise<ManagementUsageSnapshot>;
   startedAt: number;
   abort: AbortController;
@@ -1329,6 +1331,8 @@ let managementUsageReadInflight: {
  */
 interface RetainedUsageSnapshot {
   identityKey: string;
+  /** The published ledger the rows were read from; a later cutover retires them. */
+  publication: LedgerPublication | undefined;
   maxReadBytes: number;
   /** Absolute end offset in the file that `entries` already covers. */
   coveredThroughBytes: number;
@@ -1820,24 +1824,28 @@ export async function readUsageSnapshotForManagement(maxReadBytes = MANAGEMENT_U
   const path = usageLogPath();
   if (!existsSync(path)) return { entries: [], revision: null, truncatedPrefixBytes: 0, entriesTruncated: false, entriesDropped: 0 };
   const observed = currentUsageLogRevision();
+  const publication = currentLedgerPublication(getConfigDir);
   const key = `${usageLogIdentityKey(observed)}\0${maxReadBytes}`;
   const observedSize = observed?.size ?? 0;
   const existing = managementUsageReadInflight;
-  const replacement = Boolean(existing && observedSize < existing.openedSize);
+  const replacement = Boolean(existing && (observedSize < existing.openedSize || existing.publication !== publication));
   if (!replacement && existing?.key === key && Date.now() - existing.startedAt <= MANAGEMENT_USAGE_FLIGHT_STALE_MS) {
     const shared = await existing.promise;
+    if (currentLedgerPublication(getConfigDir) !== publication) throw new Error("usage log changed while it was being read");
     return { ...shared, entries: shared.entries.slice() };
   }
   if (existing && (existing.key !== key || replacement || Date.now() - existing.startedAt > MANAGEMENT_USAGE_FLIGHT_STALE_MS)) {
     existing.abort.abort(new Error("management usage read superseded"));
   } else if (existing) {
     const shared = await existing.promise;
+    if (currentLedgerPublication(getConfigDir) !== publication) throw new Error("usage log changed while it was being read");
     return { ...shared, entries: shared.entries.slice() };
   }
   const abort = new AbortController();
   const retained = retainedUsageSnapshot;
   const reusable = retained
     && retained.identityKey === usageLogIdentityKey(observed)
+    && retained.publication === publication
     && retained.maxReadBytes === maxReadBytes
       ? retained
       : null;
@@ -1851,11 +1859,13 @@ export async function readUsageSnapshotForManagement(maxReadBytes = MANAGEMENT_U
     }
     return readUsageEntriesFullCooperatively(path, abort.signal, maxReadBytes);
   })();
-  managementUsageReadInflight = { key, openedSize: observedSize, promise, startedAt: Date.now(), abort };
+  managementUsageReadInflight = { key, openedSize: observedSize, publication, promise, startedAt: Date.now(), abort };
   try {
     const snapshot = await promise;
+    if (currentLedgerPublication(getConfigDir) !== publication) throw new Error("usage log changed while it was being read");
     retainedUsageSnapshot = {
       identityKey: usageLogIdentityKey(snapshot.revision),
+      publication,
       maxReadBytes,
       coveredThroughBytes: snapshot.revision.size,
       prefixDigest: snapshot.prefixDigest,

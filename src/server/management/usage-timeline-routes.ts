@@ -1,10 +1,14 @@
+import { getConfigDir } from "../../config/paths";
+import { USAGE_COLD_READ_RETRY_AFTER_SECONDS } from "../../usage/cold-rebuild-slot";
+import { currentLedgerPublication, type LedgerPublication } from "../../usage/ledger-publication";
 import { readUsageSnapshotForManagement } from "../../usage/log";
 import { createTimelineAccumulator, parseTimelineQuery } from "../../usage/timeline";
 import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
 
 const TIMELINE_CACHE_TTL_MS = 15_000;
-const cache = new Map<string, { expiresAt: number; promise: Promise<ReturnType<ReturnType<typeof createTimelineAccumulator>["finish"]>> }>();
+/** `publication` is the published ledger the fold read; a later cutover retires it before its TTL. */
+const cache = new Map<string, { expiresAt: number; publication: LedgerPublication | undefined; promise: Promise<ReturnType<ReturnType<typeof createTimelineAccumulator>["finish"]>> }>();
 
 export async function handleUsageTimelineRoutes(ctx: ManagementContext): Promise<Response | undefined> {
   const { req, url } = ctx;
@@ -16,8 +20,24 @@ export async function handleUsageTimelineRoutes(ctx: ManagementContext): Promise
   const normalized = { ...query, now: roundedNow };
   const key = JSON.stringify(normalized);
   const current = Date.now();
+  const publication = currentLedgerPublication(getConfigDir);
+  // A fold that finished, or is running, for a ledger a cutover has since replaced is neither served nor joined.
+  const crossed = (): boolean => currentLedgerPublication(getConfigDir) !== publication;
+  const rebuilding = (): Response => Response.json({ error: "usage_rebuilding" }, {
+    status: 503,
+    headers: { "cache-control": "no-store", "retry-after": String(USAGE_COLD_READ_RETRY_AFTER_SECONDS) },
+  });
   const cached = cache.get(key);
-  if (cached && cached.expiresAt > current) return jsonResponse(await cached.promise, 200, req, ctx.config);
+  if (cached && cached.expiresAt > current && cached.publication === publication) {
+    try {
+      const folded = await cached.promise;
+      if (crossed()) return rebuilding();
+      return jsonResponse(folded, 200, req, ctx.config);
+    } catch (error) {
+      if (crossed()) return rebuilding();
+      throw error;
+    }
+  }
   let promise: Promise<ReturnType<ReturnType<typeof createTimelineAccumulator>["finish"]>>;
   promise = (async () => {
     const accumulator = createTimelineAccumulator(normalized);
@@ -32,9 +52,14 @@ export async function handleUsageTimelineRoutes(ctx: ManagementContext): Promise
     if (entry?.promise === promise) cache.delete(key);
     throw error;
   });
-  cache.set(key, { expiresAt: current + TIMELINE_CACHE_TTL_MS, promise });
+  cache.set(key, { expiresAt: current + TIMELINE_CACHE_TTL_MS, publication, promise });
   try {
-    return jsonResponse(await promise, 200, req, ctx.config);
+    const folded = await promise;
+    if (crossed()) return rebuilding();
+    return jsonResponse(folded, 200, req, ctx.config);
+  } catch (error) {
+    if (crossed()) return rebuilding();
+    throw error;
   } finally {
     setTimeout(() => {
       const entry = cache.get(key);

@@ -1071,6 +1071,7 @@
         "src/server/management/usage-archive-routes.ts",
         "src/server/management/route-registry.ts",
         "src/server/background-lifecycle.ts",
+        "src/usage/ledger-publication.ts",
         "src/usage/ledger-retention.ts",
         "src/usage/ledger-retention-channel.ts",
         "src/usage/ledger-retention-engine.ts",

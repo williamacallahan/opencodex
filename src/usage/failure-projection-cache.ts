@@ -11,12 +11,14 @@
  * path/device/inode/birthtime identity with its 64 KiB boundary digest. A projection with its
  * own limits would be a second storage policy, which is what this lane exists to avoid.
  */
+import { getConfigDir } from "../config/paths";
 import {
   currentUsageLogRevision,
   usageLogIdentityKey,
   usageLogRevisionKey,
   type UsageLogRevision,
 } from "./log";
+import { currentLedgerPublication, type LedgerPublication } from "./ledger-publication";
 import {
   scanUsageLedgerCooperatively,
   UsageLedgerRebuildRequiredError,
@@ -37,6 +39,8 @@ export interface FailureProjectionResult extends FailureProjectionSnapshot {
 
 interface RetainedProjection {
   accumulator: FailureProjectionAccumulator;
+  /** The published ledger the groups were built under; a later cutover retires them. */
+  publication: LedgerPublication | undefined;
   historyIncomplete: boolean;
   revision: UsageLogRevision | null;
   identityKey: string;
@@ -48,6 +52,9 @@ interface RetainedProjection {
 const MAX_REBUILD_ATTEMPTS = 2;
 let retained: RetainedProjection | null = null;
 let inFlight: Promise<FailureProjectionResult> | null = null;
+let inFlightPublication: LedgerPublication | undefined;
+
+const ledgerPublication = (): LedgerPublication | undefined => currentLedgerPublication(getConfigDir);
 
 function resultFrom(state: RetainedProjection, update: FailureProjectionUpdate): FailureProjectionResult {
   return { ...state.accumulator.snapshot(), update, historyIncomplete: state.historyIncomplete };
@@ -57,9 +64,11 @@ function retain(
   accumulator: FailureProjectionAccumulator,
   scan: Awaited<ReturnType<typeof scanUsageLedgerCooperatively>>,
   historyIncomplete: boolean,
+  publication: LedgerPublication | undefined,
 ): RetainedProjection {
   return {
     accumulator,
+    publication,
     historyIncomplete: historyIncomplete || scan.oversizedRows > 0,
     revision: scan.revision,
     identityKey: usageLogIdentityKey(scan.revision),
@@ -73,12 +82,14 @@ async function rebuild(signal: AbortSignal | undefined): Promise<FailureProjecti
   let lastError: unknown;
   for (let attempt = 0; attempt < MAX_REBUILD_ATTEMPTS; attempt += 1) {
     const accumulator = createFailureProjectionAccumulator();
+    const publication = ledgerPublication();
     try {
       const scan = await scanUsageLedgerCooperatively({
         ...(signal ? { signal } : {}),
         onEntry: entry => accumulator.add(entry),
       });
-      retained = retain(accumulator, scan, false);
+      if (ledgerPublication() !== publication) throw new UsageLedgerRebuildRequiredError("content_changed");
+      retained = retain(accumulator, scan, false, publication);
       return resultFrom(retained, "rebuild");
     } catch (error) {
       lastError = error;
@@ -96,6 +107,7 @@ async function rebuild(signal: AbortSignal | undefined): Promise<FailureProjecti
  * forces a rebuild even though the byte count is unchanged.
  */
 function requiresRebuild(state: RetainedProjection, observed: UsageLogRevision | null): boolean {
+  if (state.publication !== ledgerPublication()) return true;
   if (state.identityKey !== usageLogIdentityKey(observed)) return true;
   if (!state.revision || !observed) return state.revision !== observed;
   if (observed.size < state.revision.size) return true;
@@ -117,7 +129,8 @@ async function append(
       expectedProcessedThroughDigest: state.processedThroughDigest,
       onEntry: entry => candidate.add(entry),
     });
-    retained = retain(candidate, scan, state.historyIncomplete);
+    if (ledgerPublication() !== state.publication) throw new UsageLedgerRebuildRequiredError("content_changed");
+    retained = retain(candidate, scan, state.historyIncomplete, state.publication);
     return resultFrom(retained, "append");
   } catch (error) {
     if (retained === state) retained = null;
@@ -146,11 +159,18 @@ async function refresh(signal: AbortSignal | undefined): Promise<FailureProjecti
 export async function getFailureProjection(
   options: { signal?: AbortSignal } = {},
 ): Promise<FailureProjectionResult> {
-  if (inFlight) return inFlight;
+  const publication = ledgerPublication();
+  if (inFlight) {
+    if (inFlightPublication === publication) return inFlight;
+    // A scan of the retired ledger still owns the slot: wait it out instead of joining it or scanning beside it.
+    await inFlight.catch(() => undefined);
+    return getFailureProjection(options);
+  }
   const flight = refresh(options.signal).finally(() => {
     if (inFlight === flight) inFlight = null;
   });
   inFlight = flight;
+  inFlightPublication = publication;
   return flight;
 }
 

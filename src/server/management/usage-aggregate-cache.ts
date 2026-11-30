@@ -14,6 +14,7 @@ import {
   readUsageFilterCandidates,
   usageFilterIndexExtendable,
   UsageFilterIndexRebuildNeededError,
+  UsageFilterIndexObsoleteIngestError,
   readUsageFilterCandidatesPassive,
   requestUsageFilterIndexRebuild,
   resetUsageFilterIndexForTests,
@@ -24,6 +25,8 @@ import {
   type UsageFilterQueryStats,
 } from "../../usage/filter-index";
 import { isPassiveRead } from "../../lib/passive-read";
+import { getConfigDir } from "../../config/paths";
+import { currentLedgerPublication, type LedgerPublication } from "../../usage/ledger-publication";
 import {
   createUsageSummaryAccumulator,
   type UsageSummaryAccumulator,
@@ -48,6 +51,8 @@ interface RetainedUsageAggregate {
   accumulator: UsageSummaryAccumulator;
   /** The ledger's destructive epoch the build started under (`src/usage/revision-observation.ts`). */
   epoch: number;
+  /** The published ledger the build started under; a later cutover retires the state. */
+  publication: LedgerPublication | undefined;
   usageIncomplete: boolean;
   usageInvalidRows: boolean;
   revision: UsageLogRevision | null;
@@ -62,6 +67,7 @@ interface RetainedUsageAggregate {
 
 interface RetainedJevStatsAggregate {
   accumulator: JevStatsAccumulator;
+  publication: LedgerPublication | undefined;
   usageIncomplete: boolean;
   revision: UsageLogRevision | null;
   identityKey: string;
@@ -147,6 +153,14 @@ function currentTimeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone;
 }
 
+/**
+ * The published ledger this process reads now. A build takes it before its asynchronous work and compares
+ * it by identity before it publishes, so work begun on a file a cutover retired never reaches a reader.
+ */
+const ledgerPublication = (): LedgerPublication | undefined => currentLedgerPublication(getConfigDir);
+/** Which published ledger each in-flight read began under; a later request joins only a flight of its own. */
+const flightPublications = new WeakMap<Promise<unknown>, LedgerPublication | undefined>();
+
 function resultFrom(
   state: RetainedUsageAggregate,
   update: UsageAggregateResult["update"],
@@ -178,10 +192,12 @@ function makeRetainedAggregate(
   overlayVersion: number,
   timeZone: string,
   epoch: number,
+  publication: LedgerPublication | undefined,
 ): RetainedUsageAggregate {
   return {
     accumulator,
     epoch,
+    publication,
     usageIncomplete: scan.oversizedRows > 0,
     usageInvalidRows: scan.invalidRows > 0,
     revision: scan.revision,
@@ -201,6 +217,7 @@ async function rebuildAggregate(options: UsageAggregateOptions): Promise<UsageAg
     const overlayVersion = userCostOverlayVersion();
     const timeZone = currentTimeZone();
     const epoch = noteUsageRevision(currentUsageLogRevision());
+    const publication = ledgerPublication();
     const accumulator = createUsageSummaryAccumulator({ mode: "row-unique" });
     const apiKeyAccumulator = options.configuredApiKeyIds
       ? createApiKeyUsageAccumulator(options.configuredApiKeyIds, options.now)
@@ -216,13 +233,14 @@ async function rebuildAggregate(options: UsageAggregateOptions): Promise<UsageAg
         lastError = new Error("usage aggregation inputs changed during rebuild");
         continue;
       }
-      // A destructive change observed while this scan ran: its rows may already be gone or different.
-      if (usageRevisionEpoch(scan.revision) !== epoch) {
+      // A destructive change observed while this scan ran, or a cutover installed since it began: its rows may
+      // already be gone or different.
+      if (usageRevisionEpoch(scan.revision) !== epoch || ledgerPublication() !== publication) {
         lastError = new UsageLedgerRebuildRequiredError("content_changed");
         continue;
       }
 
-      const state = makeRetainedAggregate(accumulator, scan, overlayVersion, timeZone, epoch);
+      const state = makeRetainedAggregate(accumulator, scan, overlayVersion, timeZone, epoch, publication);
       const result = publishRetainedAggregate(state);
       if (apiKeyAccumulator && options.configuredApiKeyIds) {
         cacheApiKeyUsageFromRollup(
@@ -235,6 +253,7 @@ async function rebuildAggregate(options: UsageAggregateOptions): Promise<UsageAg
           options.managementUsageMaxReadBytes,
           options.now,
           state.epoch,
+          state.publication,
         );
       }
       return result;
@@ -284,7 +303,8 @@ async function appendAggregate(
     // observed while the suffix was read leaves the suffix valid but the cloned prefix wrong.
     const live = currentUsageLogRevision();
     if (userCostOverlayVersion() !== state.overlayVersion || currentTimeZone() !== state.timeZone
-      || usageLogIdentityKey(live) !== state.identityKey || noteUsageRevision(live) !== state.epoch) {
+      || usageLogIdentityKey(live) !== state.identityKey || noteUsageRevision(live) !== state.epoch
+      || ledgerPublication() !== state.publication) {
       if (retainedAggregate === state) retainedAggregate = null;
       rebuildAfterUnpin = true;
     } else {
@@ -320,15 +340,20 @@ async function appendAggregate(
 function rebuildOrPending(options: UsageAggregateOptions): Promise<UsageAggregateResult> {
   if (options.cold !== "background") return rebuildAggregate(options);
   return requestUsageColdRebuild("base", async () => {
+    const publication = ledgerPublication();
     // Built first, then offered: an optional call skips evaluating its arguments when absent.
     const built = await rebuildAggregate({ ...options, cold: "await" });
-    options.onBuilt?.(built);
+    if (ledgerPublication() === publication) options.onBuilt?.(built);
   });
 }
 
 async function refreshAggregate(options: UsageAggregateOptions): Promise<UsageAggregateResult> {
   const state = retainedAggregate;
   if (!state) return rebuildOrPending(options);
+  if (state.publication !== ledgerPublication()) {
+    retainedAggregate = null;
+    return rebuildOrPending(options);
+  }
 
   const observed = currentUsageLogRevision();
   const overlayVersion = userCostOverlayVersion();
@@ -351,8 +376,16 @@ async function refreshAggregate(options: UsageAggregateOptions): Promise<UsageAg
 export async function getUsageAggregate(
   options: UsageAggregateOptions = {},
 ): Promise<UsageAggregateResult> {
-  if (baseFlight) return baseFlight;
+  const publication = ledgerPublication();
+  if (baseFlight) {
+    if (flightPublications.get(baseFlight) === publication) return baseFlight;
+    // A read of the retired ledger still owns the slot: no second scan starts beside it, and it is not joined.
+    if (options.cold === "background") throw new UsageColdReadPendingError("running");
+    await baseFlight.catch(() => undefined);
+    return getUsageAggregate(options);
+  }
   const flight = refreshAggregate(options);
+  flightPublications.set(flight, publication);
   baseFlight = flight;
   try {
     return await flight;
@@ -396,13 +429,20 @@ export async function getFilteredUsageAggregate(
     fixedWindow?.since ?? null,
     fixedWindow?.until ?? null,
   ]);
+  const publication = ledgerPublication();
   const existing = filteredFlights.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (flightPublications.get(existing) === publication) return existing;
+    if (cold === "background") throw new UsageColdReadPendingError("running");
+    await existing.catch(() => undefined);
+    return getFilteredUsageAggregate(filter, window, cold, onBuilt);
+  }
   if (filteredFlights.size >= MAX_CONCURRENT_FILTERED_AGGREGATES) {
     throw new Error("too many concurrent filtered usage aggregates");
   }
 
   const flight = refreshFilteredAggregate(key, normalizedFilter, fixedWindow, cold, onBuilt);
+  flightPublications.set(flight, publication);
   filteredFlights.set(key, flight);
   try {
     const result = await flight;
@@ -541,10 +581,12 @@ function filteredStateFrom(
   overlayVersion: number,
   timeZone: string,
   epoch: number,
+  publication: LedgerPublication | undefined,
 ): RetainedFilteredAggregate {
   return {
     accumulator,
     epoch,
+    publication,
     // Diagnostics describe the whole ledger, not the selected candidates: an invalid or
     // oversized row outside the filter still means the report is incomplete.
     usageIncomplete: snapshot.oversizedRows > 0,
@@ -569,10 +611,12 @@ function streamingStateFrom(
   overlayVersion: number,
   timeZone: string,
   epoch: number,
+  publication: LedgerPublication | undefined,
 ): RetainedFilteredAggregate {
   return {
     accumulator,
     epoch,
+    publication,
     usageIncomplete: scan.oversizedRows > 0,
     usageInvalidRows: scan.invalidRows > 0,
     revision: scan.revision,
@@ -600,7 +644,7 @@ async function readCandidates(
 ): Promise<UsageFilterCandidateRead | null> {
   return isPassiveRead()
     ? readUsageFilterCandidatesPassive(query)
-    : readUsageFilterCandidates(query);
+    : readUsageFilterCandidates({ ...query, busyOnObsoleteIngest: true });
 }
 
 /**
@@ -711,6 +755,7 @@ async function rebuildFilteredAggregate(
 ): Promise<UsageAggregateResult> {
   if (cold === "background") return admitFilteredBuild(key, filter, window);
   const epoch = noteUsageRevision(currentUsageLogRevision());
+  const publication = ledgerPublication();
   const read = await readCandidates(filterQuery(filter, window));
   if (!read) return rebuildFilteredAggregateStreaming(key, filter, window, overlayVersion, timeZone);
   const accumulator = createUsageSummaryAccumulator({
@@ -720,12 +765,12 @@ async function rebuildFilteredAggregate(
   });
   await accumulateCandidates(accumulator, read, filter);
   if (userCostOverlayVersion() !== overlayVersion || currentTimeZone() !== timeZone
-    || usageRevisionEpoch(read.snapshot.revision) !== epoch) {
+    || usageRevisionEpoch(read.snapshot.revision) !== epoch || ledgerPublication() !== publication) {
     throw new UsageAggregationInputsChangedError();
   }
   return publishFilteredAggregate(
     key,
-    filteredStateFrom(accumulator, read.snapshot, overlayVersion, timeZone, epoch),
+    filteredStateFrom(accumulator, read.snapshot, overlayVersion, timeZone, epoch, publication),
     "rebuild",
     read,
   );
@@ -763,6 +808,13 @@ async function buildFilteredInBackground(
     deliverySlots.delete(key);
     throw error;
   }
+  const published = retainedFilteredAggregates.get(key);
+  if (published && published.publication !== ledgerPublication()) {
+    // The answer describes a ledger a cutover retired: neither held for the retry nor offered to it.
+    retainedFilteredAggregates.delete(key);
+    deliverySlots.delete(key);
+    return;
+  }
   if (retainedFilteredAggregates.get(key)?.protectedUntil === undefined) {
     // Published without fitting the slot: say so to the retry rather than scanning the same revision again.
     deliverySlots.delete(key);
@@ -789,7 +841,7 @@ function backgroundFilteredAnswer(
   }
   const current = currentUsageLogRevision();
   // The last observation only detects a destructive change; it never makes a result exact.
-  if (observeUsageRevision(state.lastObserved, current) === "rewritten") {
+  if (observeUsageRevision(state.lastObserved, current) === "rewritten" || state.publication !== ledgerPublication()) {
     retainedFilteredAggregates.delete(key);
     releaseDeliverySlot(key);
     return admitFilteredBuild(key, filter, window, onBuilt);
@@ -818,15 +870,16 @@ async function rebuildFilteredAggregateStreaming(
     ...(window ? { window } : {}),
   });
   const epoch = noteUsageRevision(currentUsageLogRevision());
+  const publication = ledgerPublication();
   const scan = await scanUsageLedgerCooperatively({ onEntry: entry => accumulator.add(entry) });
-  // A destructive change observed during the scan keeps this answer from publishing.
+  // A destructive change or a cutover observed during the scan keeps this answer from publishing.
   if (userCostOverlayVersion() !== overlayVersion || currentTimeZone() !== timeZone
-    || usageRevisionEpoch(scan.revision) !== epoch) {
+    || usageRevisionEpoch(scan.revision) !== epoch || ledgerPublication() !== publication) {
     throw new UsageAggregationInputsChangedError();
   }
   return publishFilteredAggregate(
     key,
-    streamingStateFrom(accumulator, scan, overlayVersion, timeZone, epoch),
+    streamingStateFrom(accumulator, scan, overlayVersion, timeZone, epoch, publication),
     "rebuild",
     null,
   );
@@ -845,12 +898,12 @@ async function appendFilteredAggregate(
     const candidate = state.accumulator.clone();
     await accumulateCandidates(candidate, read, filter);
     if (userCostOverlayVersion() !== overlayVersion || currentTimeZone() !== timeZone
-      || usageRevisionEpoch(read.snapshot.revision) !== state.epoch) {
+      || usageRevisionEpoch(read.snapshot.revision) !== state.epoch || ledgerPublication() !== state.publication) {
       throw new UsageAggregationInputsChangedError();
     }
     return publishFilteredAggregate(
       key,
-      filteredStateFrom(candidate, read.snapshot, overlayVersion, timeZone, state.epoch),
+      filteredStateFrom(candidate, read.snapshot, overlayVersion, timeZone, state.epoch, state.publication),
       "append",
       read,
     );
@@ -882,10 +935,12 @@ async function refreshFilteredAggregate(
     return await withFilterIndexRetry(async () => {
       const overlayVersion = userCostOverlayVersion();
       const timeZone = currentTimeZone();
+      const publication = ledgerPublication();
       const state = retainedFilteredAggregates.get(key);
       if (!state
         || state.overlayVersion !== overlayVersion
         || state.timeZone !== timeZone
+        || state.publication !== publication
         || state.indexGeneration === null) {
         return rebuildFilteredAggregate(key, filter, window, overlayVersion, timeZone, cold);
       }
@@ -923,6 +978,7 @@ async function refreshFilteredAggregate(
           // This branch never pages, so it owns closing the reader before publishing its stats.
           read.close();
         }
+        if (ledgerPublication() !== publication) throw new UsageAggregationInputsChangedError();
         state.retainedAt = Date.now();
         // Whole-ledger diagnostics can move without the boundary moving: a torn oversized or
         // malformed suffix is observed by every append scan and never advances the offset.
@@ -935,6 +991,8 @@ async function refreshFilteredAggregate(
       return appendFilteredAggregate(key, state, filter, read, overlayVersion, timeZone);
     });
   } catch (error) {
+    // An ingest from before a cutover still owns the index: streaming now would be a second scan beside it.
+    if (error instanceof UsageFilterIndexObsoleteIngestError) throw new UsageColdReadPendingError("busy");
     if (error instanceof UsageFilterIndexRebuildNeededError && cold === "background") {
       return admitFilteredBuild(key, filter, window, onBuilt);
     }
@@ -987,10 +1045,12 @@ function publishJevStatsAggregate(
 function retainedJevStatsState(
   accumulator: JevStatsAccumulator,
   scan: Awaited<ReturnType<typeof scanUsageLedgerCooperatively>>,
+  publication: LedgerPublication | undefined,
   priorIncomplete = false,
 ): RetainedJevStatsAggregate {
   return {
     accumulator,
+    publication,
     usageIncomplete: priorIncomplete || scan.oversizedRows > 0,
     revision: scan.revision,
     identityKey: usageLogIdentityKey(scan.revision),
@@ -1012,9 +1072,11 @@ async function rebuildJevStatsAggregate(
     // scan. Start from a fresh accumulator so no partially observed row can be
     // returned or retained.
     const accumulator = createJevStatsAccumulator({ comboId, since });
+    const publication = ledgerPublication();
     try {
       const scan = await scanUsageLedgerCooperatively({ onEntry: entry => accumulator.add(entry) });
-      return publishJevStatsAggregate(key, retainedJevStatsState(accumulator, scan), "rebuild");
+      if (ledgerPublication() !== publication) throw new UsageLedgerRebuildRequiredError("content_changed");
+      return publishJevStatsAggregate(key, retainedJevStatsState(accumulator, scan, publication), "rebuild");
     } catch (error) {
       lastError = error;
       if (!(error instanceof UsageLedgerRebuildRequiredError) || attempt + 1 >= MAX_REBUILD_ATTEMPTS) {
@@ -1051,7 +1113,8 @@ async function appendJevStatsAggregate(
       expectedProcessedThroughDigest: state.processedThroughDigest,
       onEntry: entry => candidate.add(entry),
     });
-    const next = retainedJevStatsState(candidate, scan, state.usageIncomplete);
+    if (ledgerPublication() !== state.publication) throw new UsageLedgerRebuildRequiredError("content_changed");
+    const next = retainedJevStatsState(candidate, scan, state.publication, state.usageIncomplete);
     return publishJevStatsAggregate(key, next, "append");
   } catch (error) {
     if (retainedJevStatsAggregates.get(key) === state) retainedJevStatsAggregates.delete(key);
@@ -1073,7 +1136,7 @@ async function refreshJevStatsAggregate(
   const state = retainedJevStatsAggregates.get(key);
   if (!state) return rebuildJevStatsAggregate(key, comboId, since);
   const observed = currentUsageLogRevision();
-  if (jevStatsRequiresRebuild(state, observed)) {
+  if (state.publication !== ledgerPublication() || jevStatsRequiresRebuild(state, observed)) {
     retainedJevStatsAggregates.delete(key);
     return rebuildJevStatsAggregate(key, comboId, since);
   }
@@ -1096,12 +1159,18 @@ export async function getJevStatsAggregate(options: {
   const comboId = options.comboId ?? null;
   const since = options.since ?? null;
   const key = JSON.stringify([comboId, since]);
+  const publication = ledgerPublication();
   const existing = jevStatsFlights.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (flightPublications.get(existing) === publication) return existing;
+    await existing.catch(() => undefined);
+    return getJevStatsAggregate(options);
+  }
   if (jevStatsFlights.size >= MAX_CONCURRENT_JEV_STATS_AGGREGATES) {
     throw new Error("too many concurrent JEV stats aggregates");
   }
   const flight = refreshJevStatsAggregate(key, comboId, since);
+  flightPublications.set(flight, publication);
   jevStatsFlights.set(key, flight);
   try {
     return await flight;

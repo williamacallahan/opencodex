@@ -23,6 +23,8 @@ import {
   fencedLedgerAppendsActive, freezeLedgerAppends, heldLedgerAppends, resumeLedgerAppends, type LedgerAppendFence,
 } from "./ledger-append";
 import { closeLedgerFd, openLedgerSuccessor } from "./ledger-append-io";
+import { getConfigDir } from "../config";
+import { currentLedgerPublication, publishLedgerCutover, registerLedgerHomeSpelling, type LedgerCutover } from "./ledger-publication";
 import { WorkerChannel, WorkerTimeoutError } from "./ledger-retention-channel";
 import { OwnedFd } from "./ledger-retention-files";
 import type { TrimDeferReason } from "./ledger-retention-engine";
@@ -79,9 +81,11 @@ export function cancelLedgerTrim(): void {
 
 /**
  * Turn 1 opens the file the path names and checks it is the expected one (file I/O is allowed here); the
- * next turn resumes with no I/O; a handle the appender did not consume is closed in a third turn.
+ * next turn resumes with no I/O; a handle the appender did not consume is closed in a third turn. A cutover is
+ * installed in the resume turn itself: resuming only queues draining on a later turn, so no append callback and
+ * no reader runs between the resume and the install, and nothing here awaits or touches a file after it.
  */
-async function reopenAndResume(fence: LedgerAppendFence, path: string, expected: FileIdentity): Promise<boolean> {
+async function reopenAndResume(fence: LedgerAppendFence, path: string, expected: FileIdentity, change?: LedgerCutover): Promise<boolean> {
   await turn();
   let handle: ReturnType<typeof openLedgerSuccessor> | undefined;
   let matches = false;
@@ -98,6 +102,7 @@ async function reopenAndResume(fence: LedgerAppendFence, path: string, expected:
       resumed = true;
     } catch { /* the descriptor is still the caller's */ }
   }
+  if (resumed && change) publishLedgerCutover(change);
   if (handle && !resumed) {
     await turn();
     closeLedgerFd(handle.fd);
@@ -132,6 +137,11 @@ async function withSession<T>(
   const refused = precondition?.();
   if (refused) return stopped(refused);
   const canonical = binding?.home ?? canonicalHome(home);
+  // File I/O is allowed here, never in the install turn: readers may spell this directory the way the process is
+  // configured rather than the way this call was given it, and a later trim must still reach them.
+  registerLedgerHomeSpelling(home, canonical);
+  const serving = getConfigDir();
+  if (canonicalHome(serving) === canonical) registerLedgerHomeSpelling(serving, canonical);
   let reference: SpendLedgerOwnerLease;
   try {
     assertSpendLedgerOwnerHeld(canonical);
@@ -187,7 +197,7 @@ async function runTrim(input: { home: string; maxBytes: number }, test: LedgerTr
       return deferredFrom(reply.deferral);
     }
     if (reply.type !== "prepared") return { kind: "deferred", reason: "worker-failed" };
-    return cutOver(session, { path: usageLogPath(session.home), source: reply.source, started, deadline: started + attemptMs, finalizeMs: test?.finalizeMs ?? FINALIZE_REPLY_LIMIT_MS });
+    return cutOver(session, { path: usageLogPath(session.home), configuredHome: input.home, opId: reply.opId, source: reply.source, started, deadline: started + attemptMs, finalizeMs: test?.finalizeMs ?? FINALIZE_REPLY_LIMIT_MS });
     // Appends are the caller's to activate, after it has resolved the home: a trim never starts them itself.
   }, () => (fencedLedgerAppendsActive() ? undefined : "appender-inactive"));
 }
@@ -205,7 +215,7 @@ const deferredFrom = (deferral: { reason: TrimDeferReason; cleanup: string }): L
 });
 
 async function cutOver(
-  session: Session, context: { path: string; source: LiveIdentity; started: number; deadline: number; finalizeMs: number },
+  session: Session, context: { path: string; configuredHome: string; opId: string; source: LiveIdentity; started: number; deadline: number; finalizeMs: number },
 ): Promise<LedgerTrimOutcome> {
   const { channel } = session;
   // Cutover turn 1: no file I/O and no await between the lease and deadline checks, the freeze and the command.
@@ -241,7 +251,13 @@ async function cutOver(
     return outcome;
   }
   if (outcome.kind === "published") {
-    if (!await reopenAndResume(fence, context.path, outcome.publication.live)) {
+    // Another operation's reply, or an epoch that does not advance, is not this trim's cutover: nothing is installed.
+    if (outcome.publication.opId !== context.opId || outcome.publication.epoch <= (currentLedgerPublication(session.home)?.epoch ?? 0)) {
+      heldFence = fence;
+      return { kind: "cutover-uncertain", detail: "the trim worker published a cutover this trim did not start" };
+    }
+    const change: LedgerCutover = { home: session.home, configuredHome: context.configuredHome, publication: outcome.publication };
+    if (!await reopenAndResume(fence, context.path, outcome.publication.live, change)) {
       heldFence = fence;
       return { kind: "cutover-uncertain", detail: "the ledger path no longer names the published successor" };
     }
@@ -300,10 +316,15 @@ export function runLedgerTrimResolution(input: { home: string }, test?: LedgerTr
     const live = provedLive(outcome);
     const fence = keptFence() ?? heldLedgerAppends().fence;
     let result: LedgerResolutionOutcome = outcome;
+    // `nothing-pending` with a positive epoch covers an acknowledgement lost after the catalog commit: the resolution
+    // has already verified the published identity.
+    const publication = outcome.kind === "finished" ? outcome.publication
+      : outcome.kind === "nothing-pending" && outcome.live && outcome.epoch > 0 ? { epoch: outcome.epoch, live: outcome.live } : undefined;
+    const change: LedgerCutover | undefined = publication ? { home: session.home, configuredHome: input.home, publication } : undefined;
     if (fence && live) {
-      if (await reopenAndResume(fence, usageLogPath(session.home), live)) heldFence = null;
+      if (await reopenAndResume(fence, usageLogPath(session.home), live, change)) heldFence = null;
       else result = { kind: "appender-frozen", resolved: outcome };
-    }
+    } else if (!fence && change) publishLedgerCutover(change);
     if (outcome.kind === "aborted" && outcome.defect) throw new CleanupDefectError(outcome.defect);
     return result;
   }), { kind: "refused", refusal: "trim-in-progress" });

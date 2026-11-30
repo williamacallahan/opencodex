@@ -1,0 +1,362 @@
+/**
+ * A trim replaces `usage.jsonl` with a smaller file and installs a cutover for the home. A cache build that
+ * started on the retired file may finish after that, and a warm cache may be asked again: neither may hand a
+ * reader counts of rows the ledger no longer holds. Every case here replaces the ledger on disk and installs the
+ * cutover in the middle of the read it is about, then reads what a consumer sees.
+ */
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { flushConfigDirHardeningForTests } from "../../src/config/paths";
+import { flushWindowsSecretAclReapsBeforeRemoval } from "../../src/lib/windows-secret-acl";
+import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
+import { clearHealthHistoryCacheForTests, healthEvidenceForCandidate } from "../../src/routing/health";
+import { clearApiKeyUsageCacheForTests, readApiKeyUsageRollup } from "../../src/server/management/api-key-usage";
+import { handleManagementAPI } from "../../src/server/management-api";
+import {
+  addFinalRequestLog,
+  clearRequestLogsForTests,
+  getRequestLogEntries,
+  hydrateRequestLogsFromDisk,
+  requestLogRetainedStoreSnapshot,
+} from "../../src/server/request-log";
+import { getUsageAggregate, resetUsageAggregateCacheForTests } from "../../src/server/management/usage-aggregate-cache";
+import * as aggregateCacheModule from "../../src/server/management/usage-aggregate-cache";
+import { getUsageSummaryCacheEntry, resetUsageSummaryCacheForTests, setUsageSummaryCacheEntry } from "../../src/server/management/usage-summary-cache";
+import { getUsageSourceFacets, resetUsageSourceFacetsForTests } from "../../src/server/management/usage-source-facets";
+import type { OcxConfig } from "../../src/types";
+import * as archiveQueryModule from "../../src/usage/archive-query";
+import { resetUsageColdRebuildForTests, settleUsageColdRebuildForTests, UsageColdReadPendingError } from "../../src/usage/cold-rebuild-slot";
+import { resetFailureProjectionCacheForTests, getFailureProjection } from "../../src/usage/failure-projection-cache";
+import * as filterIndexModule from "../../src/usage/filter-index";
+import { publishLedgerCutover } from "../../src/usage/ledger-publication";
+import * as scannerModule from "../../src/usage/ledger-scanner";
+import * as logModule from "../../src/usage/log";
+import { resetUsageReadCacheForTests, type PersistedUsageEntry } from "../../src/usage/log";
+import { refreshUserCostOverlays } from "../../src/usage/user-cost-overlays";
+import { ManagementRequest } from "../helpers/management-auth";
+import { removeTreeWithRetry } from "../helpers/remove-tree";
+
+const NOW = Date.parse("2026-09-01T10:00:00.000Z");
+const config: OcxConfig = { port: 0, hostname: "127.0.0.1", defaultProvider: "test", providers: {} };
+
+let home = "";
+let previousHome: string | undefined;
+let installedEpoch = 0;
+const ledger = (): string => join(home, "usage.jsonl");
+
+function row(requestId: string, over: Partial<PersistedUsageEntry> = {}): PersistedUsageEntry {
+  return {
+    requestId, timestamp: NOW - 1_000, provider: "openai", model: "gpt-5.5", status: 200, durationMs: 1,
+    usageStatus: "reported", usage: { inputTokens: 1, outputTokens: 1 }, totalTokens: 2, ...over,
+  };
+}
+const lines = (prefix: string, count: number, over: Partial<PersistedUsageEntry> = {}): string =>
+  Array.from({ length: count }, (_, index) => `${JSON.stringify(row(`${prefix}-${index}`, over))}\n`).join("");
+
+/** Installs a cutover for the ledger that is on disk now, as a resolution does for a file already replaced. */
+function installCutover(): void {
+  const stat = statSync(ledger(), { bigint: true });
+  installedEpoch += 1;
+  publishLedgerCutover({
+    home, configuredHome: home,
+    publication: { epoch: installedEpoch, live: { ino: stat.ino.toString(), birthNs: stat.birthtimeNs.toString(), mount: { root: "/", source: "test", fsType: "test" } } },
+  });
+}
+
+/** What a trim does to every reader: a new file holding fewer rows replaces the ledger, then the cutover is installed. */
+function cutOver(successor: string): void {
+  writeFileSync(`${ledger()}.next`, successor);
+  renameSync(`${ledger()}.next`, ledger());
+  installCutover();
+}
+
+/** Runs the real scan, then cuts over before the caller learns the scan finished: its rows are the retired file's. */
+function cutOverAfterScan(successor: string): void {
+  const realScan = scannerModule.scanUsageLedgerCooperatively;
+  spyOn(scannerModule, "scanUsageLedgerCooperatively").mockImplementationOnce(async options => {
+    const scanned = await realScan(options);
+    cutOver(successor);
+    return scanned;
+  });
+}
+
+const requests = (result: Awaited<ReturnType<typeof getUsageAggregate>>): number => result.accumulator.summarize("all", NOW).summary.requests;
+
+async function managementGet(path: string): Promise<{ status: number; retryAfter: string | null; body: { error?: string | { code: string }; summary?: { requests: number } } }> {
+  const req = new ManagementRequest(`http://localhost${path}`, { method: "GET" });
+  const response = await handleManagementAPI(req, new URL(req.url), config, {});
+  if (!response) throw new Error(`no management route for ${path}`);
+  return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.json() };
+}
+
+beforeEach(() => {
+  previousHome = process.env.OPENCODEX_HOME;
+  home = mkdtempSync(join(tmpdir(), "ocx-publication-caches-"));
+  process.env.OPENCODEX_HOME = home;
+  installedEpoch = 0;
+  resetUsageAggregateCacheForTests();
+  resetUsageSourceFacetsForTests();
+  resetUsageSummaryCacheForTests();
+  resetUsageReadCacheForTests();
+  resetUsageColdRebuildForTests();
+  resetFailureProjectionCacheForTests();
+  clearApiKeyUsageCacheForTests();
+  clearHealthHistoryCacheForTests();
+  clearRequestLogsForTests();
+  closeRequestHistoryIndex();
+  refreshUserCostOverlays({ providers: {} } as unknown as OcxConfig);
+});
+
+afterEach(async () => {
+  spyOn(scannerModule, "scanUsageLedgerCooperatively").mockRestore();
+  await settleUsageColdRebuildForTests();
+  resetUsageColdRebuildForTests();
+  closeRequestHistoryIndex();
+  clearRequestLogsForTests();
+  resetUsageAggregateCacheForTests();
+  await flushConfigDirHardeningForTests();
+  await flushWindowsSecretAclReapsBeforeRemoval(home);
+  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = previousHome;
+  removeTreeWithRetry(home);
+});
+
+describe("held summaries and completed scans cannot cross cutover", () => {
+  test("a base scan that finished on the retired file is redone on the successor before anything is published", async () => {
+    writeFileSync(ledger(), lines("old", 40));
+    cutOverAfterScan(lines("new", 5));
+
+    expect(requests(await getUsageAggregate({ now: NOW }))).toBe(5);
+    // What was retained is the successor's answer, not the retired scan's.
+    expect(requests(await getUsageAggregate({ now: NOW }))).toBe(5);
+  });
+
+  test("a background build that finished on the retired file leaves no summary behind, and the retry answers from the successor", async () => {
+    writeFileSync(ledger(), lines("old", 40));
+    cutOverAfterScan(lines("new", 5));
+
+    const pending = await managementGet("/api/usage?range=all");
+    expect(pending.status).toBe(503);
+    expect(pending.body.error).toBe("usage_rebuilding");
+    await settleUsageColdRebuildForTests();
+
+    const retry = await managementGet("/api/usage?range=all");
+    expect(retry.status).toBe(200);
+    expect(retry.body.summary?.requests).toBe(5);
+  });
+
+  test("a dated summary is not served for a read that was held across a cutover", async () => {
+    writeFileSync(ledger(), lines("old", 40));
+    expect((await managementGet("/api/usage?range=all")).status).toBe(503);
+    await settleUsageColdRebuildForTests();
+    const warm = await managementGet("/api/usage?range=all");
+    expect(warm.body.summary?.requests).toBe(40);
+    // The cached summary is still valid for the file but no longer fresh, so a rebuild's pending answer would serve it dated.
+    const cached = getUsageSummaryCacheEntry("all:all");
+    if (!cached) throw new Error("the warm read cached no summary");
+    setUsageSummaryCacheEntry("all:all", { ...cached, freshUntil: 0 });
+
+    const held = spyOn(aggregateCacheModule, "getUsageAggregate").mockImplementationOnce(async () => {
+      cutOver(lines("new", 5));
+      throw new UsageColdReadPendingError("running");
+    });
+    try {
+      const crossed = await managementGet("/api/usage?range=all");
+      expect(crossed.status).toBe(503);
+      expect(crossed.body.error).toBe("usage_rebuilding");
+    } finally {
+      held.mockRestore();
+    }
+
+    let retry = await managementGet("/api/usage?range=all");
+    if (retry.status === 503) {
+      await settleUsageColdRebuildForTests();
+      retry = await managementGet("/api/usage?range=all");
+    }
+    expect(retry.status).toBe(200);
+    expect(retry.body.summary?.requests).toBe(5);
+  });
+});
+
+describe("warm readers stop serving retired rows", () => {
+  test("routing health does not serve evidence read from the retired ledger within its cache lifetime", () => {
+    const at = Date.now() - 60_000;
+    writeFileSync(ledger(), lines("old", 23, { provider: "a", model: "m1", timestamp: at }));
+    const input = { provider: "a", model: "m1", now: Date.now() };
+    expect(healthEvidenceForCandidate(input).sampleCount).toBe(23);
+
+    cutOver(lines("new", 3, { provider: "b", model: "m2", timestamp: at }));
+
+    expect(healthEvidenceForCandidate(input).sampleCount).toBeUndefined();
+  });
+
+  test("the Logs ring drops the rows it imported from the retired ledger and keeps the events logged since", () => {
+    const imported = Array.from({ length: 3 }, (_, index) => row(`old-${index}`));
+    expect(hydrateRequestLogsFromDisk(() => imported)).toBe(3);
+    addFinalRequestLog("live-1", Date.now(), { provider: "openai", model: "gpt-5.5" }, 200, { closeReason: "non_stream" });
+    expect(getRequestLogEntries().map(entry => entry.requestId)).toEqual(["old-0", "old-1", "old-2", "live-1"]);
+
+    cutOver(lines("new", 1));
+
+    expect(getRequestLogEntries().map(entry => entry.requestId)).toEqual(["live-1"]);
+    expect(requestLogRetainedStoreSnapshot().count).toBe(1);
+  });
+
+  test("a key rollup scan the scanner rejects after a cutover is redone, never recorded as a failure", async () => {
+    const keyed = { admissionKind: "configured", apiKeyId: "key-a" } as const;
+    writeFileSync(ledger(), lines("old", 40, keyed));
+    const realScan = scannerModule.scanUsageLedgerCooperatively;
+    let after: ReturnType<typeof readApiKeyUsageRollup> | undefined;
+    // The real scan reads the last retired row, then the ledger is replaced before the scan's final identity check.
+    spyOn(scannerModule, "scanUsageLedgerCooperatively").mockImplementationOnce(options => realScan({
+      ...options,
+      onEntry: (entry, rowStart) => {
+        options.onEntry(entry, rowStart);
+        if (entry.requestId !== "old-39") return;
+        cutOver(lines("new", 5, keyed));
+        after = readApiKeyUsageRollup(["key-a"], undefined, "background");
+      },
+    }));
+
+    expect(await readApiKeyUsageRollup(["key-a"], undefined, "background")).toEqual({ status: "pending" });
+    await settleUsageColdRebuildForTests();
+    expect(await after).toEqual({ status: "pending" });
+
+    const retry = await readApiKeyUsageRollup(["key-a"], undefined, "background");
+    if (retry.status !== "completed") throw new Error(`expected a completed rollup, got ${retry.status}`);
+    expect(retry.snapshot.rollup.get("key-a")).toMatchObject({ totalRequests: 5 });
+  });
+
+  test("a failure projection scan that finished on the retired file is redone on the successor", async () => {
+    const failing = { status: 502, usageStatus: "unreported", usage: undefined, totalTokens: undefined, failureCause: "upstream-fault" } as const;
+    writeFileSync(ledger(), lines("old", 7, failing));
+    cutOverAfterScan(lines("new", 2, failing));
+
+    const projection = await getFailureProjection();
+
+    expect(projection.groups.reduce((sum, group) => sum + group.count, 0)).toBe(2);
+  });
+
+  test("picker facets folded while a cutover was installed are not retained", async () => {
+    const at = Date.now() - 60_000;
+    const source = { client: "all" as const, device: { kind: "all" as const } };
+    const total = (facets: ReturnType<typeof getUsageSourceFacets>): number | undefined =>
+      facets.devices.find(device => device.device.kind === "all")?.requests;
+    // The ledger on disk is already the successor, so only the installed cutover separates the fold from a valid answer.
+    writeFileSync(ledger(), lines("rows", 3, { timestamp: at, client: "codex_cli" }));
+    const realRead = filterIndexModule.readUsageFilterCandidates;
+    const read = spyOn(filterIndexModule, "readUsageFilterCandidates").mockImplementationOnce(async query => {
+      const candidates = await realRead(query);
+      if (!candidates) return candidates;
+      const nextRows = candidates.nextIndexedRows;
+      // The cutover is installed right after the last page, so the fold completes under a newer publication than it began.
+      candidates.nextIndexedRows = () => {
+        const page = nextRows();
+        if (page.done) installCutover();
+        return page;
+      };
+      return candidates;
+    });
+    try {
+      expect(() => getUsageSourceFacets(source, [])).toThrow(UsageColdReadPendingError);
+      await settleUsageColdRebuildForTests();
+      // Nothing the retired fold produced answers: the file did not change, so only the commit check can refuse it.
+      expect(() => getUsageSourceFacets(source, [])).toThrow(UsageColdReadPendingError);
+      await settleUsageColdRebuildForTests();
+      expect(total(getUsageSourceFacets(source, []))).toBe(3);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  test("the timeline answers a retryable 503 for a fold that crossed a cutover, then the successor's models", async () => {
+    const at = Date.now() - 60_000;
+    const get = async (): Promise<{ status: number; body: { error?: string; availableModels?: string[] } }> => {
+      const req = new ManagementRequest("http://localhost/api/usage/timeline?hours=6", { method: "GET" });
+      const response = await handleManagementAPI(req, new URL(req.url), config, {});
+      if (!response) throw new Error("no timeline route");
+      return { status: response.status, body: await response.json() };
+    };
+    writeFileSync(ledger(), lines("old", 3, { timestamp: at, model: "retired-model", totalTokens: 7 }));
+    const warm = await get();
+    expect(warm.body.availableModels?.some(id => id.includes("retired-model"))).toBe(true);
+
+    cutOver(lines("new", 1, { timestamp: at, model: "kept-model", totalTokens: 7 }));
+    // A read begun before the cutover finishes after it: the cached fold of the retired file must not be served.
+    const retry = await get();
+    expect(retry.body.availableModels?.some(id => id.includes("retired-model")) ?? false).toBe(false);
+    expect(retry.body.availableModels?.some(id => id.includes("kept-model"))).toBe(true);
+  });
+
+  test("a timeline read that crosses a cutover while its snapshot is read is a retryable 503", async () => {
+    const at = Date.now() - 60_000;
+    writeFileSync(ledger(), lines("old", 3, { timestamp: at, model: "retired-model", totalTokens: 7 }));
+    const realRead = logModule.readUsageSnapshotForManagement;
+    const held = spyOn(logModule, "readUsageSnapshotForManagement").mockImplementationOnce(async (...args) => {
+      const snapshot = await realRead(...args);
+      cutOver(lines("new", 1, { timestamp: at, model: "kept-model", totalTokens: 7 }));
+      return snapshot;
+    });
+    const req = new ManagementRequest("http://localhost/api/usage/timeline?hours=6", { method: "GET" });
+    const crossed = await handleManagementAPI(req, new URL(req.url), config, {});
+    held.mockRestore();
+    expect(crossed?.status).toBe(503);
+    expect(((await crossed?.json()) as { error: string }).error).toBe("usage_rebuilding");
+
+    const req2 = new ManagementRequest("http://localhost/api/usage/timeline?hours=6", { method: "GET" });
+    const response = await handleManagementAPI(req2, new URL(req2.url), config, {});
+    const models = ((await response?.json()) as { availableModels: string[] }).availableModels;
+    expect(models.some(id => id.includes("kept-model"))).toBe(true);
+    expect(models.some(id => id.includes("retired-model"))).toBe(false);
+  });
+
+  test("a key rollup scan that failed before the token was installed is not remembered once it is", async () => {
+    const keyed = { admissionKind: "configured", apiKeyId: "key-a" } as const;
+    writeFileSync(ledger(), lines("old", 40, keyed));
+    const realScan = scannerModule.scanUsageLedgerCooperatively;
+    // The file is replaced and the scanner rejects, and only afterwards does the coordinator install the token.
+    spyOn(scannerModule, "scanUsageLedgerCooperatively").mockImplementationOnce(async options => {
+      const scanned = await realScan(options);
+      writeFileSync(`${ledger()}.next`, lines("new", 5, keyed));
+      renameSync(`${ledger()}.next`, ledger());
+      throw new scannerModule.UsageLedgerRebuildRequiredError("identity_mismatch");
+    });
+
+    expect(await readApiKeyUsageRollup(["key-a"], undefined, "background")).toEqual({ status: "pending" });
+    await settleUsageColdRebuildForTests();
+    installCutover();
+
+    expect(await readApiKeyUsageRollup(["key-a"], undefined, "background")).toEqual({ status: "pending" });
+    await settleUsageColdRebuildForTests();
+    const done = await readApiKeyUsageRollup(["key-a"], undefined, "background");
+    if (done.status !== "completed") throw new Error(`expected a completed rollup, got ${done.status}`);
+    expect(done.snapshot.rollup.get("key-a")).toMatchObject({ totalRequests: 5 });
+  });
+
+  test("an archive answer that crossed a cutover is a retryable 503, never a retired head with a successor minimum", async () => {
+    writeFileSync(ledger(), lines("old", 3));
+    const window = "since=2026-08-01T00:00:00.000Z&until=2026-08-01T06:00:00.000Z";
+    const realListing = archiveQueryModule.readArchiveListing;
+    const crossing = async (...args: Parameters<typeof realListing>) => {
+      const listing = await realListing(...args);
+      cutOver(lines(`next-${installedEpoch}`, 1));
+      return listing;
+    };
+    const listing = spyOn(archiveQueryModule, "readArchiveListing").mockImplementationOnce(crossing).mockImplementationOnce(crossing);
+    try {
+      const totals = await managementGet(`/api/usage/archive?${window}`);
+      expect(totals.status).toBe(503);
+      expect(totals.retryAfter).not.toBeNull();
+      const rows = await managementGet(`/api/usage/archive/rows?${window}`);
+      expect(rows.status).toBe(503);
+      expect(rows.retryAfter).not.toBeNull();
+
+      expect((await managementGet(`/api/usage/archive?${window}`)).status).toBe(200);
+      expect((await managementGet(`/api/usage/archive/rows?${window}`)).status).toBe(200);
+    } finally {
+      listing.mockRestore();
+    }
+  });
+});

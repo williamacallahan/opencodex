@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAppOwnedMemoryForTests } from "../../src/lib/app-owned-memory";
 import { getFilteredUsageAggregate, getUsageAggregate, resetUsageAggregateCacheForTests } from "../../src/server/management/usage-aggregate-cache";
 import { getUsageSourceFacets, resetUsageSourceFacetsForTests } from "../../src/server/management/usage-source-facets";
 import { settleUsageColdRebuildForTests, UsageColdReadPendingError } from "../../src/usage/cold-rebuild-slot";
+import { publishLedgerCutover } from "../../src/usage/ledger-publication";
 import { UsageLedgerRebuildRequiredError } from "../../src/usage/ledger-scanner";
 import {
   readUsageFilterCandidates,
@@ -286,4 +287,94 @@ describe("filtered usage index generation trust", () => {
       rows!.close();
     }
   });
+});
+
+describe("a ledger replaced by a trim", () => {
+  test("old offsets cannot publish or answer on the successor", async () => {
+    writeFileSync(ledgerPath(), filler);
+    const query = { provider: null, model: null, apiKeyId: "key-f" };
+    // Opened before the trim and not used until after it: both pagers are held across the cutover.
+    const held = await readUsageFilterCandidates(query);
+    if (!held) throw new Error("the index did not build");
+
+    const publishedOffset = (): number => {
+      const index = new Database(usageFilterIndexPath(testDir), { readonly: true });
+      try { return Number((index.query("SELECT value FROM usage_filter_index_meta WHERE key = 'indexed_offset'").get() as { value: string }).value); } finally { index.close(); }
+    };
+    appendFileSync(ledgerPath(), grown);
+    let reachPublish!: () => void;
+    const atPublish = new Promise<void>(resolve => { reachPublish = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    // What the index claims when the successor's rebuild is about to publish: nothing the retired file's append read may be in it.
+    let watermarkBeforeSuccessor: number | undefined;
+    setUsageFilterIndexTestHooksForTests({
+      beforePublish: async ({ stagedGeneration, publishedGeneration }) => {
+        if (stagedGeneration !== publishedGeneration) { watermarkBeforeSuccessor ??= publishedOffset(); return; }
+        reachPublish();
+        await gate;
+      },
+    });
+    const appending = readUsageFilterCandidates(query);
+    await atPublish;
+
+    // The trim: a smaller file with the newest rows replaces the ledger, then its publication is installed.
+    const retained = filler.split("\n").slice(300, 400).join("\n") + "\n" + grown;
+    writeFileSync(join(testDir, "usage.jsonl.next"), retained);
+    renameSync(join(testDir, "usage.jsonl.next"), ledgerPath());
+    const stat = statSync(ledgerPath(), { bigint: true });
+    publishLedgerCutover({
+      home: testDir, configuredHome: testDir,
+      publication: { epoch: 1, live: { ino: stat.ino.toString(), birthNs: stat.birthtimeNs.toString(), mount: { root: "/", source: "test", fsType: "test" } } },
+    });
+    // Right after the install, while the index still publishes the generation the pagers were opened on.
+    expect(() => held.nextPage()).toThrow(UsageLedgerRebuildRequiredError);
+    expect(() => held.nextIndexedRows()).toThrow(UsageLedgerRebuildRequiredError);
+    release();
+
+    const successor = await appending;
+    if (!successor) throw new Error("the successor was not indexed");
+    expect(watermarkBeforeSuccessor).toBe(Buffer.byteLength(filler));
+    expect(successor.snapshot.indexedOffset).toBe(Buffer.byteLength(retained));
+    expect(successor.nextPage()).toHaveLength(104);
+    successor.close();
+    held.close();
+  }, 30_000);
+
+  test("a filtered read that starts after the cutover is told to retry, starts no scan beside the old ingest, and converges on the successor", async () => {
+    writeFileSync(ledgerPath(), filler);
+    const query = { provider: null, model: null, apiKeyId: "key-f" };
+    let reachStaging!: () => void;
+    const atStaging = new Promise<void>(resolve => { reachStaging = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    setUsageFilterIndexTestHooksForTests({ afterStagingRegistered: async () => { reachStaging(); await gate; } });
+    const first = readUsageFilterCandidates(query);
+    await atStaging;
+
+    const retained = filler.split("\n").slice(300, 400).join("\n") + "\n" + grown;
+    writeFileSync(join(testDir, "usage.jsonl.next"), retained);
+    renameSync(join(testDir, "usage.jsonl.next"), ledgerPath());
+    const stat = statSync(ledgerPath(), { bigint: true });
+    publishLedgerCutover({
+      home: testDir, configuredHome: testDir,
+      publication: { epoch: 1, live: { ino: stat.ino.toString(), birthNs: stat.birthtimeNs.toString(), mount: { root: "/", source: "test", fsType: "test" } } },
+    });
+    // The old ingest still holds the index. The reader gets the pending answer at once: no streamed answer, and it
+    // does not wait out the old ingest either.
+    const second = getFilteredUsageAggregate({ apiKeyId: "key-f" }).then(() => "answered", error => error);
+    expect(await Promise.race([second, Bun.sleep(2_000).then(() => "waited on the old ingest")])).toBeInstanceOf(UsageColdReadPendingError);
+
+    release();
+    (await first.catch(() => null))?.close();
+    const requests = async () => (await getFilteredUsageAggregate({ apiKeyId: "key-f" })).accumulator.summarize("all", Date.now()).summary.requests;
+    let converged: number | undefined;
+    for (let attempt = 0; attempt < 5 && converged === undefined; attempt += 1) {
+      try { converged = await requests(); } catch (error) {
+        if (!(error instanceof UsageColdReadPendingError)) throw error;
+        await settleUsageColdRebuildForTests();
+      }
+    }
+    expect(converged).toBe(104);
+  }, 30_000);
 });

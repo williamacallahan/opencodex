@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { UsageColdReadPendingError } from "../../usage/cold-rebuild-slot";
 import { observedUsageRevision, observeUsageRevision } from "../../usage/revision-observation";
+import { currentLedgerPublication } from "../../usage/ledger-publication";
 import { readFileSync } from "node:fs";
 import type { CatalogModel } from "../../codex/catalog";
 import { catalogModelSlug, invalidateCodexModelsCache, nativeModelRows, uniqueCatalogModelsForPublicList } from "../../codex/catalog";
 import {
   DEFAULT_SUBAGENT_MODELS,
   codexAutoStartEnabled,
+  getConfigDir,
   hasOwnProvider,
   isValidProviderName,
   multiAgentGuidanceEnabled,
@@ -338,6 +340,10 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       const cacheKey = `${range}:${surface}`;
       const effectiveReadLimit = config.managementUsageMaxReadBytes ?? 64 * 1024 * 1024;
       const observed = currentUsageLogRevision();
+      // A cutover installed after this point retires every answer this request waits for: it answers
+      // `usage_rebuilding`, and a build that finishes afterwards offers nothing.
+      const publication = currentLedgerPublication(getConfigDir);
+      const ledgerCrossed = (): boolean => currentLedgerPublication(getConfigDir) !== publication;
       const observedTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       // Filtered responses never read or write this cache. A cached summary stays valid while the
       // ledger only grows past the revision last observed with it; a shrink, a replacement or a
@@ -358,6 +364,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       if (cached && !cachedValid && !rewritten) discardUsageSummaryCacheEntry(cacheKey);
       if (filterRequested) {
         const filteredAggregate = await getFilteredUsageAggregate(filter, window, "background");
+        if (ledgerCrossed()) throw new UsageColdReadPendingError("running");
         if (sessionGuard) {
           const denied = sessionGuard(ctx, "dashboard");
           if (denied) return expiredUsageSession();
@@ -433,15 +440,16 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
           configuredApiKeyIds,
           managementUsageMaxReadBytes: effectiveReadLimit,
           cold: "background",
-          onBuilt: built => { cacheBaseSummaries(built, Date.now(), true); },
+          onBuilt: built => { if (!ledgerCrossed()) cacheBaseSummaries(built, Date.now(), true); },
         });
       } catch (failure) {
         // While the rebuild runs, a summary still valid for this file is the dated answer.
-        if (failure instanceof UsageColdReadPendingError && cached && cachedValid) {
+        if (failure instanceof UsageColdReadPendingError && cached && cachedValid && !ledgerCrossed()) {
           return jsonResponse({ ...refreshedUsageSummary(cached.summary, range, now), snapshotAt: new Date(cached.revisionReadAt).toISOString() });
         }
         throw failure;
       }
+      if (ledgerCrossed()) throw new UsageColdReadPendingError("running");
       return jsonResponse(cacheBaseSummaries(aggregate, now));
     } catch (failure) {
       if (sessionGuard && sessionGuard(ctx, "dashboard")) return expiredUsageSession();
