@@ -24,7 +24,7 @@ import {
   isDeclaredReasoningEffort,
   resolveEffortAtOrBelow,
 } from "../../reasoning-effort";
-import { admissionMayUseMeteredComboTargets, resolveAdmissionModelScope, routeAllowedByScope } from "../admission-model-scope";
+import { admissionMayUseMeteredComboTargets, resolveAdmissionModelScope, routeAllowedByScope, scopedComboTargetRoute } from "../admission-model-scope";
 import { recordAttemptRequestedEffort } from "../request-log";
 import {
   CODEX_TEXT_GUARDED_BUDGET_POLICY,
@@ -673,12 +673,8 @@ export async function executeComboResponses(
   // target must still be reachable from the primary under the current fallback policy.
   const failoverOrder = (combo.strategy ?? "failover") === "failover";
   // A target's concrete route when this caller's key may reach it; an unresolvable target is unreachable.
-  const scopedRoute = (target: (typeof combo.targets)[number]) => {
-    try {
-      const route = routeConcreteModel(config, `${target.provider}/${target.model}`);
-      return routeAllowedByScope(admissionScope, route) ? route : undefined;
-    } catch { return undefined; }
-  };
+  const scopedRoute = (target: (typeof combo.targets)[number]) =>
+    scopedComboTargetRoute(admissionScope, target, selector => routeConcreteModel(config, selector));
   let handleOwner = comboTurnStateOwner(req.headers, body);
   let turnRebuilt = false;
   let rebuiltFromTarget: (typeof combo.targets)[number] | undefined;

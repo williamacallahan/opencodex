@@ -660,7 +660,7 @@ describe("a combo shadow-call target enters the failover loop (#4129)", () => {
 
   test("carries helper conversation isolation into concrete combo children", () => {
     const prepare = readFileSync(repoPath("src/server/responses/request-prepare.ts"), "utf8");
-    const comboDispatchStart = prepare.indexOf("return requestDispatchers.handleComboResponses(");
+    const comboDispatchStart = prepare.indexOf("requestDispatchers.handleComboResponses(");
     const comboDispatchEnd = prepare.indexOf("let unreadableEncryptedAgentTask", comboDispatchStart);
     expect(comboDispatchStart).toBeGreaterThanOrEqual(0);
     expect(comboDispatchEnd).toBeGreaterThan(comboDispatchStart);

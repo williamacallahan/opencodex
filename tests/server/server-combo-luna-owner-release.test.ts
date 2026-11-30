@@ -32,6 +32,8 @@ const reasoning = (issuer: string) => ({ type: "reasoning", id: `rs_${issuer}`, 
 const call = (issuer: string) => ({ type: "function_call", call_id: `call_${issuer}`, name: "lookup", arguments: "{}" });
 const output = (issuer: string) => ({ type: "function_call_output", call_id: `call_${issuer}`, output: `found ${issuer}` });
 const nativeHistory = [question, reasoning("native"), call("native"), output("native")];
+// Omitting `store` leaves a summary-less reasoning transcript bound to its owner; `store: false` makes it portable.
+const ownerBound = { store: undefined };
 
 function completed(issuer: string, items: unknown[]) {
   const frames = items.map((item, output_index) => ({ type: "response.output_item.done", output_index, item }));
@@ -83,20 +85,21 @@ async function post(input: unknown[], log: RequestLogContext = { provider: "", m
 }
 
 function expectRelayHistory(issuers: string[]) {
-  expect(relayInput.filter(entry => entry.type === "reasoning")).toEqual(issuers.includes("relay") ? [reasoning("relay")] : []);
+  const { id: _localId, ...portedRelay } = reasoning("relay");
+  expect(relayInput.filter(entry => entry.type === "reasoning")).toEqual(issuers.includes("relay") ? [portedRelay] : []);
   expect(relayInput.filter(entry => entry.call_id)).toEqual(issuers.flatMap(issuer => [call(issuer), output(issuer)]));
 }
 
-test("a cooling native owner releases a stateless tool turn", async () => {
-  expect((await post([question])).text).toContain(reasoning("native").encrypted_content);
+test("a cooling native owner releases an owner-bound tool turn", async () => {
+  expect((await post([question], undefined, {}, ownerBound)).text).toContain(reasoning("native").encrypted_content);
   coolComboTarget("luna", native, { status: 503, retryAfter: "120" });
   coolComboTarget("luna", relay, { status: 503, retryAfter: "60" });
-  const held = await post(nativeHistory);
+  const held = await post(nativeHistory, undefined, {}, ownerBound);
   expect(held.status).toBe(503);
   expect(held.text).toContain("conversation owner is cooling down");
   clearComboTargetCooldowns("luna", [`relay/${model}`]);
   const log: RequestLogContext = { provider: "", model: "" };
-  const result = await post(nativeHistory, log);
+  const result = await post(nativeHistory, log, {}, ownerBound);
   expect(result.status).toBe(200);
   expect(result.text).toContain("response.completed");
   expectRelayHistory(["native"]);
@@ -109,7 +112,7 @@ test("a second tool result on the replacement store does not replay the old owne
   nativeReply = () => Response.json({ error: { code: "usage_limit_reached", message: "Limit reached" } }, { status: 429 });
   const move: RequestLogContext = { provider: "", model: "" };
   expect((await post(nativeHistory, move)).text).toContain(reasoning("relay").encrypted_content);
-  expect(move.routeDecision?.selected.reason).toBe("luna-owner-spent-ported");
+  expect(move.routeDecision?.selected.reason).toBe("luna-reserve-first");
   expectRelayHistory(["native"]);
   relayReply = () => completed("final", []);
   const mixed = [...nativeHistory, reasoning("relay"), call("relay"), output("relay")];
@@ -120,17 +123,16 @@ test("a second tool result on the replacement store does not replay the old owne
   expectRelayHistory(["native", "relay"]);
 });
 
-test.each(["no handle", "no recall or handle", "expired header", "expired metadata", "live but unavailable"] as const)(
+test.each(["expired header", "expired metadata", "live but unavailable"] as const)(
   "Luna starts a fresh Reserve turn with complete tool history (%s)", async mode => {
     expect((await post([question])).text).toContain(reasoning("native").encrypted_content);
-    if (mode === "no recall or handle") clearComboRecallForTests();
-    const handle = mode.startsWith("no ") ? undefined : issueTurnStateHandle("fixture-turn-state", turnStateBinding("openai",
+    const handle = issueTurnStateHandle("fixture-turn-state", turnStateBinding("openai",
       new Headers({ authorization: "Bearer fixture-other-access", "chatgpt-account-id": "fixture-other-seat" })));
     if (mode !== "live but unavailable") resetTurnStateHandlesForTests();
     clearThreadAccountMap();
     nativeReply = () => completed("replacement", []);
     const log: RequestLogContext = { provider: "", model: "" };
-    const headers: Record<string, string> = handle && mode !== "expired metadata" ? { [TURN_STATE_HEADER]: handle } : {};
+    const headers: Record<string, string> = mode !== "expired metadata" ? { [TURN_STATE_HEADER]: handle } : {};
     const extra = mode === "expired metadata" ? { client_metadata: { [TURN_STATE_HEADER]: handle, keep: "client-value" } } : {};
     const result = await post(nativeHistory, log, headers, extra);
     expect(result.status).toBe(200);
@@ -143,7 +145,24 @@ test.each(["no handle", "no recall or handle", "expired header", "expired metada
   },
 );
 
-test("a zero-send owner refusal can rebuild on the only configured Reserve seat", async () => {
+// Without a turn-state handle a store:false transcript is portable, so Reserve takes it directly instead of rebuilding it.
+test.each(["owner recall kept", "owner recall lost"] as const)("Luna sends a handle-less store:false tool history straight to Reserve (%s)", async mode => {
+  expect((await post([question])).text).toContain(reasoning("native").encrypted_content);
+  if (mode === "owner recall lost") clearComboRecallForTests();
+  clearThreadAccountMap();
+  nativeReply = () => completed("replacement", []);
+  const log: RequestLogContext = { provider: "", model: "" };
+  const result = await post(nativeHistory, log);
+  expect(result.status).toBe(200);
+  expect(result.text).toContain("resp_replacement");
+  expect(log.attempts?.filter(attempt => attempt.sendCount).map(attempt => attempt.wireModel)).toEqual(["gpt-reserve"]);
+  expect(nativeRequest?.headers.get(TURN_STATE_HEADER)).toBeNull();
+  const { id: _localId, ...portedNative } = reasoning("native");
+  expect(nativeBody?.input.filter(entry => entry.type === "reasoning")).toEqual([portedNative]);
+  expect(nativeBody?.input.filter(entry => entry.call_id)).toEqual([call("native"), output("native")]);
+});
+
+test("a store:false turn lands on the only configured Reserve seat with a single send", async () => {
   const oneSeat: OcxConfig = { ...config, combos: { luna: { strategy: "failover", targets: [native] } } };
   expect((await post([question], undefined, {}, {}, oneSeat)).status).toBe(200);
   clearThreadAccountMap();
@@ -153,11 +172,64 @@ test("a zero-send owner refusal can rebuild on the only configured Reserve seat"
   expect(result.status).toBe(200);
   expect(result.text).toContain("resp_single_seat");
   expect(log.attempts?.map(attempt => [attempt.sendCount, attempt.wireModel]))
-    .toEqual([[0, undefined], [1, "gpt-reserve"]]);
+    .toEqual([[1, "gpt-reserve"]]);
+});
+
+test("a store:false orphan result with no handle or owner is terminal, and the complete pair starts on Reserve", async () => {
+  const orphan = await post([question, reasoning("native"), output("native")]);
+  expect(orphan.status).toBe(409);
+  expect(orphan.headers.get("x-should-retry")).toBe("false");
+  expect(nativeRequest).toBeUndefined();
+  expect(relayInput).toEqual([]);
+  nativeReply = () => completed("paired", []);
+  const log: RequestLogContext = { provider: "", model: "" };
+  const paired = await post(nativeHistory, log);
+  expect(paired.status).toBe(200);
+  expect(paired.text).toContain("resp_paired");
+  expect(log.attempts?.filter(attempt => attempt.sendCount).map(attempt => attempt.wireModel)).toEqual(["gpt-reserve"]);
+});
+
+const shell = { type: "local_shell_call", call_id: "call_shell", action: { type: "exec", command: ["ls"] }, status: "completed" };
+const shellResult = { type: "function_call_output", call_id: "call_shell", output: "found shell" };
+const secondResult = { ...output("native"), output: "found native later" };
+test.each([
+  ["a local shell call answered by function_call_output", [question, reasoning("native"), shell, shellResult], [shell, shellResult]],
+  ["two results for one call, the second after another complete pair",
+    [question, reasoning("native"), call("native"), output("native"), call("other"), output("other"), secondResult],
+    [call("native"), output("native"), call("other"), output("other"), secondResult]],
+  ["a keyless function_call_output carrying external task input",
+    [question, reasoning("native"), { type: "function_call_output", output: "external task" }, call("native"), output("native")],
+    [call("native"), output("native")]],
+  ["a call with no result yet", [question, reasoning("native"), call("native")], [call("native")]],
+] as const)("a handle-less store:false transcript with %s starts on Reserve", async (_, input, pairs) => {
+  expect((await post([question])).text).toContain(reasoning("native").encrypted_content);
+  clearThreadAccountMap();
+  nativeReply = () => completed("lenient", []);
+  const log: RequestLogContext = { provider: "", model: "" };
+  const result = await post([...input], log);
+  expect(result.status).toBe(200);
+  expect(result.text).toContain("resp_lenient");
+  expect(log.attempts?.filter(attempt => attempt.sendCount).map(attempt => attempt.wireModel)).toEqual(["gpt-reserve"]);
+  expect(nativeBody?.input.filter(entry => entry.call_id)).toEqual(pairs);
+});
+
+test("a live but unavailable owner refused with no send retries the only seat once as Reserve", async () => {
+  const oneSeat: OcxConfig = { ...config, combos: { luna: { strategy: "failover", targets: [native] } } };
+  expect((await post([question], undefined, {}, {}, oneSeat)).status).toBe(200);
+  const handle = issueTurnStateHandle("fixture-turn-state", turnStateBinding("openai",
+    new Headers({ authorization: "Bearer fixture-other-access", "chatgpt-account-id": "fixture-other-seat" })));
+  clearThreadAccountMap();
+  nativeReply = () => completed("single_seat_handle", []);
+  const log: RequestLogContext = { provider: "", model: "" };
+  const result = await post(nativeHistory, log, { [TURN_STATE_HEADER]: handle }, {}, oneSeat);
+  expect(result.status).toBe(200);
+  expect(result.text).toContain("resp_single_seat_handle");
+  expect(log.attempts?.map(attempt => [attempt.sendCount, attempt.wireModel])).toEqual([[0, undefined], [1, "gpt-reserve"]]);
+  expect(nativeRequest?.headers.get(TURN_STATE_HEADER)).toBeNull();
 });
 
 test("missing owner and an incomplete tool history are terminal even without a turn handle", async () => {
-  const result = await post([question, reasoning("native"), output("native")]);
+  const result = await post([question, reasoning("native"), output("native")], undefined, {}, ownerBound);
   expect(result.status).toBe(409);
   expect(result.headers.get("x-should-retry")).toBe("false");
   expect(nativeRequest).toBeUndefined();
@@ -187,6 +259,7 @@ test.each([
   ["stored turn", nativeHistory, { store: true }],
   ["unresolved response id", nativeHistory, { previous_response_id: "resp_missing" }],
   ["item reference", [...nativeHistory, { type: "item_reference", id: "msg_missing" }], {}],
+  ["two results for one call", [...nativeHistory, secondResult], {}],
   ["orphan result", [question, output("native")], {}],
   ["pending tool call", [question, call("native")], {}],
   ["missing tool arguments", [question, { ...call("native"), arguments: undefined }, output("native")], {}],

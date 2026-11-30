@@ -123,7 +123,8 @@ export function clampObservedModelLimits(
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
   });
 }
-export function resolveModelPolicy(input: ResolveModelPolicyInput): ResolvedModelPolicy {
+type ProviderPolicyInputs = Pick<ResolveModelPolicyInput, "provider" | "providerName" | "effectiveAuth" | "registryEntry" | "transportMatchedRegistry">;
+function prepareProviderPolicy(input: ProviderPolicyInputs) {
   const entry = input.transportMatchedRegistry ? input.registryEntry : undefined;
   const provider = input.provider;
   const providerPolicy: Partial<StaticProviderPolicyShape> = {};
@@ -284,6 +285,60 @@ export function resolveModelPolicy(input: ResolveModelPolicyInput): ResolvedMode
       (providerPolicy.modelReasoningEffortMap ??= {})[directModel] = {};
     }
   }
+  // Declarations by folded model id, built on first use. `providerPolicy.modelCapabilities` is already
+  // merged per case-equal group, so each folded id has one row; a row then needs one lookup instead
+  // of a walk over every declaration.
+  let capabilityIndex: Map<string, ModelCapabilities> | undefined;
+  const declarationFor = (modelId: string): ModelCapabilities | undefined => {
+    capabilityIndex ??= new Map(Object.entries(providerPolicy.modelCapabilities ?? {}).map(([id, row]) => [id.toLowerCase(), row]));
+    return capabilityIndex.get(modelId.toLowerCase());
+  };
+  return { entry, providerPolicy, providerProvenance, registryServiceTierDefaults, resolvedAuthMode, fastOff, declarationFor };
+}
+
+type PreparedProvider = ReturnType<typeof prepareProviderPolicy>;
+// The gather owner is the only registrant. A later admission has a distinct object even with the
+// same provider name and catalog TTL, so nothing here outlives its gather.
+const catalogProviders = new WeakMap<OcxProviderConfig, { name: string; prepared?: PreparedProvider }>();
+
+/**
+ * Freeze `provider` at every depth (unlike `recursivelyFreeze`, a child of an already-frozen parent
+ * is still frozen), register it for prepared catalog policy, and return it.
+ *
+ * Precondition: plain JSON-shaped data with no cycles, Maps, Sets, accessors or symbol keys. It
+ * holds at the only call site, `captureProviderGather`: the input is fresh from `detachedClone`
+ * (which rebuilds objects from own enumerable string keys and arrays by map, so a Map or Set
+ * would already have become `{}`), and `enrichProviderFromRegistry` and the seed fill only assign
+ * spreads, array copies, `structuredClone` results and scalars into it.
+ */
+export function freezeCatalogPolicyInput(name: string, provider: OcxProviderConfig): OcxProviderConfig {
+  freezeEveryDepth(provider);
+  catalogProviders.set(provider, { name });
+  return provider;
+}
+function freezeEveryDepth(value: unknown): void {
+  if (!value || typeof value !== "object") return;
+  for (const nested of Object.values(value)) freezeEveryDepth(nested);
+  Object.freeze(value);
+}
+
+export function catalogRowModelPolicy(name: string, provider: OcxProviderConfig, id: string): ResolvedPerModelStaticPolicy {
+  const input: ResolveModelPolicyInput = { providerName: name, provider, modelId: id, transportMatchedRegistry: false,
+    modelCapabilities: provider.modelCapabilities?.[id], ...(provider.authMode ? { effectiveAuth: { authMode: provider.authMode } } : {}) };
+  const captured = catalogProviders.get(provider);
+  const prepared = captured?.name === name ? captured.prepared ??= prepareProviderPolicy(input) : prepareProviderPolicy(input);
+  return resolvePrepared(input, prepared, true);
+}
+
+export function resolveModelPolicy(input: ResolveModelPolicyInput): ResolvedModelPolicy {
+  return resolvePrepared(input, prepareProviderPolicy(input), false);
+}
+
+function resolvePrepared(input: ResolveModelPolicyInput, prepared: PreparedProvider, modelOnly: true): ResolvedPerModelStaticPolicy;
+function resolvePrepared(input: ResolveModelPolicyInput, prepared: PreparedProvider, modelOnly: false): ResolvedModelPolicy;
+function resolvePrepared(input: ResolveModelPolicyInput, prepared: PreparedProvider, modelOnly: boolean): ResolvedPerModelStaticPolicy | ResolvedModelPolicy {
+  const { entry, providerPolicy, providerProvenance, registryServiceTierDefaults, resolvedAuthMode, fastOff, declarationFor } = prepared;
+  const provider = input.provider;
   const modelValue = <T>(record: Readonly<Record<string, T>> | undefined): T | undefined =>
     legacyModelValue(record, input.modelId);
   const modelSource = <T>(operator: Readonly<Record<string, T>> | undefined, registry: Readonly<Record<string, T>> | undefined): StaticPolicySource =>
@@ -333,13 +388,15 @@ export function resolveModelPolicy(input: ResolveModelPolicyInput): ResolvedMode
     : exactMaxInputTokens;
   const exactMaxOutputTokens = modelValue(providerPolicy.modelMaxOutputTokens);
   const modelMaxOutputTokens = exactMaxOutputTokens ?? providerPolicy.defaultMaxOutputTokens;
+  const declaredCapabilities = input.modelCapabilities
+    ? { ...declarationFor(input.modelId), ...input.modelCapabilities }
+    : declarationFor(input.modelId);
   const reasoningCapabilities = reasoningCapabilitiesFromConfig({
     ...providerPolicy,
     adapter: providerPolicy.adapter ?? provider.adapter,
     baseUrl: providerPolicy.baseUrl ?? provider.baseUrl,
-    ...(input.modelCapabilities ? { modelCapabilities: mergeReasoningModelCapabilities(
-      providerPolicy.modelCapabilities, { [input.modelId]: input.modelCapabilities },
-    ) } : {}),
+    // The resolver reads only this model's declaration, so overlay just that one.
+    modelCapabilities: declaredCapabilities ? { [input.modelId]: declaredCapabilities } : undefined,
   }, input.modelId);
   const modelReasoningEfforts = reasoningCapabilities.supportsReasoningEffort === false ? []
     : modelValue(providerPolicy.modelReasoningEfforts) ?? providerPolicy.reasoningEfforts;
@@ -377,6 +434,7 @@ export function resolveModelPolicy(input: ResolveModelPolicyInput): ResolvedMode
       ? { responsesTerminalRepair: entry.modelResponsesTerminalRepair[normalizedModelId] }
       : {}),
   };
+  if (modelOnly) return recursivelyFreeze(detachedClone(model));
   const modelProvenance: Partial<Record<keyof ResolvedPerModelStaticPolicy, StaticPolicySource>> = {
     adapter: adapterSource,
   };

@@ -98,9 +98,25 @@ export function prepareLunaReplay(body: unknown, expanded: boolean, headers: Hea
     ? { kind: "portable", body: scrubbed, ownerBody: full } : { kind: "bound", reason: "encrypted-reasoning" };
 }
 
+/**
+ * Deliberately narrow: the stateless port had no check between 272bd82487 and 05985e8717, and every rule added beyond
+ * this one re-bound a valid client shape to a cooling owner, so only a result naming an absent call is refused.
+ */
+export function hasOrphanToolResult(input: unknown[]): boolean {
+  const calls = new Set<string>();
+  for (const item of input) {
+    if (!isPlainObject(item)) continue;
+    if (item.type === "function_call" || item.type === "custom_tool_call" || item.type === "local_shell_call") {
+      if (typeof item.call_id === "string") calls.add(item.call_id);
+    } else if ((item.type === "function_call_output" || item.type === "custom_tool_call_output")
+      && typeof item.call_id === "string" && !calls.has(item.call_id)) return true;
+  }
+  return false;
+}
+
 export function portSpentLunaReasoning(body: unknown, expanded: boolean, headers: Headers): unknown | undefined {
   const full = stripPreviousResponseId(body, expanded);
-  if (!isPlainObject(full) || full.store === true || !Array.isArray(full.input)) return undefined;
+  if (!isPlainObject(full) || full.store === true || !Array.isArray(full.input) || hasOrphanToolResult(full.input)) return undefined;
   const boundary = closedReasoningPrefix(full.input);
   const input: unknown[] = [];
   for (const [index, item] of full.input.entries()) {

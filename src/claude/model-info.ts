@@ -163,6 +163,9 @@ export function buildAnthropicModelInfos(
   // Operator label for a routed row (`providers.<p>.modelDisplayNames`); undefined keeps the
   // raw-id label. Native rows never consult it, so a configured name cannot rename a native.
   routedDisplayName?: (model: CatalogModel) => string | undefined,
+  // The admitted key's reach. Every real selector id is still reserved from the FULL roster, so a
+  // row withheld here can never have its id reissued as another row's synthetic variant.
+  listed?: { native(slug: string): boolean; routed(model: CatalogModel): boolean },
 ): AnthropicModelInfo[] {
   const out: AnthropicModelInfo[] = [];
   const seen = new Set<string>();
@@ -242,10 +245,12 @@ export function buildAnthropicModelInfos(
     out.push(fast);
     return fast;
   };
+  const withheld = new Set<AnthropicModelInfo>();
   for (const slug of nativeSlugs) {
     const id = idStyle === "readable" ? claudeCodeNativeAlias(slug) : aliasForRoute("native", slug);
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const nativeStart = out.length;
     const nativeWindow = nativeOpenAiContextWindow(slug, nativeContextCap);
     const nativeMaxInput = nativeOpenAiMaxInputTokens(slug, nativeContextCap);
     // max_input_tokens is an INPUT limit, so it follows the measured input ceiling rather
@@ -260,6 +265,7 @@ export function buildAnthropicModelInfos(
       const fast = pushFastVariant(info);
       if (fast) push1mVariant(fast, nativeWindow, nativeMaxInput);
     }
+    if (listed && !listed.native(slug)) for (const row of out.slice(nativeStart)) withheld.add(row);
   }
   const nativeEnd = out.length;
   const routedGroups = new Map<CatalogModel, AnthropicModelInfo[]>();
@@ -308,13 +314,15 @@ export function buildAnthropicModelInfos(
     // aggregated supportsServiceTier the row already carries.
     if (fastRows?.(m) === true) pushFastVariant(info);
     routedGroups.set(m, out.slice(groupStart));
+    if (listed && !listed.routed(m)) for (const row of routedGroups.get(m)!) withheld.add(row);
   }
-  if (!ordering?.modelPickerOrder?.length) return out;
+  const visible = (rows: AnthropicModelInfo[]): AnthropicModelInfo[] => withheld.size === 0 ? rows : rows.filter(row => !withheld.has(row));
+  if (!ordering?.modelPickerOrder?.length) return visible(out);
   // Sort only after deduplication, preserving the registry's original collision winner
   // and keeping each model's base/1M/Fast siblings together.
-  return [
+  return visible([
     ...out.slice(0, nativeEnd),
     ...orderForModelPicker([...routedGroups.keys()], ordering.modelPickerOrder, ordering.featured)
       .flatMap(model => routedGroups.get(model)!),
-  ];
+  ]);
 }

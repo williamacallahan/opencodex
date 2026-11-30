@@ -171,18 +171,21 @@ function collectDesktop3pModels(
   routedModels: Array<Desktop3pRoutedModel>,
   profile?: OcxClaudeDesktopProfile,
   nativeContextCap?: NativeContextLimitsInput,
-): { models: Desktop3pModelEntry[]; routes: string[]; registry: Map<string, string>; realAnthropicIds: Set<string> } {
+): { models: Desktop3pModelEntry[]; routes: string[]; destinations: Desktop3pDestination[]; registry: Map<string, string>; realAnthropicIds: Set<string> } {
   const registry = new Map<string, string>();
   const models: Desktop3pModelEntry[] = [];
   // routes[i] is the route models[i] serves; visibility filters by route, never by alias.
   const routes: string[] = [];
-  const candidates: Desktop3pRoutedModel[] = [
+  // destinations[i] is the typed destination routes[i] names; `native` marks an OpenAI native slug,
+  // which a provider literally called "native" must never be confused with.
+  const destinations: Desktop3pDestination[] = [];
+  const candidates: Array<Desktop3pRoutedModel & { native?: true }> = [
     // Native candidates carry their real context window from the same accessor the
     // Desktop DTO uses, so a native 1M/372k model resolves identically in the written
     // config and on the dashboard.
     ...nativeSlugs.map(id => {
       const contextWindow = nativeOpenAiContextWindow(id, nativeContextCap);
-      return { provider: "native", id, ...(contextWindow !== undefined ? { contextWindow } : {}) };
+      return { provider: "native", id, native: true as const, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     }),
     ...routedModels,
   ];
@@ -190,7 +193,12 @@ function collectDesktop3pModels(
     .filter(model => model.provider === "anthropic" && model.id.startsWith("claude-"))
     .map(model => model.id));
 
+  const destinationOf = (candidate: Desktop3pRoutedModel & { native?: true }): Desktop3pDestination =>
+    ({ native: candidate.native === true, provider: candidate.provider, id: candidate.id });
   if (profile) {
+    const destinationByRoute = new Map<string, Desktop3pDestination>();
+    // The renderer keeps the LAST model for a shared route, so admission names that same candidate.
+    for (const candidate of candidates) destinationByRoute.set(`${candidate.provider}/${candidate.id}`, destinationOf(candidate));
     const profileModels = candidates.map(({ provider, id, contextWindow }) => ({
       route: `${provider}/${id}`,
       label: `${displayModelId(id)} (${provider})`,
@@ -228,6 +236,7 @@ function collectDesktop3pModels(
         ...(model.supports1m ? { supports1m: true, prefer1m: true } : {}),
       });
       routes.push(model.route);
+      destinations.push(destinationByRoute.get(model.route)!);
     }
     // Previous profile IDs and both hash generations are compatibility-only and can
     // collide. Bind them in stable route order so changing a family default or
@@ -252,12 +261,13 @@ function collectDesktop3pModels(
       }
     }
     desktop3pAliasesByRoute = aliasesByRoute;
-    return { models, routes, registry, realAnthropicIds };
+    return { models, routes, destinations, registry, realAnthropicIds };
   }
 
   const aliasesByRoute = new Map<string, string>();
   const emittedNames = new Set<string>();
-  for (const { provider, id, contextWindow } of candidates) {
+  for (const candidate of candidates) {
+    const { provider, id, contextWindow } = candidate;
     const route = `${provider}/${id}`;
     const alias = desktop3pAlias(provider, id);
     const supports1m = claudeSurfaceSupportsOneMillion(provider, id, contextWindow)
@@ -277,6 +287,7 @@ function collectDesktop3pModels(
       });
       emittedNames.add(alias);
       routes.push(route);
+      destinations.push(destinationOf(candidate));
       aliasesByRoute.set(route, alias);
       continue;
     }
@@ -306,12 +317,13 @@ function collectDesktop3pModels(
       ...(supports1m.supports1m ? { prefer1m: true as const } : {}),
     });
     routes.push(route);
+    destinations.push(destinationOf(candidate));
     aliasesByRoute.set(route, alias);
   }
 
   if (models[0]) models[0].isFamilyDefault = true;
   desktop3pAliasesByRoute = aliasesByRoute;
-  return { models, routes, registry, realAnthropicIds };
+  return { models, routes, destinations, registry, realAnthropicIds };
 }
 
 /** Build and install the registry used to decode Desktop aliases. */
@@ -328,6 +340,13 @@ export function buildDesktop3pRegistry(
 }
 
 /** Generate Claude Desktop 3P model entries from the proxy's available models. */
+/** The typed destination of one generated row; `native` is an OpenAI native slug, not a provider name. */
+export interface Desktop3pDestination {
+  native: boolean;
+  provider: string;
+  id: string;
+}
+
 export interface Desktop3pModelOptions {
   /**
    * false under claudeCode.contextAccounting "200k": a long-window model stays selectable at 1M
@@ -339,6 +358,11 @@ export interface Desktop3pModelOptions {
    * route so a running session holding a just-hidden alias still routes.
    */
   visibility?: DesktopModelVisibility;
+  /**
+   * Narrows the emitted rows to destinations the caller may list. Like `visibility` it never
+   * shrinks the decode registry, so every other key's aliases keep resolving.
+   */
+  admit?: (destination: Desktop3pDestination) => boolean;
 }
 
 export function generateDesktop3pModels(
@@ -348,16 +372,17 @@ export function generateDesktop3pModels(
   nativeContextCap?: NativeContextLimitsInput,
   options: Desktop3pModelOptions = {},
 ): Desktop3pModelEntry[] {
-  const { models: all, routes, registry, realAnthropicIds } = collectDesktop3pModels(nativeSlugs, routedModels, profile, nativeContextCap);
+  const { models: all, routes, destinations, registry, realAnthropicIds } = collectDesktop3pModels(nativeSlugs, routedModels, profile, nativeContextCap);
   desktop3pRegistry = registry;
   desktop3pRealAnthropicIds = realAnthropicIds;
-  let models = filterDesktopModelsByVisibility(all, routes, options.visibility);
-  if (models.length === 0 && all.length > 0) {
-    // An empty static list leaves Desktop with no usable picker. The dashboard refuses to save
-    // such a selection; this covers selections whose every model has since disappeared.
-    console.warn("[opencodex] Claude Desktop model visibility hides every available model; listing all models instead");
-    models = all;
-  }
+  const admitted = options.admit && ((index: number) => options.admit!(destinations[index]!));
+  // The operator's picker is judged on the full roster: only a selection that hides every model
+  // falls back to listing them all. A key's scope then narrows that result, and may leave it empty.
+  const hidesEverything = all.length > 0 && filterDesktopModelsByVisibility(all, routes, options.visibility).length === 0;
+  // An empty static list leaves Desktop with no usable picker. The dashboard refuses to save
+  // such a selection; this covers selections whose every model has since disappeared.
+  if (hidesEverything) console.warn("[opencodex] Claude Desktop model visibility hides every available model; listing all models instead");
+  const models = filterDesktopModelsByVisibility(all, routes, hidesEverything ? undefined : options.visibility, admitted);
   return options.preferOneMillion === false ? models.map(({ prefer1m: _prefer1m, ...model }) => model) : models;
 }
 

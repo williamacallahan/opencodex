@@ -76,6 +76,11 @@ export interface ObservedCatalogEntryBuildInput {
   /** Codex-only manual selector metadata; deliberately independent of live permission. */
   readonly reserve?: ReserveCatalogProjection;
   readonly nativeSource?: NativePrioritySource;
+  /**
+   * Rows the caller may not list. They still take part in selector ownership (collisions, combo
+   * aliases) and are only withheld afterwards, so hiding a combo never exposes the row it shadows.
+   */
+  readonly listed?: (model: CatalogModel) => boolean;
 }
 
 /** Build entries with the process-observed Codex feature state. */
@@ -96,6 +101,7 @@ export function buildCatalogEntries(
   keepNativeChatGptOnV1 = false,
   modelPickerOrder: readonly string[] = [],
   nativeSource?: NativePrioritySource,
+  listed?: (model: CatalogModel) => boolean,
 ): RawEntry[] {
   const entries = buildCatalogEntriesFromObservedState({
     template,
@@ -115,6 +121,7 @@ export function buildCatalogEntries(
     accountNativeSlugs,
     accountNativeSlugsBySelector,
     nativeSource,
+    listed,
   });
   // Live discovery does not run the disk merge; use the same captured declarations and row fences.
   const configured = configuredUltraFastSlugs(goModels);
@@ -148,6 +155,7 @@ export function buildCatalogEntriesFromObservedState({
   accountNativeSlugsBySelector,
   reserve,
   nativeSource,
+  listed,
 }: ObservedCatalogEntryBuildInput): RawEntry[] {
   // Codex's models-manager sorts by `priority` ASC and advertises the first 5 picker-visible
   // models to spawn_agent (sort_by_key(priority) + MAX_MODEL_OVERRIDES_IN_SPAWN_AGENT=5). Catalog
@@ -212,6 +220,7 @@ export function buildCatalogEntriesFromObservedState({
   const comboPublicSlugs = new Set(goModels
     .filter(model => model.provider === COMBO_NAMESPACE)
     .map(catalogModelSlug));
+  if (listed) for (const model of goModels) if (!listed(model)) collisionSkipped.add(model);
   for (const slug of gptSlugs.filter(slug => !isCodexControlPlaneModel(slug))) {
     const native = deriveEntry(template, slug, "OpenAI native model (Codex OAuth passthrough).", 9, undefined, new Set(), openaiContextCap);
     applyNativePriority(native, slug, rank, featured?.length ?? 0, nativeSource);
