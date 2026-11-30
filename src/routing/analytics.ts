@@ -13,8 +13,9 @@
 
 import type { PersistedUsageEntry } from "../usage/log";
 import { computeEntryCost } from "../usage/summary";
+import { userCostOverlayVersion } from "../usage/user-cost-overlays";
 import { HISTORY_HYDRATION_BATCH_ROWS, type HistoryRowLocator } from "./history/hydrate";
-import { withHydratedHistoryRead } from "./history/indexer";
+import { RequestHistoryIndexBusyError, withHydratedHistoryRead } from "./history/indexer";
 
 export const ANALYTICS_MAX_ROWS = 50_000;
 /** Default row cap for the management API (full cap remains available via `limit`). */
@@ -190,7 +191,7 @@ export async function computeRoutingAnalytics(
   // Selection is narrow: denominators and group keys come from SQL columns. Only a successful row
   // (priced from its attempts and usage) and a non-429 failure (cooldown from its attempts) need the
   // ledger payload; each is hydrated in bounded batches and reduced to its facts at once.
-  const { scanned, historyTruncated, facts } = await withHydratedHistoryRead(
+  const read = () => withHydratedHistoryRead(
     handle => handle.query(
       `SELECT provider, model, api_key_id AS apiKeyId, profile_id AS profileId,
               profile_revision AS profileRevision, status,
@@ -203,6 +204,7 @@ export async function computeRoutingAnalytics(
        FROM requests${whereSql} ORDER BY timestamp DESC LIMIT ?`,
     ).all(...values, maxRows + 1) as LocatedRow[],
     async ({ selected: rows }, hydrate) => {
+      const pricingVersion = userCostOverlayVersion();
       const kept = rows.slice(0, maxRows);
       const needPayload: number[] = [];
       kept.forEach((row, index) => {
@@ -224,9 +226,15 @@ export async function computeRoutingAnalytics(
           });
         });
       }
-      return { scanned: kept, historyTruncated: rows.length > maxRows, facts: payloadFacts };
+      return { scanned: kept, historyTruncated: rows.length > maxRows, facts: payloadFacts, pricingVersion };
     },
   );
+  let snapshot = await read();
+  if (snapshot.pricingVersion !== userCostOverlayVersion()) snapshot = await read();
+  if (snapshot.pricingVersion !== userCostOverlayVersion()) {
+    throw new RequestHistoryIndexBusyError("pricing changed while reading routing analytics");
+  }
+  const { scanned, historyTruncated, facts } = snapshot;
 
   let successes = 0;
   let failures = 0;
