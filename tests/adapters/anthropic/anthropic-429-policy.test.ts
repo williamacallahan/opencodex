@@ -281,6 +281,37 @@ test("a move earned on a send that retries the same account is applied when that
   expect(resolveAnthropicAccountForSession("last-send-session", config).accountId).toBe(b!);
 });
 
+test("a request whose one detour is spent still moves its twice-refused session, but never back to the account it began on", async () => {
+  const [a, b, c] = await seed(3);
+  const config = configFor(() => answer(false));
+  config.anthropicAccountPool = { enabled: true };
+  const policy = anthropicRatePolicyFor("anthropic");
+  const refuse = (accountId: string, requestKey: object, sessionKey: string, excludedAccountIds?: Set<string>) => {
+    const cred = getAccountCredential("anthropic", accountId)!;
+    const response = refused();
+    bindAnthropicRefusalCredential(response, { provider: "anthropic", accountId, accessToken: cred.access, generation: credentialGeneration(cred) });
+    return rotateAnthropicAccountOnResponse(response, { config, accountId, canRetry: true, requestKey, sessionKey, excludedAccountIds });
+  };
+  // Each session already has one refused request on B.
+  for (const sessionKey of ["moves-to-third", "stays-put"]) {
+    bindAnthropicSessionAffinity(sessionKey, b!);
+    policy.recordAnthropicSessionRefusal(b!, sessionKey, Date.now());
+  }
+  // A request that began on A and detoured to B is refused there: its detour is spent.
+  const viaA = {};
+  await refuse(a!, viaA, "stays-put");
+  await refuse(a!, viaA, "stays-put");
+  policy.pauseAnthropicRateAdmission(b!, Date.now() + 5_000);
+  expect(await refuse(b!, viaA, "stays-put", new Set([c!]))).toBeNull();
+  // The only sibling left is A, which refused this same request, so the binding is left alone.
+  expect(resolveAnthropicAccountForSession("stays-put", config, Date.now() + 200_000).accountId).toBe(b!);
+  const viaC = {};
+  await refuse(c!, viaC, "moves-to-third");
+  await refuse(c!, viaC, "moves-to-third");
+  expect(await refuse(b!, viaC, "moves-to-third", new Set([c!]))).toBeNull();
+  expect(resolveAnthropicAccountForSession("moves-to-third", config, Date.now() + 200_000).accountId).toBe(a!);
+});
+
 test("a detour commit that lands after a repeat's pause has expired leaves the session bound", async () => {
   const { captureOAuthAccountSelection } = await import("../../../src/oauth/store");
   const { promoteAnthropicActiveAccount } = await import("../../../src/oauth/anthropic-routing");
@@ -298,7 +329,7 @@ test("a detour commit that lands after a repeat's pause has expired leaves the s
   // The sibling's credential arrives after the 15 s pause is over; the commit must still see a detour.
   const clock = spyOn(Date, "now").mockImplementation(() => pausedUntil + 1_000);
   try {
-    await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), { config, sessionKey: "late-commit-session" });
+    expect(await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), { config, sessionKey: "late-commit-session" })).not.toBeNull();
     expect(resolveAnthropicAccountForSession("late-commit-session", config).accountId).toBe(a!);
   } finally { clock.mockRestore(); }
 });

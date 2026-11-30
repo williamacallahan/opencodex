@@ -210,10 +210,11 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       // A session leaves its account only on its own evidence: its second refused request here
       // inside the detour grace window. One request counts once, like the account's strike, and a
       // later send of that request reads the same tally, so the move survives a same-account retry
-      // and a send that had no sibling or no resend left.
+      // and a send that had no resend left. A refusal with no sibling to move to is not counted:
+      // it would outlive the moment and move the session later on one refusal.
       const sessionKey = options.sessionKey;
       const sessionMoves = !!sessionKey
-        && ratePolicy.recordAnthropicSessionRefusal(sent.accountId, sessionKey, now, countStrike) >= 2;
+        && ratePolicy.recordAnthropicSessionRefusal(sent.accountId, sessionKey, now, countStrike && !!alternate) >= 2;
       // Only a session bound here (or bound nowhere) moves: one passing through on a detour keeps its own account.
       const moveSession = (to: string): boolean => {
         if (!sessionKey || !routing.moveAnthropicSessionAffinity(sessionKey, sent.accountId, to, Date.now())) return false;
@@ -268,8 +269,9 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         }
         return detour;
       }
-      // This request has no resend left; the session it belongs to still starts its next turn on a sibling.
-      if (sessionMoves && alternate) moveSession(alternate);
+      // This request has no resend left; the session it belongs to still starts its next turn on a
+      // sibling, unless that sibling is the account this same request was refused on first.
+      if (sessionMoves && alternate && alternate !== state.firstAccountId) moveSession(alternate);
       return null;
     }
     if (options.allow429Recovery === false) {
