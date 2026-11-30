@@ -124,8 +124,8 @@ const INLINE_REBUILD_MAX_BYTES = 64 * 1024 * 1024;
 /** The index is being rebuilt in the background; routing treats history as unknown meanwhile. */
 export class RequestHistoryIndexBusyError extends Error {
   readonly code = "request_history_index_busy";
-  constructor(message = "request-history index is rebuilding", readonly retryAfterSeconds = 1) {
-    super(message);
+  constructor(message = "request-history index is rebuilding", readonly retryAfterSeconds = 1, options?: ErrorOptions) {
+    super(message, options);
     this.name = "RequestHistoryIndexBusyError";
   }
 }
@@ -277,11 +277,34 @@ export function sourceIdentityMatches(dbHandle: Database, revision: UsageLogRevi
     && storedBirthtimeMs === Number(revision.birthtimeMs);
 }
 
+// After a required removal fails, the same removal is not attempted again for this long: its retries
+// sleep on the serving thread, and an index file that can never be deleted (permissions) would
+// otherwise repeat that stall on every refresh.
+const REMOVAL_COOLDOWN_MS = 60_000;
+let removalCooldownMs = REMOVAL_COOLDOWN_MS;
+const removalFailures = new Map<string, { at: number; error: unknown }>();
+
+/** Test seam: the pause after a failed removal; `undefined` restores the default and forgets failures. */
+export function setRequestHistoryRemovalCooldownForTests(ms: number | undefined): void {
+  removalCooldownMs = ms ?? REMOVAL_COOLDOWN_MS;
+  if (ms === undefined) removalFailures.clear();
+}
+
+// The message reaches management API clients, so it carries neither the index path nor errno text;
+// the original error stays in `cause` for the server-side warning.
+function removalBusyError(cause: unknown): RequestHistoryIndexBusyError {
+  return new RequestHistoryIndexBusyError("request-history index is being rebuilt", 1, { cause });
+}
+
 /**
  * Remove the index file and its WAL side files. With `mustRemove`, a database file that survives the
  * retries throws the busy error: the caller would otherwise initialize over the old populated file.
  */
 function removeIndexFiles(path: string, options: { mustRemove: boolean }): void {
+  if (options.mustRemove) {
+    const failure = removalFailures.get(path);
+    if (failure && performance.now() - failure.at < removalCooldownMs) throw removalBusyError(failure.error);
+  }
   // Windows: a partially-opened handle from a failed `new Database` can hold
   // the file briefly after the throw. Retry the unlink before recreating.
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -290,12 +313,18 @@ function removeIndexFiles(path: string, options: { mustRemove: boolean }): void 
         try { unlinkSync(`${path}${suffix}`); } catch { /* sidecar may not exist */ }
       }
       if (existsSync(path)) unlinkSync(path);
+      removalFailures.delete(path);
       return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        removalFailures.delete(path);
+        return;
+      }
       if (attempt === 4) {
         if (!options.mustRemove) return;
-        throw new RequestHistoryIndexBusyError(`request-history index file could not be removed: ${error instanceof Error ? error.message : String(error)}`);
+        removalFailures.set(path, { at: performance.now(), error });
+        console.warn(`[request-history] the index file could not be removed (${(error as NodeJS.ErrnoException).code ?? "unknown"}); refreshes report it busy for ${Math.round(removalCooldownMs / 1000)}s`);
+        throw removalBusyError(error);
       }
       Bun.sleepSync(50);
     }
@@ -471,6 +500,8 @@ function startWorkerRebuild(reason: string, revision: UsageLogRevision): WorkerR
       // A replaced ledger is retried at once; a close is nobody's failure.
       if (lifetime === indexLifetime && !(error instanceof RequestHistoryIndexStaleError)) {
         workerFailure = { at: Date.now(), error, consecutive: (workerFailure?.consecutive ?? 0) + 1 };
+        // The only place the cause is printed: the busy answer clients get carries fixed text.
+        console.warn(`[request-history] background index rebuild failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       throw error;
     })
@@ -517,11 +548,12 @@ function rebuildFromLedger(reason: string, caller: RefreshCaller): void {
       && failure.consecutive >= WORKER_FAILURES_BEFORE_INLINE && !tooLargeInline;
     if (!inlineForReader) {
       if (failure !== null && workerCoolingDown()) {
-        const cause = failure.error instanceof Error ? failure.error.message : String(failure.error);
         const remainingMs = workerFailureCooldownMs - (Date.now() - failure.at);
+        // Fixed text for the same reason as a failed removal: the worker's message can name a path.
         throw new RequestHistoryIndexBusyError(
-          `request-history index rebuild failed recently: ${cause}`,
+          "request-history index rebuild failed recently",
           Math.max(1, Math.ceil(remainingMs / 1000)),
+          { cause: failure.error },
         );
       }
       const rebuild = startWorkerRebuild(reason, revision);
