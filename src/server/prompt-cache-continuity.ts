@@ -66,6 +66,8 @@ export interface ContinuityTurn {
   provider: string;
   /** What the provider scopes its cache to as far as the hub can see: the serving account, else the provider. */
   account: string;
+  /** Agent or subagent transcript this turn belongs to when the lane names one outside a Claude request shape. */
+  harnessAgentId?: string;
   model: string;
   promptTokens: number;
   cachedTokens: number;
@@ -113,7 +115,8 @@ export class PromptCacheContinuity {
    */
   observe(turn: ContinuityTurn): ContinuityEstimate | undefined {
     // A subagent that shares its parent's conversation key has its own transcript, so its own history.
-    const key = `${turn.conversation}\0${turn.model}\0${turn.shape?.agentId ?? ""}`;
+    // A lane without a Claude request shape names its subagent on the harness attribution instead.
+    const key = `${turn.conversation}\0${turn.model}\0${turn.shape?.agentId ?? turn.harnessAgentId ?? ""}`;
     const previous = this.#previous.get(key);
     const overlapped = previous !== undefined && turn.startedAt < previous.finishedAt;
     // Turns finish out of order: one that arrived before the remembered turn must not replace it.

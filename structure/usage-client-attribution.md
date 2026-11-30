@@ -422,10 +422,10 @@ the previous one `fill/prefix_changed`; none of those carries expected or lost t
 arrived before the remembered turn finished is not judged and never replaces a later arrival. A
 read counter that is negative or larger than the prompt is not scored. The estimate reads token
 counts, not prefix bytes: it under-counts loss after the horizon and after a compaction that kept a
-warm opening, cannot say which bytes changed, and identifies a transcript only by the request
-shape's agent id: a turn with no shape keeps no history, so parallel transcripts sharing one
-caller-supplied session id are never compared with each other, though a real loss on such a lane is
-not reported. A request
+warm opening, cannot say which bytes changed, and identifies a transcript by the request shape's
+agent id or, on the Antigravity pass-through, the cascade id its body labels name: a turn with
+neither keeps no history, so parallel transcripts sharing one caller-supplied session id are never
+compared with each other, though a real loss on such a lane is not reported. A request
 answered on a retry is judged by the answering attempt's own usage status. A lane whose logged model
 is not a model sets `cacheHistoryModel` on its log context: the Antigravity pass-through starts it at
 null, which leaves the turn unjudged, and sets it from the response's `modelVersion`, which is what

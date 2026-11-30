@@ -76,7 +76,7 @@ describe("agy generation usage", () => {
     removeTreeWithRetry(home);
   });
 
-  async function send(method = "streamGenerateContent") {
+  async function send(method = "streamGenerateContent", requestBody = '{"sessionId":"123"}') {
     const response = await new Promise<{ bytes: Buffer; headers: import("node:http").IncomingHttpHeaders; status: number }>((resolve, reject) => {
       const outgoing = request({ host: "127.0.0.1", port: proxy.port, path: `/agy/${hubKey}/v1internal:${method}?alt=sse`, method: "POST",
         headers: { "content-type": "application/json", "accept-encoding": "gzip", "user-agent": "antigravity/cli/1.5.12", authorization: "Bearer caller" } }, message => {
@@ -85,7 +85,7 @@ describe("agy generation usage", () => {
         message.on("end", () => resolve({ bytes: Buffer.concat(chunks), headers: message.headers, status: message.statusCode ?? 0 }));
       });
       outgoing.on("error", reject);
-      outgoing.end('{"project":"synthetic-project","request":{"sessionId":"123"}}');
+      outgoing.end(`{"project":"synthetic-project","request":${requestBody}}`);
     });
     for (let wait = 0; wait < 200 && getRequestLogEntries().length === 0; wait++) await Bun.sleep(10);
     const row = getRequestLogEntries()[0];
@@ -134,6 +134,28 @@ describe("agy generation usage", () => {
     const answer = await send();
     expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 0 });
     expect(answer.line).toContain("telemetry=reported cache_eligible=true prompt_tokens=4096 cached_tokens=0");
+  });
+
+  test("keeps a cold subagent cascade out of its parent's cache history", async () => {
+    const root = "11111111-1111-4111-8111-111111111111";
+    const child = "22222222-2222-4222-8222-222222222222";
+    const requestFor = (cascadeId: string) => JSON.stringify({
+      labels: { trajectory_id: "33333333-3333-4333-8333-333333333333", cascade_id: cascadeId, root_cascade_id: root },
+      contents: [{ role: "user", parts: [{ text: cascadeId }] }],
+    });
+    // Every response names the model but omits the cache counter, which this lane reads as a miss.
+    reply = () => new Response(
+      `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash",
+        usageMetadata: { promptTokenCount: 131072, candidatesTokenCount: 1 } } })}\r\n\r\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    );
+    expect((await send("streamGenerateContent", requestFor(root))).line).toContain("reuse_expectation=fill");
+    clearRequestLogsForTests();
+    info.mockClear();
+    const firstChild = await send("streamGenerateContent", requestFor(child));
+    expect(firstChild.row.harnessAgentId).toBe(child);
+    expect(firstChild.line).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
+    expect(firstChild.line).not.toContain("lost_cached_tokens=");
   });
 
   test("applies the serving model's minimum cacheable prompt", async () => {
