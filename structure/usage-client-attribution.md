@@ -424,7 +424,8 @@ that share a caller-supplied session id and no agent id are compared with each o
 Messages lane records no request shape, so its subagents share their parent's history). A request
 answered on a retry is judged by the answering attempt's own usage status. A lane whose logged model
 is not a model sets `cacheHistoryModel` on its log context: the Antigravity pass-through starts it at
-null, which leaves the turn unjudged, and sets it from the response's `modelVersion`. Before the estimate
+null, which leaves the turn unjudged, and sets it from the response's `modelVersion`, which the cache line
+also reports as the served model. Before the estimate
 existed no alert evaluated an OpenAI turn: all 16,540 turns of the two OpenAI routes logged
 `unknown` over 12 hours on 2026-11-30 while 62 of them re-read 22 million tokens the turn before
 had cached (`tests/usage/prompt-cache-continuity.test.ts`).

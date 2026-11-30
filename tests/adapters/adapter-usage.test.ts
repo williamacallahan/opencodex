@@ -394,7 +394,8 @@ describe("usage and content retention (F2)", () => {
     for await (const event of adapter.parseStream(response)) events.push(event);
     const dones = events.filter(e => e.type === "done");
     expect(dones.length).toBe(1);
-    expect(dones[0]).toEqual({ type: "done", usage: { inputTokens: 4, outputTokens: 2 } });
+    // An absent cache counter is Google's measured zero, so the done always carries a cache reading.
+    expect(dones[0]).toEqual({ type: "done", usage: { inputTokens: 4, outputTokens: 2, cachedInputTokens: 0 } });
   });
 });
 

@@ -1623,7 +1623,9 @@ function writeFinalRequestLog(
   console.info(promptCacheOutcomeLine({
     provider: isCombo ? "combo" : logCtx.provider,
     requestedModel: logCtx.requestedModel ?? logCtx.model,
-    servedModel: logCtx.model,
+    // The Antigravity pass-through keeps the RPC method as its ledger model, so the cache line
+    // names the serving model from the response when it does, and the per-model cache floor applies.
+    servedModel: logCtx.cacheHistoryModel ?? logCtx.model,
     nativeCacheWire: providerReportsNativeCache(logCtx.provider, logCtx.providerAdapter, logCtx.nativeCacheProvider, logCtx.sentProvider),
     usage: answering?.usage ?? loggedUsage,
     // The answering attempt's own status: an earlier failed attempt reported nothing, and the

@@ -119,6 +119,8 @@ describe("agy generation usage", () => {
     expect(judged.line).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
     // The request log still names the RPC method, which operators read to prove an account served.
     expect(judged.row.model).toBe("streamGenerateContent");
+    // The cache line names the model the response reported, so its per-model floor applies.
+    expect(judged.line).toContain("served_model=gemini-3.8-flash");
   });
 
   test("keeps usage absent when there is no usage metadata", async () => {
@@ -127,11 +129,18 @@ describe("agy generation usage", () => {
     expect(answer.line).toContain("telemetry=missing cache_eligible=false prompt_tokens=0 cached_tokens=0");
   });
 
-  test("records usage without a cache counter as missing telemetry", async () => {
+  test("records usage without a cache counter as a measured zero", async () => {
     reply = () => new Response(event({ promptTokenCount: 4096, candidatesTokenCount: 123 }), { headers: { "content-type": "text/event-stream" } });
     const answer = await send();
-    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123 });
-    expect(answer.line).toContain("telemetry=missing cache_eligible=false prompt_tokens=4096 cached_tokens=0");
+    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 0 });
+    expect(answer.line).toContain("telemetry=reported cache_eligible=true prompt_tokens=4096 cached_tokens=0");
+  });
+
+  test("applies the serving model's minimum cacheable prompt", async () => {
+    const small = `data: ${JSON.stringify({ response: { usageMetadata: { promptTokenCount: 2048, candidatesTokenCount: 1 }, modelVersion: "gemini-3.8-flash" } })}\r\n\r\n`;
+    reply = () => new Response(small, { headers: { "content-type": "text/event-stream" } });
+    expect((await send()).line)
+      .toContain("telemetry=reported cache_eligible=false prompt_tokens=2048 cached_tokens=0");
   });
 
   test("treats a present zero cache counter as reported", async () => {
