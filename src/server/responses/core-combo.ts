@@ -103,6 +103,7 @@ import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default"
 import { isPlainObject } from "../../lib/plain-data";
 import {
   clientCancelledResponse,
+  previousResponseReplayRefusal,
   comboUnavailable,
   comboUnavailableResponse,
   targetIncompatibleResponse,
@@ -482,13 +483,7 @@ export async function executeComboResponses(
     console.warn("[opencodex] refusing continuation because the client task scope does not match replay state");
   }
   // Local replay failures require full client replay.
-  if (replayFailure) {
-    return formatErrorResponse(
-      400,
-      "previous_response_not_found",
-      "Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id.",
-    );
-  }
+  if (replayFailure) return previousResponseReplayRefusal(replayFailure, logCtx);
   // Missing state returns the original body without a failure marker. Reject
   // that unresolved continuation for image-disabled combos so a target cannot
   // resolve prior images out of band. A successful expansion yields a new

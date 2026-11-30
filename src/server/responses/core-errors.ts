@@ -8,6 +8,9 @@ import { redactSecretString } from "../../lib/redact";
 import { isCyberPolicyCode, standalonePolicyRefusal, terminalPolicyError } from "../../lib/errors";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../../bridge";
+import type { PreviousResponseReplayFailure } from "../../responses/state";
+import { markResponseNonReplayable } from "../../lib/upstream-retry";
+import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import {
   UnsupportedContentEncodingError,
   DecompressedBodyTooLargeError,
@@ -211,4 +214,27 @@ export function targetIncompatibleResponse(): Response {
     }),
     { status: 400, headers: { "Content-Type": "application/json" } },
   ));
+}
+
+/**
+ * The client-facing refusal for a continuation the store could not replay. A read that could
+ * not complete is the hub's own retryable busy answer: it is logged as a local refusal and
+ * marked non-replayable, so no policy candidate or combo target is tried for it.
+ */
+export function previousResponseReplayRefusal(failure: PreviousResponseReplayFailure, logCtx?: RequestLogContext): Response {
+  if (failure.reason !== "read_unavailable") {
+    return formatErrorResponse(
+      400,
+      "previous_response_not_found",
+      "Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id.",
+    );
+  }
+  if (logCtx) markLocalRequestLogRefusal(logCtx, "continuation_read_unavailable");
+  // The literal `server_busy` code, as the other local capacity refusals use it:
+  // `formatErrorResponse` would classify a 503 as the provider-overload code instead.
+  const response = markProxyError(Response.json({
+    error: { type: "server_error", code: "server_busy", message: "Continuation state could not be read right now; retry this request." },
+  }, { status: 503, headers: { "Retry-After": "1" } }));
+  markResponseNonReplayable(response);
+  return response;
 }

@@ -458,6 +458,15 @@ counts. `tests/responses/responses-spill-admission-headroom.test.ts` covers head
 exact fit, impossible and inherited publications, pinned reservations, the shutdown fallback,
 deferred-first order, reload replay and failed unlinks.
 
+`readResponseSpill` returns one of three failures, and each treats the stored entry differently. A
+missing file, or a size, digest, framing or parse failure, or a directory or symbolic link where the
+file should be, is terminal: the entry becomes a `spill-failed` tombstone and the file is removed.
+Any other filesystem error (permission, I/O error, descriptor exhaustion, interruption, a bad
+parent component) says nothing about the stored bytes, so the entry and its file are kept and the
+turn is refused with a local `503` `server_busy` carrying `Retry-After: 1`, which is marked
+non-replayable so no policy candidate or combo target is tried for it.
+`tests/responses/responses-state-read-errors.test.ts` covers both classes.
+
 ## Unicode pattern normalization
 
 `src/adapters/responses-tool-schema.ts` strips unsupported Unicode property patterns with an
