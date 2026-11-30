@@ -10,6 +10,8 @@ export const CODEX_LOCAL_REFUSAL_CODES = [
   "selected-account-paused",
   "selected-account-credential-changed",
   "needs-reauthentication",
+  "refresh-rejected",
+  "refresh-unavailable",
   "main-duplicate-excluded",
   "main-credential-missing",
   "reserve-trial-busy",
@@ -35,13 +37,20 @@ export function carryCodexLocalRefusal(from: Response, to: Response): void {
   if (code !== undefined) refusalCodes.set(to, code);
 }
 
-/** Nothing left the hub, so cooling the provider protects no upstream and only blocks the next turn. */
+/**
+ * Nothing left the hub, so cooling the provider protects no upstream and only blocks the next turn.
+ * A rejected refresh grant is the exception: the token endpoint answered, so the credential is
+ * provider-wide evidence exactly as an upstream 401 is.
+ */
 export function isUnsentLocalAuthRefusal(response: Response, sendCount: number): boolean {
-  return sendCount === 0 && response.status === 401 && refusalCodes.has(response);
+  const code = refusalCodes.get(response);
+  return sendCount === 0 && response.status === 401 && code !== undefined && code !== "refresh-rejected";
 }
 
 // The request log copies its attempts before it prints them, so the code rides on the attempt object
-// the combo created rather than on a persisted field.
-const attemptCodes = new WeakMap<object, CodexLocalRefusalCode>();
-export const noteAttemptLocalRefusal = (attempt: object, code: CodexLocalRefusalCode): void => { attemptCodes.set(attempt, code); };
-export const attemptLocalRefusalOf = (attempt: object): CodexLocalRefusalCode | undefined => attemptCodes.get(attempt);
+// the combo created rather than on a persisted field. `provider` is the configured provider name: the
+// attempt's own label carries the stable seat label, which a line naming a refusal must not print.
+export interface CodexLocalRefusalNote { code: CodexLocalRefusalCode; provider: string }
+const attemptNotes = new WeakMap<object, CodexLocalRefusalNote>();
+export const noteAttemptLocalRefusal = (attempt: object, note: CodexLocalRefusalNote): void => { attemptNotes.set(attempt, note); };
+export const attemptLocalRefusalOf = (attempt: object): CodexLocalRefusalNote | undefined => attemptNotes.get(attempt);

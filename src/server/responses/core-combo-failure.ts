@@ -43,6 +43,7 @@ import { upstreamCodeForComboFailure } from "../../bridge/errors";
 import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../../adapters/ollama-native";
 import { carryReplayRefusal, carryUpstreamNoRetry, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
 import { MODEL_NOT_ALLOWED_FOR_KEY } from "../admission-model-scope";
+import { attributeFinalRequest } from "../request-log-failure-attribution";
 import { markLocalRequestLogRefusal, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
 import type { ResponsesTerminalStatus } from "../../bridge";
 import { stampMetaMusePlanRefusal } from "../../providers/meta-muse-plan-refusal";
@@ -374,11 +375,22 @@ const localRefusalToken = (response: Response): string => {
 
 /**
  * Names the account-selection refusal that ended an attempt on the request log. A zero-send 401 is a
- * locally answered request, so its row carries the code in the existing local-refusal field.
+ * locally answered request, so its child log carries the code in the existing local-refusal field.
+ * Called as soon as the failure is consumed, before the combo decides to stop or hop, because a hop
+ * never adopts the child and the attempt would otherwise keep a status with no attribution.
  */
-export function recordLocalRefusalFailure(childLog: RequestLogContext, attempt: PersistedUsageAttempt, response: Response): void {
+export function recordLocalRefusalFailure(childLog: RequestLogContext, attempt: PersistedUsageAttempt, response: Response, provider: string): void {
   const code = codexLocalRefusalOf(response);
   if (!code) return;
-  noteAttemptLocalRefusal(attempt, code);
+  noteAttemptLocalRefusal(attempt, { code, provider });
   if (attempt.sendCount === 0 && response.status === 401) markLocalRequestLogRefusal(childLog, code);
+  attributeFinalRequest({
+    status: attempt.status,
+    terminalSource: childLog.terminalSource,
+    transportPhase: childLog.transportPhase,
+    causeHint: childLog.causeHint,
+    outputObserved: childLog.firstOutputMs !== undefined,
+    locallyAnswered: childLog.localTerminalReason !== undefined,
+    attempt,
+  });
 }

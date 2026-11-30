@@ -14,14 +14,16 @@ import {
   CodexModelAvailabilityError,
   CodexPoolAuthenticationError,
   CodexThreadAffinityExpiredError,
+  shouldMarkAccountNeedsReauthForCodexAuthFailure,
 } from "../../codex/auth-context";
+import { TokenRefreshError } from "../../codex/account-store";
 import {
   MAIN_CODEX_ACCOUNT_ID,
   MainAccountTokenRefreshError,
   MainAuthJsonChangedDuringRefreshError,
 } from "../../codex/main-account";
 import { NativeProfileError } from "../../codex/native-profile-types";
-import { markCodexLocalRefusal } from "../../codex/local-refusal";
+import { markCodexLocalRefusal, type CodexLocalRefusalCode } from "../../codex/local-refusal";
 import { markCodexAccountCooldownResponse, markIssuerCapacityRefusal, markUnavailableTurnOwner } from "../../codex/account-cooldown-response";
 
 export function unavailableCodexTurnOwnerResponse(): Response {
@@ -87,6 +89,17 @@ export function nativeMainRefreshFailureResponse(error: unknown): Response {
   return markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", "No usable Codex main credential to serve this request")), "main-credential-missing");
 }
 
+/**
+ * Why a stored account's credential could not be materialized. A grant the token endpoint refused is
+ * provider-wide evidence, so its 401 keeps the provider cooldown. A refresh that failed for a reason
+ * the resolver does not read as proof of revocation (lock timeout, generation conflict, busy, stale,
+ * abort) sent nothing and flagged nothing; any other failure left the account flagged for re-login.
+ */
+function credentialRefusalCode(cause: unknown): CodexLocalRefusalCode {
+  if (cause instanceof TokenRefreshError) return "refresh-rejected";
+  return shouldMarkAccountNeedsReauthForCodexAuthFailure(cause) ? "needs-reauthentication" : "refresh-unavailable";
+}
+
 /** Shared HTTP contract for Codex auth-context failures on Responses surfaces. */
 export function mapCodexAuthContextErrorToResponse(
   error: unknown,
@@ -126,7 +139,7 @@ export function mapCodexAuthContextErrorToResponse(
       401,
       "authentication_error",
       "Selected Codex account needs reauthentication",
-    )), "needs-reauthentication");
+    )), credentialRefusalCode(error.cause));
   }
   if (error instanceof CodexModelAvailabilityError) {
     return codexModelAvailabilityErrorResponse(error);
