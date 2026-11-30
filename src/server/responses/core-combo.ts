@@ -13,6 +13,7 @@ import { isMetaAiResponsesDestination } from "../../responses/muse-tool-name-ali
 import { chatCanPreserveMandatoryToolChoice, hasMandatoryToolChoice } from "./combo-required-tool-contract";
 import { isPolicyCandidateRefusal, isMandatoryToolChoiceRefusal } from "./policy-request-scope";
 import { isCodexAccountCooldownResponse, isIssuerCapacityRefusal, isLunaStoreMismatchResponse, isUnavailableTurnOwner } from "../../codex/account-cooldown-response";
+import { codexLocalRefusalOf, isUnsentLocalAuthRefusal } from "../../codex/local-refusal";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { parseSyntheticRowId } from "../fast-row";
 import { resolveOpenAiVirtualModel } from "../../providers/openai-virtual-models";
@@ -114,7 +115,7 @@ import {
   createChildPassthroughCallbackGate,
   consumeComboFailure,
   isLateAttributionRefusal,
-  warnComboTargetFailure,
+  warnComboTargetFailure, recordLocalRefusalFailure,
 } from "./core-combo-failure";
 import {
   linkRequestSessionLane,
@@ -1111,7 +1112,15 @@ export async function executeComboResponses(
   // Snapshotted before dispatch: a 401/403 inside this ladder cools its own provider, and that
   // fresh cooldown is not a reason the request found no target.
   const quotaCooldownSnapshot = snapshotComboQuotaCooldowns(config, comboId);
+  // Adopting the failed child copies its local refusal onto the request row; that row names the
+  // refusal only when the combo hands that refusal back, not when it answers 503 for the cooled ladder.
   const exhaustedFailure = (targetsExhausted = false): Response => {
+    const prior = { localTerminalReason: logCtx.localTerminalReason, terminalSource: logCtx.terminalSource };
+    const response = exhaustedResponse(targetsExhausted);
+    if (lastFailure && codexLocalRefusalOf(lastFailure) && response !== lastFailure && response !== quotaFailure) Object.assign(logCtx, prior);
+    return response;
+  };
+  const exhaustedResponse = (targetsExhausted: boolean): Response => {
     if (contextFailure) {
       adoptFailedChildLog(contextFailure.childLog);
       return contextFailure.response;
@@ -1656,6 +1665,7 @@ export async function executeComboResponses(
       lastFailedSendUsage = failure.usage ?? (attempt.sendCount === 1 ? childLog.usage : undefined);
     }
     finishRequestAttempt(attempt, failure.response.status, Date.now() - started, failure.usage ?? childLog.usage);
+    recordLocalRefusalFailure(childLog, attempt, failure.response, pick.target.provider);
     if (recorded?.idIssuer && attempt.sendCount === 0 && failure.upstreamCode === "previous_response_not_found") return missingPrevious();
     if (isReplayRefusalResponse(failure.response)) {
       // Numeric 429 is a client replay policy here, not an upstream quota observation.
@@ -1828,7 +1838,7 @@ export async function executeComboResponses(
     const pooledRelay = hasUpstreamSeatPool(targetRoute, childLog.providerAdapter);
     const relayCooldown = pooledRelay
       ? relayFailureCooldownMs(failure.response.status, failure.relayRetryAfterHeader, combo.cooldownMs, failureNow) : undefined;
-    const failureCooldownScope = reserveCapacityRefused || scopedDenial || isPolicyCandidateRefusal(failure.response) ? "none"
+    const failureCooldownScope = reserveCapacityRefused || scopedDenial || isPolicyCandidateRefusal(failure.response) || isUnsentLocalAuthRefusal(failure.response, attempt.sendCount) ? "none"
       : relayCooldown !== undefined && classifiedScope === "provider" ? "target" : classifiedScope;
     const failedTargetKey = targetKey(pick.target);
     let failedTargetCooled = false;

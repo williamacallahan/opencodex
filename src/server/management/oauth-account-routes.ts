@@ -697,7 +697,6 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     // Explicit retries rebuild reset intent after a server restart lost the in-memory marker.
     if (anthropicRouting && result.activeAccountChanged) {
       anthropicRouting.resetAnthropicRoutingForManualSelection(result.activeAccountId);
-      affinityReset = anthropicRouting.flushAnthropicManualSelectionReset();
     } else if (anthropicRouting && body.retryAffinityReset === true) {
       affinityReset = anthropicRouting.resetAnthropicSessionAffinityConfirmed();
     }

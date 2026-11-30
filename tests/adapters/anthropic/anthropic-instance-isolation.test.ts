@@ -35,7 +35,8 @@ for (const instance of INSTANCE_FIXTURE_INSTANCES) {
       expect(peer.hasAnthropicFailoverQuorum()).toBe(true);
       await f.store.setActiveAccount(instance, f.ids[1]);
       own.resetAnthropicRoutingForManualSelection(f.ids[1]);
-      expect(own.resolveAnthropicAccountForSession(f.sessionKey, f.config).reason).toBe("manual");
+      expect(own.resolveAnthropicAccountForSession(f.sessionKey, f.config)).toMatchObject({ accountId: f.ids[0], reason: "affinity" });
+      expect(own.resolveAnthropicAccountForSession("unbound", f.config)).toMatchObject({ accountId: f.ids[1], reason: "manual" });
       expect(peer.captureAnthropicManualSelectionGeneration()).toBe(peerGeneration);
       expect(peer.resolveAnthropicAccountForSession(f.sessionKey, f.config).accountId).toBe(f.ids[1]);
       expect(peer.anthropicSessionAffinitySizeForTests()).toBe(1);

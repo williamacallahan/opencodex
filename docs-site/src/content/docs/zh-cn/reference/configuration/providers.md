@@ -280,7 +280,7 @@ affinity。这些策略不能规避 provider enforcement。
 | --- | --- | --- | --- |
 | `anthropicAccountPool.enabled?` | `boolean` | `false` | 启用粘性会话亲和性与基于用量的新会话选择。**429 故障转移不由此开关控制**：只要存有两个及以上可用账号就会生效，与其他多凭据提供方一致，且无法关闭。 |
 | `anthropicAccountPool.autoSwitchThreshold?` | `number` | `80` | 对于新会话，当活跃账号达到此阈值时，选择配置窗口中已知缓存用量最低的账号，并优先选择低于自身阈值的账号；所选账号本身不必达到阈值。`0` 只禁用基于用量的主动切换；新会话选择和符合条件的 429 后路由恢复仍会使用 `quotaWindow`。 |
-| `anthropicAccountPool.strategy?` | `"quota" \| "round-robin" \| "fill-first"` | `"quota"` | 新会话策略。`quota` 保留活跃账号，直到其 `quotaWindow` 用量达到有效 `autoSwitchThreshold`（默认 80）或无法服务，再转到用量最低的账号，优先选择低于自身阈值的账号；用量未知时保留活跃账号。`round-robin` 不读取用量阈值，轮换新会话。`fill-first` 在 `quotaWindow` 中评估耗尽阈值。 |
+| `anthropicAccountPool.strategy?` | `"quota" \| "round-robin" \| "fill-first"` | `"quota"` | 新会话策略。`quota` 保留活跃账号，直到其 `quotaWindow` 用量达到有效 `autoSwitchThreshold`（默认 80）或无法服务，再转到用量最低的账号，优先选择低于自身阈值的账号；用量未知时保留活跃账号。`round-robin` 在仍有用量的账号之间轮换新会话；只要还有其他账号低于阈值，就跳过已达到其有效 `autoSwitchThreshold` 的账号。`fill-first` 在 `quotaWindow` 中评估耗尽阈值。 |
 | `anthropicAccountPool.quotaWindow?` | `"five-hour" \| "weekly" \| "max-utilization"` | `"five-hour"` | 基于用量选择账户时使用的、由提供商报告并缓存的用量条。`five-hour` 保持原有行为。`weekly` 使用每周用量条，并在仍有其他可用账户时跳过 5 小时用量已耗尽的账户；若没有其他账户，则回退使用这些账户。`max-utilization` 使用已知值中的最高值，因此每周用量尚不可用时仍可使用 5 小时用量；两者都未知时，账户遵循 unknown 用量排序。已知用量排在 unknown 之前，但如果所有可用账户都未知，仍会按可用顺序选择一个账户。在前述较低 5 小时用量的同分判定之后，完全相同时也保留可用顺序。不会主动重新平衡健康且已建立亲和性的会话。当 `quota` 选择替代账号时（活跃账号达到阈值或无法服务的新会话，或符合条件的 429 后恢复），优先选择低于自身阈值的候选账号并按此窗口排序；`fill-first` 按此窗口的阈值和耗尽规则以稳定顺序前进；`round-robin` 忽略此设置。冷却状态、故障转移上限和重新认证资格仍是独立的本地状态。各账户的每周用量来自用量探测或观察到的响应头。 |
 | `anthropicAccountPool.stickyLimit?` | `number` | `1` | 在一次轮询选择中保留的成功新会话绑定次数。范围 1–100。 |
 

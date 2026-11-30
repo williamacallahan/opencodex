@@ -1771,7 +1771,7 @@ describe("codex routing", () => {
     expect(resolveCodexAccountForThread("cleanup-thread", config)).toBe("b");
   });
 
-  test("manual selection clears affinity and transient state but preserves hard cooldown", () => {
+  test("manual selection keeps affinity, clears transient state and preserves hard cooldown", () => {
     const config = makeConfig();
     const now = 1_800_000_000_000;
     updateAccountQuota("a", 10);
@@ -1790,7 +1790,7 @@ describe("codex routing", () => {
     expect(isCodexAccountInCooldown("b", now + 4)).toBe(true);
     expect(getCodexUpstreamHealth("b")?.consecutiveFailures).toBe(0);
     expect(clearCodexAccountCooldown("b", now + 4)).toBe(true);
-    expect(resolveCodexAccountForThread("manual-thread", config, now + 4)).toBe("b");
+    expect(["manual-thread", "unbound-thread"].map(thread => resolveCodexAccountForThread(thread, config, now + 4))).toEqual(["a", "b"]);
   });
 
   test("failover threshold API validates and mutates runtime config", async () => {

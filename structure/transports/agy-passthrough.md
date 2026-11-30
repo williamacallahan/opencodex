@@ -10,7 +10,13 @@ prefix on the public listener only, through one dynamic-import line in
 - **Admission.** The path segment after `/agy/` is the data-plane key, resolved by
   `resolveDataPlaneAdmissionSecret`; the CLI cannot add a header. A key whose `allowedProviders` omits
   `google-antigravity` is refused. The inbound `User-Agent` must start with `antigravity/`. Only
-  `POST /v1internal:<method>` paths exist; anything else is a local 404.
+  `POST /v1internal:<method>` paths exist; anything else is a local 404. The active-turn lease is taken
+  after those checks and before the request body is read, so a request already uploading when a hub drain
+  starts is a turn the drain waits for instead of a 503 refused at the end of its upload. An upload that
+  has not finished within 120 seconds is refused with 408 and its turn is released, well inside the hub's
+  240-second shutdown deadline. Every refusal the lane decides before sending logs one
+  `[agy-passthrough] local refusal` line carrying the request id, status, a reason slug and elapsed
+  milliseconds; it never carries the path (which holds the hub key), the body or the account.
 - **What changes.** The bearer becomes a pooled account's access token. The `/agy/<key>` prefix,
   hop-by-hop fields, Host, cookies, `x-opencodex-*` and the ingress forwarding headers
   (`messagesEndToEndHeaders(…, true)`) are removed. Everything else agy sent, its own `User-Agent`
@@ -44,6 +50,28 @@ prefix on the public listener only, through one dynamic-import line in
   `config.providers["google-antigravity"]` row. With the switch on, a row (a Google login adds one)
   is listed by `GET /api/providers` with `nativeHarness: "agy"`, the catalog lists none of its
   models, and any translated route to it refuses with a 400 naming the agy harness.
+
+## Observed generation usage
+
+Successful `streamGenerateContent` and `generateContent` answers expose the last wrapped Gemini `usageMetadata`
+to the request log through `src/server/agy-passthrough-usage.ts`, so the request's `prompt_cache.outcome` line
+carries its prompt and cached token counts. Cloud Code Assist's counters are proto3 JSON, which omits
+`cachedContentTokenCount` at its default, so this reader records an absent counter as a measured zero; only
+a usage block it could not read leaves the cache reading unknown. The lane logs the RPC method as its
+request-log model, so its prompt-cache history is kept per the `modelVersion` the response names, and the
+cache line reports that model as the served model so the model's own minimum cacheable prompt applies; a
+response that names none is not judged for cache reuse, because two models' turns would otherwise share one
+history. Each subagent cascade keeps its own history too, keyed by the cascade id the body's labels name, so
+a cold subagent turn is not judged against its parent's prompt. The reader sees each chunk after the relay has
+enqueued it for the client and never changes, delays or fails the relayed bytes: every fault and every bound
+gives the usage up instead. It reads SSE and JSON through the bounded payload observer, and gzip and deflate
+through a decoder with 16 KiB output blocks fed without awaiting; brotli, zstd and stacked codings are not
+read, and a body that is neither SSE nor JSON is not read at all. Usage is dropped, and a compressed
+body is no longer inflated, when decoded JSON passes 512 KiB; usage is also dropped when an SSE line passes 64 KiB, when 256 writes or 1 MiB wait on the decoder, when the
+decoder errors, and when a finished response's compressed copy has not drained within 100 ms, which bounds how
+long the request log and the turn lease wait on the reader. A cancelled or failed relay records no usage. The
+reader adds about 1 microsecond per SSE event (measured on a 2,000-event stream), independent of chunking
+(`tests/server/agy-passthrough-usage.test.ts`).
 
 ## Observed quota
 
@@ -192,7 +220,9 @@ send failures return HTTP 503 while client-cancelled ones return HTTP 499. Coole
 owners rotate onto another healthy owner of the same project in `src/server/agy-passthrough-accounts.ts`.
 The response streams back through a wrapper that writes the request
 log and releases the active-turn lease when the body ends or the client cancels, so a hub drain waits
-for open streams. A 401 from Google forces a token refresh for the next request.
+for open streams; the lease it releases is the one taken at admission, and every refusal between
+admission and the send releases that same turn itself. A 401 from Google forces a token refresh for the
+next request.
 
 Coverage: `tests/server/agy-passthrough.test.ts` drives the real public listener against a loopback
 Cloud Code capture with synthetic accounts: byte, path, query and header preservation; caller

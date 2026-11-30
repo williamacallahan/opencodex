@@ -1,3 +1,5 @@
+import { carryCodexLocalRefusal } from "./local-refusal";
+
 // Local quota advice is not an upstream target-wide retry directive. Response identity keeps
 // this distinction private to the process: headers, body copies and HTTP hops cannot mint it.
 const issuerCapacityResponses = new WeakSet<Response>();
@@ -36,4 +38,5 @@ export function carryCodexAccountCooldownResponse(from: Response, to: Response):
   if (issuerCapacityResponses.has(from)) issuerCapacityResponses.add(to);
   if (accountCooldownResponses.has(from)) accountCooldownResponses.add(to);
   if (lunaStoreMismatchResponses.has(from)) lunaStoreMismatchResponses.add(to);
+  carryCodexLocalRefusal(from, to);
 }

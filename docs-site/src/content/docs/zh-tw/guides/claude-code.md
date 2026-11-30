@@ -34,7 +34,7 @@ Anthropic 未認可自動帳號池；同一組織的帳號可能共用配額（�
 - Token 更新失敗保留既有 `needsReauth` 規則。明確的訂閱或帳號計費 403 可在輸出前切換帳號，冷卻遵循 `Retry-After` 或預設十分鐘；一般權限拒絕不切換。詳見[帳號復原](/guides/claude-code/)。
 - 如果每個合格帳號都在冷卻，proxy 會回傳 **429**（不是 401），並在已知時附上 `Retry-After`。
 - 復原（包括 429 容錯移轉）會使用 `quotaWindow` 為合格的替代帳號排序，且不改變現有的冷卻或
-  容錯移轉上限；`round-robin` 會忽略 `quotaWindow`。
+  容錯移轉上限；`round-robin` 只用 `quotaWindow` 來略過已達閾值的帳號。
 
 請見 [Configuration](/zh-tw/reference/configuration/providers/#anthropicaccountpool實驗性)。
 

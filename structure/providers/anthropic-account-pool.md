@@ -516,9 +516,9 @@ Regression coverage: `tests/adapters/anthropic/anthropic-model-weekly-admission.
 
 `src/server/messages-native-oauth.ts` binds native Claude Messages through the same session,
 model-route and generation-fenced account authority as Responses. It rechecks current model routes
-across asynchronous preparation and before sending. An already-bound native session keeps its
-eligible account without changing the active account for new sessions. A manual selection revokes
-stale affinity authority.
+across asynchronous preparation and before sending. An already-bound session, native or Responses, keeps its
+eligible account without changing the active account for new sessions. A manual selection fences in-flight
+picks and steers unbound sessions; a bound session keeps its account while that account can serve it.
 `src/server/messages-native.ts` preserves caller message/cache structure while substituting the
 committed credential and provider UUID. Physical sends acquire family admission before spend/send
 accounting, release the lease on every exit and attribute quota only to the actual sending generation.
@@ -560,7 +560,7 @@ removal/re-add, pause and reauthentication invalidate it. Invalid, oversized, fu
 the newest 2,000 entries survive, with a 24-hour idle lifetime. A restored binding precedes the startup active
 preference; a confirmed management selection clears bindings and persists the reset.
 
-Temporary throttle and model-route/family detours retain a valid original binding and refresh its idle timestamp while the bound account stays below its configured usage threshold.
+Temporary throttle and model-route/family detours retain a valid original binding and refresh its idle timestamp while the bound account stays below its configured usage threshold. A binding idle past one hour on an account at or over that threshold is placed again when another account is under its own ([thresholds](anthropic-account-thresholds.md)).
 Commit preserves a binding excluded by the route, an active admission pause or family rejection, or a transient
 pause recorded within `ANTHROPIC_DETOUR_GRACE_MS` (five minutes), even if that pause expired during preparation.
 Measured shared or model-specific exhaustion rebinds to the committed replacement; shared-quota and entitlement
@@ -571,8 +571,8 @@ ACL settlement barrier and private no-follow atomic publisher; bounded hydration
 junctions and non-regular files with identifier-free warnings. Aliases above the config root remain supported.
 Memory and pending writes belong to the resolved config home; reset or an observed home change retires that scope.
 Ordinary routing mutations coalesce behind a one-second publication timer so caller-selected session keys cannot trigger
-synchronous snapshot writes. Manual management selection and pause-induced selection changes explicitly await confirmed
-reset publication before reporting success. Inactive management pauses hydrate and confirm targeted invalidation as well,
+synchronous snapshot writes. A manual management selection clears no binding; its request only finishes an explicit reset still awaiting
+publication. Every management pause, including one that changes the active account, hydrates and confirms targeted invalidation of the paused account's bindings,
 preserving unrelated eligible bindings even when no routing owner observed the pause event. A failed publication leaves the account mutation committed and returns
 503 `affinity_reset_not_persisted` with `selectionCommitted` or `pauseCommitted` and `retryable: true`; repeating the
 selection request finishes the pending reset; pause retries preserve the account and desired state and add `retryAffinityReset: true` to rebuild reset intent even after restart. Without an active-account change, this uses reset-only confirmation and creates no manual one-dispatch preference or rotation-ring seed. The synchronous routing-reset API is preserved. Account deletion with that explicit retry flag and the provider-only affinity-reset endpoint re-arm and confirm a global reset independently of the removed account, including an empty roster; failure after deletion reports `deletionCommitted` while retaining a retryable warning. This explicit retry also clears bindings formed since the first failure but never selects or resumes an account. Plain deletion preserves surviving bindings and only flushes an already pending reset. UI absence is not proof of durable publication, and a reset-only response must carry `affinityResetConfirmed: true` before its warning clears.

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { nativePromptCacheOutcome } from "./prompt-cache-observer";
+import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
+import { PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, recordPromptCacheBreak } from "./prompt-cache-breaks";
 import type { RequestLogContext } from "./request-log";
 import { ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { baseProviderLabel } from "../providers/label";
@@ -92,6 +93,9 @@ export interface PromptCacheOutcomeInput {
   locallyAnswered: boolean;
   comboParent: boolean;
   conversationId?: string;
+  /** When the hub received the request and finished it, so a long generation is not counted as idle time. */
+  startedAt?: number;
+  finishedAt?: number;
 }
 
 /** The whole prompt: inputTokens already includes cache detail; a raw additive report is completed here. */
@@ -107,8 +111,14 @@ function logfmtValue(value: string | number | boolean): string {
   return /^[A-Za-z0-9_.:\-/@]+$/.test(text) ? text : JSON.stringify(text);
 }
 
+/**
+ * `unknown` verdicts that stay the ledger's: each is counted by name (the observer-unavailable and
+ * credential-change recordings), so an estimate must not rename them.
+ */
+const LEDGER_OWNED_UNKNOWN: ReadonlySet<string> = new Set(["worker_failed", "credential_changed", "cache_domain_changed"]);
+
 export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: RequestLogContext): string {
-  const { reuse, physical } = nativePromptCacheOutcome(logCtx, input);
+  const { reuse: ledgerReuse, physical } = nativePromptCacheOutcome(logCtx, input);
   if (physical) input = { ...input, ...physical };
   const provenance = classifyCacheTelemetryProvenance(input.usage, { wireParsed: input.wireParsed });
   // An all-zero detail read off a wire is ambiguous only where a bridge could have written zero
@@ -122,6 +132,41 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const eligible = input.succeeded && !input.locallyAnswered && !input.comboParent
     && input.usageStatus === "reported" && telemetry === "reported"
     && prompt >= minimumCacheablePromptTokens(input.servedModel);
+  const keyHash = conversation ? createHash("sha256").update(conversation).digest("hex").slice(0, 16) : undefined;
+  // An eligible turn printed with no read counter reported writes only; that is a measured zero read.
+  const read = cached ?? 0;
+  const finishedAt = input.finishedAt ?? Date.now();
+  // Every eligible turn is observed, so a turn the ledger judged is still the next turn's predecessor.
+  // A counter that is negative or exceeds the prompt is an upstream defect, not a cache reading.
+  // Null means the lane could not name its serving model: two models' turns would share one history.
+  const historyModel = logCtx?.cacheHistoryModel === undefined ? input.servedModel : logCtx.cacheHistoryModel;
+  // A request with no shape cannot name its transcript, so a conversation key shared by parallel
+  // transcripts would compare them with each other: such a turn keeps no history and stays unjudged.
+  // A lane that names its serving model on the log context (the Antigravity pass-through) keeps one.
+  const shape = logCtx?.claudeRequestShape;
+  const estimate = eligible && keyHash !== undefined && historyModel !== null
+    && (shape !== undefined || logCtx?.cacheHistoryModel !== undefined)
+    && Number.isSafeInteger(read) && read >= 0 && read <= prompt
+    ? estimatePromptCacheContinuity({
+      conversation: keyHash, provider: family, account: logCtx?.accountLogLabel ?? input.provider, model: historyModel,
+      ...(logCtx?.harnessAgentId ? { harnessAgentId: logCtx.harnessAgentId } : {}),
+      promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
+      startedAt: input.startedAt ?? finishedAt, finishedAt,
+      ...(shape ? { shape } : {}),
+    })
+    : undefined;
+  const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
+  const reuse = estimated
+    ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
+      expected_cached_tokens: estimate.expected_cached_tokens,
+      lost_cached_tokens: estimate.expected_cached_tokens === undefined ? undefined : Math.max(0, estimate.expected_cached_tokens - read) }
+    : ledgerReuse;
+  if (reuse.reuse_expectation === "reuse" && reuse.lost_cached_tokens !== undefined
+    && reuse.lost_cached_tokens >= PROMPT_CACHE_BREAK_MIN_LOST_TOKENS && reuse.expected_cached_tokens !== undefined && keyHash !== undefined) {
+    recordPromptCacheBreak({ at: finishedAt, provider: family, providerId: input.provider, model: input.requestedModel,
+      conversation: keyHash, expectedTokens: reuse.expected_cached_tokens, lostTokens: reuse.lost_cached_tokens,
+      ...(estimated && estimate.break_cause ? { cause: estimate.break_cause } : {}) });
+  }
   const fields: Array<[string, string | number | boolean | undefined]> = [
     ["event", "prompt_cache.outcome"],
     ["provider_name", family],
@@ -143,13 +188,14 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["reuse_coverage_reason", reuse.reuse_coverage_reason],
     ["expected_cached_tokens", reuse.expected_cached_tokens],
     ["lost_cached_tokens", reuse.lost_cached_tokens],
+    // Why an estimated turn read less than its predecessor left cached; absent when it held.
+    ["break_cause", estimated ? estimate.break_cause : undefined],
     // The account that served the turn, for providers whose provider_id does not carry one (the
     // Antigravity pass-through), and the harness session where no conversation id exists: a
     // conversation key served by two accounts lost its prompt cache at the provider.
     // A combo parent's line stands for every leg, so it names no account.
     ["account", !input.comboParent && ACCOUNT_LOG_LABEL_RE.test(logCtx?.accountLogLabel ?? "") ? logCtx!.accountLogLabel : undefined],
-    ["key_hash", conversation
-      ? createHash("sha256").update(conversation).digest("hex").slice(0, 16) : undefined],
+    ["key_hash", keyHash],
   ];
   return `[opencodex] level=info ${fields.filter(([, value]) => value !== undefined)
     .map(([name, value]) => `${name}=${logfmtValue(value!)}`).join(" ")}`;

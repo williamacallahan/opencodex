@@ -61,6 +61,13 @@ const ACCOUNT_REFUSAL_COOLDOWN_MS = 10 * 60_000;
 const MAX_AFFINITY_COMPONENT_BYTES = 512;
 const UNKNOWN_USAGE_SCORE = 100;
 const DEFAULT_AUTO_SWITCH_THRESHOLD = 80;
+/**
+ * The longest lifetime of an Anthropic prompt cache entry (`cache_control.ttl: "1h"`): a session idle
+ * longer holds no cache on its account.
+ * ponytail: not the session's own lifetime, so a five-minute session counts as cached for up to 55
+ * minutes more; record the request's lifetime on the binding if that hold ever costs something.
+ */
+const PROMPT_CACHE_MAX_LIFETIME_MS = 60 * 60_000;
 const DEFAULT_QUOTA_WINDOW: OcxAccountPoolQuotaWindow = "five-hour";
 const VALID_QUOTA_WINDOWS = new Set<OcxAccountPoolQuotaWindow>(["five-hour", "weekly", "max-utilization"]);
 /** Cap same-request 429 rotations so short Retry-After cannot infinite-loop. */
@@ -933,12 +940,25 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const strategy = isAnthropicAccountPoolEnabled(config) ? anthropicPoolStrategy(config) : "quota";
     const eligible = routeCandidates(getEligibleAnthropicAccounts(now, model), decision).filter(id => id !== excludeId && !excludedAccountIds?.has(id));
     if (strategy === "round-robin") {
-      return peekRoundRobinAccount(poolKey, eligible, stickyLimitForPool(config));
+      return peekRoundRobinAccount(poolKey, roundRobinCandidates(config, eligible, model), stickyLimitForPool(config));
     }
     if (strategy === "fill-first") {
       return pickNextFillFirstAnthropicAccount(config, excludeId, eligible, decision, model);
     }
     return pickLowestUsage(config, excludeId, now, decision, model, excludedAccountIds);
+  }
+
+  /**
+   * The accounts round-robin rotates a new session over: those with measured headroom, and among
+   * them those under their switch threshold when any is. Resolve peeks and the commit advances this
+   * one list. When the commit also counted spent accounts, each mismatch re-seeded the ring and
+   * every new session landed on the first account.
+   */
+  function roundRobinCandidates(config: OcxConfig, eligible: readonly string[], model?: string): readonly string[] {
+    const headroom = model ? eligible.filter(id => !anthropicModelExhausted(id, model)) : eligible;
+    const open = headroom.length ? headroom : eligible;
+    const underThreshold = open.filter(id => isActiveUnderFillFirstThreshold(config, id, model));
+    return underThreshold.length ? underThreshold : open;
   }
 
   function stickyLimitForPool(config: OcxConfig): number {
@@ -1006,8 +1026,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
 
     if (strategy === "round-robin") {
       const limit = stickyLimitForPool(config);
-      const headroom = model ? eligible.filter(id => !anthropicModelExhausted(id, model)) : eligible;
-      const picked = peekRoundRobinAccount(poolKey, headroom.length ? headroom : eligible, limit);
+      const picked = peekRoundRobinAccount(poolKey, roundRobinCandidates(config, eligible, model), limit);
       if (!picked) return null;
       return { accountId: picked, reason: "round-robin" };
     }
@@ -1089,7 +1108,16 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         const stillThere = set.accounts.some(a => a.id === affined.accountId && a.paused !== true && a.needsReauth !== true);
         const stillUsable = stillThere && !isCooled(affined.accountId, now)
           && isPoolCredentialUsable(affined.accountId, now, set);
-        if (stillUsable && eligible.includes(affined.accountId) && (!model || !anthropicModelExhausted(affined.accountId, model))) {
+        // Past the cache lifetime a move is free, so the session leaves an account that is past its
+        // switch threshold for one that is not, instead of rewriting a live cache when its account runs out.
+        // An operator's pick still waiting for its first session is not spent on this one, and the better
+        // account must be a measured one: placement ranks an unmeasured account last and would hand back
+        // this account or another over its threshold.
+        const leavesIdle = !manualPreference && now - affined.lastUsedAt > PROMPT_CACHE_MAX_LIFETIME_MS
+          && !isActiveUnderFillFirstThreshold(config, affined.accountId, model)
+          && eligible.some(id => id !== affined.accountId && hasKnownUsage(config, id, model)
+            && isActiveUnderFillFirstThreshold(config, id, model) && (!model || !anthropicModelExhausted(id, model)));
+        if (!leavesIdle && stillUsable && eligible.includes(affined.accountId) && (!model || !anthropicModelExhausted(affined.accountId, model))) {
           sessionAffinity.set(key, { ...affined, lastUsedAt: now }, set);
           return { accountId: affined.accountId, reason: "affinity", routePosition: decision?.position };
         }
@@ -1335,6 +1363,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       ...(quotaResetAt !== undefined ? { quotaResetAt } : {}),
     });
     sweepExpiredOnWrite(now);
+    console.warn(`[${instance}-pool] ${status === 403 ? "account unavailable (403)" : "usage limit (429)"} on ${formatAnthropicAccountOrdinal(failedAccountId)};`
+      + ` held ${Math.max(1, Math.ceil(cooldownMs / 1000))}s, its sessions move on their next turn`);
     clearAnthropicSessionAffinityForAccount(failedAccountId);
     notePoolRotationFailure(poolKey, failedAccountId);
     // The refused account changed the eligible roster even when no retry send remains.
@@ -1376,10 +1406,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       && !routeCandidates(eligibleNow, options.routeDecision).includes(accountId))) return false;
     if (set.activeAccountId !== committed.accountId || set.selectionRevision !== committed.revision) return false;
     if (isAnthropicAccountPoolEnabled(options.config)) {
-      if (anthropicPoolStrategy(options.config) === "round-robin" && options.reason !== "affinity") {
+      // Only a placement the ring made, or an operator's pick, advances it. A keyless turn on the active
+      // account or a refusal's alternate is not a placement, and re-seeding the ring for one cleared its
+      // weights, so the next new session took the first account again. A rotation that disagrees with its
+      // peek (a reading crossed the threshold between the two) keeps the ring as advanced.
+      if (anthropicPoolStrategy(options.config) === "round-robin" && (options.reason === "round-robin" || options.reason === "manual")) {
         const limit = stickyLimitForPool(options.config);
-        const picked = pickRoundRobinAccount(poolKey, routeCandidates(eligibleNow, options.routeDecision ?? null), limit);
-        if (picked !== accountId) seedPoolRotationAccount(poolKey, accountId);
+        const picked = pickRoundRobinAccount(poolKey,
+          roundRobinCandidates(options.config, routeCandidates(eligibleNow, options.routeDecision ?? null), options.model), limit);
+        if (picked !== accountId && options.reason === "manual") seedPoolRotationAccount(poolKey, accountId);
         notePoolRotationSuccess(poolKey, accountId, limit);
       }
       const key = affinityKey(options.sessionKey);
@@ -1406,18 +1441,14 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return true;
   }
 
-  function requestAnthropicSessionAffinityReset(): void {
-    sessionAffinity.clear();
-    manualSelectionGeneration++;
-    manualResetPending = true;
-  }
-
   /**
-   * Manual selection resets session affinity and seeds the RR ring so the next
-   * unbound new session honors the operator-chosen account (Codex parity).
+   * Manual selection steers sessions that hold no usable binding: it fences in-flight automatic
+   * picks and seeds the RR ring so the next unbound session takes the operator-chosen account.
+   * A bound session keeps its account, where its prompt cache lives, until that account can no
+   * longer serve it; `resetAnthropicSessionAffinityConfirmed` is the explicit evacuation.
    */
   function resetAnthropicRoutingForManualSelection(accountId: string): void {
-    requestAnthropicSessionAffinityReset();
+    manualSelectionGeneration++;
     manualPreference = captureOAuthAccountSelection(PROVIDER);
     seedPoolRotationAccount(poolKey, accountId);
     // A manual account selection is an operator statement about the roster; do not answer the
@@ -1436,7 +1467,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   /** Complete a reset without selecting, resuming or requiring an account. */
   async function resetAnthropicSessionAffinityConfirmed(): Promise<boolean> {
     affinityResetGeneration++;
-    requestAnthropicSessionAffinityReset();
+    sessionAffinity.clear();
+    manualSelectionGeneration++;
+    manualResetPending = true;
     return flushAnthropicManualSelectionReset();
   }
 

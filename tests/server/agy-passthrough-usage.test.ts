@@ -1,0 +1,215 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { saveConfig } from "../../src/config";
+import { saveCredential } from "../../src/oauth/store";
+import { clearGenericFailoverHealth } from "../../src/oauth/generic-account-failover";
+import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
+import { clearAccountQuotaCache } from "../../src/providers/quota";
+import { resetAgyAccountState } from "../../src/server/agy-passthrough-accounts";
+import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
+import type { OcxConfig } from "../../src/types";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
+import { removeTreeWithRetry } from "../helpers/remove-tree";
+
+const hubKey = `ocx_data_${"a".repeat(40)}`;
+const metadata = { promptTokenCount: 4096, candidatesTokenCount: 123, cachedContentTokenCount: 2048 };
+const event = (usage?: object) => `data: ${JSON.stringify({ response: usage ? { usageMetadata: usage } : { candidates: [] } })}\r\n\r\n`;
+
+describe("agy generation usage", () => {
+  let home: string;
+  let savedHome: string | undefined;
+  let savedCodexHome: string | undefined;
+  let savedFetch: typeof fetch;
+  let release: () => void;
+  let upstream: ReturnType<typeof Bun.serve>;
+  let proxy: ReturnType<typeof import("../../src/server").startServer>;
+  let reply: () => Response;
+  let info: ReturnType<typeof spyOn>;
+
+  beforeEach(async () => {
+    savedHome = process.env.OPENCODEX_HOME;
+    savedCodexHome = process.env.CODEX_HOME;
+    home = mkdtempSync(join(tmpdir(), "ocx-agy-usage-"));
+    process.env.OPENCODEX_HOME = home;
+    process.env.CODEX_HOME = join(home, "codex");
+    mkdirSync(process.env.CODEX_HOME, { recursive: true });
+    release = acquireOwnedSpendHome();
+    clearRequestLogsForTests();
+    clearGenericFailoverHealth(); clearPoolRotationState(); resetAgyAccountState(); clearAccountQuotaCache();
+    await saveCredential("google-antigravity", { access: "synthetic-access", refresh: "synthetic-refresh", expires: Date.now() + 3_600_000,
+      accountId: "synthetic-account", projectId: "synthetic-project" });
+    reply = () => new Response(event(), { headers: { "content-type": "text/event-stream" } });
+    upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => reply() });
+    savedFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin === upstream.url.origin || (proxy && url.origin === `http://127.0.0.1:${proxy.port}`)) return savedFetch(input, init);
+      throw new Error("fixture blocked unexpected network");
+    }, { preconnect() {} }) as typeof fetch;
+    const config: OcxConfig = {
+      port: 0, hostname: "0.0.0.0", defaultProvider: "google-antigravity", nativeHarnessOnly: true,
+      apiKeys: [{ id: "agy", name: "fixture", key: hubKey, createdAt: "2026-01-01T00:00:00.000Z" }],
+      providers: { "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin,
+        allowPrivateNetwork: true, googleMode: "cloud-code-assist", models: ["gemini-3.8-flash"], liveModels: false } },
+      clientIntegrations: { codex: false }, checkForUpdates: false, syncResumeHistory: false,
+    } as OcxConfig;
+    saveConfig(config);
+    proxy = (await import("../../src/server")).startServer(0);
+    info = spyOn(console, "info").mockImplementation(() => {});
+  });
+
+  afterEach(async () => {
+    info?.mockRestore();
+    await proxy?.stop(true);
+    await upstream?.stop(true);
+    await drainAndRemoveFixtureRoots({ roots: [], restoreEnvironment() {} });
+    globalThis.fetch = savedFetch;
+    clearGenericFailoverHealth(); clearPoolRotationState(); resetAgyAccountState(); clearAccountQuotaCache();
+    release?.();
+    if (savedHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = savedHome;
+    if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome;
+    removeTreeWithRetry(home);
+  });
+
+  async function send(method = "streamGenerateContent", requestBody = '{"sessionId":"123"}') {
+    const response = await new Promise<{ bytes: Buffer; headers: import("node:http").IncomingHttpHeaders; status: number }>((resolve, reject) => {
+      const outgoing = request({ host: "127.0.0.1", port: proxy.port, path: `/agy/${hubKey}/v1internal:${method}?alt=sse`, method: "POST",
+        headers: { "content-type": "application/json", "accept-encoding": "gzip", "user-agent": "antigravity/cli/1.5.12", authorization: "Bearer caller" } }, message => {
+        const chunks: Buffer[] = [];
+        message.on("data", chunk => chunks.push(Buffer.from(chunk)));
+        message.on("end", () => resolve({ bytes: Buffer.concat(chunks), headers: message.headers, status: message.statusCode ?? 0 }));
+      });
+      outgoing.on("error", reject);
+      outgoing.end(`{"project":"synthetic-project","request":${requestBody}}`);
+    });
+    for (let wait = 0; wait < 200 && getRequestLogEntries().length === 0; wait++) await Bun.sleep(10);
+    const row = getRequestLogEntries()[0];
+    if (!row) throw new Error("no finished request log");
+    const line = info.mock.calls.map(call => String(call[0])).find(text => text.includes("event=prompt_cache.outcome"));
+    return { ...response, row, line };
+  }
+
+  test("records final SSE usage and preserves the response bytes", async () => {
+    const body = event({ promptTokenCount: 9, candidatesTokenCount: 1 }) + event(metadata);
+    reply = () => new Response(body, { headers: { "content-type": "text/event-stream", "x-fixture": "kept" } });
+    const answer = await send();
+    expect(answer.status).toBe(200);
+    expect(answer.bytes).toEqual(Buffer.from(body));
+    expect(answer.headers["x-fixture"]).toBe("kept");
+    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
+    expect(answer.line).toContain("telemetry=reported cache_eligible=true prompt_tokens=4096 cached_tokens=2048");
+    process.stdout.write(`${answer.line}\n`);
+  });
+
+  test("judges cache reuse only when the response names its serving model", async () => {
+    // The lane logs the RPC method as its model, so without a model two models' turns would share one history.
+    reply = () => new Response(event(metadata), { headers: { "content-type": "text/event-stream" } });
+    expect((await send()).line).toContain("reuse_expectation=unknown");
+
+    clearRequestLogsForTests();
+    info.mockClear();
+    const named = `data: ${JSON.stringify({ response: { usageMetadata: metadata, modelVersion: "gemini-3.8-flash" } })}\r\n\r\n`;
+    reply = () => new Response(named, { headers: { "content-type": "text/event-stream" } });
+    const judged = await send();
+    expect(judged.line).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
+    // The request log still names the RPC method, which operators read to prove an account served.
+    expect(judged.row.model).toBe("streamGenerateContent");
+    // The cache line names the model the response reported, so its per-model floor applies.
+    expect(judged.line).toContain("served_model=gemini-3.8-flash");
+  });
+
+  test("keeps usage absent when there is no usage metadata", async () => {
+    const answer = await send();
+    expect(answer.row.usage).toBeUndefined();
+    expect(answer.line).toContain("telemetry=missing cache_eligible=false prompt_tokens=0 cached_tokens=0");
+  });
+
+  test("records usage without a cache counter as a measured zero", async () => {
+    reply = () => new Response(event({ promptTokenCount: 4096, candidatesTokenCount: 123 }), { headers: { "content-type": "text/event-stream" } });
+    const answer = await send();
+    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 0 });
+    expect(answer.line).toContain("telemetry=reported cache_eligible=true prompt_tokens=4096 cached_tokens=0");
+  });
+
+  test("keeps a cold subagent cascade out of its parent's cache history", async () => {
+    const root = "11111111-1111-4111-8111-111111111111";
+    const child = "22222222-2222-4222-8222-222222222222";
+    const requestFor = (cascadeId: string) => JSON.stringify({
+      labels: { trajectory_id: "33333333-3333-4333-8333-333333333333", cascade_id: cascadeId, root_cascade_id: root },
+      contents: [{ role: "user", parts: [{ text: cascadeId }] }],
+    });
+    // Every response names the model but omits the cache counter, which this lane reads as a miss.
+    reply = () => new Response(
+      `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash",
+        usageMetadata: { promptTokenCount: 131072, candidatesTokenCount: 1 } } })}\r\n\r\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    );
+    expect((await send("streamGenerateContent", requestFor(root))).line).toContain("reuse_expectation=fill");
+    clearRequestLogsForTests();
+    info.mockClear();
+    const firstChild = await send("streamGenerateContent", requestFor(child));
+    expect(firstChild.row.harnessAgentId).toBe(child);
+    expect(firstChild.line).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
+    expect(firstChild.line).not.toContain("lost_cached_tokens=");
+  });
+
+  test("applies the serving model's minimum cacheable prompt", async () => {
+    const small = `data: ${JSON.stringify({ response: { usageMetadata: { promptTokenCount: 2048, candidatesTokenCount: 1 }, modelVersion: "gemini-3.8-flash" } })}\r\n\r\n`;
+    reply = () => new Response(small, { headers: { "content-type": "text/event-stream" } });
+    expect((await send()).line)
+      .toContain("telemetry=reported cache_eligible=false prompt_tokens=2048 cached_tokens=0");
+  });
+
+  test("treats a present zero cache counter as reported", async () => {
+    reply = () => new Response(event({ ...metadata, cachedContentTokenCount: 0 }), { headers: { "content-type": "text/event-stream" } });
+    const answer = await send();
+    expect(answer.row.usage?.cachedInputTokens).toBe(0);
+    expect(answer.line).toContain("telemetry=reported cache_eligible=true prompt_tokens=4096 cached_tokens=0");
+  });
+
+  test("observes gzip usage while relaying the compressed bytes unchanged", async () => {
+    const compressed = gzipSync(Buffer.from(event(metadata)));
+    reply = () => new Response(compressed, { headers: { "content-type": "text/event-stream", "content-encoding": "gzip" } });
+    const answer = await send();
+    expect(answer.bytes).toEqual(compressed);
+    expect(answer.headers["content-encoding"]).toBe("gzip");
+    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
+  });
+
+  test("reads the last wrapped response in a JSON array", async () => {
+    const body = JSON.stringify([{ response: { usageMetadata: { promptTokenCount: 1 } } }, { response: { usageMetadata: metadata } }]);
+    reply = () => new Response(body, { headers: { "content-type": "application/json" } });
+    const answer = await send("generateContent");
+    expect(answer.bytes).toEqual(Buffer.from(body));
+    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
+  });
+
+  test("gives up usage for compressed JSON past the reader's limit and for a body that is neither SSE nor JSON", async () => {
+    // 600 KiB of decoded JSON, over the 512 KiB the reader may hold, with the usage at the very end.
+    const large = JSON.stringify([{ response: { candidates: [{ text: "x".repeat(600 * 1024) }] } }, { response: { usageMetadata: metadata } }]);
+    const compressed = gzipSync(Buffer.from(large));
+    reply = () => new Response(compressed, { headers: { "content-type": "application/json", "content-encoding": "gzip" } });
+    const oversized = await send("generateContent");
+    expect(oversized.bytes).toEqual(compressed);
+    expect(oversized.row.usage).toBeUndefined();
+
+    const text = event(metadata);
+    reply = () => new Response(text, { headers: { "content-type": "text/plain" } });
+    const plain = await send();
+    expect(plain.bytes).toEqual(Buffer.from(text));
+    expect(plain.row.usage).toBeUndefined();
+  });
+
+  test("drops usage when an unterminated SSE line outgrows what the reader may retain", async () => {
+    const body = event(metadata) + `data: ${"x".repeat(200_000)}`;
+    reply = () => new Response(body, { headers: { "content-type": "text/event-stream" } });
+    const answer = await send();
+    expect(answer.bytes).toEqual(Buffer.from(body));
+    expect(answer.row.usage).toBeUndefined();
+  });
+});

@@ -144,7 +144,7 @@ grok-reset-coupons [<id>] [--consume --yes] [--token-id <token-id>] [--operation
 import <provider> --format <format> (--file <path>|--stdin)  Import credentials from a named external format.
 import-orca --source <dir> --registry <file> [--apply]  Preview or apply imports from Orca-managed Codex homes.
 main <doctor|list|register|add|reauth|switch|recover>  Manage the Codex App login the pool calls 'main'.
-Codex pool selection applies to the next request after clearing existing affinity; in-flight requests keep their captured account.
+Codex pool selection applies to the next unbound request; running threads keep their account until it cannot serve.
 ```
 
 Подкоманды требуют запущенного прокси и сами определяют записанный runtime-port, кроме `import-orca`: предпросмотр работает только локально, а `import-orca --apply` требует остановленного прокси. Успешные

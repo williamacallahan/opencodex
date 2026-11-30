@@ -106,11 +106,8 @@ export async function explainCodexUseOutcome(
   activeId: string | null,
   pinDrainReason: string | undefined,
 ): Promise<void> {
-  if (activeId === null) {
-    console.error("Takes effect from the next unbound request; running threads keep their account until it cannot serve.");
-    return;
-  }
-  console.error("Takes effect immediately; running threads move on their next request, and in-flight requests keep the account they captured.");
+  console.error("Takes effect from the next unbound request; running threads keep their account until it cannot serve.");
+  if (activeId === null) return;
   const state = await fetchRows(deps, baseUrl, name, "codex");
   const selected = state.rows.find(row => row.id === activeId);
   const threshold = selected?.autoSwitchThresholdOverride ?? state.autoSwitchThreshold;

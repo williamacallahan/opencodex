@@ -111,6 +111,7 @@ import type { DataPlaneAdmission } from "../server/auth-cors";
 import { getMainReserveAuthorization, isMainReserveAuthorizationLive, type MainReserveAuthorization } from "./reserve-availability";
 import { UpstreamRetryEvidenceError } from "../lib/upstream-retry";
 import { CODEX_MAIN_DUPLICATE_ACTION } from "./collision-identity";
+import type { CodexLocalRefusalCode } from "./local-refusal";
 import { AgentAssertionUnsupportedError, authorizationCredential, hasAgentAssertionAuthorization } from "../lib/authorization-scheme";
 
 /**
@@ -344,10 +345,13 @@ export class CodexAuthContextError extends Error {
 
 export class CodexPoolAuthenticationError extends Error {
   readonly quarantinedMain: boolean;
-  constructor(message = "OpenAI account pool has no usable account credential", options?: { quarantinedMain?: boolean }) {
+  /** Which refusal this was; the combo and request logs print it, never the message. */
+  readonly refusal: CodexLocalRefusalCode;
+  constructor(message = "OpenAI account pool has no usable account credential", options: { refusal: CodexLocalRefusalCode; quarantinedMain?: boolean }) {
     super(message);
     this.name = "CodexPoolAuthenticationError";
-    this.quarantinedMain = options?.quarantinedMain === true;
+    this.quarantinedMain = options.quarantinedMain === true;
+    this.refusal = options.refusal;
   }
 }
 
@@ -358,7 +362,7 @@ export class CodexModelAvailabilityError extends CodexPoolAuthenticationError {
   reason: CodexModelAvailabilityReason;
 
   constructor(reason: CodexModelAvailabilityReason, message: string, readonly ownerQuotaHeld = false) {
-    super(message);
+    super(message, { refusal: "model-availability" });
     this.name = "CodexModelAvailabilityError";
     this.reason = reason;
   }
@@ -366,7 +370,7 @@ export class CodexModelAvailabilityError extends CodexPoolAuthenticationError {
 
 class CodexAccountValidationPendingError extends CodexPoolAuthenticationError {
   constructor() {
-    super("Codex account validation is pending; refresh quota after recovery to validate it");
+    super("Codex account validation is pending; refresh quota after recovery to validate it", { refusal: "validation-pending" });
     this.name = "CodexAccountValidationPendingError";
   }
 }
@@ -752,7 +756,7 @@ export function createCodexAuthDispatchGuard(
   const reserveGuard = createCodexReserveDispatchGuard(ctx, config, modelId, admission, terminalHelper);
   if (ctx.kind !== "pool" && ctx.kind !== "main-pool") return reserveGuard;
   return headers => {
-    if (config.pausedCodexAccountIds?.includes(ctx.accountId)) throw new CodexPoolAuthenticationError("Selected Codex account is paused; resume it in account settings");
+    if (config.pausedCodexAccountIds?.includes(ctx.accountId)) throw new CodexPoolAuthenticationError("Selected Codex account is paused; resume it in account settings", { refusal: "selected-account-paused" });
     if (ctx.kind === "main-pool") { reserveGuard?.(headers); return; }
     assertPoolAccountCredits(ctx.accountId, poolContextCreditHoldResetAt(ctx, config), poolContextCreditRecoveryNeeded(ctx, config), ctx.quotaScope);
     if (ctx.poolReserve) {
@@ -761,7 +765,7 @@ export function createCodexAuthDispatchGuard(
       const hold = getCodexQuotaHealthSnapshot(ctx.accountId, "reserve", now);
       const ownsTrial = ctx.probeQuotaScope === "reserve" && ctx.probeLeaseId !== undefined
         && trial?.probeLeaseId === ctx.probeLeaseId && trial.probeLeaseGeneration === (trial.cooldownGeneration ?? 0);
-      if (!isCodexAccountGenerationLive(ctx.accountId, ctx.generation)) throw new CodexPoolAuthenticationError("Selected Codex account credential changed while waiting to send");
+      if (!isCodexAccountGenerationLive(ctx.accountId, ctx.generation)) throw new CodexPoolAuthenticationError("Selected Codex account credential changed while waiting to send", { refusal: "selected-account-credential-changed" });
       const verified = ctx.fixedAccount ? hasFreshPoolReserve(ctx.accountId, now) : hasVerifiedPoolReserve(ctx.accountId, now);
       if (hold || (trial?.quotaAvoidUntil ?? 0) > now
         || (!ownsTrial && (trial?.probeLeaseId !== undefined || !verified))) {
@@ -1111,7 +1115,7 @@ async function resolveCodexAuthContextUnannotated(
   // selectors (fixed account, Reserve) and Direct mode are operator choices outside the policy.
   // Read from the routing config, the same object the shared usability decision reads.
   const includedOnly = options.poolCapacityIntent === "included-only";
-  if (includedOnly && (mode !== "pool" || fixedAccountId === MAIN_CODEX_ACCOUNT_ID)) throw new CodexPoolAuthenticationError("Included-only routing requires a stored Codex account");
+  if (includedOnly && (mode !== "pool" || fixedAccountId === MAIN_CODEX_ACCOUNT_ID)) throw new CodexPoolAuthenticationError("Included-only routing requires a stored Codex account", { refusal: "included-only-needs-stored-account" });
   const poolOnlyApplies = includedOnly || (mode === "pool" && fixedAccountId === undefined && codexPoolOnlyExcludesMain(config));
   let quotaScope = codexQuotaScopeForModel(options.modelId);
   // Pool pins and fallback must not resurrect an observed main credential that is cooling
@@ -1466,7 +1470,7 @@ async function resolveCodexAuthContextUnannotated(
     // Every selector that can still name main (sentinels, preserved actives) ends here.
     if (selected === MAIN_CODEX_ACCOUNT_ID && poolOnlyApplies) {
       releaseTransientProbeGrant();
-      throw new CodexPoolAuthenticationError();
+      throw new CodexPoolAuthenticationError(undefined, { refusal: "pool-only-excludes-main" });
     }
     // Main now takes part in ordering when the request carries its own main bearer (#5019), so
     // selection can name it outright rather than only through the no-candidate fallback below.
@@ -1506,6 +1510,7 @@ async function resolveCodexAuthContextUnannotated(
           && !policy.pausedCodexAccountIds?.includes(fixedAccountId)
           ? codexAccountUnusableReason(config, fixedAccountId, selectionOptions) : undefined;
         throw new CodexPoolAuthenticationError("Selected Codex account is unavailable", {
+          refusal: "selected-account-unavailable",
           quarantinedMain: mainReason === "needs_reauth",
         });
       }
@@ -1552,7 +1557,7 @@ async function resolveCodexAuthContextUnannotated(
       }
       const exhausted = quarantinedMain ? undefined : exhaustedCodexPoolRecovery(config, Date.now(), quotaScope, selectionOptions, mainCandidate);
       if (exhausted) throw new CodexPoolQuotaHeldError(exhausted.accountId, exhausted.retryAt, quotaScope);
-      throw new CodexPoolAuthenticationError(undefined, { quarantinedMain });
+      throw new CodexPoolAuthenticationError(undefined, { refusal: "pool-no-usable-credential", quarantinedMain });
     }
     accountId = selected;
     if (accountId === MAIN_CODEX_ACCOUNT_ID) assertMainAccountPolicy(policy);
@@ -1585,16 +1590,18 @@ async function resolveCodexAuthContextUnannotated(
         throw new CodexAuthContextError(MAIN_CODEX_ACCOUNT_ID, mainDiscoveryFailure);
       }
       if (policy.pausedCodexAccountIds?.includes(accountId)) {
-        throw new CodexPoolAuthenticationError("Selected Codex account is unavailable");
+        throw new CodexPoolAuthenticationError("Selected Codex account is unavailable", { refusal: "selected-account-paused" });
       }
       if (isAccountNeedsReauth(accountId)) {
         throw new CodexPoolAuthenticationError("Selected Codex account needs reauthentication", {
+          refusal: "needs-reauthentication",
           quarantinedMain: accountId === MAIN_CODEX_ACCOUNT_ID && !nativeMainReadsForbidden,
         });
       }
       const unusableReason = codexAccountUnusableReason(config, accountId, selectionOptions);
       if (unusableReason !== undefined) {
         throw new CodexPoolAuthenticationError("Selected Codex account is unavailable", {
+          refusal: "selected-account-unavailable",
           quarantinedMain: accountId === MAIN_CODEX_ACCOUNT_ID && unusableReason === "needs_reauth",
         });
       }
@@ -1612,7 +1619,7 @@ async function resolveCodexAuthContextUnannotated(
   // deferred credential must never become request auth through that fallback.
   try {
     assertCodexAccountValidationReady(accountId);
-    if (isCodexMainDuplicateExcluded(config, accountId, poolReserve ? { poolCapacity: "reserve" } : {})) throw new CodexPoolAuthenticationError(CODEX_MAIN_DUPLICATE_ACTION);
+    if (isCodexMainDuplicateExcluded(config, accountId, poolReserve ? { poolCapacity: "reserve" } : {})) throw new CodexPoolAuthenticationError(CODEX_MAIN_DUPLICATE_ACTION, { refusal: "main-duplicate-excluded" });
     assertPoolAccountCredits(accountId, poolCreditHoldResetAt(policy, accountId, config, Date.now(), poolReserve), poolCreditRecoveryNeeded(policy, accountId), quotaScope);
   } catch (cause) {
     // Nothing will reach upstream, so give the trial back instead of leaving the held account
@@ -1679,7 +1686,7 @@ async function resolveCodexAuthContextUnannotated(
   } else if (reserveDiscovery) {
     probeQuotaScope = "reserve";
     probeLeaseId = tryAcquireCodexQuotaScopeProbeLease(accountId, probeQuotaScope, Date.now(), true) ?? undefined;
-    if (!probeLeaseId) throw new CodexPoolAuthenticationError("Luna Reserve trial is already in use");
+    if (!probeLeaseId) throw new CodexPoolAuthenticationError("Luna Reserve trial is already in use", { refusal: "reserve-trial-busy" });
   }
 
   const releaseSelectionGrants = (): void => {
@@ -1722,6 +1729,7 @@ async function resolveCodexAuthContextUnannotated(
       releaseSelectionGrants();
       throw new CodexPoolAuthenticationError(
         fixedAccountId !== undefined ? "Selected Codex account is unavailable" : undefined,
+        { refusal: "main-credential-missing" },
       );
     }
     let reserveAuthorization: MainReserveAuthorization | undefined;
@@ -1749,7 +1757,7 @@ async function resolveCodexAuthContextUnannotated(
   try {
     const token = await getValidCodexToken(accountId, { signal: options.signal });
     assertCodexAccountValidationReady(accountId);
-    if (isCodexMainDuplicateExcluded(config, accountId, poolReserve ? { poolCapacity: "reserve" } : {})) throw new CodexPoolAuthenticationError(CODEX_MAIN_DUPLICATE_ACTION);
+    if (isCodexMainDuplicateExcluded(config, accountId, poolReserve ? { poolCapacity: "reserve" } : {})) throw new CodexPoolAuthenticationError(CODEX_MAIN_DUPLICATE_ACTION, { refusal: "main-duplicate-excluded" });
     assertPoolAccountCredits(accountId, poolCreditHoldResetAt(policy, accountId, config, Date.now(), poolReserve), poolCreditRecoveryNeeded(policy, accountId), quotaScope);
     return bindPoolCreditPolicy({
       kind: "pool",

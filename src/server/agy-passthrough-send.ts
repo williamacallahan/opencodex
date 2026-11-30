@@ -178,6 +178,7 @@ export interface SettledPassthroughBodyOptions {
   readonly abort: () => void;
   readonly isAborted: () => boolean;
   readonly onError?: (error: unknown) => void;
+  readonly onChunk?: (chunk: Uint8Array) => void;
 }
 
 /** Stream an upstream body with WHATWG pull/cancel serialization and guaranteed single settlement. */
@@ -196,6 +197,7 @@ export function createSettledPassthroughBody(options: SettledPassthroughBodyOpti
           return;
         }
         controller.enqueue(value);
+        options.onChunk?.(value);
       } catch (error) {
         if (cancelled) return;
         const aborted = isAborted();

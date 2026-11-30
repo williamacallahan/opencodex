@@ -78,13 +78,6 @@ for (const strategy of ["quota", "fill-first"] as const) for (const window of ["
   });
 }
 
-for (const window of ["five-hour", "weekly", "max-utilization"] as const) test(`round-robin/${window} is not usage-driven`, async () => {
-  const cfg = config("round-robin", window);
-  const before = resolveAnthropicAccountForSession("unbound", cfg);
-  for (const id of ids) { quota(id, 99); await setAnthropicAccountThreshold(id, 1); }
-  expect(resolveAnthropicAccountForSession("unbound", cfg)).toEqual(before);
-});
-
 test("manual, affinity and identity-less strategy priorities remain unchanged", async () => {
   const [a, b] = ids; quota(a, 70); quota(b, 10); await setAnthropicAccountThreshold(a, 20);
   bindAnthropicSessionAffinity("bound", a);

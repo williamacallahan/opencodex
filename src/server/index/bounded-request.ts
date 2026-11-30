@@ -41,8 +41,16 @@ export async function readBoundedRequestText(req: Request, limit: number): Promi
   return bytes === null ? null : new TextDecoder().decode(bytes);
 }
 
-/** The same bounded read, returning the exact received bytes for callers that forward them unchanged. */
-export async function readBoundedRequestBytes(req: Request, limit: number): Promise<Uint8Array<ArrayBuffer> | null> {
+/**
+ * The same bounded read, returning the exact received bytes for callers that forward them unchanged.
+ *
+ * An optional `signal` bounds how long the peer may take to finish sending: on abort the read resolves
+ * null and cancels the stream once, so a caller that admits the request before reading its body can
+ * also decide how long that body may occupy the admission. The caller distinguishes an aborted read
+ * from an over-limit one by its own signal state, because a reader that could only report "refused"
+ * would leave the two indistinguishable.
+ */
+export async function readBoundedRequestBytes(req: Request, limit: number, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null> {
   const contentLengthHeader = req.headers.get("content-length");
   if (contentLengthHeader !== null) {
     const declared = Number(contentLengthHeader.trim());
@@ -56,9 +64,19 @@ export async function readBoundedRequestBytes(req: Request, limit: number): Prom
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  // A pending read returns only when the peer sends or disconnects, so the abort must cancel the
+  // stream; otherwise a stalled upload would hold the caller for as long as the peer keeps the
+  // socket open.
+  const onAbort = signal === undefined ? undefined : () => { void reader.cancel(signal.reason).catch(() => {}); };
+  if (onAbort !== undefined && signal !== undefined) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     for (;;) {
+      if (signal?.aborted) return null;
       const { done, value } = await reader.read();
+      if (signal?.aborted) return null;
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
@@ -66,6 +84,7 @@ export async function readBoundedRequestBytes(req: Request, limit: number): Prom
       chunks.push(value);
     }
   } finally {
+    if (onAbort !== undefined && signal !== undefined) signal.removeEventListener("abort", onAbort);
     // Cancel rather than only releasing the lock: on the reject path the peer may still be
     // sending, and an uncancelled body keeps that transfer alive.
     await reader.cancel().catch(() => {});

@@ -7,7 +7,8 @@ import {
   seedPoolRotationAccount,
 } from "../pool-rotation";
 import type { OcxConfig } from "../../types";
-import { clearThreadAccountMap } from "./thread-affinity";
+import { clearAllCodexPoolRefreshFailures } from "../pool-refresh-backoff";
+import { clearPoolRecoveryState } from "../../routing/probe-lease";
 import {
   NATIVE_MODEL_QUOTA_SCOPES,
   codexPoolKeyForScope,
@@ -30,9 +31,14 @@ import {
  */
 let runtimeActiveCodexAccountId: string | undefined;
 
-/** Manual selection resets transient routing evidence without bypassing a real 429 cooldown. */
+/**
+ * Manual selection resets transient routing evidence without bypassing a real 429 cooldown. It
+ * steers unbound requests only: a bound thread keeps its account, where its prompt cache lives,
+ * until that account cannot serve it.
+ */
 export function resetCodexRoutingForManualSelection(accountId: string): void {
-  clearThreadAccountMap({ preserveConversationStateIssuers: true });
+  clearAllCodexPoolRefreshFailures();
+  clearPoolRecoveryState();
   // Manual selection is the operator source of truth — drop any automatic runtime cursor.
   runtimeActiveCodexAccountId = undefined;
   // Record the pick as an unspent one-shot on the shared scope and on each independent scope

@@ -1,0 +1,152 @@
+import type { ClaudeRequestShape } from "./claude-request-shape";
+import type { ReuseClassification } from "./prompt-cache-reuse";
+
+/**
+ * A reuse estimate for turns the prefix ledger leaves `unknown`: every route that is not a
+ * first-party Anthropic send (the ChatGPT pool, codex-lb, Kimi), and Anthropic turns whose prefix
+ * the ledger could not anchor. It compares a turn's cache reads with what the conversation's
+ * previous turn left cached at the provider.
+ *
+ * Until this existed those turns carried no expected or lost tokens, so the lost-reuse and
+ * hit-rate alerts never evaluated an OpenAI request. On 2026-11-30 the two OpenAI routes logged
+ * 16,540 turns as `unknown` in 12 hours while 62 of them re-read 22 million tokens that the turn
+ * before had cached, and 463 Anthropic `prefix_changed` turns re-read 70 million.
+ *
+ * It is an estimate from token counts, not a prefix hash: it cannot see which bytes changed, only
+ * that the provider read far less than the previous turn left cached. `break_cause` narrows that
+ * with the request-shape hashes where the request arrived as Claude Messages.
+ */
+
+/** Cached-read counts on the OpenAI routes are multiples of this (every one of 13,700 turns measured). */
+const CACHE_STEP_TOKENS = 128;
+/**
+ * A turn that reads at least this share of what was cached held its cache. Healthy turns read 97%
+ * to 100% (12,900 of 13,700 measured); the gap is the previous turn's last partial step and tail
+ * blocks the client rewrites, not a lost prefix.
+ */
+const HELD_SHARE = 0.9;
+/** A prompt under this share of the previous one is a compaction: a new prefix, not a loss. */
+const REWRITTEN_SHARE = 0.5;
+/**
+ * Providers that cache only up to the client's breakpoints and report what they wrote, so a turn
+ * leaves its reads plus its writes cached. Every other provider caches the whole prompt by itself.
+ */
+const EXPLICIT_CACHE_PROVIDERS: ReadonlySet<string> = new Set(["anthropic"]);
+/**
+ * The ChatGPT backend, reached directly or through codex-lb, reports its cache writes in two
+ * classes, `ttl_30m_tokens` and `ttl_12h_tokens`, and 53 of 57 measured turns still read 97% after
+ * 5 to 30 idle minutes.
+ */
+const CHATGPT_PROVIDERS: ReadonlySet<string> = new Set(["openai", "codex-lb"]);
+const CHATGPT_REUSE_HORIZON_MS = 30 * 60_000;
+/** The shortest lifetime elsewhere: a 5-minute Anthropic breakpoint. A later miss is not counted. */
+const DEFAULT_REUSE_HORIZON_MS = 5 * 60_000;
+/** Histories remembered, oldest evicted first: about 3 MB, the ledger's own record limit. */
+const MAX_HISTORIES = 16_384;
+
+export type CacheBreakCause =
+  /** The client's tool list changed: tools open the cached prefix, so the whole prompt is re-read. */
+  | "tools_changed"
+  | "system_changed"
+  | "first_message_changed"
+  /** The prompt got smaller with the same opening: the client dropped or trimmed earlier content. */
+  | "prompt_shrunk"
+  /**
+   * Same tools, system and first message, and no smaller. A later message may still have changed;
+   * otherwise the hub's translation or the provider lost the cache.
+   */
+  | "opening_unchanged"
+  /** The request did not arrive as Claude Messages, so no shape was recorded to compare. */
+  | "opening_unknown";
+
+export interface ContinuityTurn {
+  /** Opaque conversation key; the outcome line's `key_hash`. */
+  conversation: string;
+  /** Provider family, the outcome line's `provider_name`. */
+  provider: string;
+  /** What the provider scopes its cache to as far as the hub can see: the serving account, else the provider. */
+  account: string;
+  /** Agent or subagent transcript this turn belongs to when the lane names one outside a Claude request shape. */
+  harnessAgentId?: string;
+  model: string;
+  promptTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  /** When the hub received this turn; the idle gap runs from the previous turn's finish to here. */
+  startedAt: number;
+  finishedAt: number;
+  shape?: ClaudeRequestShape;
+}
+
+export type ContinuityEstimate = Pick<ReuseClassification, "reuse_expectation" | "reuse_reason" | "expected_cached_tokens">
+  & { break_cause?: CacheBreakCause };
+
+interface PreviousTurn {
+  provider: string;
+  account: string;
+  promptTokens: number;
+  /** What this turn left cached at the provider. */
+  warmTokens: number;
+  startedAt: number;
+  finishedAt: number;
+  tools?: string;
+  system?: string;
+  firstMessage?: string;
+}
+
+function breakCause(previous: PreviousTurn, turn: ContinuityTurn): CacheBreakCause {
+  const shape = turn.shape;
+  const comparable = shape !== undefined && previous.tools !== undefined;
+  if (comparable) {
+    if (previous.tools !== shape.tools) return "tools_changed";
+    if (previous.system !== shape.system) return "system_changed";
+    if (previous.firstMessage !== shape.firstMessage) return "first_message_changed";
+  }
+  if (turn.promptTokens < previous.promptTokens) return "prompt_shrunk";
+  return comparable ? "opening_unchanged" : "opening_unknown";
+}
+
+export class PromptCacheContinuity {
+  readonly #previous = new Map<string, PreviousTurn>();
+
+  /**
+   * Record this turn as its conversation's newest and estimate what it should have read from cache.
+   * Undefined when the turn overlapped the remembered one, which says nothing about either's cache.
+   */
+  observe(turn: ContinuityTurn): ContinuityEstimate | undefined {
+    // A subagent that shares its parent's conversation key has its own transcript, so its own history.
+    // A lane without a Claude request shape names its subagent on the harness attribution instead.
+    const key = `${turn.conversation}\0${turn.model}\0${turn.shape?.agentId ?? turn.harnessAgentId ?? ""}`;
+    const previous = this.#previous.get(key);
+    const overlapped = previous !== undefined && turn.startedAt < previous.finishedAt;
+    // Turns finish out of order: one that arrived before the remembered turn must not replace it.
+    if (!previous || turn.startedAt >= previous.startedAt) {
+      // Re-inserting keeps the map in recency order, so the first key is always the oldest.
+      this.#previous.delete(key);
+      this.#previous.set(key, {
+        provider: turn.provider, account: turn.account, promptTokens: turn.promptTokens,
+        warmTokens: EXPLICIT_CACHE_PROVIDERS.has(turn.provider) ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
+        startedAt: turn.startedAt, finishedAt: turn.finishedAt,
+        ...(turn.shape ? { tools: turn.shape.tools, system: turn.shape.system, firstMessage: turn.shape.firstMessage } : {}),
+      });
+      if (this.#previous.size > MAX_HISTORIES) this.#previous.delete(this.#previous.keys().next().value!);
+    }
+    if (overlapped) return undefined;
+
+    if (!previous) return { reuse_expectation: "fill", reuse_reason: "no_observed_predecessor" };
+    const horizon = CHATGPT_PROVIDERS.has(turn.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
+    if (turn.startedAt - previous.finishedAt > horizon) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed" };
+    if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed" };
+    if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed" };
+    if (turn.promptTokens < previous.promptTokens * REWRITTEN_SHARE) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
+
+    const warm = Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
+    // The previous turn left nothing cached (an explicit-cache turn with no breakpoint).
+    if (warm === 0) return { reuse_expectation: "fill", reuse_reason: "no_observed_predecessor" };
+    if (turn.cachedTokens >= warm * HELD_SHARE) {
+      // A held turn expects what it read, capped at what was cached, so its ordinary shortfall is never loss.
+      return { reuse_expectation: "reuse", reuse_reason: "token_continuity", expected_cached_tokens: Math.min(turn.cachedTokens, warm) };
+    }
+    return { reuse_expectation: "reuse", reuse_reason: "token_continuity", expected_cached_tokens: warm, break_cause: breakCause(previous, turn) };
+  }
+}

@@ -6,7 +6,7 @@ import type { CodexThreadLineage } from "../lineage";
 import type { CodexQuotaScope } from "./health-store";
 import type { TransientProbeLease } from "../../routing/probe-lease";
 import { clearPoolRecoveryState } from "../../routing/probe-lease";
-import { identityFence, adoptStoredThreadRows, adoptStoredIssuer, CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER, registerCodexAffinityLiveState, isThreadRowPersisted, isIssuerRowPersisted, recordThreadBind, recordThreadTouch, recordThreadDelete, recordThreadAccountDeleted, recordAccountPinsCleared, recordAllCleared, recordThreadsCleared, recordIssuerSet, recordIssuerTouch, recordIssuerDelete, recordIssuersCleared } from "./thread-affinity-store";
+import { identityFence, adoptStoredThreadRows, adoptStoredIssuer, CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER, registerCodexAffinityLiveState, isThreadRowPersisted, isIssuerRowPersisted, recordThreadBind, recordThreadTouch, recordThreadDelete, recordThreadAccountDeleted, recordAccountPinsCleared, recordAllCleared, recordIssuerSet, recordIssuerTouch, recordIssuerDelete, recordIssuersCleared } from "./thread-affinity-store";
 export { CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER } from "./thread-affinity-store";
 
 export type ThreadAffinityEntry = {
@@ -209,9 +209,8 @@ registerCodexAffinityLiveState({
 }
 registerThreadAffinityLiveState();
 
-export function clearThreadAccountMap(options: { preserveConversationStateIssuers?: boolean } = {}): void {
-  if (options.preserveConversationStateIssuers) recordThreadsCleared();
-  else recordAllCleared();
+export function clearThreadAccountMap(): void {
+  recordAllCleared();
   threadAccountMap.clear();
   threadAffinityEntryTotal = 0;
   // A refresh cooldown is per-account runtime state learned alongside these bindings. Leaving it
@@ -222,9 +221,7 @@ export function clearThreadAccountMap(options: { preserveConversationStateIssuer
   // going away. A held account nobody may probe because of a lease issued against the previous
   // roster is a recovery that never starts.
   clearPoolRecoveryState();
-  // A manual account switch clears routing affinity, not the issuer of carried state. The next
-  // account needs that record to scrub or refuse account-bound continuation.
-  if (!options.preserveConversationStateIssuers) conversationStateIssuerMap.clear();
+  conversationStateIssuerMap.clear();
 }
 
 export function clearConversationStateIssuerMap(): void {

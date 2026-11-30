@@ -6,6 +6,7 @@ import { formatUptime } from "../formatUptime";
 import { navigateHash } from "../hash-routing";
 import type { useDashboardData } from "./use-dashboard-data";
 import { UsageIncompleteNotice } from "../components/usage-incomplete-notice";
+import { PromptCacheBreakNotice } from "../components/prompt-cache-break-notice";
 import { SegmentedControl } from "@/components/ui-v2/segmented-control";
 import { HelpButton } from "@/components/v2-proxy/settings-layout";
 import { cn } from "@/lib/utils";
@@ -17,6 +18,7 @@ type Dash = ReturnType<typeof useDashboardData>;
  * traffic, and whether it is protected at startup. Settings live in the sections below.
  */
 export function DashboardOverviewHead({
+  apiBase = "",
   locale,
   health,
   providers,
@@ -25,7 +27,7 @@ export function DashboardOverviewHead({
   healthLoading,
   startupHealth,
   projectConfigWarnings,
-}: Pick<Dash, "locale" | "health" | "providers" | "usage30d" | "usageLoading" | "healthLoading" | "startupHealth" | "projectConfigWarnings">) {
+}: Pick<Dash, "locale" | "health" | "providers" | "usage30d" | "usageLoading" | "healthLoading" | "startupHealth" | "projectConfigWarnings"> & { apiBase?: string }) {
   const t = useT();
   const online = health?.status === "ok";
   const hasUsage = !!usage30d && usage30d.summary.requests > 0;
@@ -85,6 +87,7 @@ export function DashboardOverviewHead({
       </div>
 
       <UsageIncompleteNotice data={usage30d} />
+      <PromptCacheBreakNotice apiBase={apiBase} />
       {projectConfigWarnings.length > 0 && (
         <div className="notice notice-err maintenance-notice" role="alert">
           <IconAlert />

@@ -307,6 +307,24 @@ The message says no additional provider request was sent when the current reques
 physical sends; an admission refusal before its first send retains the no-provider wording.
 Coverage: `tests/responses/chat-native-spend.test.ts` and `tests/responses/responses-spend-contract-c.test.ts`.
 
+## Local account-selection refusals
+
+A Codex auth-context error that `mapCodexAuthContextErrorToResponse` (`src/server/responses/codex-auth-error.ts`) or the direct
+re-authentication refusal in `src/server/responses/core-auth.ts` turns into a response carries a closed refusal code from
+`src/codex/local-refusal.ts`. Every `CodexPoolAuthenticationError` is constructed with its code (`refusal` option), one member per
+throw site, so a log never infers the cause from message text. The code is a process-local mark on the `Response` and survives
+`consumeComboFailure`; no header or body field carries it to a client. `warnComboTargetFailure` appends it as `local=<code>`
+to the `[combo] ... failed with` warning. `recordLocalRefusalFailure` runs as soon as the failure is consumed, before the combo
+decides to stop or hop: it keeps the code and the configured provider name on the attempt (the final `level=warn upstream failure`
+line prints that token and name, never the account-qualified seat label), attributes the attempt even when a hop never adopts its
+child, and sets the child's existing `localTerminalReason` for a zero-send 401. The request row takes that reason only when the combo
+returns the refused response itself; a combo exhaustion 503 keeps its own status and cause.
+A credential the stored account could not materialize is named by its refresh cause: `refresh-rejected` (the token endpoint answered
+and refused the grant), `refresh-unavailable` (lock timeout, generation conflict or another failure the resolver does not read as
+revocation), or `needs-reauthentication` (the account is flagged). A zero-send 401 that carries a mark other than `refresh-rejected` cools
+nothing: `failureCooldownScope` is `none`, because the next selection costs milliseconds and a cooled provider would answer 503 for the
+whole cooldown. A rejected refresh grant, a 401 the upstream sent, and every local 429 keep their own scope and handling.
+
 ## Luna Reserve leg order
 
 `src/server/responses/combo-luna-legs.ts` plans one extra native leg for a `failover` combo whose native

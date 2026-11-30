@@ -159,10 +159,11 @@ Operational contract when enabled:
 - If every eligible account is cooling, the proxy returns **429** (not 401) with `Retry-After`
   when known.
 - Recovery, including 429 failover, uses `quotaWindow` to rank eligible replacements without
-  changing the existing cooldown or failover limits; `round-robin` ignores `quotaWindow`.
+  changing the existing cooldown or failover limits; `round-robin` reads `quotaWindow` only to
+  skip accounts at or over their threshold.
 - `autoSwitchThreshold: 0` turns off **proactive** usage-based switching only. New-session
   selection and 429 recovery still consult `quotaWindow`, so the window is inert only under
-  `round-robin`. `fill-first` evaluates its drain threshold in the selected window.
+  `round-robin` with a threshold of `0`. `fill-first` evaluates its drain threshold in the selected window.
 
 See [Configuration](/reference/configuration/providers/#anthropicaccountpool-experimental).
 

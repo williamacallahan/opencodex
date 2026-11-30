@@ -165,11 +165,11 @@ describe("native main refresh refusal", () => {
 
   test("an unrelated pool refusal does not borrow the global main quarantine cause", async () => {
     markAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
-    const ordinary = new CodexPoolAuthenticationError();
+    const ordinary = new CodexPoolAuthenticationError(undefined, { refusal: "pool-no-usable-credential" });
     const response = mapCodexAuthContextErrorToResponse(ordinary, { now: Date.now() })!;
     expect(((await response.json()) as { error: { message: string } }).error.message).toBe(ordinary.message);
     const main = mapCodexAuthContextErrorToResponse(
-      new CodexPoolAuthenticationError(undefined, { quarantinedMain: true }), { now: Date.now() },
+      new CodexPoolAuthenticationError(undefined, { refusal: "pool-no-usable-credential", quarantinedMain: true }), { now: Date.now() },
     )!;
     expect(((await main.json()) as { error: { message: string } }).error.message).toBe(CODEX_MAIN_SIGN_IN_REQUIRED_MESSAGE);
   });

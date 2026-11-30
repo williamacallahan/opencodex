@@ -21,6 +21,8 @@ import type { OcxUsage } from "../../types";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
 import { carryAnthropicRefusalCredential } from "../../oauth/anthropic-account-refusal";
 import { carryCodexAccountCooldownResponse } from "../../codex/account-cooldown-response";
+import { codexLocalRefusalOf, noteAttemptLocalRefusal } from "../../codex/local-refusal";
+import type { PersistedUsageAttempt } from "../../usage/log";
 import { codexQuotaFailureMessage, codexQuotaOutcomeMeta, isWrappedReserveQuota } from "./core-codex-account";
 import {
   isRateLimitOrQuotaFailureMessage,
@@ -41,7 +43,8 @@ import { upstreamCodeForComboFailure } from "../../bridge/errors";
 import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../../adapters/ollama-native";
 import { carryReplayRefusal, carryUpstreamNoRetry, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
 import { MODEL_NOT_ALLOWED_FOR_KEY } from "../admission-model-scope";
-import { usageFromResponsesPayload } from "../request-log";
+import { attributeFinalRequest } from "../request-log-failure-attribution";
+import { markLocalRequestLogRefusal, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
 import type { ResponsesTerminalStatus } from "../../bridge";
 import { stampMetaMusePlanRefusal } from "../../providers/meta-muse-plan-refusal";
 import type { RequestFailureCause } from "../../usage/telemetry-contract";
@@ -361,6 +364,33 @@ export function warnComboTargetFailure(
     status: failure.response.status, code: failure.upstreamCode, type: failure.upstreamType, message: failure.upstreamMessage,
   });
   console.warn(
-    `[combo] ${comboLabel}: ${targetLabel} failed with ${failure.response.status} after ${elapsedMs}ms${reason ? `: ${reason}` : ""}`,
+    `[combo] ${comboLabel}: ${targetLabel} failed with ${failure.response.status} after ${elapsedMs}ms${reason ? `: ${reason}` : ""}${localRefusalToken(failure.response)}`,
   );
+}
+
+const localRefusalToken = (response: Response): string => {
+  const code = codexLocalRefusalOf(response);
+  return code ? ` local=${code}` : "";
+};
+
+/**
+ * Names the account-selection refusal that ended an attempt on the request log. A zero-send 401 is a
+ * locally answered request, so its child log carries the code in the existing local-refusal field.
+ * Called as soon as the failure is consumed, before the combo decides to stop or hop, because a hop
+ * never adopts the child and the attempt would otherwise keep a status with no attribution.
+ */
+export function recordLocalRefusalFailure(childLog: RequestLogContext, attempt: PersistedUsageAttempt, response: Response, provider: string): void {
+  const code = codexLocalRefusalOf(response);
+  if (!code) return;
+  noteAttemptLocalRefusal(attempt, { code, provider });
+  if (attempt.sendCount === 0 && response.status === 401) markLocalRequestLogRefusal(childLog, code);
+  attributeFinalRequest({
+    status: attempt.status,
+    terminalSource: childLog.terminalSource,
+    transportPhase: childLog.transportPhase,
+    causeHint: childLog.causeHint,
+    outputObserved: childLog.firstOutputMs !== undefined,
+    locallyAnswered: childLog.localTerminalReason !== undefined,
+    attempt,
+  });
 }

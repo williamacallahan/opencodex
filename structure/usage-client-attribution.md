@@ -376,6 +376,8 @@ Per-account summaries still key on `accountLogLabel` and ignore the tag
 
 ## Prompt cache reuse
 
+`GET /api/diagnostics/prompt-cache` reports turns that expected reuse and lost at least 100,000 cached tokens in the last 15 minutes. `src/server/prompt-cache-breaks.ts` holds the newest 200 breaks in memory, cleared when the hub restarts. `tests/server/prompt-cache-breaks.test.ts` covers the threshold and retention; `tests/server/link-management-relay.test.ts` covers the authenticated endpoint.
+
 `src/server/prompt-cache-outcome.ts` emits `reuse_schema=1` with a process epoch, expectation,
 reason and coverage alongside the existing usage fields. The line also carries `account`, the
 serving account's digest log label when `ACCOUNT_LOG_LABEL_RE` accepts it (never on a combo parent's
@@ -390,8 +392,48 @@ and dispatch-based expiry. A reader finishing before its matching predecessor fi
 loss denominator. Missing, contradictory or unattributable final measurements leave the affected
 prefix unknown rather than retain or select an opening denominator. Failed sends,
 local answers and combo-parent summaries do not supply expected-token denominators. Combo children
-are excluded before capture. Translated transports and relays with hidden accounts remain explicitly
-unknown; relay detection uses the matching `nativeCacheProvider` and `sentProvider` context fields.
+are excluded before capture. Translated transports and relays with hidden accounts get no ledger
+verdict; relay detection uses the matching `nativeCacheProvider` and `sentProvider` context fields.
+
+`src/server/prompt-cache-continuity.ts` estimates reuse for every eligible turn the ledger leaves
+`unknown`, except `worker_failed`, `credential_changed` and `cache_domain_changed`, which recordings
+count by name, and the turn keeps a history only when its request recorded a Claude Messages shape
+or its lane sets `cacheHistoryModel`. That covers every route that is not a first-party Anthropic
+send (the ChatGPT pool, codex-lb, Kimi) and Anthropic turns whose prefix the ledger could not anchor.
+A Responses or Chat Completions client records no shape, and a conversation key alone can span
+parallel transcripts, so its turns stay unjudged rather than compare transcripts with each other. It keeps, per
+conversation key, served model and Claude Code agent id (a subagent that shares its parent's key has
+its own transcript), the previous turn's provider, serving account, prompt size, what it left
+cached, arrival and finish times and request-shape hashes, for up to 16,384 histories. What a turn
+leaves cached is its reads plus its writes on Anthropic, which caches only up to the client's
+breakpoints, and the whole prompt elsewhere. A turn that arrives within the horizon of the previous
+finish (30 minutes on the ChatGPT backend, direct or through codex-lb, whose usage reports
+`ttl_30m_tokens` and `ttl_12h_tokens` write classes; 5 minutes elsewhere), from the same provider and
+account, with a prompt at least half the previous one, reports `reuse/token_continuity`. It expected
+the smaller of the cached amount and its own prompt, rounded down to 128 tokens; a turn that read
+under 90% of that reports the difference as `lost_cached_tokens` with a `break_cause`
+(`tools_changed`, `system_changed`, `first_message_changed`, `prompt_shrunk`, `opening_unchanged`
+when tools, system and first message all match, or `opening_unknown` when the request was not
+Claude Messages and recorded no shape). A turn that read 90% or more expects what it read, capped at
+the cached amount, so an ordinary shortfall is never loss. A first turn reports
+`fill/no_observed_predecessor`, a later arrival `expired/ttl_elapsed`, another provider
+`moved/cache_domain_changed`, another account `moved/credential_changed`, and a prompt under half
+the previous one `fill/prefix_changed`; none of those carries expected or lost tokens. A turn that
+arrived before the remembered turn finished is not judged and never replaces a later arrival. A
+read counter that is negative or larger than the prompt is not scored. The estimate reads token
+counts, not prefix bytes: it under-counts loss after the horizon and after a compaction that kept a
+warm opening, cannot say which bytes changed, and identifies a transcript by the request shape's
+agent id or, on the Antigravity pass-through, the cascade id its body labels name: a turn with
+neither keeps no history, so parallel transcripts sharing one caller-supplied session id are never
+compared with each other, though a real loss on such a lane is not reported. A request
+answered on a retry is judged by the answering attempt's own usage status. A lane whose logged model
+is not a model sets `cacheHistoryModel` on its log context: the Antigravity pass-through starts it at
+null, which leaves the turn unjudged, and sets it from the response's `modelVersion`, which is what
+keeps its turns judged without a request shape and is also the served model the cache line reports.
+Before the estimate
+existed no alert evaluated an OpenAI turn: all 16,540 turns of the two OpenAI routes logged
+`unknown` over 12 hours on 2026-11-30 while 62 of them re-read 22 million tokens the turn before
+had cached (`tests/usage/prompt-cache-continuity.test.ts`).
 
 The native observer records dispatch identity before sending and readiness from a valid complete
 `message_start`, or a valid buffered Messages result. Non-strict prefill is observed before OAuth

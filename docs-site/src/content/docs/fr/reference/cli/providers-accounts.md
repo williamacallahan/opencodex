@@ -155,7 +155,7 @@ grok-reset-coupons [<id>] [--consume --yes] [--token-id <token-id>] [--operation
 import <provider> --format <format> (--file <path>|--stdin)  Import credentials from a named external format.
 import-orca --source <dir> --registry <file> [--apply]  Preview or apply imports from Orca-managed Codex homes.
 main <doctor|list|register|add|reauth|switch|recover>  Manage the Codex App login the pool calls 'main'.
-Switching the active account takes effect immediately; running threads move on their next request, and in-flight requests keep the account they captured.
+Switching the active account takes effect from the next unbound request; running threads keep their account until it cannot serve.
 A selection-order change applies from the next unbound request and never moves a bound thread.
 ```
 

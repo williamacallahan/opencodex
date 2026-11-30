@@ -109,10 +109,12 @@ for (const compact of [false, true]) {
       }
       else { native(scenario === "different account" ? "different-account" : "shared-account", scenario === "different account" ? jwt("different-account", "main") : mainToken); config.pausedCodexAccountIds = []; pin("__main__"); }
       const second = await send(compact, caller);
-      const refused = scenario !== "pool to main" && scenario !== "matching caller";
+      // Selecting main moves the thread only onto main's copy of the account that issued the file. When
+      // main is a different account the thread stays bound to the Pool account, which still serves it.
+      const refused = scenario === "main to pool" || scenario === "unrelated caller";
       expect(second.status).toBe(refused ? 400 : 200);
       expect(sends).toHaveLength(refused ? 1 : 2);
-      if (!refused) expectSend(1, mainToken);
+      if (!refused) expectSend(1, scenario === "different account" ? poolToken : mainToken);
     });
   }
   test(`${compact ? "compact" : "responses"}: a replacement main login cannot authorize an earlier main issuer`, async () => {
