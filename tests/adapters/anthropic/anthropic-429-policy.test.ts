@@ -193,7 +193,7 @@ test("a strict headerless refusal with no eligible sibling leaves admission open
   expect(anthropicRatePauseUntil(a!)).toBeUndefined();
 });
 
-test("one strict headerless refusal leaves other sessions on the account; a repeat releases them", async () => {
+test("strict headerless refusals leave other sessions on the account, through a repeat and its admission pause", async () => {
   const [a, b] = await seed(2);
   const config = configFor(() => answer(false));
   config.anthropicAccountPool = { enabled: true };
@@ -208,8 +208,14 @@ test("one strict headerless refusal leaves other sessions on the account; a repe
   expect(anthropicRatePauseUntil(a!)).toBeUndefined();
   expect(resolveAnthropicAccountForSession("bystander-session", config).accountId).toBe(a!);
   await refuse();
-  expect(anthropicRatePauseUntil(a!)).toBeDefined();
-  expect(resolveAnthropicAccountForSession("bystander-session", config).accountId).toBe(b!);
+  // The repeat pauses admission: a session with no binding goes to the sibling. The bystander's
+  // binding survives the pause, so it is back on this account as soon as the pause ends.
+  const pausedUntil = anthropicRatePauseUntil(a!);
+  expect(pausedUntil).toBeDefined();
+  const { anthropicSessionAffinitySizeForTests } = await import("../../../src/oauth/anthropic-routing");
+  expect(anthropicSessionAffinitySizeForTests()).toBe(1);
+  expect(resolveAnthropicAccountForSession("unbound-session", config).accountId).toBe(b!);
+  expect(resolveAnthropicAccountForSession("bystander-session", config, pausedUntil! + 1).accountId).toBe(a!);
 });
 
 test("a strict session refused twice moves alone while the account keeps serving others", async () => {
@@ -399,7 +405,9 @@ test("repeated headerless 429s across requests escalate admission pause and move
   const config = configFor(() => refused());
   config.anthropicAccountPool = { enabled: true };
   bindAnthropicSessionAffinity("repeated-headerless-session", a!);
-  const headers = { "x-claude-code-session-id": "repeated-headerless-session" };
+  bindAnthropicSessionAffinity("bystander-session", a!);
+  // `session_id` is the header this lane keys a session by.
+  const headers = { session_id: "repeated-headerless-session" };
   // First request tries A twice inline (per headerless policy), then ends with 429.
   const first = await handleResponses(new Request("http://localhost/v1/responses", {
     method: "POST", headers: { "content-type": "application/json", ...headers },
@@ -417,8 +425,35 @@ test("repeated headerless 429s across requests escalate admission pause and move
   }), okConfig, { model: "", provider: "" });
   expect(second.status).toBe(200);
   expect(sent.some(row => row.authorization === `Bearer ${credential(1).access}`)).toBe(true);
-  expect(anthropicRatePauseUntil(a!)).toBeDefined();
-  expect(resolveAnthropicAccountForSession("repeated-headerless-session", okConfig).accountId).toBe(b!);
+  const pausedUntil = anthropicRatePauseUntil(a!);
+  expect(pausedUntil).toBeDefined();
+  // Once the pause ends, the session A refused on two requests stays moved; another session bound to A is still on A.
+  expect(resolveAnthropicAccountForSession("repeated-headerless-session", okConfig, pausedUntil! + 1).accountId).toBe(b!);
+  expect(resolveAnthropicAccountForSession("bystander-session", okConfig, pausedUntil! + 1).accountId).toBe(a!);
+});
+
+test("a session whose request draws the account's second strike is served by the sibling once and stays bound", async () => {
+  const [a, b] = await seed(2);
+  bindAnthropicSessionAffinity("second-strike-session", a!);
+  // Another session's request supplies the account's first strike.
+  const cred = getAccountCredential("anthropic", a!)!;
+  const first = refused();
+  bindAnthropicRefusalCredential(first, { provider: "anthropic", accountId: a!, accessToken: cred.access, generation: credentialGeneration(cred) });
+  const idle = configFor(() => answer(false));
+  idle.anthropicAccountPool = { enabled: true };
+  await rotateAnthropicAccountOnResponse(first, { config: idle, accountId: a!, canRetry: false });
+  const config = configFor(body => sent.at(-1)?.authorization?.includes("access-0") ? refused() : answer(body.stream === true));
+  config.anthropicAccountPool = { enabled: true };
+  const response = await handleResponses(new Request("http://localhost/v1/responses", {
+    method: "POST", headers: { "content-type": "application/json", session_id: "second-strike-session" },
+    body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 1", stream: false }),
+  }), config, { model: "", provider: "" });
+  expect(response.status).toBe(200);
+  expect(sent.at(-1)!.authorization).toBe(`Bearer ${credential(1).access}`);
+  // This was the session's first refusal on A, so its prompt cache stays where it is.
+  const pausedUntil = anthropicRatePauseUntil(a!);
+  expect(pausedUntil).toBeDefined();
+  expect(resolveAnthropicAccountForSession("second-strike-session", config, pausedUntil! + 1).accountId).toBe(a!);
 });
 
 test("over-threshold sticky account does not reclaim session affinity after a transient detour", async () => {
