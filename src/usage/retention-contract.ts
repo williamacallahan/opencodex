@@ -27,6 +27,19 @@ export const USAGE_ARCHIVE_RETENTION_DAYS = 31;
 /** How long a trim attempt may take to reach its fence before it is cancelled. */
 export const USAGE_LEDGER_TRIM_ATTEMPT_MS = 5 * 60 * 1000;
 
+/**
+ * Growth a trim attempt tolerates between capturing the ledger and the cutover, on top of the bytes the fenced section copies:
+ * 100 KiB/s for the five-minute attempt is 29.3 MiB, so 32 MiB covers it at a 1 GiB ceiling.
+ */
+export const USAGE_LEDGER_TRIM_PREPARATION_HEADROOM_BYTES = 32 * 1024 * 1024;
+
+/** A small ceiling cannot give up 32 MiB of kept history, so the headroom is also capped at this fraction of it. */
+export const USAGE_LEDGER_TRIM_PREPARATION_HEADROOM_RATIO = 0.05;
+
+/** The headroom for one ceiling: the fixed amount, or the ratio of a small ceiling. */
+export const usageLedgerTrimPreparationHeadroom = (maxBytes: number): number =>
+  Math.min(USAGE_LEDGER_TRIM_PREPARATION_HEADROOM_BYTES, Math.floor(maxBytes * USAGE_LEDGER_TRIM_PREPARATION_HEADROOM_RATIO));
+
 export interface UsageLedgerRetentionStatus {
   /** Absent when no limit is configured. */
   maxBytes?: number;

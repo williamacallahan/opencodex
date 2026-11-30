@@ -235,7 +235,7 @@ describe("a trim that publishes", () => {
     expect(done.publication.segment.rows).toMatchObject({ known: true, lastMs: 1_900_000_000_000 });
   });
 
-  test("a successor bound by the ceiling defers when 300,000 bytes arrive during the prefix copy", async () => {
+  test("300,000 bytes arriving during the prefix copy fit the preparation headroom and are published within the ceiling", async () => {
     let appended = false;
     const { binding, input } = stage({
       checkpoint: name => {
@@ -246,12 +246,11 @@ describe("a trim that publishes", () => {
       },
     });
     activateFencedLedgerAppends();
-    const prepared = await prepareTrim(input);
-    expect(prepared).toEqual({ kind: "deferred", reason: "successor-too-large", cleanup: "confirmed" });
-    expect(fixture.successorFiles()).toEqual([]);
-    expect(fixture.prefixFiles()).toEqual([]);
-    expect(fixture.durable(binding, catalog => catalog.lastTrim())).toMatchObject({ phase: "ABORTED", cleanupConfirmed: true });
+    const { outcome, atFence } = await runFence(await prepareTrim(input));
+    const done = published(outcome);
     expect(idsIn(readFileSync(fixture.ledger)).slice(-1)).toEqual(["grow299"]);
+    expect(readFileSync(fixture.ledger).length).toBeLessThanOrEqual(MAX_BYTES);
+    expect(Buffer.concat([segmentBytes(binding, done.publication.segment.segmentId), readFileSync(fixture.ledger)]).equals(atFence)).toBe(true);
   });
 });
 

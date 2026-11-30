@@ -195,6 +195,27 @@ describe("a resolution that cannot resume the fence it holds", () => {
   });
 });
 
+describe("an appender that refreezes itself after a published trim", () => {
+  test("a resolution that proves the live ledger resumes the fence the appender now holds, and the held row lands", async () => {
+    stage();
+    expect((await runLedgerTrim({ home: fixture.home, maxBytes: MAX_BYTES }, { spawn: testWorker })).kind).toBe("published");
+    expect(heldLedgerAppends().fence).toBeUndefined();
+
+    // The first row after the cutover rechecks the ledger path, finds it gone, and the appender freezes under a fence the coordinator never held.
+    const away = `${fixture.ledger}.away`;
+    renameSync(fixture.ledger, away);
+    appendFencedLedgerRow(row("after-cutover"), () => undefined);
+    expect(heldLedgerAppends()).toMatchObject({ rows: 1 });
+    expect(heldLedgerAppends().fence).toBeDefined();
+    renameSync(away, fixture.ledger);
+
+    expect(await runLedgerTrimResolution({ home: fixture.home }, { spawn: testWorker })).toMatchObject({ kind: "nothing-pending" });
+    await heldLedgerAppendsDrained();
+    expect(heldLedgerAppends().fence).toBeUndefined();
+    expect(idsIn(readFileSync(fixture.ledger)).at(-1)).toBe("after-cutover");
+  });
+});
+
 describe("a shutdown that starts while the trim module is still loading", () => {
   test("cancels the invocation before it enters the coordinator, and settling waits for it", async () => {
     stage();

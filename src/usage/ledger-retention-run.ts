@@ -294,9 +294,11 @@ export function runLedgerTrimResolution(input: { home: string }, test?: LedgerTr
       session.cell.release();
       return { kind: "refused", refusal: "worker-failed" };
     }
-    // A fence this process still holds is resumed only on a file the resolution proved live; any other outcome keeps it.
+    // A frozen appender is resumed only on a file the resolution proved live; any other outcome keeps it. The fence is the one
+    // this coordinator kept, or else the appender's current one: a resumed successor that fails its first recheck refreezes the
+    // appender under a fence nobody here holds, and only a resolution that proves the file can release it.
     const live = provedLive(outcome);
-    const fence = keptFence();
+    const fence = keptFence() ?? heldLedgerAppends().fence;
     let result: LedgerResolutionOutcome = outcome;
     if (fence && live) {
       if (await reopenAndResume(fence, usageLogPath(session.home), live)) heldFence = null;
