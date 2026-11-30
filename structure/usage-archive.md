@@ -70,7 +70,7 @@ deleted:
 | `creation-interrupted` | a `creating` marker that cannot be proved resumable; the refusal names the step (`marker-creating`, `store-created`, `catalog-created`, `catalog-initialized`) and, for `catalog-created`, says what to remove; for an unrecorded store directory or a stray entry the `detail` is that entry's bare name |
 | `binding-invalid` | a malformed marker or catalog, a store id, schema or identity that differs between the records, a catalog whose objects (every `sqlite_master` row by type, name and owning table) or tables (strictness and every `table_xinfo` column, generated and hidden included) differ from the definitions, or whose header is not a rollback-journal database (read and write format versions 1), or whose object SQL text (whitespace-normalized) or foreign keys differ, so a dropped CHECK or foreign key is caught |
 
-**Creation.** `bindArchiveStore` (which needs the spend-ledger lease) runs seven durable steps, each synced
+**Creation.** `bindArchiveStore` (which needs the spend-ledger lease) first requires an existing ledger to pass `liveLedgerRefusal` (a regular single-link file of this user on the home's mount, looked up by the ledger's own path, so a bind-mounted file fails; the same check as the epoch-0 resolution), else it writes nothing and startup answers `unbound` with the reason, and then runs seven durable steps, each synced
 before the next: `marker-creating` (an exclusive `creating` marker: a temp file named from the store id, a
 hard link to `usage-store.json`, the temp unlinked, the home synced); `store-created` (a nonrecursive `mkdir`
 of the store directory, the archive synced); `store-recorded` (the directory's identity in the marker);

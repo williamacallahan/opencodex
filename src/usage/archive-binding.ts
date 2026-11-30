@@ -160,6 +160,21 @@ export function directoryIdentityOf(path: string, stat: BigIntStats): DirectoryI
 }
 
 /**
+ * Why an existing live ledger may not be bound or resolved on, or undefined when it may: it must be a regular, single-link
+ * file this user owns, on the mount the home was bound on. The mount is looked up for the ledger's own path and device, so a
+ * ledger that is itself a mount point (a bind-mounted file) is not taken for part of the home's filesystem.
+ */
+export function liveLedgerRefusal(ledgerPath: string, stat: BigIntStats, homeMount: MountRecord): ArchiveRefusalReason | undefined {
+  if (!stat.isFile() || stat.nlink !== 1n || (typeof process.getuid === "function" && stat.uid !== BigInt(process.getuid()))) return "unsafe-path";
+  try {
+    const { mount } = directoryIdentityOf(ledgerPath, stat);
+    return mount.root === homeMount.root && mount.source === homeMount.source && mount.fsType === homeMount.fsType ? undefined : "unqualified-storage";
+  } catch {
+    return "unqualified-storage";
+  }
+}
+
+/**
  * Key order is fixed here, so the marker and the catalog's `store` row compare as strings. The catalog
  * file's own identity is not part of it: a file cannot name itself before it exists.
  */

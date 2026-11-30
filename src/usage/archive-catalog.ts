@@ -20,7 +20,7 @@ import { canonicalHome, homeIsLeased, servingThreadLease, type LeaseAuthority } 
 import {
   ARCHIVE_CATALOG_FILENAME, ARCHIVE_CREATION_STEPS, ARCHIVE_MARKER_FILENAME, ARCHIVE_SCHEMA_VERSION, ARCHIVE_STORE_DIRNAME,
   ArchiveRefusalError, assertArchiveStorageQualified, assertOwnDirectory, assertOwnFile, assertRollbackJournalHeader,
-  directoryIdentityOf, identityOf, isStoreObjectName, lstatOrAbsent, markerTempName, newStoreId, parseMarker, publishMarkerExclusive,
+  directoryIdentityOf, identityOf, liveLedgerRefusal, isStoreObjectName, lstatOrAbsent, markerTempName, newStoreId, parseMarker, publishMarkerExclusive,
   readMarkerFile, replaceMarker, sameDirectoryIdentity, sameIdentity, syncDirectory, syncFile,
   type ArchiveCreationStep, type ArchiveRefusalReason, type BindingIdentities, type BindingMarker, type FileIdentity,
 } from "./archive-binding";
@@ -296,11 +296,11 @@ function advance(home: string, lease: UsageOwnerTicket | LeaseAuthority, stopAft
   const stop = ARCHIVE_CREATION_STEPS.indexOf(stopAfter);
   let marker: BindingMarker;
   let completed: number;
-  // Only the call that created the catalog file has its descriptor's identity; a resumed call refuses an unrecorded file instead.
-  let createdCatalog: FileIdentity | undefined;
+  let createdCatalog: FileIdentity | undefined; // only the call that created the catalog has its descriptor's identity
   if (binding.state === "unbound") {
     const live = lstatOrAbsent(usageLogPath(layout.home));
-    if (live && (!live.isFile() || live.isSymbolicLink())) throw refusal("unsafe-path");
+    const ineligible = live && liveLedgerRefusal(usageLogPath(layout.home), live, identities.home.mount);
+    if (ineligible) throw refusal(ineligible);
     marker = {
       format: 1, state: "creating", storeId: newStoreId(), schemaVersion: ARCHIVE_SCHEMA_VERSION,
       identities: { ...identities, store: null, catalog: null, live: live ? identityOf(live) : null },

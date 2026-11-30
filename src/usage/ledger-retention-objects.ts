@@ -8,7 +8,7 @@
 import { lstatSync, unlinkSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import {
-  archiveSegmentFileName, assertCanonicalObjectId, directoryIdentityOf, identityOf, syncDirectory, type FileIdentity,
+  archiveSegmentFileName, assertCanonicalObjectId, identityOf, liveLedgerRefusal, syncDirectory, type FileIdentity,
 } from "./archive-binding";
 import type { LeaseAuthority } from "./archive-lease";
 import type { ArchiveCatalog, BoundArchiveBinding } from "./archive-catalog";
@@ -30,16 +30,9 @@ export function sameLiveIdentity(left: LiveIdentity, right: LiveIdentity): boole
     && left.mount.source === right.mount.source && left.mount.fsType === right.mount.fsType;
 }
 
-/** Whether the file sits on the mount the home was bound on; a mount table that cannot say is a no. */
-export function onHomeMount(binding: BoundArchiveBinding, stat: BigIntStats): boolean {
-  try {
-    const { mount } = directoryIdentityOf(binding.home, stat);
-    const recorded = binding.identities.home.mount;
-    return mount.root === recorded.root && mount.source === recorded.source && mount.fsType === recorded.fsType;
-  } catch {
-    return false;
-  }
-}
+/** Whether the ledger is a regular single-link file of this user on the mount the home was bound on (`liveLedgerRefusal`); a mount table that cannot say is a no. */
+export const onHomeMount = (binding: BoundArchiveBinding, stat: BigIntStats): boolean =>
+  liveLedgerRefusal(livePathOf(binding), stat, binding.identities.home.mount) === undefined;
 
 export function lstatOrUndefined(path: string): BigIntStats | undefined {
   try {
