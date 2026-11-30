@@ -657,10 +657,7 @@ export async function prepareResponsesTransport(
         || genericSessionAccountEligible(config, route.providerName, binding.snapshot.accountId, route.modelId, Date.now(), true))
       && credentialGeneration(row.credential) === binding.snapshot.generation;
   };
-  /** Bind the negotiated wire adapter and its built requests to the serving credential's authority. */
-  const resolveSelectionAdapter = (provider: OcxProviderConfig, retention = config.cacheRetention): ProviderAdapter => {
-    if (copilotAutoAdapter) provider = { ...provider, adapter: copilotAutoAdapter };
-    const resolved = resolveAdapter(provider, retention, route.providerName);
+  const bindClaudeToolLoading = (resolved: ProviderAdapter, provider: OcxProviderConfig): void => {
     // Capture this physical adapter's destination. A retry/rebind gets a fresh decision, and
     // each build projects a copy so unselected fallbacks retain the original tool catalog.
     const discovery = options.anthropicToolLoadingSource;
@@ -695,6 +692,12 @@ export async function prepareResponsesTransport(
         return buildWithOriginalCatalog({ ...requestParsed, _rawBody: projected }, incoming);
       };
     }
+  };
+  /** Bind the negotiated wire adapter and its built requests to the serving credential's authority. */
+  const resolveSelectionAdapter = (provider: OcxProviderConfig, retention = config.cacheRetention): ProviderAdapter => {
+    if (copilotAutoAdapter) provider = { ...provider, adapter: copilotAutoAdapter };
+    const resolved = resolveAdapter(provider, retention, route.providerName);
+    bindClaudeToolLoading(resolved, provider);
     bindSharedCodexWireIdentity(resolved, provider, req.headers, options.admission, admissionState.authCtx.kind, options.claudeCodexWire);
     if (route.provider.authMode === "forward") return resolved;
     const binding: DispatchBinding | undefined = route.provider.authMode === "oauth"
@@ -1587,7 +1590,7 @@ export async function prepareResponsesTransport(
     get passiveQuotaWriterGeneration(): number { return passiveQuotaWriterGeneration; },
     applyFailoverSnapshot,
     selectionIsCurrent,
-    resolveSelectionAdapter,
+    resolveSelectionAdapter, bindClaudeToolLoading,
     resolveCopilotSelection,
     copilotRefusalResponse,
     refreshRunTurnAdapter,

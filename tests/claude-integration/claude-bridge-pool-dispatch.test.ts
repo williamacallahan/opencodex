@@ -356,6 +356,39 @@ test("native quota retry retains the admitted wire identity and keeps identical 
   }
 });
 
+test("alternate-account retry preserves append-only tool loading", async () => {
+  cfg.claudeCode = { appendOnlyToolLoadingModels: ["openai/gpt-5.4"] };
+  const bodies: { tools: { name: string }[]; input: unknown[] }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (!url.pathname.endsWith("/responses")) return Response.json({ rate_limit: { primary_window: { used_percent: 10 } } });
+    wires.push(new Headers(init?.headers));
+    bodies.push(JSON.parse(String(init?.body)));
+    return wires.length === 1 ? Response.json({ error: { message: "rate limited" } }, { status: 429 })
+      : Response.json({ id: "resp_fixture", object: "response", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } });
+  }) as typeof fetch;
+  const lease = tryAdmitTurn();
+  expect(lease).not.toBeNull();
+  try {
+    const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        model: "openai/gpt-5.4", max_tokens: 32, stream: false, metadata: { user_id: "synthetic-cache-test" },
+        messages: [{ role: "user", content: "ping" }], tools: [
+          { name: "ToolSearch", input_schema: { type: "object", properties: {} } },
+          { name: "lookup", input_schema: { type: "object", properties: {} }, defer_loading: true },
+        ],
+      }),
+    }), cfg, { model: "", provider: "" }, { requestId: "fixture", start: Date.now(), turnAdmissionLease: lease!, admission: local });
+    expect(response.status, await response.text()).toBe(200);
+  } finally { lease?.release(); }
+  expect(bodies).toHaveLength(2);
+  expect(account(wires[1])).not.toBe(account(wires[0]));
+  for (const body of bodies) {
+    expect(body.tools.map(tool => tool.name)).toEqual(["ToolSearch"]);
+    expect(body.input[0]).toEqual({ type: "additional_tools", role: "developer", tools: [] });
+  }
+});
+
 for (const variant of ["local-metadata", "remote-alias"] as const) test(`alternate-account failover binds ${variant} under the initial selection key`, async () => {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
