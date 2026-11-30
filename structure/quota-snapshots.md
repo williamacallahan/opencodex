@@ -78,6 +78,8 @@ Each timer queues at most one write behind an in-flight write, replacing the que
 the snapshot is built when that write starts. Writes are async except on Windows, where the
 synchronous writer prevents config-root ACL propagation racing publication. Atomic rename keeps
 the prior complete file if the process exits before publication. Neither writer has a shutdown flush.
+
+Both asynchronous writes register their file with the uninstall manifest of the config home captured when the timer fired, independent of fsync, as the synchronous writer does: registration creates a missing home, refuses once the uninstall tombstone exists, and is checked again immediately before the rename, so a tombstone written during the write leaves the prior snapshot untouched. See [Config Ownership](config-ownership.md).
 Completion, failure, and cancellation reset the deadline. Clearing all Codex quotas
 cancels its pending snapshot; clearing one account persists the remaining rows with the
 existing deadline. Provider cancellation discards the pending row and verdict callbacks.

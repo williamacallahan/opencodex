@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const previousHome = process.env.OPENCODEX_HOME;
@@ -61,8 +62,7 @@ describe("Codex quota snapshot persistence", () => {
     await Promise.resolve();
     clearAccountQuota();
     await settleQuotaPersistenceForTests();
-    if (existsSync(join(home, FILE))) expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
-    else expect(existsSync(join(home, FILE))).toBe(false);
+    expect(existsSync(join(home, FILE))).toBe(false);
   });
 
   test("a short burst keeps the 250 ms idle debounce and writes the latest quota", async () => {
@@ -131,5 +131,26 @@ describe("Codex quota snapshot persistence", () => {
     advance(1);
     await settleQuotaPersistenceForTests();
     expect(snapshot()["pool-a"]?.weeklyPercent).toBe(20);
+  });
+
+  test("a snapshot write registers its file with the home's uninstall manifest", async () => {
+    recordOwnedConfigPath(home, join(home, "seed.json"));
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    advance(250);
+    await settleQuotaPersistenceForTests();
+    const manifest = JSON.parse(readFileSync(join(home, CONFIG_UNINSTALL_MANIFEST), "utf8")) as { paths: string[] };
+    expect(manifest.paths.map(entry => entry.split(/[\\/]/).pop())).toContain(FILE);
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+  });
+
+  test("a snapshot write publishes nothing once the uninstall tombstone exists", async () => {
+    recordOwnedConfigPath(home, join(home, "seed.json"));
+    const manifestPath = join(home, CONFIG_UNINSTALL_MANIFEST);
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as object;
+    writeFileSync(manifestPath, JSON.stringify({ ...manifest, uninstallStartedAt: Date.now() }, null, 2) + "\n");
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    advance(250);
+    await settleQuotaPersistenceForTests();
+    expect(existsSync(join(home, FILE))).toBe(false);
   });
 });

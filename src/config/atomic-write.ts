@@ -576,11 +576,22 @@ export async function atomicWriteFileAsync(
   content: string,
   io?: AtomicWriteAsyncIO,
   testSeam?: AtomicWriteAsyncTestSeam,
-  options: { durable?: boolean; recordOwnership?: boolean; atomicSyncRename?: boolean; renameHooks?: RenameValidationHooks } = {},
+  options: {
+    durable?: boolean;
+    recordOwnership?: boolean;
+    atomicSyncRename?: boolean;
+    renameHooks?: RenameValidationHooks;
+    /**
+     * Register `path` with this config home's uninstall manifest even when not durable, as the
+     * synchronous writer does: the registration creates a missing home and refuses once the
+     * uninstall tombstone exists, and the refusal is checked again right before the rename. The
+     * caller passes the home it captured, because the ambient one can change while a write waits.
+     */
+    ownershipRoot?: string;
+  } = {},
 ): Promise<void> {
-  if (options.durable && (options.recordOwnership ?? true)) {
-    recordOwnedConfigPath(getConfigDir(), path);
-  }
+  const ownershipRoot = (options.recordOwnership ?? true) ? (options.ownershipRoot ?? (options.durable ? getConfigDir() : undefined)) : undefined;
+  if (ownershipRoot !== undefined) recordOwnedConfigPath(ownershipRoot, path);
   let ownsTemp = false;
   let cleanupHarden = false;
   const effective: AtomicWriteAsyncIO = io ?? {
@@ -615,6 +626,8 @@ export async function atomicWriteFileAsync(
     await testSeam?.afterTempWrite?.(tmp);
     await effective.harden(tmp);
     hardened = true;
+    // An uninstall can tombstone the manifest while the temp is being written; refuse then, not after publishing.
+    if (ownershipRoot !== undefined) recordOwnedConfigPath(ownershipRoot, path);
     await effective.rename(tmp, target);
     if (options.durable) {
       await syncParentDirectoryAsync(target);

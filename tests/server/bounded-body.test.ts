@@ -807,3 +807,29 @@ describe("bounded read cancellation lifecycle", () => {
 		expect(body.locked).toBe(false);
 	});
 });
+
+describe("readBoundedResponseBody deadlines cover the decode", () => {
+	test("a total deadline that expires while the body decodes is not reported as a display-safe body", async () => {
+		const result = await readBoundedResponseBody(responseFromChunks(encoder.encode("abc")), {
+			totalTimeoutMs: 20,
+			inactivityTimeoutMs: 0,
+			decodeBody: async bytes => { await Bun.sleep(80); return bytes; },
+		});
+		expect(result.displaySafe).toBe(false);
+		expect(result.totalTimedOut).toBe(true);
+		expect(result.text).toBe("");
+	});
+
+	test("a signal aborted while the body decodes rejects with its reason", async () => {
+		const controller = new AbortController();
+		const reason = new Error("caller gave up");
+		const read = readBoundedResponseBody(responseFromChunks(encoder.encode("abc")), {
+			signal: controller.signal,
+			decodeBody: async bytes => { await Bun.sleep(40); return bytes; },
+		});
+		const outcome = read.then(() => "read" as const, (error: unknown) => error);
+		await Bun.sleep(10);
+		controller.abort(reason);
+		expect(await outcome).toBe(reason);
+	});
+});

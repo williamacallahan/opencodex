@@ -12,6 +12,7 @@ import {
 import type { ProviderQuota } from "../../src/providers/quota-types";
 import { kiroEvidenceIdentity } from "../../src/providers/kiro-account-state-disk";
 import type { ProviderAccount } from "../../src/oauth/types";
+import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const previousHome = process.env.OPENCODEX_HOME;
@@ -177,13 +178,35 @@ describe("provider quota snapshot deadlines", () => {
   });
 
   test("cancelling an in-flight write preserves a complete snapshot", async () => {
-    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, rows: { [KEY]: quota(5) } }));
+    const prior = JSON.stringify({ version: 1, rows: { [KEY]: quota(5) } });
+    writeFileSync(join(home, FILE), prior);
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
     advance(250);
     await Promise.resolve();
     cancelPendingAccountQuotaPersist();
     await settleAccountQuotaPersistForTests();
-    expect([5, 10]).toContain(readPersistedAccountQuotas().get(KEY)?.monthlyPercent);
+    expect(readFileSync(join(home, FILE), "utf8")).toBe(prior);
+  });
+
+  test("a snapshot write registers its file with the home's uninstall manifest", async () => {
+    recordOwnedConfigPath(home, join(home, "seed.json"));
+    schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
+    advance(250);
+    await settleAccountQuotaPersistForTests();
+    const manifest = JSON.parse(readFileSync(join(home, CONFIG_UNINSTALL_MANIFEST), "utf8")) as { paths: string[] };
+    expect(manifest.paths.map(entry => entry.split(/[\\/]/).pop())).toContain(FILE);
+    expect(readPersistedAccountQuotas().get(KEY)?.monthlyPercent).toBe(10);
+  });
+
+  test("a snapshot write publishes nothing once the uninstall tombstone exists", async () => {
+    recordOwnedConfigPath(home, join(home, "seed.json"));
+    const manifestPath = join(home, CONFIG_UNINSTALL_MANIFEST);
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as object;
+    writeFileSync(manifestPath, JSON.stringify({ ...manifest, uninstallStartedAt: Date.now() }, null, 2) + "\n");
+    schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
+    advance(250);
+    await settleAccountQuotaPersistForTests();
+    expect(existsSync(join(home, FILE))).toBe(false);
   });
 
   test("a short burst keeps the 250 ms idle debounce", async () => {

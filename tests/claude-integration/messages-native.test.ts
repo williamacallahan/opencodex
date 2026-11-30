@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { constants, createGzip, gunzipSync } from "node:zlib";
 import { saveConfig } from "../../src/config";
 import { publicStrictMessagesResponse } from "../../src/server/messages-native-integrity";
+import { decodeRequestBody } from "../../src/server/request-decompress";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor } from "../../src/providers/key-failover";
 import { estimateClaudeRequestTokens, handleClaudeCountTokens, handleClaudeMessages } from "../../src/server/claude-messages";
 import { getRequestLogEntries } from "../../src/server/request-log";
@@ -1304,4 +1305,25 @@ describe("strict Messages public HTTP transport", () => {
       await reader.cancel().catch(() => {});
     }
   }, 10_000);
+});
+
+describe("a strict refusal inspection ends when the caller cancels during its decode", () => {
+  test("the response rejects with the caller's reason instead of returning the inspected body", async () => {
+    // The large job holds the decoder, so the refusal's own decode is still pending when the abort lands.
+    const blocker = decodeRequestBody(Bun.gzipSync(Buffer.alloc(96 * 1024 * 1024)), "gzip");
+    const controller = new AbortController();
+    const reason = new Error("caller gave up");
+    const refusal = new Response(Bun.gzipSync(new TextEncoder().encode('{"type":"error","error":{"message":"nope"}}')), {
+      status: 400, headers: { "content-encoding": "gzip", "content-type": "application/json" },
+    });
+    const outcome = publicStrictMessagesResponse(
+      refusal,
+      Object.assign((text: string) => text, { redirectBody: (stream: ReadableStream<Uint8Array>) => stream }),
+      controller.signal,
+    ).then(() => "returned" as const, (error: unknown) => error);
+    await Bun.sleep(5);
+    controller.abort(reason);
+    expect(await outcome).toBe(reason);
+    await blocker;
+  });
 });

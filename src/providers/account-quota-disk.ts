@@ -184,6 +184,7 @@ export function schedulePersistAccountQuotas(
       if (windowsHardeningApplies()) return atomicWriteFile(path, content);
       return atomicWriteFileAsync(path, content, undefined, undefined, {
         atomicSyncRename: true,
+        ownershipRoot: dir,
         renameHooks: { validateBeforeRename: () => { if (generation !== persistGeneration) throw new Error("Quota persistence cancelled"); } },
       });
     }).then(() => undefined);
