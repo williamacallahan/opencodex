@@ -349,7 +349,7 @@ export async function aggregateTelemetryForDay(
     observeRevision?: (revision: UsageLedgerScanResult["revision"]) => void;
   } = {},
 ): Promise<DailyTelemetryAggregate> {
-  const home = options.path !== undefined ? dirname(options.path) : getConfigDir();
+  const home = options.path !== undefined ? dirname(options.path) : getConfigDir;
   for (let attempt = 0; ; attempt += 1) {
     const publication = currentLedgerPublication(home);
     const accumulator = createDailyTelemetryAccumulator(day);

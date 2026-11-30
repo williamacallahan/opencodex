@@ -53,6 +53,8 @@ function rememberedFailure(key: string, stamp?: unknown): unknown {
  */
 export function startUsageColdRebuild(key: string, build: () => Promise<unknown>, stampOf?: () => unknown): "started" | "running" | "busy" {
   if (running) return running.key === key ? "running" : "busy";
+  // Taken now, not when the build rejects: a failure of work that began before a cutover must not read as the successor's.
+  const admittedStamp = stampOf?.();
   const entry: { key: string; done: Promise<void> } = {
     key,
     done: new Promise<void>(resolve => setTimeout(resolve, 0))
@@ -62,7 +64,7 @@ export function startUsageColdRebuild(key: string, build: () => Promise<unknown>
         error => {
           console.warn(`[usage] background usage rebuild failed: ${error instanceof Error ? error.message : String(error)}`);
           recentFailures.delete(key);
-          recentFailures.set(key, { at: Date.now(), error, stamp: stampOf?.() });
+          recentFailures.set(key, { at: Date.now(), error, stamp: admittedStamp });
           while (recentFailures.size > MAX_REMEMBERED_FAILURES) recentFailures.delete(recentFailures.keys().next().value!);
         },
       )
@@ -79,9 +81,9 @@ export function usageColdRebuildFailedRecently(key: string, stamp?: unknown): bo
   return rememberedFailure(key, stamp) !== undefined;
 }
 
-/** The failure of `key`'s last build within one retry interval, for a caller to report as such. */
-export function usageColdRebuildFailure(key: string): unknown {
-  return rememberedFailure(key);
+/** The failure of `key`'s last build within one retry interval, for a caller to report as such; `stamp` is the caller's current publication. */
+export function usageColdRebuildFailure(key: string, stamp?: unknown): unknown {
+  return rememberedFailure(key, stamp);
 }
 
 /**

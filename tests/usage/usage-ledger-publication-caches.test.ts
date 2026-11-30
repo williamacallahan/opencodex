@@ -5,13 +5,14 @@
  * cutover in the middle of the read it is about, then reads what a consumer sees.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { flushWindowsSecretAclReapsBeforeRemoval } from "../../src/lib/windows-secret-acl";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearHealthHistoryCacheForTests, healthEvidenceForCandidate } from "../../src/routing/health";
+import * as apiKeyUsageModule from "../../src/server/management/api-key-usage";
 import { clearApiKeyUsageCacheForTests, readApiKeyUsageRollup } from "../../src/server/management/api-key-usage";
 import { handleManagementAPI } from "../../src/server/management-api";
 import {
@@ -111,6 +112,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   spyOn(scannerModule, "scanUsageLedgerCooperatively").mockRestore();
+  spyOn(filterIndexModule, "readUsageFilterCandidates").mockRestore();
   await settleUsageColdRebuildForTests();
   resetUsageColdRebuildForTests();
   closeRequestHistoryIndex();
@@ -133,18 +135,30 @@ describe("held summaries and completed scans cannot cross cutover", () => {
     expect(requests(await getUsageAggregate({ now: NOW }))).toBe(5);
   });
 
-  test("a background build that finished on the retired file leaves no summary behind, and the retry answers from the successor", async () => {
-    writeFileSync(ledger(), lines("old", 40));
-    cutOverAfterScan(lines("new", 5));
+  test("a retired background result cannot publish a held summary", async () => {
+    writeFileSync(ledger(), lines("rows", 40));
+    const realCache = apiKeyUsageModule.cacheApiKeyUsageFromRollup;
+    // The build has already proved the file and published its aggregate; the publication advances before the
+    // build's owner is told, and the file's revision never moves, so only the publication can refuse the result.
+    const held = spyOn(apiKeyUsageModule, "cacheApiKeyUsageFromRollup").mockImplementationOnce((...args) => {
+      realCache(...args);
+      installCutover();
+    });
+    try {
+      expect((await managementGet("/api/usage?range=all")).status).toBe(503);
+      await settleUsageColdRebuildForTests();
+    } finally {
+      held.mockRestore();
+    }
 
-    const pending = await managementGet("/api/usage?range=all");
-    expect(pending.status).toBe(503);
-    expect(pending.body.error).toBe("usage_rebuilding");
-    await settleUsageColdRebuildForTests();
-
+    // Nothing the retired build produced answers the retry: it starts the successor's own build.
     const retry = await managementGet("/api/usage?range=all");
-    expect(retry.status).toBe(200);
-    expect(retry.body.summary?.requests).toBe(5);
+    expect(retry.status).toBe(503);
+    expect(retry.body.error).toBe("usage_rebuilding");
+    await settleUsageColdRebuildForTests();
+    const report = await managementGet("/api/usage?range=all");
+    expect(report.status).toBe(200);
+    expect(report.body.summary?.requests).toBe(40);
   });
 
   test("a dated summary is not served for a read that was held across a cutover", async () => {
@@ -178,6 +192,54 @@ describe("held summaries and completed scans cannot cross cutover", () => {
     expect(retry.status).toBe(200);
     expect(retry.body.summary?.requests).toBe(5);
   });
+});
+
+describe("a remembered failure belongs only to its starting publication", () => {
+  // Each route's cold build fails where it first reads the ledger: the base build in the scanner, the filtered one in the index.
+  const routes = [
+    ["base", "/api/usage?range=all", (failure: () => Promise<never>) => spyOn(scannerModule, "scanUsageLedgerCooperatively").mockImplementationOnce(failure)],
+    ["filtered", "/api/usage?range=all&provider=openai", (failure: () => Promise<never>) => spyOn(filterIndexModule, "readUsageFilterCandidates").mockImplementationOnce(failure)],
+  ] as const;
+
+  for (const [name, path, failNextBuild] of routes) {
+    test(`the ${name} aggregate keeps a real failure as read_failed on its own publication and rebuilds after a cutover`, async () => {
+      writeFileSync(ledger(), lines("old", 40));
+      installCutover();
+      failNextBuild(async () => { throw new Error("disk read failed"); });
+
+      expect((await managementGet(path)).status).toBe(503);
+      await settleUsageColdRebuildForTests();
+      const failed = await managementGet(path);
+      expect(failed.status).toBe(500);
+      expect(failed.body.error).toBe("read_failed");
+
+      cutOver(lines("new", 5));
+      const crossed = await managementGet(path);
+      expect(crossed.status).not.toBe(500);
+      await settleUsageColdRebuildForTests();
+      const converged = await managementGet(path);
+      expect(converged.status).toBe(200);
+      expect(converged.body.summary?.requests).toBe(5);
+    });
+
+    test(`a ${name} build that failed after a cutover began is not the successor's failure`, async () => {
+      writeFileSync(ledger(), lines("old", 40));
+      const fail = async (): Promise<never> => {
+        cutOver(lines("new", 5));
+        throw new Error("disk read failed");
+      };
+      failNextBuild(fail);
+
+      expect((await managementGet(path)).status).toBe(503);
+      await settleUsageColdRebuildForTests();
+      const retry = await managementGet(path);
+      expect(retry.status).not.toBe(500);
+      await settleUsageColdRebuildForTests();
+      const converged = await managementGet(path);
+      expect(converged.status).toBe(200);
+      expect(converged.body.summary?.requests).toBe(5);
+    });
+  }
 });
 
 describe("warm readers stop serving retired rows", () => {
@@ -290,6 +352,20 @@ describe("warm readers stop serving retired rows", () => {
     expect(retry.body.availableModels?.some(id => id.includes("kept-model"))).toBe(true);
   });
 
+  test("the text reader itself rejects a crossed publication", async () => {
+    writeFileSync(ledger(), lines("old", 1_500));
+    // The parser yields after its first thousand rows; the call returns there with the rest of the file unparsed.
+    const retired = logModule.readUsageSnapshotForManagement();
+    const retiredOutcome = retired.then(snapshot => ({ snapshot }), (error: unknown) => ({ error }));
+    cutOver(lines("new", 5));
+
+    const outcome = await retiredOutcome;
+    if (!("error" in outcome)) throw new Error("the retired read resolved");
+    expect((outcome.error as Error).message).toBe("usage log changed while it was being read");
+    const fresh = await logModule.readUsageSnapshotForManagement();
+    expect(fresh.entries.map(entry => entry.requestId)).toEqual(Array.from({ length: 5 }, (_, index) => `new-${index}`));
+  });
+
   test("a timeline read that crosses a cutover while its snapshot is read is a retryable 503", async () => {
     const at = Date.now() - 60_000;
     writeFileSync(ledger(), lines("old", 3, { timestamp: at, model: "retired-model", totalTokens: 7 }));
@@ -333,6 +409,20 @@ describe("warm readers stop serving retired rows", () => {
     const done = await readApiKeyUsageRollup(["key-a"], undefined, "background");
     if (done.status !== "completed") throw new Error(`expected a completed rollup, got ${done.status}`);
     expect(done.snapshot.rollup.get("key-a")).toMatchObject({ totalRequests: 5 });
+  });
+
+  test("the listing itself rejects a crossed publication", async () => {
+    writeFileSync(ledger(), lines("old", 3));
+    mkdirSync(join(home, "usage-archive"), { recursive: true });
+    // The listing has begun its directory stat and returned to the caller; the cutover lands inside it.
+    const retired = archiveQueryModule.readArchiveListing();
+    const retiredOutcome = retired.then(listing => ({ listing }), (error: unknown) => ({ error }));
+    cutOver(lines("new", 1));
+
+    const outcome = await retiredOutcome;
+    if (!("error" in outcome)) throw new Error("the retired listing resolved");
+    expect(outcome.error).toBeInstanceOf(scannerModule.UsageLedgerRebuildRequiredError);
+    expect((await archiveQueryModule.readArchiveListing()).liveLedgerPresent).toBe(true);
   });
 
   test("an archive answer that crossed a cutover is a retryable 503, never a retired head with a successor minimum", async () => {
