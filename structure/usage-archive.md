@@ -172,10 +172,15 @@ binds one today.
 
 ## Known gaps
 
-- Uninstall removes the paths its ownership manifest records, and removing a recorded directory removes
-  everything under it. Nothing in this code records `usage-store.json` or the store in that manifest, so
-  uninstall leaves the marker in place, and it removes a store directory only through a `usage-archive` entry
-  that an older build's manifest recorded. Preserving this history on uninstall is not yet implemented.
+- Uninstall preserves usage history on a home that has a binding marker (`usage-store.json`, decided by an
+  `lstat` of that literal name; a corrupt or unreadable marker still counts). The preserved set is one unit:
+  `usage.jsonl`, `usage-archive` and everything under it, and every top-level entry named `usage.jsonl.*`,
+  `usage-replay*` or `usage-store*` (the marker, its temp files, and the replay and pending-trim names later
+  changes will create). It holds even when an older manifest records those paths. Everything else the manifest
+  owns is still removed, and the preserved entries are reported as residual paths of a partial result; a
+  repeat uninstall reports them again. A home without a marker is unchanged: uninstall still removes
+  `usage.jsonl` and any recorded `usage-archive` until trimming is enabled and the preservation becomes
+  unconditional. Uninstall never opens the catalog to decide this.
 - Reads use only the legacy listing, which ignores the store directory. The catalog's segments are
   published by no production code and no reader lists them, so the listing tells an absent segment from an ambiguous or missing one and declines
   exactness when it cannot.

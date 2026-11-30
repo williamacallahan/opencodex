@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,7 +8,7 @@ import {
   recordOwnedConfigPath,
   removeOwnedConfigState,
 } from "../../src/lib/config-ownership";
-import { setUninstallElevationProbeForTests } from "../../src/lib/config-ownership-removal";
+import { ELEVATED_UNINSTALL_REFUSAL, elevatedRemovalRefusal, setUninstallElevationProbeForTests } from "../../src/lib/config-ownership-removal";
 import { writePristineCatalogBackup } from "../../src/codex/catalog/parsing";
 import { getDefaultConfig, saveConfig } from "../../src/config";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -505,5 +505,173 @@ describe("owned config uninstall", () => {
       else process.env.OPENCODEX_HOME = previous;
       removeTreeWithRetry(parent);
     }
+  });
+});
+
+describe("uninstall and usage history", () => {
+  beforeEach(() => { if (process.platform === "win32") setUninstallElevationProbeForTests(() => false); });
+  afterEach(() => { if (process.platform === "win32") setUninstallElevationProbeForTests(null); });
+
+  function historyHome(): { parent: string; dir: string; history: string[]; other: string } {
+    const parent = mkdtempSync(join(tmpdir(), "ocx-config-history-"));
+    const dir = join(parent, "config");
+    const history = [join(dir, "usage.jsonl"), join(dir, "usage-archive"), join(dir, "usage-archive", "segment.jsonl")];
+    const other = join(dir, "other-state.json");
+    // Ownership is claimed by the first record, which needs a home that holds nothing yet.
+    for (const path of [...history, other]) expect(recordOwnedConfigPath(dir, path)).toBe(true);
+    mkdirSync(join(dir, "usage-archive"), { recursive: true });
+    writeFileSync(history[0]!, "{\"row\":1}\n");
+    writeFileSync(history[2]!, "{\"row\":0}\n");
+    writeFileSync(other, "owned");
+    return { parent, dir, history, other };
+  }
+  const identityOf = (path: string) => { const entry = statSync(path); return `${entry.dev}:${entry.ino}`; };
+
+  (process.platform === "win32" ? test.skip : test)("old manifest naming archive parent and child preserves history and still removes unrelated owned state", () => {
+    const { parent, dir, history, other } = historyHome();
+    try {
+      const marker = join(dir, "usage-store.json");
+      writeFileSync(marker, "{\"state\":\"bound\"}");
+      const before = [...history, marker].map(path => ({ path, id: identityOf(path), bytes: statSync(path).isFile() ? readFileSync(path, "utf8") : null }));
+      const result = removeOwnedConfigState(dir);
+      expect(result.status).toBe("partial");
+      expect(result.residualPaths).toEqual(expect.arrayContaining([history[0]!, history[1]!, marker]));
+      expect(existsSync(other)).toBe(false);
+      for (const entry of before) {
+        expect(identityOf(entry.path)).toBe(entry.id);
+        if (entry.bytes !== null) expect(readFileSync(entry.path, "utf8")).toBe(entry.bytes);
+      }
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  (process.platform === "win32" ? test.skip : test)("corrupt binding and repeat uninstall preserve all history and report residuals", () => {
+    const { parent, dir, history } = historyHome();
+    try {
+      const marker = join(dir, "usage-store.json");
+      writeFileSync(marker, "\u0000garbage");
+      writeFileSync(join(dir, "usage-store.json.abc.tmp"), "temp");
+      writeFileSync(join(dir, "usage.jsonl.replay"), "pending");
+      for (let run = 0; run < 2; run++) {
+        const result = removeOwnedConfigState(dir);
+        expect(result.status).toBe("partial");
+        expect(result.residualPaths).toEqual(expect.arrayContaining([history[0]!, history[1]!, marker, join(dir, "usage.jsonl.replay")]));
+        expect(readFileSync(history[0]!, "utf8")).toBe("{\"row\":1}\n");
+        expect(readFileSync(history[2]!, "utf8")).toBe("{\"row\":0}\n");
+        expect(readFileSync(marker, "utf8")).toBe("\u0000garbage");
+        expect(readFileSync(join(dir, "usage-store.json.abc.tmp"), "utf8")).toBe("temp");
+      }
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  test("a home without a binding marker is uninstalled as before, ledger included", () => {
+    const { parent, dir, history, other } = historyHome();
+    try {
+      const result = removeOwnedConfigState(dir);
+      expect(result.status).toBe("removed");
+      for (const path of [...history, other]) expect(existsSync(path)).toBe(false);
+      expect(existsSync(dir)).toBe(false);
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  (process.platform === "win32" ? test.skip : test)("a preserved path that is a link is neither followed nor removed (directory links require POSIX)", () => {
+    const { parent, dir, history } = historyHome();
+    try {
+      const target = join(parent, "elsewhere");
+      mkdirSync(target);
+      writeFileSync(join(target, "segment.jsonl"), "outside");
+      rmSync(join(dir, "usage-archive"), { recursive: true });
+      symlinkSync(target, join(dir, "usage-archive"), "dir");
+      writeFileSync(join(dir, "usage-store.json"), "{}");
+      const result = removeOwnedConfigState(dir);
+      expect(result.status).toBe("partial");
+      expect(result.residualPaths).toContain(history[1]!);
+      expect(readFileSync(join(target, "segment.jsonl"), "utf8")).toBe("outside");
+      expect(readFileSync(join(dir, "usage-archive", "segment.jsonl"), "utf8")).toBe("outside");
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  const noPlatformWindows = process.platform === "win32" ? test.skip : test;
+
+  noPlatformWindows("replay and ledger-temp files recorded in the manifest survive on a marked home", () => {
+    const parent = mkdtempSync(join(tmpdir(), "ocx-config-history-"));
+    const dir = join(parent, "config");
+    try {
+      const names = ["usage-replay-0001", "usage.jsonl.trim-pending"].map(name => join(dir, name));
+      for (const path of names) expect(recordOwnedConfigPath(dir, path)).toBe(true);
+      for (const path of names) writeFileSync(path, `bytes of ${path.length}`);
+      writeFileSync(join(dir, "usage-store.json"), "{}");
+      const before = names.map(path => ({ path, id: identityOf(path), text: readFileSync(path, "utf8") }));
+      expect(removeOwnedConfigState(dir).status).toBe("partial");
+      for (const entry of before) {
+        expect(identityOf(entry.path)).toBe(entry.id);
+        expect(readFileSync(entry.path, "utf8")).toBe(entry.text);
+      }
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  noPlatformWindows("a repeat uninstall removes the config mutation lock database and keeps history", () => {
+    const { parent, dir, history } = historyHome();
+    try {
+      writeFileSync(join(dir, "usage-store.json"), "{}");
+      expect(removeOwnedConfigState(dir).status).toBe("partial");
+      const ids = [history[0]!, join(dir, "usage-store.json")].map(path => identityOf(path));
+      writeFileSync(join(dir, "config-mutation.sqlite"), "");
+      writeFileSync(join(dir, "config-mutation.sqlite-journal"), "");
+      const result = removeOwnedConfigState(dir);
+      expect(result.status).toBe("partial");
+      expect(existsSync(join(dir, "config-mutation.sqlite"))).toBe(false);
+      expect(existsSync(join(dir, "config-mutation.sqlite-journal"))).toBe(false);
+      expect([history[0]!, join(dir, "usage-store.json")].map(path => identityOf(path))).toEqual(ids);
+      expect(readFileSync(history[0]!, "utf8")).toBe("{\"row\":1}\n");
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  noPlatformWindows("a metadata-free home with a foreign file besides history is refused and nothing is removed", () => {
+    const parent = mkdtempSync(join(tmpdir(), "ocx-config-history-"));
+    const dir = join(parent, "config");
+    mkdirSync(dir);
+    try {
+      for (const name of ["usage.jsonl", "usage-store.json", "config-mutation.sqlite", "foreign.txt"]) writeFileSync(join(dir, name), "x");
+      const result = removeOwnedConfigState(dir);
+      expect(result).toEqual({ status: "refused", reason: "config ownership metadata is missing or invalid", residualPaths: [dir] });
+      for (const name of ["usage.jsonl", "usage-store.json", "config-mutation.sqlite", "foreign.txt"]) expect(existsSync(join(dir, name))).toBe(true);
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  noPlatformWindows("a metadata-free home with history but no marker keeps the refused result", () => {
+    const parent = mkdtempSync(join(tmpdir(), "ocx-config-history-"));
+    const dir = join(parent, "config");
+    mkdirSync(dir);
+    try {
+      writeFileSync(join(dir, "usage.jsonl"), "x");
+      expect(removeOwnedConfigState(dir)).toEqual({
+        status: "refused", reason: "config ownership metadata is missing or invalid", residualPaths: [dir],
+      });
+      expect(readFileSync(join(dir, "usage.jsonl"), "utf8")).toBe("x");
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  noPlatformWindows("an elevated check does not walk preserved history, so a link leaving the home does not block uninstall", () => {
+    const parent = mkdtempSync(join(realpathSync(tmpdir()), "ocx-config-history-elevated-"));
+    const dir = join(parent, "config");
+    const outside = join(parent, "elsewhere");
+    mkdirSync(outside);
+    setUninstallElevationProbeForTests(() => true);
+    try {
+      const other = join(dir, "other-state.json");
+      expect(recordOwnedConfigPath(dir, join(dir, "usage-archive"))).toBe(true);
+      expect(recordOwnedConfigPath(dir, other)).toBe(true);
+      writeFileSync(other, "owned");
+      writeFileSync(join(outside, "segment.jsonl"), "outside");
+      symlinkSync(outside, join(dir, "usage-archive"), "dir");
+      // Without a marker the link leaving the home is refused, as before.
+      expect(elevatedRemovalRefusal(dir)).toBe(ELEVATED_UNINSTALL_REFUSAL);
+      writeFileSync(join(dir, "usage-store.json"), "{}");
+      expect(elevatedRemovalRefusal(dir)).toBeNull();
+      const result = removeOwnedConfigState(dir);
+      expect(result.status).toBe("partial");
+      expect(existsSync(other)).toBe(false);
+      expect(readFileSync(join(outside, "segment.jsonl"), "utf8")).toBe("outside");
+    } finally { setUninstallElevationProbeForTests(null); removeTreeWithRetry(parent); }
   });
 });

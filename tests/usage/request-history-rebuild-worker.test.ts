@@ -204,14 +204,21 @@ describe("request-history worker rebuild (#6990)", () => {
   test("after a worker fails, readers and routing report busy instead of rebuilding inline", async () => {
     // A worker that spawns and then fails (a module that will not load, say).
     let builds = 0;
+    const warnings: string[] = [];
+    const warn = spyOn(console, "warn").mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(" ")); });
     setRequestHistoryRebuildJobFactoryForTests(() => ({
-      build: async () => { builds += 1; throw new Error("worker module failed to load"); },
+      build: async () => { builds += 1; throw new Error(`worker module failed to load from ${testDir}`); },
       dispose: async () => {},
       afterExit: async (cleanup: () => void) => { cleanup(); },
     }));
     writeLedger(ledgerLines(250));
     expect(() => openRequestHistoryIndexSync()).toThrow(RequestHistoryIndexBusyError);
     await Bun.sleep(10);
+    warn.mockRestore();
+    // The cause names the error class, never its message, which can hold absolute paths.
+    expect(warnings.join("\n")).toContain("background index rebuild failed (Error)");
+    expect(warnings.join("\n")).not.toContain(testDir);
+    expect(warnings.join("\n")).not.toContain("worker module failed to load");
     // During the cooldown routing neither respawns the worker nor rebuilds inline.
     expect(() => openRequestHistoryIndexSync()).toThrow(/rebuild failed recently/);
     expect(builds).toBe(1);

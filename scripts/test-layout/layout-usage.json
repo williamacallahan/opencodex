@@ -46,5 +46,6 @@
   "usage-archive-leftovers.test.ts": "usage",
   "usage-archive-catalog.test.ts": "usage",
   "usage-archive-catalog-trim.test.ts": "usage",
-  "usage-archive-attribution.test.ts": "usage"
+  "usage-archive-attribution.test.ts": "usage",
+  "request-history-removal-cooldown.test.ts": "usage"
 }
