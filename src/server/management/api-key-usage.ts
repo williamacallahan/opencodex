@@ -4,6 +4,8 @@ import {
   type PersistedUsageEntry,
   type UsageLogRevision,
 } from "../../usage/log";
+import { getConfigDir } from "../../config/paths";
+import { currentLedgerPublication, type LedgerPublication } from "../../usage/ledger-publication";
 import { scanUsageLedgerCooperatively } from "../../usage/ledger-scanner";
 import { startUsageColdRebuild, usageColdRebuildFailedRecently } from "../../usage/cold-rebuild-slot";
 import { noteUsageRevision, observedUsageRevision, observeUsageRevision, usageRevisionEpoch, type ObservedUsageRevision } from "../../usage/revision-observation";
@@ -141,6 +143,8 @@ export function createApiKeyUsageAccumulator(
  */
 let rollupCache: {
   idsKey: string;
+  /** The published ledger the rollup was built under; a later cutover retires it. */
+  publication: LedgerPublication | undefined;
   /** The ledger revision last observed with this rollup: only a destructive change is read from it. */
   observed: ObservedUsageRevision;
   /** The revision the rollup was built from: it is exact only while the ledger is still this. */
@@ -150,6 +154,9 @@ let rollupCache: {
   snapshot: ApiKeyUsageSnapshot;
 } | null = null;
 const rollupFlights = new Map<string, Promise<ApiKeyUsageSnapshot>>();
+/** Which published ledger each rollup flight began under; a later request joins only a flight of its own. */
+const flightPublications = new WeakMap<Promise<ApiKeyUsageSnapshot>, LedgerPublication | undefined>();
+const ledgerPublication = (): LedgerPublication | undefined => currentLedgerPublication(getConfigDir);
 
 /**
  * The rollup is a function of the log AND of the clock: a request ages out of
@@ -177,11 +184,13 @@ export function cacheApiKeyUsageFromRollup(
   maxReadBytes: number | undefined,
   now: number = Date.now(),
   epoch: number = usageRevisionEpoch(revision),
+  publication: LedgerPublication | undefined = ledgerPublication(),
 ): ApiKeyUsageSnapshot {
-  // A pass that started before a destructive change observed since publishes nothing.
-  if (usageRevisionEpoch(revision) !== epoch) return snapshot;
+  // A pass that started before a destructive change or a cutover observed since publishes nothing.
+  if (usageRevisionEpoch(revision) !== epoch || ledgerPublication() !== publication) return snapshot;
   rollupCache = {
     idsKey: JSON.stringify([configuredIds, maxReadBytes]),
+    publication,
     observed: observedUsageRevision(revision, epoch),
     builtRevisionKey: usageLogRevisionKey(revision),
     expiresAt: now + ROLLUP_CACHE_TTL_MS,
@@ -220,36 +229,58 @@ export async function readApiKeyUsageRollup(
   const idsKey = JSON.stringify([configuredIds, maxReadBytes]);
   const slotKey = `api-key-rollup:${idsKey}`;
   const now = Date.now();
+  const publication = ledgerPublication();
   const build = (): Promise<ApiKeyUsageSnapshot> => {
     const existing = rollupFlights.get(idsKey);
-    if (existing) return existing;
+    if (existing) {
+      if (flightPublications.get(existing) === ledgerPublication()) return existing;
+      // A scan of the retired ledger still owns the key: wait it out rather than join it or scan beside it.
+      return existing.then(() => undefined, () => undefined).then(build);
+    }
     const flight = (async (): Promise<ApiKeyUsageSnapshot> => {
-      const builtAt = Date.now();
-      const epoch = noteUsageRevision(currentUsageLogRevision());
-      const accumulator = createApiKeyUsageAccumulator(configuredIds, builtAt);
-      const scan = await scanUsageLedgerCooperatively({ onEntry: entry => accumulator.add(entry) });
-      if (usageRevisionEpoch(scan.revision) !== epoch) throw new Error("the usage log was rewritten during the key usage read");
-      return cacheApiKeyUsageFromRollup(
-        {
-          ...accumulator.snapshot(),
-          ...(scan.oversizedRows > 0 ? { usageIncomplete: true as const, usageIncompleteReason: "oversized_rows" as const } : {}),
-        },
-        configuredIds,
-        scan.revision,
-        maxReadBytes,
-        builtAt,
-        epoch,
-      );
+      for (let attempt = 0; ; attempt += 1) {
+        const builtAt = Date.now();
+        const epoch = noteUsageRevision(currentUsageLogRevision());
+        const builtUnder = ledgerPublication();
+        const accumulator = createApiKeyUsageAccumulator(configuredIds, builtAt);
+        let scan: Awaited<ReturnType<typeof scanUsageLedgerCooperatively>>;
+        try {
+          scan = await scanUsageLedgerCooperatively({ onEntry: entry => accumulator.add(entry) });
+        } catch (error) {
+          // The scanner rejects a file a cutover replaced under it: retired work, read again from the successor.
+          if (attempt === 0 && ledgerPublication() !== builtUnder) continue;
+          throw error;
+        }
+        if (usageRevisionEpoch(scan.revision) !== epoch) throw new Error("the usage log was rewritten during the key usage read");
+        // A cutover installed during the scan retires its rows; the successor gets one more read before the failure.
+        if (ledgerPublication() !== builtUnder) {
+          if (attempt === 0) continue;
+          throw new Error("the usage log was rewritten during the key usage read");
+        }
+        return cacheApiKeyUsageFromRollup(
+          {
+            ...accumulator.snapshot(),
+            ...(scan.oversizedRows > 0 ? { usageIncomplete: true as const, usageIncompleteReason: "oversized_rows" as const } : {}),
+          },
+          configuredIds,
+          scan.revision,
+          maxReadBytes,
+          builtAt,
+          epoch,
+          builtUnder,
+        );
+      }
     })().finally(() => {
       if (rollupFlights.get(idsKey) === flight) rollupFlights.delete(idsKey);
     });
+    flightPublications.set(flight, ledgerPublication());
     rollupFlights.set(idsKey, flight);
     return flight;
   };
   try {
     const current = currentUsageLogRevision();
     let cached = rollupCache?.idsKey === idsKey ? rollupCache : null;
-    if (cached && observeUsageRevision(cached.observed, current) === "rewritten") {
+    if (cached && (observeUsageRevision(cached.observed, current) === "rewritten" || cached.publication !== publication)) {
       rollupCache = null;
       cached = null;
     }
@@ -258,16 +289,18 @@ export async function readApiKeyUsageRollup(
       // Within its freshness a rollup also covers rows appended since, as it always has.
       if (now < cached.expiresAt) return { status: "completed", snapshot: cached.snapshot, asOf: cached.builtAt, dated: !exact };
       if (cold === "background") {
-        startUsageColdRebuild(slotKey, build);
+        startUsageColdRebuild(slotKey, build, ledgerPublication);
         return { status: "completed", snapshot: cached.snapshot, asOf: cached.builtAt, dated: true };
       }
     }
     if (cold === "background") {
-      if (usageColdRebuildFailedRecently(slotKey)) return { status: "unavailable" };
-      startUsageColdRebuild(slotKey, build);
+      if (usageColdRebuildFailedRecently(slotKey, publication)) return { status: "unavailable" };
+      startUsageColdRebuild(slotKey, build, ledgerPublication);
       return { status: "pending" };
     }
     const snapshot = await build();
+    // A cutover since this read began retires what it waited for; the key list asks again.
+    if (ledgerPublication() !== publication) return { status: "pending" };
     return { status: "completed", snapshot, asOf: rollupCache?.builtAt ?? now, dated: false };
   } catch (error) {
     console.warn(`[api-keys] key usage could not be read: ${error instanceof Error ? error.message : String(error)}`);

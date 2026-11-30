@@ -9,7 +9,8 @@
  * begins, and `/api/usage` answers for it. Both attribute a row per attempt, as the live summary
  * does, which `attribution` names in each answer.
  */
-import { REQUEST_HISTORY_MAX_PAGE_SIZE } from "../../routing/history/indexer";
+import { getConfigDir } from "../../config/paths";
+import { REQUEST_HISTORY_MAX_PAGE_SIZE, RequestHistoryIndexBusyError } from "../../routing/history/indexer";
 import { answerArchiveTotals, type ArchiveFilter } from "../../usage/archive-answer";
 import { scheduleUsageFilterIndexRefresh } from "../../usage/filter-index";
 import {
@@ -17,6 +18,8 @@ import {
   type ArchiveSegmentState,
 } from "../../usage/archive-query";
 import { inArchiveRowsReadQueue, readArchivedRows, type ArchivedRowsQuery } from "../../usage/archive-rows";
+import { currentLedgerPublication } from "../../usage/ledger-publication";
+import { UsageLedgerRebuildRequiredError } from "../../usage/ledger-scanner";
 import { ARCHIVE_DIMENSIONS, MAX_DATE_MS, type ArchiveDimension } from "../../usage/archive-totals";
 import { parseUsageTimeWindow } from "../../usage/time-range";
 import { jsonResponse } from "../auth-cors";
@@ -108,12 +111,23 @@ async function archiveTotalsResponse(ctx: ManagementContext): Promise<Response> 
   // Buckets are whole UTC hours, so the window widens outward to them: [since hour, until hour).
   const since = Math.floor(window.since / HOUR_MS) * HOUR_MS;
   const until = Math.ceil(window.until / HOUR_MS) * HOUR_MS;
-  const listing = await readArchiveListing();
+  const publication = currentLedgerPublication(getConfigDir);
+  let listing: Awaited<ReturnType<typeof readArchiveListing>>;
+  try {
+    listing = await readArchiveListing();
+  } catch (error) {
+    // The listing found the ledger replaced under it: the same retryable answer as a crossed totals answer.
+    if (error instanceof UsageLedgerRebuildRequiredError) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
+    throw error;
+  }
   const answer = await answerArchiveTotals(listing, since, until, filter);
   // An abandoned request starts no builds: the reader that wanted them is gone.
   if (!ctx.req.signal.aborted) queueMissingTotals(answer.windowSegments);
   const ambiguous = [...await ambiguousWindowSegments(listing, since, until), ...answer.liveDuplicateSegments];
   const missing = await missingWindowSegments(listing, since, until);
+  // The listing's live head and minimum, and the segments counted against them, describe one ledger: an answer
+  // that crossed a cutover would pair a retired head with the successor's minimum.
+  if (currentLedgerPublication(getConfigDir) !== publication) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
   const complete = answer.pendingSegments.length === 0 && answer.failedSegments.length === 0 && answer.inexactSegments.length === 0
     && ambiguous.length === 0 && missing.length === 0;
   const capped = answer.foldedRows > 0 || answer.overlapRowsDropped > 0 || ARCHIVE_DIMENSIONS.some(dimension => answer.overflowRows[dimension] > 0);
@@ -203,6 +217,7 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
   }
   // An abandoned request stops its read, or its wait for a turn, at once instead of at the deadline.
   const abandoned = ctx.req.signal;
+  const publication = currentLedgerPublication(getConfigDir);
   const queued = await inArchiveRowsReadQueue(ARCHIVE_ROWS_DEADLINE_MS, async () => {
     // The read's own deadline starts with its turn and covers listing, totals and the ambiguity check,
     // not only the scan; waiting for the turn has its own budget above.
@@ -211,6 +226,7 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
     try {
       listing = await readArchiveListing(undefined, deadline);
     } catch (error) {
+      if (error instanceof UsageLedgerRebuildRequiredError) return null;
       if (!deadline.aborted) throw error;
       // The listing ran out of time: nothing was read, which the reader reports as the deadline.
       listing = { segments: [], ambiguous: [], missing: [], liveLedgerSince: null, liveLedgerPresent: false, liveLedgerVerified: false };
@@ -226,7 +242,8 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
     const result = await readArchivedRows(states, query, deadline);
     return { listing, ambiguous, missing, result, withheld: deadline.aborted ? 0 : withheld.length };
   }, abandoned);
-  if (queued.kind === "busy") {
+  // A read that crossed a cutover takes the same retryable answer as a busy queue, never a mixed head and minimum.
+  if (queued.kind === "busy" || queued.value === null || currentLedgerPublication(getConfigDir) !== publication) {
     const response = jsonResponse({ error: { code: "archive_rows_busy", message: "another archive row read is running; retry shortly" } }, 503, ctx.req, ctx.config);
     response.headers.set("Retry-After", "1");
     return response;

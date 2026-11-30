@@ -603,6 +603,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/ledger-append-accounting.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-io.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
+| `src/usage/ledger-publication.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-channel.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-engine.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-files.ts` | [`usage-archive.md`](usage-archive.md) |

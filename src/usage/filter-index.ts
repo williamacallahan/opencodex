@@ -78,6 +78,7 @@ import {
   UsageLedgerRebuildRequiredError,
   type UsageLedgerScanResult,
 } from "./ledger-scanner";
+import { currentLedgerPublication, type LedgerPublication } from "./ledger-publication";
 import { usageCandidateStatements } from "./filter-index-candidate-plan";
 import {
   allocateGeneration,
@@ -194,6 +195,20 @@ export interface UsageFilterIndexQuery {
    * {@link UsageFilterIndexRebuildNeededError} instead, so a request never pays for it.
    */
   extendOnly?: true;
+  /** Answer {@link UsageFilterIndexObsoleteIngestError} instead of declining when an ingest from before a cutover holds the index. */
+  busyOnObsoleteIngest?: true;
+}
+
+/**
+ * An ingest that started before a cutover still owns the index, and this caller started after it: it must not
+ * join that ingest or start a second scan beside it, so it asks to be retried. Reaches only a query that set
+ * `busyOnObsoleteIngest`; any other query treats the same moment as a changed view.
+ */
+export class UsageFilterIndexObsoleteIngestError extends Error {
+  constructor() {
+    super("usage filter index ingest predates a ledger cutover");
+    this.name = "UsageFilterIndexObsoleteIngestError";
+  }
 }
 
 /** Answering would take a full index ingest, which only a background build may run. */
@@ -278,7 +293,8 @@ export interface UsageFilterIndexTestHooks {
   beforeRetryDelay?: (info: { dbPath: string; attempt: number; delayMs: number }) => boolean | void;
 }
 
-let ingestFlight: { path: string; promise: Promise<UsageFilterIndexSnapshot> } | null = null;
+/** `publication` is the token the flight started under: a caller under another one neither joins nor starts a second ingest. */
+let ingestFlight: { path: string; promise: Promise<UsageFilterIndexSnapshot>; publication: LedgerPublication | undefined } | null = null;
 const ingestPassesByPath = new Map<string, number>();
 const rebuildRequestedPaths = new Set<string>();
 /** Index paths whose kept sidecars this process has already registered for uninstall. */
@@ -963,6 +979,11 @@ function generationValidated(path: string, meta: IndexMeta): boolean {
   return meta.validatedInvalidations === meta.sourceInvalidations && !pendingInvalidations.has(path);
 }
 
+/** The pager and flight guard: work that began under another publication belongs to a retired ledger. */
+function assertPublicationHeld(dir: string | (() => string), held: LedgerPublication | undefined): void {
+  if (currentLedgerPublication(dir) !== held) throw new UsageLedgerRebuildRequiredError("content_changed");
+}
+
 function recordSourceInvalidation(revision: UsageLogRevision | null): void {
   if (!revision) return;
   const dir = dirname(revision.path); // the observed ledger's home, not necessarily this process's
@@ -1004,6 +1025,7 @@ async function rebuild(
   prior: IndexMeta,
 ): Promise<UsageFilterIndexSnapshot | null> {
   // A destructive change seen now is recorded before the count this ingest is validated against.
+  const publication = currentLedgerPublication(dir);
   noteUsageRevision(currentUsageLogRevision());
   const validatedAgainst = sourceInvalidations(db);
   const pendingAtStart = pendingInvalidations.get(path)?.ticket;
@@ -1042,6 +1064,7 @@ async function rebuild(
     const live = currentUsageLogRevision();
     noteUsageRevision(live);
     if (usageLogIdentityKey(live) !== usageLogIdentityKey(result.scan.revision)
+      || currentLedgerPublication(dir) !== publication
       || pendingInvalidations.get(path)?.ticket !== pendingAtStart) {
       return null;
     }
@@ -1070,6 +1093,7 @@ async function append(
   path: string,
   meta: IndexMeta,
 ): Promise<UsageFilterIndexSnapshot | null> {
+  const publication = currentLedgerPublication(dir);
   const generationId = generationIdOf(db, meta.generation);
   // A published token the registry no longer maps cannot be extended; the caller rebuilds.
   if (generationId === null) throw new UsageLedgerRebuildRequiredError("content_changed");
@@ -1095,6 +1119,8 @@ async function append(
     publishedGeneration: meta.generation,
   });
   assertHomeUnchanged(dir);
+  // The rows were read at offsets of a ledger a trim has since replaced: they must not move the watermark.
+  if (currentLedgerPublication(dir) !== publication) return null;
   if (!publish(db, { generation: meta.generation, indexedOffset: meta.indexedOffset }, next, target)) {
     return null;
   }
@@ -1225,9 +1251,11 @@ async function refreshUsageFilterIndex(
   // An ingest in flight may be a full rebuild; an extend-only caller never waits on one.
   if (ingestFlight?.path === path) {
     if (extendOnly) throw new UsageFilterIndexRebuildNeededError();
+    if (currentLedgerPublication(dir) !== ingestFlight.publication) throw new UsageFilterIndexObsoleteIngestError();
     return ingestFlight.promise;
   }
   if (extendOnly && (rebuildRequestedPaths.has(path) || !existsSync(path))) throw new UsageFilterIndexRebuildNeededError();
+  const publication = currentLedgerPublication(dir);
   const promise = (async () => {
     const db = openIndexForWrite(dir, path, busyTimeoutMs, extendOnly);
     try {
@@ -1240,7 +1268,7 @@ async function refreshUsageFilterIndex(
       db.close();
     }
   })();
-  ingestFlight = { path, promise };
+  ingestFlight = { path, promise, publication };
   try {
     return await promise;
   } finally {
@@ -1266,6 +1294,7 @@ function assertPagerOpen(owner: PagerOwner): void {
  */
 function indexedRowPager(
   owner: PagerOwner,
+  assertCurrent: () => void,
   path: string,
   snapshot: UsageFilterIndexSnapshot,
   generationId: number,
@@ -1274,6 +1303,7 @@ function indexedRowPager(
   let cursor = (query.afterOffset ?? 0) - 1;
   return () => {
     assertPagerOpen(owner);
+    assertCurrent();
     const rows = withUsageFilterIndexReader(path, db => inReadTransaction(db, () => {
       assertPageReadable(db, path, snapshot.generation);
       return db.query(
@@ -1319,6 +1349,7 @@ function assertPageReadable(db: Database, path: string, generation: string): voi
 
 function candidatePager(
   owner: PagerOwner,
+  assertCurrent: () => void,
   path: string,
   snapshot: UsageFilterIndexSnapshot,
   generationId: number,
@@ -1392,6 +1423,7 @@ function candidatePager(
     nextPage(): number[] {
       try {
         assertPagerOpen(owner);
+        assertCurrent();
         const offsets = withUsageFilterIndexReader(path, db => inReadTransaction(db, () => fillPage(db)));
         pager.candidateRows += offsets.length;
         return offsets;
@@ -1414,14 +1446,16 @@ function candidateRead(
   snapshot: UsageFilterIndexSnapshot,
   generationId: number,
   query: UsageFilterIndexQuery,
+  held: LedgerPublication | undefined,
 ): UsageFilterCandidateRead {
   const owner: PagerOwner = { closed: false };
-  const pager = candidatePager(owner, path, snapshot, generationId, query);
+  const assertCurrent = (): void => assertPublicationHeld(() => dirname(path), held);
+  const pager = candidatePager(owner, assertCurrent, path, snapshot, generationId, query);
   return {
     snapshot,
     get candidateRows() { return pager.candidateRows; },
     nextPage: () => pager.nextPage(),
-    nextIndexedRows: indexedRowPager(owner, path, snapshot, generationId, query),
+    nextIndexedRows: indexedRowPager(owner, assertCurrent, path, snapshot, generationId, query),
     close: () => { owner.closed = true; },
   };
 }
@@ -1435,8 +1469,10 @@ async function readActive(
   path: string,
   query: UsageFilterIndexQuery,
 ): Promise<UsageFilterCandidateRead> {
+  const publication = currentLedgerPublication(dir);
   const refreshed = await refreshUsageFilterIndex(dir, path, query.extendOnly === true);
   testHooks?.afterRefresh?.({ dbPath: path });
+  assertPublicationHeld(dir, publication);
   const { snapshot, generationId } = withUsageFilterIndexReader(path, db => inReadTransaction(db, () => {
     const meta = readMeta(db);
     if (meta.schemaVersion !== USAGE_FILTER_INDEX_SCHEMA_STAMP
@@ -1459,7 +1495,7 @@ async function readActive(
     };
     return { snapshot, generationId };
   }));
-  return candidateRead(path, snapshot, generationId, query);
+  return candidateRead(path, snapshot, generationId, query, publication);
 }
 
 /**
@@ -1482,6 +1518,7 @@ export async function readUsageFilterCandidates(
       return await readActive(dir, path, query);
     } catch (error) {
       if (error instanceof UsageFilterIndexSourceError || error instanceof UsageFilterIndexRebuildNeededError) throw error;
+      if (error instanceof UsageFilterIndexObsoleteIngestError && query.busyOnObsoleteIngest) throw error;
       // A changed home never heals on a re-check; every later open targets the new directory.
       if (error instanceof UsageFilterIndexHomeChangedError) {
         return null;
@@ -1489,6 +1526,7 @@ export async function readUsageFilterCandidates(
       // A foreign or unsafe view can be transient if a peer replaces the index or its sidecars.
       // Retry it like a moved publish, without reporting it as contention even if the message matches.
       const changedView = error instanceof UsageLedgerRebuildRequiredError
+        || error instanceof UsageFilterIndexObsoleteIngestError
         || error instanceof UsageFilterIndexForeignError
         || error instanceof UnsafeSqlitePathError;
       const busy = !changedView && isBusyError(error);
@@ -1630,6 +1668,7 @@ export async function readUsageFilterCandidatesPassive(
   if (path === null) return null;
   // Before any SQLite access, so a lock or an unreadable file cannot make a seen change be forgotten.
   observeLiveRevision(path, currentUsageLogRevision());
+  const publication = currentLedgerPublication(() => dirname(path));
   try {
     const { snapshot: first } = passiveSnapshot(path);
     // The exact revision match already proves the ledger is the one indexed; the empty read keeps
@@ -1648,7 +1687,8 @@ export async function readUsageFilterCandidatesPassive(
       || snapshot.processedThroughDigest !== first.processedThroughDigest) {
       throw new UsageLedgerRebuildRequiredError("content_changed");
     }
-    return candidateRead(path, snapshot, generationId, query);
+    assertPublicationHeld(() => dirname(path), publication);
+    return candidateRead(path, snapshot, generationId, query, publication);
   } catch {
     return null;
   }

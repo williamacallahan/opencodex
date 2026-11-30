@@ -27,12 +27,20 @@ let running: { key: string; done: Promise<void> } | null = null;
  * A build that failed is answered as that failure for one Retry-After interval, so the retry it asked
  * for learns the outcome instead of starting the same failing scan again. At most one entry per key.
  */
-const recentFailures = new Map<string, { at: number; error: unknown }>();
+const recentFailures = new Map<string, { at: number; error: unknown; stamp: unknown }>();
 const MAX_REMEMBERED_FAILURES = 16;
 
-function rememberedFailure(key: string): unknown {
+/**
+ * `stamp` names what the failure was recorded against (a caller passes the ledger publication current then): a
+ * failure whose stamp differs from the caller's current one belongs to work that was retired, and is dropped.
+ */
+function rememberedFailure(key: string, stamp?: unknown): unknown {
   const failure = recentFailures.get(key);
   if (!failure) return undefined;
+  if (failure.stamp !== stamp) {
+    recentFailures.delete(key);
+    return undefined;
+  }
   if (Date.now() - failure.at >= 0 && Date.now() - failure.at < USAGE_COLD_READ_RETRY_AFTER_SECONDS * 1_000) return failure.error;
   recentFailures.delete(key);
   return undefined;
@@ -43,7 +51,7 @@ function rememberedFailure(key: string): unknown {
  * whether this call started it, found a rebuild of the same key, or found the slot busy with another.
  * The build's failure is logged and left for the next request to retry.
  */
-export function startUsageColdRebuild(key: string, build: () => Promise<unknown>): "started" | "running" | "busy" {
+export function startUsageColdRebuild(key: string, build: () => Promise<unknown>, stampOf?: () => unknown): "started" | "running" | "busy" {
   if (running) return running.key === key ? "running" : "busy";
   const entry: { key: string; done: Promise<void> } = {
     key,
@@ -54,7 +62,7 @@ export function startUsageColdRebuild(key: string, build: () => Promise<unknown>
         error => {
           console.warn(`[usage] background usage rebuild failed: ${error instanceof Error ? error.message : String(error)}`);
           recentFailures.delete(key);
-          recentFailures.set(key, { at: Date.now(), error });
+          recentFailures.set(key, { at: Date.now(), error, stamp: stampOf?.() });
           while (recentFailures.size > MAX_REMEMBERED_FAILURES) recentFailures.delete(recentFailures.keys().next().value!);
         },
       )
@@ -67,8 +75,8 @@ export function startUsageColdRebuild(key: string, build: () => Promise<unknown>
 }
 
 /** Whether `key`'s last build failed within one retry interval: a caller reports unavailable, not pending. */
-export function usageColdRebuildFailedRecently(key: string): boolean {
-  return rememberedFailure(key) !== undefined;
+export function usageColdRebuildFailedRecently(key: string, stamp?: unknown): boolean {
+  return rememberedFailure(key, stamp) !== undefined;
 }
 
 /** The failure of `key`'s last build within one retry interval, for a caller to report as such. */
@@ -80,10 +88,10 @@ export function usageColdRebuildFailure(key: string): unknown {
  * Register the rebuild and throw the pending answer a request returns instead of waiting, or the
  * failure of the same key's build that just finished, which the route reports as a failed read.
  */
-export function requestUsageColdRebuild(key: string, build: () => Promise<unknown>): never {
-  const failure = rememberedFailure(key);
+export function requestUsageColdRebuild(key: string, build: () => Promise<unknown>, stampOf?: () => unknown): never {
+  const failure = rememberedFailure(key, stampOf?.());
   if (failure !== undefined) throw failure;
-  throw new UsageColdReadPendingError(startUsageColdRebuild(key, build));
+  throw new UsageColdReadPendingError(startUsageColdRebuild(key, build, stampOf));
 }
 
 /** Resolves once the slot is empty; for tests and benchmarks that need the completed answer. */

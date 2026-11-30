@@ -1,6 +1,7 @@
 import { getConfigDir } from "../../config/paths";
 import { requestUsageColdRebuild } from "../../usage/cold-rebuild-slot";
 import { publishedUsageFilterIndexGeneration, readUsageFilterCandidates } from "../../usage/filter-index";
+import { currentLedgerPublication, type LedgerPublication } from "../../usage/ledger-publication";
 import { currentUsageLogRevision } from "../../usage/log";
 import { noteUsageRevision, observedUsageRevision, observeUsageRevision, usageRevisionEpoch, type ObservedUsageRevision } from "../../usage/revision-observation";
 import { createSourceFacetAccumulator } from "../../usage/source-facets";
@@ -54,11 +55,21 @@ export function getUsageSourceFacets(filter: UsageSourceFilter, configuredIds: r
   const reused = reusableFacets(key, Date.now());
   if (reused) return reused;
   return requestUsageColdRebuild(`facets:${key}`, async () => {
-    const built = await foldFacetsFromIndex(captured, ids, timeZone);
+    const publication = currentLedgerPublication(getConfigDir);
+    let built: Awaited<ReturnType<typeof foldFacetsFromIndex>>;
+    try {
+      built = await foldFacetsFromIndex(captured, ids, timeZone);
+    } catch (error) {
+      // A pager of the retired ledger fails the fold; that is retired work, not a failure to report.
+      if (currentLedgerPublication(getConfigDir) !== publication) return;
+      throw error;
+    }
+    // A cutover during the fold retires its counts; the picker's retry starts a fresh build.
+    if (currentLedgerPublication(getConfigDir) !== publication) return;
     completedFacets.delete(key);
     completedFacets.set(key, { at: Date.now(), ...built });
     while (completedFacets.size > MAX_COMPLETED_FACETS) completedFacets.delete(completedFacets.keys().next().value!);
-  });
+  }, () => currentLedgerPublication(getConfigDir));
 }
 
 /**

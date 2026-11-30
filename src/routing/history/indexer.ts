@@ -23,6 +23,7 @@ import { getConfigDir } from "../../config";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
 import { UNDECLARED_WORKLOAD_SOURCES, type RequestAttributionFilter } from "../../server/request-attribution";
 import { upstreamDiagnosticLogProjection } from "../../server/request-log-terminal-status";
+import { currentLedgerPublication, type LedgerPublication } from "../../usage/ledger-publication";
 import {
   currentUsageLogRevision,
   encodePersistedRequestedModel,
@@ -142,6 +143,8 @@ export class RequestHistoryIndexClosedError extends Error {
 interface WorkerRebuild {
   readonly job: RebuildJob;
   readonly promise: Promise<void>;
+  /** The token the build started under; a reader under another one neither waits on it nor starts a second build. */
+  readonly publication: LedgerPublication | undefined;
 }
 
 /** The part of a rebuild worker job the indexer drives; tests substitute a failing one. */
@@ -166,6 +169,7 @@ class IntegrityHandedOff {
 let db: Database | null = null;
 let dbPath = "";
 let openPromise: Promise<RequestHistoryIndexMeta> | null = null;
+let openPublication: LedgerPublication | undefined;
 let manualRebuild: Promise<RequestHistoryIndexMeta> | null = null;
 let workerRebuild: WorkerRebuild | null = null;
 let workerFailure: { at: number; error: unknown; consecutive: number } | null = null;
@@ -544,12 +548,16 @@ function startWorkerRebuild(reason: string, revision: UsageLogRevision): WorkerR
     return null;
   }
   const lifetime = indexLifetime;
+  // Taken in the turn that read `revision`, so the token and the revision describe the same ledger file.
+  const publication = currentLedgerPublication(getConfigDir);
   const indexPath = dbPath || indexDbPath();
   const buildPath = buildFilePath(indexPath, process.pid, ++buildSequence);
-  const rebuild: { job: RebuildJob; promise: Promise<void> } = { job, promise: Promise.resolve() };
+  const rebuild: { job: RebuildJob; promise: Promise<void>; publication: LedgerPublication | undefined } = { job, promise: Promise.resolve(), publication };
   rebuild.promise = job.build(indexPath, buildPath, reason, revision)
     .then(() => {
       if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+      // A trim replaced the ledger this build indexed; its offsets address the retired file.
+      if (currentLedgerPublication(getConfigDir) !== publication) throw new RequestHistoryIndexStaleError("usage log was replaced while the index was built");
       installBuild(buildPath, indexPath);
       workerFailure = null;
     })
@@ -645,7 +653,10 @@ function pauseAfterReaderPass(passMs: number): Promise<void> {
 }
 
 function refreshOnceLockedSync(caller: RefreshCaller, passBytes: number, limitOffset = Number.POSITIVE_INFINITY): RequestHistoryIndexMeta {
-  if (workerRebuild) throw new RebuildHandedOff(workerRebuild);
+  if (workerRebuild) {
+    if (workerRebuild.publication !== currentLedgerPublication(getConfigDir)) throw new RequestHistoryIndexBusyError("request-history ledger changed while an index rebuild was running");
+    throw new RebuildHandedOff(workerRebuild);
+  }
   openIndexDb();
   const revision = sourceIdentity();
   const state = ensureSchemaAndIdentity(db!, revision);
@@ -780,7 +791,11 @@ async function refreshWaitingForWorker(fromManualRebuild = false): Promise<Reque
  * `RequestHistoryIndexClosedError`.
  */
 export function openRequestHistoryIndex(): Promise<RequestHistoryIndexMeta> {
+  if (openPromise && openPublication !== currentLedgerPublication(getConfigDir)) {
+    return Promise.reject(new RequestHistoryIndexBusyError("request-history ledger changed while an index refresh was running"));
+  }
   if (!openPromise) {
+    openPublication = currentLedgerPublication(getConfigDir);
     const pending = refreshWaitingForWorker().finally(() => {
       if (openPromise === pending) openPromise = null;
     });
@@ -911,7 +926,12 @@ export function reportRequestHistoryCorruption(error: unknown, handle: Database)
 /** Read-only operations may retry once after repair; ordinary SQLite failures propagate. */
 export async function withRequestHistoryRead<T>(read: (handle: Database, meta: RequestHistoryIndexMeta) => T): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    const publication = currentLedgerPublication(getConfigDir);
     const meta = await openRequestHistoryIndex();
+    if (currentLedgerPublication(getConfigDir) !== publication) {
+      if (attempt > 0) throw new RequestHistoryIndexBusyError("request-history ledger changed while it was read");
+      continue;
+    }
     const handle = requireDb();
     try {
       return read(handle, meta);
@@ -941,6 +961,7 @@ export async function withHydratedHistoryRead<S, T>(
   ) => Promise<T>,
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    const publication = currentLedgerPublication(getConfigDir);
     // One read transaction, so the locators and the ledger identity they address come from the same
     // snapshot; it ends here, before any ledger I/O.
     const snapshot = await withRequestHistoryRead((handle, meta): SelectedHistory<S> => handle.transaction(
@@ -948,7 +969,9 @@ export async function withHydratedHistoryRead<S, T>(
     ).deferred());
     const projectDiagnostics = upstreamDiagnosticLogProjection();
     try {
-      return await use(snapshot, locators => hydrateHistoryRows(locators, snapshot.source, projectDiagnostics));
+      const answer = await use(snapshot, locators => hydrateHistoryRows(locators, snapshot.source, projectDiagnostics));
+      if (currentLedgerPublication(getConfigDir) !== publication) throw new HistoryLedgerMismatchError("usage log was replaced while the answer was built");
+      return answer;
     } catch (error) {
       if (!(error instanceof HistoryLedgerMismatchError)) throw error;
       if (attempt > 0) throw new RequestHistoryIndexBusyError("request-history ledger changed while it was read");

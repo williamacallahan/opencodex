@@ -19,7 +19,9 @@
 import type { OcxConfig } from "../types";
 import { REASONING_LOOP_ERROR_CODE } from "../lib/upstream-retry";
 import { openRequestHistoryIndexSync, reportRequestHistoryCorruption, requestHistoryDb } from "./history/indexer";
+import { getConfigDir } from "../config/paths";
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers";
+import { currentLedgerPublication, type LedgerPublication } from "../usage/ledger-publication";
 import {
   getCodexAccountCooldownUntil,
   getCodexAccountSoftAvoidUntil,
@@ -66,7 +68,8 @@ type HistoricalHealthEvidence = Pick<
   "sampleCount" | "successRate" | "failures" | "incompleteStreamRate" | "recentLatencyMs" | "recencyWeight"
 >;
 
-const healthHistoryCache = new Map<string, { at: number; value: HistoricalHealthEvidence }>();
+/** `publication` is the published ledger the evidence was read under; a later cutover retires it before its TTL. */
+const healthHistoryCache = new Map<string, { at: number; value: HistoricalHealthEvidence; publication: LedgerPublication | undefined }>();
 
 /** Test seam: routing tests append fresh rows and must not see cached history. */
 export function clearHealthHistoryCacheForTests(): void {
@@ -242,12 +245,12 @@ function median(sorted: number[]): number | undefined {
 
 /**
  * Historical health evidence from the derived index (synchronous: called at
- * routing time). Never throws; an unopened/unreadable index yields unknown.
+ * routing time). Never throws; an unopened/unreadable index yields null, unknown evidence.
  */
 function computeHistoricalHealthEvidence(
   input: Pick<HealthEvidenceInput, "provider" | "model" | "accountRef">,
   now: number,
-): HistoricalHealthEvidence {
+): HistoricalHealthEvidence | null {
   let handle: ReturnType<typeof requestHistoryDb> | undefined;
   try {
     openRequestHistoryIndexSync();
@@ -327,7 +330,7 @@ function computeHistoricalHealthEvidence(
   } catch (error) {
     if (handle) reportRequestHistoryCorruption(error, handle);
     /* index unreadable: evidence stays unknown */
-    return {};
+    return null;
   }
 }
 
@@ -349,11 +352,14 @@ export function healthEvidenceForCandidate(input: HealthEvidenceInput): RouteHea
 
   const cacheKey = healthHistoryCacheKey(input);
   const cached = healthHistoryCache.get(cacheKey);
-  if (cached && now - cached.at < HEALTH_HISTORY_CACHE_TTL_MS) {
+  const publication = currentLedgerPublication(getConfigDir);
+  if (cached && now - cached.at < HEALTH_HISTORY_CACHE_TTL_MS && cached.publication === publication) {
     Object.assign(evidence, cached.value);
   } else {
     const history = computeHistoricalHealthEvidence(input, now);
     Object.assign(evidence, history);
+    // After a cutover an unreadable index may only be catching up with the successor; that is not held.
+    if (publication !== undefined && history === null) return evidence;
     if (healthHistoryCache.size >= HEALTH_HISTORY_CACHE_MAX_ENTRIES) {
       let oldestKey: string | null = null;
       let oldestAt = Number.POSITIVE_INFINITY;
@@ -365,7 +371,7 @@ export function healthEvidenceForCandidate(input: HealthEvidenceInput): RouteHea
       }
       if (oldestKey !== null) healthHistoryCache.delete(oldestKey);
     }
-    healthHistoryCache.set(cacheKey, { at: now, value: history });
+    healthHistoryCache.set(cacheKey, { at: now, value: history ?? {}, publication });
   }
 
   return evidence;

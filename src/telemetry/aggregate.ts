@@ -1,6 +1,9 @@
+import { dirname } from "node:path";
+import { getConfigDir } from "../config/paths";
 import type { OcxUsage } from "../types";
 import { normalizeCostTokens } from "../usage/cost";
-import { scanUsageLedgerCooperatively, type UsageLedgerScanResult } from "../usage/ledger-scanner";
+import { currentLedgerPublication } from "../usage/ledger-publication";
+import { scanUsageLedgerCooperatively, UsageLedgerRebuildRequiredError, type UsageLedgerScanResult } from "../usage/ledger-scanner";
 import { isKnownRequestFailureCause, type PersistedUsageEntry } from "../usage/log";
 import { classifyRequestOutcome } from "../usage/request-outcome";
 import { usageDisplayTotalTokens } from "../usage/totals";
@@ -346,13 +349,29 @@ export async function aggregateTelemetryForDay(
     observeRevision?: (revision: UsageLedgerScanResult["revision"]) => void;
   } = {},
 ): Promise<DailyTelemetryAggregate> {
-  const accumulator = createDailyTelemetryAccumulator(day);
-  const scan = await scanUsageLedgerCooperatively({
-    signal: options.signal,
-    ...(options.path !== undefined ? { path: options.path } : {}),
-    ...(options.expectedIdentityKey !== undefined ? { expectedIdentityKey: options.expectedIdentityKey } : {}),
-    onEntry: accumulator.onEntry,
-  });
-  options.observeRevision?.(scan.revision);
-  return accumulator.finalize();
+  const home = options.path !== undefined ? dirname(options.path) : getConfigDir();
+  for (let attempt = 0; ; attempt += 1) {
+    const publication = currentLedgerPublication(home);
+    const accumulator = createDailyTelemetryAccumulator(day);
+    let scan: UsageLedgerScanResult;
+    try {
+      scan = await scanUsageLedgerCooperatively({
+        signal: options.signal,
+        ...(options.path !== undefined ? { path: options.path } : {}),
+        ...(options.expectedIdentityKey !== undefined ? { expectedIdentityKey: options.expectedIdentityKey } : {}),
+        onEntry: accumulator.onEntry,
+      });
+    } catch (error) {
+      // The scanner rejects a file a cutover replaced under it: retired work, read again from the successor.
+      if (attempt === 0 && currentLedgerPublication(home) !== publication) continue;
+      throw error;
+    }
+    // Rows of a file a cutover retired are not the day's answer; the successor gets one more read.
+    if (currentLedgerPublication(home) !== publication) {
+      if (attempt === 0) continue;
+      throw new UsageLedgerRebuildRequiredError("content_changed");
+    }
+    options.observeRevision?.(scan.revision);
+    return accumulator.finalize();
+  }
 }

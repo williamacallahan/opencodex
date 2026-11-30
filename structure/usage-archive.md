@@ -148,7 +148,7 @@ table is the contract it meets.
 | `PREPARING` | source identity, captured length and revision, cut offset, `maxBytes`, lease generation, boot nonce; P's and S's opened identities once recorded, before any byte is written to them | The old ledger is authoritative and candidates are invisible. Resolve the same operation: first check the live path still names the planned source (it may have grown), then abort, then remove only objects whose recorded identity matches the file on disk (never before the abort is durable), sync their parents, confirm cleanup, and keep unexplained entries |
 | `PREFIX_SEALED` | P's length, SHA-256 and first and last raw row times (or explicitly unknown) | P is invisible while the old ledger holds it. Abort and clean up proved staged objects as above |
 | `CUTOVER_READY` | exact source identity and final captured end of file, S's identity, length and SHA-256, P again | Observe the live path under the fence. Still the recorded source: abort with that observation and retry from a fresh capture. Exactly S (length and hash verified): `finishTrim`. Anything else: refuse, no append and no claim of exact coverage |
-| `PUBLISHED` | segment, live identity and receipt committed, epoch raised | Verify that the literal ledger path is a regular single-link file with the published live identity; only then is there nothing to resolve. Resolution installs nothing: the process that resolves it resumes appends itself, on the file it was told is live |
+| `PUBLISHED` | segment, live identity and receipt committed, epoch raised | Verify that the literal ledger path is a regular single-link file with the published live identity; only then is there nothing to resolve. The process that resolves it resumes appends itself on the file it was told is live and installs the publication in that same turn (`src/usage/ledger-publication.ts`, below) |
 | `ABORTED` | the reason and every object record | Remove only recorded objects whose identity still matches, then `confirmTrimCleanup` |
 
 `tests/usage/usage-archive-catalog-trim.test.ts` drives every phase, including a child process killed
@@ -177,7 +177,7 @@ binds one today.
 
 Nothing schedules a trim and nothing in the hub calls these files outside tests: `enforceUsageLedgerSizeLimit`
 still returns `archive-suspended`, and production keeps its ledger whole. The file work exists so a later change
-can wire a timer, status, readers and enablement without writing the crash-sensitive part.
+can wire a timer, status and enablement without writing the crash-sensitive part.
 
 **Lease authority.** The catalog asks a `LeaseAuthority` (`src/usage/archive-lease.ts`: a `generation` and `held()`)
 before every owner write, instead of reading the lease module, whose state exists only in the serving thread's
@@ -235,9 +235,7 @@ by identity. The crash cases are in `tests/usage/usage-ledger-trim-crash.test.ts
 
 **Contract.** The ledger is append-only under the spend lease. Another program rewriting rows in place or swapping the home or archive directories during a trim is outside what the engine defends against, and a power-loss simulation is not part of its tests. Object ids read from the catalog are validated as canonical lower-case UUIDs before any path is built from one (`corrupt-record` otherwise).
 
-**Not built.** Reader invalidation and publication epochs for indexes and caches, generation tokens on routes,
-totals, expiry, durable usage-record reservations and replay, retry scheduling (1, 5, 15 minutes), status fields and
-startup wiring belong to later changes.
+**Publication** (`src/usage/ledger-publication.ts`). A trim replaces `usage.jsonl` with a smaller file, so every offset, size and count derived from the old one is wrong. The module keeps one frozen token (`epoch`, `live` identity) per home that this process has seen a cutover for; `currentLedgerPublication(home)` returns it, or `undefined` for a home never trimmed here, which is then read exactly as before (a `Map` size check is the only added work). The rule for every reader of the live ledger: take the token before asynchronous work and compare it by identity (`!==`) before you reuse, publish or return what you derived; a difference means the work belongs to a retired file, and the reader takes the outcome it already has for a ledger that changed under it (the history index's busy answer, the filter index's rebuild-required error, a pending or retryable response), never a new response shape. The coordinator installs the token in the resume turn itself (`reopenAndResume`, after `resumeLedgerAppends` succeeds and before any await), from a `published` reply of the operation it started whose epoch advances, from a resolution that finished a cutover, or from a `nothing-pending` resolution with a positive epoch (an acknowledgement lost after the catalog commit). That turn does no I/O because resuming only queues draining on a later turn: no append callback or reader runs between the resume and the install, and a failed resume installs nothing. A request-history build or filter-index write that began on the retired file is discarded or declines to publish, and a reader under a newer token neither joins the older build or ingest flight nor starts a second one (it takes the busy or rebuild-required outcome) (`tests/usage/usage-ledger-publication.test.ts`, `tests/usage/usage-filter-index-trust.test.ts`). Totals, expiry, durable usage-record reservations and replay, retry scheduling (1, 5, 15 minutes), status fields and startup wiring belong to later changes.
 
 ## Known gaps
 

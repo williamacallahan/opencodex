@@ -1,3 +1,5 @@
+import { dirname } from "node:path";
+import { currentLedgerPublication, type LedgerPublication } from "../usage/ledger-publication";
 import { revisionAtPath } from "../usage/ledger-scanner";
 import { usageLogIdentityKey, usageLogPath, type UsageLogRevision } from "../usage/log";
 import { advanceObservedUsageRevision, noteUsageRevision, observedUsageRevision, observeUsageRevision, type ObservedUsageRevision } from "../usage/revision-observation";
@@ -35,6 +37,8 @@ interface PreviewEntry {
   observed: ObservedUsageRevision;
   /** Bumped when a lookup sees the file rewritten, so a build started before it cannot publish after it. */
   epoch: number;
+  /** The published ledger this entry's answers were built under; a later cutover retires them. */
+  publication: LedgerPublication | undefined;
 }
 
 const entries = new Map<string, PreviewEntry>();
@@ -46,6 +50,10 @@ const entries = new Map<string, PreviewEntry>();
 function launch(entry: PreviewEntry): void {
   entry.running = true;
   const epoch = entry.epoch;
+  const publication = entry.publication;
+  const home = dirname(entry.path);
+  // A build that straddled a cutover publishes, and fails, nothing; the next lookup retires the entry.
+  const current = (): boolean => epoch === entry.epoch && currentLedgerPublication(home) === publication;
   setTimeout(() => {
     let revision: UsageLogRevision | null = null;
     void aggregateTelemetryForDay(entry.day, {
@@ -56,7 +64,7 @@ function launch(entry: PreviewEntry): void {
       aggregate => {
         entry.running = false;
         // A rewrite observed while this scan ran makes its answer unknowable; the next lookup rebuilds.
-        if (epoch !== entry.epoch) return;
+        if (!current()) return;
         // The answer covers the prefix the scan read. Its revision may only advance the observation:
         // a scan that opened at 166 bytes must not pull back an observation of 498, or a later
         // rewrite to 332 bytes would look like growth.
@@ -67,7 +75,7 @@ function launch(entry: PreviewEntry): void {
       () => {
         entry.running = false;
         // An obsolete build's failure says nothing about the revision now observed.
-        if (epoch === entry.epoch) entry.failedAt = Date.now();
+        if (current()) entry.failedAt = Date.now();
       },
     );
   }, 0);
@@ -93,12 +101,13 @@ export function telemetryPreviewAggregate(day: string, configDir: string, now: n
   } catch {
     return { status: "unavailable" };
   }
+  const publication = currentLedgerPublication(configDir);
   const identityKey = usageLogIdentityKey(revision);
   const key = JSON.stringify([configDir, path, identityKey, day]);
   let entry = entries.get(key);
   if (!entry) {
     if (!admit()) return { status: "pending" };
-    entry = { path, identityKey, day, running: false, lastUsedAt: now, observed: observedUsageRevision(revision, noteUsageRevision(revision)), epoch: 0 };
+    entry = { path, identityKey, day, running: false, lastUsedAt: now, observed: observedUsageRevision(revision, noteUsageRevision(revision)), epoch: 0, publication };
     entries.set(key, entry);
     launch(entry);
     return { status: "pending" };
@@ -106,10 +115,14 @@ export function telemetryPreviewAggregate(day: string, configDir: string, now: n
   entry.lastUsedAt = now;
   // Compared with the last OBSERVED revision: after seeing 170 bytes grow to 510, a rewrite to 340
   // is a shrink even though 340 is more than the scan read.
-  if (observeUsageRevision(entry.observed, revision) === "rewritten") {
+  const retired = entry.publication !== publication;
+  if (observeUsageRevision(entry.observed, revision) === "rewritten" || retired) {
     delete entry.completed;
+    // A failure recorded against the retired ledger says nothing about its successor.
+    if (retired) delete entry.failedAt;
     entry.observed = observedUsageRevision(revision);
     entry.epoch += 1;
+    entry.publication = publication;
     if (entry.running) return { status: "pending" };
   }
   if (entry.running) return entry.completed ? { status: "ready", aggregate: entry.completed.aggregate } : { status: "pending" };
