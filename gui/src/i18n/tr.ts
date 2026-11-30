@@ -213,6 +213,7 @@ export const tr: Record<TKey, string> = {
   "tray.cached": "{percent} önbellek",
 
   "usage.incomplete": "Bazı kullanım kayıtları dahil edilemedi. Sayılar, tarihler ve sıralamalar yalnızca okunabilir kayıtlara dayanır.",
+  "usage.retainedHistory": "Toplamlar yalnızca geçerli kayıt defterini kapsar. Daha eski kullanım arşivde olabilir. Arşivlenen bölümler {days} gün sonra silinebilir.",
   "models.pickerOrder.usageIncomplete": "Kullanım geçmişi eksik olduğundan en çok kullanılan sıralaması kaydedilemiyor. Başka bir sıralama seçin veya önce geçmişi onarın.",
   "api.attribution.noRecordedUse": "Okunabilir kayıtlarda kullanım yok",
   "audio.dictation": "Dikte",

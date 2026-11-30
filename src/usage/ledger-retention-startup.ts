@@ -38,7 +38,7 @@ export type LedgerStartupOutcome =
 const refused = (reason: string): LedgerStartupOutcome => ({ kind: "refused", reason });
 
 /** Reasons a bind gives before it has written anything: the ledger stays whole. */
-const UNBOUND_REASONS: readonly ArchiveRefusalReason[] = ["unsupported-platform", "unqualified-storage", "archive-missing"];
+const UNBOUND_REASONS: readonly ArchiveRefusalReason[] = ["unsupported-platform", "unqualified-storage", "archive-missing", "unsafe-path"];
 
 function sampleDisk(path: string): UsageLedgerDiskSample {
   const sampledAt = new Date().toISOString();

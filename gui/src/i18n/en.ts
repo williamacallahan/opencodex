@@ -215,6 +215,7 @@ export const en = {
   "tray.cached": "{percent} cached",
 
   "usage.incomplete": "Some usage records could not be included. Counts, dates, and rankings reflect readable records only.",
+  "usage.retainedHistory": "Totals cover the live ledger only. Older usage may be in the archive. Archived segments are eligible for deletion after {days} days.",
   "models.pickerOrder.usageIncomplete": "Cannot save most-used order because usage history is incomplete. Choose another order or repair the history first.",
   "api.attribution.noRecordedUse": "No use in readable records",
   "audio.dictation": "Dictation",
