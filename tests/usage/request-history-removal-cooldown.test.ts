@@ -3,7 +3,7 @@
  * client sees must not carry the filesystem path or errno text.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -135,6 +135,23 @@ describe.skipIf(!canBlockUnlink)("an index file that cannot be removed", () => {
     await expect(openRequestHistoryIndex()).rejects.toMatchObject({ name: "RequestHistoryIndexBusyError" });
     chmodSync(indexDir, 0o700);
     for (const suffix of ["", "-wal", "-shm"]) rmSync(join(indexDir, `${HISTORY_DB_FILENAME}${suffix}`), { force: true });
+    const meta = await openRequestHistoryIndex();
+    expect(meta.indexedRows).toBe(3);
+    expect(rowsInIndex()).toBe(3);
+  });
+
+  test("a different file created at the index path inside the window is opened normally", async () => {
+    setRequestHistoryRemovalCooldownForTests(30_000);
+    await indexThenForceReset();
+    await expect(openRequestHistoryIndex()).rejects.toMatchObject({ name: "RequestHistoryIndexBusyError" });
+    chmodSync(indexDir, 0o700);
+    const indexPath = join(indexDir, HISTORY_DB_FILENAME);
+    const before = statSync(indexPath, { bigint: true }).ino;
+    // Renamed over the old file while it still exists, so the replacement cannot reuse its inode number.
+    writeFileSync(`${indexPath}.replacement`, "not a database");
+    for (const suffix of ["-wal", "-shm"]) rmSync(`${indexPath}${suffix}`, { force: true });
+    renameSync(`${indexPath}.replacement`, indexPath);
+    expect(statSync(indexPath, { bigint: true }).ino).not.toBe(before);
     const meta = await openRequestHistoryIndex();
     expect(meta.indexedRows).toBe(3);
     expect(rowsInIndex()).toBe(3);
