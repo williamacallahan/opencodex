@@ -28,6 +28,7 @@ import { currentLedgerPublication, publishLedgerCutover, registerLedgerHomeSpell
 import { WorkerChannel, WorkerTimeoutError } from "./ledger-retention-channel";
 import { OwnedFd } from "./ledger-retention-files";
 import type { CatalogTotalsOutcome } from "./ledger-retention-catalog-totals";
+import type { ArchiveExpiryDeferral, ArchiveExpiryOutcome } from "./ledger-retention-expiry";
 import type { TrimDeferReason } from "./ledger-retention-engine";
 import type { RetentionReply } from "./ledger-retention-protocol";
 import type { ResolveOutcome } from "./ledger-retention-resolve";
@@ -52,6 +53,8 @@ export interface LedgerTrimTestOptions {
   readonly attemptMs?: number;
   readonly finalizeMs?: number;
   readonly spawn?: () => Worker;
+  /** Archive expiry's time source; its anchor lives on the object, so a test that needs a fresh one passes a fresh clock. */
+  readonly clock?: ExpiryClock;
 }
 
 const FINALIZE_REPLY_LIMIT_MS = 30_000;
@@ -356,4 +359,52 @@ export function runCatalogTotals(input: { home: string; segmentId: string }, tes
       return error instanceof WorkerTimeoutError ? { kind: "pending" } : failed;
     }
   }), { kind: "pending" });
+}
+
+/** The wall clock and a monotonic one, with the anchor taken from them; tests pass their own, so the state is theirs. */
+export interface ExpiryClock {
+  readonly wallMs: () => number;
+  readonly monotonicMs: () => number;
+  anchor?: { readonly wallMs: number; readonly monotonicMs: number; cutoffMs: number };
+}
+const systemClock: ExpiryClock = { wallMs: () => Date.now(), monotonicMs: () => performance.now() };
+const MAX_DATE_MS = 8.64e15;
+
+/**
+ * The cutoff of one admitted pass: the wall clock now, but never beyond the first admitted reading plus the monotonic
+ * time since it (a wall clock that jumped forward proves nothing), and never behind the previous cutoff. The first
+ * admitted pass anchors on the wall clock itself, which is why a deployment needs a synchronized clock. An invalid
+ * wall reading has no cutoff.
+ */
+function passCutoff(clock: ExpiryClock): number | undefined {
+  const wall = clock.wallMs();
+  const monotonic = clock.monotonicMs();
+  if (!Number.isSafeInteger(wall) || wall < 0 || wall > MAX_DATE_MS || !Number.isFinite(monotonic)) return undefined;
+  clock.anchor ??= { wallMs: wall, monotonicMs: monotonic, cutoffMs: wall };
+  const { anchor } = clock;
+  anchor.cutoffMs = Math.max(anchor.cutoffMs, Math.min(wall, anchor.wallMs + Math.floor(monotonic - anchor.monotonicMs)));
+  return anchor.cutoffMs;
+}
+
+const expiryReasonOf = (reason: LedgerTrimDeferReason): ArchiveExpiryDeferral =>
+  reason === "lease-not-held" || reason === "worker-failed" || reason === "cancelled" ? reason : reason === "not-bound" ? "catalog-refused" : "busy";
+
+/**
+ * One pass of archive expiry on the worker; shares the trim's admission, so it never overlaps a trim or a totals build (`busy`).
+ * The time comes from this process, read only once the binding, the lease and the worker slot are held.
+ */
+export function runArchiveExpiry(input: { home: string }, test?: LedgerTrimTestOptions): Promise<ArchiveExpiryOutcome> {
+  const failed: ArchiveExpiryOutcome = { kind: "deferred", removed: 0, reason: "worker-failed" };
+  const clock = test?.clock ?? systemClock;
+  return exclusive(() => withSession<ArchiveExpiryOutcome>(input.home, "marker", test, reason => ({ kind: "deferred", removed: 0, reason: expiryReasonOf(reason) }), async session => {
+    const nowMs = passCutoff(clock);
+    if (nowMs === undefined) return { kind: "deferred", removed: 0, reason: "clock-untrusted" };
+    try {
+      const reply = await session.channel.request({ type: "expire-archive", ticket: ticketFor(session), nowMs }, test?.attemptMs ?? 5 * 60_000);
+      return reply.type === "archive-expired" ? reply.outcome : failed;
+    } catch (error) {
+      session.cell.release();
+      return error instanceof WorkerTimeoutError ? { kind: "deferred", removed: 0, reason: "cancelled" } : failed;
+    }
+  }), { kind: "deferred", removed: 0, reason: "busy" });
 }

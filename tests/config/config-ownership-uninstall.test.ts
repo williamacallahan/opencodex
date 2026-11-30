@@ -546,6 +546,32 @@ describe("uninstall and usage history", () => {
     } finally { removeTreeWithRetry(parent); }
   });
 
+  (process.platform === "win32" ? test.skip : test)("uninstall preserves a marked store with expiry in progress", () => {
+    const { parent, dir, history, other } = historyHome();
+    try {
+      const store = join(history[1]!, ".opencodex-usage-store");
+      const id = "11111111-2222-4333-8444-555555555555";
+      // A retired segment whose deletion is recorded in the catalog, with both objects and a hot journal still on disk.
+      const children = ["catalog.sqlite", "catalog.sqlite-journal", `segment-${id}.jsonl`, `totals-${id}.json`].map(name => join(store, name));
+      mkdirSync(store);
+      for (const path of [store, ...children]) expect(recordOwnedConfigPath(dir, path)).toBe(true);
+      for (const path of children) writeFileSync(path, `bytes of ${path.slice(store.length)}`);
+      const marker = join(dir, "usage-store.json");
+      writeFileSync(marker, "{\"state\":\"bound\"}");
+      const kept = [...history, marker, ...children].map(path => ({ path, id: identityOf(path), bytes: statSync(path).isFile() ? readFileSync(path, "utf8") : null }));
+      for (let run = 0; run < 2; run++) {
+        const result = removeOwnedConfigState(dir);
+        expect(result.status).toBe("partial");
+        expect(result.residualPaths).toEqual(expect.arrayContaining([history[0]!, history[1]!, marker]));
+        expect(existsSync(other)).toBe(false);
+        for (const entry of kept) {
+          expect(identityOf(entry.path)).toBe(entry.id);
+          if (entry.bytes !== null) expect(readFileSync(entry.path, "utf8")).toBe(entry.bytes);
+        }
+      }
+    } finally { removeTreeWithRetry(parent); }
+  });
+
   (process.platform === "win32" ? test.skip : test)("corrupt binding and repeat uninstall preserve all history and report residuals", () => {
     const { parent, dir, history } = historyHome();
     try {

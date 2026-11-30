@@ -6,6 +6,7 @@
 import { openArchiveCatalog, recoverArchiveBinding, type ArchiveCatalog } from "./archive-catalog";
 import { workerLease } from "./archive-worker-lease";
 import { buildCatalogTotals } from "./ledger-retention-catalog-totals";
+import { expireArchiveCommand } from "./ledger-retention-expiry";
 import { prepareTrim, type PreparedTrim } from "./ledger-retention-engine";
 import { resolvePendingTrim } from "./ledger-retention-resolve";
 import type { RetentionReply, RetentionRequest } from "./ledger-retention-protocol";
@@ -46,6 +47,7 @@ async function handle(request: RetentionRequest): Promise<RetentionReply> {
       throw error;
     }
   }
+  if (request.type === "expire-archive") return { type: "archive-expired", outcome: expireArchiveCommand(request) };
   if (request.type === "build-totals") return { type: "totals-built", outcome: await buildCatalogTotals(request) };
   const active = session;
   if (!active) throw new Error("no trim is prepared");

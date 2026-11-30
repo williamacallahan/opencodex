@@ -59,7 +59,7 @@ export type ArchiveBindingState =
 /** Shown with a catalog file no record proves this code created. */
 const UNRECORDED_CATALOG_DETAIL = "The store directory is this hub's own (its identity is recorded), but the catalog.sqlite in it is not provably its own: remove that one file by hand to let creation continue.";
 
-interface Layout {
+export interface Layout {
   readonly home: string;
   readonly markerPath: string;
   readonly archiveDir: string;
@@ -107,14 +107,14 @@ function layoutFor(canonical: string): Layout {
   };
 }
 
-/** A segment- or totals-shaped entry is tolerated only as a regular single-link file the catalog accounts for; anything else is foreign. */
-function assertSegmentEntriesAccounted(layout: Layout, entries: readonly string[]): void {
+/** A segment- or totals-shaped entry is tolerated only as a regular single-link file the catalog accounts for, anything else is foreign, and one unlinked since the listing is skipped. */
+export function assertSegmentEntriesAccounted(layout: Layout, entries: readonly string[]): void {
   const shaped = entries.filter(isStoreObjectName);
   if (shaped.length === 0) return;
   const accounted = accountedObjectNames(layout.catalogPath);
   for (const name of shaped) {
     const stat = lstatOrAbsent(join(layout.storeDir, name));
-    if (!stat || !stat.isFile() || stat.nlink !== 1n || !accounted.has(name)) throw refusal("foreign-store", undefined, obstruction(name));
+    if (stat && (!stat.isFile() || stat.nlink !== 1n || !accounted.has(name))) throw refusal("foreign-store", undefined, obstruction(name));
   }
 }
 

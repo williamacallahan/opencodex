@@ -104,7 +104,7 @@ const isoOrNull = (at: number | null): string | null => at !== null && Math.abs(
 const failedCoverage = (states: readonly ArchiveSegmentState[]) =>
   states.map(state => ({ segment: state.name, ...state.failure! }));
 
-async function archiveTotalsResponse(ctx: ManagementContext): Promise<Response> {
+async function archiveTotalsRead(ctx: ManagementContext): Promise<Response> {
   const params = ctx.url.searchParams;
   let window: { since: number; until: number };
   let filter: ArchiveFilter;
@@ -229,7 +229,7 @@ function catchUpLiveLedgerMinimum(listing: Awaited<ReturnType<typeof readArchive
   if (withheld > 0 && !listing.liveLedgerVerified && !request.aborted) scheduleUsageFilterIndexRefresh();
 }
 
-async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
+async function archiveRowsRead(ctx: ManagementContext): Promise<Response> {
   const params = ctx.url.searchParams;
   let query: ArchivedRowsQuery;
   try {
@@ -277,9 +277,7 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
   if (value === "unavailable") return catalogUnavailableResponse(ctx);
   // A read that crossed a cutover takes the same retryable answer as a busy queue, never a mixed head and minimum.
   if (queued.kind === "busy" || value === null || currentLedgerPublication(getConfigDir) !== publication) {
-    const response = jsonResponse({ error: { code: "archive_rows_busy", message: "another archive row read is running; retry shortly" } }, 503, ctx.req, ctx.config);
-    response.headers.set("Retry-After", "1");
-    return response;
+    return rowsBusyResponse(ctx);
   }
   const { listing, ambiguous, missing, result, withheld } = value;
   catchUpLiveLedgerMinimum(listing, withheld, abandoned);
@@ -307,6 +305,32 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
       liveLedgerSince: isoOrNull(listing.liveLedgerSince),
     },
   }, 200, ctx.req, ctx.config);
+}
+
+const rowsBusyResponse = (ctx: ManagementContext): Response => {
+  const response = jsonResponse({ error: { code: "archive_rows_busy", message: "another archive row read is running; retry shortly" } }, 503, ctx.req, ctx.config);
+  response.headers.set("Retry-After", "1");
+  return response;
+};
+
+/** A catalog object another process holds or a view that moved, anywhere in a read, is the retryable answer; an unreadable catalog is the 500. */
+async function archiveTotalsResponse(ctx: ManagementContext): Promise<Response> {
+  try {
+    return await archiveTotalsRead(ctx);
+  } catch (error) {
+    if (!(error instanceof ArchiveCatalogViewError)) throw error;
+    if (catalogUnavailable(error)) return catalogUnavailableResponse(ctx);
+    throw new RequestHistoryIndexBusyError("usage archive catalog changed while the archive was read; retry shortly");
+  }
+}
+
+async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
+  try {
+    return await archiveRowsRead(ctx);
+  } catch (error) {
+    if (!(error instanceof ArchiveCatalogViewError)) throw error;
+    return catalogUnavailable(error) ? catalogUnavailableResponse(ctx) : rowsBusyResponse(ctx);
+  }
 }
 
 export async function handleUsageArchiveRoutes(ctx: ManagementContext): Promise<Response | undefined> {
