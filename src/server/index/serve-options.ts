@@ -30,7 +30,7 @@ import {
 import { remoteWorkspaceEnabled } from "../../remote-control/workspace-activation";
 import { isClaudeInterceptedPath } from "../../claude/intercept/listener";
 import { markActivity } from "../../lib/sidecar-tracker";
-import { knownModelIdsForProvider, previewRouteModel } from "../../router";
+import { knownModelIdsForProvider, previewRouteModel, routeConcreteModel } from "../../router";
 import { claudeCodeAlias, claudeCodeNativeAlias } from "../../claude/alias";
 import {
   buildWarmupCompletionFrames,
@@ -111,7 +111,7 @@ import {
   withManagementCors,
 } from "../auth-cors";
 import { managementSessionIssuance } from "../management-auth";
-import { resolveAdmissionModelScope, routeAllowedByScope } from "../admission-model-scope";
+import { scopedModelListing } from "../admission-model-scope";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import {
   disableResponsesRequestTimeout,
@@ -929,6 +929,8 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (!isAllowedRequestOrigin(req, policy)) {
           return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
         }
+        // Resolved at admission, before any await: a key revoked mid-request must not widen its list.
+        const scoped = scopedModelListing(config, admission, selector => routeConcreteModel(config, selector));
         const wantsDesktopConfig = url.searchParams.get("format") === "desktop-config";
         if (wantsDesktopConfig && hybridModelsPath) {
           return jsonResponse({ error: "Desktop config format requires the root model discovery endpoint" }, 400, req, policy);
@@ -1056,10 +1058,12 @@ export function createServeOptions(ctx: ServeOptionsContext) {
 
         if (wantsAnthropicList && !url.searchParams.has("client_version")) {
           if (wantsDesktopConfig) {
+            // Generated from the full roster so the decode registry it installs stays complete for
+            // every key; only the emitted rows are narrowed to the admitted routes.
             const models = config.claudeCode?.enabled === false ? [] : generateDesktop3pModels(
               desktopInputs.nativeSlugs, desktopInputs.routedModels,
               config.claudeCode?.desktopProfile, desktopInputs.nativeContextCap,
-              desktop3pModelOptions(config.claudeCode),
+              { ...desktop3pModelOptions(config.claudeCode), admit: scoped.desktopAdmit },
             );
             const response = jsonResponse({ version: 1, models }, 200, req, policy);
             response.headers.set("Cache-Control", "no-store");
@@ -1109,7 +1113,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
                   ? nativeFastEligible(model.id)
                   : catalogRowFastEligible(model)
               : undefined,
-            { modelPickerOrder: config.modelPickerOrder, featured: config.subagentModels }, configuredRoutedDisplayName(config),
+            { modelPickerOrder: config.modelPickerOrder, featured: config.subagentModels }, configuredRoutedDisplayName(config), scoped,
           );
           return jsonResponse({ data: hybridModelsPath
             ? data.filter(model => hybridMessagesModelLane(config, model.id) !== undefined) : data }, 200, req, policy);
@@ -1118,7 +1122,8 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           const { buildCodexModelList } = await import("../codex-model-list");
           return jsonResponse(buildCodexModelList({
             config, nativeSlugs, availableAccountNativeSlugs, accountNativeSlugs,
-            accountNativeSlugsBySelector, goOrdered, exactComboSlugs, accountSelectors,
+            accountNativeSlugsBySelector, goOrdered, listing: scoped,
+            exactComboSlugs, accountSelectors,
             suppressedBareNativeSlugs, disabledModels,
           }), 200, req, policy);
         }
@@ -1201,13 +1206,6 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             return disabledModels.has(id) ? [] : [{ id, metadataId }];
           })
         );
-        // What a scoped key may see, filtered by the predicate that refuses it on the data plane so
-        // the catalog and send path cannot disagree. A convenience, never the boundary: the refusal
-        // stays on the request path. Filtering happens where the resolved provider and model are in
-        // hand, since re-resolving a published id would re-run combo selection just to render a list.
-        const listScope = resolveAdmissionModelScope(config, admission);
-        const listAllows = (providerName: string, modelId: string): boolean =>
-          routeAllowedByScope(listScope, { providerName, modelId });
         // The projection is opt-in. Keep the default path free of Cursor install detection,
         // and resolve the bundle table once for the whole list rather than once per row.
         const effortRowsEnabled = config.cursorEffortRows === true;
@@ -1242,7 +1240,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         };
         const promoteAliasId = modelAliasIdPromoter(config);
         const routedRows = await Promise.all(uniqueCatalogModelsForRawPublicList(goOrdered)
-          .filter(m => listAllows(m.provider, m.id))
+          .filter(scoped.routed)
           .map(async m => {
           // Same rule as the anthropic branch: with the global fast switch on, a client
           // that has no Fast toggle is offered the fast identity directly. An operator
@@ -1299,10 +1297,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }));
         const data = [
           ...visibleNatives
-            .filter(id => listAllows(OPENAI_CODEX_PROVIDER_ID, id))
+            .filter(scoped.native)
             .flatMap(id => expandedNativeModelRow(id)),
           ...visibleAccountNatives
-            .filter(({ metadataId }) => listAllows(OPENAI_CODEX_PROVIDER_ID, metadataId))
+            .filter(({ metadataId }) => scoped.native(metadataId))
             .flatMap(({ id, metadataId }) => expandedNativeModelRow(id, metadataId)),
           ...routedRows.flat(),
         ];

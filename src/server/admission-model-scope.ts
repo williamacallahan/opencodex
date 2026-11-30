@@ -5,10 +5,10 @@ import type { DataPlaneAdmission } from "./auth-cors";
 import { isApiAuthRequired } from "./auth-cors";
 import type { OcxApiKeyEntry, OcxConfig } from "../types";
 import type { RouteResult } from "../router";
-import { resolveComboId } from "../combos/identifiers";
+import { COMBO_NAMESPACE, preservesPhysicalComboProvider, resolveComboId } from "../combos/identifiers";
 import { comboRowDisabled, modelRowHidden, nativeSelectorDisabled } from "../providers/model-row-visibility";
 import { getStaleCached } from "../codex/model-cache";
-import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
+import { isCanonicalOpenAiForwardProvider, OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers";
 import { markResponseNonReplayable } from "../lib/upstream-retry";
 
 /**
@@ -346,4 +346,61 @@ export function disabledModelResponse(error: DisabledModelError): Response {
   }), { status: 404, headers: { "Content-Type": "application/json" } });
   markResponseNonReplayable(response);
   return markProxyError(response);
+}
+
+/**
+ * A combo target's concrete route when this scope may reach it; dispatch and listing share this one
+ * test. Listing a combo means "at least one target is in the key's scope"; it does not model the
+ * fallback hop policy that decides whether a given turn can reach that target.
+ */
+export function scopedComboTargetRoute<Route extends ScopedRoute>(
+  scope: AdmissionModelScope | undefined,
+  target: { provider: string; model: string },
+  routeConcrete: (selector: string) => Route,
+): Route | undefined {
+  try {
+    const route = routeConcrete(`${target.provider}/${target.model}`);
+    return routeAllowedByScope(scope, route) ? route : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * What the admitted key may see in every model-list format: a row is listed exactly when its
+ * DECLARED provider and model id are in the key's scope, as the OpenAI list has always done. This is
+ * not a reachability check. It does not model blocked-model redirects, `claudeCode.modelMap`, alias
+ * decoding, Fast-row replacements or combo fallback hops; the data-plane refusal stays the only
+ * authority on whether a request is served. The one exception is a virtual combo, which has no
+ * provider of its own and is listed when at least one of its targets is in scope, through the same
+ * test dispatch uses. A native slug compares as its bare model id, without any account selector.
+ * The scope and the key's metered-combo consent are read here, once, so a key revoked while a list
+ * is being built cannot widen that list. An unscoped admission keeps every row.
+ */
+export function scopedModelListing(
+  config: OcxConfig,
+  admission: DataPlaneAdmission | undefined,
+  routeConcrete: (selector: string) => ScopedRoute,
+) {
+  const scope = resolveAdmissionModelScope(config, admission);
+  const consent = { apiKeys: config.apiKeys, hostname: config.hostname };
+  const allows = (providerName: string, modelId: string): boolean => routeAllowedByScope(scope, { providerName, modelId });
+  const native = (slug: string): boolean => allows(OPENAI_CODEX_PROVIDER_ID, slug.slice(slug.indexOf("/") + 1));
+  // Judged by its targets, never by its own name; a physical provider called `combo` is an
+  // ordinary provider (the router's own rule). One router call per target, at most.
+  const comboListed = (comboId: string): boolean => {
+    const combo = config.combos?.[comboId];
+    const metered = admissionMayUseMeteredComboTargets(consent, admission, combo);
+    return combo?.targets.some(target => (metered || !target.metered)
+      && scopedComboTargetRoute(scope, target, routeConcrete) !== undefined) ?? false;
+  };
+  const virtualCombos = !preservesPhysicalComboProvider(config);
+  const routed = (model: { provider: string; id: string }): boolean => !scope
+    || (model.provider === COMBO_NAMESPACE && virtualCombos ? comboListed(model.id) : allows(model.provider, model.id));
+  return {
+    native,
+    routed,
+    /** Desktop rows carry their typed destination, so a provider named `native` is never mistaken for OpenAI. */
+    desktopAdmit: scope
+      ? (destination: { native: boolean; provider: string; id: string }): boolean => destination.native ? native(destination.id) : routed(destination)
+      : undefined,
+  };
 }
