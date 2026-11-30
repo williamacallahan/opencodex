@@ -1,3 +1,4 @@
+import { isAnthropicInstanceId } from "../providers/anthropic-instance-id";
 import type { ClaudeRequestShape } from "./claude-request-shape";
 import type { ReuseClassification } from "./prompt-cache-reuse";
 
@@ -27,11 +28,6 @@ const CACHE_STEP_TOKENS = 128;
 const HELD_SHARE = 0.9;
 /** A prompt under this share of the previous one is a compaction: a new prefix, not a loss. */
 const REWRITTEN_SHARE = 0.5;
-/**
- * Providers that cache only up to the client's breakpoints and report what they wrote, so a turn
- * leaves its reads plus its writes cached. Every other provider caches the whole prompt by itself.
- */
-const EXPLICIT_CACHE_PROVIDERS: ReadonlySet<string> = new Set(["anthropic"]);
 /**
  * The ChatGPT backend, reached directly or through codex-lb, reports its cache writes in two
  * classes, `ttl_30m_tokens` and `ttl_12h_tokens`, and 53 of 57 measured turns still read 97% after
@@ -122,7 +118,9 @@ export class PromptCacheContinuity {
       this.#previous.delete(key);
       this.#previous.set(key, {
         provider: turn.provider, account: turn.account, promptTokens: turn.promptTokens,
-        warmTokens: EXPLICIT_CACHE_PROVIDERS.has(turn.provider) ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
+        // Both Anthropic pools cache only up to the client's breakpoints and report what they wrote,
+        // so a turn leaves its reads plus its writes cached. Every other provider caches the whole prompt.
+        warmTokens: isAnthropicInstanceId(turn.provider) ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
         startedAt: turn.startedAt, finishedAt: turn.finishedAt,
         ...(turn.shape ? { tools: turn.shape.tools, system: turn.shape.system, firstMessage: turn.shape.firstMessage } : {}),
       });
