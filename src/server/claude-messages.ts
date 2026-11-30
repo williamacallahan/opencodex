@@ -1455,9 +1455,12 @@ async function handleClaudeMessagesWithBudget(
   let preParsedBodyBytes: number;
   try {
     // Only the outbound upstream serialization remains once Messages hands the body in-memory.
-    if (nativeReasoningReplay) {
-      nativeReasoningReplay = fitNativeReasoningReplayToBudget(internalBody, nativeReasoningReplay, translatorBudget, 1);
-      internalBodyMutated = true;
+    if (nativeReasoningReplay && nativeReasoningReplay.size > 0) {
+      const fitted = fitNativeReasoningReplayToBudget(internalBody, nativeReasoningReplay, translatorBudget, 1);
+      if (fitted !== nativeReasoningReplay) {
+        nativeReasoningReplay = fitted;
+        internalBodyMutated = true;
+      }
     }
     preParsedBodyBytes = internalBodyMutated ? jsonUtf8Bytes(internalBody) : internalBodyBytes;
     internalReq = new Request("http://localhost/v1/responses", {

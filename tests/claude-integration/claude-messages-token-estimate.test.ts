@@ -134,3 +134,34 @@ test("estimateClaudeRequestTokens counts text-source documents as ordinary text"
   };
   expect(estimateClaudeRequestTokens(raw, "m")).toBe(Math.max(1, estimateTokens(JSON.stringify(raw.messages), "m")));
 });
+
+test("estimateClaudeRequestTokens preserves surrogate boundaries and nested tool_result attachments without mutating raw inputs", () => {
+  const pngData = countTokensPngBase64(800, 600);
+  const imageBlock = { type: "image", source: { type: "base64", media_type: "image/png", data: pngData } };
+  const docBlock = { type: "document", source: { type: "base64", media_type: "application/pdf", data: "Q".repeat(80_000) } };
+  const raw = {
+    system: "prefix\uD800",
+    messages: [{
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "t1", content: [imageBlock, docBlock, { type: "text", text: "𠀀" }] },
+      ],
+    }],
+  };
+  const sanitizedMessages = [{
+    role: "user",
+    content: [{
+      type: "tool_result",
+      tool_use_id: "t1",
+      content: [
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "" } },
+        { type: "document", source: { type: "base64", media_type: "application/pdf", data: "" } },
+        { type: "text", text: "𠀀" },
+      ],
+    }],
+  }];
+  const expected = estimateTokens([raw.system, JSON.stringify(sanitizedMessages)].join("\n"), "m") + Math.max(256, Math.ceil((800 * 600) / 750)) + Math.max(256, Math.ceil((80_000 * 3) / 4 / 512));
+  expect(estimateClaudeRequestTokens(raw, "m")).toBe(expected);
+  expect(imageBlock.source.data).toBe(pngData);
+  expect(docBlock.source.data).toHaveLength(80_000);
+});

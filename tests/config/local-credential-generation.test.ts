@@ -644,3 +644,48 @@ test("runtime OAuth store rotations persist auth.json and generation metadata wi
     expect(after?.generation).not.toBe(initial?.generation);
   });
 });
+
+test("concurrent in-process async credential publications serialize and stop/restart never leaves stale coverage", async () => {
+  await withLocalCredentialFixture(async f => {
+    const firstObserver = f.start();
+    const { saveCredential, getAccountSet } = await import("../../src/oauth/store");
+    const { withCredentialPublicationFenceAsync } = await import("../../src/local-credentials/publication-fence");
+    let activeCritical = 0;
+    let maxCritical = 0;
+
+    await Promise.all([
+      withCredentialPublicationFenceAsync(f.home, async () => {
+        activeCritical += 1;
+        maxCritical = Math.max(maxCritical, activeCritical);
+        await Bun.sleep(15);
+        await saveCredential("provider-a", { access: "a1", refresh: "r1", expires: Date.now() + 60_000, accountId: "acct-a" });
+        activeCritical -= 1;
+      }),
+      withCredentialPublicationFenceAsync(f.home, async () => {
+        activeCritical += 1;
+        maxCritical = Math.max(maxCritical, activeCritical);
+        await Bun.sleep(15);
+        await saveCredential("provider-b", { access: "b1", refresh: "r2", expires: Date.now() + 60_000, accountId: "acct-b" });
+        activeCritical -= 1;
+      }),
+    ]);
+
+    expect(maxCritical).toBe(1);
+    expect(getAccountSet("provider-a")?.activeAccountId).toBeDefined();
+    expect(getAccountSet("provider-b")?.activeAccountId).toBeDefined();
+
+    // Overlapping fs.watch reconcile + stop() + restart must keep the new observer owner and settled count.
+    f.put(join(f.codex, "auth.json"), { OPENAI_API_KEY: "fixture-concurrent-key" });
+    firstObserver.reconcile();
+    firstObserver.stop();
+    const secondObserver = f.start();
+    try {
+      const settled = await settleGeneration(f.inventory);
+      expect(settled).toBeDefined();
+      const attestation = await f.inventory.collectLocalCredentials();
+      expect(attestation?.count).toBeGreaterThanOrEqual(2);
+    } finally {
+      secondObserver.stop();
+    }
+  });
+});

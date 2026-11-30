@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -426,5 +426,29 @@ describe("Claude native reasoning replay through the Messages bridge", () => {
     expect(replayed(wires[0]!)).toEqual(["oldsol00"]);
     expect(wire).not.toContain(giant.slice(0, 64));
     expect(wire).toContain("Plan giant000.");
+  });
+
+  test("unmodified streamed Messages bridge turns do not re-run jsonUtf8Bytes for empty nativeReasoningReplay", async () => {
+    const jsonByteSize = await import("../../src/lib/json-byte-size");
+    const spy = spyOn(jsonByteSize, "jsonUtf8Bytes");
+    const sse = [
+      'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_stream"}}\n\n',
+      'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_stream","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n\n',
+    ].join("");
+    globalThis.fetch = (async () => new Response(sse, { headers: { "content-type": "text/event-stream" } })) as typeof fetch;
+    try {
+      const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: MODEL, max_tokens: 64, stream: true, messages: [{ role: "user", content: "Hi." }] }),
+      }), config(), { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      await response.text();
+      // Single body measurement on translation; Finding 2 previously forced a second walk when replay Map was empty.
+      expect(spy.mock.calls.length).toBe(1);
+    } finally {
+      spy.mockRestore();
+      globalThis.fetch = previousFetch;
+    }
   });
 });

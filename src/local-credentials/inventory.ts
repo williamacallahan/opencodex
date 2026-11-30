@@ -386,6 +386,7 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
   let retries = 0;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let asyncFlight: Promise<void> | null = null;
+  let pubFlight: Promise<void> | null = null;
   let asyncQueued = false;
   const scheduleRetry = () => {
     // A peer holding the config lock only delays this; the stale vector withholds attestation meanwhile.
@@ -401,23 +402,30 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
   const reconcileAsync = (fromPublication = false): Promise<void> => {
     if (failed || !owner) return Promise.resolve();
     if (fromPublication) {
-      return (async () => {
+      const run = (async () => {
+        if (asyncFlight) await asyncFlight.catch(() => undefined);
         if (failed || !owner) return;
         try {
-          await updateCredentialObservationAsync(home, owner, observe, { fromPublication: true });
+          await updateCredentialObservationAsync(home, owner, observe, { fromPublication: true, isActive: () => !failed });
           retries = 0;
           if (retry) { clearTimeout(retry); retry = undefined; }
         } catch { scheduleRetry(); }
       })();
+      pubFlight = run;
+      return run.finally(() => {
+        if (pubFlight === run) pubFlight = null;
+        if (asyncQueued && !asyncFlight && !failed && owner) void reconcileAsync(false);
+      });
     }
-    if (asyncFlight) { asyncQueued = true; return asyncFlight; }
+    if (asyncFlight || pubFlight) { asyncQueued = true; return (asyncFlight ?? pubFlight)!; }
     asyncFlight = (async () => {
       do {
         asyncQueued = false;
         if (failed || !owner) return;
         try {
-          await updateCredentialObservationAsync(home, owner, observe);
+          await updateCredentialObservationAsync(home, owner, observe, { isActive: () => !failed });
           retries = 0;
+          if (retry) { clearTimeout(retry); retry = undefined; }
         } catch { scheduleRetry(); return; }
       } while (asyncQueued && !failed && owner);
     })().finally(() => { asyncFlight = null; });

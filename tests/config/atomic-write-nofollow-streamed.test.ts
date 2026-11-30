@@ -1,14 +1,21 @@
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { dirname } from "node:path";
 import { createTempHome, type TempHome } from "../helpers/temp-home";
 
-// Install the fs wrapper before importing either publisher or rename helper.
+// Install the fs wrappers before importing either publisher or rename helper.
 const native = { ...fs };
+const nativePromises = { ...fsPromises };
 const descriptors = new Map<number, string>();
 let target = "";
 let failure: "temp" | "directory" | null = null;
 let events: string[] = [];
+function recordFsync(path: string) {
+  const stage = path.startsWith(target + ".ocx.") ? "temp" : path === dirname(target) ? "directory" : null;
+  if (stage) events.push("fsync:" + stage);
+  if (stage && failure === stage) throw new Error("fixture fsync failure");
+}
 mock.module("node:fs", () => ({
   ...native,
   openSync: (...args: Parameters<typeof fs.openSync>) => {
@@ -17,15 +24,29 @@ mock.module("node:fs", () => ({
   },
   closeSync: (descriptor: number) => { descriptors.delete(descriptor); native.closeSync(descriptor); },
   fsyncSync: (descriptor: number) => {
-    const path = descriptors.get(descriptor) ?? "";
-    const stage = path.startsWith(target + ".ocx.") ? "temp" : path === dirname(target) ? "directory" : null;
-    if (stage) events.push("fsync:" + stage);
-    if (stage && failure === stage) throw new Error("fixture fsync failure");
+    recordFsync(descriptors.get(descriptor) ?? "");
     native.fsyncSync(descriptor);
   },
   renameSync: (source: fs.PathLike, destination: fs.PathLike) => {
     if (String(destination) === target) events.push("rename");
     native.renameSync(source, destination);
+  },
+}));
+mock.module("node:fs/promises", () => ({
+  ...nativePromises,
+  open: async (...args: Parameters<typeof fsPromises.open>) => {
+    const handle = await nativePromises.open(...args);
+    const openedPath = String(args[0]);
+    const originalSync = handle.sync.bind(handle);
+    handle.sync = async () => {
+      recordFsync(openedPath);
+      return await originalSync();
+    };
+    return handle;
+  },
+  rename: async (source: fs.PathLike, destination: fs.PathLike) => {
+    if (String(destination) === target) events.push("rename");
+    await nativePromises.rename(source, destination);
   },
 }));
 const { atomicWriteFileNoFollowStreamed } = await import("../../src/config/atomic-write");

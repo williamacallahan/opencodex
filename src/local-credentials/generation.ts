@@ -42,6 +42,13 @@ function accountList(value: unknown): value is string[] {
     && value.every(k => typeof k === "string" && k.length > 0 && k.length <= 1024);
 }
 const observers = new Map<string, { sync: () => void; async: () => void | Promise<void> }>();
+const metadataRevision = new Map<string, number>();
+function bumpMetadataRevision(home: string): void {
+  metadataRevision.set(home, (metadataRevision.get(home) ?? 0) + 1);
+}
+class StaleCredentialMetadataError extends Error {
+  constructor() { super("Local credential metadata changed concurrently"); }
+}
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const uuid = /^[0-9a-f-]{36}$/;
 const pathFor = (home: string) => join(home, "local-credentials.json");
@@ -94,10 +101,23 @@ function loadForWrite(home: string): CredentialGeneration {
   throw new Error("Local credential coordination metadata is unreadable; explicit recovery required");
 }
 function save(home: string, state: CredentialGeneration): void {
+  bumpMetadataRevision(home);
   atomicWriteFileStreamed(pathFor(home), fd => writeFileSync(fd, JSON.stringify(state) + "\n"));
 }
-async function saveAsync(home: string, state: CredentialGeneration): Promise<void> {
-  await atomicWriteFileAsync(pathFor(home), JSON.stringify(state) + "\n", undefined, undefined, { durable: true });
+async function saveAsync(home: string, state: CredentialGeneration, isActive?: () => boolean): Promise<void> {
+  const capturedRev = metadataRevision.get(home) ?? 0;
+  const checkFresh = () => {
+    if ((metadataRevision.get(home) ?? 0) !== capturedRev || (isActive && !isActive())) {
+      throw new StaleCredentialMetadataError();
+    }
+  };
+  checkFresh();
+  await atomicWriteFileAsync(pathFor(home), JSON.stringify(state) + "\n", undefined, undefined, {
+    durable: true,
+    atomicSyncRename: true,
+    renameHooks: { validateBeforeRename: checkFresh },
+  });
+  bumpMetadataRevision(home);
 }
 function advance(state: CredentialGeneration): void {
   if (state.sequence >= Number.MAX_SAFE_INTEGER) { state.epoch = randomUUID(); state.sequence = 0; }
@@ -147,10 +167,17 @@ function begin(home: string, accounts: readonly string[], references: readonly s
   return prepared.ticket;
 }
 async function beginAsync(home: string, accounts: readonly string[], references: readonly string[]): Promise<Ticket | null> {
-  const prepared = prepareBeginTicket(home, accounts, references);
-  if (!prepared) return null;
-  await saveAsync(home, prepared.state);
-  return prepared.ticket;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const prepared = prepareBeginTicket(home, accounts, references);
+    if (!prepared) return null;
+    try {
+      await saveAsync(home, prepared.state);
+      return prepared.ticket;
+    } catch (error) {
+      if (!(error instanceof StaleCredentialMetadataError) || attempt === 7) throw error;
+    }
+  }
+  throw new Error("Credential begin exceeded concurrency retries");
 }
 
 function prepareFinishState(home: string, ticket: Ticket, removed: readonly string[]): CredentialGeneration | null {
@@ -176,8 +203,16 @@ function finish(home: string, ticket: Ticket | null, removed: readonly string[])
 async function finishAsync(home: string, ticket: Ticket | null, removed: readonly string[]): Promise<void> {
   if (ticket) {
     try {
-      const state = prepareFinishState(home, ticket, removed);
-      if (state) await saveAsync(home, state);
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const state = prepareFinishState(home, ticket, removed);
+        if (!state) break;
+        try {
+          await saveAsync(home, state);
+          break;
+        } catch (error) {
+          if (!(error instanceof StaleCredentialMetadataError) || attempt === 7) throw error;
+        }
+      }
     } catch { /* the pending ticket keeps the field omitted until a runtime restart clears it */ }
   }
   await observers.get(home)?.async();
@@ -288,14 +323,24 @@ export async function updateCredentialObservationAsync(
   home: string,
   owner: string,
   scan: ((accounts: readonly string[]) => string) | null,
-  options: { fromPublication?: boolean } = {},
+  options: { fromPublication?: boolean; isActive?: () => boolean } = {},
 ): Promise<void> {
   if (!options.fromPublication && isCredentialPublicationFenceHeld(home)) {
     throw Object.assign(new Error("Credential publication in flight"), { code: "SQLITE_BUSY" });
   }
   await withCredentialPublicationFenceAsync(home, async () => {
+    if (options.isActive && !options.isActive()) return;
     const state = prepareObservationState(home, owner, scan);
-    if (state) await saveAsync(home, state);
+    if (!state) return;
+    try {
+      await saveAsync(home, state, options.isActive);
+    } catch (error) {
+      if (error instanceof StaleCredentialMetadataError) {
+        if (options.isActive && !options.isActive()) return;
+        throw Object.assign(new Error("Credential observation raced synchronous write"), { code: "SQLITE_BUSY", cause: error });
+      }
+      throw error;
+    }
   }, 0);
 }
 

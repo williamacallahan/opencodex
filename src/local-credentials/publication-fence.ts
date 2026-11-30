@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Database } from "bun:sqlite";
 import { chmodSync } from "node:fs";
 import { join } from "node:path";
@@ -17,15 +18,26 @@ export const CREDENTIAL_FENCE_FILENAME = "local-credential-publication.sqlite";
 export const CREDENTIAL_FENCE_WRITER_WAIT_MS = 10_000;
 
 const held = new Map<string, { db: Database; holders: number }>();
+const activeHomes = new AsyncLocalStorage<Set<string>>();
+
+function runWithFenceHome<T>(home: string, fn: () => T): T {
+  const next = new Set(activeHomes.getStore());
+  next.add(home);
+  return activeHomes.run(next, fn);
+}
 
 export function isCredentialPublicationFenceHeld(home: string): boolean {
   return held.has(home);
 }
 
-function acquire(home: string, waitMs: number): () => void {
+function acquire(home: string, waitMs: number, allowUnownedSync: boolean): () => void {
   const current = held.get(home);
-  if (current) current.holders += 1;
-  else {
+  if (current) {
+    if (!activeHomes.getStore()?.has(home) && !allowUnownedSync) {
+      throw Object.assign(new Error("Credential publication fence busy in current process"), { code: "SQLITE_BUSY" });
+    }
+    current.holders += 1;
+  } else {
     assertNotRealHomeUnderTest(home);
     const path = join(home, CREDENTIAL_FENCE_FILENAME);
     recordOwnedConfigPath(home, path);
@@ -50,8 +62,8 @@ function acquire(home: string, waitMs: number): () => void {
 }
 
 export function withCredentialPublicationFence<T>(home: string, fn: () => T, waitMs = CREDENTIAL_FENCE_WRITER_WAIT_MS): T {
-  const release = acquire(home, waitMs);
-  try { return fn(); } finally { release(); }
+  const release = acquire(home, waitMs, true);
+  try { return runWithFenceHome(home, fn); } finally { release(); }
 }
 
 /**
@@ -64,7 +76,7 @@ export async function withCredentialPublicationFenceAsync<T>(home: string, fn: (
   let retryDelayMs = 25;
   let release: () => void;
   for (;;) {
-    try { release = acquire(home, 0); break; }
+    try { release = acquire(home, 0, false); break; }
     catch (error) {
       const remaining = deadline - performance.now();
       if (!String((error as { code?: unknown })?.code ?? "").startsWith("SQLITE_BUSY") || remaining <= 0) throw error;
@@ -75,7 +87,7 @@ export async function withCredentialPublicationFenceAsync<T>(home: string, fn: (
       retryDelayMs = Math.min(retryDelayMs * 2, 100);
     }
   }
-  try { return await fn(); } finally { release(); }
+  try { return await runWithFenceHome(home, fn); } finally { release(); }
 }
 
 export type FencedRead<T> = { kind: "read"; value: T } | { kind: "busy" } | { kind: "unavailable" };

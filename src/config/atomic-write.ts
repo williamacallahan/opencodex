@@ -29,6 +29,7 @@ import {
 import {
   renameAtomicFile,
   renameAtomicFileAsync,
+  type RenameValidationHooks,
 } from "../lib/windows-atomic-replace";
 import {
   catalogReadOnlyRepairFor,
@@ -575,7 +576,7 @@ export async function atomicWriteFileAsync(
   content: string,
   io?: AtomicWriteAsyncIO,
   testSeam?: AtomicWriteAsyncTestSeam,
-  options: { durable?: boolean; recordOwnership?: boolean } = {},
+  options: { durable?: boolean; recordOwnership?: boolean; atomicSyncRename?: boolean; renameHooks?: RenameValidationHooks } = {},
 ): Promise<void> {
   if (options.durable && (options.recordOwnership ?? true)) {
     recordOwnedConfigPath(getConfigDir(), path);
@@ -594,7 +595,10 @@ export async function atomicWriteFileAsync(
     },
     // The read-only catalog repair (#8358) is wired only into the sync writer; no async
     // caller writes the Codex catalog today. Route one through publishWithReadOnlyRepair too.
-    rename: renameAtomicFileAsync,
+    rename: (source, destination) =>
+      options.atomicSyncRename && process.platform !== "win32"
+        ? renameAtomicFile(source, destination, undefined, "config", options.renameHooks)
+        : renameAtomicFileAsync(source, destination, "config", options.renameHooks),
     truncate: target => truncateSync(target, 0),
     unlink: unlinkSync,
   };
