@@ -87,9 +87,11 @@ export function filterDesktopModelsByVisibility<T extends FamilyRow>(
   models: readonly T[],
   routes: readonly string[],
   visibility: DesktopModelVisibility | undefined,
+  /** Rows the caller's key may not list (by index) are dropped before the defaults are chosen. */
+  admitted?: (index: number) => boolean,
 ): T[] {
-  if (!visibility) return [...models];
-  const kept = models.filter((_, index) => desktopRouteVisible(visibility, routes[index] ?? ""));
+  if (!visibility && !admitted) return [...models];
+  const kept = models.filter((_, index) => (admitted?.(index) ?? true) && desktopRouteVisible(visibility, routes[index] ?? ""));
   if (kept.length === models.length) return kept;
   const families: string[] = [];
   for (const model of models) if (!families.includes(model.anthropicFamilyTier)) families.push(model.anthropicFamilyTier);
