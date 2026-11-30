@@ -220,6 +220,7 @@ export const vi: Record<TKey, string> = {
   "accountPool.autoSwitchUpdated": "Đã cập nhật ngưỡng sử dụng cho {email}",
   "accountPool.autoSwitchUpdateFailed": "Không thể lưu ngưỡng sử dụng cho {email}. Giá trị được xác nhận gần nhất đang được hiển thị.",
   "usage.incomplete": "Không thể đưa một số bản ghi sử dụng vào. Số lượng, ngày tháng và thứ hạng chỉ phản ánh các bản ghi có thể đọc được.",
+  "usage.retainedHistory": "Tổng số chỉ bao gồm sổ ghi hiện tại. Mức sử dụng cũ hơn có thể nằm trong kho lưu trữ. Các phân đoạn đã lưu trữ có thể bị xóa sau {days} ngày.",
   "models.pickerOrder.usageIncomplete": "Không thể lưu thứ tự dùng nhiều nhất vì lịch sử sử dụng không đầy đủ. Hãy chọn thứ tự khác hoặc sửa lịch sử trước.",
   "api.attribution.noRecordedUse": "Không có lượt sử dụng trong các bản ghi có thể đọc được",
   "audio.dictation": "Đọc chính tả",

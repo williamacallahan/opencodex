@@ -511,6 +511,12 @@ an earlier file prefix from 7-day, 30-day, or all-history totals. `managementUsa
 accepted for compatibility with bounded legacy readers, but changing it no longer expands or reduces
 the history summarized by this endpoint.
 
+Once a ledger trim has moved older rows into the usage archive, every `GET /api/usage` answer
+(fresh, cached, dated, and filtered) also carries `retainedHistory: { "archiveRetentionDays": 31 }`.
+It means the totals cover the live ledger only, older usage may be in the archive, and archived
+segments are eligible for deletion after that many days. The field is omitted until a trim has
+happened, and it is independent of `historyTruncated`, `entriesTruncated`, and `usageIncomplete`.
+
 Cold ledger scans yield between records so health checks and other local requests can continue
 while a large usage report is calculated. A single record is processed atomically.
 

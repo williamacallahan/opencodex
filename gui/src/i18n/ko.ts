@@ -212,6 +212,7 @@ export const ko: Record<TKey, string> = {
   "tray.cached": "캐시 {percent}",
 
   "usage.incomplete": "일부 사용량 기록을 집계하지 못했습니다. 횟수, 날짜, 순위는 읽을 수 있는 기록만 반영합니다.",
+  "usage.retainedHistory": "합계는 현재 원장만 포함합니다. 오래된 사용량은 아카이브에 있을 수 있습니다. 아카이브된 세그먼트는 {days}일 후 삭제될 수 있습니다.",
   "models.pickerOrder.usageIncomplete": "사용량 이력이 불완전해 많이 사용한 순서를 저장할 수 없습니다. 다른 순서를 선택하거나 이력을 복구하세요.",
   "api.attribution.noRecordedUse": "읽을 수 있는 기록에 사용 내역 없음",
   "audio.dictation": "받아쓰기",

@@ -212,6 +212,7 @@ export const zh: Record<TKey, string> = {
   "tray.cached": "缓存 {percent}",
 
   "usage.incomplete": "部分用量记录无法计入。次数、日期和排名仅反映可读取的记录。",
+  "usage.retainedHistory": "合计仅涵盖当前账本。较早的用量可能在归档中。归档分段在 {days} 天后可被删除。",
   "models.pickerOrder.usageIncomplete": "用量历史不完整，无法保存最常用排序。请选择其他排序或先修复历史记录。",
   "api.attribution.noRecordedUse": "可读取的记录中没有使用记录",
   "audio.dictation": "听写",

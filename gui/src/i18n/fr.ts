@@ -212,6 +212,7 @@ export const fr: Record<TKey, string> = {
   "tray.cached": "{percent} en cache",
 
   "usage.incomplete": "Certains enregistrements d’utilisation n’ont pas pu être inclus. Les totaux, dates et classements reposent uniquement sur les enregistrements lisibles.",
+  "usage.retainedHistory": "Les totaux ne couvrent que le journal actif. L’utilisation plus ancienne peut se trouver dans l’archive. Les segments archivés peuvent être supprimés après {days} jours.",
   "models.pickerOrder.usageIncomplete": "Impossible d’enregistrer l’ordre par utilisation : l’historique est incomplet. Choisissez un autre ordre ou réparez d’abord l’historique.",
   "api.attribution.noRecordedUse": "Aucune utilisation dans les enregistrements lisibles",
   "audio.dictation": "Dictée",

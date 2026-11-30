@@ -282,6 +282,7 @@ export const pt: Record<TKey, string> = {
   "tray.cost": "Custo · est.",
   "tray.cached": "{percent} em cache",
   "usage.incomplete": "Alguns registros de uso não puderam ser incluídos. Contagens, datas e rankings refletem apenas os registros legíveis.",
+  "usage.retainedHistory": "Os totais cobrem apenas o registro ativo. O uso mais antigo pode estar no arquivo. Os segmentos arquivados podem ser excluídos após {days} dias.",
   "models.pickerOrder.usageIncomplete": "Não é possível salvar a ordem por mais usados porque o histórico de uso está incompleto. Escolha outra ordem ou repare o histórico primeiro.",
   "api.attribution.noRecordedUse": "Sem uso nos registros legíveis",
   "audio.dictation": "Ditado",
