@@ -52,7 +52,7 @@ import {
 } from "./ledger-append-io";
 import { HeldLedgerJournal, type JournalSliceResult } from "./ledger-append-journal";
 import { HELD_BYTE_LIMIT, HELD_ROW_LIMIT, isJournalNameFailure } from "./ledger-append-journal-file";
-import { takeReplayGrant } from "./ledger-replay-grant";
+import { takeReplayGrant, type ProvedLive } from "./ledger-replay-grant";
 
 export type { LedgerFileIdentity, LedgerSuccessorHandle } from "./ledger-append-io";
 export type LedgerAppendFence = Readonly<{ ownerGeneration: number; epoch: number }>;
@@ -91,7 +91,7 @@ interface Coordinator {
   /** Index of the batch row whose failed write was counted: neither a retry nor a confirmed loss counts it again. */
   countedRow: number;
   /** The file the resolution proved live: the first open must find exactly it. */
-  expectedLive: { ino: string; birthNs: string } | null;
+  expectedLive: ProvedLive;
 }
 
 let coordinator: Coordinator | null = null;
@@ -135,11 +135,12 @@ export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void
   const path = spendLedgerStoragePath(token);
   const home = { path: dirname(path), identity: spendLedgerStorageHomeIdentity(token) };
   let journal: HeldLedgerJournal | null = null;
-  let proved: { ino: string; birthNs: string } | null = null;
+  let proved: ProvedLive = null;
   if (binding) {
     const granted = takeReplayGrant(binding, currentSpendLedgerOwnerGeneration());
     if (!granted) throw ledgerError("EJOURNAL_NOT_REPLAYED");
     proved = granted.live;
+    if (proved === "absent" && existsSync(path)) throw ledgerError("EJOURNAL_UNPROVEN");
     const generation = currentSpendLedgerOwnerGeneration();
     journal = new HeldLedgerJournal(home, path, binding.storeId, {
       leaseHeld: () => spendLedgerOwnerSnapshot().ownership === "held" && currentSpendLedgerOwnerGeneration() === generation,
@@ -153,7 +154,7 @@ export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void
     home,
     ownerGeneration: currentSpendLedgerOwnerGeneration(),
     configHome: getConfigDir(),
-    mayCreate: proved === null && !existsSync(path),
+    mayCreate: proved === "absent" || (proved === null && !existsSync(path)),
     handle: null,
     resumedUnproven: false,
     epoch: 0,
@@ -358,7 +359,7 @@ function scheduleDrain(active: Coordinator): void {
   if (active.draining || idle(active)) return;
   active.draining = true;
   const epoch = active.epoch;
-  setImmediate(() => { if (active.journal) void drainJournaled(active, epoch); else drainSlice(active, epoch); });
+  setImmediate(() => (active.journal ? drainJournaled(active, epoch) : drainSlice(active, epoch)));
 }
 
 function drainSlice(active: Coordinator, epoch: number): void {
@@ -389,23 +390,17 @@ function drainSlice(active: Coordinator, epoch: number): void {
  * each landed row takes its held entry. `draining` stays set until the slice ends, so a callback
  * that appends joins the journal instead of scheduling a second drain.
  */
-async function drainJournaled(active: Coordinator, epoch: number): Promise<void> {
+function drainJournaled(active: Coordinator, epoch: number): void {
   const current = (): boolean => coordinator === active && active.state === "open" && active.epoch === epoch;
   if (!current()) return;
   let result: JournalSliceResult;
   try {
-    const { handle, journal } = active;
-    if (!handle || !journal) throw ledgerError("EBADF");
-    // After every await the fence is asked again, with the lease, the home and the descriptor: a changed epoch ends the drain.
-    const guard = (): boolean => {
-      if (!current()) return false;
-      if (!leaseHeld(active)) throw ledgerError("SPEND_LEDGER_OWNER_NOT_HELD");
-      if (getConfigDir() !== active.configHome) throw ledgerError("ELEDGER_HOME");
-      reverifyLedger(handle, active.path, active.home);
-      return true;
-    };
+    if (!leaseHeld(active)) throw ledgerError("SPEND_LEDGER_OWNER_NOT_HELD");
+    if (getConfigDir() !== active.configHome) throw ledgerError("ELEDGER_HOME");
+    const handle = active.handle;
+    if (!handle || !active.journal) throw ledgerError("EBADF");
     try {
-      guard();
+      reverifyLedger(handle, active.path, active.home);
     } catch (error) {
       if (!active.resumedUnproven) throw error;
       active.draining = false;
@@ -415,14 +410,10 @@ async function drainJournaled(active: Coordinator, epoch: number): Promise<void>
     active.resumedUnproven = false;
     active.mayCreate = false;
     repairLedgerPermissions(handle, Date.now());
-    const prepared = await journal.prepareDrain(handle, guard);
-    if (prepared === "stale" || !guard()) return;
-    result = prepared === "done" ? "done" : journal.drainSlice(handle, { rows: DRAIN_SLICE_ROWS, bytes: DRAIN_SLICE_BYTES }, (index, endOffset) => landedFromJournal(active, index, endOffset, current));
+    result = active.journal.drainSlice(handle, { rows: DRAIN_SLICE_ROWS, bytes: DRAIN_SLICE_BYTES }, (index, endOffset) => landedFromJournal(active, index, endOffset, current));
   } catch (error) {
-    if (current()) {
-      active.draining = false;
-      applicationFailed(active, error);
-    }
+    active.draining = false;
+    if (current()) applicationFailed(active, error);
     return;
   }
   if (result === "applied") {

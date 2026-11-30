@@ -7,15 +7,17 @@
  */
 import type { FileIdentity } from "./archive-binding";
 
-interface Grant { readonly binding: object; readonly ownerGeneration: number; readonly live: FileIdentity | null }
+/** The live file a resolution proved: its identity, `absent` when the path named nothing, or null when the issuer proved neither. */
+export type ProvedLive = FileIdentity | "absent" | null;
+interface Grant { readonly binding: object; readonly ownerGeneration: number; readonly live: ProvedLive }
 let grant: Grant | null = null;
 
-export function issueReplayGrant(binding: object, ownerGeneration: number, live: FileIdentity | null): void {
+export function issueReplayGrant(binding: object, ownerGeneration: number, live: ProvedLive): void {
   grant = { binding, ownerGeneration, live };
 }
 
 /** The live identity the first open must find (null when none was proved), or undefined without a grant for this binding and generation. */
-export function takeReplayGrant(binding: object, ownerGeneration: number): { readonly live: FileIdentity | null } | undefined {
+export function takeReplayGrant(binding: object, ownerGeneration: number): { readonly live: ProvedLive } | undefined {
   const taken = grant?.binding === binding && grant.ownerGeneration === ownerGeneration ? grant : undefined;
   if (taken) grant = null;
   return taken && { live: taken.live };

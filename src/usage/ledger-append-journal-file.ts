@@ -6,8 +6,7 @@
  * JSON object, so no byte that is not a row can be copied into the ledger. The bytes appended are
  * the original ones, never a re-encoding.
  */
-import { constants, type BigIntStats, fstatSync, lstatSync, openSync, read as readCallback, readSync } from "node:fs";
-import { promisify } from "node:util";
+import { constants, type BigIntStats, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import {
   closeLedgerFd, ledgerError, ledgerErrorCode, verifyFile, verifyHome, writeAll,
   type LedgerFileIdentity, type LedgerHome,
@@ -27,9 +26,6 @@ const READ_FLAGS = constants.O_RDONLY | NOFOLLOW | (constants.O_NONBLOCK ?? 0);
 export const APPEND_FLAGS = constants.O_WRONLY | constants.O_APPEND | NOFOLLOW;
 export const CREATE_EXCLUSIVE_FLAGS = APPEND_FLAGS | constants.O_CREAT | constants.O_EXCL;
 const COMPARE_CHUNK_BYTES = 1024 * 1024;
-/** One awaited read of the serving thread: small enough that the turn between two of them stays short. */
-const ASYNC_CHUNK_BYTES = 256 * 1024;
-const readAt = promisify(readCallback) as (fd: number, buffer: Buffer, offset: number, length: number, position: number) => Promise<{ bytesRead: number }>;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
 
 /** A journal file's identity: the inode alone is reused, so the birth time is part of it. */
@@ -120,27 +116,6 @@ export function readJournalFile(path: string, home: LedgerHome): JournalFile | n
   }
 }
 
-/**
- * `readJournalFile` for the serving thread: positional reads of at most 256 KiB, each awaited, with `stillCurrent`
- * asked after every one. `"stale"` means the caller's state changed meanwhile and nothing may be done with the bytes.
- */
-export async function readJournalFileAsync(path: string, home: LedgerHome, stillCurrent: () => boolean): Promise<JournalFile | null | "stale"> {
-  const opened = openJournalForRead(path, home);
-  if (!opened) return null;
-  try {
-    const bytes = Buffer.alloc(opened.size);
-    for (let done = 0; done < opened.size;) {
-      const { bytesRead } = await readAt(opened.fd, bytes, done, Math.min(ASYNC_CHUNK_BYTES, opened.size - done), done);
-      if (bytesRead <= 0) throw ledgerError("EIO");
-      done += bytesRead;
-      if (!stillCurrent()) return "stale";
-    }
-    return { bytes, identity: opened.identity };
-  } finally {
-    closeLedgerFd(opened.fd);
-  }
-}
-
 function parseAnchor(text: string): Anchor {
   const match = /^(\d+) (\d+) (\d+)$/.exec(text);
   if (!match) throw ledgerError("EJOURNAL_FORMAT");
@@ -200,19 +175,6 @@ export function sameBytesAt(fd: number, position: number, expected: Buffer): boo
     const want = Math.min(chunk.length, expected.length - done);
     if (readSync(fd, chunk, 0, want, position + done) !== want) return false;
     if (!chunk.subarray(0, want).equals(expected.subarray(done, done + want))) return false;
-    done += want;
-  }
-  return true;
-}
-
-/** `sameBytesAt` for the serving thread: bounded awaited reads, `stillCurrent` asked after each; `"stale"` ends it with no verdict. */
-export async function sameBytesAtAsync(fd: number, position: number, expected: Buffer, stillCurrent: () => boolean): Promise<boolean | "stale"> {
-  const chunk = Buffer.alloc(Math.min(expected.length, ASYNC_CHUNK_BYTES));
-  for (let done = 0; done < expected.length;) {
-    const want = Math.min(chunk.length, expected.length - done);
-    const { bytesRead } = await readAt(fd, chunk, 0, want, position + done);
-    if (!stillCurrent()) return "stale";
-    if (bytesRead !== want || !chunk.subarray(0, want).equals(expected.subarray(done, done + want))) return false;
     done += want;
   }
   return true;

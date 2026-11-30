@@ -12,6 +12,7 @@
 import type { CatalogTotalsOutcome } from "./ledger-retention-catalog-totals";
 import type { ArchiveExpiryOutcome } from "./ledger-retention-expiry";
 import type { LedgerStartupOutcome } from "./ledger-retention-startup";
+import { clearReplayGrant } from "./ledger-replay-grant";
 import type * as Run from "./ledger-retention-run";
 import { currentUsageLogRevision } from "./log";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "./retention-contract";
@@ -83,6 +84,8 @@ export function runLedgerTrimResolution(input: { home: string }, test?: Run.Ledg
  * only when `allowBind`, and otherwise left untouched (`unbound`). A `bound` outcome carries the grant for `activateFencedLedgerAppends(outcome.binding)`.
  */
 export function runLedgerStartup(input: { home: string; allowBind: boolean }, test?: Run.LedgerTrimTestOptions): Promise<LedgerStartupOutcome> {
+  // Before anything can return early (a cancellation, a busy admission): an earlier startup's unspent grant is withdrawn by this one.
+  clearReplayGrant();
   return invoke<LedgerStartupOutcome>({ kind: "refused", reason: "cancelled" }, loaded => loaded.runLedgerStartup(input, test));
 }
 
@@ -111,6 +114,7 @@ export async function settleLedgerTrim(): Promise<void> {
  * returns `cancelled`, and a running one stops at its next check.
  */
 export function cancelLedgerTrim(): void {
+  clearReplayGrant();
   for (const invocation of invocations) invocation.cancelled = true;
   run?.cancelLedgerTrim();
 }

@@ -11,7 +11,9 @@ import { replayHeldLedgerAppends } from "../../src/usage/ledger-append-replay";
 import { ledgerOperationRunning } from "../../src/usage/ledger-replay-grant";
 import { cancelLedgerTrim, runLedgerStartup } from "../../src/usage/ledger-retention";
 import { readRecentUsageEntriesWithOffsets } from "../../src/usage/log";
-import { TrimHome, row, testWorker } from "../helpers/trim-home";
+import { setArchiveStorageProbeForTests } from "../../src/usage/archive-binding";
+import { bindArchiveStore } from "../../src/usage/archive-catalog";
+import { ARCHIVE_MOUNT, HOME_MOUNT, TrimHome, row, testWorker } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 const start = (allowBind: boolean) => runLedgerStartup({ home: fixture.home, allowBind }, { spawn: testWorker });
@@ -214,6 +216,68 @@ describe("the directory at the leased path", () => {
   });
 });
 
+describe("a bind whose home directory is swapped while storage is qualified", () => {
+  test("publishes no marker into the directory now at the path", () => {
+    const moved = `${fixture.home}.moved`;
+    const stat = statSync(fixture.home, { bigint: true });
+    const authority = { home: fixture.home, generation: 1, held: () => true, homeIdentity: { dev: stat.dev, ino: stat.ino } };
+    let swapped = false;
+    // Qualification asks which mount a directory is on: the swap happens inside it, after the first check and before the marker.
+    setArchiveStorageProbeForTests({
+      platform: "linux",
+      mountOf: path => {
+        if (!swapped) {
+          swapped = true;
+          renameSync(fixture.home, moved);
+          mkdirSync(fixture.archiveDir, { recursive: true });
+        }
+        return path === fixture.archiveDir ? ARCHIVE_MOUNT : HOME_MOUNT;
+      },
+    });
+    try {
+      expect(bindArchiveStore(fixture.home, authority)).toMatchObject({ state: "refused", reason: "not-owner" });
+      expect(readdirSync(fixture.home)).toEqual(["usage-archive"]);
+    } finally {
+      rmSync(fixture.home, { recursive: true });
+      renameSync(moved, fixture.home);
+    }
+  });
+});
+
+describe("a ledger the worker proved absent", () => {
+  test("a file placed at its path before activation is refused and left alone", async () => {
+    const outcome = await start(true);
+    if (outcome.kind !== "bound") throw new Error("the startup should bind");
+    expect(outcome.resolution).toMatchObject({ kind: "nothing-pending", live: null });
+    writeFileSync(fixture.ledger, "someone else\n");
+
+    expect(() => activateFencedLedgerAppends(outcome.binding)).toThrow(expect.objectContaining({ code: "EJOURNAL_UNPROVEN" }));
+
+    expect(ledgerBytes().toString()).toBe("someone else\n");
+  });
+
+  test("a file placed there after activation is not opened: the first row is refused and counted", async () => {
+    const outcome = await start(true);
+    if (outcome.kind !== "bound") throw new Error("the startup should bind");
+    activateFencedLedgerAppends(outcome.binding);
+    writeFileSync(fixture.ledger, "someone else\n");
+
+    expect(() => appendFencedLedgerRow(row("first", 5), () => {})).toThrow(expect.objectContaining({ code: "EEXIST" }));
+
+    expect(ledgerBytes().toString()).toBe("someone else\n");
+  });
+
+  test("the ledger is created by the first row when the path is still free", async () => {
+    const outcome = await start(true);
+    if (outcome.kind !== "bound") throw new Error("the startup should bind");
+    activateFencedLedgerAppends(outcome.binding);
+
+    appendFencedLedgerRow(row("first", 5), () => {});
+
+    expect(ledgerBytes().toString()).toBe(row("first", 5));
+  });
+});
+
 describe("the grant that lets a started home activate its appender", () => {
   const notReplayed = expect.objectContaining({ code: "EJOURNAL_NOT_REPLAYED" });
   const planted = (storeId: string, text: string): void => {
@@ -246,6 +310,18 @@ describe("the grant that lets a started home activate its appender", () => {
 
     expect(() => activateFencedLedgerAppends(first.binding)).toThrow(notReplayed);
     activateFencedLedgerAppends(second.binding);
+  });
+
+  test("a second startup cancelled at once still withdraws the first one's unspent grant", async () => {
+    writeFileSync(fixture.ledger, LEDGER);
+    const first = await start(true);
+    if (first.kind !== "bound") throw new Error("the first startup should bind");
+
+    const second = start(false);
+    cancelLedgerTrim();
+
+    expect(await second).toEqual({ kind: "refused", reason: "cancelled" });
+    expect(() => activateFencedLedgerAppends(first.binding)).toThrow(notReplayed);
   });
 
   test("a later startup that is refused leaves no grant from an earlier one", async () => {

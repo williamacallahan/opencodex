@@ -98,9 +98,9 @@ export function verifyFile(fd: number, path: string): LedgerFileIdentity & Reado
  */
 export function openLedgerSuccessor(
   path: string,
-  options: { create?: boolean; onOpened?: () => void } = {},
+  options: { create?: boolean; exclusive?: boolean; onOpened?: () => void } = {},
 ): LedgerSuccessorHandle {
-  const flags = constants.O_RDWR | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0) | (options.create ? constants.O_CREAT : 0);
+  const flags = constants.O_RDWR | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0) | (options.create ? constants.O_CREAT | (options.exclusive ? constants.O_EXCL : 0) : 0);
   const fd = openSync(path, flags, 0o600);
   try {
     options.onOpened?.();
@@ -115,14 +115,15 @@ export function openLedgerSuccessor(
 }
 
 /** The coordinator's own open: the leased directory is checked on both sides of it. */
-export function openVerifiedLedger(path: string, home: LedgerHome, create: boolean, onOpened: () => void, proved?: { ino: string; birthNs: string } | null): LedgerHandle {
+export function openVerifiedLedger(path: string, home: LedgerHome, create: boolean, onOpened: () => void, proved?: { ino: string; birthNs: string } | "absent" | null): LedgerHandle {
   verifyHome(home);
-  const opened = openLedgerSuccessor(path, { create, onOpened });
+  // A ledger proved absent may only be created, never opened: a file at the name since is not the one proved.
+  const opened = openLedgerSuccessor(path, { create, exclusive: proved === "absent", onOpened });
   try {
     verifyHome(home);
     // A resolution proved which file the path names; a different one now is refused before any byte goes to it.
     const stat = fstatSync(opened.fd, { bigint: true });
-    if (proved && (stat.ino.toString() !== proved.ino || stat.birthtimeNs.toString() !== proved.birthNs)) throw ledgerError("ELEDGER_IDENTITY");
+    if (proved && proved !== "absent" && (stat.ino.toString() !== proved.ino || stat.birthtimeNs.toString() !== proved.birthNs)) throw ledgerError("ELEDGER_IDENTITY");
   } catch (error) {
     closeLedgerFd(opened.fd);
     throw error;

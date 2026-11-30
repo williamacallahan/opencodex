@@ -391,7 +391,7 @@ export function runLedgerStartup(input: { home: string; allowBind: boolean }, te
       || marker.state !== "bound" || marker.storeId !== binding.storeId) return { kind: "refused", reason: "replay-unavailable" };
     try { assertSpendLedgerOwnerHeld(proved.home); } catch { return { kind: "refused", reason: "lease-not-held" }; }
     const live = resolution.kind === "finished" ? resolution.publication.live : resolution.live;
-    issueReplayGrant(binding, proved.generation, live);
+    issueReplayGrant(binding, proved.generation, live ?? "absent");
     const publication = resolution.kind === "finished" ? resolution.publication
       : resolution.live && resolution.epoch > 0 ? { epoch: resolution.epoch, live: resolution.live, trimmedPrefixBytes: resolution.trimmedPrefixBytes } : undefined;
     if (publication) publishLedgerCutover({ home: proved.home, configuredHome: input.home, publication });

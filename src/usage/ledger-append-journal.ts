@@ -35,7 +35,7 @@ import {
 } from "./ledger-append-io";
 import {
   APPEND_FLAGS, CREATE_EXCLUSIVE_FLAGS, HELD_BYTE_LIMIT, HELD_ROW_LIMIT, JOURNAL_HEADER, STORE_ID, journalNameError, journalNameState, observeJournalName, parseJournal, writeBlockedMarker,
-  readJournalFile, readJournalFileAsync, sameBytesAt, sameBytesAtAsync, sameJournalIdentity, verifyPrivateFile,
+  readJournalFile, sameBytesAt, sameJournalIdentity, verifyPrivateFile,
   type Anchor, type JournalFile, type JournalIdentity,
 } from "./ledger-append-journal-file";
 
@@ -199,7 +199,11 @@ export class HeldLedgerJournal {
 
   private requireName(path: string, expected: JournalIdentity, which: "intake" | "batch"): void {
     const state = observeJournalName(path, expected);
-    if (state === "missing" || state === "replaced") this.confirmLoss(which, state);
+    if (state === "missing" || state === "replaced") {
+      // ENOENT beside a leased directory that is gone or another one describes the parent, not the journal.
+      try { verifyHome(this.home); } catch { throw journalNameError("ELEDGER_IDENTITY", "unverified"); }
+      this.confirmLoss(which, state);
+    }
     if (state === "unverified") throw journalNameError("ELEDGER_IDENTITY", "unverified");
   }
 
@@ -233,42 +237,6 @@ export class HeldLedgerJournal {
     if (this.intakeFd !== null) closeLedgerFd(this.intakeFd);
     this.intakeFd = null;
     this.batch = null;
-  }
-
-  /**
-   * The reads of a drain, on the serving thread: load the batch (sealing the intake when there is none), anchor it and compare
-   * the bytes already at the anchor with its prefix, all by awaited bounded positional reads. `guard` is asked after each await,
-   * and again before any write, rename or unlink here; it returns false when the caller's fence moved on (`"stale"`: nothing
-   * was applied) and throws when the ledger or the lease no longer verifies. Afterwards `drainSlice` finds the batch verified
-   * and does no read.
-   */
-  async prepareDrain(handle: LedgerHandle, guard: () => boolean): Promise<"ready" | "done" | "stale"> {
-    try {
-      if (this.lostCode !== null) throw journalNameError(this.lostCode, "lost");
-      verifyHome(this.home);
-      while (!this.batch) {
-        const loaded = await this.loadAsync(guard);
-        if (loaded === "stale") return "stale";
-        if (loaded === "none") return "done";
-      }
-      const { batch } = this;
-      if (batch.verified) return "ready";
-      this.checkBatchName(batch);
-      const { anchor, present } = this.anchored(handle, batch);
-      const still = (): boolean => {
-        if (!guard()) return false;
-        this.checkBatchName(batch);
-        return true;
-      };
-      const same = await sameBytesAtAsync(handle.fd, anchor.eof, batch.rows.subarray(0, present), still);
-      if (same === "stale") return "stale";
-      if (!same) throw ledgerError("EJOURNAL_ANCHOR");
-      this.markVerified(batch, present);
-      return "ready";
-    } catch (error) {
-      this.batch = null;
-      throw error;
-    }
   }
 
   /**
@@ -365,48 +333,6 @@ export class HeldLedgerJournal {
       file = this.seal(intake);
     }
     return this.adopt(file);
-  }
-
-  /** `load` with awaited reads; the guard and the names are asked again after each, before anything changes. */
-  private async loadAsync(guard: () => boolean): Promise<LoadResult | "stale"> {
-    this.applyingPresent = true;
-    this.requireExpectedName();
-    // Before the first await: arrivals meanwhile open a new `.pending`, so nothing is appended to the file being read.
-    if (!this.expectedApplying) this.sealOwnIntake();
-    const read = await readJournalFileAsync(this.applyingPath, this.home, guard);
-    if (read === "stale" || !guard()) return "stale";
-    let file = this.checkApplyingRead(read);
-    if (file === null) {
-      if (this.intakeFd !== null) this.verifyIntake(this.intakeFd);
-      const intake = await readJournalFileAsync(this.pendingPath, this.home, guard);
-      if (intake === "stale" || !guard()) return "stale";
-      if (intake === null) {
-        this.applyingPresent = false;
-        return "none";
-      }
-      if (this.intakeFd !== null) this.verifyIntake(this.intakeFd);
-      file = this.seal(intake);
-    }
-    return this.adopt(file);
-  }
-
-  private sealOwnIntake(): void {
-    if (this.intakeFd === null || !this.intakeIdentity) return;
-    this.verifyIntake(this.intakeFd);
-    if (journalNameState(this.applyingPath) !== "absent") throw journalNameError("ELEDGER_IDENTITY", "unverified");
-    const identity = this.intakeIdentity;
-    renameSync(this.pendingPath, this.applyingPath);
-    closeLedgerFd(this.intakeFd);
-    this.intakeFd = null;
-    this.intakeIdentity = null;
-    this.intakeValid = 0;
-    this.intakeDirty = false;
-    this.expectedApplying = identity;
-    this.batchRows = this.intakeRows;
-    this.batchLanded = 0;
-    this.landedIdentity = null;
-    this.intakeRows = 0;
-    checkpoint?.("sealed");
   }
 
   /** Validated as an intake (no anchor), then renamed to `.applying`; the name must still be the file that was read. */

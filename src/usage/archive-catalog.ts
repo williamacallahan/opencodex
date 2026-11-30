@@ -305,11 +305,12 @@ function advance(home: string, lease: UsageOwnerTicket | LeaseAuthority, stopAft
       format: 1, state: "creating", storeId: newStoreId(), schemaVersion: ARCHIVE_SCHEMA_VERSION,
       identities: { ...identities, store: null, catalog: null, live: live ? identityOf(live) : null },
     };
+    assertLease(lease, layout);
     publishMarkerExclusive(layout.home, marker);
     completed = 1;
   } else if (binding.state === "creating" && examined.marker) {
     marker = examined.marker;
-    if (strayMarkerTemp) unlinkSync(strayMarkerTemp);
+    if (strayMarkerTemp) { assertLease(lease, layout); unlinkSync(strayMarkerTemp); }
     repeatSyncs(layout, marker);
     completed = { "create-store": 1, "create-catalog": 3, "initialize-catalog": 5, "mark-bound": 6 }[binding.next];
   } else {

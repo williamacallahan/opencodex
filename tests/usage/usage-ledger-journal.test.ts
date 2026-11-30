@@ -417,35 +417,7 @@ describe("a journal name that is lost is told from one that cannot be verified",
   });
 });
 
-describe("a drain suspended in an awaited journal read", () => {
-  test("writes nothing from the stale read once the appender is gone, and a later replay lands each held row exactly once, in order", async () => {
-    writeFileSync(fixture.ledger, SEED);
-    const binding = fixture.bound();
-    replayHeldLedgerAppends(binding, NOTHING_PENDING);
-    activateFencedLedgerAppends(binding);
-    const rows = distinct("s1", "s2", "s3");
-    const { fence } = freezeLedgerAppends();
-    rows.forEach(text => appendFencedLedgerRow(text, () => {}));
-    const sealed = `usage-replay-${binding.storeId}.applying`;
-
-    // The drain scheduled by the resume starts its first read in one turn; the shutdown runs in the next, before that read returns.
-    resumeLedgerAppends(fence, openLedgerSuccessor(fixture.ledger));
-    setImmediate(() => { deactivateFencedLedgerAppends(); });
-    await new Promise(resolve => setTimeout(resolve, 150));
-
-    // The intake was sealed in the drain's first turn; the stale read then wrote no anchor and no row.
-    expectLedger(SEED);
-    expect(journalFiles()).toEqual([sealed]);
-    expect(readFileSync(join(fixture.home, sealed), "utf8")).not.toContain("\nT ");
-
-    const stat = statSync(fixture.ledger, { bigint: true });
-    replayHeldLedgerAppends(binding, { ...NOTHING_PENDING, live: { ino: stat.ino.toString(), birthNs: stat.birthtimeNs.toString(), mount: binding.identities.home.mount } });
-    expectLedger(SEED + rows.join(""));
-    expect(journalFiles()).toEqual([]);
-  });
-});
-
-describe("the journal while a drain awaits its read", () => {
+describe("the journal while it is pending", () => {
   const failures = (): number => usageLedgerAppendFailureStats().count;
   const until = async (condition: () => boolean): Promise<void> => {
     for (let waited = 0; waited < 5_000 && !condition(); waited += 2) await new Promise(resolve => setTimeout(resolve, 2));
@@ -459,7 +431,7 @@ describe("the journal while a drain awaits its read", () => {
     return binding;
   }
 
-  test("a row accepted during the first awaited read lands once, after the batch, and reports its own offset", async () => {
+  test("a row that arrives while a journal is pending is journaled and lands once, after the rows before it, with its own offset", async () => {
     startBound();
     const batch = distinct("a1", "a2");
     const late = row("late", 5);
@@ -468,7 +440,8 @@ describe("the journal while a drain awaits its read", () => {
     let lateEnd = -1;
 
     resumeLedgerAppends(fence, openLedgerSuccessor(fixture.ledger));
-    setImmediate(() => appendFencedLedgerRow(late, landed => { lateEnd = landed.endOffset; }));
+    // The drain has not run yet: the journal is pending, so the arrival joins it instead of being written directly.
+    appendFencedLedgerRow(late, landed => { lateEnd = landed.endOffset; });
     await heldLedgerAppendsDrained();
 
     expectLedger(SEED + batch.join("") + late);
@@ -514,7 +487,7 @@ describe("the journal while a drain awaits its read", () => {
     }
   });
 
-  test("rows that landed before a failed write are not counted as lost when the batch name disappears during the retry", async () => {
+  test("rows that landed before a failed write are not counted as lost when the batch name disappears before the retry", async () => {
     const binding = startBound();
     const rows = distinct("w1", "w2", "w3");
     const { fence } = freezeLedgerAppends();
@@ -531,13 +504,35 @@ describe("the journal while a drain awaits its read", () => {
     expect(failures()).toBe(1);
     expectLedger(SEED + rows[0]!);
 
-    // The retry reloads the batch; the name goes while its prefix is being compared.
+    // The retry finds the sealed batch's name gone.
+    unlinkSync(join(fixture.home, `usage-replay-${binding.storeId}.applying`));
     resumeLedgerAppends(heldLedgerAppends().fence!, openLedgerSuccessor(fixture.ledger));
-    setImmediate(() => unlinkSync(join(fixture.home, `usage-replay-${binding.storeId}.applying`)));
     await until(() => heldLedgerAppends().journalLost);
 
     // Only the third row is behind the lost name and not counted yet; the first is on disk.
     expect(deactivateFencedLedgerAppends()).toEqual({ failedRows: 1 });
     expect(failures()).toBe(2);
+  });
+
+  test("a leased directory moved aside is not a lost journal: nothing is latched, counted or marked, and the move back resumes", async () => {
+    const binding = startBound();
+    const rows = distinct("m1", "m2", "m3");
+    const moved = `${fixture.home}.moved`;
+    const { fence } = freezeLedgerAppends();
+    // The directory goes after the first row landed, so the batch name is looked up inside a directory that is no longer there.
+    rows.forEach((text, index) => appendFencedLedgerRow(text, index === 0 ? () => renameSync(fixture.home, moved) : () => {}));
+    resumeLedgerAppends(fence, openLedgerSuccessor(fixture.ledger));
+    await until(() => heldLedgerAppends().fence !== undefined);
+
+    expect(heldLedgerAppends().journalLost).toBe(false);
+    expect(failures()).toBe(0);
+    expect(readdirSync(moved).filter(name => name.endsWith(".blocked"))).toEqual([]);
+
+    renameSync(moved, fixture.home);
+    resumeLedgerAppends(heldLedgerAppends().fence!, openLedgerSuccessor(fixture.ledger));
+    await heldLedgerAppendsDrained();
+    expectLedger(SEED + rows.join(""));
+    expect(journalFiles()).toEqual([]);
+    expect(binding.storeId).toBeTruthy();
   });
 });
