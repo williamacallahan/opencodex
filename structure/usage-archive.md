@@ -57,7 +57,7 @@ deleted:
 | `unsupported-platform`, `unqualified-storage` | creation only: not Linux, or a mount that is not ext4, xfs, btrfs, zfs or f2fs, has no mount line, a zero birth time or a failing directory sync |
 | `not-owner`, `archive-missing` | creation and owner open only: the caller lacks the spend-ledger lease, or the archive directory does not exist |
 | `unsafe-path` | a link, a non-directory, a wrong owner, loose permissions, a marker or catalog with a link count other than one, a `-wal` or `-shm` sidecar, an unsafe `-journal`, or an unreadable parent |
-| `foreign-store` | a store directory with no marker (even empty), or an entry in a bound store that is not the catalog or a SQLite sidecar; the refusal's `detail` is that entry's bare name |
+| `foreign-store` | a store directory with no marker (even empty), or an entry in a bound store that is not the catalog, a SQLite sidecar or a file named `segment-<uuid>.jsonl` that is a regular single-link file whose id the catalog accounts for (a published segment, or an object of the current or last trim operation); any other entry of that shape is refused like a foreign one; the refusal's `detail` is that entry's bare name |
 | `store-missing` | the marker records an archive, store directory or catalog that is gone |
 | `store-relocated` | the home or archive directory has another inode, birth time, mount root, source or filesystem type than recorded, or the mount table cannot describe it |
 | `store-replaced` | the store directory or catalog file has another inode or birth time than recorded, even with identical bytes |
@@ -137,15 +137,16 @@ successor's identity and length, and is otherwise `cutover-unresolved`. After an
 (`cleanup-outstanding`) until `confirmTrimCleanup`, so the aborted operation's object records stay
 readable through `lastTrim` until the caller has dealt with them.
 
-**Not built yet.** No startup path opens the catalog, so nothing performs the next-start actions below. The
-table is the contract a later startup path must meet.
+**Next-start resolution.** `resolvePendingTrim` in `src/usage/ledger-retention-resolve.ts` performs the actions
+below for a process that holds the lease (see Trim engine), but no startup path calls it yet. The
+table is the contract it meets.
 
 | Phase | Durable state | What the next start that holds the lease must do |
 |---|---|---|
-| `PREPARING` | source identity, captured length and revision, cut offset, `maxBytes`, lease generation, boot nonce; P's and S's opened identities once recorded, before any byte is written to them | The old ledger is authoritative and candidates are invisible. Resolve the same operation: remove only objects whose recorded identity matches the file on disk, sync their parents, abort, confirm cleanup, and keep unexplained entries |
+| `PREPARING` | source identity, captured length and revision, cut offset, `maxBytes`, lease generation, boot nonce; P's and S's opened identities once recorded, before any byte is written to them | The old ledger is authoritative and candidates are invisible. Resolve the same operation: first check the live path still names the planned source (it may have grown), then abort, then remove only objects whose recorded identity matches the file on disk (never before the abort is durable), sync their parents, confirm cleanup, and keep unexplained entries |
 | `PREFIX_SEALED` | P's length, SHA-256 and first and last raw row times (or explicitly unknown) | P is invisible while the old ledger holds it. Abort and clean up proved staged objects as above |
 | `CUTOVER_READY` | exact source identity and final captured end of file, S's identity, length and SHA-256, P again | Observe the live path under the fence. Still the recorded source: abort with that observation and retry from a fresh capture. Exactly S (length and hash verified): `finishTrim`. Anything else: refuse, no append and no claim of exact coverage |
-| `PUBLISHED` | segment, live identity and receipt committed, epoch raised | Nothing to resolve: install the publication once and continue from S |
+| `PUBLISHED` | segment, live identity and receipt committed, epoch raised | Verify that the literal ledger path is a regular single-link file with the published live identity; only then is there nothing to resolve. Resolution installs nothing: the process that resolves it resumes appends itself, on the file it was told is live |
 | `ABORTED` | the reason and every object record | Remove only recorded objects whose identity still matches, then `confirmTrimCleanup` |
 
 `tests/usage/usage-archive-catalog-trim.test.ts` drives every phase, including a child process killed
@@ -169,6 +170,72 @@ binds one today.
 - `creation-interrupted` at `marker-creating`, `store-created` or `catalog-initialized`: an extra link to
   the marker, a directory made but never recorded, or a recorded catalog that cannot be read. Inspect the
   named object; to start over, remove `usage-store.json` and the `.opencodex-usage-store` directory by hand.
+
+## Trim engine
+
+Nothing schedules a trim and nothing in the hub calls these files outside tests: `enforceUsageLedgerSizeLimit`
+still returns `archive-suspended`, and production keeps its ledger whole. The file work exists so a later change
+can wire a timer, status, readers and enablement without writing the crash-sensitive part.
+
+**Lease authority.** The catalog asks a `LeaseAuthority` (`src/usage/archive-lease.ts`: a `generation` and `held()`)
+before every owner write, instead of reading the lease module, whose state exists only in the serving thread's
+realm. `openArchiveCatalog(binding, "owner", authority?)` uses the serving-thread authority when none is given
+(unchanged behavior). A worker builds its authority from a ticket the serving thread sends with each command: the
+generation, a boot nonce and a `SharedArrayBuffer` cell. The serving thread keeps the cell at 1, and stores 0 when
+the final lease release begins; a cell at 0 refuses every mutation exactly as a released lease does. The cell is a cancellation request, not the hold: `runLedgerTrim` takes its own reference on the lease before the first worker command and gives it back only after the worker has replied to its last command, been terminated and its exit been observed, so a server release that arrives mid-trim cannot complete the final release. The worker asks the cell before every catalog write, before the rename and before each cleanup unlink, before every copy and hash chunk, and during boundary searches. The rollback of a hot journal also asks the authority it is given, so a worker can run it.
+
+**Engine** (`src/usage/ledger-retention-engine.ts`, plain functions over paths, descriptors and a catalog; the
+worker only calls them; copy, hash, row-time and boundary primitives are in `src/usage/ledger-retention-files.ts`, the fixed paths, live observation and cleanup by identity in `src/usage/ledger-retention-objects.ts`). Names: P is `segment-<prefix object id>.jsonl` in the store directory, S is
+`usage.jsonl.<successor object id>` beside the ledger (uninstall preserves that prefix). Both are created
+`O_EXCL | O_NOFOLLOW` mode 0600 and their identity is recorded in the catalog before the first data byte.
+
+| Step | What happens |
+|---|---|
+| Plan | the ledger is opened `O_NOFOLLOW`, must be a regular single-link file on the home's mount. At or under `maxBytes`: `unchanged`. Otherwise the cut is the first LF boundary at or after `size - (floor(0.9 * maxBytes) - 262144)`, searched at most one scanner row plus LF past that offset; no boundary, an empty prefix or an empty suffix defers. The archive volume must hold P and the live volume S plus 262144 plus a 64 MiB reserve (one shared filesystem: the sum), or `low-space` |
+| `PREPARING` | `beginTrim`, then P is created, recorded and filled with `[0, cut)` in 1 MiB chunks by offset, hashed as it goes; the minimum and maximum raw row timestamps are taken from the same chunks (a row split across chunks is carried); any non-blank row that is oversized, malformed or has no safe-integer timestamp makes the times unknown, which the expiry rule treats as never expirable. Copies are paced: a write that would take the unsynced backlog past 8 MiB is preceded by a sync, and the loop yields after each chunk |
+| `PREFIX_SEALED` | P is `fsync`ed, its directory is synced, `sealPrefix`. S is created beside the ledger, recorded, and filled with `[cut, stagedEof)` |
+| Verify | P is re-read through a descriptor that must be the recorded object itself (regular file, one link, recorded inode and birth time) and its hash and length compared; the source range and S are re-hashed and compared with the running hash. A mismatch aborts |
+| Catch-up | up to two passes append the new complete rows to S. What still lies beyond S must be at most 262144 bytes (`oversized-final-delta` otherwise), and S may never exceed `floor(0.9 * maxBytes)`: staging, catch-up and the fenced delta each check `final size - cut`, and a violation is `successor-too-large` before the fence when it is known then. The free-space check budgets that ceiling for S, not today's suffix. S is `fdatasync`ed so the fenced section has little to flush |
+| `CUTOVER_READY` | with the append fence held (below): `fdatasync` the detached descriptor, `fstat` it and require the planned identity, a size not below `stagedEof`, growth of at most 262144 bytes and a final LF; copy and read back the delta; `fsync` S and the ledger directory; `recordCutoverReady`; re-`fstat` source and S, re-`lstat` the ledger, S and P paths (P must still be the recorded file) |
+| `PUBLISHED` | `rename(S, usage.jsonl)`, `fsync` the directory, `finishTrim`. A failure from the rename on is `cutover-uncertain`, never an abort |
+
+An attempt that has not reached the fence within five minutes aborts; the serving thread enforces the same limit (cancelling through the cell, then terminating the worker) and checks it once more immediately before freezing. Every failure before the rename calls
+`abortTrim` (with a live observation at `CUTOVER_READY`), removes only objects whose recorded identity matches the
+file at the fixed path (unlink, then sync the parent), and confirms cleanup; both parent directories are synced even when an object is already gone, because a process killed between an unlink and its sync leaves exactly that. A file at a reserved name that the
+catalog does not account for is left in place and cleanup is not confirmed, so the next trim is refused
+(`cleanup-outstanding`): the intended stop. An abort the catalog refuses (a released lease, a busy catalog) leaves the operation
+pending and touches no file; `runLedgerTrim` then returns `trim-unresolved`, keeps the appender frozen and leaves the operation for resolution. The appender resumes on the old file only after an abort has committed (cleanup may still be outstanding, which only blocks the next `beginTrim`); the old file is opened in one serving-thread turn, checked against the planned identity (inode and birth time) and resumed in the next, and a descriptor the appender did not take is closed in a third. A reopen that fails or names another file is `cutover-uncertain`. The engine retries nothing.
+
+**Orchestration** (`runLedgerTrim` in `src/usage/ledger-retention.ts`, which loads `src/usage/ledger-retention-run.ts` on first use, so importing the retention module opens no database and starts no thread; production schedules no trim yet; worker `src/usage/ledger-retention-worker.ts`,
+messages in `src/usage/ledger-retention-protocol.ts`, the worker's terminal-state tracking in `src/usage/ledger-retention-channel.ts`). The serving thread checks the binding, the lease and that the
+fenced appender is already active, starts one worker, and commands it to prepare. A trim never starts appends: it needs a resolved home and an active appender, and returns `appender-inactive` otherwise, so the enabling unit resolves the home first and activates appends after. The engine refuses inputs that do not belong together (`binding-mismatch`: the binding's home must be the authority's home and its store id the owner catalog's) and defers on any unresolved operation (`operation-unresolved`, also an aborted one with cleanup outstanding) before it looks at the ledger's size, so a trim cannot run over a cutover that already happened. A worker that throws, exits, fails to construct or does not reply yields a typed outcome (`worker-failed`, `attempt-timeout`); a `finalize` that gets no reply within 30 seconds is `cutover-uncertain` with the fence kept and the lease reference held until the worker's exit is observed. The detached old descriptor is borrowed by the worker and closed once, by the coordinator, after the worker's exit is confirmed, so a lost command leaks nothing. Every descriptor has one owner with an idempotent close; the ledger and every hash open use `O_NONBLOCK` and check type and link count before reading, so a FIFO at the path defers instead of blocking. The serving thread inspects the binding at marker scope (it stops at the marker for every marker state, listing no store and opening no SQLite; anything but a bound marker is not bound); the worker does the full inspection, store inventory included, before `beginTrim`. A store entry named `segment-<uuid>.jsonl` is tolerated only as a regular single-link file whose id is a published segment or the prefix of the current operation while it is unresolved or aborted with cleanup outstanding; ids of older operations and every successor id are not accounted.
+Cutover turn 1 is one synchronous turn with no file I/O: check the lease generation, `freezeLedgerAppends()`, post
+`finalize` with the detached descriptor. After a `published` reply, one turn opens the successor with
+`openLedgerSuccessor` and checks its inode equals the published identity, and the next turn calls
+`resumeLedgerAppends`. After a deferral the old file is reopened (inode checked against the planned source) and the
+appender resumes on it. The worker is terminated after its last reply. `settleLedgerTrim()` resolves when no trim
+command is outstanding; the later wiring awaits it before the final lease release, and a release callback stores 0
+in the liveness cell as the backstop. `settleLedgerTrim()` waits for the worker's confirmed exit with no time bound, because releasing the lease while a native call can still mutate is worse; `cancelLedgerTrim()` zeroes the cell so the worker stops at its next check and replies; every invocation is registered before the retention module's dynamic import is awaited, so a cancel that arrives while it is still loading returns `cancelled` without entering the coordinator, and `settleLedgerTrim()` awaits every registered invocation. The five-minute attempt limit can leave a pending operation: the cancelled worker cleans up if it can, and otherwise the operation waits for a resolution. A later `runLedgerTrim` while the appender is frozen returns `appender-frozen`.
+
+**An uncertain cutover freezes the appender.** When the worker reports `cutover-uncertain`, or dies during
+finalize, or the reopened successor is not the published file, the appender is not resumed. Rows queue up to its
+bound (256 rows, 8 MiB) and are then refused and counted as failed appends; `runLedgerTrim` returns
+`cutover-uncertain`. An operation is usually left pending, but not always (a worker that died after the publication committed leaves none), and `trim-unresolved` (an abort the catalog would not record) always does. The fence is kept in the coordinator: `runLedgerTrimResolution` in the same process, once it has proved which file the ledger path names (the old source after an abort, or the published successor), reopens it in one turn and resumes that exact fence in the next, so rows queued during the freeze land once and in order. Any other outcome keeps the fence, and when the process cannot reopen or resume after a resolution that proved the live file, `runLedgerTrimResolution` returns `appender-frozen` carrying the worker's outcome, never the bare success. The cleanup after a durable abort and the cleanup of an already-aborted operation found by resolution are one function; its status (`confirmed` or `outstanding`) is on the outcome of both entry points, an errno-coded failure of an unlink, stat or sync leaves it `outstanding`, and any other exception is raised after the appender has resumed on the proved old file. A restart discards the rows held in memory, and they are counted as failed appends. A later change turns this state into a not-ready status; today nothing reads it.
+
+**Resolution** (`resolvePendingTrim(binding, lease)`, run by the worker through `runLedgerTrimResolution`, so the serving thread never hashes a ledger file; the worker also rolls a hot journal back first): `PREPARING` and `PREFIX_SEALED` abort first and clean up by
+identity, but only when the live path still names the planned source (growth is expected); another file is `cutover-uncertain`. `PUBLISHED` returns nothing pending only when the live path is the published identity. `CUTOVER_READY` with the live path naming the recorded source (identity, length, revision) aborts and
+cleans up; the live path naming exactly S (a regular single-link file with the recorded identity and length, S's staging name absent, S's and P's recorded hashes re-verified and the live and prefix paths re-checked to still name the hashed files)
+syncs the directory and runs `finishTrim` for the same operation; anything else, a third file or a changed source
+included, is `cutover-uncertain` and changes nothing. An `ABORTED` operation with unconfirmed cleanup is cleaned up
+by identity. The crash cases are in `tests/usage/usage-ledger-trim-crash.test.ts` (a child process is killed at each durable boundary and a second child resolves it through the worker); `tests/usage/usage-ledger-trim-engine.test.ts` covers the engine in process, `tests/usage/usage-ledger-trim-run.test.ts` the whole path through the worker, and `tests/usage/usage-ledger-retention-load.test.ts` that loading the retention module opens nothing.
+
+**Authority.** A `LeaseAuthority` carries the home it was issued for; the catalog open, the binding recovery, the rollback and the cleanup refuse an authority for another home, and ask it again immediately before the read-write open that can roll a journal back. The worker-side constructor is in `src/usage/archive-worker-lease.ts`, which only the worker and tests import.
+
+**Contract.** The ledger is append-only under the spend lease. Another program rewriting rows in place or swapping the home or archive directories during a trim is outside what the engine defends against, and a power-loss simulation is not part of its tests. Object ids read from the catalog are validated as canonical lower-case UUIDs before any path is built from one (`corrupt-record` otherwise).
+
+**Not built.** Reader invalidation and publication epochs for indexes and caches, generation tokens on routes,
+totals, expiry, durable usage-record reservations and replay, retry scheduling (1, 5, 15 minutes), status fields and
+startup wiring belong to later changes.
 
 ## Known gaps
 

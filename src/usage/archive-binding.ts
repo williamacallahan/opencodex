@@ -19,6 +19,23 @@ export const ARCHIVE_STORE_DIRNAME = ".opencodex-usage-store";
 export const ARCHIVE_CATALOG_FILENAME = "catalog.sqlite";
 export const ARCHIVE_SCHEMA_VERSION = 2;
 const MARKER_MAX_BYTES = 16 * 1024;
+const CANONICAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The one test for an id that may become part of a file name: a canonical lower-case UUID, never a separator or a dot. */
+export const isCanonicalObjectId = (id: string): boolean => CANONICAL_ID.test(id);
+/** Throws before a path is derived from an id the catalog should never have held. */
+export function assertCanonicalObjectId(id: string): string {
+  if (!isCanonicalObjectId(id)) throw new ArchiveRefusalError("binding-invalid");
+  return id;
+}
+
+/** The one name an archived prefix has inside the store directory, fixed by its object id. */
+export const archiveSegmentFileName = (objectId: string): string => `segment-${assertCanonicalObjectId(objectId)}.jsonl`;
+/** The object id a store entry named like a segment claims, or undefined for any other name. */
+export const archiveSegmentIdOf = (name: string): string | undefined => {
+  const id = name.startsWith("segment-") && name.endsWith(".jsonl") ? name.slice(8, -6) : undefined;
+  return id !== undefined && isCanonicalObjectId(id) ? id : undefined;
+};
 
 /** Why a home cannot be bound or opened. Carries no path. */
 export type ArchiveRefusalReason =
@@ -100,7 +117,7 @@ const directoryIdentitySchema = z.object({
 const markerSchema = z.object({
   format: z.literal(1),
   state: z.enum(["creating", "bound"]),
-  storeId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
+  storeId: z.string().regex(CANONICAL_ID),
   schemaVersion: z.number().int().positive(),
   identities: z.object({
     home: directoryIdentitySchema, archive: directoryIdentitySchema,

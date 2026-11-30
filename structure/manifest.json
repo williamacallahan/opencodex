@@ -1059,6 +1059,8 @@
         "src/usage/archive-catalog-schema.ts",
         "src/usage/archive-catalog-trim.ts",
         "src/usage/archive-catalog.ts",
+        "src/usage/archive-lease.ts",
+        "src/usage/archive-worker-lease.ts",
         "src/usage/archive-query.ts",
         "src/usage/archive-row-attribution.ts",
         "src/usage/archive-rows.ts",
@@ -1068,6 +1070,14 @@
         "src/server/management/route-registry.ts",
         "src/server/background-lifecycle.ts",
         "src/usage/ledger-retention.ts",
+        "src/usage/ledger-retention-channel.ts",
+        "src/usage/ledger-retention-engine.ts",
+        "src/usage/ledger-retention-files.ts",
+        "src/usage/ledger-retention-objects.ts",
+        "src/usage/ledger-retention-protocol.ts",
+        "src/usage/ledger-retention-resolve.ts",
+        "src/usage/ledger-retention-run.ts",
+        "src/usage/ledger-retention-worker.ts",
         "src/usage/ledger-scanner.ts",
         "src/server/usage-ledger-retention.ts"
       ]

@@ -24,6 +24,9 @@ export const USAGE_LEDGER_RETENTION_TARGET_RATIO = 0.9;
 /** Rows a compaction trims are kept in the archive at least this long: a 30-day floor plus a day. */
 export const USAGE_ARCHIVE_RETENTION_DAYS = 31;
 
+/** How long a trim attempt may take to reach its fence before it is cancelled. */
+export const USAGE_LEDGER_TRIM_ATTEMPT_MS = 5 * 60 * 1000;
+
 export interface UsageLedgerRetentionStatus {
   /** Absent when no limit is configured. */
   maxBytes?: number;

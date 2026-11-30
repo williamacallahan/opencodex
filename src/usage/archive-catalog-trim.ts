@@ -11,8 +11,8 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { assertSpendLedgerOwnerGeneration } from "../lib/spend-ledger-owner";
-import type { FileIdentity, MountRecord } from "./archive-binding";
+import type { LeaseAuthority } from "./archive-lease";
+import { isCanonicalObjectId, type FileIdentity, type MountRecord } from "./archive-binding";
 import { isBusyError } from "./archive-catalog-schema";
 
 export type TrimPhase = "PREPARING" | "PREFIX_SEALED" | "CUTOVER_READY" | "PUBLISHED" | "ABORTED";
@@ -217,8 +217,8 @@ const segmentOf = (row: SegmentRow): PublishedSegment => ({
 
 export interface TrimSession { readonly operations: TrimOperations; close(): void }
 
-/** The operations on one catalog connection, which only this closure reaches. Writes need owner mode and the lease generation `generation`; an unexpected SQLite failure closes it. */
-export function trimOperations(db: Database, mode: "read-only" | "owner", home: string, homeMount: MountRecord, generation: number | null): TrimSession {
+/** The operations on one catalog connection, which only this closure reaches. Writes need owner mode and a `lease` that still answers held; an unexpected SQLite failure closes it. */
+export function trimOperations(db: Database, mode: "read-only" | "owner", homeMount: MountRecord, lease: LeaseAuthority | null): TrimSession {
   let closed = false;
   const shut = (): void => {
     if (closed) return;
@@ -229,16 +229,12 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", home: 
 
   function guard(): void {
     assertOpen();
-    if (mode !== "owner" || generation === null) throw refuse("read-only", "a read-only catalog never writes");
+    if (mode !== "owner" || lease === null) throw refuse("read-only", "a read-only catalog never writes");
   }
 
   /** One write transaction; the lease generation is checked last, right before it begins. */
   function transact<T>(body: () => T): T {
-    try {
-      assertSpendLedgerOwnerGeneration(generation!, home);
-    } catch {
-      throw refuse("stale-lease", "the spend-ledger lease this catalog was opened under is no longer held");
-    }
+    if (!lease!.held()) throw refuse("stale-lease", "the spend-ledger lease this catalog was opened under is no longer held");
     try {
       return db.transaction(body).immediate();
     } catch (error) {
@@ -271,15 +267,21 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", home: 
       const prefix = rows.find(object => object.role === "prefix");
       const successor = rows.find(object => object.role === "successor");
       if (!prefix?.object_id || !successor?.object_id || rows.length !== 2) throw refuse("corrupt-record", "stored trim objects are incomplete");
+      // Ids become file names, so nothing else may be built from one that is not a canonical UUID.
+      if (!isCanonicalObjectId(prefix.object_id) || !isCanonicalObjectId(successor.object_id)) throw refuse("corrupt-record", "a stored object id is not a canonical id");
       const owned = (object: JoinedRow & { object_id: string }): OwnedObject | null => (object.ino === null || object.birth_ns === null
         ? null : { objectId: object.object_id, ino: object.ino, birthNs: object.birth_ns });
+      const sealed = row.sealed === null ? null : parseStored(sealedSchema, row.sealed, "sealed prefix");
+      const ready = row.ready === null ? null : parseStored(readySchema, row.ready, "cutover record");
+      // Ids nested in stored records must be the ones reserved for this operation: they decide which files later steps touch.
+      if ((sealed && sealed.objectId !== prefix.object_id) || (ready && (ready.prefix.objectId !== prefix.object_id || ready.successor.objectId !== successor.object_id))) {
+        throw refuse("corrupt-record", "a stored record names an object this operation did not reserve");
+      }
       return {
         opId: row.op_id, phase: row.phase, plan: parseStored(planSchema, row.plan, "plan"),
         prefixObjectId: prefix.object_id, successorObjectId: successor.object_id,
         prefixObject: owned({ ...prefix, object_id: prefix.object_id }), successorObject: owned({ ...successor, object_id: successor.object_id }),
-        sealed: row.sealed === null ? null : parseStored(sealedSchema, row.sealed, "sealed prefix"),
-        ready: row.ready === null ? null : parseStored(readySchema, row.ready, "cutover record"),
-        abortReason: row.abort_reason, cleanupConfirmed: row.cleanup_confirmed === 1,
+        sealed, ready, abortReason: row.abort_reason, cleanupConfirmed: row.cleanup_confirmed === 1,
       };
     });
   }
@@ -302,10 +304,9 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", home: 
   };
 
   function publicationOf(receipt: ReceiptRow): PublishedCutover {
-    return {
-      opId: receipt.op_id, epoch: receipt.epoch, live: parseStored(liveIdentitySchema, receipt.successor, "publication receipt"),
-      segment: parseStored(publishedSegmentSchema, receipt.segment, "publication receipt"),
-    };
+    const segment = parseStored(publishedSegmentSchema, receipt.segment, "publication receipt");
+    if (!isCanonicalObjectId(segment.segmentId)) throw refuse("corrupt-record", "a stored receipt id is not a canonical id");
+    return { opId: receipt.op_id, epoch: receipt.epoch, live: parseStored(liveIdentitySchema, receipt.successor, "publication receipt"), segment };
   }
 
   const operations: TrimOperations = {
@@ -314,11 +315,7 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", home: 
       const plan = parseInput(planSchema, candidate, "the trim plan");
       if (plan.cutOffset === 0 || plan.cutOffset > plan.capturedBytes) throw refuse("invalid-input", "the cut offset must lie inside the captured bytes");
       if (!sameMount(plan.source.mount, homeMount)) throw refuse("invalid-input", "the source is not on the home's recorded mount");
-      try {
-        assertSpendLedgerOwnerGeneration(plan.leaseGeneration, home);
-      } catch {
-        throw refuse("stale-lease", "the plan's lease generation is not the current one");
-      }
+      if (plan.leaseGeneration !== lease!.generation || !lease!.held()) throw refuse("stale-lease", "the plan's lease generation is not the current one");
       return transact(() => {
         const existing = readOperation();
         if (existing && UNRESOLVED.includes(existing.phase)) {
@@ -486,7 +483,10 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", home: 
     publishedSegments() {
       return reading(() => db.query<SegmentRow, []>(
         "SELECT id, bytes, sha256, ino, birth_ns, first_row_ms, last_row_ms, op_id, epoch FROM segments ORDER BY epoch",
-      ).all().map(segmentOf));
+      ).all().map(row => {
+        if (!isCanonicalObjectId(row.id)) throw refuse("corrupt-record", "a stored segment id is not a canonical id");
+        return segmentOf(row);
+      }));
     },
 
     liveState() {

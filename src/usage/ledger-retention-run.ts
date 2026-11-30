@@ -1,0 +1,308 @@
+/**
+ * The serving-thread side of a ledger trim and of the resolution of a crashed one. Loaded on demand by
+ * `ledger-retention.ts`, so importing the retention module opens no database and starts no thread.
+ *
+ * A run takes its own reference on the spend lease before the first worker command and gives it back only
+ * after the worker has exited, so a shutdown that releases the server's reference cannot let the final
+ * release complete while a native call in the worker could still be mutating. When a trim ends with the
+ * appender frozen (`trim-unresolved`, `cutover-uncertain`) the fence is kept here, and a resolution in
+ * this process that proves which file is live resumes that exact fence.
+ */
+import { randomUUID } from "node:crypto";
+import { fstatSync } from "node:fs";
+import {
+  acquireSpendLedgerOwner, assertSpendLedgerOwnerHeld, currentSpendLedgerOwnerGeneration, onSpendLedgerOwnerReleasing,
+  type SpendLedgerOwnerLease,
+} from "../lib/spend-ledger-owner";
+import { spawnWorker } from "../lib/worker-embed";
+import { identityOf, type FileIdentity } from "./archive-binding";
+import { inspectArchiveBinding } from "./archive-catalog";
+import type { LiveIdentity, PublishedCutover } from "./archive-catalog-trim";
+import { canonicalHome, createLivenessCell, type WorkerLeaseTicket } from "./archive-lease";
+import {
+  fencedLedgerAppendsActive, freezeLedgerAppends, heldLedgerAppends, resumeLedgerAppends, type LedgerAppendFence,
+} from "./ledger-append";
+import { closeLedgerFd, openLedgerSuccessor } from "./ledger-append-io";
+import { WorkerChannel, WorkerTimeoutError } from "./ledger-retention-channel";
+import { OwnedFd } from "./ledger-retention-files";
+import type { TrimDeferReason } from "./ledger-retention-engine";
+import type { RetentionReply } from "./ledger-retention-protocol";
+import type { ResolveOutcome } from "./ledger-retention-resolve";
+import { usageLogPath } from "./log";
+import { USAGE_LEDGER_TRIM_ATTEMPT_MS } from "./retention-contract";
+
+export type LedgerTrimDeferReason = TrimDeferReason | "not-bound" | "lease-not-held" | "worker-failed" | "trim-in-progress" | "appender-frozen" | "appender-inactive" | "cancelled";
+
+export type LedgerTrimOutcome =
+  | { kind: "unchanged"; bytes: number }
+  /** `cleanup` is set when an operation was aborted: `confirmed`, or `outstanding` (an object remains, which only blocks the next trim). */
+  | { kind: "deferred"; reason: LedgerTrimDeferReason; cleanup?: "confirmed" | "outstanding" }
+  | { kind: "published"; publication: PublishedCutover; prefixBytes: number; successorBytes: number; durationMs: number }
+  /** The abort was not recorded, so an operation may still be pending: the appender stays frozen until a resolution decides it. */
+  | { kind: "trim-unresolved"; detail: string }
+  /** The appender stays frozen: rows queue to its bound and are then refused and counted. An operation may or may not be pending. */
+  | { kind: "cutover-uncertain"; detail: string };
+
+/** Inputs that only tests change: deadlines and the worker factory. */
+export interface LedgerTrimTestOptions {
+  readonly attemptMs?: number;
+  readonly finalizeMs?: number;
+  readonly spawn?: () => Worker;
+}
+
+const FINALIZE_REPLY_LIMIT_MS = 30_000;
+/** The fence this coordinator kept, if the appender is still frozen under exactly it; a deactivated or resumed appender drops it. */
+function keptFence(): LedgerAppendFence | null {
+  const frozen = heldLedgerAppends().fence;
+  if (!heldFence || !frozen || frozen.epoch !== heldFence.epoch || frozen.ownerGeneration !== heldFence.ownerGeneration) heldFence = null;
+  return heldFence;
+}
+
+const turn = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+const liveCells = new Set<{ release(): void }>();
+let releaseHookRegistered = false;
+let inFlight: Promise<unknown> | null = null;
+let heldFence: LedgerAppendFence | null = null;
+
+/**
+ * Resolves once no trim command is outstanding, the worker has exited and the lease reference is released.
+ * It waits with no time bound: releasing the lease while a native call in the worker can still mutate would be worse.
+ */
+export function settleLedgerTrim(): Promise<void> {
+  return inFlight ? inFlight.then(() => undefined, () => undefined) : Promise.resolve();
+}
+
+/** Ask the running trim to stop at its next check; the worker replies and exits, and `settleLedgerTrim` then resolves. */
+export function cancelLedgerTrim(): void {
+  for (const cell of liveCells) cell.release();
+}
+
+/**
+ * Turn 1 opens the file the path names and checks it is the expected one (file I/O is allowed here); the
+ * next turn resumes with no I/O; a handle the appender did not consume is closed in a third turn.
+ */
+async function reopenAndResume(fence: LedgerAppendFence, path: string, expected: FileIdentity): Promise<boolean> {
+  await turn();
+  let handle: ReturnType<typeof openLedgerSuccessor> | undefined;
+  let matches = false;
+  try {
+    handle = openLedgerSuccessor(path);
+    const identity = identityOf(fstatSync(handle.fd, { bigint: true }));
+    matches = identity.ino === expected.ino && identity.birthNs === expected.birthNs;
+  } catch { /* an unreadable path is not the expected file */ }
+  await turn();
+  let resumed = false;
+  if (handle && matches) {
+    try {
+      resumeLedgerAppends(fence, handle);
+      resumed = true;
+    } catch { /* the descriptor is still the caller's */ }
+  }
+  if (handle && !resumed) {
+    await turn();
+    closeLedgerFd(handle.fd);
+  }
+  return resumed;
+}
+
+interface Session {
+  readonly channel: WorkerChannel;
+  readonly cell: ReturnType<typeof createLivenessCell>;
+  readonly home: string;
+  readonly storeId: string | undefined;
+  readonly generation: number;
+  /** The appender's old descriptor: the worker borrows it, and only this side closes it, once the worker is gone. */
+  detached?: OwnedFd;
+}
+
+const ticketFor = (session: Session): WorkerLeaseTicket => ({
+  home: session.home, ...(session.storeId === undefined ? {} : { storeId: session.storeId }),
+  generation: session.generation, bootNonce: randomUUID(), liveness: session.cell.buffer,
+});
+
+/** Everything a run needs before its first command: the lease reference, the cancellation cell and a constructed worker. */
+async function withSession<T>(
+  home: string, scope: "marker" | "none", test: LedgerTrimTestOptions | undefined,
+  stopped: (reason: LedgerTrimDeferReason) => T, use: (session: Session) => Promise<T>,
+  precondition?: () => LedgerTrimDeferReason | undefined,
+): Promise<T> {
+  // A resolution may start from a store that is not intact; the worker, holding the lease, inspects and repairs it.
+  const binding = scope === "marker" ? inspectArchiveBinding(home, "marker") : undefined;
+  if (binding && binding.state !== "bound") return stopped("not-bound");
+  const refused = precondition?.();
+  if (refused) return stopped(refused);
+  const canonical = binding?.home ?? canonicalHome(home);
+  let reference: SpendLedgerOwnerLease;
+  try {
+    assertSpendLedgerOwnerHeld(canonical);
+    // The reference is what keeps the lease alive until the worker has stopped mutating.
+    reference = acquireSpendLedgerOwner(canonical);
+  } catch {
+    return stopped("lease-not-held");
+  }
+  let cell: ReturnType<typeof createLivenessCell> | undefined;
+  let channel: WorkerChannel | undefined;
+  let session: Session | undefined;
+  try {
+    cell = createLivenessCell();
+    liveCells.add(cell);
+    if (!releaseHookRegistered) {
+      releaseHookRegistered = true;
+      onSpendLedgerOwnerReleasing(() => cancelLedgerTrim());
+    }
+    channel = new WorkerChannel(test?.spawn ? test.spawn() : spawnWorker(new URL("./ledger-retention-worker.ts", import.meta.url).href, "usage-ledger-retention-worker"));
+    session = { channel, cell, home: canonical, storeId: binding?.storeId, generation: currentSpendLedgerOwnerGeneration() };
+    return await use(session);
+  } catch (error) {
+    if (error instanceof CleanupDefectError) throw error;
+    return stopped("worker-failed");
+  } finally {
+    cell?.release();
+    if (cell) liveCells.delete(cell);
+    try {
+      await channel?.stop();
+    } finally {
+      // Only now is it certain the worker no longer uses the descriptor or the lease.
+      session?.detached?.close();
+      try { reference.release(); } catch { /* the lease module reports a failed final release through its own state */ }
+    }
+  }
+}
+
+async function runTrim(input: { home: string; maxBytes: number }, test: LedgerTrimTestOptions | undefined): Promise<LedgerTrimOutcome> {
+  if (keptFence() || heldLedgerAppends().fence) return { kind: "deferred", reason: "appender-frozen" };
+  return withSession<LedgerTrimOutcome>(input.home, "marker", test, reason => ({ kind: "deferred", reason }), async session => {
+    const attemptMs = test?.attemptMs ?? USAGE_LEDGER_TRIM_ATTEMPT_MS;
+    const started = Date.now();
+    let reply: RetentionReply;
+    try {
+      reply = await session.channel.request({ type: "prepare", ticket: ticketFor(session), maxBytes: input.maxBytes, attemptMs }, attemptMs);
+    } catch (error) {
+      session.cell.release();
+      return { kind: "deferred", reason: error instanceof WorkerTimeoutError ? "attempt-timeout" : "worker-failed" };
+    }
+    if (reply.type === "unchanged") return { kind: "unchanged", bytes: reply.bytes };
+    if (reply.type === "deferred") {
+      if (reply.deferral.defect) throw new CleanupDefectError(reply.deferral.defect);
+      return deferredFrom(reply.deferral);
+    }
+    if (reply.type !== "prepared") return { kind: "deferred", reason: "worker-failed" };
+    return cutOver(session, { path: usageLogPath(session.home), source: reply.source, started, deadline: started + attemptMs, finalizeMs: test?.finalizeMs ?? FINALIZE_REPLY_LIMIT_MS });
+    // Appends are the caller's to activate, after it has resolved the home: a trim never starts them itself.
+  }, () => (fencedLedgerAppendsActive() ? undefined : "appender-inactive"));
+}
+
+/** A cleanup exception that was not an expected I/O failure, raised once the appender has been settled. */
+class CleanupDefectError extends Error {
+  constructor(defect: { name: string; message: string; stack?: string }) {
+    super(`ledger trim cleanup failed: ${defect.message}`, { cause: Object.assign(new Error(defect.message), { name: defect.name, ...(defect.stack ? { stack: defect.stack } : {}) }) });
+    this.name = "CleanupDefectError";
+  }
+}
+
+const deferredFrom = (deferral: { reason: TrimDeferReason; cleanup: string }): LedgerTrimOutcome => ({
+  kind: "deferred", reason: deferral.reason, ...(deferral.cleanup === "confirmed" || deferral.cleanup === "outstanding" ? { cleanup: deferral.cleanup } : {}),
+});
+
+async function cutOver(
+  session: Session, context: { path: string; source: LiveIdentity; started: number; deadline: number; finalizeMs: number },
+): Promise<LedgerTrimOutcome> {
+  const { channel } = session;
+  // Cutover turn 1: no file I/O and no await between the lease and deadline checks, the freeze and the command.
+  let fence: LedgerAppendFence;
+  let finalizing: Promise<RetentionReply>;
+  try {
+    if (currentSpendLedgerOwnerGeneration() !== session.generation) throw new Error("the lease generation changed");
+    if (Date.now() > context.deadline) throw new WorkerTimeoutError();
+    const frozen = freezeLedgerAppends();
+    fence = frozen.fence;
+    if (frozen.detachedFd !== undefined) session.detached = new OwnedFd(frozen.detachedFd);
+    finalizing = channel.request({ type: "finalize", detachedFd: frozen.detachedFd }, context.finalizeMs);
+  } catch (error) {
+    await channel.request({ type: "abandon" }, context.finalizeMs).catch(() => undefined);
+    return { kind: "deferred", reason: error instanceof WorkerTimeoutError ? "attempt-timeout" : "appender-unavailable" };
+  }
+  let reply: RetentionReply;
+  try {
+    reply = await finalizing;
+  } catch {
+    // Whether the rename happened is unknown; the cell cancels what the worker has not yet done.
+    session.cell.release();
+    heldFence = fence;
+    return { kind: "cutover-uncertain", detail: "the trim worker stopped or fell silent while the cutover was in flight" };
+  }
+  if (reply.type !== "finalized") {
+    heldFence = fence;
+    return { kind: "cutover-uncertain", detail: "the trim worker failed while the cutover was in flight" };
+  }
+  const { outcome } = reply;
+  if (outcome.kind === "cutover-uncertain") {
+    heldFence = fence;
+    return outcome;
+  }
+  if (outcome.kind === "published") {
+    if (!await reopenAndResume(fence, context.path, outcome.publication.live)) {
+      heldFence = fence;
+      return { kind: "cutover-uncertain", detail: "the ledger path no longer names the published successor" };
+    }
+    return {
+      kind: "published", publication: outcome.publication, prefixBytes: outcome.prefixBytes, successorBytes: outcome.successorBytes,
+      durationMs: Date.now() - context.started,
+    };
+  }
+  // The old file is resumed on only after the abort is durable; cleanup that is still outstanding only blocks the next trim.
+  if (outcome.cleanup === "pending" || outcome.cleanup === "none") {
+    heldFence = fence;
+    return { kind: "trim-unresolved", detail: `the trim stopped (${outcome.reason}) but its abort was not recorded` };
+  }
+  if (!await reopenAndResume(fence, context.path, context.source)) {
+    heldFence = fence;
+    return { kind: "cutover-uncertain", detail: "the old ledger could not be reopened after the abort" };
+  }
+  // Cleanup that failed unexpectedly is raised only now that the appender is running on the proved old file.
+  if (outcome.defect) throw new CleanupDefectError(outcome.defect);
+  return deferredFrom(outcome);
+}
+
+function exclusive<T>(run: () => Promise<T>, busy: T): Promise<T> {
+  if (inFlight) return Promise.resolve(busy);
+  const started = run().finally(() => { inFlight = null; });
+  inFlight = started;
+  return started;
+}
+
+export function runLedgerTrim(input: { home: string; maxBytes: number }, test?: LedgerTrimTestOptions): Promise<LedgerTrimOutcome> {
+  return exclusive(() => runTrim(input, test), { kind: "deferred", reason: "trim-in-progress" });
+}
+
+/** The identity a resolution proved the ledger path to name, when it permits appends. */
+function provedLive(outcome: ResolveOutcome): LiveIdentity | null {
+  if (outcome.kind === "aborted" || outcome.kind === "nothing-pending") return outcome.live;
+  return outcome.kind === "finished" ? outcome.publication.live : null;
+}
+
+/** What a resolution returns: the worker's outcome, or that outcome inside `appender-frozen` when this process could not resume the fence it holds. */
+export type LedgerResolutionOutcome = ResolveOutcome | { kind: "appender-frozen"; resolved: ResolveOutcome };
+
+export function runLedgerTrimResolution(input: { home: string }, test?: LedgerTrimTestOptions): Promise<LedgerResolutionOutcome> {
+  return exclusive(() => withSession<LedgerResolutionOutcome>(input.home, "none", test, reason => ({ kind: "refused", refusal: reason }), async session => {
+    let outcome: ResolveOutcome;
+    try {
+      const reply = await session.channel.request({ type: "resolve", ticket: ticketFor(session) }, test?.attemptMs ?? 30 * 60_000);
+      outcome = reply.type === "resolved" ? reply.outcome : { kind: "refused", refusal: "worker-failed" };
+    } catch {
+      session.cell.release();
+      return { kind: "refused", refusal: "worker-failed" };
+    }
+    // A fence this process still holds is resumed only on a file the resolution proved live; any other outcome keeps it.
+    const live = provedLive(outcome);
+    const fence = keptFence();
+    let result: LedgerResolutionOutcome = outcome;
+    if (fence && live) {
+      if (await reopenAndResume(fence, usageLogPath(session.home), live)) heldFence = null;
+      else result = { kind: "appender-frozen", resolved: outcome };
+    }
+    if (outcome.kind === "aborted" && outcome.defect) throw new CleanupDefectError(outcome.defect);
+    return result;
+  }), { kind: "refused", refusal: "trim-in-progress" });
+}
