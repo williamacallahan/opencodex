@@ -146,7 +146,8 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     // The account that served the turn, for providers whose provider_id does not carry one (the
     // Antigravity pass-through), and the harness session where no conversation id exists: a
     // conversation key served by two accounts lost its prompt cache at the provider.
-    ["account", ACCOUNT_LOG_LABEL_RE.test(logCtx?.accountLogLabel ?? "") ? logCtx!.accountLogLabel : undefined],
+    // A combo parent's line stands for every leg, so it names no account.
+    ["account", !input.comboParent && ACCOUNT_LOG_LABEL_RE.test(logCtx?.accountLogLabel ?? "") ? logCtx!.accountLogLabel : undefined],
     ["key_hash", conversation
       ? createHash("sha256").update(conversation).digest("hex").slice(0, 16) : undefined],
   ];

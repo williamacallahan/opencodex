@@ -151,7 +151,7 @@ function deferred<T>() {
 }
 
 
-import { classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePauseUntil } from "../../../src/oauth/anthropic-rate-limit-policy";
+import { classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePauseUntil, anthropicRatePolicyFor } from "../../../src/oauth/anthropic-rate-limit-policy";
 import { bindAnthropicRefusalCredential, rotateAnthropicAccountOnResponse } from "../../../src/oauth/anthropic-account-refusal";
 import { credentialGeneration, getAccountCredential } from "../../../src/oauth/store";
 import { bindAnthropicSessionAffinity, recordAnthropicAccount429, resolveAnthropicAccountForSession } from "../../../src/oauth/anthropic-routing";
@@ -210,6 +210,44 @@ test("one strict headerless refusal leaves other sessions on the account; a repe
   await refuse();
   expect(anthropicRatePauseUntil(a!)).toBeDefined();
   expect(resolveAnthropicAccountForSession("bystander-session", config).accountId).toBe(b!);
+});
+
+test("a strict session refused twice moves alone while the account keeps serving others", async () => {
+  const [a, b] = await seed(2);
+  const config = configFor(() => answer(false));
+  config.anthropicAccountPool = { enabled: true };
+  bindAnthropicSessionAffinity("refused-session", a!);
+  bindAnthropicSessionAffinity("bystander-session", a!);
+  const cred = getAccountCredential("anthropic", a!)!;
+  const refuse = async () => {
+    const response = refused();
+    bindAnthropicRefusalCredential(response, { provider: "anthropic", accountId: a!, accessToken: cred.access, generation: credentialGeneration(cred) });
+    await rotateAnthropicAccountOnResponse(response, { config, accountId: a!, canRetry: false, sessionKey: "refused-session" });
+  };
+  await refuse();
+  expect(resolveAnthropicAccountForSession("refused-session", config).accountId).toBe(a!);
+  // Another session's success on the same account resets the account's strikes.
+  anthropicRatePolicyFor("anthropic").noteAnthropicRateSuccess(a!);
+  await refuse();
+  expect(anthropicRatePauseUntil(a!)).toBeUndefined();
+  expect(resolveAnthropicAccountForSession("bystander-session", config).accountId).toBe(a!);
+  expect(resolveAnthropicAccountForSession("refused-session", config).accountId).toBe(b!);
+});
+
+test("one request's refusals count as one strike even when its send budget is spent", async () => {
+  const [a] = await seed(2);
+  const config = configFor(() => answer(false));
+  config.anthropicAccountPool = { enabled: true };
+  bindAnthropicSessionAffinity("bystander-session", a!);
+  const cred = getAccountCredential("anthropic", a!)!;
+  const requestKey = {};
+  for (let send = 0; send < 2; send += 1) {
+    const response = refused();
+    bindAnthropicRefusalCredential(response, { provider: "anthropic", accountId: a!, accessToken: cred.access, generation: credentialGeneration(cred) });
+    await rotateAnthropicAccountOnResponse(response, { config, accountId: a!, canRetry: false, requestKey });
+  }
+  expect(anthropicRatePauseUntil(a!)).toBeUndefined();
+  expect(resolveAnthropicAccountForSession("bystander-session", config).accountId).toBe(a!);
 });
 
 test("Retry-After validates dates, fractions and invalid deadlines", () => {

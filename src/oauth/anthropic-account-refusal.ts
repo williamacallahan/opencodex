@@ -181,7 +181,8 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       if (!isAnthropicAccountPoolEnabled(options.config) && !hasAnthropicFailoverQuorum() && !current.paused) return null;
       const now = Date.now();
       const parsedDelay = anthropicRetryAfterMs(response.headers.get("retry-after"), now);
-      const countStrike = !options.canRetry || !options.requestKey
+      // One request supplies one strike per account, however many of its sends are refused.
+      const countStrike = !options.requestKey
         || !(strikeCountedRequests.get(options.requestKey)?.has(sent.accountId));
       if (options.requestKey && countStrike) {
         let seen = strikeCountedRequests.get(options.requestKey);
@@ -199,16 +200,26 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       // between them. A lane that cannot resend (`canRetry: false`) follows the same rule.
       const strike = countStrike
         ? recordAnthropicRateRefusal(sent.accountId, now, {
-          minPauseMs: kind === "transient-rate" ? (parsedDelay ?? ANTHROPIC_SHORT_RETRY_MS) : 0,
+          minPauseMs: parsedDelay ?? (kind === "transient-rate" ? ANTHROPIC_SHORT_RETRY_MS : 0),
         })
         : undefined;
       if (!countStrike && parsedDelay !== undefined) pauseAnthropicRateAdmission(sent.accountId, now + parsedDelay);
       const repeated = (strike?.strikes ?? 1) >= 2;
       if (repeated && alternate) routing.clearAnthropicSessionAffinityForAccount(sent.accountId);
       if (!options.canRetry) {
-        if (repeated && strike?.pauseUntil) console.warn(
-          `[${instance}-pool] ${decision ? `route:#${decision.position} ` : ""}repeated 429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)};`
-          + ` pausing ${Math.max(1, Math.ceil((strike.pauseUntil - now) / 1000))}s${alternate ? ` (next: ${formatAnthropicAccountOrdinal(alternate)})` : ""}`,
+        const route = decision ? `route:#${decision.position} ` : "";
+        // Other sessions' successes keep resetting the account's strikes, and this lane cannot
+        // resend, so a session the account refuses twice would otherwise stay on it for good. That
+        // session alone moves; every other binding stays.
+        if (!repeated && alternate && options.sessionKey
+          && ratePolicy.recordAnthropicSessionRefusal(sent.accountId, options.sessionKey, now) >= 2) {
+          routing.bindAnthropicSessionAffinity(options.sessionKey, alternate, now);
+          console.warn(`[${instance}-pool] ${route}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)} twice for one session;`
+            + ` moving that session to ${formatAnthropicAccountOrdinal(alternate)}`);
+        }
+        if (strike?.pauseUntil) console.warn(
+          `[${instance}-pool] ${route}${repeated ? "repeated " : ""}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)};`
+          + ` pausing ${Math.max(1, Math.ceil((strike.pauseUntil - now) / 1000))}s${repeated && alternate ? ` (next: ${formatAnthropicAccountOrdinal(alternate)})` : ""}`,
         );
         return null;
       }

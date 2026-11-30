@@ -326,7 +326,8 @@ Per-account summaries still key on `accountLogLabel` and ignore the tag
 
 `src/server/prompt-cache-outcome.ts` emits `reuse_schema=1` with a process epoch, expectation,
 reason and coverage alongside the existing usage fields. The line also carries `account`, the
-serving account's digest log label when `ACCOUNT_LOG_LABEL_RE` accepts it, and derives `key_hash`
+serving account's digest log label when `ACCOUNT_LOG_LABEL_RE` accepts it (never on a combo parent's
+line, which stands for every leg), and derives `key_hash`
 from the conversation id or else the harness session, so a conversation served by two accounts is
 visible for providers whose `provider_id` names no account. `src/server/prompt-cache-observer.ts`
 binds the final native physical send to its response and supplies its completed, merged usage;
@@ -369,8 +370,8 @@ detail without prompt bytes. A latch for the observer's lifetime blinded product
 within 52 to 82 minutes of every hub start.
 
 `src/server/prompt-cache-prefix.ts` owns byte-preserving position identities and unsupported shapes.
-A string message content and its single `type,text` block share one identity, because Claude Code
-sends the block form only while that message carries the cache marker.
+A string message content or system prompt and its single `type,text` block share one identity, because
+Claude Code sends the block form only while that message carries the cache marker.
 `src/server/prompt-cache-reuse.ts` owns dispatch-time history, bounded pending memory, expiry and
 measured anchors. Each prefix indexes the retained records directly, in account and insertion order;
 classifying a send does not look each historical version up again by ID. Exact credentials share their observed cache namespace; different credentials

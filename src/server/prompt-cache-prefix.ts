@@ -155,7 +155,7 @@ export function isCachePositionReachable(index: number, breakpoints: readonly Ca
 /** Run in the resident observation worker, after confirmed prefill, never before forwarding.
  * Input is the untouched entity copy; decompression is bounded independently of wire size.
  * Raw representation differences deliberately remain conservative mismatches, except a string
- * content and its one `{"type":"text","text":…}` block, which share an identity.
+ * `content` or `system` and its one `{"type":"text","text":…}` block, which share an identity.
  */
 export async function walkPromptCachePrefix(input: Uint8Array, contentEncoding: string | null = null): Promise<PrefixWalk> {
   const maxBytes = 32 * 1024 * 1024;
@@ -265,8 +265,8 @@ export async function walkPromptCachePrefix(input: Uint8Array, contentEncoding: 
         if (candidate && !cacheable) refuse("invalid_marker");
         const scope = candidate && field(candidate, "scope");
         if (scope) frame("cache-scope", [bytes.subarray(scope.start, scope.end)]);
-        // The API reads a string `content` as its single text block. Claude Code sends the block
-        // form only while that message carries the cache marker and the string form afterwards.
+        // The API reads a string `content` or `system` as its single text block. Claude Code sends
+        // the block form only while that message carries the cache marker and the string form afterwards.
         frame(tier, isString(block) ? [Buffer.from('{"type":"text","text":'), bytes.subarray(block.start, block.end), Buffer.from("}")]
           : spansWithoutMarker(bytes, block));
       }

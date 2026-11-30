@@ -1051,6 +1051,9 @@ describe("prompt_cache.outcome line", () => {
     expect(line).toContain(" account=o1a2b3c ");
     expect(line).toMatch(/key_hash=[0-9a-f]{16}$/);
     expect(line).not.toContain(session);
+    // A combo parent's line stands for every leg, so it names no account.
+    expect(promptCacheOutcomeLine({ ...base, usage: undefined, comboParent: true },
+      { model: "fixture", provider: "combo", accountLogLabel: "o1a2b3c" })).not.toContain("account=");
     // Only a digest label is printed: a hand-written account namespace never reaches the line.
     expect(promptCacheOutcomeLine({ ...base, usage: undefined },
       { model: "fixture", provider: "codex-lb", accountLogLabel: "work@example.com" })).not.toContain("account=");
