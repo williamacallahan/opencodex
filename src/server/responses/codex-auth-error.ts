@@ -21,6 +21,7 @@ import {
   MainAuthJsonChangedDuringRefreshError,
 } from "../../codex/main-account";
 import { NativeProfileError } from "../../codex/native-profile-types";
+import { markCodexLocalRefusal } from "../../codex/local-refusal";
 import { markCodexAccountCooldownResponse, markIssuerCapacityRefusal, markUnavailableTurnOwner } from "../../codex/account-cooldown-response";
 
 export function unavailableCodexTurnOwnerResponse(): Response {
@@ -38,10 +39,10 @@ export interface CodexAuthContextErrorResponseOptions {
 
 export function codexModelAvailabilityErrorResponse(error: CodexModelAvailabilityError): Response {
   if (error.reason === "temporarily_unavailable") {
-    const response = markProxyError(formatErrorResponse(429, "rate_limit_error", error.message), "model_availability");
+    const response = markCodexLocalRefusal(markProxyError(formatErrorResponse(429, "rate_limit_error", error.message), "model_availability"), error.refusal);
     return error.ownerQuotaHeld ? markIssuerCapacityRefusal(response) : response;
   }
-  return markProxyError(formatErrorResponse(400, "invalid_request_error", error.message), "model_availability");
+  return markCodexLocalRefusal(markProxyError(formatErrorResponse(400, "invalid_request_error", error.message), "model_availability"), error.refusal);
 }
 
 /** Actionable sign-in guidance without guessing which upstream revocation cause occurred. */
@@ -52,7 +53,7 @@ export function nativeMainRefreshFailureResponse(error: unknown): Response {
   if (error instanceof MainAccountTokenRefreshError && error.reason === "reauth") {
     // Same sentence the quarantine produces on every later request, so the first refusal and the
     // ones after it do not describe one dead credential two different ways.
-    return markProxyError(formatErrorResponse(401, "authentication_error", CODEX_MAIN_SIGN_IN_REQUIRED_MESSAGE));
+    return markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", CODEX_MAIN_SIGN_IN_REQUIRED_MESSAGE)), "main-sign-in-required");
   }
   if (error instanceof MainAccountTokenRefreshError
     || error instanceof MainAuthJsonChangedDuringRefreshError
@@ -83,7 +84,7 @@ export function nativeMainRefreshFailureResponse(error: unknown): Response {
     headers.set("Retry-After", "1");
     return markProxyError(new Response(response.body, { status: response.status, headers }));
   }
-  return markProxyError(formatErrorResponse(401, "authentication_error", "No usable Codex main credential to serve this request"));
+  return markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", "No usable Codex main credential to serve this request")), "main-credential-missing");
 }
 
 /** Shared HTTP contract for Codex auth-context failures on Responses surfaces. */
@@ -121,26 +122,27 @@ export function mapCodexAuthContextErrorToResponse(
     if (error.accountId === MAIN_CODEX_ACCOUNT_ID) {
       return nativeMainRefreshFailureResponse(error.cause);
     }
-    return markProxyError(formatErrorResponse(
+    return markCodexLocalRefusal(markProxyError(formatErrorResponse(
       401,
       "authentication_error",
       "Selected Codex account needs reauthentication",
-    ));
+    )), "needs-reauthentication");
   }
   if (error instanceof CodexModelAvailabilityError) {
     return codexModelAvailabilityErrorResponse(error);
   }
   if (error instanceof CodexPoolAuthenticationError || error instanceof CodexDirectAuthenticationError) {
-    return markProxyError(formatErrorResponse(401, "authentication_error",
+    return markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error",
       error instanceof CodexPoolAuthenticationError && error.quarantinedMain
-        ? CODEX_MAIN_SIGN_IN_REQUIRED_MESSAGE : error.message));
+        ? CODEX_MAIN_SIGN_IN_REQUIRED_MESSAGE : error.message)),
+      error instanceof CodexPoolAuthenticationError ? error.refusal : "direct-authentication");
   }
   if (error instanceof CodexMainSubstitutionUnavailableError) {
-    return markProxyError(formatErrorResponse(
+    return markCodexLocalRefusal(markProxyError(formatErrorResponse(
       401,
       "authentication_error",
       "No usable Codex main credential to serve this request",
-    ));
+    )), "main-substitution-unavailable");
   }
   return undefined;
 }

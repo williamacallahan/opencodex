@@ -307,6 +307,18 @@ The message says no additional provider request was sent when the current reques
 physical sends; an admission refusal before its first send retains the no-provider wording.
 Coverage: `tests/responses/chat-native-spend.test.ts` and `tests/responses/responses-spend-contract-c.test.ts`.
 
+## Local account-selection refusals
+
+A Codex auth-context error that `mapCodexAuthContextErrorToResponse` (`src/server/responses/codex-auth-error.ts`) or the direct
+re-authentication refusal in `src/server/responses/core-auth.ts` turns into a response carries a closed refusal code from
+`src/codex/local-refusal.ts`. Every `CodexPoolAuthenticationError` is constructed with its code (`refusal` option), one member per
+throw site, so a log never infers the cause from message text. The code is a process-local mark on the `Response` and survives
+`consumeComboFailure`; no header or body field carries it to a client. `warnComboTargetFailure` appends it as `local=<code>`
+to the `[combo] ... failed with` warning, `recordLocalRefusalFailure` keeps it on the attempt so the final
+`level=warn upstream failure` line prints the same token, and a zero-send 401 also sets the request's existing `localTerminalReason`.
+A zero-send 401 that carries the mark cools nothing: `failureCooldownScope` is `none`, because the next selection costs milliseconds and a cooled
+provider would answer 503 for the whole cooldown. A 401 the upstream sent, and every local 429, keep their own scope and handling.
+
 ## Luna Reserve leg order
 
 `src/server/responses/combo-luna-legs.ts` plans one extra native leg for a `failover` combo whose native

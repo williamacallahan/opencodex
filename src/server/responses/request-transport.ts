@@ -294,9 +294,18 @@ export async function prepareResponsesTransport(
       // account whose own roster omits the model. Callers abandon the send on null.
       if (antigravityModelRefusal(config, route.providerName, candidate.accountId, route.modelId)) return null;
       if (anthropicRouting && anthropicManualSelectionGeneration !== anthropicRouting.captureAnthropicManualSelectionGeneration()) return null;
+      // An already-bound session uses its own account without becoming the default for new sessions,
+      // as on native Messages. Committing it would replace the active account an operator selected.
+      const bound = anthropicInstance !== undefined && candidate.accountId !== oauthSelection.accountId
+        ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId) : null;
+      const retainsAffinity = bound?.reason === "affinity" && bound.accountId === candidate.accountId;
+      // A stale affinity proposal or same-account retry: the session moved while this request waited.
+      // Committing the old candidate would replace both the active account and the newer binding.
+      if (bound && bound.accountId !== candidate.accountId
+        && (anthropicReason === "affinity" || servingOAuthSnapshot?.accountId === candidate.accountId)) return null;
       const committed = genericAffinityMode
         ? admitGenericSessionAccount(config, route.providerName, oauthSelection, candidate, route.modelId, genericAffinityMode)
-        : await commitOAuthAccountSelection(route.providerName, candidate.accountId, {
+        : retainsAffinity ? oauthSelection : await commitOAuthAccountSelection(route.providerName, candidate.accountId, {
         expectedSelection: oauthSelection,
         expectedCredentialGeneration: candidate.generation,
         requireUsableAccount: true,
@@ -306,7 +315,7 @@ export async function prepareResponsesTransport(
       if (anthropicRouting && anthropicManualSelectionGeneration !== anthropicRouting.captureAnthropicManualSelectionGeneration()) return null;
       if (committed) {
         if (anthropicInstance) anthropicRouteDecision = currentAnthropicRouteDecision();
-        if (anthropicInstance !== undefined && !anthropicRouting!.commitAnthropicSelectionRouting(
+        if (anthropicInstance !== undefined && !retainsAffinity && !anthropicRouting!.commitAnthropicSelectionRouting(
           candidate.accountId, oauthSelection, committed,
           { config, sessionKey: anthropicSessionKey, reason: anthropicReason, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId },
         )) return null;
@@ -631,6 +640,13 @@ export async function prepareResponsesTransport(
     if (anthropicInstance) {
       anthropicRouteDecision = currentAnthropicRouteDecision();
       if (anthropicRouteDecision && !routeCandidates(anthropicRouting!.getEligibleAnthropicAccounts(Date.now(), route.modelId), anthropicRouteDecision).includes(binding.snapshot.accountId)) return false;
+      // A send on a bound account that is not the active one is authorized only by that binding,
+      // so a reset or a move of the session since admission withdraws it.
+      if (binding.selection.accountId !== binding.snapshot.accountId) {
+        if (anthropicManualSelectionGeneration !== anthropicRouting!.captureAnthropicManualSelectionGeneration()) return false;
+        const live = anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId);
+        if (live.reason !== "affinity" || live.accountId !== binding.snapshot.accountId) return false;
+      }
     }
     const selected = captureOAuthAccountSelection(route.providerName);
     const row = getAccountCredentialWithStatus(route.providerName, binding.snapshot.accountId);

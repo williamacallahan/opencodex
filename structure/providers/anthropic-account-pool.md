@@ -516,7 +516,7 @@ Regression coverage: `tests/adapters/anthropic/anthropic-model-weekly-admission.
 
 `src/server/messages-native-oauth.ts` binds native Claude Messages through the same session,
 model-route and generation-fenced account authority as Responses. It rechecks current model routes
-across asynchronous preparation and before sending. An already-bound native session keeps its
+across asynchronous preparation and before sending. An already-bound session, native or Responses, keeps its
 eligible account without changing the active account for new sessions. A manual selection fences in-flight
 picks and steers unbound sessions; a bound session keeps its account while that account can serve it.
 `src/server/messages-native.ts` preserves caller message/cache structure while substituting the
