@@ -17,7 +17,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import { getConfigDir } from "../../config";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
@@ -277,12 +277,14 @@ export function sourceIdentityMatches(dbHandle: Database, revision: UsageLogRevi
     && storedBirthtimeMs === Number(revision.birthtimeMs);
 }
 
-// After a required removal fails, the same removal is not attempted again for this long: its retries
-// sleep on the serving thread, and an index file that can never be deleted (permissions) would
-// otherwise repeat that stall on every refresh.
+// After a removal fails, the same removal is not attempted again for this long: its retries sleep on
+// the serving thread, and a file that can never be deleted (permissions) would otherwise repeat that
+// stall on every refresh. The failure belongs to the file that failed: once the path is gone or holds
+// another file, the memory of it is dropped.
 const REMOVAL_COOLDOWN_MS = 60_000;
 let removalCooldownMs = REMOVAL_COOLDOWN_MS;
-const removalFailures = new Map<string, { at: number; error: unknown }>();
+interface RemovalFailure { at: number; error: unknown; required: boolean; identity: string | null }
+const removalFailures = new Map<string, RemovalFailure>();
 
 /** Test seam: the pause after a failed removal; `undefined` restores the default and forgets failures. */
 export function setRequestHistoryRemovalCooldownForTests(ms: number | undefined): void {
@@ -290,21 +292,49 @@ export function setRequestHistoryRemovalCooldownForTests(ms: number | undefined)
   if (ms === undefined) removalFailures.clear();
 }
 
+function fileIdentity(path: string): string | null {
+  try {
+    const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+    return stat ? `${stat.dev}:${stat.ino}` : null;
+  } catch {
+    // An unreadable parent tells nothing about the file; the caller treats it like a missing one.
+    return null;
+  }
+}
+
+/** The remembered failure for `path` while its window is open and the failed file is still there. */
+function activeRemovalFailure(path: string): RemovalFailure | undefined {
+  const failure = removalFailures.get(path);
+  if (!failure) return undefined;
+  if (performance.now() - failure.at < removalCooldownMs) {
+    const identity = fileIdentity(path);
+    // A failure recorded without an identity stays until the path is gone.
+    if (identity !== null && (failure.identity === null || identity === failure.identity)) return failure;
+  }
+  removalFailures.delete(path);
+  return undefined;
+}
+
 // The message reaches management API clients, so it carries neither the index path nor errno text;
 // the original error stays in `cause` for the server-side warning.
-function removalBusyError(cause: unknown): RequestHistoryIndexBusyError {
-  return new RequestHistoryIndexBusyError("request-history index is being rebuilt", 1, { cause });
+function removalBusyError(failure: RemovalFailure): RequestHistoryIndexBusyError {
+  const remainingSeconds = Math.max(1, Math.ceil((removalCooldownMs - (performance.now() - failure.at)) / 1000));
+  return new RequestHistoryIndexBusyError("request-history index is being rebuilt", remainingSeconds, { cause: failure.error });
+}
+
+/** Refuse at once while a required removal of this index file is remembered as failed. */
+function assertIndexRemovalNotCoolingDown(path: string): void {
+  const failure = activeRemovalFailure(path);
+  if (failure?.required) throw removalBusyError(failure);
 }
 
 /**
  * Remove the index file and its WAL side files. With `mustRemove`, a database file that survives the
  * retries throws the busy error: the caller would otherwise initialize over the old populated file.
+ * A best-effort removal that failed is skipped silently until its window has passed.
  */
 function removeIndexFiles(path: string, options: { mustRemove: boolean }): void {
-  if (options.mustRemove) {
-    const failure = removalFailures.get(path);
-    if (failure && performance.now() - failure.at < removalCooldownMs) throw removalBusyError(failure.error);
-  }
+  if (!options.mustRemove && activeRemovalFailure(path)) return;
   // Windows: a partially-opened handle from a failed `new Database` can hold
   // the file briefly after the throw. Retry the unlink before recreating.
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -321,10 +351,11 @@ function removeIndexFiles(path: string, options: { mustRemove: boolean }): void 
         return;
       }
       if (attempt === 4) {
-        if (!options.mustRemove) return;
-        removalFailures.set(path, { at: performance.now(), error });
-        console.warn(`[request-history] the index file could not be removed (${(error as NodeJS.ErrnoException).code ?? "unknown"}); refreshes report it busy for ${Math.round(removalCooldownMs / 1000)}s`);
-        throw removalBusyError(error);
+        const failure: RemovalFailure = { at: performance.now(), error, required: options.mustRemove, identity: fileIdentity(path) };
+        removalFailures.set(path, failure);
+        console.warn(`[request-history] an index file could not be removed (${(error as NodeJS.ErrnoException).code ?? "unknown"}); ${options.mustRemove ? "refreshes report it busy" : "removal is not retried"} for ${Math.round(removalCooldownMs / 1000)}s`);
+        if (options.mustRemove) throw removalBusyError(failure);
+        return;
       }
       Bun.sleepSync(50);
     }
@@ -354,6 +385,9 @@ function openIndexDb(): Database {
   if (integrityDrain) throw new IntegrityHandedOff(integrityDrain);
   const path = indexDbPath();
   if (db) return db;
+  // Every open passes here, so a file that could not be removed is refused before SQLite or the
+  // integrity check touches it again.
+  assertIndexRemovalNotCoolingDown(path);
   const legacyPath = legacyHistoryIndexPath(getConfigDir());
   removeIndexFiles(legacyPath, { mustRemove: false });
   removeAbandonedBuilds(legacyPath);
@@ -501,7 +535,8 @@ function startWorkerRebuild(reason: string, revision: UsageLogRevision): WorkerR
       if (lifetime === indexLifetime && !(error instanceof RequestHistoryIndexStaleError)) {
         workerFailure = { at: Date.now(), error, consecutive: (workerFailure?.consecutive ?? 0) + 1 };
         // The only place the cause is printed: the busy answer clients get carries fixed text.
-        console.warn(`[request-history] background index rebuild failed: ${error instanceof Error ? error.message : String(error)}`);
+        const code = (error as { code?: unknown } | null)?.code;
+        console.warn(`[request-history] background index rebuild failed (${typeof code === "string" || typeof code === "number" ? code : error instanceof Error ? error.constructor.name : typeof error})`);
       }
       throw error;
     })

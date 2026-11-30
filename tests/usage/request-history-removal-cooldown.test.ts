@@ -3,7 +3,7 @@
  * client sees must not carry the filesystem path or errno text.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -12,6 +12,7 @@ import {
   requestHistoryDb,
   setRequestHistoryRemovalCooldownForTests,
 } from "../../src/routing/history/indexer";
+import { HISTORY_DB_FILENAME, legacyHistoryIndexPath } from "../../src/routing/history/schema";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { resetUsageReadCacheForTests, usageLogPath, type PersistedUsageEntry } from "../../src/usage/log";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
@@ -74,6 +75,7 @@ afterEach(async () => {
   console.warn = realWarn;
   if (indexDir) chmodSync(indexDir, 0o700);
   indexDir = "";
+  if (testDir) chmodSync(testDir, 0o700);
   closeRequestHistoryIndex();
   setRequestHistoryRemovalCooldownForTests(undefined);
   await flushConfigDirHardeningForTests();
@@ -114,5 +116,47 @@ describe.skipIf(!canBlockUnlink)("an index file that cannot be removed", () => {
     const meta = await openRequestHistoryIndex();
     expect(meta.indexedRows).toBe(3);
     expect(rowsInIndex()).toBe(3);
+  });
+
+  test("refreshes inside the window advertise the remaining window, not one second", async () => {
+    setRequestHistoryRemovalCooldownForTests(30_000);
+    await indexThenForceReset();
+    const first = await openRequestHistoryIndex().catch((error: unknown) => error);
+    expect(first).toMatchObject({ name: "RequestHistoryIndexBusyError", retryAfterSeconds: 30 });
+    const second = await openRequestHistoryIndex().catch((error: unknown) => error) as { name: string; retryAfterSeconds: number };
+    expect(second.name).toBe("RequestHistoryIndexBusyError");
+    expect(second.retryAfterSeconds).toBeGreaterThan(1);
+    expect(second.retryAfterSeconds).toBeLessThanOrEqual(30);
+  });
+
+  test("an index file deleted or replaced after the failure does not inherit its cooldown", async () => {
+    setRequestHistoryRemovalCooldownForTests(30_000);
+    await indexThenForceReset();
+    await expect(openRequestHistoryIndex()).rejects.toMatchObject({ name: "RequestHistoryIndexBusyError" });
+    chmodSync(indexDir, 0o700);
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(join(indexDir, `${HISTORY_DB_FILENAME}${suffix}`), { force: true });
+    const meta = await openRequestHistoryIndex();
+    expect(meta.indexedRows).toBe(3);
+    expect(rowsInIndex()).toBe(3);
+  });
+
+  test("a legacy index file that cannot be removed does not stop the index from being served", async () => {
+    writeLedger(ledger(5));
+    await openRequestHistoryIndex();
+    closeRequestHistoryIndex();
+    const legacyPath = legacyHistoryIndexPath(testDir);
+    writeFileSync(legacyPath, "legacy");
+    chmodSync(testDir, 0o500);
+    // Without a timing assertion this cannot tell "skipped" from "retried"; the one warning per
+    // window is what separates them.
+    for (let refresh = 0; refresh < 2; refresh++) {
+      const meta = await openRequestHistoryIndex();
+      expect(meta.indexedRows).toBe(5);
+      expect(rowsInIndex()).toBe(5);
+      closeRequestHistoryIndex();
+    }
+    expect(existsSync(legacyPath)).toBe(true);
+    expect(warnings.filter(line => line.includes("could not be removed"))).toHaveLength(1);
+    expect(warnings.join("\n")).not.toContain(testDir);
   });
 });
