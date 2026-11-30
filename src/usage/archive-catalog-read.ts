@@ -6,11 +6,13 @@
 import { closeSync, fstatSync, lstatSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import {
-  archiveSegmentFileName, catalogTotalsFileName, identityOf, sameIdentity, type ArchiveRefusalReason,
+  archiveSegmentFileName, catalogTotalsFileName, identityOf, sameIdentity, type ArchiveRefusalReason, type FileIdentity,
 } from "./archive-binding";
 import { ArchiveCatalogError, inspectArchiveBinding, openArchiveCatalog, type ArchiveCatalog, type BoundArchiveBinding } from "./archive-catalog";
 import type { AttachedTotals, CatalogTotalsRecord } from "./archive-catalog-totals";
 import { ArchiveTrimError, type LiveState, type PublishedSegment } from "./archive-catalog-trim";
+import type { PendingArchiveDeletion } from "./archive-catalog-expiry";
+import { tryFileFlock } from "../lib/file-flock";
 import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { openReadOnly, revisionOf } from "./ledger-retention-files";
 import { usageLogPath } from "./log";
@@ -118,7 +120,9 @@ function serve(known: Retained): ArchiveCatalogView {
   return known.view;
 }
 
-const unavailable = (reason: ArchiveRefusalReason | "creating"): ArchiveCatalogViewError => new ArchiveCatalogViewError("unavailable", reason);
+/** A lock or a hot journal another process holds is a retry; every other refusal is a catalog that cannot be read. */
+const unavailable = (reason: ArchiveRefusalReason | "creating"): ArchiveCatalogViewError =>
+  new ArchiveCatalogViewError(reason === "catalog-busy" || reason === "rollback-required" ? "changed" : "unavailable", reason);
 
 /** A changed version, or a first look: reinspect the store, reuse the connection when it is still the catalog's, and read the records once. */
 function refresh(home: string): ArchiveCatalogView | undefined {
@@ -197,20 +201,42 @@ export function assertArchiveCatalogViewCurrent(view: ArchiveCatalogView): void 
     || !ledgerIsPublished(view.binding, view.live)) throw new ArchiveCatalogViewError("changed");
 }
 
+/** What an open descriptor must still be: a regular single-link file on the store's device with the recorded identity, length and revision, and the one its name resolves to. */
+function matchesRecorded(
+  fd: number, path: string, store: BigIntStats, recorded: { identity: FileIdentity; bytes: number; revision: string },
+): boolean {
+  const stat = fstatSync(fd, { bigint: true });
+  const named = lstatOrNothing(path);
+  return stat.isFile() && stat.nlink === 1n && stat.dev === store.dev && sameIdentity(recorded.identity, identityOf(stat))
+    && Number(stat.size) === recorded.bytes && revisionOf(stat) === recorded.revision
+    && named !== undefined && named.isFile() && named.dev === stat.dev && named.ino === stat.ino;
+}
+
+/** The store directory, only while it is the one the binding recorded. */
+function verifiedStore(binding: BoundArchiveBinding): BigIntStats | undefined {
+  const store = lstatOrNothing(binding.storeDir);
+  return store && store.isDirectory() && sameIdentity(binding.identities.store, identityOf(store)) ? store : undefined;
+}
+
+const isMissing = (error: unknown): boolean => error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
+
 /**
  * Open the named catalog object and hand `read` a descriptor, only while it is that object: a regular
  * single-link file on the store's current device (a persisted device number is never compared, since btrfs
  * can renumber it across a boot), with the recorded identity, length and nanosecond revision, and the one
  * the name resolves to. The same is checked again after `read`; any mismatch, or a segment whose receipt
- * recorded no revision, returns nothing and the caller treats the object as failed.
+ * recorded no revision, returns nothing and the caller treats the object as failed. A shared lock on that
+ * same descriptor is taken before the first check and held until it closes, so expiry cannot unlink the
+ * object under a reader: an exclusive holder is "changed" (retry), and a platform without `flock` is "unavailable".
  */
 export async function withVerifiedArchiveObject<T>(
   binding: BoundArchiveBinding, object: PublishedSegment | AttachedTotals, read: (fd: number) => Promise<T>,
 ): Promise<T | undefined> {
   if (object.revision === undefined) return undefined;
+  const recorded = { identity: object.identity, bytes: object.bytes, revision: object.revision };
   const path = join(binding.storeDir, "phase" in object ? catalogTotalsFileName(object.segmentId) : archiveSegmentFileName(object.segmentId));
-  const store = lstatOrNothing(binding.storeDir);
-  if (!store || !store.isDirectory() || !sameIdentity(binding.identities.store, identityOf(store))) return undefined;
+  const store = verifiedStore(binding);
+  if (!store) return undefined;
   let fd: number;
   try {
     fd = openReadOnly(path);
@@ -219,17 +245,48 @@ export async function withVerifiedArchiveObject<T>(
     throw error;
   }
   try {
-    const verified = (): boolean => {
-      const stat = fstatSync(fd, { bigint: true });
-      const named = lstatOrNothing(path);
-      return stat.isFile() && stat.nlink === 1n && stat.dev === store.dev && sameIdentity(object.identity, identityOf(stat))
-        && Number(stat.size) === object.bytes && revisionOf(stat) === object.revision
-        && named !== undefined && named.isFile() && named.dev === stat.dev && named.ino === stat.ino;
-    };
-    if (!verified()) return undefined;
+    const lock = tryFileFlock(fd, "shared");
+    if (lock !== "locked") throw new ArchiveCatalogViewError(lock === "contended" ? "changed" : "unavailable");
+    if (!matchesRecorded(fd, path, store, recorded)) return undefined;
     const result = await read(fd);
-    return verified() ? result : undefined;
+    return matchesRecorded(fd, path, store, recorded) ? result : undefined;
   } finally {
     closeSync(fd);
+  }
+}
+
+export type ArchiveObjectForExpiry = { kind: "locked"; fd: number; path: string } | { kind: "absent" | "held" | "unverified" };
+
+/**
+ * One object of a pending deletion, opened for removal: the exclusive lock is taken first, and only then is the
+ * object checked against the recorded identity, length and revision by the predicate readers use. `locked` hands the
+ * descriptor to the caller, which closes it (closing drops the lock); `held` is a reader or a build holding the
+ * object; `absent` is a missing name (or an object the slot does not record); anything else, a substituted or
+ * hard-linked file or no locking support, is `unverified` and is left alone.
+ */
+export function openArchiveObjectForExpiry(binding: BoundArchiveBinding, deletion: PendingArchiveDeletion, object: "raw" | "totals"): ArchiveObjectForExpiry {
+  const recorded = object === "raw" ? deletion.raw : deletion.totals;
+  if (recorded === null) return { kind: "absent" };
+  if (!("revision" in recorded) || recorded.revision === undefined) return { kind: "unverified" };
+  const store = verifiedStore(binding);
+  if (!store) return { kind: "unverified" };
+  const path = join(binding.storeDir, object === "raw" ? archiveSegmentFileName(deletion.raw.segmentId) : catalogTotalsFileName(deletion.raw.segmentId));
+  let fd: number;
+  try {
+    fd = openReadOnly(path);
+  } catch (error) {
+    return { kind: isMissing(error) ? "absent" : "unverified" };
+  }
+  // The descriptor is the caller's only once it is handed over: any other exit, a verifier that throws included, closes it and drops the lock.
+  let handedOver = false;
+  try {
+    const lock = tryFileFlock(fd, "exclusive");
+    if (lock === "locked" && matchesRecorded(fd, path, store, { identity: recorded.identity, bytes: recorded.bytes, revision: recorded.revision })) {
+      handedOver = true;
+      return { kind: "locked", fd, path };
+    }
+    return { kind: lock === "contended" ? "held" : "unverified" };
+  } finally {
+    if (!handedOver) closeSync(fd);
   }
 }

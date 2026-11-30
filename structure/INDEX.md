@@ -616,6 +616,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/ledger-retention-catalog-totals.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-channel.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-engine.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/ledger-retention-expiry.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-files.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-objects.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-protocol.ts` | [`usage-archive.md`](usage-archive.md) |
