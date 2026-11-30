@@ -19,8 +19,13 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
   let latest: OcxUsage | undefined;
   let failed = false;
   let lineBytes = 0;
-  const sse = contentType?.split(";")[0]?.trim().toLowerCase() === "text/event-stream";
-  const observer = createPassthroughPayloadObserver(contentType, null, 512 * 1024, payload => {
+  const mediaType = contentType?.split(";")[0]?.trim().toLowerCase();
+  const sse = mediaType === "text/event-stream";
+  // Nothing else carries usage, so such a body is not copied or inflated at all.
+  if (!sse && mediaType !== "application/json") return undefined;
+  const maxJsonBytes = 512 * 1024;
+  let remainingJsonBytes = maxJsonBytes;
+  const observer = createPassthroughPayloadObserver(contentType, null, maxJsonBytes, payload => {
     for (const envelope of Array.isArray(payload) ? payload : [payload]) {
       if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) continue;
       const response = (envelope as { response?: unknown }).response;
@@ -58,7 +63,11 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
     observer.observe(chunk);
   };
   decoder?.on("data", (part: Buffer) => {
-    try { accept(part); } catch { abandon(); }
+    try {
+      accept(part);
+      // Past the observer's JSON limit no usage can be read, so the rest is not inflated.
+      if (!sse && (remainingJsonBytes -= part.byteLength) < 0) abandon();
+    } catch { abandon(); }
   });
   decoder?.once("end", () => drained?.resolve());
   decoder?.once("error", abandon);

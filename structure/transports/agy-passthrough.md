@@ -54,7 +54,8 @@ cache reading; an absent one leaves the cache reading unknown. The reader sees e
 enqueued it for the client and never changes, delays or fails the relayed bytes: every fault and every bound
 gives the usage up instead. It reads SSE and JSON through the bounded payload observer, and gzip and deflate
 through a decoder with 16 KiB output blocks fed without awaiting; brotli, zstd and stacked codings are not
-read. Usage is dropped when an SSE line passes 64 KiB, when 256 writes or 1 MiB wait on the decoder, when the
+read, and a body that is neither SSE nor JSON is not read at all. Usage is dropped, and a compressed
+body is no longer inflated, when decoded JSON passes 512 KiB; usage is also dropped when an SSE line passes 64 KiB, when 256 writes or 1 MiB wait on the decoder, when the
 decoder errors, and when a finished response's compressed copy has not drained within 100 ms, which bounds how
 long the request log and the turn lease wait on the reader. A cancelled or failed relay records no usage. The
 reader adds about 1 microsecond per SSE event (measured on a 2,000-event stream), independent of chunking
