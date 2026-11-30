@@ -1059,6 +1059,7 @@
         "src/usage/archive-catalog-schema.ts",
         "src/usage/archive-catalog-trim.ts",
         "src/usage/archive-catalog.ts",
+        "src/usage/archive-names.ts",
         "src/usage/archive-query.ts",
         "src/usage/archive-row-attribution.ts",
         "src/usage/archive-rows.ts",

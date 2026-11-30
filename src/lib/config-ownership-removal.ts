@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, unlinkSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
-import { ARCHIVE_MARKER_FILENAME } from "../usage/archive-binding";
+import { ARCHIVE_MARKER_FILENAME } from "../usage/archive-names";
 import { isWindowsReparsePoint, nativeReparseProbeApplies } from "./private-sqlite-path";
 import { isCurrentWindowsProcessElevated } from "./windows-elevation";
 import { verifyWindowsEntriesAcl, WINDOWS_OWNER_ACL_TIMEOUT_MS, type WindowsAclEntry } from "./windows-owner-acl";
@@ -117,6 +117,8 @@ function walkTrusted(
   visited: Visited,
   /** The last component may be a regular file: a link in the tree can name a file. */
   finalMayBeFile = false,
+  /** A root whose usage-history entries are never looked at: stepping onto one ends the walk incomplete. */
+  protectedRoot?: string,
 ): Walk {
   let current = start;
   const meaningful = parts.filter(part => part !== "" && part !== ".");
@@ -124,6 +126,7 @@ function walkTrusted(
     const last = index === meaningful.length - 1;
     if (part === "..") { current = dirname(current); continue; }
     const next = join(current, part);
+    if (protectedRoot !== undefined && samePath(current, protectedRoot) && isUsageHistoryPath([part])) return { path: current, complete: false };
     let entry: Stats;
     try {
       entry = lstatSync(next);
@@ -136,7 +139,7 @@ function walkTrusted(
       visited.add(next);
       const target = readlinkSync(next);
       const walked = walkTrusted(
-        isAbsolute(target) ? parse(target).root : current, target.split(sep), euid, depth + 1, visited, finalMayBeFile && last,
+        isAbsolute(target) ? parse(target).root : current, target.split(sep), euid, depth + 1, visited, finalMayBeFile && last, protectedRoot,
       );
       if (!walked.complete) return walked;
       current = walked.path;
@@ -452,11 +455,12 @@ function onlyThisAccountCanChange(configDir: string): boolean {
   const rootPath = realpathSync.native(configDir);
   // Each link is resolved the way the kernel does, through trusted directories and links only, so a
   // link that leaves the root on the way back into it is refused as well.
+  const marked = usageBindingMarkerPresent(configDir);
   const tree = rootTree(rootPath, link => {
     const linkVisited: Visited = new Set();
-    const walked = walkTrusted(dirname(link), [basename(link)], euid, 0, linkVisited, true);
+    const walked = walkTrusted(dirname(link), [basename(link)], euid, 0, linkVisited, true, marked ? rootPath : undefined);
     return walked.complete ? { path: realpathSync.native(walked.path), visited: [...linkVisited] } : null;
-  }, usageBindingMarkerPresent(configDir));
+  }, marked);
   if (tree === null) return false;
   const ancestors = rootAncestors(rootPath);
   if (!ancestors.every(path => posixTrustedAncestor(lstatSync(path), euid))) return false;

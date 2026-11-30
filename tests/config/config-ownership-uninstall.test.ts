@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CONFIG_OWNER_FILE,
+  CONFIG_OWNERSHIP_LOCK,
   CONFIG_UNINSTALL_MANIFEST,
+  historyOnlyListing,
   recordOwnedConfigPath,
   removeOwnedConfigState,
 } from "../../src/lib/config-ownership";
@@ -609,21 +611,66 @@ describe("uninstall and usage history", () => {
     } finally { removeTreeWithRetry(parent); }
   });
 
-  noPlatformWindows("a repeat uninstall removes the config mutation lock database and keeps history", () => {
+  noPlatformWindows("a repeat uninstall leaves the config mutation lock database in place and keeps history", () => {
     const { parent, dir, history } = historyHome();
     try {
       writeFileSync(join(dir, "usage-store.json"), "{}");
       expect(removeOwnedConfigState(dir).status).toBe("partial");
-      const ids = [history[0]!, join(dir, "usage-store.json")].map(path => identityOf(path));
-      writeFileSync(join(dir, "config-mutation.sqlite"), "");
-      writeFileSync(join(dir, "config-mutation.sqlite-journal"), "");
+      const kept = [history[0]!, join(dir, "usage-store.json")];
+      const ids = kept.map(path => identityOf(path));
+      const locks = ["config-mutation.sqlite", "config-mutation.sqlite-journal"].map(name => join(dir, name));
+      for (const path of locks) writeFileSync(path, "");
+      const lockIds = locks.map(path => identityOf(path));
       const result = removeOwnedConfigState(dir);
       expect(result.status).toBe("partial");
-      expect(existsSync(join(dir, "config-mutation.sqlite"))).toBe(false);
-      expect(existsSync(join(dir, "config-mutation.sqlite-journal"))).toBe(false);
-      expect([history[0]!, join(dir, "usage-store.json")].map(path => identityOf(path))).toEqual(ids);
+      expect(result.residualPaths).toEqual(expect.arrayContaining(kept));
+      expect(locks.map(path => identityOf(path))).toEqual(lockIds);
+      expect(kept.map(path => identityOf(path))).toEqual(ids);
       expect(readFileSync(history[0]!, "utf8")).toBe("{\"row\":1}\n");
     } finally { removeTreeWithRetry(parent); }
+  });
+
+  noPlatformWindows("a leftover uninstall lock file is tolerated beside history and is not removed", () => {
+    const { parent, dir, history } = historyHome();
+    try {
+      writeFileSync(join(dir, "usage-store.json"), "{}");
+      expect(removeOwnedConfigState(dir).status).toBe("partial");
+      const lock = join(dir, CONFIG_OWNERSHIP_LOCK);
+      writeFileSync(lock, "");
+      const lockId = identityOf(lock);
+      const result = removeOwnedConfigState(dir);
+      expect(result.status).toBe("partial");
+      expect(result.residualPaths).toContain(history[0]!);
+      expect(identityOf(lock)).toBe(lockId);
+      expect(readFileSync(history[0]!, "utf8")).toBe("{\"row\":1}\n");
+    } finally { removeTreeWithRetry(parent); }
+  });
+
+  test("the history-only listing rule matches the marker case-insensitively and needs another history entry", () => {
+    expect(historyOnlyListing(["USAGE-STORE.JSON", "usage.jsonl", "config-mutation.sqlite"])).toEqual(["USAGE-STORE.JSON", "usage.jsonl"]);
+    expect(historyOnlyListing(["usage-store.json"])).toBeNull();
+    expect(historyOnlyListing(["USAGE-STORE.JSON", CONFIG_OWNERSHIP_LOCK])).toBeNull();
+    expect(historyOnlyListing(["usage.jsonl"])).toBeNull();
+    expect(historyOnlyListing(["usage-store.json", "usage.jsonl", "foreign.txt"])).toBeNull();
+  });
+
+  noPlatformWindows("an elevated check refuses a link that passes through a protected history entry, without reading it", () => {
+    const parent = mkdtempSync(join(realpathSync(tmpdir()), "ocx-config-history-elevated-"));
+    const dir = join(parent, "config");
+    setUninstallElevationProbeForTests(() => true);
+    try {
+      mkdirSync(join(dir, "usage-archive"), { recursive: true });
+      writeFileSync(join(dir, "usage-archive", "segment.jsonl"), "kept");
+      writeFileSync(join(dir, "other-state.json"), "owned");
+      symlinkSync("usage-archive/../other-state.json", join(dir, "alias"));
+      const archiveId = identityOf(join(dir, "usage-archive"));
+      // Without a marker the link stays inside the home and is accepted.
+      expect(elevatedRemovalRefusal(dir)).toBeNull();
+      writeFileSync(join(dir, "usage-store.json"), "{}");
+      expect(elevatedRemovalRefusal(dir)).toBe(ELEVATED_UNINSTALL_REFUSAL);
+      expect(identityOf(join(dir, "usage-archive"))).toBe(archiveId);
+      expect(readFileSync(join(dir, "usage-archive", "segment.jsonl"), "utf8")).toBe("kept");
+    } finally { setUninstallElevationProbeForTests(null); removeTreeWithRetry(parent); }
   });
 
   noPlatformWindows("a metadata-free home with a foreign file besides history is refused and nothing is removed", () => {

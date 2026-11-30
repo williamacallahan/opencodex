@@ -29,7 +29,9 @@ definitions and structural checks), `src/usage/archive-catalog-trim.ts` (the sta
 `src/usage/archive-binding.ts` (marker format, filesystem checks, mount lookup) hold the durable record of
 which archive objects are the hub's own. No production code calls any of them: no start binds a home,
 rolls a hot journal back or resolves a trim operation, because nothing opens the catalog, and the trim
-below stays suspended until a caller exists. A home with no `usage-store.json` and no `usage-archive/.opencodex-usage-store` is `unbound` and
+below stays suspended until a caller exists. The marker's filename alone lives in
+`src/usage/archive-names.ts`, a module with no imports: config ownership reads it to preserve history on
+uninstall, and that code loads on the proxy's core path. A home with no `usage-store.json` and no `usage-archive/.opencodex-usage-store` is `unbound` and
 behaves exactly as the suspended trim above describes; `tests/usage/usage-archive-leftovers.test.ts`
 compares the status and both archive route bodies, values included, from before and after the module is
 loaded and asked about the home, against bytes and values captured independently, and checks that no marker

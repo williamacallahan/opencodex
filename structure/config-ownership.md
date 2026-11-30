@@ -118,8 +118,13 @@ prefixes reserve the replay and trim-artifact names before they exist. The run r
 deletes the metadata, and ends `partial` with the preserved entries as residual paths; a repeat run on a home
 holding only those entries returns the same partial result. A home without the marker is removed as before. The elevated-run walk prunes those names at the root
 without listing or stat-ing them, and refuses a non-history link that resolves into them. A repeat run with
-no metadata left reports the same partial result only when the listing holds the marker and history and
-nothing else but the config mutation lock database (which that run removes); otherwise it stays refused.
+no metadata left reports the same partial result when the marker (matched case-insensitively, as the first run's
+`lstat` is) and at least one other history entry are present and every other entry is the config mutation lock
+database, its sidecars or a leftover `.opencodex-uninstall.lock` file (`historyOnlyListing` in
+`src/lib/config-ownership.ts`). That branch deletes nothing: a file name is not authority to unlink a lock
+database another process may hold; otherwise the home stays refused. While the elevated-run walk resolves a link
+on a marked home, a path component that is a root-level history entry ends the walk before it is read, and the
+link is refused like one that leaves the root.
 Known gap: nothing serializes marker publication against a running uninstall; the change that makes
 preservation unconditional closes it.
 Details of the history itself: [Usage Archive](usage-archive.md).
