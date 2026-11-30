@@ -77,11 +77,12 @@ test("restored binding precedes startup active preference", async () => {
   clearAnthropicAccountPoolState();
   expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(a);
 });
-test("runtime manual selection overrides binding", async () => {
-  const { b } = await seed();
+test("runtime manual selection leaves a bound session on its account and steers a new one", async () => {
+  const { a, b } = await seed();
   await setActiveAccount("anthropic", b);
   resetAnthropicRoutingForManualSelection(b);
-  expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
+  expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(a);
+  expect(resolveAnthropicAccountForSession("new-session", config).accountId).toBe(b);
 });
 
 test("inactive pause durably invalidates only its bindings before a resume and restart", async () => {
@@ -122,16 +123,16 @@ test("inactive pause reports a committed publication failure", async () => {
   expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
 }, 20_000);
 
-test("manual selection success survives restart without a shutdown flush", async () => {
-  const { b } = await seed();
+test("a manual selection keeps a running session's binding across a restart", async () => {
+  const { a, b } = await seed();
   await flush();
   const response = await accountMutation("active", { provider: "anthropic", accountId: b });
   expect(response?.status).toBe(200);
   expect(await response!.json()).toMatchObject({ ok: true, activeAccountId: b });
-  // Drop process-local state immediately after the success response. No explicit
-  // flush or shutdown hook may repair disk state before hydration is checked.
+  // Drop process-local state immediately after the success response, as an abrupt restart does.
   clearAnthropicAccountPoolState();
-  expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
+  expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(a);
+  expect(resolveAnthropicAccountForSession("new-session", config).accountId).toBe(b);
 }, 20_000);
 
 for (const action of ["active", "pause"] as const) {
@@ -143,11 +144,14 @@ for (const action of ["active", "pause"] as const) {
     let attempts = 0;
     const confirmation = spyOn(AnthropicSessionAffinityStore.prototype, "flushConfirmed")
       .mockImplementation(function (this: InstanceType<typeof AnthropicSessionAffinityStore>) {
-        return ++attempts === 1 ? Promise.resolve(false) : original.call(this);
+        return ++attempts <= failures ? Promise.resolve(false) : original.call(this);
       });
     const body = action === "active" ? { provider: "anthropic", accountId: b }
       : { provider: "anthropic", accountId: a, paused: true };
+    // A selection owes no reset of its own; it only finishes one an explicit reset left unpublished.
+    const failures = action === "active" ? 2 : 1;
     try {
+      if (action === "active") expect((await accountMutation("affinity-reset", { provider: "anthropic" }))?.status).toBe(503);
       const failed = await accountMutation(action, body);
       expect(failed?.status).toBe(503);
       expect(await failed!.json()).toMatchObject({ code: "affinity_reset_not_persisted", activeAccountId: b,
@@ -157,7 +161,7 @@ for (const action of ["active", "pause"] as const) {
       expect(retry?.status).toBe(200);
       const completed = await retry!.json();
       if (action === "pause") expect(completed).toMatchObject({ activeAccountChanged: false, paused: true });
-      expect(attempts).toBe(2);
+      expect(attempts).toBe(failures + 1);
       expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
       clearAnthropicAccountPoolState();
       expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
@@ -197,7 +201,7 @@ test("explicit pause reset retry survives loss of process-local pending state", 
   } finally { confirmation.mockRestore(); }
 }, 20_000);
 
-test("pausing an unrelated inactive account confirms an outstanding selection reset", async () => {
+test("pausing an unrelated inactive account confirms an outstanding reset", async () => {
   const { a, b } = await seed();
   await flush();
   const { AnthropicSessionAffinityStore, anthropicAffinityPath } = await import("../../../src/oauth/anthropic-session-affinity-store");
@@ -208,8 +212,8 @@ test("pausing an unrelated inactive account confirms an outstanding selection re
       return ++attempts === 1 ? Promise.resolve(false) : original.call(this);
     });
   try {
-    const selection = await accountMutation("active", { provider: "anthropic", accountId: b });
-    expect(selection?.status).toBe(503);
+    expect((await accountMutation("active", { provider: "anthropic", accountId: b }))?.status).toBe(200);
+    expect((await accountMutation("affinity-reset", { provider: "anthropic" }))?.status).toBe(503);
     const unrelated = await accountMutation("pause", { provider: "anthropic", accountId: a, paused: true });
     expect(unrelated?.status).toBe(200);
     expect(await unrelated!.json()).toMatchObject({ activeAccountId: b, activeAccountChanged: false });
@@ -261,8 +265,9 @@ test.each([false, true])("deleted reset target remains retryable across publicat
     expect((await accountMutation("pause", { provider: "anthropic", accountId: a, paused: true }))?.status).toBe(503);
     if (restartBeforeDelete) clearAnthropicAccountPoolState();
     const deleted = await deleteAccount(a, restartBeforeDelete);
-    expect(deleted?.status).toBe(503);
-    expect(await deleted!.json()).toMatchObject({ code: "affinity_reset_not_persisted", deletionCommitted: true, retryable: true });
+    // Only the explicit retry flag re-arms a reset; a plain delete owes none for an account that is gone.
+    expect(deleted?.status).toBe(restartBeforeDelete ? 503 : 200);
+    if (restartBeforeDelete) expect(await deleted!.json()).toMatchObject({ code: "affinity_reset_not_persisted", deletionCommitted: true, retryable: true });
     expect(getAccountSet("anthropic")!.accounts.some(row => row.id === a)).toBe(false);
     clearAnthropicAccountPoolState();
     expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(c);
