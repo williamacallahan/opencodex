@@ -759,7 +759,7 @@ test("manual selection before recovery resolution defeats a pre-wait candidate",
 });
 
 
-test("manual override revokes pooled affinity while unbound bindings retain the global fence", async () => {
+test("manual override fences in-flight bindings, keeps a bound session on its account and steers an unbound one", async () => {
   const ids = await seed(2);
   const config = fixtureConfig();
   config.anthropicAccountPool = { enabled: true };
@@ -770,10 +770,11 @@ test("manual override revokes pooled affinity while unbound bindings retain the 
   resetAnthropicRoutingForManualSelection(alternate);
   expect(nativeOAuthBindingIsCurrent(bound)).toBe(false);
   expect(nativeOAuthBindingIsCurrent(unbound)).toBe(false);
-  expect((await resolveNativeOAuthBinding(config, { sessionKey: "fixture-manual-invalidation" })).snapshot.accountId).toBe(alternate);
+  expect((await resolveNativeOAuthBinding(config, { sessionKey: "fixture-manual-invalidation" })).snapshot.accountId).toBe(bound.snapshot.accountId);
+  expect((await resolveNativeOAuthBinding(config)).snapshot.accountId).toBe(alternate);
 });
 
-test("manual switch while native throttle waits must win", async () => {
+test("a manual switch while a native throttle waits leaves the session on its account", async () => {
   const ids = await seed(2);
   const config = fixtureConfig();
   config.anthropicAccountPool = { enabled: true };
@@ -791,7 +792,7 @@ test("manual switch while native throttle waits must win", async () => {
   const { response } = await send(config, { ...BODY, stream: false }, { session_id: "review-manual-race" });
   expect(response.status).toBe(200);
   expect(sent).toHaveLength(2);
-  expect(sent[1]!.headers.get("authorization")).toBe(`Bearer ${credential(1).access}`);
+  expect(sent[1]!.headers.get("authorization")).toBe(`Bearer ${credential(0).access}`);
 });
 
 
@@ -806,7 +807,7 @@ test("two bound conversations can send together", async () => {
 });
 
 
-test("manual switch before native response headers must win", async () => {
+test("a manual switch before native response headers leaves the session on its account", async () => {
   const ids = await seed(2);
   const config = fixtureConfig();
   config.anthropicAccountPool = { enabled: true };
@@ -822,7 +823,7 @@ test("manual switch before native response headers must win", async () => {
   const { response } = await send(config, { ...BODY, stream: false }, { session_id: "review-headers-manual-race" });
   expect(response.status).toBe(200);
   expect(sent).toHaveLength(2);
-  expect(sent[1]!.headers.get("authorization")).toBe(`Bearer ${credential(1).access}`);
+  expect(sent[1]!.headers.get("authorization")).toBe(`Bearer ${credential(0).access}`);
 });
 
 function deferred<T>() {

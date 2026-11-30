@@ -244,6 +244,30 @@ describe("anthropic account pool", () => {
     expect(resolveAnthropicAccountForSession("manual-quota", cfg(true, 20)).accountId).toBe(aId);
   });
 
+  test.each(["round-robin", "fill-first", "quota"] as const)("a manual selection leaves a running session on its account until that account is spent, then moves it once to the selected account (%s)", async strategy => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    const config = cfg(true, 80, { strategy, stickyLimit: 1 });
+    const model = "claude-sonnet-4-5";
+    const resolve = (sessionKey: string) => resolveAnthropicAccountForSession(sessionKey, config, Date.now(), null, model);
+    for (const id of [aId, bId, cId]) setCachedProviderAccountQuotaForTests("anthropic", id, { fiveHourPercent: 10 });
+    bindAnthropicSessionAffinity("running", aId);
+
+    await setActiveAccount("anthropic", bId);
+    resetAnthropicRoutingForManualSelection(bId);
+    expect(resolve("running")).toMatchObject({ accountId: aId, reason: "affinity" });
+    expect(resolve("new").accountId).toBe(bId);
+
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 100 });
+    expect(resolve("running").accountId).toBe(bId);
+    const snapshot = await getAnthropicPoolAccessSnapshot(bId);
+    expect(await promoteAnthropicActiveAccount(bId, captureOAuthAccountSelection("anthropic"), {
+      config, sessionKey: "running", model, expectedCredentialGeneration: snapshot.generation,
+    })).not.toBeNull();
+
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 10 });
+    expect(resolve("running")).toMatchObject({ accountId: bId, reason: "affinity" });
+  });
+
   test("uncommitted proposals neither bind affinity nor advance round-robin", async () => {
     const { aId, bId } = await seedTwoAccounts();
     const config = cfg(true, 80, { strategy: "round-robin", stickyLimit: 1 });
@@ -372,6 +396,66 @@ describe("anthropic account pool", () => {
       (await admitAnthropic("sess-3", config)).accountId,
     ];
     expect(new Set(picks).size).toBe(3);
+  });
+
+  test.each([
+    ["spent for the week", { weeklyPercent: 100 }],
+    ["past its switch threshold", { fiveHourPercent: 90 }],
+  ])("round-robin starts new sessions in turn on the accounts under their threshold when the first account is %s", async (_state, firstUsage) => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    setCachedProviderAccountQuotaForTests("anthropic", aId, firstUsage);
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 10 });
+    setCachedProviderAccountQuotaForTests("anthropic", cId, { fiveHourPercent: 10 });
+    const config = cfg(true, 80, { strategy: "round-robin", stickyLimit: 1 });
+    const model = "claude-opus-5-5";
+
+    const picks: (string | null)[] = [];
+    for (const sessionKey of ["s1", "s2", "s3", "s4"]) {
+      const expected = captureOAuthAccountSelection("anthropic");
+      const choice = resolveAnthropicAccountForSession(sessionKey, config, Date.now(), null, model);
+      const snapshot = await getAnthropicPoolAccessSnapshot(choice.accountId!);
+      expect(await promoteAnthropicActiveAccount(choice.accountId!, expected, {
+        config, sessionKey, reason: choice.reason, model, expectedCredentialGeneration: snapshot.generation,
+      })).not.toBeNull();
+      picks.push(choice.accountId);
+    }
+
+    expect(picks.filter(id => id === bId)).toHaveLength(2);
+    expect(picks.filter(id => id === cId)).toHaveLength(2);
+  });
+
+  test("round-robin still rotates over every account when all are past their threshold", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    for (const id of [aId, bId, cId]) setCachedProviderAccountQuotaForTests("anthropic", id, { fiveHourPercent: 90 });
+    const config = cfg(true, 80, { strategy: "round-robin", stickyLimit: 1 });
+
+    const picks = [
+      (await admitAnthropic("s1", config)).accountId,
+      (await admitAnthropic("s2", config)).accountId,
+      (await admitAnthropic("s3", config)).accountId,
+    ];
+    expect(new Set(picks)).toEqual(new Set([aId, bId, cId]));
+  });
+
+  test("a session idle past the cache lifetime leaves an account past its switch threshold, and only then", async () => {
+    const { aId, bId } = await seedTwoAccounts();
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 90 });
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 10 });
+    const config = cfg(true, 80);
+    const now = Date.now();
+    bindAnthropicSessionAffinity("cached", aId, now - 30 * 60_000);
+    bindAnthropicSessionAffinity("idle", aId, now - 61 * 60_000);
+    bindAnthropicSessionAffinity("idle-with-headroom", bId, now - 61 * 60_000);
+
+    expect(resolveAnthropicAccountForSession("cached", config, now)).toMatchObject({ accountId: aId, reason: "affinity" });
+    expect(resolveAnthropicAccountForSession("idle-with-headroom", config, now)).toMatchObject({ accountId: bId, reason: "affinity" });
+    expect((await admitAnthropic("idle", config)).accountId).toBe(bId);
+    expect(resolveAnthropicAccountForSession("idle", config)).toMatchObject({ accountId: bId, reason: "affinity" });
+
+    // With no account under its threshold there is nowhere better to go.
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 85 });
+    bindAnthropicSessionAffinity("idle-nowhere-better", aId, now - 61 * 60_000);
+    expect(resolveAnthropicAccountForSession("idle-nowhere-better", config, now)).toMatchObject({ accountId: aId, reason: "affinity" });
   });
 
   test("null/empty session key holds active under RR instead of rotating every turn", async () => {

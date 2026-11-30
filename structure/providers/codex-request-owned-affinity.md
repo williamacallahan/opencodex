@@ -55,9 +55,9 @@ main to Pool moves, including regular retry and compact alternate paths, scrub `
 when the issuer differs. This also applies with affinity off: those requests now record a bearer-scoped
 issuer instead of leaving main untracked or using the stored-credential raw conversation key. Fixed
 account selectors and Reserve do not receive a request-owned issuer key. Manual account selection
-clears routing bindings while retaining issuer records, so the selected account can detect carried
-state from the previous account: `clearThreadAccountMap({ preserveConversationStateIssuers: true })`
-in `src/codex/routing/active-account.ts` retains issuers; a full reset clears both. Fixed-account and
+keeps routing bindings and issuer records (`resetCodexRoutingForManualSelection` in
+`src/codex/routing/active-account.ts`): a bound thread stays on its account, and one that later moves
+is still checked against the issuer of its carried state; a full reset clears both. Fixed-account and
 other stored-credential traffic keeps the shared stored-credential issuer namespace; its `app:` key
 is not caller-scoped by design and is unchanged by this feature.
 
