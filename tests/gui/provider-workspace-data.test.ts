@@ -248,12 +248,12 @@ describe("catalog: sorting", () => {
   const items: WorkspaceItem[] = [
     { ...prov({ authMode: "key", hasApiKey: true }), name: "zeta", tier: "paid" },
     { ...prov({ freeTier: true }), name: "alpha", tier: "free" },
-    { ...forwardProv(), name: "openai", tier: "accounts" },
+    { ...forwardProv(), name: "midway", tier: "accounts" },
   ];
 
   test("az / za are name sorts", () => {
-    expect(sortWorkspaceItems(items, "az").map(i => i.name)).toEqual(["alpha", "openai", "zeta"]);
-    expect(sortWorkspaceItems(items, "za").map(i => i.name)).toEqual(["zeta", "openai", "alpha"]);
+    expect(sortWorkspaceItems(items, "az").map(i => i.name)).toEqual(["alpha", "midway", "zeta"]);
+    expect(sortWorkspaceItems(items, "za").map(i => i.name)).toEqual(["zeta", "midway", "alpha"]);
   });
 
   test("free-paid puts free first; paid-free inverts; accounts sort with paid in free-paid mode", () => {
@@ -261,8 +261,15 @@ describe("catalog: sorting", () => {
     expect(sortWorkspaceItems(items, "paid-free").map(i => i.name).at(-1)).toBe("alpha");
   });
 
+  test("a pinned provider leads every mode, ahead of the mode's own order", () => {
+    const withPinned = [...items, { ...forwardProv(), name: "openai", tier: "accounts" as const }];
+    for (const mode of ["az", "za", "free-paid", "paid-free", "accounts-first"] as const) {
+      expect(sortWorkspaceItems(withPinned, mode)[0]?.name).toBe("openai");
+    }
+  });
+
   test("accounts-first ranks accounts, then free, then paid", () => {
-    expect(sortWorkspaceItems(items, "accounts-first").map(i => i.name)).toEqual(["openai", "alpha", "zeta"]);
+    expect(sortWorkspaceItems(items, "accounts-first").map(i => i.name)).toEqual(["midway", "alpha", "zeta"]);
   });
 
   test("does not mutate the input array", () => {
