@@ -88,6 +88,43 @@ export class TurnStringSizes {
     this.measured.set(text, { bytes: text.length + 2, chars: text.length + 2, cjk: 0 });
   }
 
+  /** Count projected, parsed JSON without serializing the conversation. Leave unusually deep,
+   * large or non-JSON shapes to the existing serializer, including its refusal behavior. */
+  projectedJsonMeasure(root: unknown): Pick<StringMeasure, "chars" | "cjk"> | undefined {
+    let chars = 0;
+    let cjk = 0;
+    const string = (text: string) => {
+      const known = this.lookup(text);
+      if (known) { chars += known.chars; cjk += known.cjk; return; }
+      chars += /["\\\x00-\x1f\ud800-\udfff]/.test(text) ? JSON.stringify(text).length : text.length + 2;
+      if (MAY_CONTAIN_CJK.test(text)) cjk += countCjk(text);
+    };
+    const visit = (value: unknown, depth: number): boolean => {
+      if (depth > 32 || chars > MAX_REUSED_STRING_TOTAL_UNITS) return false;
+      if (typeof value === "string") { string(value); return true; }
+      if (value === null || typeof value === "number" || typeof value === "boolean") {
+        chars += JSON.stringify(value).length;
+        return true;
+      }
+      if (typeof value !== "object" || typeof (value as { toJSON?: unknown }).toJSON === "function") return false;
+      if (Array.isArray(value)) {
+        chars += 2 + Math.max(0, value.length - 1);
+        for (const entry of value) if (!visit(entry, depth + 1)) return false;
+      } else {
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) return false;
+        const keys = Object.keys(value);
+        chars += 2 + Math.max(0, keys.length - 1) + keys.length;
+        for (const key of keys) {
+          string(key);
+          if (!visit((value as Record<string, unknown>)[key], depth + 1)) return false;
+        }
+      }
+      return true;
+    };
+    return visit(root, 0) && chars <= MAX_REUSED_STRING_TOTAL_UNITS ? { chars, cjk } : undefined;
+  }
+
   /** End of turn: drop every entry so the strings are no longer reachable through the table. */
   release(): void {
     this.released = true;

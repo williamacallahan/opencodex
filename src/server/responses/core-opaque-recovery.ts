@@ -60,10 +60,12 @@ export function encryptedFunctionOutputParts(output: unknown): boolean {
 }
 
 
-export function outboundResponsesInput(bodyText: string | undefined): unknown[] | undefined {
+type InspectedOutboundBody = string | Record<string, unknown> | undefined;
+
+export function outboundResponsesInput(bodyText: InspectedOutboundBody): unknown[] | undefined {
   if (!bodyText) return undefined;
   try {
-    const body = JSON.parse(bodyText) as unknown;
+    const body: unknown = typeof bodyText === "string" ? JSON.parse(bodyText) : bodyText;
     if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
     const input = (body as { input?: unknown }).input;
     return Array.isArray(input) ? input : undefined;
@@ -111,7 +113,7 @@ export function withRawBodyReasoningEffort(rawBody: unknown, effort: string): un
 }
 
 
-export function outboundResponsesBodyCarriesEncryptedFunctionOutput(bodyText: string | undefined): boolean {
+export function outboundResponsesBodyCarriesEncryptedFunctionOutput(bodyText: InspectedOutboundBody): boolean {
   const input = outboundResponsesInput(bodyText);
   if (!input) return false;
   return input.some(item => {
@@ -124,7 +126,7 @@ export function outboundResponsesBodyCarriesEncryptedFunctionOutput(bodyText: st
 }
 
 
-export function outboundResponsesBodyCarriesOpaqueBlob(bodyText: string | undefined): boolean {
+export function outboundResponsesBodyCarriesOpaqueBlob(bodyText: InspectedOutboundBody): boolean {
   const input = outboundResponsesInput(bodyText);
   if (!input) return false;
   return input.some(item => {
@@ -334,7 +336,7 @@ export function isSelfIdentifiedOpaqueBlobRejection(bodyText: string): boolean {
  * inspects its bounded zero-output prelude even when a restored thread has no serving record;
  * successful native ciphertext remains unchanged and blobless turns do not gain inspection.
  */
-export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outboundBody: string | undefined): boolean {
+export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outboundBody: InspectedOutboundBody): boolean {
   // A restored thread has no process-local serving record. Inspect its actual outbound
   // opaque state too; only an explicit zero-output rejection can authorize the rebuild.
   return parsed._stripReasoningEncryptedContent !== true
@@ -348,7 +350,7 @@ export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outbo
 export function retainedReasoningStreamRejection(
   payload: unknown,
   parsed: OcxParsedRequest,
-  outboundBody: string | undefined,
+  outboundBody: InspectedOutboundBody,
   preflightLog: RequestLogContext,
 ): boolean {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;

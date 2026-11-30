@@ -729,6 +729,12 @@ export function estimateClaudeRequestTokens(
   let reusedCjk = 0;
   const serialize = (value: unknown): string => {
     if (!sizes || sizes.empty) return JSON.stringify(value);
+    const measured = sizes.projectedJsonMeasure(value);
+    if (measured) {
+      reusedChars += measured.chars;
+      reusedCjk += measured.cjk;
+      return "";
+    }
     return JSON.stringify(value, (_key, field) => {
       const measure = typeof field === "string" ? sizes?.lookup(field) : undefined;
       if (!measure) return field;

@@ -1736,5 +1736,7 @@
   "responses-spill-async-posix.test.ts": "responses",
   "agy-passthrough-resilience.test.ts": "server",
   "oauth-store-cache.test.ts": "oauth",
-  "claude-messages-preparsed-budget.test.ts": "claude-integration"
+  "claude-messages-preparsed-budget.test.ts": "claude-integration",
+  "responses-outbound-body-inspection.test.ts": "responses",
+  "claude-replayed-server-blocks.test.ts": "claude-integration"
 }
