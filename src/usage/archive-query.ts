@@ -39,6 +39,7 @@ import { byLabelTime, catalogSpan, entryBuildFailure, listWithCatalog, queueCata
 import type { ArchiveCatalogView } from "./archive-catalog-read";
 import { verifiedUsageLedgerMinimum } from "./filter-index";
 import { currentLedgerPublication } from "./ledger-publication";
+import type { LedgerTrimTestOptions } from "./ledger-retention";
 import { UsageLedgerRebuildRequiredError } from "./ledger-scanner";
 import { exactFileIdentity, usageLogPath } from "./log";
 
@@ -529,7 +530,7 @@ export async function missingWindowSegments(listing: ArchiveListing, since: numb
  * that fails is remembered and not queued again until the process restarts. Returns how many
  * segments still lack totals, so a caller can schedule the next pass instead of queueing everything.
  */
-export async function buildMissingArchiveTotals(limit: number, configDir = getConfigDir()): Promise<number> {
+export async function buildMissingArchiveTotals(limit: number, configDir = getConfigDir(), test?: LedgerTrimTestOptions): Promise<number> {
   const listing = await readArchiveListing(configDir);
   const missing: ArchiveSegmentEntry[] = [];
   for (const entry of [...listing.segments].reverse()) {
@@ -539,7 +540,7 @@ export async function buildMissingArchiveTotals(limit: number, configDir = getCo
     await yieldToEventLoop();
   }
   const batch = missing.slice(0, limit);
-  const [, catalogLeft] = await Promise.all([Promise.all(batch.map(entry => buildArchiveTotalsInBackground(entry.path))), queueCatalogBatch(listing.segments, limit)]);
+  const [, catalogLeft] = await Promise.all([Promise.all(batch.map(entry => buildArchiveTotalsInBackground(entry.path))), queueCatalogBatch(listing.segments, limit, test)]);
   return missing.length - batch.length + catalogLeft;
 }
 

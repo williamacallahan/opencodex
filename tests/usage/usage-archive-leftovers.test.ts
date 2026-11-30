@@ -6,7 +6,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { archiveTotalsName } from "../../src/usage/archive-segments";
 import { buildMissingArchiveTotals } from "../../src/usage/archive-query";
 import { archiveTotalsBuildFailure, scheduleArchiveTotalsBuild } from "../../src/usage/archive-totals";
-import { enforceUsageLedgerSizeLimit, runArchiveExpiry } from "../../src/usage/ledger-retention";
+import { runArchiveExpiry, runLedgerTrim } from "../../src/usage/ledger-retention";
 import { usageLedgerRetentionStatus } from "../../src/server/usage-ledger-retention";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "../../src/usage/retention-contract";
 import { usageLogPath } from "../../src/usage/log";
@@ -69,7 +69,7 @@ function snapshot(root: string): Map<string, string> {
   return files;
 }
 
-describe("the legacy usage archive is never written or deleted while its trim is suspended", () => {
+describe("a legacy usage archive on a home that was never bound is never written or deleted", () => {
   test("a trim over the limit, segment totals builds and the startup pass leave every archive byte and the ledger as they were", async () => {
     const ledger = writeLedger();
     const ino = ledgerIno();
@@ -92,8 +92,7 @@ describe("the legacy usage archive is never written or deleted while its trim is
     }
     const before = snapshot(archiveDirectory());
 
-    const result = enforceUsageLedgerSizeLimit(MIN_USAGE_LEDGER_MAX_BYTES);
-    expect(result).toEqual({ kind: "deferred", currentBytes: ledger.byteLength, reason: "archive-suspended" });
+    expect(await runLedgerTrim({ home, maxBytes: MIN_USAGE_LEDGER_MAX_BYTES })).toEqual({ kind: "deferred", reason: "not-bound" });
     await expect(scheduleArchiveTotalsBuild(join(archiveDirectory(), segment))).rejects.toThrow();
     expect(archiveTotalsBuildFailure(join(archiveDirectory(), segment))).toEqual({ reason: "publishing-suspended" });
     await buildMissingArchiveTotals(4, home);
@@ -105,10 +104,10 @@ describe("the legacy usage archive is never written or deleted while its trim is
     expect(readFileSync(usageLogPath()).equals(ledger)).toBe(true);
   });
 
-  test("the retention status says enforcement is suspended rather than that the ledger is under its limit", () => {
+  test("the retention status of an unbound home says enforcement waits for the next start rather than that the ledger is under its limit", () => {
     const ledger = writeLedger();
     expect(usageLedgerRetentionStatus(MIN_USAGE_LEDGER_MAX_BYTES)).toMatchObject({
-      maxBytes: MIN_USAGE_LEDGER_MAX_BYTES, currentBytes: ledger.byteLength, enforcement: "suspended",
+      maxBytes: MIN_USAGE_LEDGER_MAX_BYTES, currentBytes: ledger.byteLength, enforcement: "deferred", reason: "restart-required",
     });
   });
 
@@ -144,9 +143,9 @@ describe("the legacy usage archive is never written or deleted while its trim is
     expect(inspectArchiveBinding(home)).toEqual({ state: "unbound" });
     const after = await answers();
 
-    expect(Object.keys(before.status).sort()).toEqual(["appendFailures", "currentBytes", "disk", "enforcement", "maxBytes"]);
+    expect(Object.keys(before.status).sort()).toEqual(["appendFailures", "currentBytes", "disk", "enforcement", "maxBytes", "reason"]);
     expect(before.status).toMatchObject({
-      maxBytes: MIN_USAGE_LEDGER_MAX_BYTES, currentBytes: ledger.byteLength, enforcement: "suspended", appendFailures: { count: 0 },
+      maxBytes: MIN_USAGE_LEDGER_MAX_BYTES, currentBytes: ledger.byteLength, enforcement: "deferred", reason: "restart-required", appendFailures: { count: 0 },
     });
     expect([before.totals.status, before.rows.status]).toEqual([200, 200]);
     expect(Object.keys(before.totals.body).sort()).toEqual([

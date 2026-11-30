@@ -88,7 +88,8 @@ import { DEFAULT_PROVIDER_CONTEXT_CAP, globalContextCapValue, providerContextCap
 import { resolveCodexHomeDir } from "../../codex/home";
 import { readUsageEntries } from "../../usage/log";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "../../usage/retention-contract";
-import { configuredUsageLedgerMaxBytes, setUsageLedgerRetention, usageLedgerRetentionStatus } from "../usage-ledger-retention";
+import { setUsageLedgerRetention, usageLedgerRetentionStatus } from "../usage-ledger-retention";
+import { configuredUsageLedgerMaxBytes } from "../usage-ledger-scheduler";
 import { getUsageDebugLogEntries } from "../../usage/debug";
 import { parseRange, parseUsageSurface, summarizeUsage } from "../../usage/summary";
 import { stripCodexRuntimeProviderFields } from "../../codex/auth-context";

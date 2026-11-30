@@ -3,6 +3,7 @@
  * read asks for, and the failures those builds leave. A catalog entry never meets the legacy filename,
  * mtime and sidecar rules; its identity, span and totals come from the catalog view.
  */
+import { catalogTotalsAdmitted } from "./ledger-admission";
 import { join } from "node:path";
 import { archiveSegmentFileName } from "./archive-binding";
 import { archiveLabelTime } from "./archive-segments";
@@ -64,9 +65,9 @@ export const hasCatalogSegments = (listing: Pick<ArchiveListing, "catalog">): bo
  * The files a pass over the missing catalog totals starts, at most `limit` of the entries, newest first: how
  * many are left unbuilt, or 0 when none is missing.
  */
-export function queueCatalogBatch(entries: readonly ArchiveSegmentEntry[], limit: number): Promise<number> {
+export function queueCatalogBatch(entries: readonly ArchiveSegmentEntry[], limit: number, test?: LedgerTrimTestOptions): Promise<number> {
   const missing = entries.filter(needsCatalogTotals).reverse();
-  return queueCatalogTotals(missing.slice(0, limit)).then(left => left + Math.max(0, missing.length - limit));
+  return queueCatalogTotals(missing.slice(0, limit), test).then(left => left + Math.max(0, missing.length - limit));
 }
 
 /** Every row time lies in this span, or is unknown (`null`): the trim recorded none for a segment with an unreadable row. */
@@ -132,24 +133,33 @@ let building: Promise<number> | undefined;
  */
 export function queueCatalogTotals(entries: readonly ArchiveSegmentEntry[], test?: LedgerTrimTestOptions): Promise<number> {
   const wanted = entries.filter(needsCatalogTotals);
+  return queueTotalsFor(wanted.map(({ catalog }) => ({ home: catalog!.binding.home, segmentId: catalog!.raw.segmentId })), test, () => queueCatalogTotals(entries, test));
+}
+
+/** Build the totals of a segment the caller knows (a trim just published it) without listing the store. */
+export function queueCatalogSegmentTotals(home: string, segmentId: string, test?: LedgerTrimTestOptions): Promise<number> {
+  return queueTotalsFor([{ home, segmentId }], test, () => queueCatalogSegmentTotals(home, segmentId, test));
+}
+
+function queueTotalsFor(wanted: readonly { home: string; segmentId: string }[], test: LedgerTrimTestOptions | undefined, again: () => Promise<number>): Promise<number> {
   if (wanted.length === 0) return Promise.resolve(0);
-  if (building) return building.then(() => queueCatalogTotals(entries, test));
+  if (building) return building.then(again);
   const run = (async (): Promise<number> => {
     let left = wanted.length;
-    for (const entry of wanted) {
-      const { binding, raw } = entry.catalog!;
+    for (const { home, segmentId } of wanted) {
+      if (!catalogTotalsAdmitted()) break;
       try {
-        const outcome = await runCatalogTotals({ home: binding.home, segmentId: raw.segmentId }, test);
+        const outcome = await runCatalogTotals({ home, segmentId }, test);
         if (outcome.kind === "pending") break;
-        if (outcome.kind === "failed") rememberFailure(raw.segmentId, outcome.failure);
+        if (outcome.kind === "failed") rememberFailure(segmentId, outcome.failure);
         else {
-          failures.delete(raw.segmentId);
-          attachedHere.add(raw.segmentId);
+          failures.delete(segmentId);
+          attachedHere.add(segmentId);
         }
         left -= 1;
       } catch (error) {
-        rememberFailure(raw.segmentId, { reason: "build-error" });
-        console.warn(`[usage-archive] totals for catalog segment ${raw.segmentId} could not be built: ${error instanceof Error ? error.message : String(error)}`);
+        rememberFailure(segmentId, { reason: "build-error" });
+        console.warn(`[usage-archive] totals for catalog segment ${segmentId} could not be built: ${error instanceof Error ? error.message : String(error)}`);
         break;
       }
     }

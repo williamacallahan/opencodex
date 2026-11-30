@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { loginRestartingResponse } from "../../src/codex/auth-api/http";
-import { isDraining, tryAcquireNativeMainProfileClaim } from "../../src/server/lifecycle";
+import { inferenceRefused, isDraining, tryAcquireNativeMainProfileClaim } from "../../src/server/lifecycle";
 import { acceptSystemRestart } from "../../src/server/management/system-restart";
 import { stopUsageLedgerRetention } from "../../src/server/usage-ledger-retention";
-import { activateFencedLedgerAppends } from "../../src/usage/ledger-append";
+import { activateFencedLedgerAppends, appendFencedLedgerRow, freezeLedgerAppends, heldLedgerAppendsDrained, resumeLedgerAppends } from "../../src/usage/ledger-append";
+import { openLedgerSuccessor } from "../../src/usage/ledger-append-io";
 import { appendUsageEntry, usageLedgerAppendFailureStats } from "../../src/usage/log";
 import { runReady } from "../../src/cli/ready";
 import { probeReadiness } from "../../src/server/proxy-liveness";
@@ -18,7 +19,7 @@ import { deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "../../src/usage/retention-contract";
 import { startServer, waitForFailedStartRollback } from "../../src/server";
 import { createReadinessGate } from "../../src/server/readiness";
-import { setUsageLedgerAdmissionStatus } from "../../src/usage/ledger-admission";
+import { setUsageLedgerAdmissionStatus, usageLedgerUnderPressure } from "../../src/usage/ledger-admission";
 import { setUsageLedgerStartupTestOptions } from "../../src/server/usage-ledger-retention";
 import type { OcxConfig } from "../../src/types";
 import { managementFetch } from "../helpers/management-auth";
@@ -419,5 +420,62 @@ describe("usage ledger startup", () => {
     expect(ids).toContain("b1");
     expect(ids).toContain("b2");
     expect(ids).not.toContain("a1");
+  });
+
+  test("a frozen appender with its journal at three quarters turns inference away, and the held rows land in order once it resumes", async () => {
+    writeFileSync(ledgerPath(), LEDGER);
+    bindHome();
+    configure();
+    openGate();
+    const server = start();
+    await until(async () => (await get(server, "/readyz")).status === 200, "readiness after startup");
+
+    const { fence } = freezeLedgerAppends();
+    const ids = Array.from({ length: 192 }, (_, index) => `p${String(index).padStart(3, "0")}`);
+    for (const id of ids.slice(0, 100)) appendFencedLedgerRow(row(id, 5), () => {});
+    // Below three quarters of the row cap a frozen appender still takes turns.
+    expect(inferenceRefused()).toBe(false);
+    for (const id of ids.slice(100)) appendFencedLedgerRow(row(id, 5), () => {});
+
+    expect(inferenceRefused()).toBe(true);
+    const refused = await chat(server);
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get("retry-after")).toBe("1");
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("usage_ledger_not_ready");
+    expect((await get(server, "/readyz")).status).toBe(503);
+    expect(upstreamRequests).toBe(0);
+
+    resumeLedgerAppends(fence, openLedgerSuccessor(ledgerPath()));
+    await heldLedgerAppendsDrained();
+    expect(inferenceRefused()).toBe(false);
+    expect((await chat(server)).status).toBe(200);
+    const positions = ids.map(id => ledgerBytes().indexOf(`"requestId":"${id}"`));
+    expect(positions.every(position => position > 0)).toBe(true);
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+  });
+
+  test("a fenced ledger answers its terminal refusal without retry advice, whatever its journal holds", async () => {
+    writeFileSync(ledgerPath(), LEDGER);
+    bindHome();
+    configure();
+    openGate();
+    const server = start();
+    await until(async () => (await get(server, "/readyz")).status === 200, "readiness after startup");
+
+    freezeLedgerAppends();
+    for (let index = 0; index < 192; index += 1) appendFencedLedgerRow(row(`q${index}`, 5), () => {});
+    for (const name of readdirSync(home).filter(file => file.startsWith("usage-replay-"))) rmSync(join(home, name));
+    try { appendFencedLedgerRow(row("after-loss", 5), () => {}); } catch { /* the journal is gone: the row is refused */ }
+    await until(async () => (await retention(server)).phase === "fenced", "the fence");
+
+    // The journal is still above the watermark, which must not turn a terminal refusal into "starting, retry".
+    expect(usageLedgerUnderPressure()).toBe(true);
+    const refused = await chat(server);
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get("retry-after")).toBeNull();
+    expect(((await refused.json()) as { error: { message: string } }).error.message).toContain("unavailable");
+    const readyz = await get(server, "/readyz");
+    expect(readyz.status).toBe(503);
+    expect(((await readyz.json()) as { status: string }).status).toBe("failed");
   });
 });

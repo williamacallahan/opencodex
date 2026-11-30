@@ -27,10 +27,10 @@ describe("loading the retention module", () => {
     expect(firstLoadTimePathTo("src/usage/ledger-retention.ts", path => TRIM_MODULES.test(path))).toBeNull();
   });
 
-  test("checking the size of an unbound home opens no database and creates nothing", async () => {
+  test("asking whether a limit applies opens no database and creates nothing", async () => {
     writeFileSync(join(home, "usage.jsonl"), "x".repeat(10));
-    const { enforceUsageLedgerSizeLimit } = await import("../../src/usage/ledger-retention");
-    expect(enforceUsageLedgerSizeLimit(2 * 1024 * 1024)).toMatchObject({ kind: expect.stringMatching(/unchanged|disabled/) });
+    const { usageLedgerLimitApplies } = await import("../../src/usage/ledger-retention");
+    expect(usageLedgerLimitApplies(2 * 1024 * 1024)).toBe(true);
     expect(existsSync(join(home, "usage-archive"))).toBe(false);
     expect(readdirSync(home).sort()).toEqual(["usage.jsonl"]);
   });

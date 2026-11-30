@@ -8,7 +8,8 @@ import {
   resumeLedgerAppends,
 } from "../../src/usage/ledger-append";
 import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage/ledger-append-io";
-import { FENCED_DELTA_LIMIT_BYTES, prepareTrim, type TrimCheckpoint, type TrimInput } from "../../src/usage/ledger-retention-engine";
+import { prepareTrim, type TrimCheckpoint, type TrimInput } from "../../src/usage/ledger-retention-engine";
+import { FENCED_DELTA_LIMIT_BYTES } from "../../src/usage/retention-contract";
 import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, row, rowsFrom } from "../helpers/trim-home";
 
 const fixture = new TrimHome();

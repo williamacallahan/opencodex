@@ -51,6 +51,8 @@ import {
   type LedgerSuccessorHandle,
 } from "./ledger-append-io";
 import { HeldLedgerJournal, type JournalSliceResult } from "./ledger-append-journal";
+import { appendPressure } from "./ledger-append-pressure";
+import { setUsageLedgerPressureProbe } from "./ledger-admission";
 import { HELD_BYTE_LIMIT, HELD_ROW_LIMIT, isJournalNameFailure } from "./ledger-append-journal-file";
 import { takeReplayGrant, type ProvedLive } from "./ledger-replay-grant";
 
@@ -109,11 +111,7 @@ function leaseHeld(active: Coordinator): boolean {
   return spendLedgerOwnerSnapshot().ownership === "held" && currentSpendLedgerOwnerGeneration() === active.ownerGeneration;
 }
 
-function wakeDrainWaiters(): void {
-  const waiters = drainWaiters;
-  drainWaiters = [];
-  for (const wake of waiters) wake();
-}
+function wakeDrainWaiters(): void { const waiters = drainWaiters; drainWaiters = []; for (const wake of waiters) wake(); }
 
 const idle = (active: Coordinator): boolean => active.held.length === 0 && !active.journal?.pending;
 
@@ -127,6 +125,10 @@ function retire(handle: LedgerHandle): void {
   const failure = retireLedgerHandle(handle);
   if (failure !== undefined) report(`[usage-ledger] the unfinished tail could not be fenced on close (${failure})`);
 }
+
+/** One slot for the owner: told when a journal file is confirmed lost, and when the appender freezes again (a refused resume, a failed drain write). */
+let appenderListener: { readonly journalLost: () => void; readonly refrozen: () => void } | null = null;
+export const setLedgerAppenderListener = (listener: typeof appenderListener): void => { appenderListener = listener; };
 
 /** Turn on the fenced appender for this process's leased home (throws without the lease). A binding journals held rows and needs the grant of its replay, whose proved live file the first open must find. */
 export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void {
@@ -144,7 +146,10 @@ export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void
     const generation = currentSpendLedgerOwnerGeneration();
     journal = new HeldLedgerJournal(home, path, binding.storeId, {
       leaseHeld: () => spendLedgerOwnerSnapshot().ownership === "held" && currentSpendLedgerOwnerGeneration() === generation,
-      onLoss: recorded => report(`[usage-ledger] a journal file was lost; the appender stays fenced${recorded ? " and a restart will refuse to replay" : ", and the refusal marker could not be recorded"}`),
+      onLoss: recorded => {
+        report(`[usage-ledger] a journal file was lost; the appender stays fenced${recorded ? " and a restart will refuse to replay" : ", and the refusal marker could not be recorded"}`);
+        appenderListener?.journalLost();
+      },
     });
   }
   recordOwnedConfigPath(home.path, path);
@@ -189,13 +194,12 @@ export function deactivateFencedLedgerAppends(): { failedRows: number } {
   return { failedRows };
 }
 
-export function fencedLedgerAppendsActive(): boolean {
-  return coordinator !== null;
-}
+export const fencedLedgerAppendsActive = (): boolean => coordinator !== null;
 
 /** What is accepted and not yet gone: for a journaled home, the rows still on disk. */
 const outstanding = (active: Coordinator): { rows: number; bytes: number } =>
   active.journal ? active.journal.outstanding : { rows: active.held.length, bytes: active.heldBytes };
+setUsageLedgerPressureProbe(() => coordinator !== null && appendPressure(coordinator.epoch, coordinator.state === "frozen" || (coordinator.journal?.pending ?? coordinator.held.length > 0), outstanding(coordinator)));
 
 /** Beyond the bound the newest row is counted failed and thrown. */
 function checkRoom(active: Coordinator, row: HeldRow): void {
@@ -322,6 +326,7 @@ function refuseResume(active: Coordinator, counted = true): void {
   active.state = "frozen";
   active.epoch = ++epochCounter;
   if (counted) active.refusedResumes += 1;
+  appenderListener?.refrozen();
 }
 
 /** Cutover turn 1. No file I/O. Stops writes, detaches the open descriptor (not closed) and returns it. */
@@ -463,10 +468,13 @@ export function ledgerJournalPending(): boolean {
   return coordinator?.journal?.pending ?? false;
 }
 
-/** Resolves when no row is held and no journal file remains (tests and shutdown). */
-export function heldLedgerAppendsDrained(): Promise<void> {
+/** Resolves when no row is held and no journal file remains (tests and shutdown), or at once, unregistered, when `signal` aborts. */
+export function heldLedgerAppendsDrained(signal?: AbortSignal): Promise<void> {
   if (!coordinator || idle(coordinator)) return Promise.resolve();
-  return new Promise(resolve => { drainWaiters.push(resolve); });
+  return new Promise(resolve => {
+    drainWaiters.push(resolve);
+    signal?.addEventListener("abort", () => { drainWaiters = drainWaiters.filter(waiter => waiter !== resolve); resolve(); }, { once: true });
+  });
 }
 
 /** `fence` is what a caller must present to resume; it is undefined unless the appender is frozen. */

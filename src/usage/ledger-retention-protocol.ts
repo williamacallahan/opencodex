@@ -20,7 +20,10 @@ export type RetentionRequest =
   /** Server startup: bind when `allowBind`, resolve, apply the held rows, sample the storage and the ledger's tail. */
   | { readonly type: "startup"; readonly ticket: WorkerLeaseTicket; readonly allowBind: boolean }
   /** Finish the recorded deletion, then retire and remove up to the pass limit of segments whose expiry key is before `nowMs`, the coordinator's own cutoff. */
-  | { readonly type: "expire-archive"; readonly ticket: WorkerLeaseTicket; readonly nowMs: number };
+  | { readonly type: "expire-archive"; readonly ticket: WorkerLeaseTicket; readonly nowMs: number;
+    /** A liveness cell of the pass's own: released, it stops further retirements (not the completion of a recorded deletion) without ending the lease. */
+    readonly permission?: SharedArrayBuffer;
+  };
 
 export type RetentionReply =
   | { readonly type: "unchanged"; readonly bytes: number }

@@ -83,6 +83,8 @@ export function isHotJournalError(error: unknown): boolean {
 
 /** Whether the row the catalog holds names this store, this schema and these identities. */
 export function assertStoreRow(db: Database, storeId: string, schemaVersion: number, identities: BindingIdentities): void {
+  // The header check reads the file raw; this asks SQLite, and a write-ahead-log catalog is refused either way.
+  if (db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode.toLowerCase() === "wal") throw new ArchiveRefusalError("binding-invalid");
   const rows = db.query<{ store_id: string; schema_version: number; identity: string }, []>("SELECT store_id, schema_version, identity FROM store").all();
   const row = rows[0];
   if (rows.length !== 1 || !row || row.store_id !== storeId || row.schema_version !== schemaVersion || row.identity !== canonicalIdentities(identities)) {
@@ -120,7 +122,7 @@ export function createCatalogFile(catalogPath: string): FileIdentity {
  * that cannot be read as either, other than for the hot journal, is an interrupted creation; once
  * `bound` it is invalid. A hot journal is `rollback-required` in both.
  */
-export function readCatalogContent(catalogPath: string, marker: BindingMarker, phase: "creating" | "bound"): "empty" | "complete" {
+export function readCatalogContent(catalogPath: string, marker: BindingMarker, phase: "creating" | "bound", serving = false): "empty" | "complete" {
   const stat = lstatOrAbsent(catalogPath);
   if (!stat) throw new ArchiveRefusalError("store-missing");
   assertOwnFile(stat);
@@ -133,7 +135,8 @@ export function readCatalogContent(catalogPath: string, marker: BindingMarker, p
   }
   if (stat.size < 100n) throw unreadable();
   try {
-    assertRollbackJournalHeader(catalogPath);
+    // The serving thread never opens and closes a raw descriptor on the catalog: POSIX drops all of a process's locks on a file when any descriptor closes. SQLite's journal mode check below stands in.
+    if (!serving) assertRollbackJournalHeader(catalogPath);
   } catch (error) {
     // A transaction that spilled before a crash can leave page 1 unwritten; the rollback restores it and the
     // inspection that follows the rollback judges the header again.
@@ -148,6 +151,7 @@ export function readCatalogContent(catalogPath: string, marker: BindingMarker, p
   let db: Database | undefined;
   try {
     db = new Database(catalogPath, { readonly: true });
+    if (serving && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode.toLowerCase() === "wal") throw new ArchiveRefusalError("binding-invalid");
     if (db.query<{ n: number }, []>("SELECT count(*) AS n FROM sqlite_master").get()!.n === 0) {
       if (phase === "bound") throw unreadable();
       return "empty";

@@ -622,9 +622,9 @@ misleading.
 
 #### Archived usage
 
-Earlier releases with `usageLedgerMaxBytes` set moved the oldest rows of `usage.jsonl` into the
-`usage-archive` directory; that trim is currently suspended, so no new archive files appear (see the
-server configuration reference). `/api/usage` reads only the live ledger; `GET /api/usage/archive`
+With `usageLedgerMaxBytes` set, the oldest rows of `usage.jsonl` move into the `usage-archive`
+directory (see the server configuration reference, which also describes the `usageLedgerRetention`
+object in `GET`/`PUT /api/settings`: `enforcement`, `phase`, `reason`, `publicationEpoch`, `lastTrim`, `journal`, `expiry`, `disk`, `archiveDisk`). `/api/usage` reads only the live ledger; `GET /api/usage/archive`
 answers for the archived part.
 
 `since` and `until` are required, as a full ISO datetime with timezone or epoch milliseconds;
@@ -698,8 +698,8 @@ The answer comes only from precomputed hourly totals, never from the rows themse
 - `coverage.pending` is `true` when an archive file in the window has no totals yet, and
   `pendingSegments` names them. A pending answer is incomplete. The request asks for their build,
   and so does a background pass starting about a minute after the proxy starts (four archive files
-  every five minutes, newest first); while trimming is suspended every such build is refused, so the
-  next answer lists those files under `coverage.failed`. On a home whose ledger a trim has archived,
+  every five minutes, newest first); a legacy archive file that an earlier release wrote is never built, so the
+  next answer lists it under `coverage.failed`. On a home whose ledger a trim has archived,
   each trimmed prefix is an archive file too: it is pending only until its totals are built (one
   build at a time, by the process that holds the home's lease). Once they exist, one request folds
   the whole window, a file at a time, and answers with `complete: true`; nothing of the fold is kept
@@ -715,7 +715,7 @@ The answer comes only from precomputed hourly totals, never from the rows themse
   `archive_catalog_unavailable` without `Retry-After`; repeating does not help.
 - `coverage.failed` lists archive files in the window whose totals build failed or was refused since
   the proxy started, each as `{ segment, reason }` with `reason` `publishing-suspended` (no totals
-  file is written into `usage-archive` while trimming is suspended), `segment-changed`, `io-error`
+  file is written beside a legacy archive file), `segment-changed`, `io-error`
   (with `code`), or `build-error`. They are not retried until the proxy restarts, so their rows are
   missing from this answer.
 - `coverage.ambiguousSegments` names archive files in the window that cannot be told apart from a
@@ -748,8 +748,8 @@ request is logged when it finishes, so a long one can follow rows stamped hours 
 then filtered by its own time. A `provider`, `model`, or `account` filter matches a request when any of its attempts
 matches. An archived prefix is read through its verified file and has the same pending and failed
 reporting; its rows are returned only while the file still matches the catalog. An archive file whose totals are not built yet is not read: it is listed in
-`coverage.pendingSegments` with `coverage.pending: true`, its build is asked for and refused while
-trimming is suspended (the next answer lists it under `coverage.failed` as `publishing-suspended`),
+`coverage.pendingSegments` with `coverage.pending: true`, its build is asked for and, for a legacy archive file, refused
+(the next answer lists it under `coverage.failed` as `publishing-suspended`),
 and `incomplete` is `true`. An ambiguous archive file (see `coverage.ambiguousSegments` above) is
 not read either; it is listed there and `incomplete` is `true`. Closing the request stops its read
 at once.

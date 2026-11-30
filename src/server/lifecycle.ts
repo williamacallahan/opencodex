@@ -26,7 +26,7 @@ import {
 import type { CodexAccountSelectionAdmission } from "../codex/auth-context";
 import { releaseNativeMainStartupLifecycle } from "../codex/native-profile-startup";
 import { ServerShutdownError } from "../lib/abort";
-import { usageLedgerAdmissionStatus } from "../usage/ledger-admission";
+import { usageLedgerAdmissionStatus, usageLedgerUnderPressure } from "../usage/ledger-admission";
 
 // ---------------------------------------------------------------------------
 // Active turn tracking + graceful shutdown drain
@@ -177,7 +177,7 @@ export function resetLifecycleDrainStateForTests(): void {
   releaseServerStartupLifecycleImpl = releaseNativeMainStartupLifecycle;
 }
 /** What `/readyz` reports before the startup sync's own verdict: `pending` while draining or while the ledger starts, `failed` once the ledger was refused. */
-export function inferenceGateStatus(): "ready" | "pending" | "failed" { return isDraining() ? "pending" : usageLedgerAdmissionStatus(); }
+export function inferenceGateStatus(): "ready" | "pending" | "failed" { return isDraining() || (usageLedgerAdmissionStatus() === "ready" && usageLedgerUnderPressure()) ? "pending" : usageLedgerAdmissionStatus(); }
 
 /** Admission of an inference turn: refused while the usage ledger is unproved as well as while draining. */
 export function tryAdmitTurn(sessionLaneId?: string, clientSignal?: AbortSignal, cancellationContext?: { cancellationReason?: unknown }): ActiveTurnLease | null {
@@ -379,7 +379,7 @@ export function unregisterTurn(ac: AbortController): void {
 export const RESTARTING_HEADER = "X-OpenCodex-Restarting";
 export function isDraining(): boolean { return shutdownDraining || temporaryDrainOwners.size > 0; }
 /** A real drain, or a usage ledger that is not proved fit to take rows: the question every inference dispatch asks, as opposed to work that never appends a usage row. */
-export function inferenceRefused(): boolean { return isDraining() || usageLedgerAdmissionStatus() !== "ready"; }
+export function inferenceRefused(): boolean { return isDraining() || usageLedgerAdmissionStatus() !== "ready" || usageLedgerUnderPressure(); }
 export function getActiveTurnCount(): number { return turnGate.metrics().active; }
 export interface SessionLaneMetrics {
   active: number;

@@ -9,7 +9,7 @@ import {
   MAX_BUCKETS_PER_SEGMENT, MAX_HOURS_PER_SEGMENT, readArchiveTotals, type ArchiveTotalsFile,
 } from "../../src/usage/archive-totals";
 import { answerArchiveTotals } from "../../src/usage/archive-answer";
-import { scheduleArchiveTotalsStartupBuild, stopArchiveTotalsStartupBuild } from "../../src/server/usage-ledger-retention";
+import { scheduleArchiveTotalsStartupBuild, stopArchiveTotalsStartupBuild } from "../../src/server/usage-archive-totals-schedule";
 import { OVERFLOW_KEY, RETAINED_KEYS } from "../../src/usage/attribution-breakdown";
 import { normalizeUsageEntryForTest, type PersistedUsageEntry } from "../../src/usage/log";
 import { computeEntryCost } from "../../src/usage/summary";

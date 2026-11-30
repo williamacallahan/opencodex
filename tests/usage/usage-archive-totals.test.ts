@@ -13,7 +13,7 @@ import {
 } from "../../src/usage/archive-totals";
 import {
   scheduleArchiveTotalsStartupBuild, stopArchiveTotalsStartupBuild,
-} from "../../src/server/usage-ledger-retention";
+} from "../../src/server/usage-archive-totals-schedule";
 import { answerArchiveTotals, type ArchiveFilter } from "../../src/usage/archive-answer";
 import type { PersistedUsageEntry } from "../../src/usage/log";
 import { createUsageSummaryAccumulator } from "../../src/usage/summary";
