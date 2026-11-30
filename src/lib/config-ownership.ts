@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CONFIG_MUTATION_DB_FILENAME, CONFIG_MUTATION_DB_SIDECARS } from "../config/mutation-lock";
-import { ARCHIVE_MARKER_FILENAME } from "../usage/archive-binding";
+import { ARCHIVE_MARKER_FILENAME } from "../usage/archive-names";
 import type { GenerationContext } from "./state-store-sweeper";
 import { renameAtomicFile } from "./windows-atomic-replace";
 import {
@@ -887,23 +887,30 @@ function callerSpelling(path: string, canonical: string, configDir: string): str
 const USAGE_HISTORY_PRESERVED_REASON = "usage history was preserved: the ledger, its archive and the archive binding stay in the config directory";
 
 /**
- * The history entries of a home that has no ownership metadata left and holds nothing but usage history,
- * the binding marker among it, and this program's own config mutation lock database (taking the lock to
- * run teardown creates it; it is removed here). Null for any other home, which stays refused untouched.
+ * The history entries of a listing that holds nothing but usage history, the binding marker among it,
+ * and residue of this program's own locks (the config mutation lock database and its sidecars, a
+ * leftover uninstall lock file). Null for any other listing. The marker is matched the way the first
+ * run's `lstat` matches it on a case-insensitive volume, and at least one other history entry must
+ * exist. A name is not authority to delete a lock file another process may hold, so nothing here is
+ * removed.
  */
-function historyOnlyHome(configDir: string): string[] | null {
-  let names: string[];
-  try { names = readdirSync(configDir); } catch { return null; }
-  if (!names.includes(ARCHIVE_MARKER_FILENAME)) return null;
-  const lockNames = new Set([CONFIG_MUTATION_DB_FILENAME, ...CONFIG_MUTATION_DB_SIDECARS.map(suffix => `${CONFIG_MUTATION_DB_FILENAME}${suffix}`)]);
+export function historyOnlyListing(names: readonly string[]): string[] | null {
+  const markerName = ARCHIVE_MARKER_FILENAME.toLowerCase();
+  const lockNames = new Set([
+    CONFIG_OWNERSHIP_LOCK,
+    ...OWNERSHIP_LOCK_SIDECARS.map(suffix => `${CONFIG_OWNERSHIP_LOCK}${suffix}`),
+    CONFIG_MUTATION_DB_FILENAME,
+    ...CONFIG_MUTATION_DB_SIDECARS.map(suffix => `${CONFIG_MUTATION_DB_FILENAME}${suffix}`),
+  ]);
   const history = names.filter(name => isUsageHistoryPath([name]));
-  const locks = names.filter(name => lockNames.has(name));
-  if (history.length === 0 || history.length + locks.length !== names.length) return null;
-  try {
-    if (!locks.every(name => { const entry = lstatSync(join(configDir, name)); return entry.isFile() && !entry.isSymbolicLink(); })) return null;
-    for (const name of locks) unlinkSync(join(configDir, name));
-  } catch { return null; }
+  if (!history.some(name => name.toLowerCase() === markerName)) return null;
+  if (!history.some(name => name.toLowerCase() !== markerName)) return null;
+  if (history.length + names.filter(name => lockNames.has(name)).length !== names.length) return null;
   return history;
+}
+
+function historyOnlyHome(configDir: string): string[] | null {
+  try { return historyOnlyListing(readdirSync(configDir)); } catch { return null; }
 }
 
 function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdentity): ConfigRemovalResult {
@@ -945,7 +952,7 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
         };
       }
     }
-    // A repeat uninstall finds only the history an earlier run preserved; it reports the same set.
+    // A repeat uninstall finds only the history an earlier run preserved (and lock residue); it reports the same set.
     const history = historyOnlyHome(configDir);
     if (history) return { status: "partial", reason: USAGE_HISTORY_PRESERVED_REASON, residualPaths: history.map(name => join(configDir, name)) };
     return {

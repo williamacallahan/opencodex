@@ -587,6 +587,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/archive-catalog-trim.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-lease.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/archive-names.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-query.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-row-attribution.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-rows.ts` | [`usage-archive.md`](usage-archive.md) |

@@ -17,7 +17,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, lstatSync, renameSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import { getConfigDir } from "../../config";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
@@ -292,27 +292,47 @@ export function setRequestHistoryRemovalCooldownForTests(ms: number | undefined)
   if (ms === undefined) removalFailures.clear();
 }
 
-function fileIdentity(path: string): string | null {
+type EntryLookup = { state: "absent" } | { state: "present"; identity: string } | { state: "unknown" };
+
+/** Looks at the entry itself (a symlink is not followed): only `ENOENT` means it is gone. */
+function lookupEntry(path: string): EntryLookup {
   try {
-    const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
-    return stat ? `${stat.dev}:${stat.ino}` : null;
-  } catch {
-    // An unreadable parent tells nothing about the file; the caller treats it like a missing one.
-    return null;
+    const stat = lstatSync(path, { bigint: true });
+    return { state: "present", identity: `${stat.dev}:${stat.ino}` };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { state: "absent" } : { state: "unknown" };
   }
 }
 
-/** The remembered failure for `path` while its window is open and the failed file is still there. */
+/** The remembered failure for `path` while its window is open and it still belongs to the file that failed. */
 function activeRemovalFailure(path: string): RemovalFailure | undefined {
   const failure = removalFailures.get(path);
   if (!failure) return undefined;
-  if (performance.now() - failure.at < removalCooldownMs) {
-    const identity = fileIdentity(path);
-    // A failure recorded without an identity stays until the path is gone.
-    if (identity !== null && (failure.identity === null || identity === failure.identity)) return failure;
+  if (performance.now() - failure.at >= removalCooldownMs) {
+    removalFailures.delete(path);
+    return undefined;
   }
+  const entry = lookupEntry(path);
+  // Confirmed gone: nothing is left to fail on.
+  if (entry.state === "absent") {
+    removalFailures.delete(path);
+    return undefined;
+  }
+  // An error is not absence: the failure holds until the window ends.
+  if (entry.state === "unknown") return failure;
+  // No identity was readable at failure time, so a present entry cannot be told apart from it: it is kept for the window.
+  if (failure.identity === null) return failure;
+  if (entry.identity === failure.identity) return failure;
   removalFailures.delete(path);
   return undefined;
+}
+
+function rememberRemovalFailure(path: string, failure: RemovalFailure): void {
+  const now = performance.now();
+  for (const [key, remembered] of removalFailures) {
+    if (now - remembered.at >= removalCooldownMs) removalFailures.delete(key);
+  }
+  removalFailures.set(path, failure);
 }
 
 // The message reaches management API clients, so it carries neither the index path nor errno text;
@@ -335,6 +355,9 @@ function assertIndexRemovalNotCoolingDown(path: string): void {
  */
 function removeIndexFiles(path: string, options: { mustRemove: boolean }): void {
   if (!options.mustRemove && activeRemovalFailure(path)) return;
+  // Taken before the first unlink, so a file that replaces this one after a failure is not mistaken for it.
+  const before = lookupEntry(path);
+  const identity = before.state === "present" ? before.identity : null;
   // Windows: a partially-opened handle from a failed `new Database` can hold
   // the file briefly after the throw. Retry the unlink before recreating.
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -351,8 +374,8 @@ function removeIndexFiles(path: string, options: { mustRemove: boolean }): void 
         return;
       }
       if (attempt === 4) {
-        const failure: RemovalFailure = { at: performance.now(), error, required: options.mustRemove, identity: fileIdentity(path) };
-        removalFailures.set(path, failure);
+        const failure: RemovalFailure = { at: performance.now(), error, required: options.mustRemove, identity };
+        rememberRemovalFailure(path, failure);
         console.warn(`[request-history] an index file could not be removed (${(error as NodeJS.ErrnoException).code ?? "unknown"}); ${options.mustRemove ? "refreshes report it busy" : "removal is not retried"} for ${Math.round(removalCooldownMs / 1000)}s`);
         if (options.mustRemove) throw removalBusyError(failure);
         return;

@@ -13,8 +13,9 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { ARCHIVE_MARKER_FILENAME } from "./archive-names";
 
-export const ARCHIVE_MARKER_FILENAME = "usage-store.json";
+export { ARCHIVE_MARKER_FILENAME };
 export const ARCHIVE_STORE_DIRNAME = ".opencodex-usage-store";
 export const ARCHIVE_CATALOG_FILENAME = "catalog.sqlite";
 export const ARCHIVE_SCHEMA_VERSION = 2;
