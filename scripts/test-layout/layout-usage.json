@@ -47,5 +47,9 @@
   "usage-archive-catalog.test.ts": "usage",
   "usage-archive-catalog-trim.test.ts": "usage",
   "usage-archive-attribution.test.ts": "usage",
+  "usage-ledger-trim-engine.test.ts": "usage",
+  "usage-ledger-trim-run.test.ts": "usage",
+  "usage-ledger-trim-crash.test.ts": "usage",
+  "usage-ledger-retention-load.test.ts": "usage",
   "request-history-removal-cooldown.test.ts": "usage"
 }

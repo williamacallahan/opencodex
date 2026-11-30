@@ -129,6 +129,25 @@ function isJsonWhitespace(bytes: Buffer, length: number): boolean {
   return true;
 }
 
+export type UsageLedgerRowTime =
+  | { readonly kind: "blank" }
+  /** The scanner would count this row as malformed, or it carries no safe-integer timestamp. */
+  | { readonly kind: "invalid" }
+  | { readonly kind: "row"; readonly timestamp: number };
+
+const rowTimeDecoder = new TextDecoder("utf-8", { fatal: true });
+
+/** One LF-framed raw row to its timestamp, under the scanner's own rules: blank lines, strict UTF-8, JSON, and row normalization. */
+export function usageLedgerRowTime(row: Buffer): UsageLedgerRowTime {
+  if (row.length === 0 || isJsonWhitespace(row, row.length)) return { kind: "blank" };
+  try {
+    const entry = normalizePersistedUsageRow(JSON.parse(rowTimeDecoder.decode(row)));
+    return entry && Number.isSafeInteger(entry.timestamp) ? { kind: "row", timestamp: entry.timestamp } : { kind: "invalid" };
+  } catch {
+    return { kind: "invalid" };
+  }
+}
+
 class RollingByteWindow {
   private readonly bytes: Buffer;
   private start = 0;

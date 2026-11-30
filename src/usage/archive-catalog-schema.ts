@@ -6,11 +6,11 @@
 import { Database } from "bun:sqlite";
 import { closeSync, fstatSync, openSync } from "node:fs";
 import { assertPrivateSqliteSidecars, UnsafeSqlitePathError } from "../lib/private-sqlite-path";
-import { assertSpendLedgerOwnerHeld } from "../lib/spend-ledger-owner";
 import {
   ArchiveRefusalError, assertOwnFile, assertRollbackJournalHeader, canonicalIdentities, hasWalHeader, identityOf, lstatOrAbsent, sameIdentity,
   type BindingIdentities, type BindingMarker, type FileIdentity,
 } from "./archive-binding";
+import { servingThreadLease, type LeaseAuthority } from "./archive-lease";
 
 /**
  * The tables the catalog holds. The expected structure is read back from these, so it has one owner.
@@ -50,15 +50,21 @@ function describeStructure(db: Database): string {
   return JSON.stringify({ inventory, tables });
 }
 
-const expectedStructure = (() => {
-  const db = new Database(":memory:");
-  try {
-    for (const statement of CATALOG_DDL) db.exec(statement);
-    return describeStructure(db);
-  } finally { db.close(); }
-})();
+let expectedStructure: string | undefined;
 
-export const structureMatches = (db: Database): boolean => describeStructure(db) === expectedStructure;
+/** Built on first use, so loading this module opens no database. */
+function expected(): string {
+  if (expectedStructure === undefined) {
+    const db = new Database(":memory:");
+    try {
+      for (const statement of CATALOG_DDL) db.exec(statement);
+      expectedStructure = describeStructure(db);
+    } finally { db.close(); }
+  }
+  return expectedStructure;
+}
+
+export const structureMatches = (db: Database): boolean => describeStructure(db) === expected();
 
 /** SQLITE_BUSY: another connection holds a lock; the same call can succeed later. */
 export function isBusyError(error: unknown): boolean {
@@ -176,20 +182,18 @@ export interface HotJournalTarget {
 }
 
 /**
- * Open the catalog read-write so SQLite rolls its own hot journal back, then close it. This takes the
- * owner lease check itself, and the path and recorded identity come from one verified binding, never from
+ * Open the catalog read-write so SQLite rolls its own hot journal back, then close it. This asks the
+ * lease authority itself (the serving thread's unless one is passed), and the path and recorded identity come from one verified binding, never from
  * separate arguments. The catalog and its journal must each be a regular file owned by this user with one
  * link and no group or other permission bits, checked before anything is written; the caller verifies
  * everything again afterwards. A rollback SQLite cannot complete is `rollback-failed`.
  */
-export function rollBackHotJournal(binding: HotJournalTarget): void {
+export function rollBackHotJournal(binding: HotJournalTarget, lease?: LeaseAuthority): void {
   const { home, catalogPath } = binding;
   const recorded = binding.identities.catalog;
-  try {
-    assertSpendLedgerOwnerHeld(home);
-  } catch {
-    throw new ArchiveRefusalError("not-owner");
-  }
+  // The authority the caller was given: a worker thread cannot ask the lease module, which lives in the serving thread's realm.
+  const authority = lease ?? servingThreadLease(home);
+  if (!authority.held() || authority.home !== home) throw new ArchiveRefusalError("not-owner");
   if (!recorded) throw new ArchiveRefusalError("binding-invalid");
   assertCatalogSidecars(catalogPath);
   const journal = lstatOrAbsent(`${catalogPath}-journal`);
@@ -200,13 +204,36 @@ export function rollBackHotJournal(binding: HotJournalTarget): void {
   if (!sameIdentity(recorded, identityOf(before))) throw new ArchiveRefusalError("store-replaced");
   let db: Database | undefined;
   try {
+    // The open below is what performs the rollback, so the authority is asked once more right before it.
+    if (!authority.held()) throw new ArchiveRefusalError("not-owner");
     db = new Database(catalogPath, { readwrite: true });
     db.query("SELECT count(*) AS n FROM sqlite_master").get();
   } catch (error) {
+    if (error instanceof ArchiveRefusalError) throw error;
     throw new ArchiveRefusalError(isBusyError(error) ? "catalog-busy" : "rollback-failed");
   } finally {
     db?.close();
   }
   const after = lstatOrAbsent(catalogPath);
   if (!after || !sameIdentity(recorded, identityOf(after))) throw new ArchiveRefusalError("store-replaced");
+}
+
+/** The ids a `segment-<uuid>.jsonl` entry in the store directory may carry: published segments and the live operation's prefix. */
+export function accountedObjectIds(catalogPath: string): ReadonlySet<string> {
+  let db: Database | undefined;
+  try {
+    db = new Database(catalogPath, { readonly: true });
+    // Published prefixes, and the prefix of an operation whose objects may still exist: unresolved, or aborted and not yet cleaned up.
+    return new Set(db.query<{ id: string }, []>(
+      `SELECT id FROM segments UNION
+       SELECT t.object_id AS id FROM trim_object t JOIN trim_operation o ON o.op_id = t.op_id
+       WHERE t.role = 'prefix' AND (o.phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY') OR (o.phase = 'ABORTED' AND o.cleanup_confirmed = 0))`,
+    ).all().map(row => row.id));
+  } catch (error) {
+    if (isHotJournalError(error)) throw new ArchiveRefusalError("rollback-required");
+    if (isBusyError(error)) throw new ArchiveRefusalError("catalog-busy");
+    throw new ArchiveRefusalError("binding-invalid");
+  } finally {
+    db?.close();
+  }
 }
