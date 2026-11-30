@@ -392,7 +392,11 @@ and dispatch-based expiry. A reader finishing before its matching predecessor fi
 loss denominator. Missing, contradictory or unattributable final measurements leave the affected
 prefix unknown rather than retain or select an opening denominator. Failed sends,
 local answers and combo-parent summaries do not supply expected-token denominators. Combo children
-are excluded before capture. Translated transports and relays with hidden accounts get no ledger
+are excluded before capture. A combo request is logged as the leg that answered it: its line carries
+that leg's provider, account, model and usage, counts as a cache-eligible turn, and is judged by the
+token estimate below, so a Claude Code slot routed through a failover combo is covered by the same
+alerts as a direct route. A combo that no leg answered keeps `provider_id=combo` and
+`unknown/combo_parent`. Translated transports and relays with hidden accounts get no ledger
 verdict; relay detection uses the matching `nativeCacheProvider` and `sentProvider` context fields.
 
 `src/server/prompt-cache-continuity.ts` estimates reuse for every eligible turn the ledger leaves
