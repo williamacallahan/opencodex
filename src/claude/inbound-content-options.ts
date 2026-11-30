@@ -173,6 +173,22 @@ function replayableServerRun(run: readonly Rec[]): boolean {
  */
 export function replayedAnthropicServerBlocks(raw: unknown): Map<string, Rec[]> | undefined {
   if (!isRec(raw) || !Array.isArray(raw.messages)) return undefined;
+  // Assumes plain parsed JSON: a block whose property getter throws is no longer read here.
+  // Without a server_tool_use no completed server exchange can exist. Do not hash ordinary
+  // assistant text or signatures merely to prove the uniqueness of anchors nobody will use.
+  if (!raw.messages.some(message => isRec(message) && message.role === "assistant"
+    && Array.isArray(message.content) && message.content.some(block => {
+      if (!isRec(block)) return false;
+      // Leave malformed object-valued anchors to the original coercion and its errors.
+      switch (block.type) {
+        case "server_tool_use": return true;
+        case "tool_use": return typeof block.id === "object";
+        case "text": return typeof block.text === "object";
+        case "thinking": return typeof block.signature === "object";
+        case "redacted_thinking": return typeof block.data === "object";
+        default: return false;
+      }
+    }))) return undefined;
   const out = new Map<string, Rec[]>();
   const seen = new Map<string, number>();
   const count = (anchor: string) => seen.set(anchor, (seen.get(anchor) ?? 0) + 1);
