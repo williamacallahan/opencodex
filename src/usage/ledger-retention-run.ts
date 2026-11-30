@@ -27,11 +27,13 @@ import { getConfigDir } from "../config";
 import { currentLedgerPublication, publishLedgerCutover, registerLedgerHomeSpelling, type LedgerCutover } from "./ledger-publication";
 import { WorkerChannel, WorkerTimeoutError } from "./ledger-retention-channel";
 import { OwnedFd } from "./ledger-retention-files";
+import type { CatalogTotalsOutcome } from "./ledger-retention-catalog-totals";
 import type { TrimDeferReason } from "./ledger-retention-engine";
 import type { RetentionReply } from "./ledger-retention-protocol";
 import type { ResolveOutcome } from "./ledger-retention-resolve";
 import { usageLogPath } from "./log";
 import { USAGE_LEDGER_TRIM_ATTEMPT_MS } from "./retention-contract";
+import { userCostSnapshot } from "./user-cost-overlays";
 
 export type LedgerTrimDeferReason = TrimDeferReason | "not-bound" | "lease-not-held" | "worker-failed" | "trim-in-progress" | "appender-frozen" | "appender-inactive" | "cancelled";
 
@@ -335,4 +337,22 @@ export function runLedgerTrimResolution(input: { home: string }, test?: LedgerTr
     if (outcome.kind === "aborted" && outcome.defect) throw new CleanupDefectError(outcome.defect);
     return result;
   }), { kind: "refused", refusal: "trim-in-progress" });
+}
+
+/**
+ * Build and attach one published segment's totals object on the worker. Needs this process to hold the home's
+ * lease and spawns nothing otherwise; shares the trim's admission, so a build never overlaps a trim or another
+ * build (`pending` then, to be asked again).
+ */
+export function runCatalogTotals(input: { home: string; segmentId: string }, test?: LedgerTrimTestOptions): Promise<CatalogTotalsOutcome> {
+  const failed: CatalogTotalsOutcome = { kind: "failed", failure: { reason: "build-error" } };
+  return exclusive(() => withSession<CatalogTotalsOutcome>(input.home, "marker", test, reason => (reason === "worker-failed" ? failed : { kind: "pending" }), async session => {
+    try {
+      const reply = await session.channel.request({ type: "build-totals", ticket: ticketFor(session), segmentId: input.segmentId, pricing: userCostSnapshot() }, test?.attemptMs ?? 30 * 60_000);
+      return reply.type === "totals-built" ? reply.outcome : failed;
+    } catch (error) {
+      session.cell.release();
+      return error instanceof WorkerTimeoutError ? { kind: "pending" } : failed;
+    }
+  }), { kind: "pending" });
 }

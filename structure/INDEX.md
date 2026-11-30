@@ -584,7 +584,11 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/` | [`runtime.md`](runtime.md)<br>[`providers/jev-decision.md`](providers/jev-decision.md)<br>[`gui-and-management-api.md`](gui-and-management-api.md)<br>[`dashboard-and-usage.md`](dashboard-and-usage.md)<br>[`companion.md`](companion.md) |
 | `src/usage/archive-answer.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-binding.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/archive-catalog-entries.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/archive-catalog-pass.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/archive-catalog-read.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-schema.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/archive-catalog-totals.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-trim.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-lease.ts` | [`usage-archive.md`](usage-archive.md) |
@@ -593,6 +597,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/archive-row-attribution.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-rows.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-segments.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/archive-sums.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-totals.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-worker-lease.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/client.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
@@ -607,6 +612,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/ledger-append-replay.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-publication.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/ledger-retention-catalog-totals.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-channel.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-engine.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-files.ts` | [`usage-archive.md`](usage-archive.md) |

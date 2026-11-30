@@ -35,6 +35,8 @@ import {
   type ArchiveHourOffset,
   type ArchiveTotalsFile,
 } from "./archive-totals";
+import { byLabelTime, catalogSpan, entryBuildFailure, listWithCatalog, queueCatalogBatch, reachesCatalogSegments, type ArchiveCatalogEntry } from "./archive-catalog-entries";
+import type { ArchiveCatalogView } from "./archive-catalog-read";
 import { verifiedUsageLedgerMinimum } from "./filter-index";
 import { currentLedgerPublication } from "./ledger-publication";
 import { UsageLedgerRebuildRequiredError } from "./ledger-scanner";
@@ -48,7 +50,6 @@ const LISTING_MAX_AGE_MS = 60_000;
 export const TOTALS_CACHE_MAX_BUCKETS = 100_000;
 
 export const yieldToEventLoop = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0));
-
 /**
  * A counted segment as the listing knows it: name, path, mtime, its actual length in `bytes` (which a
  * totals file must match, whatever the name says), and its totals file's revision when one exists.
@@ -59,6 +60,7 @@ export interface ArchiveSegmentEntry extends ArchiveSegmentName {
   /** The segment file's revision when listed (`archiveFileRevision`); a read checks it again. */
   segmentRevision: string;
   totalsRevision: string | undefined;
+  catalog?: ArchiveCatalogEntry;
 }
 
 export interface ArchiveListing {
@@ -79,6 +81,7 @@ export interface ArchiveListing {
   liveLedgerPresent: boolean;
   /** Whether `liveLedgerSince` is verified; until it is, every segment of a present live ledger may be a copy. */
   liveLedgerVerified: boolean;
+  catalog?: ArchiveCatalogView;
 }
 
 /** A totals file left without its segment, by the segment name it describes. */
@@ -101,14 +104,6 @@ export interface ArchiveSegmentState extends ArchiveSegmentEntry {
   built: ArchiveSegmentBuilt | undefined;
   failure: ArchiveBuildFailure | undefined;
 }
-
-/**
- * How long before its first row's timestamp a row can be appended. A row is stamped when its request
- * starts and appended when it completes, so a segment named by its first row can hold rows stamped
- * earlier. No hub setting bounds a request's total duration (streams are bounded by idle and connect
- * timeouts, not wall clock), so this is one hour, the slack the row reads already allow.
- */
-export const ARCHIVE_APPEND_SLACK_MS = 60 * 60 * 1000;
 
 function isMissing(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
@@ -202,14 +197,18 @@ async function listDirectory(directory: string, directoryMtimeMs: number, now: n
   return { directory, generation, directoryMtimeMs, checkedAt: now, listedAt: now, entries, missing };
 }
 
-const totalsPathOf = (entry: { path: string; name: string }): string => join(dirname(entry.path), archiveTotalsName(entry.name));
+export const totalsPathOf = (entry: { path: string; name: string }): string => join(dirname(entry.path), archiveTotalsName(entry.name));
 
 /**
  * The archive's counted segments, from a listing at most a few seconds old. With `signal`, no new I/O
- * starts once it aborts: the call throws its reason and caches nothing.
+ * starts once it aborts: the call throws its reason and caches nothing. A bound home also lists its catalog's segments.
  */
 export async function readArchiveListing(configDir = getConfigDir(), signal?: AbortSignal): Promise<ArchiveListing> {
   signal?.throwIfAborted();
+  return listWithCatalog(configDir, () => listLegacyArchive(configDir, signal));
+}
+
+async function listLegacyArchive(configDir: string, signal?: AbortSignal): Promise<ArchiveListing> {
   const directory = usageArchiveDirectory(configDir);
   // The live head is read from the process's own directory, so the token is taken from that one.
   const publication = currentLedgerPublication(getConfigDir);
@@ -240,8 +239,6 @@ export async function readArchiveListing(configDir = getConfigDir(), signal?: Ab
   assertSameLedger();
   const minimum = live ? verifiedUsageLedgerMinimum() : undefined;
   const { counted, ambiguous } = countedArchiveSegments(cache.entries, live?.head ?? null);
-  const byLabelTime = (left: ArchiveSegmentEntry, right: ArchiveSegmentEntry): number =>
-    (archiveLabelTime(left.label) ?? Number.NEGATIVE_INFINITY) - (archiveLabelTime(right.label) ?? Number.NEGATIVE_INFINITY);
   return {
     segments: counted.sort(byLabelTime), ambiguous: ambiguous.sort(byLabelTime), missing: cache.missing,
     liveLedgerSince: minimum ?? null, liveLedgerPresent: live !== null, liveLedgerVerified: minimum !== undefined,
@@ -269,6 +266,7 @@ const spanCache = new Map<string, { segmentRevision: string; totalsRevision: str
  * totals cannot say (uncounted rows could be anywhere), undefined when they have not been read.
  */
 export function knownSpan(entry: ArchiveSegmentEntry): { firstRowAt: number | null; lastRowAt: number | null } | null | undefined {
+  if (entry.catalog) return catalogSpan(entry.catalog.raw);
   const known = spanCache.get(totalsPathOf(entry));
   return known !== undefined && known.segmentRevision === entry.segmentRevision && known.totalsRevision === entry.totalsRevision
     ? known.span : undefined;
@@ -313,7 +311,7 @@ export async function listedRevisionsCurrent(entry: ArchiveSegmentEntry, signal?
  * both of its files are the revisions the span was learned from. A cancelled check rules nothing out.
  */
 export async function segmentMayOverlapNow(entry: ArchiveSegmentEntry, since: number, until: number, signal?: AbortSignal): Promise<boolean> {
-  return entryMayOverlap(entry, since, until) || await listedRevisionsCurrent(entry, signal) !== true;
+  return entryMayOverlap(entry, since, until) || (!entry.catalog && await listedRevisionsCurrent(entry, signal) !== true);
 }
 
 export function segmentOverlaps(state: ArchiveSegmentState, since: number, until: number): boolean {
@@ -327,9 +325,12 @@ export function segmentOverlaps(state: ArchiveSegmentState, since: number, until
  * precede every live row, so one whose rows reach the live ledger's verified earliest timestamp or
  * later (or whose span is not known, or any segment while that minimum is unverified) may be a copy a
  * restore put back: its disjointness from the live ledger is not established, whatever its label says.
- * A live ledger verified to hold no timed row cannot hold a counted row's copy.
+ * A live ledger verified to hold no timed row cannot hold a counted row's copy. A legacy segment is also
+ * withheld when it may copy a catalog segment's rows (`reachesCatalogSegments`); a catalog segment never is a copy.
  */
 export function mayDuplicateLiveLedger(state: ArchiveSegmentState, listing: ArchiveListing): boolean {
+  if (state.catalog) return false;
+  if (reachesCatalogSegments(state.built ? rowCoverage(state.built) : null, listing)) return true;
   if (!listing.liveLedgerPresent) return false;
   if (!listing.liveLedgerVerified || !state.built) return true;
   if (listing.liveLedgerSince === null) return false;
@@ -372,7 +373,6 @@ export async function archiveFileRevision(path: string): Promise<string | undefi
 }
 const totalsRevision = archiveFileRevision;
 
-/** A segment's current totals, from the cache or one asynchronous read. */
 /**
  * The segment identity a totals file must describe: device, inode, size and nanosecond mtime. A
  * version-5 file records it when built; a version-4 file did not, so the identity first seen with it
@@ -388,10 +388,10 @@ function totalsDescribe(entry: ArchiveSegmentEntry, totals: ArchiveTotalsFile): 
   return seen === undefined || seen === identity;
 }
 
-export async function loadTotals(entry: ArchiveSegmentEntry, signal?: AbortSignal): Promise<ArchiveTotalsFile | undefined> {
-  if (entry.totalsRevision === undefined || signal?.aborted) return undefined;
-  // Checked against the files as they are now, not as the listing saw them: a changed one is judged
-  // by its current revision and length, and the listing is dropped so the next read relists.
+export async function loadTotals(entry: ArchiveSegmentEntry, signal?: AbortSignal, pin?: { segment?: string; totals?: string }): Promise<ArchiveTotalsFile | undefined> {
+  if (entry.catalog || entry.totalsRevision === undefined || signal?.aborted) return undefined;
+  // Judged against the files as they are now, not as the listing saw them; a change drops the listing. `pin`
+  // receives the revisions this call saw, which the totals describe whatever a concurrent read does to the entry.
   const segmentNow = await archiveFileRevision(entry.path);
   if (signal?.aborted) return undefined;
   const totalsNow = await archiveFileRevision(totalsPathOf(entry));
@@ -400,6 +400,7 @@ export async function loadTotals(entry: ArchiveSegmentEntry, signal?: AbortSigna
     invalidateListing();
     return undefined;
   }
+  if (pin) Object.assign(pin, { segment: segmentNow, totals: totalsNow });
   if (segmentNow !== entry.segmentRevision || totalsNow !== entry.totalsRevision) {
     invalidateListing();
     entry.segmentRevision = segmentNow;
@@ -455,13 +456,13 @@ export async function loadTotals(entry: ArchiveSegmentEntry, signal?: AbortSigna
 }
 
 /** What a read keeps of one segment: its span and hour index, never its buckets. */
-export function segmentState(entry: ArchiveSegmentEntry, totals: ArchiveTotalsFile | undefined): ArchiveSegmentState {
+export function segmentState(entry: ArchiveSegmentEntry, totals: ArchiveTotalsFile | undefined, failure?: ArchiveBuildFailure): ArchiveSegmentState {
   return {
     ...entry,
     built: totals
       ? { firstRowAt: totals.firstRowAt, lastRowAt: totals.lastRowAt, hourOffsets: totals.hourOffsets, uncounted: uncountedCoverage(totals) }
       : undefined,
-    failure: totals ? undefined : archiveTotalsBuildFailure(entry.path),
+    failure: totals ? undefined : failure ?? entryBuildFailure(entry),
   };
 }
 
@@ -522,11 +523,6 @@ export async function missingWindowSegments(listing: ArchiveListing, since: numb
   return reached;
 }
 
-/** Queue builds for segments without totals, except those whose build already failed in this process. */
-export function queueMissingTotals(states: readonly ArchiveSegmentState[]): void {
-  for (const state of states) if (!state.built && !state.failure) buildArchiveTotalsInBackground(state.path);
-}
-
 /**
  * Build the totals of at most `limit` counted segments that lack current ones, newest first since
  * recent days are asked about most, and wait for them. Each goes through the paced build queue; one
@@ -538,13 +534,13 @@ export async function buildMissingArchiveTotals(limit: number, configDir = getCo
   const missing: ArchiveSegmentEntry[] = [];
   for (const entry of [...listing.segments].reverse()) {
     // A totals file that exists is checked against its segment once; spans are then known for coverage.
-    if (entry.totalsRevision !== undefined && (knownSpan(entry) || await loadTotals(entry))) continue;
+    if (entry.catalog || (entry.totalsRevision !== undefined && (knownSpan(entry) || await loadTotals(entry)))) continue;
     if (!archiveTotalsBuildFailure(entry.path)) missing.push(entry);
     await yieldToEventLoop();
   }
   const batch = missing.slice(0, limit);
-  await Promise.all(batch.map(entry => buildArchiveTotalsInBackground(entry.path)));
-  return missing.length - batch.length;
+  const [, catalogLeft] = await Promise.all([Promise.all(batch.map(entry => buildArchiveTotalsInBackground(entry.path))), queueCatalogBatch(listing.segments, limit)]);
+  return missing.length - batch.length + catalogLeft;
 }
 
 /** The archive's whole span, exact where a totals file has been read and from names and mtimes where not. */

@@ -100,6 +100,8 @@ async function resolveCutoverReady(
   const prefixPath = prefixPathOf(binding, operation.prefixObjectId);
   const prefix = await hashedFile(prefixPath, operation.prefixObject, ready.prefix.bytes, ready.prefix.sha256, lease);
   if (!successor || !prefix) return { kind: "cutover-uncertain", detail: "the successor or the prefix does not match its recorded identity, length and hash" };
+  // The revision recorded at the hash is what the published segment is later opened against.
+  if (prefix.revision !== ready.prefixRevision) return { kind: "cutover-uncertain", detail: "the prefix was modified after the cutover was recorded" };
   // What was hashed must still be what the two paths name, right before the decision.
   const again = observeLive(binding);
   if (!unchanged(livePathOf(binding), successor) || !unchanged(prefixPath, prefix) || !again || !sameLiveIdentity(again.identity, observed.identity)

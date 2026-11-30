@@ -835,7 +835,7 @@ interface UsageDayAccumulator {
   modelOverlaps: UsageModelOverlap[];
 }
 
-interface NormalizedUsageFilter {
+export interface NormalizedUsageFilter {
   provider: string | null;
   model: string | null;
   apiKeyId: string | null;
@@ -1131,7 +1131,7 @@ function filterMatchesAttribution(
   return true;
 }
 
-function projectedEntryForFilter(
+export function projectedEntryForFilter(
   entry: PersistedUsageEntry,
   filter: NormalizedUsageFilter,
 ): { entry: PersistedUsageEntry; comboOverlap: boolean } | null {

@@ -310,14 +310,19 @@ export function refreshUserCostOverlays(config: OcxConfig): void {
   // metadata do not churn caches; add/remove/label changes still invalidate.
   const configuredNames = Object.keys(providers ?? {}).sort();
   const accountProviders = codexAccountProviders(config.codexAccounts);
-  const accountEntries = [...accountProviders].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-  const signature = `${JSON.stringify(configuredNames)}\u0000${JSON.stringify(rows)}\u0000${JSON.stringify(accountEntries)}`;
+  const signature = signatureOf(configuredNames, rows, accountProviders);
   if (signature === activeSignature) return;
   activeSignature = signature;
   active = rows;
   activeConfigured = new Set(configuredNames);
   activeAccountProviders = accountProviders;
   version++;
+}
+
+/** The pricing identity of these inputs; names and account entries are sorted here so their order never matters. */
+function signatureOf(configuredNames: readonly string[], rows: readonly ExpectedPriceOverlay[], accounts: ReadonlyMap<string, string>): string {
+  const accountEntries = [...accounts].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return `${JSON.stringify([...configuredNames].sort())}\u0000${JSON.stringify(rows)}\u0000${JSON.stringify(accountEntries)}`;
 }
 
 /** Active user-configured overlay rows (stable identity until the next refresh). */
@@ -338,4 +343,31 @@ export function activeConfiguredProviders(): ReadonlySet<string> {
 /** Account pricing identities built at refresh, without reading credential stores. */
 export function activeAccountPricingProviders(): ReadonlyMap<string, string> {
   return activeAccountProviders;
+}
+
+/**
+ * The effective pricing identity of this process, for a worker that must price rows exactly as the live summary does:
+ * the active overlay rows (provenance already redacted), the configured provider namespaces and the account pricing
+ * identities. It holds no credential and no config object.
+ */
+export interface UserCostSnapshot {
+  readonly rows: readonly ExpectedPriceOverlay[];
+  readonly configured: readonly string[];
+  readonly accounts: ReadonlyArray<readonly [string, string]>;
+}
+
+export function userCostSnapshot(): UserCostSnapshot {
+  return { rows: active, configured: [...activeConfigured], accounts: [...activeAccountProviders] };
+}
+
+/** Make `snapshot` this process's pricing registry, with the same version bump a real change takes. */
+export function installUserCostSnapshot(snapshot: UserCostSnapshot): void {
+  const accounts = new Map(snapshot.accounts);
+  const signature = signatureOf(snapshot.configured, snapshot.rows, accounts);
+  if (signature === activeSignature) return;
+  active = snapshot.rows;
+  activeConfigured = new Set(snapshot.configured);
+  activeAccountProviders = accounts;
+  activeSignature = signature;
+  version++;
 }

@@ -23,7 +23,7 @@ import {
   openReadOnly, readFully, revisionOf, sizeOf, writeFully, type CopyTarget,
 } from "./ledger-retention-files";
 import {
-  abortAndClean, lstatOrUndefined, liveIdentityOf, livePathOf, observeLive, onHomeMount, prefixPathOf, sameLiveIdentity, successorPathOf,
+  abortAndClean, lstatOrUndefined, liveIdentityOf, livePathOf, observeLive, onHomeMount, prefixIsRecorded, prefixPathOf, sameLiveIdentity, successorPathOf,
   type AbortOutcome, type CleanupContext,
 } from "./ledger-retention-objects";
 
@@ -432,7 +432,8 @@ function finalizeTrim(attempt: Attempt, detachedFd: number | undefined): Finaliz
     }
     const old = { fd: oldFd };
     const successor = attempt.successor;
-    if (!successor || !attempt.sealed || !attempt.prefixFile) throw new Deferred("verification-failed");
+    const checked = attempt.prefixChecked;
+    if (!successor || !attempt.sealed || !attempt.prefixFile || !checked) throw new Deferred("verification-failed");
     if (!input.lease.held()) throw new Deferred("lease-lost");
     fdatasyncSync(old.fd);
     ensureAlive(attempt);
@@ -456,7 +457,7 @@ function finalizeTrim(attempt: Attempt, detachedFd: number | undefined): Finaliz
         objectId: operation.successorObjectId, identity: liveIdentityOf(binding, successorStat), bytes: successor.target.length,
         sha256: successor.target.hash.copy().digest("hex"),
       },
-      prefix: attempt.sealed,
+      prefix: attempt.sealed, prefixRevision: checked.revision,
     };
     catalog.recordCutoverReady(operation.opId, recorded);
     checkpoint?.("cutover-ready");
@@ -464,18 +465,13 @@ function finalizeTrim(attempt: Attempt, detachedFd: number | undefined): Finaliz
     const again = fstatSync(old.fd, { bigint: true });
     const named = lstatOrUndefined(ledgerPath);
     const staged = lstatOrUndefined(successorPath);
-    const prefix = lstatOrUndefined(prefixPathOf(binding, operation.prefixObjectId));
     const successorAgain = fstatSync(successor.file.fd, { bigint: true });
     if (revisionOf(again) !== recorded.source.revision || !named || named.ino !== stat.ino || !staged || staged.ino !== successorStat.ino
       || revisionOf(successorAgain) !== revisionOf(successorStat) || Number(successorAgain.size) !== recorded.successor.bytes) {
       throw new Deferred("source-changed");
     }
-    const checked = attempt.prefixChecked;
-    if (!checked || revisionOf(fstatSync(checked.file.fd, { bigint: true })) !== checked.revision) throw new Deferred("verification-failed");
-    if (!prefix || !prefix.isFile() || prefix.nlink !== 1n || identityOf(prefix).ino !== attempt.prefixFile.ino
-      || identityOf(prefix).birthNs !== attempt.prefixFile.birthNs || Number(prefix.size) !== attempt.sealed.bytes) {
-      throw new Deferred("verification-failed");
-    }
+    if (revisionOf(fstatSync(checked.file.fd, { bigint: true })) !== checked.revision
+      || !prefixIsRecorded(binding, operation.prefixObjectId, attempt.prefixFile, attempt.sealed.bytes)) throw new Deferred("verification-failed");
     // A cancellation that arrives after the fence still stops the rename.
     if (!input.lease.held()) throw new Deferred("lease-lost");
     checkpoint?.("before-rename");

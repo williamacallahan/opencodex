@@ -111,7 +111,7 @@ describe("binding a home to an archive store", () => {
     expect(marker.state).toBe("bound");
     expect(marker.storeId).toBe(binding.storeId);
     expect(catalogRows()).toEqual({
-      tables: ["live", "pending_deletion", "segments", "store", "totals", "trim_object", "trim_operation", "trim_receipt"], storeId: binding.storeId, schemaVersion: 2,
+      tables: ["live", "pending_deletion", "segments", "store", "totals", "trim_object", "trim_operation", "trim_receipt"], storeId: binding.storeId, schemaVersion: 3,
     });
     expect(readdirSync(storeDirectory())).toEqual(["catalog.sqlite"]);
     expect(readdirSync(home).filter(name => name.startsWith("usage-store"))).toEqual(["usage-store.json"]);
@@ -526,6 +526,7 @@ describe("a binding that is wrong is never treated as unbound", () => {
     ["a marker with an unknown field", () => writeFileSync(markerPath(), JSON.stringify({ ...readMarker(), extra: 1 }), { mode: 0o600 }), "binding-invalid"],
     ["a marker naming another store id", () => writeFileSync(markerPath(), JSON.stringify({ ...readMarker(), storeId: "11111111-1111-4111-8111-111111111111" }), { mode: 0o600 }), "binding-invalid"],
     ["a marker readable by others", () => chmodSync(markerPath(), 0o644), "unsafe-path"],
+    ["a marker of the previous schema version", () => writeFileSync(markerPath(), JSON.stringify({ ...readMarker(), schemaVersion: 2 }), { mode: 0o600 }), "schema-unsupported"],
     ["a missing marker beside a store", () => removeTreeWithRetry(markerPath()), "foreign-store", STORE_NAME],
     ["a missing store directory", () => removeTreeWithRetry(storeDirectory()), "store-missing"],
     ["a missing catalog", () => removeTreeWithRetry(catalogPath()), "store-missing"],
@@ -676,7 +677,7 @@ describe("opening the catalog", () => {
     const binding = bound(bindArchiveStore(home, ticket()));
     const reader = openArchiveCatalog(binding, "read-only");
     try {
-      expect(reader).toMatchObject({ storeId: binding.storeId, schemaVersion: 2, mode: "read-only" });
+      expect(reader).toMatchObject({ storeId: binding.storeId, schemaVersion: 3, mode: "read-only" });
       expect(reader.pendingTrim()).toBeUndefined();
       expect(reader.liveState()).toMatchObject({ epoch: 0 });
     } finally { reader.close(); }

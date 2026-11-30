@@ -1,0 +1,141 @@
+/**
+ * The worker's build of one published segment's totals object. It scans the segment through a descriptor
+ * verified against the catalog, writes the totals as the catalog-owned file `totals-<segment id>.json` in the
+ * store directory (never in the legacy archive directory), and attaches it. The crash rule is the catalog's
+ * three phases: the name is reserved first, the created file's identity is recorded before its first byte,
+ * and only a synced, complete file is attached. A later build removes an object it recorded but never
+ * attached by that identity and starts over; a file at the name that no record explains is refused, never adopted.
+ */
+import { fstatSync, fsyncSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { catalogTotalsFileName, identityOf, syncDirectory, type FileIdentity } from "./archive-binding";
+import { ArchiveCatalogError, openArchiveCatalog, recoverArchiveBinding, type ArchiveCatalog, type BoundArchiveBinding } from "./archive-catalog";
+import { withVerifiedArchiveObject } from "./archive-catalog-read";
+import { CATALOG_TOTALS_MAX_BYTES } from "./archive-catalog-totals";
+import { ArchiveTrimError, type PublishedSegment } from "./archive-catalog-trim";
+import type { LeaseAuthority } from "./archive-lease";
+import { workerLease } from "./archive-worker-lease";
+import { installUserCostSnapshot } from "./user-cost-overlays";
+import { buildArchiveTotals, type ArchiveBuildFailure } from "./archive-totals";
+import { OwnedFd, openExclusive, revisionOf, writeFully } from "./ledger-retention-files";
+import { lstatOrUndefined, prefixPathOf, removeIfOwned } from "./ledger-retention-objects";
+import type { RetentionRequest } from "./ledger-retention-protocol";
+
+export type CatalogTotalsOutcome =
+  | { kind: "attached" } | { kind: "pending" } | { kind: "failed"; failure: ArchiveBuildFailure };
+
+type Checkpoint = (phase: "reserved" | "created" | "synced" | "attached") => void;
+const failed = (failure: ArchiveBuildFailure): CatalogTotalsOutcome => ({ kind: "failed", failure });
+const SCAN_WATCH_MS = 200;
+
+async function build(
+  catalog: ArchiveCatalog, binding: BoundArchiveBinding, lease: LeaseAuthority, raw: PublishedSegment, checkpoint?: Checkpoint,
+): Promise<CatalogTotalsOutcome> {
+  const { segmentId } = raw;
+  const path = join(binding.storeDir, catalogTotalsFileName(segmentId));
+  if (catalog.pendingTrim()) return { kind: "pending" };
+  const record = catalog.reserveTotals(raw);
+  if (record.phase === "attached") return { kind: "attached" };
+  checkpoint?.("reserved");
+  if (record.phase === "created") {
+    // An earlier build died holding this object: only the file with the recorded identity goes, and the directory is synced before the reset.
+    if (removeIfOwned(path, { objectId: segmentId, ...record.identity }, { lease }, () => lease.held()) === "unexplained") return failed({ reason: "io-error", code: "EEXIST" });
+    syncDirectory(binding.storeDir);
+    catalog.resetTotalsObject(raw, record.identity);
+  }
+  const abort = new AbortController();
+  const watch = setInterval(() => { if (!lease.held()) abort.abort(); }, SCAN_WATCH_MS);
+  let totals;
+  try {
+    totals = await withVerifiedArchiveObject(binding, raw, fd => buildArchiveTotals(prefixPathOf(binding, segmentId), { borrowedFd: fd, catalog: true, signal: abort.signal }));
+  } finally {
+    clearInterval(watch);
+  }
+  if (!totals || totals.bytes !== raw.bytes) return failed({ reason: "segment-changed" });
+  // A reader decodes at most this much, so a larger object would be attached and never read: refuse before any file exists.
+  const bytes = Buffer.from(JSON.stringify(totals));
+  if (bytes.length > CATALOG_TOTALS_MAX_BYTES) return failed({ reason: "build-error" });
+  // A cancelled build creates nothing: the catalog would refuse to record the file.
+  if (!lease.held()) return { kind: "pending" };
+  // A build killed between create and record leaves an empty file under a `reserved` record; a zero-length file holds no data, so removing it loses nothing. Any other occupant is refused below.
+  const occupant = lstatOrUndefined(path);
+  if (occupant?.isFile() && occupant.size === 0n && occupant.nlink === 1n) {
+    unlinkSync(path);
+    syncDirectory(binding.storeDir);
+  }
+  const file = new OwnedFd(openExclusive(path));
+  let attached = false;
+  let created: FileIdentity | undefined;
+  try {
+    const identity = identityOf(fstatSync(file.fd, { bigint: true }));
+    created = identity;
+    try {
+      catalog.recordTotalsObject(raw, identity);
+    } catch (error) {
+      // The file is this call's own, so it goes by identity even when the cancellation that refused the record also revoked the lease cell.
+      removeIfOwned(path, { objectId: segmentId, ...identity }, { lease }, () => true);
+      throw error;
+    }
+    checkpoint?.("created");
+    writeFully(file.fd, bytes, bytes.length, 0);
+    fsyncSync(file.fd);
+    syncDirectory(binding.storeDir);
+    checkpoint?.("synced");
+    const stat = fstatSync(file.fd, { bigint: true });
+    const named = lstatOrUndefined(path);
+    if (!named || named.ino !== stat.ino || stat.nlink !== 1n) return failed({ reason: "segment-changed" });
+    catalog.attachTotals(raw, { segmentId, phase: "attached", identity, bytes: Number(stat.size), revision: revisionOf(stat) });
+    attached = true;
+    checkpoint?.("attached");
+  } finally {
+    file.close();
+    // A cancelled build takes its own object away by identity (the catalog refuses further writes, so its record stays `created`, which a later build clears).
+    if (!attached && created && !lease.held()) {
+      removeIfOwned(path, { objectId: segmentId, ...created }, { lease }, () => true);
+      syncDirectory(binding.storeDir);
+    }
+  }
+  return { kind: "attached" };
+}
+
+/** A transient condition is `pending`, an expected refusal or I/O failure is typed, and anything else is a defect and propagates. */
+function outcomeOf(error: unknown, lease: LeaseAuthority): CatalogTotalsOutcome {
+  if (!lease.held()) return { kind: "pending" };
+  if (error instanceof ArchiveTrimError) {
+    return ["operation-unresolved", "busy", "stale-lease"].includes(error.kind) ? { kind: "pending" } : failed({ reason: "build-error" });
+  }
+  const code = error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
+  if (typeof code === "string") return failed({ reason: "io-error", code });
+  throw error;
+}
+
+export async function buildCatalogTotals(
+  command: Extract<RetentionRequest, { type: "build-totals" }>, checkpoint?: Checkpoint,
+): Promise<CatalogTotalsOutcome> {
+  const { ticket } = command;
+  // Rows are priced with the serving process's rates; the worker's own registry starts empty.
+  installUserCostSnapshot(command.pricing);
+  const lease = workerLease(ticket);
+  if (!lease.held()) return { kind: "pending" };
+  const binding = recoverArchiveBinding(ticket.home, lease);
+  if (binding.state !== "bound" || (ticket.storeId !== undefined && binding.storeId !== ticket.storeId)) {
+    return binding.state === "refused" && binding.reason === "catalog-busy" ? { kind: "pending" } : failed({ reason: "build-error" });
+  }
+  let catalog: ArchiveCatalog;
+  try {
+    catalog = openArchiveCatalog(binding, "owner", lease);
+  } catch (error) {
+    if (error instanceof ArchiveCatalogError) return error.reason === "catalog-busy" ? { kind: "pending" } : failed({ reason: "build-error" });
+    throw error;
+  }
+  try {
+    const raw = catalog.publishedSegments().find(segment => segment.segmentId === command.segmentId);
+    // A segment whose receipt kept no revision can never be opened for reading, so no totals are built for it.
+    if (!raw || raw.revision === undefined) return failed({ reason: "segment-changed" });
+    return await build(catalog, binding, lease, raw, checkpoint);
+  } catch (error) {
+    return outcomeOf(error, lease);
+  } finally {
+    catalog.close();
+  }
+}

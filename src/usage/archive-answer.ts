@@ -16,72 +16,15 @@ import {
   type ArchiveListing, type ArchiveSegmentEntry, type ArchiveSegmentState,
 } from "./archive-query";
 import {
-  ARCHIVE_DIMENSIONS, perArchiveDimension, type ArchiveDimension, type ArchiveHourBucket, type ArchiveTotalsFile,
+  addSums, attemptView, blankArchiveSums, filteredTotalView, rowView, tally, uncount, type ArchiveSums,
+} from "./archive-sums";
+import {
+  ARCHIVE_DIMENSIONS, perArchiveDimension, type ArchiveBuildFailure, type ArchiveDimension, type ArchiveHourBucket, type ArchiveTotalsFile,
 } from "./archive-totals";
 
 export const ARCHIVE_BREAKDOWN_ROWS = 200;
 /** Buckets summed, or breakdown keys ranked, between two yields to the event loop. */
 const SLICE = 2_000;
-
-export const ARCHIVE_SUMS = [
-  "requests", "attemptCount", "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
-  "totalTokens", "estimatedCostUsd", "pricedRequests", "unpricedRequests", "unmeteredRequests",
-] as const;
-export type ArchiveSums = { [sum in typeof ARCHIVE_SUMS[number]]: number };
-
-export function blankArchiveSums(): ArchiveSums {
-  return {
-    requests: 0, attemptCount: 0, inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
-    totalTokens: 0, estimatedCostUsd: 0, pricedRequests: 0, unpricedRequests: 0, unmeteredRequests: 0,
-  };
-}
-
-/** A bucket as an attribution's figures: its attempts' tokens and cost. */
-function attemptView(bucket: ArchiveHourBucket): ArchiveSums {
-  return {
-    requests: bucket.requests, attemptCount: bucket.attemptCount, inputTokens: bucket.inputTokens, outputTokens: bucket.outputTokens,
-    cacheReadInputTokens: bucket.cacheReadInputTokens, cacheCreationInputTokens: bucket.cacheCreationInputTokens,
-    totalTokens: bucket.totalTokens, estimatedCostUsd: bucket.estimatedCostUsd, pricedRequests: bucket.pricedRequests,
-    unpricedRequests: bucket.unpricedRequests, unmeteredRequests: bucket.unmeteredRequests,
-  };
-}
-
-/**
- * A bucket as an attribution-filtered total: its attempts' tokens, with the cost its rows recorded once.
- * A row's cost is not the sum of its known attempt costs: an unmeasured leg can leave the row unpriced at $0.
- * The proper-subset check makes a total inexact when a filter selects only some of a row's buckets.
- */
-function filteredTotalView(bucket: ArchiveHourBucket): ArchiveSums {
-  return { ...attemptView(bucket), estimatedCostUsd: bucket.rowEstimatedCostUsd };
-}
-
-/** A bucket as rows' figures: the usage and cost of the rows whose final attempt it holds. */
-function rowView(bucket: ArchiveHourBucket): ArchiveSums {
-  return {
-    requests: bucket.requests, attemptCount: bucket.attemptCount, inputTokens: bucket.rowInputTokens, outputTokens: bucket.rowOutputTokens,
-    cacheReadInputTokens: bucket.rowCacheReadInputTokens, cacheCreationInputTokens: bucket.rowCacheCreationInputTokens,
-    totalTokens: bucket.rowTotalTokens, estimatedCostUsd: bucket.rowEstimatedCostUsd, pricedRequests: bucket.pricedRequests,
-    unpricedRequests: bucket.unpricedRequests, unmeteredRequests: bucket.unmeteredRequests,
-  };
-}
-
-function addSums(into: ArchiveSums, from: ArchiveSums): void {
-  for (const sum of ARCHIVE_SUMS) into[sum] += from[sum];
-}
-
-function tally<K>(map: Map<K, ArchiveSums>, key: K, sums: ArchiveSums): void {
-  let current = map.get(key);
-  if (!current) {
-    current = blankArchiveSums();
-    map.set(key, current);
-  }
-  addSums(current, sums);
-}
-
-function uncount<K>(map: Map<K, ArchiveSums>, key: K, requests: number): void {
-  const current = map.get(key);
-  if (current) current.requests -= requests;
-}
 
 export type ArchiveFilter = Partial<Record<ArchiveDimension, string>>;
 
@@ -96,9 +39,10 @@ export interface ArchiveBreakdown {
  * in the window (`uncounted-rows`); it could not record every multi-attempt request's once-only count
  * (`overlap-dropped`); the filter selects values it folded into `(other)` (`folded-keys`); or a
  * provider, model or account filter matches some attempts of a multi-attempt request but not the one
- * its row-level usage, cost and pricing class are counted under (`split-overlap`).
+ * its row-level usage, cost and pricing class are counted under (`split-overlap`); or a catalog segment holds
+ * rows whose live projection counts tokens the matching attempts' own sums do not (`non-additive-rows`).
  */
-export type ArchiveInexactReason = "uncounted-rows" | "overlap-dropped" | "folded-keys" | "split-overlap";
+export type ArchiveInexactReason = "uncounted-rows" | "overlap-dropped" | "folded-keys" | "split-overlap" | "non-additive-rows";
 
 export interface ArchiveTotalsAnswer {
   summary: ArchiveSums;
@@ -108,6 +52,12 @@ export interface ArchiveTotalsAnswer {
    * keys and its class is kept once.
    */
   unpricedBreakdowns: ArchiveDimension[];
+  /**
+   * A catalog segment's provider or model selection took only some of a multi-attempt request's buckets: the
+   * request and token figures are exact, and no pricing figure (`estimatedCostUsd`, `pricedRequests`,
+   * `unpricedRequests`, `unmeteredRequests`) of the summary, `byHour` or any breakdown row may be reported.
+   */
+  pricingWithheld: boolean;
   /** Counted segments in the window the live ledger may also hold (`mayDuplicateLiveLedger`): withheld, not folded. */
   liveDuplicateSegments: ArchiveSegmentState[];
   /** Segments in the window whose totals were read but cannot make its figures exact, each with why. */
@@ -156,6 +106,9 @@ export interface ArchiveAnswerOptions {
   load?: (entry: ArchiveSegmentEntry) => Promise<ArchiveTotalsFile | undefined>;
 }
 
+/** What a caller hands back for the segment a fold asked about: its totals, or why it has none. */
+export type ArchiveFoldReply = { totals?: ArchiveTotalsFile; failure?: ArchiveBuildFailure };
+
 /** Sum the buckets of every window segment whose hour lies in `[since, until)` and matches the filter. */
 export async function answerArchiveTotals(
   listing: ArchiveListing,
@@ -165,6 +118,22 @@ export async function answerArchiveTotals(
   options: ArchiveAnswerOptions = {},
 ): Promise<ArchiveTotalsAnswer> {
   const load = options.load ?? loadTotals;
+  const fold = foldArchiveTotals(listing, since, until, filter);
+  let step = await fold.next();
+  while (!step.done) step = await fold.next({ totals: await load(step.value) });
+  return step.value;
+}
+
+/**
+ * The same sums as a fold that asks its caller for each segment's totals as it reaches it and keeps only
+ * the running sums between asks, so a caller may stop after any segment and resume later with the next.
+ */
+export async function* foldArchiveTotals(
+  listing: ArchiveListing,
+  since: number,
+  until: number,
+  filter: ArchiveFilter,
+): AsyncGenerator<ArchiveSegmentEntry, ArchiveTotalsAnswer, ArchiveFoldReply> {
   const lower = (value: string): string => value.toLowerCase();
   const filters = ARCHIVE_DIMENSIONS.flatMap(dimension => filter[dimension] === undefined ? [] : [[dimension, filter[dimension]!] as const]);
   // The live summary compares provider and model case-insensitively; every other filter is exact.
@@ -176,6 +145,7 @@ export async function answerArchiveTotals(
 
   const summary = blankArchiveSums();
   const unpricedBreakdowns = new Set<ArchiveDimension>();
+  let pricingWithheld = false;
   const byHour = new Map<number, ArchiveSums>();
   const byDimension = perArchiveDimension(() => new Map<string, ArchiveSums>());
   const overflowRows = perArchiveDimension(() => 0);
@@ -185,9 +155,9 @@ export async function answerArchiveTotals(
   };
 
   /** Fold one segment and let go of its buckets: only the returned state outlives this call. */
-  const foldSegment = async (entry: ArchiveSegmentEntry): Promise<ArchiveSegmentState> => {
-    const totals = await load(entry);
-    const state = segmentState(entry, totals);
+  const foldSegment = async (entry: ArchiveSegmentEntry, reply: ArchiveFoldReply): Promise<ArchiveSegmentState> => {
+    const totals = reply.totals;
+    const state = segmentState(entry, totals, reply.failure);
     if (!segmentOverlaps(state, since, until)) return state;
     answer.segmentsInRange += 1;
     if (!totals) {
@@ -201,6 +171,7 @@ export async function answerArchiveTotals(
     const inexact = (reason: ArchiveInexactReason): void => { answer.inexactSegments.push({ segment: state.name, reason }); };
     if (uncountedMayOverlap(state.built!, since, until)) inexact("uncounted-rows");
     if (totals.overlapRowsDropped > 0) inexact("overlap-dropped");
+    if (entry.catalog && attributionFiltered && (totals.nonAdditiveRows ?? 0) > 0) inexact("non-additive-rows");
     if (filters.length > 0 && (totals.foldedRows > 0 || filters.some(([dimension]) => totals.overflowRows[dimension] > 0))) inexact("folded-keys");
     answer.unparsableRows += totals.unparsableRows;
     answer.foldedRows += totals.foldedRows;
@@ -220,12 +191,19 @@ export async function answerArchiveTotals(
     }
     // A row that touched several matching buckets was counted once in each; count it once per total.
     let split = false;
+    let corrected = 0;
     for (const overlap of totals.overlaps) {
+      // A segment can hold thousands of wide overlaps: this loop yields on the bucket loop's cadence.
+      if (++corrected % SLICE === 0) await yieldToEventLoop();
       const matchedIndexes = overlap.buckets.filter(index => matched[index] === 1);
-      // A request's pricing class is kept once, on one of its buckets, so a filter selecting only some
-      // of them cannot rebuild it, whichever ones it selects.
-      if (attributionFiltered && matchedIndexes.length > 0 && matchedIndexes.length < overlap.buckets.length) split = true;
       const members = matchedIndexes.map(index => totals.buckets[index]!);
+      if (attributionFiltered && matchedIndexes.length > 0 && matchedIndexes.length < overlap.buckets.length) {
+        // A request's pricing class is kept once, on one bucket, so no selection of some of its buckets can rebuild it. A
+        // catalog segment's provider or model selection keeps its requests and tokens, which the matched buckets sum
+        // exactly, and withholds every pricing figure of the answer. An account filter includes or excludes the whole row live.
+        if (entry.catalog && filter.account === undefined) pricingWithheld = true;
+        else split = true;
+      }
       if (members.length < 2) continue;
       // Likewise a provider, model or account breakdown whose keys split one request's buckets.
       for (const dimension of ATTRIBUTION_DIMENSIONS) {
@@ -245,7 +223,7 @@ export async function answerArchiveTotals(
 
   for (const entry of listing.segments) {
     if (!await segmentMayOverlapNow(entry, since, until)) continue;
-    answer.windowSegments.push(await foldSegment(entry));
+    answer.windowSegments.push(await foldSegment(entry, yield entry));
     await yieldToEventLoop();
   }
   const span = archiveSpan(listing);
@@ -259,6 +237,7 @@ export async function answerArchiveTotals(
     latestRowAt: span.latestRowAt,
     spanApproximate: span.approximate,
     unpricedBreakdowns: [...unpricedBreakdowns],
+    pricingWithheld,
     byHour: [...byHour].sort(([left], [right]) => left - right).map(([hour, sums]) => ({ key: new Date(hour).toISOString(), ...sums })),
     byDimension: breakdowns,
   };

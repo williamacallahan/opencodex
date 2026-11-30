@@ -656,16 +656,22 @@ The answer comes only from precomputed hourly totals, never from the rows themse
   this window an exact figure: `coverage.inexact` lists those files with a `reason`,
   `uncounted-rows` (rows it could not count, such as one past its 744-hour span or one whose time
   could not be read, may be in the window), `overlap-dropped` (a multi-attempt request might count
-  twice), `folded-keys` (the filter selects a value it counted as `(other)`), or `split-overlap` (a
-  `provider`, `model`, or `account` filter selects some but not all attempts of a request, whose
-  pricing figures the totals cannot rebuild). When `complete` is `false`, `summary`, `byHour`, and
+  twice), `folded-keys` (the filter selects a value it counted as `(other)`), `split-overlap` (a
+  `provider`, `model`, or `account` filter selects some but not all attempts of a request in an
+  archive file whose pricing the totals cannot rebuild), or `non-additive-rows` (a file of a trimmed
+  prefix holds a request whose live token count a filtered sum of its attempts cannot reproduce, so
+  any `provider`, `model`, or `account` filter is declined for it). When `complete` is `false`, `summary`, `byHour`, and
   every breakdown are `null` instead of numbers that would look exact. An archive file whose
   totals have not been read yet counts as possibly in the window.
 - A complete answer can still withhold one breakdown's pricing counts: when one request's attempts
   fall under several keys of `byProvider`, `byModel`, or `byAccount`, that breakdown's
   `pricedRequests`, `unpricedRequests`, and `unmeteredRequests` are `null` and it is listed in
   `coverage.unpricedBreakdowns`. Its other figures, the summary, and every other breakdown stay
-  exact numbers.
+  exact numbers. For a trimmed prefix, a `provider` or `model` filter that selects some but not all
+  attempts of a request keeps exact request, attempt, and token figures but withholds pricing:
+  `estimatedCostUsd`, `pricedRequests`, `unpricedRequests`, and `unmeteredRequests` are `null` in
+  `summary`, every `byHour` entry, and every breakdown row, every breakdown is listed in
+  `coverage.unpricedBreakdowns`, and `complete` stays `true`.
 - `byHour` is a time series: one entry (`key`, the hour's ISO start, plus the same sums) for every
   UTC hour in the window that has rows, oldest first, never capped.
 - `byProvider`, `byModel`, `byHarness`, `byWorkloadLauncher`, `byWorkloadSource`, `byClientHost`,
@@ -683,12 +689,20 @@ The answer comes only from precomputed hourly totals, never from the rows themse
   timed-out read, and one that withheld nothing, starts no index work. While
   some archive file has no totals yet, its first row comes from its file name and its last row from
   its modification time, and `coverage.approximate` is `true`.
-- `coverage.pending` is `true` when an archive file in the window has no totals yet and no build
-  has been asked for since the proxy started, and `pendingSegments` names them. A pending answer is
-  incomplete. The request asks for their build, and so does a background pass starting about a
-  minute after the proxy starts (four archive files every five minutes, newest first); while
-  trimming is suspended every such build is refused, so the next answer lists those files under
-  `coverage.failed`.
+- `coverage.pending` is `true` when an archive file in the window has no totals yet, and
+  `pendingSegments` names them. A pending answer is incomplete. The request asks for their build,
+  and so does a background pass starting about a minute after the proxy starts (four archive files
+  every five minutes, newest first); while trimming is suspended every such build is refused, so the
+  next answer lists those files under `coverage.failed`. On a home whose ledger a trim has archived,
+  each trimmed prefix is an archive file too: it is pending only until its totals are built (one
+  build at a time, by the process that holds the home's lease). Once they exist, one request folds
+  the whole window, a file at a time, and answers with `complete: true`; nothing of the fold is kept
+  for a later request. A prefix whose stored file no longer matches the catalog, or whose totals
+  object is unreadable or over 4 MiB, is listed under `coverage.failed`, never counted as zero and
+  never reported as pending. An archive copy that may repeat a trimmed prefix's rows is listed in
+  `coverage.ambiguousSegments` and not counted. A trim that is still in progress, an archive file
+  that changed while the request read it, or a hub already computing two archive totals answers 503
+  with `Retry-After`; repeat the request.
 - `coverage.failed` lists archive files in the window whose totals build failed or was refused since
   the proxy started, each as `{ segment, reason }` with `reason` `publishing-suspended` (no totals
   file is written into `usage-archive` while trimming is suspended), `segment-changed`, `io-error`
@@ -722,7 +736,8 @@ with the same redaction as `GET /api/request-history`. Each archive file is read
 row of the hour before `since`, using the offsets its totals record, to the end of the file: a
 request is logged when it finishes, so a long one can follow rows stamped hours later. Every row is
 then filtered by its own time. A `provider`, `model`, or `account` filter matches a request when any of its attempts
-matches. An archive file whose totals are not built yet is not read: it is listed in
+matches. An archived prefix is read through its verified file and has the same pending and failed
+reporting; its rows are returned only while the file still matches the catalog. An archive file whose totals are not built yet is not read: it is listed in
 `coverage.pendingSegments` with `coverage.pending: true`, its build is asked for and refused while
 trimming is suspended (the next answer lists it under `coverage.failed` as `publishing-suspended`),
 and `incomplete` is `true`. An ambiguous archive file (see `coverage.ambiguousSegments` above) is

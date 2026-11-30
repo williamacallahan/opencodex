@@ -22,12 +22,12 @@
  * bucket for its hour, across at most {@link MAX_HOURS_PER_SEGMENT} hours, and at most
  * {@link MAX_OVERLAPS_PER_SEGMENT} overlap records.
  */
-import { statSync } from "node:fs";
+import { fstatSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { archiveTotalsName } from "./archive-segments";
 import {
-  ATTEMPT_SUMS, ATTRIBUTION_DIMENSIONS, ROW_DIMENSIONS, ROW_SUMS, archiveRowAttribution,
+  ATTEMPT_SUMS, ATTRIBUTION_DIMENSIONS, ROW_DIMENSIONS, ROW_SUMS, archiveRowAttribution, hasNonAdditiveProjection,
   type AttemptSums, type AttributionDimension, type RowDimension, type RowSums,
 } from "./archive-row-attribution";
 import { OVERFLOW_KEY, RETAINED_KEYS } from "./attribution-breakdown";
@@ -136,6 +136,11 @@ export interface ArchiveTotalsFile {
    * mtime. Offsets and counts describe that file and no other, even one of the same length.
    */
   source?: string;
+  /**
+   * Catalog objects only: rows whose live projection onto some provider or model filter counts tokens the
+   * matching attempts' own sums do not (`hasNonAdditiveProjection`); a filtered answer over any is declined.
+   */
+  nonAdditiveRows?: number;
 }
 
 export interface ArchiveHourOffset {
@@ -162,6 +167,11 @@ const isCount = (value: unknown): value is number => typeof value === "number" &
 export interface ArchiveTotalsBuildOptions {
   /** Test seam for the scanner's read size; production always uses its 1 MiB default. */
   chunkBytes?: number;
+  /** A descriptor the caller opened, verified and still owns; the build reads it and never reopens `segmentPath`, which only names the segment. */
+  borrowedFd?: number;
+  /** Build a catalog object, which records `nonAdditiveRows`; a legacy build, borrowing a descriptor or not, keeps the trunk bytes. */
+  catalog?: boolean;
+  signal?: AbortSignal;
 }
 
 /** Read the whole segment once and publish its totals file. A segment that vanished publishes nothing. */
@@ -169,6 +179,8 @@ export async function buildArchiveTotals(segmentPath: string, options: ArchiveTo
   const buckets: ArchiveHourBucket[] = [];
   const bucketIndex = new Map<string, number>();
   const overlaps = new Map<string, ArchiveOverlap>();
+  const catalogBuild = options.catalog === true;
+  let nonAdditiveRows = 0;
   const hourOffsets = new Map<number, number>();
   const seen = perArchiveDimension(() => new Set<string>());
   const overflowRows = perArchiveDimension(() => 0);
@@ -206,7 +218,7 @@ export async function buildArchiveTotals(segmentPath: string, options: ArchiveTo
   };
 
   const scan = await scanUsageLedgerCooperatively({
-    path: segmentPath,
+    path: segmentPath, ...(options.borrowedFd !== undefined ? { borrowedFd: options.borrowedFd } : {}), ...(options.signal ? { signal: options.signal } : {}),
     ...(options.chunkBytes !== undefined ? { chunkBytes: options.chunkBytes } : {}),
     onEntry: (entry, rowStartBytes) => {
       const attributed = isArchiveTimestamp(entry.timestamp) ? archiveRowAttribution(entry) : undefined;
@@ -243,6 +255,7 @@ export async function buildArchiveTotals(segmentPath: string, options: ArchiveTo
       // The row as a whole is counted under the attempt that ended it.
       const final = buckets[last]!;
       for (const sum of ROW_SUMS) final[sum] += attributed.rowSums[sum];
+      if (catalogBuild && hasNonAdditiveProjection(entry, attributed)) nonAdditiveRows += 1;
       if (touched.size < 2) return;
       const members = [...touched].sort((left, right) => left - right);
       const signature = `${members.join(",")}>${last}`;
@@ -253,7 +266,7 @@ export async function buildArchiveTotals(segmentPath: string, options: ArchiveTo
     },
   });
   if (!scan.revision) return null;
-  const built = statSync(segmentPath, { bigint: true });
+  const built = options.borrowedFd !== undefined ? fstatSync(options.borrowedFd, { bigint: true }) : statSync(segmentPath, { bigint: true });
   // The file must still be the one scanned; another file at the path is not what these totals describe.
   if (Number(built.size) !== scan.revision.size) return null;
   const totals: ArchiveTotalsFile = {
@@ -274,6 +287,7 @@ export async function buildArchiveTotals(segmentPath: string, options: ArchiveTo
     oversizedRows: scan.oversizedRows,
     malformedRows: scan.invalidRows - (scan.tornSuffix ? 1 : 0),
     source: `${built.dev}:${built.ino}:${built.size}:${built.mtimeNs}`,
+    ...(catalogBuild ? { nonAdditiveRows } : {}),
   };
   return totals;
 }
@@ -292,13 +306,15 @@ function isBucket(value: unknown): value is ArchiveHourBucket {
     && ARCHIVE_BUCKET_SUMS.every(sum => isCount(bucket[sum]));
 }
 
-function isOverlap(bucketCount: number): (value: unknown) => value is ArchiveOverlap {
+/** A catalog object's overlaps must also name `final` and list strictly ascending buckets; legacy decoding is unchanged. */
+function isOverlap(bucketCount: number, catalog: boolean): (value: unknown) => value is ArchiveOverlap {
   return (value: unknown): value is ArchiveOverlap => {
     if (typeof value !== "object" || value === null) return false;
     const overlap = value as Record<string, unknown>;
     return isCount(overlap.count) && Array.isArray(overlap.buckets) && overlap.buckets.length >= 2
       && overlap.buckets.every(index => Number.isSafeInteger(index) && index >= 0 && index < bucketCount)
-      && (overlap.final === undefined || (Array.isArray(overlap.buckets) && overlap.buckets.includes(overlap.final)));
+      && (overlap.final === undefined || (Array.isArray(overlap.buckets) && overlap.buckets.includes(overlap.final)))
+      && (!catalog || (overlap.final !== undefined && overlap.buckets.every((index: number, position: number, all: number[]) => position === 0 || index > all[position - 1]!)));
   };
 }
 
@@ -399,11 +415,14 @@ export function uncountedCoverage(totals: ArchiveTotalsFile): "exact" | "anywher
  * another format version, or built from a different length: each of those means it must be rebuilt.
  * The read is asynchronous; parsing and validating are bounded by the per-segment caps.
  */
-export async function readArchiveTotals(segmentPath: string, segmentBytes: number, signal?: AbortSignal): Promise<ArchiveTotalsFile | undefined> {
+export async function readArchiveTotals(
+  segmentPath: string, segmentBytes: number, signal?: AbortSignal, verifiedCatalogText?: string,
+): Promise<ArchiveTotalsFile | undefined> {
+  const catalog = verifiedCatalogText !== undefined;
   let text: string;
   try {
-    // A cancelled read throws, like any I/O error: it is never a verdict on the file.
-    text = await readFile(archiveTotalsPath(segmentPath), { encoding: "utf8", ...(signal ? { signal } : {}) });
+    // A cancelled read throws, like any I/O error: it is never a verdict on the file. Catalog text was read from a verified descriptor.
+    text = verifiedCatalogText ?? await readFile(archiveTotalsPath(segmentPath), { encoding: "utf8", ...(signal ? { signal } : {}) });
   } catch (error) {
     // Missing: the build that writes it is the handling. Any other I/O error is not a verdict on the
     // file's contents and propagates, so a caller never remembers an unreadable file as invalid.
@@ -421,12 +440,13 @@ export async function readArchiveTotals(segmentPath: string, segmentBytes: numbe
   const file = parsed as Record<string, unknown>;
   // A totals file names the segment it was built for; one copied beside another segment is not its own.
   if (file.segment !== basename(segmentPath)) return undefined;
+  if (catalog && (file.version !== ARCHIVE_TOTALS_FORMAT_VERSION || !isRowCount(file.nonAdditiveRows))) return undefined;
   if (file.version === ARCHIVE_TOTALS_FORMAT_VERSION
     && (!isUncounted(file.uncounted) || !unparsableReconciles(file) || typeof file.source !== "string")) return undefined;
   if ((file.version !== ARCHIVE_TOTALS_FORMAT_VERSION && file.version !== ARCHIVE_TOTALS_LEGACY_VERSION) || file.bytes !== segmentBytes
     || !isCount(file.rows) || !isCount(file.unparsableRows) || !isInstant(file.firstRowAt) || !isInstant(file.lastRowAt)
     || !Array.isArray(file.buckets) || !file.buckets.every(isBucket)
-    || !Array.isArray(file.overlaps) || !file.overlaps.every(isOverlap(file.buckets.length)) || !isCount(file.overlapRowsDropped)
+    || !Array.isArray(file.overlaps) || !file.overlaps.every(isOverlap(file.buckets.length, catalog)) || !isCount(file.overlapRowsDropped)
     || !Array.isArray(file.hourOffsets) || !file.hourOffsets.every(isHourOffset)
     || !isOverflowCounts(file.overflowRows) || !isCount(file.foldedRows)) return undefined;
   if (!spanConsistent(parsed as ArchiveTotalsFile)) return undefined;
@@ -450,7 +470,6 @@ export class ArchiveTotalsPublishingSuspendedError extends Error {
     this.name = "ArchiveTotalsPublishingSuspendedError";
   }
 }
-
 
 /**
  * Builds refused or failed in this process, keyed by segment path (whose name carries its byte length)

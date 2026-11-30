@@ -25,11 +25,11 @@ its target, and the ledger are unchanged.
 ## Catalog and home binding
 
 `src/usage/archive-catalog.ts` (binding, creation, open), `src/usage/archive-catalog-schema.ts` (table
-definitions and structural checks), `src/usage/archive-catalog-trim.ts` (the state machine of one trim) and
-`src/usage/archive-binding.ts` (marker format, filesystem checks, mount lookup) hold the durable record of
-which archive objects are the hub's own. No production code calls any of them: no start binds a home,
-rolls a hot journal back or resolves a trim operation, because nothing opens the catalog, and the trim
-below stays suspended until a caller exists. The marker's filename alone lives in
+definitions and structural checks), `src/usage/archive-catalog-trim.ts` (the state machine of one trim),
+`src/usage/archive-catalog-totals.ts` and `src/usage/archive-catalog-read.ts` (totals records and the
+serving view, below) and `src/usage/archive-binding.ts` (marker format, filesystem checks, mount lookup)
+hold the durable record of which archive objects are the hub's own. No production code binds a home, rolls
+a hot journal back or resolves a trim operation, and the trim below stays suspended until a caller exists. The marker's filename alone lives in
 `src/usage/archive-names.ts`, a module with no imports: config ownership reads it to preserve history on
 uninstall, and that code loads on the proxy's core path. A home with no `usage-store.json` and no `usage-archive/.opencodex-usage-store` is `unbound` and
 behaves exactly as the suspended trim above describes; `tests/usage/usage-archive-leftovers.test.ts`
@@ -65,7 +65,7 @@ deleted:
 | `store-replaced` | the store directory or catalog file has another inode or birth time than recorded, even with identical bytes |
 | `catalog-busy` | another connection holds a lock on the catalog while it is inspected or opened; the same call succeeds once the lock is released |
 | `rollback-failed` | the lease holder's rollback of a hot journal did not complete; the code deletes no file, and a later lease-holding open examines whatever SQLite left |
-| `schema-unsupported` | the marker records a schema version other than the one this code reads (2); a catalog is never migrated in place, because no production home has one |
+| `schema-unsupported` | the marker records a schema version other than the one this code reads (3, so a version-2 catalog is refused); a catalog is never migrated in place, because no production home has one |
 | `rollback-required` | SQLite reports `SQLITE_READONLY_ROLLBACK`: a crash left a hot rollback journal that a read-only connection cannot read past |
 | `creation-interrupted` | a `creating` marker that cannot be proved resumable; the refusal names the step (`marker-creating`, `store-created`, `catalog-created`, `catalog-initialized`) and, for `catalog-created`, says what to remove; for an unrecorded store directory or a stray entry the `detail` is that entry's bare name |
 | `binding-invalid` | a malformed marker or catalog, a store id, schema or identity that differs between the records, a catalog whose objects (every `sqlite_master` row by type, name and owning table) or tables (strictness and every `table_xinfo` column, generated and hidden included) differ from the definitions, or whose header is not a rollback-journal database (read and write format versions 1), or whose object SQL text (whitespace-normalized) or foreign keys differ, so a dropped CHECK or foreign key is caught |
@@ -109,8 +109,8 @@ inspection report `catalog-busy`), and both succeed once the lock is released. A
 closes the connection, and after `close` every call is `catalog-closed`. A write-ahead-log header is
 refused before any rollback is considered. The
 catalog holds the store identity, the `live` row (the ledger's identity and a publication epoch),
-`segments` (published prefixes), `trim_operation`, `trim_object`, `trim_receipt`, and the empty `totals`
-and `pending_deletion`.
+`segments` (published prefixes), `trim_operation`, `trim_object`, `trim_receipt`, `totals` (below) and the
+empty `pending_deletion`.
 
 **Trim operation, callable now.** `beginTrim`, `recordOwnedTrimObject`, `sealPrefix`, `recordCutoverReady`,
 `finishTrim`, `abortTrim` and `confirmTrimCleanup` on an owner catalog move one operation, held in the
@@ -129,7 +129,7 @@ not be the source. Once the live epoch is 1 or more, `beginTrim` requires the pl
 committed live identity; at epoch 0 the marker's identity may predate the caller's ledger, so the caller's
 descriptor proof stands. The catalog records identities the caller proved; it never opens, creates or
 deletes a file. `finishTrim` makes S the live identity, raises the epoch by one, makes P a visible segment
-and writes an immutable receipt holding the whole publication, in one transaction. A repeated `finishTrim`
+and writes an immutable receipt holding the whole publication, in one transaction. `recordCutoverReady` takes the prefix's `prefixRevision` (size, nanosecond mtime and ctime as read from the descriptor the engine hashed), the receipt keeps it, `publishedSegments` returns it as `revision` (absent for a receipt without one), and resolving a `CUTOVER_READY` operation refuses to publish a prefix whose revision differs. A repeated `finishTrim`
 for that operation is answered from the receipt alone (so it survives a missing segment row) and returns its
 own publication (its epoch and segment, not the current state) and writes nothing, even after later
 operations began; another successor is `successor-mismatch`. `abortTrim` works from any phase before
@@ -233,11 +233,11 @@ syncs the directory and runs `finishTrim` for the same operation; anything else,
 included, is `cutover-uncertain` and changes nothing. An `ABORTED` operation with unconfirmed cleanup is cleaned up
 by identity. The crash cases are in `tests/usage/usage-ledger-trim-crash.test.ts` (a child process is killed at each durable boundary and a second child resolves it through the worker); `tests/usage/usage-ledger-trim-engine.test.ts` covers the engine in process (`usage-ledger-trim-engine-growth.test.ts`: growth headroom and the prefix revision check), `tests/usage/usage-ledger-trim-run.test.ts` the whole path through the worker, and `tests/usage/usage-ledger-retention-load.test.ts` that loading the retention module opens nothing.
 
-**Authority.** A `LeaseAuthority` carries the home it was issued for; the catalog open, the binding recovery, the rollback and the cleanup refuse an authority for another home, and ask it again immediately before the read-write open that can roll a journal back. The worker-side constructor is in `src/usage/archive-worker-lease.ts`, which only the worker and tests import.
-
-**Contract.** The ledger is append-only under the spend lease. Another program rewriting rows in place or swapping the home or archive directories during a trim is outside what the engine defends against, and a power-loss simulation is not part of its tests. Object ids read from the catalog are validated as canonical lower-case UUIDs before any path is built from one (`corrupt-record` otherwise).
+**Authority.** A `LeaseAuthority` carries the home it was issued for; the catalog open, the binding recovery, the rollback and the cleanup refuse an authority for another home, and ask it again immediately before the read-write open that can roll a journal back. The worker-side constructor is in `src/usage/archive-worker-lease.ts`, which only the worker and tests import. **Contract.** The ledger is append-only under the spend lease. Another program rewriting rows in place or swapping the home or archive directories during a trim is outside what the engine defends against, and a power-loss simulation is not part of its tests. Object ids read from the catalog are validated as canonical lower-case UUIDs before any path is built from one (`corrupt-record` otherwise).
 
 **Publication** (`src/usage/ledger-publication.ts`). A trim replaces `usage.jsonl` with a smaller file, so every offset, size and count derived from the old one is wrong. The module keeps one frozen token (`epoch`, `live` identity) per home that this process has seen a cutover for; `currentLedgerPublication(home)` returns it, or `undefined` for a home never trimmed here, which is then read exactly as before (a `Map` size check is the only added work). The rule for every reader of the live ledger: take the token before asynchronous work and compare it by identity (`!==`) before you reuse, publish or return what you derived; a difference means the work belongs to a retired file, and the reader takes the outcome it already has for a ledger that changed under it (the history index's busy answer, the filter index's rebuild-required error, a pending or retryable response), never a new response shape. The coordinator installs the token in the resume turn itself (`reopenAndResume`, after `resumeLedgerAppends` succeeds and before any await), from a `published` reply of the operation it started whose epoch advances, from a resolution that finished a cutover, or from a `nothing-pending` resolution with a positive epoch (an acknowledgement lost after the catalog commit). That turn does no I/O because resuming only queues draining on a later turn: no append callback or reader runs between the resume and the install, and a failed resume installs nothing. A request-history build or filter-index write that began on the retired file is discarded or declines to publish, and a reader under a newer token neither joins the older build or ingest flight nor starts a second one (it takes the busy or rebuild-required outcome) (`tests/usage/usage-ledger-publication.test.ts`, `tests/usage/usage-filter-index-trust.test.ts`). Totals, expiry, usage-record reservations before dispatch, retry scheduling (1, 5, 15 minutes), status fields and startup wiring belong to later changes.
+
+**Catalog totals and the serving view** (`src/usage/archive-catalog-totals.ts`, `src/usage/archive-catalog-read.ts`, `src/usage/ledger-retention-catalog-totals.ts`). A published segment's totals are a catalog-owned object, `totals-<segment id>.json` (`catalogTotalsFileName`), in the store directory and never in the legacy `usage-archive/` directory. Its `totals` row moves `reserved` (the name only), `created` (the file's inode and birth time, recorded before its first byte) and `attached` (its length and nanosecond revision), and only an attached record is readable. The file is the version-5 totals JSON of `buildArchiveTotals` built through a borrowed descriptor with the explicit `catalog` build option (a build that borrows a descriptor without it writes the legacy shape), with the trunk overlap shape (`buckets`, `count`, `final`). A catalog object adds one counter, `nonAdditiveRows` (rows whose live projection onto some provider or model filter, including one matching every attempt, counts tokens the matching attempts' own sums do not, such as an attempt that stores a total and no usage; `hasNonAdditiveProjection`), and `readArchiveTotals` (given the verified text) refuses version 4, a missing or fractional counter, and an overlap without `final` or with buckets not strictly ascending. A legacy decode ignores the counter and the catalog rules, and the answer reads the counter only for a catalog entry. Reserving, recording, resetting and attaching are owner transactions, refused unless the raw segment passed in is exactly the committed one (identity, length, hash, epoch and revision); attaching also needs the recorded identity and no pending trim. `runCatalogTotals` needs this process to hold the home's lease (without it nothing is spawned and the answer is `pending`) and shares the trim's single admission; its worker command `build-totals` opens the segment through `withVerifiedArchiveObject`, scans it once through that borrowed descriptor, then reserves, creates the file exclusively, records its identity, writes, syncs the file and the store directory, and attaches. The command carries the serving process's rate-overlay snapshot (`userCostSnapshot`), which the worker installs before pricing (each entry held once); no pricing revision is recorded (legacy files record none), so a later rate change leaves built totals as they were. A serialized object over `CATALOG_TOTALS_MAX_BYTES` (4 MiB) is `build-error` before any file exists; a build cancelled before creating its file creates none, and one cancelled after its object exists removes it, the next build clearing the leftover record. A build that finds its record `reserved` and a zero-length regular single-link file at the totals name (a worker killed between creating the object and recording it) removes that file and proceeds; a non-empty file or any other kind of entry is still refused. A build that dies leaves a record the next one explains: `reserved` has no file yet; `created` (empty or complete) is removed only when the file at the name still has the recorded identity, after which the directory is synced, the record reset and the build starts over; `attached` is returned as it stands and nothing is rewritten, even when its reply was lost; a file at the name that no record explains is refused (`io-error` `EEXIST`) and never adopted. A segment whose receipt kept no revision, or that no longer matches its record, is `segment-changed` and gets no totals file. `tests/usage/usage-catalog-totals-crash.test.ts` kills a real child at each checkpoint and runs the next worker build. The serving process calls `readArchiveCatalogView` (marker-scope inspection reports unbound whenever the literal marker is absent, even for a linked home or archive directory or an existing store directory, so such a home keeps its legacy reads; a bound one gets a retained view, below) and `assertArchiveCatalogViewCurrent` before it serves; both throw `ArchiveCatalogViewError` while a trim is pending (never resolved here), when the live epoch or segments moved, when at a positive epoch the literal live ledger is not the published successor, or when the catalog is busy or refused. `withVerifiedArchiveObject` runs its callback on a segment or an attached totals object only while the path names a regular single-link file on the store's current device (a persisted device number is never compared) with the recorded inode, birth time, length and nanosecond revision, checks the same again afterwards, and returns nothing on any mismatch. The view keeps one retained read-only connection per bound home and the last view read through it, and serves that view while the connection's `data_version` and the stats of the marker, the store directory, the catalog file and (at a positive epoch) the live ledger are unchanged. A version change rereads the records in one read transaction and redoes the store inventory, so a foreign file in the store is noticed at the next commit and not before, while object reads verify identity regardless; `assertArchiveCatalogViewCurrent` compares versions and stats and rereads nothing. Lock contention on that connection (`SQLITE_BUSY`, `SQLITE_LOCKED`, a hot journal) is reported as "changed" by both the view read and the currency check, and the connection is reopened on the retry. The connection closes through the optional shutdown hook `usage-archive-catalog-views`. `tests/usage/usage-archive-catalog-read.test.ts` covers the view, the records and the open.
 
 ## Known gaps
 
@@ -250,9 +250,7 @@ by identity. The crash cases are in `tests/usage/usage-ledger-trim-crash.test.ts
   repeat uninstall reports them again. A home without a marker is unchanged: uninstall still removes
   `usage.jsonl` and any recorded `usage-archive` until trimming is enabled and the preservation becomes
   unconditional. Uninstall never opens the catalog to decide this.
-- Reads use only the legacy listing, which ignores the store directory. The catalog's segments are
-  published by no production code and no reader lists them, so the listing tells an absent segment from an ambiguous or missing one and declines
-  exactness when it cannot.
+- A home whose catalog publishes segments also lists them (`src/usage/archive-catalog-entries.ts`: entries, the one-at-a-time totals queue, remembered failures); a bound home with none reads exactly as an unbound one. A totals request folds the listing's segments one at a time in `src/usage/archive-catalog-pass.ts` (asynchronous positional read through a verified descriptor, decode, fold, drop, yield; sums in `src/usage/archive-sums.ts`) and keeps nothing of the fold afterwards; decoded catalog totals are never cached. A segment with no attached totals is pending; a failed or oversize (over 4 MiB) object is a typed failure, never pending. Each legacy contribution (and each legacy segment a cached span ruled out) is pinned to the file revisions seen when it was read, and those copies are checked against the files as the last step before the response is built; a change, or a catalog view that is no longer current, is the retryable 503, as is a pending trim. At most two catalog folds run at once, a third is the retryable 503 with `Retry-After`, and an abandoned request stops its fold between segments. The overlap-correction loop yields on the bucket loop's cadence. A rows read keeps only an attached object's span and hour offsets, in a cache of at most 192 entries (least recently used out first), and walks the eligible segments once under the five-second deadline. A legacy segment whose rows may repeat a catalog segment's is withheld as ambiguous. A home with no marker lists only the legacy directory, and no production code publishes a segment yet.
 - Archive segments and their totals files never change once written, and nothing writes the archive
   today (the trim is suspended and every totals build is refused; the binding code is uncalled). Replacing or modifying archive
   files while a read or build runs is therefore unsupported until the catalog brings the only writer,
@@ -265,8 +263,7 @@ by identity. The crash cases are in `tests/usage/usage-ledger-trim-crash.test.ts
   observed while building, so a rows read can stop where the window's rows end. Until then a rows
   read runs to the segment's end (Rows route); legacy or unknown coverage keeps that fallback, and the
   inferred stop at a later hour's first row is never restored.
-- The first read after a restart reads every segment's totals file once, with no budget on that cold
-  pass.
+- The first read after a restart reads every legacy sidecar once, with no budget on that cold pass.
 
 ## Attribution
 
@@ -292,7 +289,7 @@ bucket holds `requests` (rows touching it, each once), `attemptCount`, the attem
 `row*` tokens and cost with `pricedRequests`, `unpricedRequests` and `unmeteredRequests`. A row that
 touches several buckets (a failover, or a retry on a second account) is recorded once more in
 `overlaps` as the set of its bucket indices, the bucket of its final attempt (`final`, which holds
-its row-level usage, cost and pricing class) and a count, so a reader counts it once in any total
+its row-level usage, cost and pricing class), and a count, so a reader counts it once in any total
 those buckets share. No request body, API key or account identifier beyond the account log label
 enters a bucket.
 
@@ -324,7 +321,7 @@ served, and while the trim is suspended it is not rebuilt either: the segment is
 (`publishing-suspended`).
 
 `buildArchiveTotals` reads the segment through `scanUsageLedgerCooperatively` in
-`src/usage/ledger-scanner.ts` with its `path` option, so archive reads share the live ledger's chunked
+`src/usage/ledger-scanner.ts` with its `path` option (or a `borrowedFd` the caller verified and keeps), so archive reads share the live ledger's chunked
 reads, row ceiling, torn-row rule and yields (every 8 ms of row work, and every 1 MiB or 1,000 rows at
 a chunk boundary), and returns the totals in memory; it publishes nothing. While the trim is suspended
 no totals file is written: earlier builds wrote a temp file by name into the archive directory and
@@ -447,8 +444,7 @@ dimensions' breakdowns sum row-level figures, except under a provider, model or 
 where, like the live projection to matching attempts, they sum the matching attempts' tokens and
 the matched rows' once-recorded `estimatedCostUsd`. That cost is the row's, not the sum of its known
 attempt costs: the live summary leaves a row with an unmeasured attempt unpriced at $0 even when
-another attempt was measured. The `split-overlap` check below guarantees every matched row's buckets
-all matched, so each row's cost is counted exactly once.
+another attempt was measured. A row whose buckets only partly match is counted once, by the rule at `split-overlap` below.
 Requests count each row once in every total, through the overlap records. `byHour` is every hour with
 rows in chronological order; every other breakdown keeps its 200 top keys and reports the rest as
 `truncated`. `coverage` sums `overflowRows`, `foldedRows` and `overlapRowsDropped` over the window's
@@ -456,9 +452,7 @@ segments and sets `capped` when any is positive, because a filtered or per-dimen
 undercount. `coverage.inexact` lists each segment whose totals cannot make the window exact, with its
 reason: `uncounted-rows` (its uncounted rows may lie in the window), `overlap-dropped` (it holds
 multi-attempt rows whose once-only count was not recorded, so `requests` could count them twice), or
-`folded-keys` (a filter selects a dimension it folded into `(other)`), or `split-overlap` (a provider,
-model or account filter matches some but not all of a multi-attempt request's buckets: its pricing
-class is kept once, so no proper subset can rebuild it, whichever bucket holds it). For the same
+`folded-keys` (a filter selects a dimension it folded into `(other)`), `split-overlap` (a provider, model or account filter matches some but not all of a multi-attempt request's buckets: its pricing class is kept once, on one bucket, so no proper subset can rebuild it), or `non-additive-rows` (a catalog segment holds rows whose live projection counts tokens the matching attempts' sums do not, and the filter is a provider, model or account one). A catalog segment's provider or model selection of some of a request's buckets is not declined: its requests and tokens are the matched buckets' (requests deduplicated by the overlap records) and the answer sets `pricingWithheld`, on which the route (`archiveTotalsResponse`) returns `estimatedCostUsd`, `pricedRequests`, `unpricedRequests` and `unmeteredRequests` as `null` in the summary, every `byHour` row and every breakdown row, listing every breakdown in `coverage.unpricedBreakdowns`. An account filter always declines a partial selection, and so does a legacy sidecar, exactly as before. For the same
 reason, a provider, model or account breakdown whose keys split one request's buckets carries
 `pricedRequests`, `unpricedRequests` and `unmeteredRequests` as `null` and is listed in
 `coverage.unpricedBreakdowns`; its other figures stay exact. When any segment that may

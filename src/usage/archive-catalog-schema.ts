@@ -17,13 +17,14 @@ import { servingThreadLease, type LeaseAuthority } from "./archive-lease";
  * `live` is the current ledger identity and its epoch. `segments` holds only published prefixes, one
  * per finished trim. `trim_operation` is the singleton state machine of the latest trim, and
  * `trim_object` keeps every object id any trim ever reserved, so an id is never reused, and
- * `trim_receipt` keeps one immutable publication receipt per published operation, holding everything the publication returns, so it does not depend on a visible segment row.
+ * `trim_receipt` keeps one immutable publication receipt per published operation, holding everything the publication returns, so it does not depend on a visible segment row. `totals` holds a segment's totals object.
  */
 export const CATALOG_DDL: readonly string[] = [
   "CREATE TABLE store (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), store_id TEXT NOT NULL, schema_version INTEGER NOT NULL, identity TEXT NOT NULL) STRICT",
   "CREATE TABLE live (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), epoch INTEGER NOT NULL CHECK (epoch >= 0), identity TEXT) STRICT",
   "CREATE TABLE segments (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL CHECK (bytes >= 0), sha256 TEXT NOT NULL, ino TEXT NOT NULL, birth_ns TEXT NOT NULL, first_row_ms INTEGER, last_row_ms INTEGER, op_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL UNIQUE CHECK (epoch >= 1), CHECK ((first_row_ms IS NULL) = (last_row_ms IS NULL))) STRICT",
-  "CREATE TABLE totals (segment_id TEXT PRIMARY KEY REFERENCES segments (id), bytes INTEGER NOT NULL CHECK (bytes >= 0)) STRICT",
+  // One catalog-owned totals object per segment: `reserved` (name only), `created` (the file's identity, recorded before its first byte), `attached` (complete: length and revision).
+  "CREATE TABLE totals (segment_id TEXT PRIMARY KEY REFERENCES segments (id), phase TEXT NOT NULL CHECK (phase IN ('reserved', 'created', 'attached')), ino TEXT, birth_ns TEXT, bytes INTEGER, revision TEXT, CHECK ((phase = 'reserved' AND ino IS NULL AND birth_ns IS NULL AND bytes IS NULL AND revision IS NULL) OR (phase = 'created' AND ino IS NOT NULL AND birth_ns IS NOT NULL AND bytes IS NULL AND revision IS NULL) OR (phase = 'attached' AND ino IS NOT NULL AND birth_ns IS NOT NULL AND bytes >= 0 AND revision IS NOT NULL))) STRICT",
   "CREATE TABLE trim_operation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), op_id TEXT NOT NULL, phase TEXT NOT NULL CHECK (phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY', 'PUBLISHED', 'ABORTED')), plan TEXT NOT NULL, sealed TEXT, ready TEXT, abort_reason TEXT, cleanup_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_confirmed IN (0, 1))) STRICT",
   "CREATE TABLE trim_receipt (op_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL UNIQUE CHECK (epoch >= 1), successor TEXT NOT NULL, segment TEXT NOT NULL) STRICT",
   "CREATE TABLE trim_object (object_id TEXT PRIMARY KEY, op_id TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('prefix', 'successor')), ino TEXT, birth_ns TEXT, CHECK ((ino IS NULL) = (birth_ns IS NULL))) STRICT",
@@ -218,17 +219,21 @@ export function rollBackHotJournal(binding: HotJournalTarget, lease?: LeaseAutho
   if (!after || !sameIdentity(recorded, identityOf(after))) throw new ArchiveRefusalError("store-replaced");
 }
 
-/** The ids a `segment-<uuid>.jsonl` entry in the store directory may carry: published segments and the live operation's prefix. */
-export function accountedObjectIds(catalogPath: string): ReadonlySet<string> {
+/**
+ * The entry names the store directory may hold: published segments and the live operation's prefix
+ * (`segment-<uuid>.jsonl`), and every totals object a reservation or attachment authorizes (`totals-<uuid>.json`).
+ */
+export function accountedObjectNames(catalogPath: string): ReadonlySet<string> {
   let db: Database | undefined;
   try {
     db = new Database(catalogPath, { readonly: true });
     // Published prefixes, and the prefix of an operation whose objects may still exist: unresolved, or aborted and not yet cleaned up.
-    return new Set(db.query<{ id: string }, []>(
-      `SELECT id FROM segments UNION
-       SELECT t.object_id AS id FROM trim_object t JOIN trim_operation o ON o.op_id = t.op_id
-       WHERE t.role = 'prefix' AND (o.phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY') OR (o.phase = 'ABORTED' AND o.cleanup_confirmed = 0))`,
-    ).all().map(row => row.id));
+    return new Set(db.query<{ name: string }, []>(
+      `SELECT 'segment-' || id || '.jsonl' AS name FROM segments UNION
+       SELECT 'segment-' || t.object_id || '.jsonl' AS name FROM trim_object t JOIN trim_operation o ON o.op_id = t.op_id
+       WHERE t.role = 'prefix' AND (o.phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY') OR (o.phase = 'ABORTED' AND o.cleanup_confirmed = 0)) UNION
+       SELECT 'totals-' || segment_id || '.json' AS name FROM totals`,
+    ).all().map(row => row.name));
   } catch (error) {
     if (isHotJournalError(error)) throw new ArchiveRefusalError("rollback-required");
     if (isBusyError(error)) throw new ArchiveRefusalError("catalog-busy");

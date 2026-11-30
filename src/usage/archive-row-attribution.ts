@@ -14,8 +14,8 @@ import { rowWorkloadSource } from "../server/request-attribution";
 import type { OcxUsage } from "../types";
 import type { PersistedUsageEntry } from "./log";
 import {
-  accountLabelForAttribution, addEstimatedCost, attributionsWithEstimates, cacheTokensFromUsage, computeEntryCost, usageAttributions,
-  type UsageAttribution,
+  accountLabelForAttribution, addEstimatedCost, attributionsWithEstimates, cacheTokensFromUsage, computeEntryCost, projectedEntryForFilter,
+  usageAttributions, type UsageAttribution,
 } from "./summary";
 import { usageDisplayTotalTokens } from "./totals";
 
@@ -124,4 +124,26 @@ export function archiveRowAttribution(entry: PersistedUsageEntry): ArchiveRowAtt
   if (parts.length === 0 || !ROW_SUMS.every(sum => isCount(rowSums[sum]))) return undefined;
   if (!parts.every(part => ATTEMPT_SUMS.every(sum => isCount(part.sums[sum])))) return undefined;
   return { row, parts, rowSums };
+}
+
+/**
+ * Whether the live summary's projection of this row onto some provider and/or model filter does not count the
+ * tokens of the matching attempts' own sums: an attempt that stores a total and no usage is counted by the
+ * projection when it has measured usage, and by no bucket. Every distinct provider, model and (provider, model)
+ * pair among the attempts is a candidate, including one matching every attempt. A segment holding such a row
+ * cannot answer a provider, model or account filter exactly from its buckets, which sum attempts.
+ */
+export function hasNonAdditiveProjection(entry: PersistedUsageEntry, attributed: ArchiveRowAttribution): boolean {
+  if (!entry.attempts?.length) return false;
+  const keys = attributed.parts.map(part => ({ provider: part.keys.provider.toLowerCase(), model: part.keys.model.toLowerCase() }));
+  const candidates = [...keys.map(({ provider }) => ({ provider, model: null })), ...keys.map(({ model }) => ({ provider: null, model })), ...keys];
+  return candidates.some(filter => {
+    const selected = attributed.parts.filter((_, index) =>
+      (filter.provider === null || keys[index]!.provider === filter.provider) && (filter.model === null || keys[index]!.model === filter.model));
+    const projected = projectedEntryForFilter(entry, { ...filter, apiKeyId: null })?.entry;
+    const live = tokenSums(projected?.usage, projected?.totalTokens);
+    const own = (sum: keyof AttemptSums): number => selected.reduce((total, part) => total + part.sums[sum], 0);
+    return live.input !== own("inputTokens") || live.output !== own("outputTokens") || live.read !== own("cacheReadInputTokens")
+      || live.creation !== own("cacheCreationInputTokens") || live.total !== own("totalTokens");
+  });
 }
