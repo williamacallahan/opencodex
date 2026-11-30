@@ -9,12 +9,14 @@ import { saveConfig } from "../../src/config";
 import { readUsageEntries } from "../../src/usage/log";
 import { CODEX_RESPONSES_HTTP_URL } from "../../src/server/responses/codex-ws-request";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { warnUpstreamFailures } from "../../src/server/request-log-terminal-status";
+import type { RequestLogContext } from "../../src/server/request-log";
 import { clearAccountQuota, updateAccountQuota } from "../../src/codex/quota";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
 import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../../src/codex/account-runtime-state";
 import { resetQuotaQueryBackoffForTests } from "../../src/codex/quota-query-backoff";
-import { clearComboSelectionState, clearComboTargetCooldowns, isComboTargetInCooldown } from "../../src/combos";
+import { clearComboSelectionState, clearComboTargetCooldowns, coolComboTarget, isComboTargetInCooldown } from "../../src/combos";
 import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
@@ -39,6 +41,7 @@ let release: (() => void) | undefined;
 let now = 0;
 let calls: string[] = [];
 let keyed: () => Response;
+let tokenEndpoint: (refreshToken: string) => Response;
 
 interface Seen { status: number; errorType: string | null; text: string; servedBy: string | null }
 
@@ -74,14 +77,17 @@ function poolConfig(targets: NonNullable<OcxConfig["combos"]>[string]["targets"]
   return cfg;
 }
 const relayless = () => poolConfig([NATIVE_TARGET, { provider: "openai-apikey", model: "gpt-6-luna" }], true);
+/** An expired stored access token makes the resolver POST the refresh grant before any inference send. */
+const expireSeats = () => { for (const id of SEATS) saveCodexAccountCredential(id, { accessToken: `fixture-access-${id}`, refreshToken: `fixture-refresh-${id}`,
+  chatgptAccountId: `fixture-workspace-${id}`, expiresAt: now - 1_000 }); };
 const heal = () => { for (const id of SEATS) clearAccountNeedsReauth(id); };
 
 function lunaRequest(turn: string): Request {
   return new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: "combo/luna", input: "ping", stream: true, prompt_cache_key: `luna-refusal-${turn}` }) });
 }
-async function send(cfg: OcxConfig, turn: string): Promise<Seen> {
-  const response = await handleResponses(lunaRequest(turn), cfg, { model: "", provider: "" }, { admission: local });
+async function send(cfg: OcxConfig, turn: string, logCtx: RequestLogContext = { model: "", provider: "" }): Promise<Seen> {
+  const response = await handleResponses(lunaRequest(turn), cfg, logCtx, { admission: local });
   const text = await response.text();
   let errorType: string | null = null;
   try { errorType = (JSON.parse(text) as { error?: { type?: string } }).error?.type ?? null; } catch { /* a stream body has no error envelope */ }
@@ -100,12 +106,14 @@ beforeEach(() => {
   clearComboSelectionState(); clearComboRecallForTests(); clearComboTargetCooldowns();
   calls = [];
   keyed = () => tagged("from-keyed");
+  tokenEndpoint = () => Response.json({ error: { code: "refresh_token_expired" } }, { status: 401 });
   spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
-    const body = await request.clone().json() as { model: string };
+    const body = await request.clone().json() as { model: string; refresh_token: string };
     if (request.url === CODEX_RESPONSES_HTTP_URL) { calls.push(`native:${body.model}`); return tagged("from-native"); }
     if (request.url === "https://relay.example.test/backend-api/codex/v1/responses") { calls.push(`relay:${body.model}`); return tagged("from-relay"); }
     if (request.url === "https://keyed.example.test/v1/responses") { calls.push(`keyed:${body.model}`); return keyed(); }
+    if (request.url === "https://auth.openai.com/oauth/token") return tokenEndpoint(body.refresh_token);
     throw new Error(`unexpected upstream ${request.url}`);
   }, { preconnect() {} }));
 });
@@ -154,6 +162,7 @@ describe("a Luna combo turn the hub refuses before sending", () => {
       const request = lines().find(line => line.includes("level=warn upstream failure"));
       expect(hop).toMatch(/failed with 401 after \d+ms: auth_failed local=needs-reauthentication$/);
       expect(request).toContain(" local=needs-reauthentication ");
+      expect(request).toContain(" provider=openai ");
       for (const line of [hop, request]) expect(line).not.toMatch(SEAT_PATTERN);
       const requestId = response.headers.get("x-opencodex-request-id");
       expect(readUsageEntries().filter(entry => entry.requestId === requestId)).toMatchObject([{ localTerminalReason: "needs-reauthentication" }]);
@@ -179,5 +188,67 @@ describe("a Luna combo turn the hub refuses before sending", () => {
     expect(served.status).toBe(200);
     expect(served.servedBy).toBe("relay");
     expect(calls).toEqual(["relay:gpt-6-luna"]);
+  });
+  const hopLine = (warn: { mock: { calls: unknown[][] } }): string | undefined =>
+    warn.mock.calls.map(call => String(call[0])).find(line => line.startsWith("[combo]") && line.includes("failed with 401"));
+
+  test("a refresh grant the token endpoint rejected is named as such and still cools the provider", async () => {
+    const cfg = relayless();
+    heal(); expireSeats();
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const refused = await send(cfg, "t1");
+    expect(refused.status).toBe(401);
+    expect(calls).toEqual([]);
+    expect(hopLine(warn)).toMatch(/failed with 401 after \d+ms: auth_failed local=refresh-rejected$/);
+    expect(isComboTargetInCooldown("luna", NATIVE_TARGET)).toBe(true);
+  });
+
+  test("a refresh that failed without an answer from the token endpoint is named as unavailable and cools nothing", async () => {
+    const cfg = relayless();
+    heal(); expireSeats();
+    // The endpoint answers 200 while another writer replaces the stored credential, so the commit loses its generation.
+    tokenEndpoint = refreshToken => {
+      const id = refreshToken.replace("fixture-refresh-", "");
+      saveCodexAccountCredential(id, { accessToken: "fixture-access-rewritten", refreshToken, chatgptAccountId: `fixture-workspace-${id}`, expiresAt: now - 1_000 });
+      return Response.json({ access_token: "fixture-access-new", refresh_token: "fixture-refresh-new", expires_in: 3600 });
+    };
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const refused = await send(cfg, "t1");
+    expect(refused.status).toBe(401);
+    expect(calls).toEqual([]);
+    expect(hopLine(warn)).toMatch(/failed with 401 after \d+ms: auth_failed local=refresh-unavailable$/);
+    expect(isComboTargetInCooldown("luna", NATIVE_TARGET)).toBe(false);
+  });
+
+  test("a refused first attempt that hops to the next target keeps its attribution", async () => {
+    const cfg = poolConfig([{ provider: "openai", model: "gpt-6-sol" }, { provider: "keyed", model: "gpt-6-sol" }], true);
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const served = await send(cfg, "t1", logCtx);
+    expect(served.status).toBe(200);
+    expect(calls).toEqual(["keyed:gpt-6-sol"]);
+    expect(logCtx.attempts?.[0]).toMatchObject({ status: 401, sendCount: 0, failureCause: "local-refusal" });
+  });
+
+  test("a combo exhaustion 503 does not carry the refused fallback's local reason", async () => {
+    const cfg = poolConfig([{ provider: "keyed", model: "gpt-6-sol" }, { provider: "openai", model: "gpt-6-sol" }], true);
+    coolComboTarget("luna", { provider: "keyed", model: "gpt-6-sol" }, { status: 429, retryAfter: "3600" });
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const unavailable = await send(cfg, "t1", logCtx);
+    expect(unavailable.status).toBe(503);
+    expect(calls).toEqual([]);
+    expect(logCtx.localTerminalReason).toBeUndefined();
+    expect(logCtx.terminalSource).toBeUndefined();
+    expect(logCtx.attempts?.[0]).toMatchObject({ status: 401, sendCount: 0, failureCause: "local-refusal" });
+  });
+
+  test("the request warning for a named refusal prints the configured provider, not the seat label", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    warnUpstreamFailures({ requestId: "req-refused", finalStatus: 401, provider: "combo", model: "combo/luna", diagnostics: {},
+      attempts: [{ ordinal: 1, provider: "openai-p1a2b3c", model: "gpt-6-luna", status: 401 }],
+      localRefusals: [{ code: "needs-reauthentication", provider: "openai" }] });
+    const line = String(warn.mock.calls[0]?.[0]);
+    expect(line).toContain(" provider=openai ");
+    expect(line).toContain(" local=needs-reauthentication ");
+    expect(line).not.toMatch(/p[0-9a-f]{6}/);
   });
 });
