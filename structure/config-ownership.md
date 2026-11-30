@@ -108,6 +108,22 @@ before the tombstone can still create its file afterwards; see the last item bel
   removes whatever is at a listed name when it gets there, and a resumed run does the same; it keeps
   no per-file identity.
 
+## Usage history survives uninstall
+
+When the home holds `usage-store.json` (an `lstat` of that literal name; a corrupt, linked or unreadable
+marker counts), the remover skips the usage-history set before it opens, lists, follows or unlinks anything:
+`isUsageHistoryPath` in `src/lib/config-ownership-removal.ts` matches `usage.jsonl`, `usage-archive` (with
+every descendant) and any top-level name starting `usage.jsonl.`, `usage-replay` or `usage-store`. The
+prefixes reserve the replay and trim-artifact names before they exist. The run removes the other owned state,
+deletes the metadata, and ends `partial` with the preserved entries as residual paths; a repeat run on a home
+holding only those entries returns the same partial result. A home without the marker is removed as before. The elevated-run walk prunes those names at the root
+without listing or stat-ing them, and refuses a non-history link that resolves into them. A repeat run with
+no metadata left reports the same partial result only when the listing holds the marker and history and
+nothing else but the config mutation lock database (which that run removes); otherwise it stays refused.
+Known gap: nothing serializes marker publication against a running uninstall; the change that makes
+preservation unconditional closes it.
+Details of the history itself: [Usage Archive](usage-archive.md).
+
 ## Removal stays inside the root
 
 `removeOwnedConfigState` resolves the config root to its realpath once, at the start, and every later

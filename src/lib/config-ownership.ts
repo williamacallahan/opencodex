@@ -12,15 +12,19 @@ import {
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { CONFIG_MUTATION_DB_FILENAME, CONFIG_MUTATION_DB_SIDECARS } from "../config/mutation-lock";
+import { ARCHIVE_MARKER_FILENAME } from "../usage/archive-binding";
 import type { GenerationContext } from "./state-store-sweeper";
 import { renameAtomicFile } from "./windows-atomic-replace";
 import {
   canonicalRootUnchanged,
   elevatedRemovalRefusal,
+  isUsageHistoryPath,
   ownedEntryPresent,
   removeOwnedEntry,
   rootIdentity,
   uninstallRunsElevated,
+  usageBindingMarkerPresent,
   type RootIdentity,
 } from "./config-ownership-removal";
 
@@ -880,6 +884,28 @@ function callerSpelling(path: string, canonical: string, configDir: string): str
   return rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? join(configDir, rel) : path;
 }
 
+const USAGE_HISTORY_PRESERVED_REASON = "usage history was preserved: the ledger, its archive and the archive binding stay in the config directory";
+
+/**
+ * The history entries of a home that has no ownership metadata left and holds nothing but usage history,
+ * the binding marker among it, and this program's own config mutation lock database (taking the lock to
+ * run teardown creates it; it is removed here). Null for any other home, which stays refused untouched.
+ */
+function historyOnlyHome(configDir: string): string[] | null {
+  let names: string[];
+  try { names = readdirSync(configDir); } catch { return null; }
+  if (!names.includes(ARCHIVE_MARKER_FILENAME)) return null;
+  const lockNames = new Set([CONFIG_MUTATION_DB_FILENAME, ...CONFIG_MUTATION_DB_SIDECARS.map(suffix => `${CONFIG_MUTATION_DB_FILENAME}${suffix}`)]);
+  const history = names.filter(name => isUsageHistoryPath([name]));
+  const locks = names.filter(name => lockNames.has(name));
+  if (history.length === 0 || history.length + locks.length !== names.length) return null;
+  try {
+    if (!locks.every(name => { const entry = lstatSync(join(configDir, name)); return entry.isFile() && !entry.isSymbolicLink(); })) return null;
+    for (const name of locks) unlinkSync(join(configDir, name));
+  } catch { return null; }
+  return history;
+}
+
 function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdentity): ConfigRemovalResult {
   // `configDir` is the canonical root resolved once by the caller, and `identity` the directory it
   // named then. It is never resolved again: each step below that acts on it first confirms it is still
@@ -919,6 +945,9 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
         };
       }
     }
+    // A repeat uninstall finds only the history an earlier run preserved; it reports the same set.
+    const history = historyOnlyHome(configDir);
+    if (history) return { status: "partial", reason: USAGE_HISTORY_PRESERVED_REASON, residualPaths: history.map(name => join(configDir, name)) };
     return {
       status: "refused",
       reason: "config ownership metadata is missing or invalid",
@@ -933,6 +962,7 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
   // run. A run interrupted at any point leaves the tombstoned manifest, which carries the owner id,
   // the root and the exact snapshot, so a rerun finishes from it.
   let outcome: ConfigRemovalResult;
+  let preserveUsageHistory = false;
   try {
     const locked = withOwnershipLock(configDir, (): ConfigRemovalResult => {
       const ownership = loadOwnershipForUninstall(configDir);
@@ -955,14 +985,16 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
       if (!canonicalRootUnchanged(configDir, identity)) return rootMoved;
       removeAbandonedMetadataTemps(configDir, ownership.owner);
       const rootPath = configDir;
+      preserveUsageHistory = usageBindingMarkerPresent(configDir);
       const elevatedUid = process.platform !== "win32" && uninstallRunsElevated() ? process.geteuid?.() : undefined;
       for (const rel of ownership.manifest.paths) {
         const parts = rel.split("/");
         const path = join(configDir, ...parts);
+        if (preserveUsageHistory && isUsageHistoryPath(parts)) continue;
         try {
           // lstat-based: a listed symlink whose target is gone is still ours to unlink, and a link on
           // the way to an entry is reported rather than read as absence.
-          if (ownedEntryPresent(rootPath, parts)) removeOwnedEntry(rootPath, parts, { elevatedUid, rootIdentity: identity });
+          if (ownedEntryPresent(rootPath, parts)) removeOwnedEntry(rootPath, parts, { elevatedUid, rootIdentity: identity, preserveUsageHistory });
         } catch (error) {
           return {
             status: "partial",
@@ -1006,7 +1038,7 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
   if (residualPaths.length > 0) {
     return {
       status: "partial",
-      reason: "unowned files remain in the config directory",
+      reason: preserveUsageHistory ? USAGE_HISTORY_PRESERVED_REASON : "unowned files remain in the config directory",
       residualPaths,
     };
   }
