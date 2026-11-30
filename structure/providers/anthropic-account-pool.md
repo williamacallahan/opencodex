@@ -560,7 +560,7 @@ removal/re-add, pause and reauthentication invalidate it. Invalid, oversized, fu
 the newest 2,000 entries survive, with a 24-hour idle lifetime. A restored binding precedes the startup active
 preference; a confirmed management selection clears bindings and persists the reset.
 
-Temporary throttle and model-route/family detours retain a valid original binding and refresh its idle timestamp while the bound account stays below its configured usage threshold. A binding idle past one hour on an account at or over that threshold is placed again when another account is under its own ([thresholds](anthropic-account-thresholds.md)).
+Temporary throttle and model-route/family detours retain a valid binding with a warm prompt cache, even when its account crosses the configured usage threshold. A binding idle past one hour on an account at or over that threshold may move to an account under its own threshold ([thresholds](anthropic-account-thresholds.md)).
 Commit preserves a binding excluded by the route, an active admission pause or family rejection, or a transient
 pause recorded within `ANTHROPIC_DETOUR_GRACE_MS` (five minutes), even if that pause expired during preparation.
 Measured shared or model-specific exhaustion rebinds to the committed replacement; shared-quota and entitlement
