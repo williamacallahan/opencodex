@@ -664,17 +664,20 @@ export async function prepareResponsesTransport(
     // Capture this physical adapter's destination. A retry/rebind gets a fresh decision, and
     // each build projects a copy so unselected fallbacks retain the original tool catalog.
     const discovery = options.anthropicToolLoadingSource;
-    // Shared by both direct-route opt-ins: combo attempts and policy-owned requests keep the
-    // original catalog.
-    const directToolLoadingRoute = inboundWire === "anthropic"
-      && !options.comboAttempt && !route.combo && route.routeKind !== "combo" && route.routeKind !== "policy"
+    // Shared by both opt-ins: a policy-owned request keeps the original catalog.
+    const settledToolLoadingRoute = inboundWire === "anthropic"
+      && !route.combo && route.routeKind !== "combo" && route.routeKind !== "policy"
       && !options.policyFallbackCandidate && !options.policyRequestScope?.eligibility;
     const wireModel = `${route.providerName}/${parsed._wireModelOverride ?? route.modelId}`;
-    const appendOnly = discovery && directToolLoadingRoute && provider.adapter === "openai-responses"
+    // A combo child is a concrete route like any other, so append-only loading judges it by its own
+    // physical provider and model: a target the operator did not list keeps the original catalog.
+    // Without this every Claude Code slot routed through a failover combo re-read its whole prompt
+    // after each ToolSearch load (4 of 7 large cache misses on combos in one 18-minute sample).
+    const appendOnly = discovery && settledToolLoadingRoute && provider.adapter === "openai-responses"
       && toolLoadingModelMatches(config.claudeCode?.appendOnlyToolLoadingModels, wireModel);
     // The Chat wire has no additional_tools; its own opt-in keeps the catalog stable through a
     // dispatcher instead, projected and un-projected at this one physical adapter (#7452).
-    const chatDispatch = discovery && directToolLoadingRoute && provider.adapter === "openai-chat"
+    const chatDispatch = discovery && settledToolLoadingRoute && !options.comboAttempt && provider.adapter === "openai-chat"
       && toolLoadingModelMatches(config.claudeCode?.chatToolDispatchModels, wireModel);
     if (chatDispatch) applyChatToolDispatch(resolved, discovery);
     if (appendOnly) {

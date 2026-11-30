@@ -91,7 +91,10 @@ export interface PromptCacheOutcomeInput {
   nativeCacheWire: boolean;
   succeeded: boolean;
   locallyAnswered: boolean;
+  /** A combo request no leg answered: its line stands for every leg and is not judged. */
   comboParent: boolean;
+  /** The answering leg's account, for a combo request whose log context names no single account. */
+  accountLogLabel?: string;
   conversationId?: string;
   /** When the hub received the request and finished it, so a long generation is not counted as idle time. */
   startedAt?: number;
@@ -132,6 +135,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const eligible = input.succeeded && !input.locallyAnswered && !input.comboParent
     && input.usageStatus === "reported" && telemetry === "reported"
     && prompt >= minimumCacheablePromptTokens(input.servedModel);
+  const accountLabel = input.accountLogLabel ?? logCtx?.accountLogLabel;
   const keyHash = conversation ? createHash("sha256").update(conversation).digest("hex").slice(0, 16) : undefined;
   // An eligible turn printed with no read counter reported writes only; that is a measured zero read.
   const read = cached ?? 0;
@@ -148,7 +152,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     && (shape !== undefined || logCtx?.cacheHistoryModel !== undefined)
     && Number.isSafeInteger(read) && read >= 0 && read <= prompt
     ? estimatePromptCacheContinuity({
-      conversation: keyHash, provider: family, account: logCtx?.accountLogLabel ?? input.provider, model: historyModel,
+      conversation: keyHash, provider: family, account: accountLabel ?? input.provider, model: historyModel,
       ...(logCtx?.harnessAgentId ? { harnessAgentId: logCtx.harnessAgentId } : {}),
       promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
       startedAt: input.startedAt ?? finishedAt, finishedAt,
@@ -194,7 +198,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     // Antigravity pass-through), and the harness session where no conversation id exists: a
     // conversation key served by two accounts lost its prompt cache at the provider.
     // A combo parent's line stands for every leg, so it names no account.
-    ["account", !input.comboParent && ACCOUNT_LOG_LABEL_RE.test(logCtx?.accountLogLabel ?? "") ? logCtx!.accountLogLabel : undefined],
+    ["account", !input.comboParent && ACCOUNT_LOG_LABEL_RE.test(accountLabel ?? "") ? accountLabel : undefined],
     ["key_hash", keyHash],
   ];
   return `[opencodex] level=info ${fields.filter(([, value]) => value !== undefined)

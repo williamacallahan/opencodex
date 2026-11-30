@@ -95,7 +95,6 @@ export function appendLoadedToolDefinitions(body: Rec, raw: Rec): Rec {
   if (isRec(choice) && choice.type === "tool" && typeof choice.name === "string" && !loadAt.has(choice.name)) {
     hidden.delete(choice.name);
   }
-  if (hidden.size === 0) return body;
 
   const additions = new Map<string, Rec[]>();
   for (const [name, id] of loadAt) {
@@ -103,7 +102,12 @@ export function appendLoadedToolDefinitions(body: Rec, raw: Rec): Rec {
     tools.push(declared.get(name)!);
     additions.set(id, tools);
   }
-  const input: unknown[] = [];
+  // The ChatGPT backend lays the prompt out differently once any `additional_tools` item exists, so
+  // the first load re-read the whole prompt uncached (0 of 37,800 tokens, four runs on each of the
+  // pool and codex-lb) and only later loads were append-only. A constant empty bundle from the first
+  // request settles that layout before anything is cached: the first load then read 99.1%. It is
+  // sent even while nothing is hidden, so a deferred tool declared later finds the layout settled.
+  const input: unknown[] = [{ type: "additional_tools", role: "developer", tools: [] }];
   for (const item of body.input) {
     input.push(item);
     if (!isRec(item) || item.type !== "function_call_output" || typeof item.call_id !== "string") continue;

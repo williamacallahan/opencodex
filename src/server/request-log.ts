@@ -1621,14 +1621,19 @@ function writeFinalRequestLog(
   }));
   // A retry's failed sends were also billed prompts but could never hit the cache: the rate reads the
   // attempt that answered, not the sum.
-  const answering = (attempts?.length ?? 0) > 1 ? attempts!.filter(attempt => attempt.status < 400 && attempt.usage).at(-1) : undefined;
+  const answering = (attempts?.length ?? 0) > 1 || isCombo ? attempts?.filter(attempt => attempt.status < 400 && attempt.usage).at(-1) : undefined;
+  // A combo request is judged as the leg that answered it: that leg's provider, account and usage
+  // are what the provider cached against. Left as an unjudged "combo" line, every Claude Code slot
+  // on a failover combo (166 requests in one 18-minute sample, 94.2% read from cache against 98.5%
+  // on the direct route) was outside every cache alert.
+  const comboAnswer = isCombo ? answering : undefined;
   console.info(promptCacheOutcomeLine({
-    provider: isCombo ? "combo" : logCtx.provider,
+    provider: isCombo ? comboAnswer?.provider ?? "combo" : logCtx.provider,
     requestedModel: logCtx.requestedModel ?? logCtx.model,
     // The Antigravity pass-through keeps the RPC method as its ledger model, so the cache line
     // names the serving model from the response when it does, and the per-model cache floor applies.
-    servedModel: logCtx.cacheHistoryModel ?? logCtx.model,
-    nativeCacheWire: providerReportsNativeCache(logCtx.provider, logCtx.providerAdapter, logCtx.nativeCacheProvider, logCtx.sentProvider),
+    servedModel: logCtx.cacheHistoryModel ?? comboAnswer?.model ?? logCtx.model,
+    nativeCacheWire: providerReportsNativeCache(comboAnswer?.provider ?? logCtx.provider, comboAnswer?.adapter ?? logCtx.providerAdapter, logCtx.nativeCacheProvider, logCtx.sentProvider),
     usage: answering?.usage ?? loggedUsage,
     // The answering attempt's own status: an earlier failed attempt reported nothing, and the
     // aggregate would call the turn that answered unmeasured.
@@ -1636,7 +1641,8 @@ function writeFinalRequestLog(
     wireParsed: logCtx.usageWireParsed === true,
     succeeded: effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete",
     locallyAnswered: logCtx.localTerminalReason !== undefined,
-    comboParent: isCombo,
+    comboParent: isCombo && !comboAnswer,
+    ...(comboAnswer ? { accountLogLabel: comboAnswer.accountLogLabel ?? comboAnswer.provider } : {}),
     startedAt: start,
     finishedAt: start + durationMs,
     ...(logCtx.conversationId ? { conversationId: logCtx.conversationId } : {}),

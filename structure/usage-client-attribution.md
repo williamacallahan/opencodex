@@ -392,7 +392,11 @@ and dispatch-based expiry. A reader finishing before its matching predecessor fi
 loss denominator. Missing, contradictory or unattributable final measurements leave the affected
 prefix unknown rather than retain or select an opening denominator. Failed sends,
 local answers and combo-parent summaries do not supply expected-token denominators. Combo children
-are excluded before capture. Translated transports and relays with hidden accounts get no ledger
+are excluded before capture. A combo request is logged as the leg that answered it: its line carries
+that leg's provider, account, model and usage, counts as a cache-eligible turn, and is judged by the
+token estimate below, so a Claude Code slot routed through a failover combo is covered by the same
+alerts as a direct route. A combo that no leg answered keeps `provider_id=combo` and
+`unknown/combo_parent`. Translated transports and relays with hidden accounts get no ledger
 verdict; relay detection uses the matching `nativeCacheProvider` and `sentProvider` context fields.
 
 `src/server/prompt-cache-continuity.ts` estimates reuse for every eligible turn the ledger leaves
@@ -405,8 +409,8 @@ parallel transcripts, so its turns stay unjudged rather than compare transcripts
 conversation key, served model and Claude Code agent id (a subagent that shares its parent's key has
 its own transcript), the previous turn's provider, serving account, prompt size, what it left
 cached, arrival and finish times and request-shape hashes, for up to 16,384 histories. What a turn
-leaves cached is its reads plus its writes on Anthropic, which caches only up to the client's
-breakpoints, and the whole prompt elsewhere. A turn that arrives within the horizon of the previous
+leaves cached is its reads plus its writes on either Anthropic pool (`anthropic`, `anthropic2`),
+which cache only up to the client's breakpoints, and the whole prompt elsewhere. A turn that arrives within the horizon of the previous
 finish (30 minutes on the ChatGPT backend, direct or through codex-lb, whose usage reports
 `ttl_30m_tokens` and `ttl_12h_tokens` write classes; 5 minutes elsewhere), from the same provider and
 account, with a prompt at least half the previous one, reports `reuse/token_continuity`. It expected

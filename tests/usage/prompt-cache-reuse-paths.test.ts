@@ -366,7 +366,9 @@ describe("native prompt cache observation paths", () => {
     saveConfig(config);
     const result = await send(JSON.stringify({ ...requestBody(), model: "combo/cache-child" }), "/v1/messages");
     expect(received.length).toBeGreaterThan(0);
-    expect(result.line).toContain("reuse_reason=combo_parent");
+    // The line names the leg that answered and counts as a cache-eligible turn; the prefix ledger holds nothing.
+    expect(result.line).toContain("provider_name=anthropic provider_id=anthropic-");
+    expect(result.line).toContain("cache_eligible=true");
     expect(retainedObservations()).toBe(0);
   });
 
@@ -434,10 +436,34 @@ describe("native prompt cache observation paths", () => {
     const local: RequestLogContext = { provider: "anthropic", model, providerAdapter: "anthropic", localTerminalReason: "local-fixture", usage };
     addFinalRequestLog(crypto.randomUUID(), Date.now(), local, 200);
     expect(lines.at(-1)).toContain("reuse_expectation=unknown reuse_reason=local_answer");
-    const parent: RequestLogContext = { provider: "anthropic", model, providerAdapter: "anthropic", comboId: "fixture-combo", usage };
-    beginInferenceAttempt(parent, { provider: "anthropic", model, adapter: "anthropic" }).finish(200, usage);
+    // A combo no leg answered stands for every leg and stays unjudged.
+    const parent: RequestLogContext = { provider: "anthropic", model, providerAdapter: "anthropic", comboId: "fixture-combo" };
+    beginInferenceAttempt(parent, { provider: "anthropic", model, adapter: "anthropic" }).finish(200);
     addFinalRequestLog(crypto.randomUUID(), Date.now(), parent, 200);
+    expect(lines.at(-1)).toContain("provider_id=combo ");
     expect(lines.at(-1)).toContain("reuse_expectation=unknown reuse_reason=combo_parent");
+    expect(retainedObservations()).toBe(0);
+  });
+
+  test("a combo request is judged as the leg that answered it, so a re-read on a combo reports its lost tokens", () => {
+    const gpt = "gpt-fixture";
+    const turn = (inputTokens: number, cachedInputTokens: number, startedAt: number) => {
+      const parent: RequestLogContext = { provider: "combo", model: gpt, comboId: "fixture-combo", conversationId: "combo-conversation",
+        // A Claude Code request: only a turn that names its transcript this way is judged.
+        claudeRequestShape: { agentId: "absent", parentAgentId: "absent", system: "5".repeat(16), tools: "a".repeat(16), messageCount: 4, firstMessage: "f".repeat(16) } };
+      beginInferenceAttempt(parent, { provider: "openai-pabc123", model: gpt, adapter: "openai-responses" })
+        .finish(200, { inputTokens, outputTokens: 5, cachedInputTokens, upstreamReported: true });
+      addFinalRequestLog(crypto.randomUUID(), startedAt, parent, 200);
+      return lines.at(-1)!;
+    };
+    const first = turn(120_000, 0, Date.now() - 60_000);
+    expect(first).toContain("provider_name=openai provider_id=openai-pabc123 ");
+    expect(first).toContain("cache_eligible=true");
+    expect(first).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
+    // The next turn of the same conversation read nothing of the 120,000 tokens the first left cached.
+    const second = turn(121_000, 0, Date.now());
+    expect(second).toContain("reuse_expectation=reuse reuse_reason=token_continuity");
+    expect(second).toContain("expected_cached_tokens=119936 lost_cached_tokens=119936");
     expect(retainedObservations()).toBe(0);
   });
 

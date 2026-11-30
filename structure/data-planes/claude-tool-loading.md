@@ -24,12 +24,16 @@ structured `tool_reference` results. For routes explicitly selected by
 binding, `src/server/responses/request-transport.ts` checks the final provider/model and adapter,
 including late subagent fallback and adapter replacement. Only a selected direct `openai-responses`
 adapter projects a shallow build-input copy; the original `_rawBody` and parsed tool catalog stay
-available for retries, sidecars and other destinations. Combo attempts and policy-owned requests
-are excluded even when a concrete child resembles a direct route. Rebuilt requests project afresh,
+available for retries, sidecars and other destinations. A combo child is judged like any other
+concrete route, by its own physical provider and model, so each failover leg projects or keeps the
+original catalog on its own; policy-owned requests are excluded. Rebuilt requests project afresh,
 and cache diagnostics follow the projected body identity. Currently declared unused deferred
 functions stay out of that outbound initial catalog before discovery; successful discovery places
 them into developer-role `additional_tools` after the matching result. Replay preserves that
-position; no session cache or new inferred capability is created. Eager tools, tools used before discovery, and explicitly forced undiscovered tools
+position; no session cache or new inferred capability is created. Every projected request also opens
+its input with one constant empty `additional_tools` item, loaded or not: the ChatGPT backend lays a
+prompt out differently once any such item exists, so without the opening item the first load re-reads
+the whole prompt uncached and only later loads are append-only. Eager tools, tools used before discovery, and explicitly forced undiscovered tools
 remain in the initial catalog. Without an eager declared `ToolSearch`, translation is unchanged. Missing/revoked definitions, error results,
 plain-text markers and unrelated calls cannot authorize additions; ambiguous IDs/catalogs keep
 the original translation. Schemas and strictness remain unchanged. Compaction, schema changes
@@ -43,8 +47,10 @@ selectors to the replacement provider without changing the selected model suffix
 
 The list defaults to absent/off, accepts provider-qualified exact routes or a single trailing
 prefix wildcard, and must name only direct Responses destinations verified to support
-`additional_tools`. A selected combo or policy route keeps the original catalog, because it can
-settle on a destination that flattens the item back into initial tools. Native passthrough
+`additional_tools`. Naming a combo or a policy selects nothing: only a physical destination can be
+verified, and a combo target that is not listed keeps the original catalog, because it could flatten
+the item back into initial tools. A combo whose listed and unlisted targets alternate within one
+conversation changes its prefix at each such change of leg. Native passthrough
 and compatibility-enforcement admission are unchanged. Malformed lists are rejected on write;
 load salvage drops only this optional setting, preserving providers and other client settings.
 `tests/claude-integration/claude-inbound-tool-loading.test.ts` covers the real Responses parser,
@@ -52,6 +58,11 @@ prefix stability, authorization boundaries, configuration salvage, and real late
 in both opt-in directions, including a fallback onto Chat that retains every original tool.
 `tests/claude-integration/claude-tool-loading-destinations.test.ts` covers excluded physical
 destinations, an ordinary gateway positive control and provider-ID selector migration.
+
+A relay that rewrites the request on seeing the item changes more than the catalog: codex-lb marks
+any request carrying `additional_tools` as Responses Lite and sets `parallel_tool_calls` to false, so
+a selected `codex-lb` route answers with one tool call per response, where the ChatGPT pool reached
+directly keeps parallel calls.
 
 A Responses destination that accepts the request but silently drops `additional_tools` must not
 be selected either: the loaded definition never reaches the model. DeepSeek's official Responses

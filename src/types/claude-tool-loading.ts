@@ -9,7 +9,8 @@ export interface OcxClaudeCodeToolLoadingConfig {
    * A single trailing '*' matches a provider-qualified prefix (for example 'gateway/gpt-*').
    * Replays successful client ToolSearch discoveries in place without growing the initial
    * catalog. Requires metadata.user_id. Absent/empty is off; native passthrough is unchanged.
-   * Applies only after routing settles on a direct openai-responses route; combos and policies are skipped.
+   * Applies at each physical openai-responses send whose own provider/model is listed, a combo's
+   * failover legs included; naming a combo selects nothing, and policy-owned requests are skipped.
    */
   appendOnlyToolLoadingModels?: string[];
   /**
