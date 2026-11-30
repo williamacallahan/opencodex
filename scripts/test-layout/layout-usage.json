@@ -52,6 +52,7 @@
   "usage-ledger-trim-run.test.ts": "usage",
   "usage-ledger-publication.test.ts": "usage",
   "usage-ledger-publication-caches.test.ts": "usage",
+  "usage-retained-history-field.test.ts": "usage",
   "usage-ledger-landed-positions.test.ts": "usage",
   "usage-logs-ring-cutover.test.ts": "usage",
   "usage-ledger-trim-crash.test.ts": "usage",

@@ -210,6 +210,7 @@ export const zhTW: Record<TKey, string> = {
   "tray.cached": "快取 {percent}",
 
   "usage.incomplete": "部分用量記錄無法納入。次數、日期和排名僅反映可讀取的記錄。",
+  "usage.retainedHistory": "合計僅涵蓋目前的帳本。較早的用量可能在封存中。封存區段在 {days} 天後可被刪除。",
   "models.pickerOrder.usageIncomplete": "用量歷史不完整，無法儲存最常用排序。請選擇其他排序或先修復歷史記錄。",
   "api.attribution.noRecordedUse": "可讀取的記錄中沒有使用記錄",
   "audio.dictation": "聽寫",

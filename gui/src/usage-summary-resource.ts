@@ -2,14 +2,22 @@
 export interface UsageReadMetadata {
   usageIncomplete?: true;
   usageIncompleteReason?: "oversized_rows";
+  /** Present once a ledger trim has moved older rows into the archive; totals then cover the live ledger only. */
+  retainedHistory?: { archiveRetentionDays: number };
 }
 
 export function readUsageMetadata(value: unknown): UsageReadMetadata {
-  if (!value || typeof value !== "object" || !("usageIncomplete" in value) || value.usageIncomplete !== true) return {};
+  if (!value || typeof value !== "object") return {};
+  const days = "retainedHistory" in value && value.retainedHistory && typeof value.retainedHistory === "object"
+    && "archiveRetentionDays" in value.retainedHistory ? value.retainedHistory.archiveRetentionDays : undefined;
+  const retained = typeof days === "number" && Number.isSafeInteger(days) && days > 0
+    ? { retainedHistory: { archiveRetentionDays: days } } : {};
+  if (!("usageIncomplete" in value) || value.usageIncomplete !== true) return retained;
   return {
     usageIncomplete: true,
     ...("usageIncompleteReason" in value && value.usageIncompleteReason === "oversized_rows"
       ? { usageIncompleteReason: "oversized_rows" as const } : {}),
+    ...retained,
   };
 }
 
