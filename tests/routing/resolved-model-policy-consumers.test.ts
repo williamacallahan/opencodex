@@ -257,6 +257,29 @@ describe("catalog policy prepared once per captured provider", () => {
     expect(catalogRowModelPolicy("fixture", captured, "gamma-undeclared").supportsReasoning).toBe(true);
   });
 
+  test("a provider with 2,000 capability declarations resolves each sampled row as the full merge does", () => {
+    const declarations = Object.fromEntries(Array.from({ length: 2000 }, (_, index) => [
+      `model-${String(index).padStart(4, "0")}`,
+      index % 3 === 0 ? { supportsReasoning: false } : index % 3 === 1 ? { supportsReasoning: true, supportsThinkingToggle: true } : { defaultThinkingEnabled: true },
+    ]));
+    const captured = captureProviderGather("fixture", manyModelProvider({ reasoningEfforts: ["low"], modelCapabilities: declarations }), refreshingModelsAuthResolver).provider;
+    const folded = mergeReasoningModelCapabilities(undefined, captured.modelCapabilities);
+    const fullMerge = (id: string) => {
+      const exact = captured.modelCapabilities?.[id];
+      return reasoningCapabilitiesFromConfig({
+        ...captured,
+        modelCapabilities: exact ? mergeReasoningModelCapabilities(folded, { [id]: exact }) : folded,
+      }, id);
+    };
+    for (const id of ["model-0000", "model-0001", "model-0002", "model-1999", "MODEL-0500", "Model-1001", "model-9999"]) {
+      const row = catalogRowModelPolicy("fixture", captured, id);
+      const projected = Object.fromEntries(REASONING_CAPABILITY_FIELDS.flatMap(field => row[field] === undefined ? [] : [[field, row[field]]]));
+      expect({ id, ...projected }).toEqual({ id, ...fullMerge(id) });
+    }
+    expect(catalogRowModelPolicy("fixture", captured, "model-0000").supportsReasoning).toBe(false);
+    expect(catalogRowModelPolicy("fixture", captured, "MODEL-1999").supportsThinkingToggle).toBe(true);
+  });
+
   test("two gathers that differ in one provider-wide field never share policy", () => {
     const gather = (extra: Partial<OcxProviderConfig>) =>
       captureProviderGather("fixture", manyModelProvider(extra), refreshingModelsAuthResolver).provider;

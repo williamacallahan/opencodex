@@ -25,24 +25,6 @@ export function mergeReasoningModelCapabilities(
   return merged;
 }
 
-/**
- * The one declaration `mergeReasoningModelCapabilities(rows, { [modelId]: explicit })` leaves for
- * `modelId`, without cloning or walking the declarations of every other model: case-equal rows
- * merge per axis in map order, and the explicit declaration overlays them last.
- */
-export function mergedModelCapabilityFor(
-  rows: Readonly<Record<string, ModelCapabilities>> | undefined,
-  modelId: string,
-  explicit: ModelCapabilities,
-): ModelCapabilities {
-  const folded = modelId.toLowerCase();
-  let merged: ModelCapabilities = {};
-  for (const id of Object.keys(rows ?? {})) {
-    if (id.toLowerCase() === folded) merged = { ...merged, ...structuredClone(rows![id]!) };
-  }
-  return { ...merged, ...structuredClone(explicit) };
-}
-
 /** Match a declared model case-insensitively, without inheriting suffix or family aliases. */
 export function declaredModelCapabilities(rows: Readonly<Record<string, ModelCapabilities>> | undefined, modelId: string): ModelCapabilities | undefined {
   return rows?.[modelId] ?? Object.entries(rows ?? {}).find(([id]) => id.toLowerCase() === modelId.toLowerCase())?.[1];

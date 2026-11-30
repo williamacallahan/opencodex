@@ -1,5 +1,5 @@
 import type { ModelCapabilities, OcxProviderConfig, ReasoningCapabilities } from "../types";
-import { declaredModelCapabilities, mergedModelCapabilityFor, mergeReasoningModelCapabilities, reasoningCapabilitiesFromConfig, REASONING_CAPABILITY_FIELDS } from "./reasoning-capabilities";
+import { declaredModelCapabilities, mergeReasoningModelCapabilities, reasoningCapabilitiesFromConfig, REASONING_CAPABILITY_FIELDS } from "./reasoning-capabilities";
 import { MODEL_ADAPTER_OVERRIDE_ALLOWED, modelInList, pinnedWireAdapter } from "../types";
 import { isCanonicalOpenAiForwardProvider } from "./openai-tiers";
 import { resolveProviderAuthTransport } from "./fastwire";
@@ -285,7 +285,15 @@ function prepareProviderPolicy(input: ProviderPolicyInputs) {
       (providerPolicy.modelReasoningEffortMap ??= {})[directModel] = {};
     }
   }
-  return { entry, providerPolicy, providerProvenance, registryServiceTierDefaults, resolvedAuthMode, fastOff };
+  // Declarations by folded model id, built on first use. `providerPolicy.modelCapabilities` is already
+  // merged per case-equal group, so each folded id has one row; a row then needs one lookup instead
+  // of a walk over every declaration.
+  let capabilityIndex: Map<string, ModelCapabilities> | undefined;
+  const declarationFor = (modelId: string): ModelCapabilities | undefined => {
+    capabilityIndex ??= new Map(Object.entries(providerPolicy.modelCapabilities ?? {}).map(([id, row]) => [id.toLowerCase(), row]));
+    return capabilityIndex.get(modelId.toLowerCase());
+  };
+  return { entry, providerPolicy, providerProvenance, registryServiceTierDefaults, resolvedAuthMode, fastOff, declarationFor };
 }
 
 type PreparedProvider = ReturnType<typeof prepareProviderPolicy>;
@@ -329,7 +337,7 @@ export function resolveModelPolicy(input: ResolveModelPolicyInput): ResolvedMode
 function resolvePrepared(input: ResolveModelPolicyInput, prepared: PreparedProvider, modelOnly: true): ResolvedPerModelStaticPolicy;
 function resolvePrepared(input: ResolveModelPolicyInput, prepared: PreparedProvider, modelOnly: false): ResolvedModelPolicy;
 function resolvePrepared(input: ResolveModelPolicyInput, prepared: PreparedProvider, modelOnly: boolean): ResolvedPerModelStaticPolicy | ResolvedModelPolicy {
-  const { entry, providerPolicy, providerProvenance, registryServiceTierDefaults, resolvedAuthMode, fastOff } = prepared;
+  const { entry, providerPolicy, providerProvenance, registryServiceTierDefaults, resolvedAuthMode, fastOff, declarationFor } = prepared;
   const provider = input.provider;
   const modelValue = <T>(record: Readonly<Record<string, T>> | undefined): T | undefined =>
     legacyModelValue(record, input.modelId);
@@ -381,8 +389,8 @@ function resolvePrepared(input: ResolveModelPolicyInput, prepared: PreparedProvi
   const exactMaxOutputTokens = modelValue(providerPolicy.modelMaxOutputTokens);
   const modelMaxOutputTokens = exactMaxOutputTokens ?? providerPolicy.defaultMaxOutputTokens;
   const declaredCapabilities = input.modelCapabilities
-    ? mergedModelCapabilityFor(providerPolicy.modelCapabilities, input.modelId, input.modelCapabilities)
-    : declaredModelCapabilities(providerPolicy.modelCapabilities, input.modelId);
+    ? { ...declarationFor(input.modelId), ...input.modelCapabilities }
+    : declarationFor(input.modelId);
   const reasoningCapabilities = reasoningCapabilitiesFromConfig({
     ...providerPolicy,
     adapter: providerPolicy.adapter ?? provider.adapter,
