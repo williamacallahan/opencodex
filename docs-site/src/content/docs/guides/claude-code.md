@@ -1453,8 +1453,9 @@ list defaults to off, with a maximum of 128 entries of 512 characters each. Only
 final physical route is a direct Responses provider gets the outbound rewrite. The destination
 is checked again when the adapter is bound after a late subagent fallback or replacement; selecting
 the original route does not authorize a different fallback. The request's original catalog remains
-available to other attempts. A combo or policy request keeps the original catalog even when
-selected, because its fallbacks may not keep the chronological placement.
+available to other attempts. Each target of a combo is checked the same way, by its own
+`provider/model`: a listed target gets the rewrite and an unlisted one keeps the original catalog.
+Naming the combo itself selects nothing, and a policy request keeps the original catalog.
 
 OpenCode Go's Responses endpoint and the official xAI Responses hosts keep the
 original complete tool catalog even when selected. These destinations flatten or reject
@@ -1496,9 +1497,10 @@ the models you use**:
 }
 ```
 
-Selectors, limits, the metadata and eager `ToolSearch` prerequisites, and the combo, policy and
+Selectors, limits, the metadata and eager `ToolSearch` prerequisites, and the policy and
 late-fallback rules are the same as for `appendOnlyToolLoadingModels`, applied to a final physical
-route that is a direct `openai-chat` provider. On a selected route:
+route that is a direct `openai-chat` provider. Unlike that setting, a combo request always keeps
+the original catalog here. On a selected route:
 
 - From the first request, the catalog carries one extra function, `use_loaded_tool`, and leaves
   unused deferred tools out. Loading a tool changes neither the catalog nor the system message.

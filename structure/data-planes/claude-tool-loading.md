@@ -24,8 +24,9 @@ structured `tool_reference` results. For routes explicitly selected by
 binding, `src/server/responses/request-transport.ts` checks the final provider/model and adapter,
 including late subagent fallback and adapter replacement. Only a selected direct `openai-responses`
 adapter projects a shallow build-input copy; the original `_rawBody` and parsed tool catalog stay
-available for retries, sidecars and other destinations. Combo attempts and policy-owned requests
-are excluded even when a concrete child resembles a direct route. Rebuilt requests project afresh,
+available for retries, sidecars and other destinations. A combo child is judged like any other
+concrete route, by its own physical provider and model, so each failover leg projects or keeps the
+original catalog on its own; policy-owned requests are excluded. Rebuilt requests project afresh,
 and cache diagnostics follow the projected body identity. Currently declared unused deferred
 functions stay out of that outbound initial catalog before discovery; successful discovery places
 them into developer-role `additional_tools` after the matching result. Replay preserves that
@@ -43,8 +44,10 @@ selectors to the replacement provider without changing the selected model suffix
 
 The list defaults to absent/off, accepts provider-qualified exact routes or a single trailing
 prefix wildcard, and must name only direct Responses destinations verified to support
-`additional_tools`. A selected combo or policy route keeps the original catalog, because it can
-settle on a destination that flattens the item back into initial tools. Native passthrough
+`additional_tools`. Naming a combo or a policy selects nothing: only a physical destination can be
+verified, and a combo target that is not listed keeps the original catalog, because it could flatten
+the item back into initial tools. A combo whose listed and unlisted targets alternate within one
+conversation changes its prefix at each such change of leg. Native passthrough
 and compatibility-enforcement admission are unchanged. Malformed lists are rejected on write;
 load salvage drops only this optional setting, preserving providers and other client settings.
 `tests/claude-integration/claude-inbound-tool-loading.test.ts` covers the real Responses parser,

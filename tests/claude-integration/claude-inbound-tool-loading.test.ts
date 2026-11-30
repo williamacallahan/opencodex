@@ -371,7 +371,7 @@ describe("append-only tools at the actual Messages HTTP boundary", () => {
     expect(captured[0].tools.map((t: any) => t.function.name)).toEqual(["ToolSearch", "lookup"]);
   });
 
-  test("a selected combo route keeps the original catalog even when its target is Responses", async () => {
+  test("a combo child projects only when its own physical provider and model are selected", async () => {
     const captured: any[] = [];
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       captured.push(JSON.parse(String(init?.body)));
@@ -379,20 +379,30 @@ describe("append-only tools at the actual Messages HTTP boundary", () => {
         output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
         usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 } });
     }) as typeof fetch;
-    const config = {
-      ...configBase,
-      combos: { pick: { strategy: "failover", targets: [{ provider: "gateway", model: "gpt-test" }] } },
-      claudeCode: { appendOnlyToolLoadingModels: ["combo/pick", "gateway/gpt-test"] },
-    } as unknown as OcxConfig;
-    const raw = { ...request(["lookup"], search("call_search", ["lookup"])), model: "combo/pick" };
-    const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...raw, stream: false }),
-    }), config, { model: "", provider: "" });
-    await response.text();
-    expect(response.status).toBe(200);
-    expect(captured).toHaveLength(1);
-    expect(captured[0].tools.map((t: any) => t.name)).toEqual(["ToolSearch", "lookup"]);
-    expect(captured[0].input.some((x: any) => x.type === "additional_tools")).toBe(false);
+    const send = async (selectors: string[]) => {
+      captured.length = 0;
+      const config = {
+        ...configBase,
+        combos: { pick: { strategy: "failover", targets: [{ provider: "gateway", model: "gpt-test" }] } },
+        claudeCode: { appendOnlyToolLoadingModels: selectors },
+      } as unknown as OcxConfig;
+      const raw = { ...request(["lookup"], search("call_search", ["lookup"])), model: "combo/pick" };
+      const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...raw, stream: false }),
+      }), config, { model: "", provider: "" });
+      await response.text();
+      expect(response.status).toBe(200);
+      expect(captured).toHaveLength(1);
+      return captured[0];
+    };
+    // The target is a verified destination: the loaded tool rides after its ToolSearch result.
+    const projected = await send([model]);
+    expect(projected.tools.map((t: any) => t.name)).toEqual(["ToolSearch"]);
+    expect(projected.input.filter((x: any) => x.type === "additional_tools").map((x: any) => x.tools.map((t: any) => t.name))).toEqual([["lookup"]]);
+    // Naming the combo selects nothing: only a physical destination can be verified.
+    const original = await send(["combo/pick"]);
+    expect(original.tools.map((t: any) => t.name)).toEqual(["ToolSearch", "lookup"]);
+    expect(original.input.some((x: any) => x.type === "additional_tools")).toBe(false);
   });
 });
