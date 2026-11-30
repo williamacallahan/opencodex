@@ -203,10 +203,12 @@ export async function publicStrictMessagesResponse(response: Response, mask: Cre
     if (!coding || coding === "identity") body = mask.redirectBody(response.body);
     else {
       try {
-        const read = await readBoundedResponseBytes(response, { maxBytes: BOUNDED_BODY_MAX_BYTES,
-          signal: AbortSignal.any([signal, AbortSignal.timeout(BOUNDED_BODY_TIMEOUT_MS)]) });
+        const readSignal = AbortSignal.any([signal, AbortSignal.timeout(BOUNDED_BODY_TIMEOUT_MS)]);
+        const read = await readBoundedResponseBytes(response, { maxBytes: BOUNDED_BODY_MAX_BYTES, signal: readSignal });
         if (read.oversized) throw new RangeError("Encoded refusal exceeds inspection limit");
         const decoded = await decodeRequestBody(read.bytes, coding, BOUNDED_BODY_MAX_BYTES);
+        // The deadline covers the decode too: past it the diagnostic is withheld like any other timeout.
+        readSignal.throwIfAborted();
         const text = new TextDecoder().decode(decoded);
         const safe = mask(text);
         body = safe === text ? read.bytes : safe;

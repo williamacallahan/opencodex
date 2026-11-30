@@ -322,9 +322,12 @@ export async function readBoundedResponseBody(
 	let mustCancel = false;
 	let cancelReason: unknown;
 	const waiting = interruptibleRead<symbol>(reader);
+	// Remembered so a deadline that fires while an asynchronous decode is pending, when no read is
+	// waiting to be interrupted, still decides the verdict afterwards.
+	let totalDeadlineFired = false;
 	const total = bodyDeadline(
 		options.totalTimeoutMs ?? BOUNDED_BODY_TIMEOUT_MS,
-		() => waiting.interrupt({ value: TOTAL_TIMEOUT }),
+		() => { totalDeadlineFired = true; waiting.interrupt({ value: TOTAL_TIMEOUT }); },
 	);
 	let inactivity = bodyDeadline(
 		options.firstByteTimeoutMs ?? options.inactivityTimeoutMs ?? BOUNDED_BODY_TIMEOUT_MS,
@@ -369,6 +372,18 @@ export async function readBoundedResponseBody(
 				const raw = retained.subarray(0, retainedBytes);
 				const bytes = options.decodeBody
 					? await options.decodeBody(raw, response.headers.get("content-encoding"), maxBytes) : raw;
+				if (signal?.aborted) throw signal.reason;
+				if (totalDeadlineFired) {
+					return {
+						text: "",
+						truncated: true,
+						timedOut: true,
+						totalTimedOut: true,
+						inactivityTimedOut: false,
+						oversized: false,
+						displaySafe: false,
+					};
+				}
 				if (options.reportUtf8Validity) {
 					// A fatal decode that returned already proved the bytes valid; still
 					// honour the reporting contract instead of dropping utf8Valid.

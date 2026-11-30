@@ -266,6 +266,20 @@ async function inflateDeflateBody(compressed: Uint8Array<ArrayBuffer>, opts: { m
   }
 }
 
+/**
+ * Decode jobs run one at a time. The decoders are asynchronous so the serving thread stays free,
+ * but that lets concurrent uploads each hold a decoded buffer at once; chaining them keeps at most
+ * one decoded output in production, the bound the synchronous decoders had. A failed job is
+ * swallowed on the chain only, so it never stalls the next one.
+ */
+let decodeChain: Promise<unknown> = Promise.resolve();
+
+function runDecodeJob<T>(job: () => Promise<T>): Promise<T> {
+  const run = decodeChain.then(job);
+  decodeChain = run.catch(() => undefined);
+  return run;
+}
+
 export async function decodeRequestBody(
   raw: Uint8Array,
   contentEncoding: string | null,
@@ -273,6 +287,10 @@ export async function decodeRequestBody(
 ): Promise<Uint8Array> {
   const encoding = (contentEncoding ?? "").trim().toLowerCase();
   if (encoding === "" || encoding === "identity") return assertBodySizeWithinLimit(raw, maxBytes);
+  return runDecodeJob(() => decodeCompressedBody(raw, encoding, maxBytes));
+}
+
+async function decodeCompressedBody(raw: Uint8Array, encoding: string, maxBytes: number): Promise<Uint8Array> {
   const compressed = raw as Uint8Array<ArrayBuffer>;
   // `maxOutputLength` makes zlib abort DURING inflation (ERR_BUFFER_TOO_LARGE), so a
   // decompression bomb never allocates beyond the cap — checking after the fact would
@@ -362,12 +380,13 @@ export async function readBoundedJsonRequestBody(
     cancelStreamWithoutWaiting(req.body, error);
     throw error;
   }
+  const readSignal = options?.signal ?? req.signal;
   const releaseReservation = budget && declaredLength !== null && declaredLength > 0
     ? budget.observeAcceptedRequestCopy(declaredLength)
     : undefined;
   let raw: Uint8Array | undefined;
   try {
-    raw = await readRequestBodyBytesCapped(req.body, maxBytes, options?.signal ?? req.signal);
+    raw = await readRequestBodyBytesCapped(req.body, maxBytes, readSignal);
   } finally {
     releaseReservation?.();
   }
@@ -380,6 +399,9 @@ export async function readBoundedJsonRequestBody(
   let text: string | undefined;
   try {
     decoded = await decodeRequestBody(raw, encoding, maxBytes);
+    // The wire read honors the signal only while reading; a request cancelled during the decode
+    // must not go on to be parsed and admitted.
+    if (readSignal?.aborted) throw readSignal.reason;
     const decodedBytes = decoded.byteLength;
     releaseDecoded = decoded === raw ? undefined : budget?.observeAcceptedRequestCopy(decodedBytes);
     if (decoded !== raw && !options?.retainWire) {
