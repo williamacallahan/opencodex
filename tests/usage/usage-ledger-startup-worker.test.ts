@@ -13,6 +13,8 @@ import { cancelLedgerTrim, runLedgerStartup } from "../../src/usage/ledger-reten
 import { readRecentUsageEntriesWithOffsets } from "../../src/usage/log";
 import { setArchiveStorageProbeForTests } from "../../src/usage/archive-binding";
 import { bindArchiveStore } from "../../src/usage/archive-catalog";
+import { servingThreadLease } from "../../src/usage/archive-lease";
+import { resolvePendingTrim } from "../../src/usage/ledger-retention-resolve";
 import { ARCHIVE_MOUNT, HOME_MOUNT, TrimHome, row, testWorker } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
@@ -366,5 +368,54 @@ describe("an in-process replay beside a startup worker", () => {
     expect((await running).kind).toBe("bound");
     expect(ledgerBytes().toString()).toBe(LEDGER + held);
     expect(readdirSync(fixture.home).filter(name => name.startsWith("usage-replay"))).toEqual([]);
+  });
+});
+
+describe("which ledger may be bound", () => {
+  const markerless = (): string[] => [existsSync(join(fixture.home, "usage-store.json")), existsSync(fixture.storeDir)].map(String);
+
+  test("a ledger with a second hard link leaves a markerless home untouched and unbound", async () => {
+    writeFileSync(fixture.ledger, LEDGER);
+    linkSync(fixture.ledger, join(fixture.home, "usage.alias"));
+
+    expect(await start(true)).toEqual({ kind: "unbound", reason: "unsafe-path" });
+
+    expect(markerless()).toEqual(["false", "false"]);
+    expect(ledgerBytes().toString()).toBe(LEDGER);
+    expect(statSync(fixture.ledger).nlink).toBe(2);
+  });
+
+  test("a ledger that is itself a mount point is neither bound nor resolved on", () => {
+    writeFileSync(fixture.ledger, LEDGER);
+    const elsewhere = { root: "/file", source: "/dev/other", fsType: "ext4" };
+    const probe = (ledgerMount?: typeof elsewhere) => setArchiveStorageProbeForTests({
+      platform: "linux",
+      mountOf: path => (path === fixture.ledger && ledgerMount ? ledgerMount : path === fixture.archiveDir ? ARCHIVE_MOUNT : HOME_MOUNT),
+    });
+    probe(elsewhere);
+    expect(bindArchiveStore(fixture.home, mintSpendLedgerStorage("usage-store.json"))).toMatchObject({ state: "refused", reason: "unqualified-storage" });
+    expect(markerless()).toEqual(["false", "false"]);
+
+    // A home bound while the ledger was on the home's own mount refuses it once the ledger path is another mount.
+    probe();
+    const binding = fixture.bound();
+    probe(elsewhere);
+    return resolvePendingTrim(binding, servingThreadLease(fixture.home)).then(outcome => {
+      expect(outcome.kind).toBe("cutover-uncertain");
+      expect(ledgerBytes().toString()).toBe(LEDGER);
+    });
+  });
+});
+
+describe("a startup cancelled after the worker decided", () => {
+  test("never returns unbound, so a caller cannot choose the plain appender after shutdown began", async () => {
+    writeFileSync(fixture.ledger, LEDGER);
+    const spawn = (): Worker => {
+      const worker = testWorker();
+      worker.addEventListener("message", () => cancelLedgerTrim());
+      return worker;
+    };
+
+    expect(await runLedgerStartup({ home: fixture.home, allowBind: false }, { spawn })).toEqual({ kind: "refused", reason: "cancelled" });
   });
 });

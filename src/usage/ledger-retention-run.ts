@@ -382,11 +382,12 @@ export function runLedgerStartup(input: { home: string; allowBind: boolean }, te
       proved = { home: session.home, generation: session.generation };
       return reply.outcome;
     }, () => (fencedLedgerAppendsActive() ? "appender-frozen" : undefined));
+    // Whatever the worker decided (an unbound home included), a caller must not act on it once shutdown began.
+    if (cancellations !== cancelledBefore) return { kind: "refused", reason: "cancelled" };
     if (outcome.kind !== "bound" || !proved) return outcome;
     // The worker has exited: nothing below can race its journal work.
     const { binding, resolution } = outcome;
     const marker = inspectArchiveBinding(proved.home, "marker");
-    if (cancellations !== cancelledBefore) return { kind: "refused", reason: "cancelled" };
     if (binding.home !== proved.home || currentSpendLedgerOwnerGeneration() !== proved.generation || fencedLedgerAppendsActive()
       || marker.state !== "bound" || marker.storeId !== binding.storeId) return { kind: "refused", reason: "replay-unavailable" };
     try { assertSpendLedgerOwnerHeld(proved.home); } catch { return { kind: "refused", reason: "lease-not-held" }; }
