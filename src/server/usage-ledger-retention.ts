@@ -1,80 +1,30 @@
 /**
- * Runtime owner for the opt-in usage-ledger size limit (#5063).
- *
- * The trim in `src/usage/ledger-retention.ts` is suspended until the archive catalog can publish a
- * trimmed prefix and the new live ledger in one durable decision (structure/usage-archive.md,
- * "Suspended trim"). A configured limit is still stored and reported, and an append that crosses it
- * still schedules one check off the request's turn, which warns once per process that the ledger is
- * being kept whole. Nothing is trimmed, so no ledger reader needs invalidating.
+ * Runtime owner for the opt-in usage-ledger size limit (#5063): the one startup call, the admission slot it opens, the reader
+ * refusal while the ledger is unproved, and the status. The trim and expiry schedule is `usage-ledger-scheduler.ts`, started
+ * here once a bound home is proved and stopped with the last hold.
  */
 import { statfsSync } from "node:fs";
 import { dirname } from "node:path";
 import { usageBindingMarkerPresent } from "../lib/config-ownership-removal";
-import { activateFencedLedgerAppends } from "../usage/ledger-append";
-import { currentUsageLogRevision, setUsageLedgerAppendHook, usageLedgerAppendFailureStats, usageLogPath } from "../usage/log";
-import {
-  cancelLedgerTrim, enforceUsageLedgerSizeLimit, runLedgerStartup, settleLedgerTrim, usageLedgerLimitApplies, type LedgerTrimTestOptions,
-} from "../usage/ledger-retention";
+import { activateFencedLedgerAppends, heldLedgerAppends } from "../usage/ledger-append";
+import { currentUsageLogRevision, usageLedgerAppendFailureStats, usageLogPath } from "../usage/log";
+import { cancelLedgerTrim, runLedgerStartup, settleLedgerTrim, usageLedgerLimitApplies, type LedgerTrimTestOptions } from "../usage/ledger-retention";
 import {
   USAGE_LEDGER_STARTUP_REASONS, usageLedgerStartupReasonIsTransient, type UsageLedgerDiskSample, type UsageLedgerRetentionStatus, type UsageLedgerStartupReason,
 } from "../usage/retention-contract";
+import { usageArchiveDirectory } from "../usage/archive-segments";
 import { onSpendLedgerOwnerReleased } from "../lib/spend-ledger-owner";
 import { hydrateLocatedRequestLogs, hydrateRequestLogsFromDisk } from "./request-log";
-import { setUsageLedgerAdmissionStatus, usageLedgerAdmissionStatus } from "../usage/ledger-admission";
+import { setCatalogTotalsAdmitted, setUsageLedgerAdmissionStatus, usageLedgerAdmissionStatus } from "../usage/ledger-admission";
+import { scheduleArchiveTotalsStartupBuild, setArchiveTotalsTestOptions, settleArchiveTotalsPass, stopArchiveTotalsStartupBuild } from "./usage-archive-totals-schedule";
+import {
+  configuredUsageLedgerMaxBytes, setSchedulerTesting, setUsageLedgerSchedulerLimit, startUsageLedgerScheduler, stopUsageLedgerScheduler,
+  usageLedgerSchedulerState, type SchedulerTiming,
+} from "./usage-ledger-scheduler";
 
-let configuredMaxBytes: number | undefined;
-let scheduledEnforcement: ReturnType<typeof setTimeout> | null = null;
-let suspensionWarned = false;
-
-/** Appends only schedule the check, in one coalesced, unref'd timer, so the crossing request never pays for it. */
-const ENFORCEMENT_DELAY_MS = 1_000;
-
-function enforceNow(): void {
-  try {
-    const result = enforceUsageLedgerSizeLimit(configuredMaxBytes);
-    if (result.kind === "deferred" && !suspensionWarned) {
-      suspensionWarned = true;
-      console.warn(
-        `[usage-retention] the usage ledger is ${result.currentBytes} bytes, over its ${configuredMaxBytes}-byte limit; trimming is suspended until the archive can publish trimmed rows safely, so the ledger is kept whole`,
-      );
-    }
-  } catch (error) {
-    // Never fail a request because the limit could not be checked.
-    console.warn(
-      `[usage-retention] could not check the usage ledger size limit: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-}
-
-function safeCurrentUsageLogBytes(): number {
-  try {
-    return currentUsageLogRevision()?.size ?? 0;
-  } catch {
-    return 0;
-  }
-}
-
-function scheduleEnforcement(): void {
-  if (scheduledEnforcement !== null || suspensionWarned || configuredMaxBytes === undefined) return;
-  if (safeCurrentUsageLogBytes() <= configuredMaxBytes) return;
-  scheduledEnforcement = setTimeout(() => {
-    scheduledEnforcement = null;
-    enforceNow();
-  }, ENFORCEMENT_DELAY_MS);
-  scheduledEnforcement.unref?.();
-}
-
-/** Install or update the policy. `undefined` removes the hook entirely. */
+/** Install or update the limit: a bound home acts on it at once, an unbound one reports `restart-required` until the next start binds it. */
 export function setUsageLedgerRetention(maxBytes: number | undefined): void {
-  // The once-per-process warning re-arms only when the limit actually changes.
-  if (maxBytes !== configuredMaxBytes) suspensionWarned = false;
-  configuredMaxBytes = maxBytes;
-  if (scheduledEnforcement !== null) {
-    clearTimeout(scheduledEnforcement);
-    scheduledEnforcement = null;
-  }
-  setUsageLedgerAppendHook(maxBytes === undefined ? null : scheduleEnforcement);
-  if (maxBytes !== undefined) scheduleEnforcement();
+  setUsageLedgerSchedulerLimit(maxBytes);
 }
 
 interface StartupState {
@@ -108,9 +58,11 @@ let startupTiming = STARTUP_TIMING;
 
 /** Worker factory, deadlines and retry timing for tests that run startup against a probe-patched worker; production never sets them. */
 let startupTestOptions: LedgerTrimTestOptions | undefined;
-export function setUsageLedgerStartupTestOptions(options: LedgerTrimTestOptions | undefined, timing?: Partial<typeof STARTUP_TIMING>): void {
+export function setUsageLedgerStartupTestOptions(options: LedgerTrimTestOptions | undefined, timing?: Partial<typeof STARTUP_TIMING> & Partial<SchedulerTiming> & { totalsStartupDelayMs?: number; totalsIntervalMs?: number }): void {
   startupTestOptions = options;
   startupTiming = { ...STARTUP_TIMING, ...timing };
+  setSchedulerTesting(options, timing);
+  setArchiveTotalsTestOptions(options, { ...(timing?.totalsStartupDelayMs === undefined ? {} : { startupDelayMs: timing.totalsStartupDelayMs }), ...(timing?.totalsIntervalMs === undefined ? {} : { intervalMs: timing.totalsIntervalMs }) });
 }
 
 const closedReason = (reason: string | undefined): UsageLedgerStartupReason =>
@@ -129,7 +81,7 @@ function fenceUsageLedger(reason: UsageLedgerStartupReason): void {
   clearStartupTimers();
   startup = { phase: "fenced", reason };
   setUsageLedgerAdmissionStatus("failed");
-  console.warn(`[usage-retention] the usage ledger was refused at startup (${reason}); usage rows are refused and no plain writer takes over`);
+  console.warn(`[usage-retention] the usage ledger was fenced (${reason}); usage rows are refused and no plain writer takes over`);
 }
 
 /** Resolves true after `delayMs`, false when a stop or timeout cut it short. */
@@ -169,6 +121,12 @@ async function runStartup(home: string, allowBind: boolean, generation: number):
         watchBoundAppender();
         hydrateLocatedRequestLogs(outcome.tail);
         startup = { phase: "idle" };
+        const { resolution } = outcome;
+        startUsageLedgerScheduler(home, {
+          bytes: outcome.sample.currentBytes, epoch: resolution.kind === "finished" ? resolution.publication.epoch : resolution.epoch,
+        }, fenceUsageLedger);
+        // The pass that the background lifecycle armed may have run before the catalog was ready; this one cannot.
+        scheduleArchiveTotalsStartupBuild();
       } else {
         hydrateRequestLogsFromDisk();
         startup = { phase: "idle", ...(outcome.reason === undefined ? {} : { reason: closedReason(outcome.reason) }) };
@@ -193,10 +151,11 @@ export function startUsageLedgerRetention(home: string, maxBytes: number | undef
   if (holder?.home === home) { holder.refs += 1; return; }
   // Another home cannot reach here while the lease is held (its acquisition is refused first); a fresh owner replaces a stale one.
   holder = { home, refs: 1 };
+  setCatalogTotalsAdmitted(true);
   clearStartupTimers();
   lastStopExited = true;
   boundActivated = false;
-  setUsageLedgerRetention(maxBytes);
+  setUsageLedgerSchedulerLimit(maxBytes);
   const allowBind = usageLedgerLimitApplies(maxBytes);
   startup = undefined;
   const generation = ++startupGeneration;
@@ -236,13 +195,13 @@ export async function stopUsageLedgerRetention(deadlineMs: number = DEFAULT_STOP
   holder = undefined;
   startupGeneration += 1;
   clearStartupTimers();
-  if (scheduledEnforcement !== null) clearTimeout(scheduledEnforcement);
-  scheduledEnforcement = null;
-  setUsageLedgerAppendHook(null);
+  stopUsageLedgerScheduler();
+  stopArchiveTotalsStartupBuild();
+  setCatalogTotalsAdmitted(false);
   cancelLedgerTrim();
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const settled = await Promise.race([
-    settleLedgerTrim().then(() => true),
+    Promise.all([settleLedgerTrim(), settleArchiveTotalsPass()]).then(() => true),
     new Promise<boolean>(resolve => { deadline = setTimeout(() => resolve(false), Math.max(0, deadlineMs)); }),
   ]);
   clearTimeout(deadline);
@@ -269,71 +228,14 @@ export function usageLedgerReaderRefusal(method: string, pathname: string): { re
   return { error: status === "pending" ? "usage_ledger_starting" : "usage_ledger_unavailable" };
 }
 
-/** The first minute after listen belongs to startup work and the first requests, not a segment scan. */
-const ARCHIVE_TOTALS_STARTUP_DELAY_MS = 60_000;
-/** Segments built per background pass, newest first. A build of a 100 MB segment takes a few seconds. */
-export const ARCHIVE_TOTALS_PASS_SEGMENTS = 4;
-/** Idle time between passes, so a backlog of hundreds of segments keeps the loop busy only briefly per pass. */
-export const ARCHIVE_TOTALS_PASS_INTERVAL_MS = 5 * 60_000;
-let archiveTotalsStartupTimer: ReturnType<typeof setTimeout> | null = null;
-
-/**
- * Build totals for segments that have none (written before totals existed, a crash, a format bump),
- * starting a minute after the server starts serving, so the first archive read after a restart is not
- * all `pending`. Each pass builds at most {@link ARCHIVE_TOTALS_PASS_SEGMENTS} segments, newest first,
- * and re-arms after {@link ARCHIVE_TOTALS_PASS_INTERVAL_MS} while any remain. Scheduled from the
- * background lifecycle's startup run, beside the storage policy's; the timers are unref'd and the work
- * itself is a dynamic import, so startup pays one timer. A failed pass warns and does not re-arm.
- */
-export function scheduleArchiveTotalsStartupBuild(
-  delayMs = ARCHIVE_TOTALS_STARTUP_DELAY_MS,
-  pass: { segments: number; intervalMs: number } = { segments: ARCHIVE_TOTALS_PASS_SEGMENTS, intervalMs: ARCHIVE_TOTALS_PASS_INTERVAL_MS },
-): void {
-  if (archiveTotalsStartupTimer) return;
-  const generation = archiveTotalsPassGeneration;
-  archiveTotalsStartupTimer = setTimeout(() => {
-    void import("../usage/archive-query")
-      .then(({ buildMissingArchiveTotals }) => buildMissingArchiveTotals(pass.segments))
-      .then(remaining => {
-        if (generation !== archiveTotalsPassGeneration) return;
-        archiveTotalsStartupTimer = null;
-        if (remaining > 0) scheduleArchiveTotalsStartupBuild(pass.intervalMs, pass);
-      })
-      .catch(error => {
-        if (generation === archiveTotalsPassGeneration) archiveTotalsStartupTimer = null;
-        // A cutover during the listing retires this pass only; the next one reads the successor.
-        if (error instanceof Error && error.name === "UsageLedgerRebuildRequiredError") {
-          if (generation === archiveTotalsPassGeneration) scheduleArchiveTotalsStartupBuild(pass.intervalMs, pass);
-          return;
-        }
-        console.warn(`[usage-archive] hourly totals for existing segments could not be built: ${error instanceof Error ? error.message : String(error)}`);
-      });
-  }, delayMs);
-  archiveTotalsStartupTimer.unref?.();
-}
-
-/** Bumped by a stop, so a pass already running when the lifecycle stops never re-arms. */
-let archiveTotalsPassGeneration = 0;
-
-export function stopArchiveTotalsStartupBuild(): void {
-  archiveTotalsPassGeneration += 1;
-  if (archiveTotalsStartupTimer) clearTimeout(archiveTotalsStartupTimer);
-  archiveTotalsStartupTimer = null;
-}
-
-export function configuredUsageLedgerMaxBytes(): number | undefined {
-  return configuredMaxBytes;
-}
-
-/** The settings panel polls; one statfs per this interval is plenty for a quantity that moves by MB/minute. */
+/** The settings panel polls; one statfs per directory per this interval is plenty for a quantity that moves by MB/minute. */
 const DISK_SAMPLE_MAX_AGE_MS = 30_000;
-let diskSample: { directory: string; at: number; sample: UsageLedgerDiskSample } | null = null;
+const diskSamples = new Map<string, { at: number; sample: UsageLedgerDiskSample }>();
 
-/** Free space where the live ledger is appended, not where the config or archive lives. */
-function sampleLiveLedgerDisk(now = Date.now()): UsageLedgerDiskSample {
-  const directory = dirname(usageLogPath());
-  const cached = diskSample;
-  if (cached && cached.directory === directory && now - cached.at >= 0 && now - cached.at < DISK_SAMPLE_MAX_AGE_MS) return cached.sample;
+/** Free space of the filesystem under `directory`: where the live ledger is appended, or where the archive lives. */
+function sampleDisk(directory: string, now = Date.now()): UsageLedgerDiskSample {
+  const cached = diskSamples.get(directory);
+  if (cached && now - cached.at >= 0 && now - cached.at < DISK_SAMPLE_MAX_AGE_MS) return cached.sample;
   const sampledAt = new Date(now).toISOString();
   let sample: UsageLedgerDiskSample;
   try {
@@ -346,23 +248,50 @@ function sampleLiveLedgerDisk(now = Date.now()): UsageLedgerDiskSample {
     const code = (error as { code?: unknown })?.code;
     sample = { availableBytes: null, sampledAt, unknownReason: typeof code === "string" ? code : "statfs-failed" };
   }
-  diskSample = { directory, at: now, sample };
+  diskSamples.set(directory, { at: now, sample });
   return sample;
 }
 
 export function resetUsageLedgerDiskSampleForTests(): void {
-  diskSample = null;
+  diskSamples.clear();
 }
 
-/** `enforcement: "suspended"` when the ledger is over an applicable limit that the suspended trim does not enforce. */
-export function usageLedgerRetentionStatus(maxBytes: number | undefined = configuredMaxBytes): UsageLedgerRetentionStatus {
-  const currentBytes = safeCurrentUsageLogBytes();
+function safeCurrentUsageLogBytes(): number {
+  try {
+    return currentUsageLogRevision()?.size ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** `active` while a bound home's scheduler runs, `paused` once its limit is cleared, `deferred` (with why) when a limit cannot be enforced now. */
+function enforcementOf(maxBytes: number | undefined, deferral: UsageLedgerStartupReason | undefined): Pick<UsageLedgerRetentionStatus, "enforcement" | "reason"> {
+  if (!usageLedgerLimitApplies(maxBytes)) return boundActivated ? { enforcement: "paused" } : {};
+  if (startup?.phase === "fenced") return { enforcement: "deferred", ...(startup.reason === undefined ? {} : { reason: startup.reason }) };
+  if (!boundActivated) return startup?.phase === "starting" ? {} : { enforcement: "deferred", reason: startup?.reason ?? "restart-required" };
+  return deferral === undefined ? { enforcement: "active" } : { enforcement: "deferred", reason: deferral };
+}
+
+/** Everything here comes from memory except the two 30-second statfs samples. */
+export function usageLedgerRetentionStatus(maxBytes: number | undefined = configuredUsageLedgerMaxBytes()): UsageLedgerRetentionStatus {
+  const scheduler = usageLedgerSchedulerState();
+  const bound = boundActivated && scheduler.running;
+  const held = heldLedgerAppends();
+  const enforcement = enforcementOf(maxBytes, scheduler.deferral);
+  const reason = enforcement.reason ?? scheduler.deferral ?? startup?.reason;
+  const phase = startup?.phase === "idle" && scheduler.activity !== "idle" ? scheduler.activity : startup?.phase;
   return {
     ...(maxBytes !== undefined ? { maxBytes } : {}),
-    currentBytes,
-    ...(usageLedgerLimitApplies(maxBytes) && currentBytes > maxBytes ? { enforcement: "suspended" as const } : {}),
-    ...(startup ? { phase: startup.phase, ...(startup.reason === undefined ? {} : { reason: startup.reason }) } : {}),
-    disk: sampleLiveLedgerDisk(),
+    currentBytes: safeCurrentUsageLogBytes(),
+    ...(enforcement.enforcement === undefined ? {} : { enforcement: enforcement.enforcement }),
+    ...(phase === undefined ? {} : { phase }),
+    ...(reason === undefined ? {} : { reason }),
+    ...(bound && scheduler.epoch !== undefined ? { publicationEpoch: scheduler.epoch } : {}),
+    disk: sampleDisk(dirname(usageLogPath())),
+    ...(bound ? { archiveDisk: sampleDisk(usageArchiveDirectory()) } : {}),
+    ...(bound ? { journal: { rows: held.rows, bytes: held.bytes, lost: held.journalLost } } : {}),
+    ...(scheduler.lastTrim ? { lastTrim: scheduler.lastTrim } : {}),
+    ...(scheduler.expiry ? { expiry: scheduler.expiry } : {}),
     appendFailures: usageLedgerAppendFailureStats(),
   };
 }

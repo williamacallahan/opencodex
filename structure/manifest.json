@@ -1097,7 +1097,10 @@
         "src/usage/ledger-retention-worker.ts",
         "src/usage/ledger-scanner.ts",
         "src/usage/ledger-admission.ts",
-        "src/server/usage-ledger-retention.ts"
+        "src/server/usage-ledger-retention.ts",
+        "src/server/usage-ledger-scheduler.ts",
+        "src/server/usage-archive-totals-schedule.ts",
+        "src/usage/archive-catalog-lock-retry.ts"
       ]
     },
     {

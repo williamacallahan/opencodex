@@ -14,6 +14,26 @@ export function usageLedgerAdmissionStatus(): UsageLedgerAdmissionStatus {
   return status;
 }
 
+/**
+ * Whether queued catalog totals builds may still be submitted: closed by the retention owner's last stop and opened by its start,
+ * so a batch that was already queued submits nothing after a stop.
+ */
+let totalsAdmitted = true;
+export const catalogTotalsAdmitted = (): boolean => totalsAdmitted;
+export function setCatalogTotalsAdmitted(admitted: boolean): void {
+  totalsAdmitted = admitted;
+}
+
+/**
+ * The appender's own back-pressure: true while it is frozen with its held-row journal at three quarters of a cap. Read on every
+ * turn, so it is a probe the appender installs, never a value anyone polls to keep fresh.
+ */
+let pressureProbe: (() => boolean) | null = null;
+export const usageLedgerUnderPressure = (): boolean => pressureProbe?.() ?? false;
+export function setUsageLedgerPressureProbe(probe: (() => boolean) | null): void {
+  pressureProbe = probe;
+}
+
 export function setUsageLedgerAdmissionStatus(next: UsageLedgerAdmissionStatus): void {
   status = next;
 }

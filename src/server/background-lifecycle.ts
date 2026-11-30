@@ -15,7 +15,7 @@ import {
   stopStorageCleanupScheduler,
 } from "../storage/policy-scheduler";
 import { startQuotaResetPoller, stopQuotaResetPoller } from "../quota/reset-poller";
-import { scheduleArchiveTotalsStartupBuild, stopArchiveTotalsStartupBuild } from "./usage-ledger-retention";
+import { scheduleArchiveTotalsStartupBuild, stopArchiveTotalsStartupBuild } from "./usage-archive-totals-schedule";
 import {
   setCatalogAutoRefreshClientFanout,
   startCatalogAutoRefresh,

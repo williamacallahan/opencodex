@@ -1205,11 +1205,11 @@ function ensureUsageLogDir(now: number): void {
  *
  * A slot rather than a direct call, because the only consumer -- ledger retention -- reads this
  * module's revision helpers, and importing it back here would be a static cycle. Retention only
- * schedules its compaction here, so the append that crosses the limit does not pay for it.
+ * learns the ledger's size from the landed offset and schedules its trim here, so no append pays a stat or the trim.
  */
-let afterUsageLedgerAppend: (() => void) | null = null;
+let afterUsageLedgerAppend: ((endOffset?: number) => void) | null = null;
 
-export function setUsageLedgerAppendHook(hook: (() => void) | null): void {
+export function setUsageLedgerAppendHook(hook: ((endOffset?: number) => void) | null): void {
   afterUsageLedgerAppend = hook;
 }
 
@@ -1221,7 +1221,7 @@ export function appendUsageEntry(entry: PersistedUsageEntry, onLanded?: (row: La
     ? { ...normalized, attemptNormalizationDropped: true }
     : normalized)}\n`;
   if (fencedLedgerAppendsActive()) {
-    appendFencedLedgerRow(line, onLanded ? row => { try { onLanded(row); } finally { afterUsageLedgerAppend?.(); } } : () => afterUsageLedgerAppend?.());
+    appendFencedLedgerRow(line, onLanded ? row => { try { onLanded(row); } finally { afterUsageLedgerAppend?.(row.endOffset); } } : row => afterUsageLedgerAppend?.(row.endOffset));
     return;
   }
   if (usageLedgerAdmissionStatus() !== "ready") {

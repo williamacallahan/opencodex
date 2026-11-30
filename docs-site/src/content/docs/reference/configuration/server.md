@@ -559,26 +559,45 @@ with `POST /api/storage/cleanup-policy/run`.
 `usageLedgerMaxBytes` is unset by default, and unset means the request history in `usage.jsonl`
 grows without limit. Nothing deletes history you did not ask to have deleted.
 
-Trimming is currently suspended, so a limit is stored and reported but not enforced: the ledger
-keeps every row and grows past the ceiling. Earlier releases trimmed by moving the oldest rows into
-the `usage-archive` directory beside `usage.jsonl` and deleting archive files by age, and that
-cleanup could delete rows that were meant to be kept, or files the proxy never wrote. Trimming
-returns once the proxy can publish the archived rows and the shorter ledger in one safe step.
-Meanwhile, when `usage.jsonl` is larger than `usageLedgerMaxBytes` (checked when the limit is
-installed and after an append crosses it), the proxy logs one `[usage-retention]` warning per run, and
-`usageLedgerRetention` in `GET /api/settings` carries `enforcement: "suspended"` for as long as the
-ledger stays over the limit. It also reports `disk.availableBytes`, the free space on the filesystem
-holding the live ledger with the time it was sampled (`null` with a reason when it cannot be read),
-and `appendFailures`, how many usage rows could not be written since the proxy started. The minimum
-accepted value is 1 MiB; a smaller number, or one that is not a safe integer, is rejected at the
-write boundary and ignored if read from a hand-edited file.
+With a limit set, the proxy keeps `usage.jsonl` at or under it: when the file grows past the limit, the oldest
+rows move into the `usage-archive` directory beside it and the live file keeps the newest rows, at most 90% of
+the limit. A very large excess is cut in several steps of about 512 MiB each (approximate: a cut ends at the next row boundary). A ledger that grew past about 4.5 GiB before the limit was set is cut in prefixes of about a tenth of its size, which exceed that figure; such a segment's totals can fail to build, and the hours it covers are then reported incomplete. Archived segments stay readable
+through `GET /api/usage/archive` and are deleted within a day after the 31 days following their sealing. The minimum accepted value is
+1 MiB; a smaller number, or one that is not a safe integer, is rejected at the write boundary and ignored if
+read from a hand-edited file.
 
-The proxy writes, renames, and deletes nothing in `usage-archive`. Archive files and their
-`.hourly.json` totals that an earlier release wrote are still read by `GET /api/usage/archive`. An
-archive file without a current totals file is listed under `coverage.pendingSegments` on the first
-read after the proxy starts and under `coverage.failed` (`publishing-suspended`) from then on, instead
-of being built; while any such file may overlap the window the answer has `complete: false` and no
-totals.
+The archive binds at the first start after a limit is set. Setting a limit while the proxy runs saves it and
+reports `enforcement: "deferred"` with `reason: "restart-required"` until you restart; on an already bound
+home a new limit applies from the next attempt (an attempt that is running finishes with the limit it started with), and clearing it (`null`) stops new trims and expiry without removing
+the archive or its binding. A limit changed by editing the config file is adopted only at the next settings write or restart. `usageLedgerRetention` in `GET /api/settings` reports:
+
+- `enforcement`: `active` (bound and enforcing), `paused` (bound, no limit), or `deferred` (a limit that cannot
+  be enforced now, with `reason`).
+- `phase`: `starting`, `idle`, `trimming`, `resolving`, or `fenced`; `publicationEpoch` and `lastTrim`
+  (`sourceBytes = archivedBytes + liveBytes`) describe the last cut.
+- `disk` and `archiveDisk`: free space of the filesystems holding the ledger and the archive, with the time
+  sampled (`availableBytes: null` with a reason when it cannot be read); `journal`; `expiry`; and
+  `appendFailures`, how many usage rows could not be written since the proxy started.
+
+What a `fenced` or `deferred` reason means, and what to do:
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `restart-required` | A limit was set on a home that is not bound yet. | Restart the proxy. |
+| `low-space` | The disk cannot hold the ledger, the cut segment, and the new file at once. | Free space on the ledger or archive disk; the trim retries after 1, 5, then every 15 minutes. |
+| `trim-unresolved`, `cutover-uncertain` | A trim's outcome was not confirmed. | None; the proxy resolves it before any new trim. A `fenced` ledger with `cutover-uncertain` means the ledger file is not the one the archive expects: do not replace it, and keep the archive. |
+| `cleanup-outstanding` | A trim stopped and a staging file it left behind could not be accounted for, so no trim starts. It stays so for a file that was replaced or has several links, and for one left when the process was killed between creating it and recording it. | Delete `usage.jsonl.<id>` in the data directory and `segment-<id>.jsonl` in `usage-archive/.opencodex-usage-store`, but only the one that is not the live ledger and only while this reason shows and no trim is running. |
+| `appender-frozen` | The ledger file could not be appended to after a trim or a failed write, and a resolution is retried every few seconds. While the journal of rows waiting is three quarters full, requests answer a retryable 503 and `/readyz` reports pending; both clear on their own when the appender recovers. | Check free space and permissions on the ledger disk. |
+| `journal-lost` | A pending-rows journal file was found removed or replaced. Rows are refused. | Check for a `usage-replay-<store>.blocked` marker beside `usage.jsonl`; restore the journal files from backup, or remove the marker only after you confirm the ledger is the right one, then restart. |
+| `creation-interrupted`, `rollback-required` | The first bind was interrupted. | Restart; if it persists, remove `usage-store.json` and the `usage-archive/.opencodex-usage-store` directory by hand only if no segments exist there. |
+| `foreign-store`, `store-replaced`, `store-relocated`, `home-replaced` | The home or archive is not the one that was bound. A copied or restored bound home is refused by design. | Restore the original home, or start over from a markerless copy. |
+| `unqualified-storage`, `archive-missing`, `unsupported-platform` | The archive directory is not a mounted directory the proxy can bind on this host. | Mount the archive directory on its own volume (see the container deployment); the ledger stays whole. |
+
+Archived files that an earlier release wrote, and their `.hourly.json` totals, are still read by
+`GET /api/usage/archive`; the proxy never writes totals beside them. Such a file without a current totals
+file is listed under `coverage.pendingSegments` on the first read after the proxy starts and under
+`coverage.failed` (`publishing-suspended`) from then on, instead of being built; while any such file may
+overlap the window the answer has `complete: false` and no totals.
 
 Configure it in `config.json`, with `ocx config set usageLedgerMaxBytes <bytes>`, or through
 `GET`/`PUT /api/settings` (`null` clears the limit).

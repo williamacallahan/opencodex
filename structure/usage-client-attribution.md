@@ -214,7 +214,7 @@ increment commits (the write uses busy timeout 0 and retries with backoff), the 
 also declines the generation itself.
 
 Rewriting the live `usage.jsonl` in place is unsupported. Nothing in the product does it: one
-appender writes the ledger, and the trim that could shorten it is suspended. Truncation and
+appender writes the ledger, and the scheduled trim replaces it only through a published cutover. Truncation and
 replacement by a different file are detected from the file's identity and size wherever they are
 read. An in-place rewrite that keeps the same file and the index's boundary digest is detected only
 on a best-effort basis, and only by a process that saw the larger file first: an increment that

@@ -1,29 +1,16 @@
 /**
- * Opt-in size limit for the canonical usage ledger (#5063), suspended.
- *
- * A trim used to copy the oldest rows into `usage-archive/`, prune that directory by mtime and delete
- * "leftover" segments it inferred from names and inodes, then rename a shorter ledger into place.
- * Those deletions could remove the only copy of rows the operator ordered kept for 30 days, and could
- * delete files the hub never wrote. Until the archive catalog publishes the archived prefix and the
- * new live generation in one durable decision (structure/usage-archive.md, "Suspended trim"), a ledger
- * over its limit is left whole and nothing in the archive directory is written or deleted. The
- * ledger therefore grows past `usageLedgerMaxBytes`, and `usageLedgerRetentionStatus` says so.
+ * Facade over the usage-ledger retention worker (#5063): trim, resolution, startup, totals and expiry. The scheduler in
+ * `src/server/usage-ledger-scheduler.ts` decides when each runs; this module only opens the worker, on first use.
  */
 import type { CatalogTotalsOutcome } from "./ledger-retention-catalog-totals";
 import type { ArchiveExpiryOutcome } from "./ledger-retention-expiry";
 import type { LedgerStartupOutcome } from "./ledger-retention-startup";
 import { clearReplayGrant } from "./ledger-replay-grant";
 import type * as Run from "./ledger-retention-run";
-import { currentUsageLogRevision } from "./log";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "./retention-contract";
 
 export type { LedgerTrimDeferReason, LedgerTrimOutcome, LedgerTrimTestOptions, ProvedLedgerResolution } from "./ledger-retention-run";
 export type { LedgerStartupOutcome, LedgerStorageSample } from "./ledger-retention-startup";
-
-export type UsageLedgerRetentionResult =
-  | { kind: "disabled" }
-  | { kind: "unchanged"; currentBytes: number }
-  | { kind: "deferred"; currentBytes: number; reason: "archive-suspended" };
 
 /** Whether a configured limit is one the ledger would be held to: unset or below the floor is no limit. */
 export function usageLedgerLimitApplies(maxBytes: number | undefined): maxBytes is number {
@@ -31,20 +18,8 @@ export function usageLedgerLimitApplies(maxBytes: number | undefined): maxBytes 
 }
 
 /**
- * Report whether the ledger exceeds `maxBytes`. Over the limit the trim defers before it opens the
- * ledger or touches the archive directory, so no segment is written and no archive file is deleted.
- */
-export function enforceUsageLedgerSizeLimit(maxBytes: number | undefined): UsageLedgerRetentionResult {
-  if (!usageLedgerLimitApplies(maxBytes)) return { kind: "disabled" };
-  const captured = currentUsageLogRevision();
-  if (!captured) return { kind: "disabled" };
-  if (captured.size <= maxBytes) return { kind: "unchanged", currentBytes: captured.size };
-  return { kind: "deferred", currentBytes: captured.size, reason: "archive-suspended" };
-}
-
-/**
  * The trim itself lives in `ledger-retention-run.ts`, loaded on first use: importing this module for the
- * size check opens no database and starts no thread. Production schedules no trim yet; a later change does.
+ * limit predicate opens no database and starts no thread.
  */
 let run: typeof Run | undefined;
 const loadRun = async (): Promise<typeof Run> => (run ??= await import("./ledger-retention-run"));
@@ -95,12 +70,16 @@ export function runCatalogTotals(input: { home: string; segmentId: string }, tes
 }
 
 /**
- * Retire and remove archive segments whose expiry has passed, on the worker, under the home's lease. Nothing calls this on a
- * schedule. The run reads the wall clock itself once it holds the binding and the lease, never lets its cutoff run ahead of the
+ * Retire and remove archive segments whose expiry has passed, on the worker, under the home's lease. The run reads the wall clock itself once it holds the binding and the lease, never lets its cutoff run ahead of the
  * time it has itself observed passing, and never moves it backwards. Returns `busy` while a trim, a totals build or another pass runs.
  */
-export function runArchiveExpiry(input: { home: string }, test?: Run.LedgerTrimTestOptions): Promise<ArchiveExpiryOutcome> {
+export function runArchiveExpiry(input: { home: string; permitted?: () => boolean }, test?: Run.LedgerTrimTestOptions): Promise<ArchiveExpiryOutcome> {
   return invoke<ArchiveExpiryOutcome>({ kind: "deferred", removed: 0, reason: "cancelled" }, loaded => loaded.runArchiveExpiry(input, test));
+}
+
+/** Withdraw the running expiry pass's permission to retire further segments (clearing the limit, a fence). */
+export function withdrawArchiveExpiry(): void {
+  run?.withdrawArchiveExpiry();
 }
 
 /** Resolves once every invocation, including one still loading, has finished and its lease reference is released. */

@@ -7,6 +7,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { immediateTransaction } from "./archive-catalog-lock-retry";
 import type { LeaseAuthority } from "./archive-lease";
 import { isCanonicalObjectId, sameIdentity, type FileIdentity, type MountRecord } from "./archive-binding";
 import { archiveExpiryKey, catalogExpiryOperations, type CatalogExpiryOperations } from "./archive-catalog-expiry";
@@ -229,9 +230,8 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
 
   /** One write transaction; the lease generation is checked last, right before it begins. */
   function transact<T>(body: () => T): T {
-    if (!lease!.held()) throw refuse("stale-lease", "the spend-ledger lease this catalog was opened under is no longer held");
     try {
-      return db.transaction(body).immediate();
+      return immediateTransaction(db, body, () => { if (!lease!.held()) throw refuse("stale-lease", "the spend-ledger lease this catalog was opened under is no longer held"); });
     } catch (error) {
       if (error instanceof ArchiveTrimError) throw error;
       if (isBusyError(error)) throw refuse("busy", "another connection holds the catalog");

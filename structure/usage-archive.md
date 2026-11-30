@@ -1,8 +1,8 @@
 # Usage archive reads
 
 Earlier builds' ledger trim moved the oldest rows of `usage.jsonl` into
-`<config>/usage-archive/<first row UTC>_<ledger inode>-<cut offset>.jsonl` segments; that trim is
-now suspended (below), and [Dashboard Surfaces And Usage](dashboard-and-usage.md#usage-accounting)
+`<config>/usage-archive/<first row UTC>_<ledger inode>-<cut offset>.jsonl` segments; that trim was
+replaced by the catalog-backed trim scheduled below, and [Dashboard Surfaces And Usage](dashboard-and-usage.md#usage-accounting)
 owns the write path. This doc owns what reads the archive. Segment names, the duplicate rule, and
 the head-row label live in `src/usage/archive-segments.ts`.
 
@@ -49,30 +49,65 @@ fenced appender, leaving journaled rows on disk for the next replay. `UsageLedge
 `fenced` on such a home (absent on the plain path), with `reason` from the closed list in `src/usage/retention-contract.ts`.
 `tests/usage/usage-ledger-startup.test.ts` covers it against a real server.
 
-## Suspended trim
+## Trim scheduler
 
-The archive directory holds files earlier builds wrote, and the hub can no longer prove which of them
-are its own: a crashed copy and a published segment can be byte-identical, and an operator may have
-added files. So while the trim is suspended no code path writes, renames or deletes anything in it:
-`enforceUsageLedgerSizeLimit` in `src/usage/ledger-retention.ts` defers (`archive-suspended`) before
-it opens the archive directory, the runtime owner in `src/server/usage-ledger-retention.ts` only warns,
-and every totals build is refused before it reads the segment (below). Uninstall is not covered
-by this suspension (Known gaps). Existing segments and totals files are only read. `tests/usage/usage-archive-leftovers.test.ts` drives a trim over the limit, a
-totals build and the startup pass over an archive holding a valid-looking segment and totals name, a
-temp-style name, a nested directory, an operator file and a link, and checks every byte, the link and
-its target, and the ledger are unchanged.
+`src/server/usage-ledger-scheduler.ts` starts when startup reaches `idle` on a bound home and stops with the owner's last hold.
+One unref'd, coalescing one-second timer decides about a trim; a settings change and a landed append arm it (the append hook
+now carries the row's end offset, which is how the size is learned, with the startup sample and each worker outcome: no stat
+per append). It attempts `runLedgerTrim` only when the home is bound, the limit applies and the size is over it. One trim
+archives about `USAGE_LEDGER_TRIM_PREFIX_CAP_BYTES` (512 MiB, approximate: the cut ends at the next row boundary and rows appended
+since planning count; it keeps a segment's totals object within its bucket and byte limits): over that the engine is given the lowest ceiling whose cut stays within the cap (`effectiveTrimCeiling`, counting the
+engine's own headroom and final delta), the timer re-arms after each cut while the ledger is still over the configured limit,
+and a ledger above about 4.5 GiB is cut in prefixes of about a tenth of its size (the engine refuses a ceiling at or above the
+current size), so after a pause long enough to pass that size the first cuts exceed the cap and such a segment's totals can fail to
+build, leaving its hours reported incomplete. A transient deferral retries after 1,
+5, then 15 minutes (at most one retry per 15 minutes after that, each with positive jitter), reset by a cut or a changed
+limit. A result that is unknown (`trim-unresolved`, `cutover-uncertain`, a dead worker, an abort with objects left) is
+resolved by `runLedgerTrimResolution` to a proved outcome in the same process before another trim; a confirmed journal loss, or
+a resolution that names a replaced or foreign store, fences the ledger (`failed` admission, `phase: "fenced"`) and never
+retries. Each published cut queues its own segment's totals directly (`queueCatalogSegmentTotals`, no listing of the store); the startup
+pass (`src/server/usage-archive-totals-schedule.ts`: four segments per pass, a minute's delay, re-armed after any failure and after
+the owner reaches `idle`) stays, and a stop closes the queue (`catalogTotalsAdmitted`) so no build is submitted after it. Every
+timer sleeps in slices of at most 12 hours and rechecks its due time. A resolution is owed after `trim-unresolved`,
+`cutover-uncertain`, a dead worker, `attempt-timeout`, `operation-unresolved` or an abort with objects left, and runs before any
+trim or expiry pass; a pass that comes due meanwhile is armed again when the proof returns. A confirmed journal loss fences at
+once (`setLedgerAppenderListener`, which also reports a refreeze). Only the last stop cancels a running trim: clearing the limit lets it finish, and withdraws
+the expiry pass's own permission cell, which stops further retirements but not a deletion already recorded. Expiry (`runArchiveExpiry`, which
+reads its own clock) runs a minute after startup proof, then every 24 hours from one timer slot (cleared before it is set, so a
+settings change never adds a second), and backs off 1, 5, 15 minutes after a deferral or timeout; segments are therefore deleted
+within a day after their 31 days. The worker rereads the pass's permission cell immediately before each retirement write, and a
+bound home started with no limit runs one pass whose permission is already withdrawn, which only finishes a deletion the catalog
+recorded. An appender frozen outside a running trim (a refused resume or a failed drain write) or under an unknown cut takes the ledger's
+proof away: no trim starts, the running expiry pass may retire nothing more, and a resolution runs at once (on its own due time, not the trim backoff, which is left as it was) with a two-minute
+deadline, whatever the size or limit, and again every five seconds until it has proved the ledger and the drain it started has held
+(a freeze reported meanwhile keeps the obligation). Whether turns wait is the appender's own rule, not the scheduler's: a frozen
+appender whose journal has reached three quarters of either cap (`src/usage/ledger-append-pressure.ts`, read through the admission
+slot's probe; it applies for as long as appends must queue, so also after a resume until the applied batch is unlinked, and its latch belongs to one freeze) makes `inferenceRefused()` true, so inference answers the retryable 503 `usage_ledger_not_ready` with `Retry-After: 1` and
+`/readyz` reports `pending`, until the appender is open again or the journal is below half; an ordinary trim's freeze never gets there.
+Outstanding cleanup of a staging file after a proved abort keeps trims and expiry waiting and is retried; it is not a frozen
+appender and touches neither appends nor admission. The trim backoff survives a
+resolution that proves the old ledger intact and ends only with a cut or a changed limit. After a fence a late trim or resolution
+result queues nothing and records only the epoch it proved. A direct totals build that returns unfinished arms the ordinary
+listing pass. Expiry has one timer and one running pass; a bound home started with no limit retries its reconcile-only pass on the
+1, 5, 15 minute backoff until nothing is left to finish. Clearing the limit clears the trim and expiry timers; a running trim finishes,
+and resolution, replay, reads and totals continue. A
+limit set on a home with no binding is saved and reported `deferred` with `restart-required`: the first bind happens at the
+next start. The status (`UsageLedgerRetentionStatus`) is memory-only apart from two 30-second `statfs` samples.
+`tests/usage/usage-ledger-scheduler.test.ts` drives it with the real worker on a temporary home.
 
 ## Catalog and home binding
+
+The serving thread never opens a raw descriptor on the catalog: POSIX releases a process's locks on a file when any of its descriptors is closed, which would make a Worker inside `BEGIN IMMEDIATE` look like a crashed writer. Its reader inspects with scope `reader` (and opens `passive`), skips the raw header read, and asks SQLite for `PRAGMA journal_mode`, refusing `wal` as `binding-invalid` (weaker than the Worker's pre-open header check: every write goes through the Worker's check); Worker-side header checks, syncs and the exclusive create are unchanged because one Worker runs at a time. On macOS a Worker's `BEGIN IMMEDIATE` can fail with `SQLITE_IOERR_LOCK` while the serving thread holds a read transaction; `src/usage/archive-catalog-lock-retry.ts` retries it once on a Worker, only when the callback never ran.
 
 `src/usage/archive-catalog.ts` (binding, creation, open), `src/usage/archive-catalog-schema.ts` (table
 definitions and structural checks), `src/usage/archive-catalog-trim.ts` (the state machine of one trim),
 `src/usage/archive-catalog-totals.ts` and `src/usage/archive-catalog-read.ts` (totals records and the
 serving view, below) and `src/usage/archive-binding.ts` (marker format, filesystem checks, mount lookup)
 hold the durable record of which archive objects are the hub's own. No production code binds a home, rolls
-a hot journal back or resolves a trim operation, and the trim below stays suspended until a caller exists. The marker's filename alone lives in
+a hot journal back or resolves a trim operation except through startup and the trim scheduler above. The marker's filename alone lives in
 `src/usage/archive-names.ts`, a module with no imports: config ownership reads it to preserve history on
 uninstall, and that code loads on the proxy's core path. A home with no `usage-store.json` and no `usage-archive/.opencodex-usage-store` is `unbound` and
-behaves exactly as the suspended trim above describes; `tests/usage/usage-archive-leftovers.test.ts`
+behaves as a plain ledger until a start with an applicable limit binds it; `tests/usage/usage-archive-leftovers.test.ts`
 compares the status and both archive route bodies, values included, from before and after the module is
 loaded and asked about the home, against bytes and values captured independently, and checks that no marker
 or store directory appears and the legacy bytes are identical.
@@ -189,7 +224,7 @@ table is the contract it meets.
 | `PREFIX_SEALED` | P's length, SHA-256 and first and last raw row times (or explicitly unknown) | P is invisible while the old ledger holds it. Abort and clean up proved staged objects as above |
 | `CUTOVER_READY` | exact source identity and final captured end of file, S's identity, length and SHA-256, P again | Observe the live path under the fence. Still the recorded source: abort with that observation and retry from a fresh capture. Exactly S (length and hash verified): `finishTrim`. Anything else: refuse, no append and no claim of exact coverage |
 | `PUBLISHED` | segment, live identity and receipt committed, epoch raised | Verify that the literal ledger path is a regular single-link file with the published live identity; only then is there nothing to resolve. The process that resolves it resumes appends itself on the file it was told is live and installs the publication in that same turn (`src/usage/ledger-publication.ts`, below) |
-| `ABORTED` | the reason and every object record | Remove only recorded objects whose identity still matches, then `confirmTrimCleanup` |
+| `ABORTED` | the reason and every object record | Remove only recorded objects whose identity still matches, then `confirmTrimCleanup`. A file with no recorded identity is never removed here: `stagePrefix`/`stageSuccessor` remove a file they just created exclusively when its record fails (`recordCreated`, only if the path still names their descriptor's inode), and an unrecorded file at a reserved name is `unexplained`. A process killed between creating a staging file and recording it leaves `usage.jsonl.<id>` in the home or `segment-<id>.jsonl` in the store and keeps `cleanup-outstanding` until the operator removes it; it is safe to delete when the status shows that reason and no trim is running. |
 
 `tests/usage/usage-archive-catalog-trim.test.ts` drives every phase, including a child process killed
 after each one.
@@ -215,9 +250,7 @@ binds one today.
 
 ## Trim engine
 
-Nothing schedules a trim and nothing in the hub calls these files outside tests: `enforceUsageLedgerSizeLimit`
-still returns `archive-suspended`, and production keeps its ledger whole. The file work exists so a later change
-can wire a timer, status and enablement without writing the crash-sensitive part.
+The scheduler above is the only production caller of these files; this section owns the crash-sensitive part.
 
 **Lease authority.** The catalog asks a `LeaseAuthority` (`src/usage/archive-lease.ts`: a `generation` and `held()`)
 before every owner write, instead of reading the lease module, whose state exists only in the serving thread's
@@ -289,9 +322,9 @@ by identity. The crash cases are in `tests/usage/usage-ledger-trim-crash.test.ts
   when an older manifest records those paths. Everything else the manifest owns is still removed, and the preserved
   entries are reported as residual paths of a partial result; a repeat uninstall reports them again. Uninstall never
   opens the catalog to decide this.
-- A home whose catalog publishes segments also lists them (`src/usage/archive-catalog-entries.ts`: entries, the one-at-a-time totals queue, remembered failures); a bound home with none reads exactly as an unbound one. A totals request folds the listing's segments one at a time in `src/usage/archive-catalog-pass.ts` (asynchronous positional read through a verified descriptor, decode, fold, drop, yield; sums in `src/usage/archive-sums.ts`) and keeps nothing of the fold afterwards; decoded catalog totals are never cached. A segment with no attached totals is pending only while its raw object still verifies (else `segment-changed`), and a failed build is queued again after 1, 2, 4 ... up to 15 minutes by a request or the startup pass; an unreadable catalog (`unavailable`) is a 500 `archive_catalog_unavailable` without `Retry-After`, while `changed` and a pending trim stay the retryable 503; a failed or oversize (over 4 MiB) object is a typed failure, never pending. Each legacy contribution (and each legacy segment a cached span ruled out) is pinned to the file revisions seen when it was read, and those copies are checked against the files as the last step before the response is built; a change, or a catalog view that is no longer current, is the retryable 503, as is a pending trim. At most two catalog folds run at once, a third is the retryable 503 with `Retry-After`, and an abandoned request stops its fold between segments. The overlap-correction loop yields on the bucket loop's cadence. A rows read keeps only an attached object's span and hour offsets, in a cache of at most 192 entries (least recently used out first), and walks the eligible segments once under the five-second deadline. A legacy segment whose rows may repeat a catalog segment's is withheld as ambiguous. A home with no marker lists only the legacy directory, and no production code publishes a segment yet.
-- Archive segments and their totals files never change once written, and nothing writes the archive
-  today (the trim is suspended and every totals build is refused; the binding code is uncalled). Replacing or modifying archive
+- A home whose catalog publishes segments also lists them (`src/usage/archive-catalog-entries.ts`: entries, the one-at-a-time totals queue, remembered failures); a bound home with none reads exactly as an unbound one. A totals request folds the listing's segments one at a time in `src/usage/archive-catalog-pass.ts` (asynchronous positional read through a verified descriptor, decode, fold, drop, yield; sums in `src/usage/archive-sums.ts`) and keeps nothing of the fold afterwards; decoded catalog totals are never cached. A segment with no attached totals is pending only while its raw object still verifies (else `segment-changed`), and a failed build is queued again after 1, 2, 4 ... up to 15 minutes by a request or the startup pass; an unreadable catalog (`unavailable`) is a 500 `archive_catalog_unavailable` without `Retry-After`, while `changed` and a pending trim stay the retryable 503; a failed or oversize (over 4 MiB) object is a typed failure, never pending. Each legacy contribution (and each legacy segment a cached span ruled out) is pinned to the file revisions seen when it was read, and those copies are checked against the files as the last step before the response is built; a change, or a catalog view that is no longer current, is the retryable 503, as is a pending trim. At most two catalog folds run at once, a third is the retryable 503 with `Retry-After`, and an abandoned request stops its fold between segments. The overlap-correction loop yields on the bucket loop's cadence. A rows read keeps only an attached object's span and hour offsets, in a cache of at most 192 entries (least recently used out first), and walks the eligible segments once under the five-second deadline. A legacy segment whose rows may repeat a catalog segment's is withheld as ambiguous. A home with no marker lists only the legacy directory.
+- Archive segments and their totals files never change once written, and the only writers of the
+  catalog archive are the trim and the expiry pass. Replacing or modifying archive
   files while a read or build runs is therefore unsupported until the catalog brings the only writer,
   with exclusive creation and fixed object ids. Reads check for static inconsistencies a restore or an
   operator can leave on disk (above), but not for these races, each a requirement for that writer:

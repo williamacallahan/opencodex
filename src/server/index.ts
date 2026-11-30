@@ -119,7 +119,7 @@ import {
   type RequestLogContext,
   type RequestLogEntry,
 } from "./request-log";
-import { usageLedgerAdmissionStatus } from "../usage/ledger-admission";
+import { usageLedgerAdmissionStatus, usageLedgerUnderPressure } from "../usage/ledger-admission";
 export {
   addFinalRequestLog,
   filterRequestLogs, queryRequestLogs,
@@ -481,7 +481,9 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   function drainingResponse(req: Request, policy: RequestPolicyView): Response {
     if (!isDraining()) {
       // Refused only because the usage ledger is unproved: not a restart, so no restart code, wording or replay marker.
-      const starting = usageLedgerAdmissionStatus() === "pending";
+      const status = usageLedgerAdmissionStatus();
+      // A fenced ledger is terminal whatever its journal holds: no "retry" advice.
+      const starting = status === "pending" || (status === "ready" && usageLedgerUnderPressure());
       return withCors(new Response(JSON.stringify({
         error: { type: "server_error", code: "usage_ledger_not_ready", message: starting ? "The usage ledger is starting; retry this request." : "The usage ledger is unavailable." },
       }), { status: 503, headers: { "Content-Type": "application/json", ...(starting ? { "Retry-After": "1" } : {}) } }), req, policy);

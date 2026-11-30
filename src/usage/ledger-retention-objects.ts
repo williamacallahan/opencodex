@@ -5,7 +5,7 @@
  * a reserved name that the catalog does not account for is left in place, which also leaves the aborted
  * operation's cleanup unconfirmed, so the next trim is refused until a person looks at it.
  */
-import { lstatSync, unlinkSync, type BigIntStats } from "node:fs";
+import { fstatSync, lstatSync, unlinkSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import {
   archiveSegmentFileName, assertCanonicalObjectId, identityOf, liveLedgerRefusal, syncDirectory, type FileIdentity,
@@ -71,6 +71,23 @@ export function removeIfOwned(path: string, recorded: OwnedObject | null, cleanu
   unlinkSync(path);
   cleanup.afterUnlink?.();
   return "removed";
+}
+
+/**
+ * Record a file this call has just created exclusively. When the record fails, the caller is the only code that knows the file is its own:
+ * it removes it if the path still names its descriptor's inode, syncs the directory, and rethrows. A file that was replaced is left alone.
+ */
+export function recordCreated(path: string, fd: number, directory: string, record: () => void): void {
+  try {
+    record();
+  } catch (error) {
+    try {
+      const named = lstatOrUndefined(path);
+      const own = fstatSync(fd, { bigint: true });
+      if (named?.isFile() && named.ino === own.ino && named.dev === own.dev) { unlinkSync(path); syncDirectory(directory); }
+    } catch { /* the original failure is the one to report */ }
+    throw error;
+  }
 }
 
 export interface CleanupContext {

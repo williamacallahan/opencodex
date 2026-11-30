@@ -129,7 +129,7 @@ function refresh(home: string): ArchiveCatalogView | undefined {
   const marker = inspectArchiveBinding(home, "marker");
   if (marker.state === "unbound") { drop(spellings.get(home) ?? home); return undefined; }
   if (marker.state !== "bound") { drop(spellings.get(home) ?? home); throw unavailable(marker.state === "refused" ? marker.reason : "creating"); }
-  const binding = inspectArchiveBinding(home, "full");
+  const binding = inspectArchiveBinding(home, "reader");
   if (binding.state !== "bound") { drop(marker.home); throw unavailable(binding.state === "refused" ? binding.reason : "creating"); }
   let known = retained.get(binding.home);
   if (known && (known.binding.storeId !== binding.storeId || !sameIdentity(known.binding.identities.catalog, binding.identities.catalog))) {
