@@ -9,9 +9,6 @@ export const MAX_REUSED_STRING_ENTRIES = 4_096;
 /** Bounds the UTF-16 units of string content the table can keep reachable (16 Mi units). */
 export const MAX_REUSED_STRING_TOTAL_UNITS = 16_777_216;
 
-/** Decoded Messages bodies of at least this size get one poll opportunity before translation (see `needsPollBeforeTranslation`). */
-export const POLL_BEFORE_TRANSLATION_BODY_BYTES = 2 * 1024 * 1024;
-
 /** Cheap pre-check for `countCjk`: the BMP ranges it counts, plus any high surrogate (astral Han). */
 const MAY_CONTAIN_CJK = /[ᄀ-ᇿ぀-ヿ㄰-㆏㐀-䶿一-鿿가-힣\ud800-\udbff]/;
 
@@ -57,21 +54,6 @@ export class TurnStringSizes {
   private readonly measured = new Map<string, StringMeasure>();
   private units = 0;
   private released = false;
-  private decodedBodyBytes = 0;
-
-  /** The inbound reader reports the decoded body size it already measured, so nothing is measured twice. */
-  noteDecodedBody(bytes: number): void {
-    this.decodedBodyBytes = bytes;
-  }
-
-  /**
-   * Whether this turn's decoded body is large enough that ingress and translation, back to back on
-   * the one serving thread, should be separated by a poll. The caller sleeps 1 ms once, after every
-   * admission step and immediately before translation, so the only cost is that 1 ms per such turn.
-   */
-  get needsPollBeforeTranslation(): boolean {
-    return this.decodedBodyBytes >= POLL_BEFORE_TRANSLATION_BODY_BYTES;
-  }
 
   get empty(): boolean {
     return this.measured.size === 0;

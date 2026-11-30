@@ -728,12 +728,6 @@ async function handleClaudeMessagesWithBudget(
   const cc = claudeCodeForIngress(config.claudeCode, ingress.claudeIntercept === true);
   let nativeComboSource = false;
 
-  const clientCancelledResponse = (): Response => {
-    if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
-    const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");
-    if (logIds) response.headers.set("x-opencodex-request-id", logIds.requestId);
-    return response;
-  };
   let hybridBody: Rec | undefined;
   let hybridRefusalMessage = "Hybrid Messages body is invalid; expected supported content encoding and a JSON object with a non-empty model";
   if (ingress.hybridMessages) {
@@ -756,7 +750,12 @@ async function handleClaudeMessagesWithBudget(
       hybridBody = body;
     } catch (error) {
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
-      if (req.signal.aborted) return clientCancelledResponse();
+      if (req.signal.aborted) {
+        if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
+        const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");
+        if (logIds) response.headers.set("x-opencodex-request-id", logIds.requestId);
+        return response;
+      }
       const oversized = error instanceof DecompressedBodyTooLargeError || isTranslatorBudgetExceededError(error);
       const response = anthropicErrorResponse(oversized ? 413 : 400, oversized
         ? "Hybrid Messages request exceeds the body limit"
@@ -1013,12 +1012,6 @@ async function handleClaudeMessagesWithBudget(
         effort: effortOverride,
       };
       delete anthropicBody.thinking;
-    }
-    // Routed and hybrid turns both arrive here after the body read, its accounting and (hybrid) the
-    // session-lane claim; native, strict and count_tokens turns never reach translation and never poll.
-    if (sizes.needsPollBeforeTranslation) {
-      await Bun.sleep(1);
-      if (req.signal.aborted) return clientCancelledResponse();
     }
     // On the direct lane the core receives only the request settings; the conversation is
     // already decoded into the IR. Without a plan the translation below runs as before.

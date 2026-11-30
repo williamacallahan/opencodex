@@ -112,7 +112,8 @@ same numbers. Every refusal threshold still applies to the recorded size.
 Ingress records: while `src/server/request-decompress.ts` measures the parsed body, each string value of 512 to
 65,536 UTF-16 units, at any position (`system`, message and `tool_result` text, `tool_use.input`, tool
 definitions, thinking text and signatures), stores its quoted UTF-8 size, quoted UTF-16 length and CJK count, up to
-4,096 entries and 16 Mi units. Object keys are never recorded. The reader also reports the decoded body size to the table.
+4,096 entries and 16 Mi units. Object keys are never recorded.
+
 Reuse: the translated-body measurements in `claude-messages.ts` (`src/lib/json-byte-size.ts`, for values and for keys
 equal to a recorded string); the token estimate in `src/server/messages-shared.ts` (message and tool values, array
 `system` values, and a plain string `system`, which is counted unquoted from its recorded length and CJK count); and
@@ -120,12 +121,6 @@ the sizing of a reasoning envelope's own strings. The base64 envelope `src/claud
 `src/protocols/codecs/messages-ir.ts` mint during request translation is recorded too, as length plus 2; response-side
 encoders (`src/claude/outbound.ts`, the bridge) pass no `recordSize` and never insert. Strict native Messages reads and
 `count_tokens` pass no table, and native passthrough turns record at ingress but translate nothing.
-
-Yield: in `handleClaudeMessagesWithBudget`, after the body read and its accounting (which release every temporary
-copy before the read returns) and, for hybrid, the session-lane claim, and immediately before the first translation step,
-a turn whose decoded body was at least 2 MiB sleeps 1 ms once so the event loop polls between ingress and
-translation. A request aborted meanwhile gets the 499 `Client cancelled request` response a hybrid read abort gets.
-The reader itself never yields.
 
 Retention: the table keeps up to 16 Mi UTF-16 units of string content per turn until the handler returns, which for a
 buffered non-streaming reply is after the whole reply.
