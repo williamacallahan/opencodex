@@ -11,6 +11,8 @@ import { enforceAppOwnedMemoryBudgetIfNeeded } from "../lib/app-owned-memory";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics } from "../server/request-log-terminal-status";
+import { recordUsageLedgerAppendFailure } from "./ledger-append-accounting";
+import { appendFencedLedgerRow, fencedLedgerAppendsActive } from "./ledger-append";
 import { usageDisplayTotalTokens } from "./totals";
 import { normalizeRecordedClient, type UsageClient } from "./client";
 import {
@@ -1214,6 +1216,10 @@ export function appendUsageEntry(entry: PersistedUsageEntry): void {
   const line = `${JSON.stringify(normalized.attemptNormalizationDropped === true
     ? { ...normalized, attemptNormalizationDropped: true }
     : normalized)}\n`;
+  if (fencedLedgerAppendsActive()) {
+    appendFencedLedgerRow(line, () => afterUsageLedgerAppend?.());
+    return;
+  }
   const path = usageLogPath();
   const now = Date.now();
   const doAppend = (): void => {
@@ -1241,34 +1247,7 @@ export function appendUsageEntry(entry: PersistedUsageEntry): void {
   afterUsageLedgerAppend?.();
 }
 
-/** One error line per this interval at most: a full disk fails every request's append. */
-const USAGE_APPEND_FAILURE_LOG_INTERVAL_MS = 60_000;
-let usageAppendFailures: { count: number; lastAt?: number; lastCode?: string; loggedAt?: number; unlogged: number } = { count: 0, unlogged: 0 };
-
-function recordUsageLedgerAppendFailure(error: unknown, now: number): void {
-  const code = typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "unknown";
-  const state = usageAppendFailures;
-  state.count += 1;
-  state.lastAt = now;
-  state.lastCode = code;
-  if (state.loggedAt !== undefined && now - state.loggedAt >= 0 && now - state.loggedAt < USAGE_APPEND_FAILURE_LOG_INTERVAL_MS) {
-    state.unlogged += 1;
-    return;
-  }
-  // The code and counts only: the row and the error message can carry request content and paths.
-  console.error(`[usage-ledger] a usage row could not be appended (${code}); ${state.count} append(s) failed since start${state.unlogged > 0 ? `, ${state.unlogged} not logged individually` : ""}`);
-  state.loggedAt = now;
-  state.unlogged = 0;
-}
-
-export function usageLedgerAppendFailureStats(): { count: number; lastAt?: string; lastCode?: string } {
-  const { count, lastAt, lastCode } = usageAppendFailures;
-  return { count, ...(lastAt !== undefined ? { lastAt: new Date(lastAt).toISOString() } : {}), ...(lastCode ? { lastCode } : {}) };
-}
-
-export function resetUsageLedgerAppendFailuresForTests(): void {
-  usageAppendFailures = { count: 0, unlogged: 0 };
-}
+export { resetUsageLedgerAppendFailuresForTests, usageLedgerAppendFailureStats } from "./ledger-append-accounting";
 
 export type UsageLogRevision = {
   path: string;
@@ -1529,7 +1508,7 @@ export function currentUsageLogRevision(): UsageLogRevision | null {
   }
 }
 
-async function parseUsageTextCooperatively(text: string, signal: AbortSignal): Promise<{
+async function parseUsageTextCooperatively(bytes: Buffer, signal: AbortSignal): Promise<{
   entries: PersistedUsageEntry[];
   entriesDropped: number;
   entryLengths: number[];
@@ -1538,12 +1517,9 @@ async function parseUsageTextCooperatively(text: string, signal: AbortSignal): P
   /** Bytes of rows removed by the entry cap, which move into the skipped prefix. */
   cappedPrefixBytes: number;
 }> {
-  // Split on "\n" only, so a CRLF line keeps its "\r" and its byte length stays exact.
-  // Splitting on /\r?\n/ consumes two bytes but leaves no way to tell that it did, which
-  // made the recorded lengths short by one byte per line on a CRLF ledger and failed the
-  // accounting self-check. JSON.parse tolerates the trailing "\r".
-  const lines = text.split("\n");
-  usageReadCacheStats.parsedLines += lines.filter(line => line.trim()).length;
+  // A row exists only once its LF is on disk, so the split happens on bytes before any decoding:
+  // a write cut inside a multi-byte character or just before its LF is never parsed. Splitting
+  // on "\n" only keeps a CRLF line's "\r", so recorded lengths stay exact (JSON.parse tolerates it).
   const entries: PersistedUsageEntry[] = [];
   const projectDiagnostics = upstreamDiagnosticLogProjection();
   // Byte length of each accepted row including its newline, so a later read can trim
@@ -1557,32 +1533,34 @@ async function parseUsageTextCooperatively(text: string, signal: AbortSignal): P
   // summing those lengths -- would consume extra rows to reach the window start,
   // silently hiding history and desynchronizing truncatedPrefixBytes.
   let pendingSkippedBytes = 0;
-  for (let offset = 0; offset < lines.length; offset += batchSize) {
-    if (signal.aborted) throw signal.reason;
-    const batch = lines.slice(offset, offset + batchSize);
-    for (let index = 0; index < batch.length; index++) {
-      const line = batch[index]!;
-      // The split leaves a trailing "" after the final newline; it occupies no bytes.
-      const isLastLine = offset + index === lines.length - 1;
-      const lineBytes = Buffer.byteLength(line, "utf-8") + (isLastLine && line === "" ? 0 : 1);
-      const parsed = parseUsageLines([line], projectDiagnostics);
-      if (parsed.length === 0) {
-        pendingSkippedBytes += lineBytes;
-        continue;
-      }
+  let position = 0;
+  if (signal.aborted) throw signal.reason;
+  for (let lineNumber = 1; ; lineNumber++) {
+    const newline = bytes.indexOf(0x0a, position);
+    if (newline < 0) break;
+    const line = bytes.toString("utf-8", position, newline);
+    const lineBytes = newline + 1 - position;
+    position = newline + 1;
+    if (line.trim()) usageReadCacheStats.parsedLines += 1;
+    const parsed = parseUsageLines([line], projectDiagnostics);
+    if (parsed.length === 0) {
+      pendingSkippedBytes += lineBytes;
+    } else {
       entries.push(parsed[0]!);
       entryLengths.push(lineBytes + pendingSkippedBytes);
       pendingSkippedBytes = 0;
     }
-    if (offset + batchSize < lines.length) {
+    if (lineNumber % batchSize === 0) {
       // JSON parsing dominates large-log startup. Yield between bounded batches so
       // Bun can continue serving health and settings requests on the same thread.
       await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (signal.aborted) throw signal.reason;
     }
   }
   // Skipped bytes AFTER the last accepted row belong to no entry length, so report them
   // separately; the trim arithmetic adds them back to keep lengths summing to the span.
-  const trailingSkippedBytes = pendingSkippedBytes;
+  // The suffix after the last LF is an unfinished write and is charged here unparsed.
+  const trailingSkippedBytes = pendingSkippedBytes + (bytes.length - position);
   if (entries.length <= MANAGEMENT_USAGE_MAX_ENTRIES) {
     return { entries, entriesDropped: 0, entryLengths, trailingSkippedBytes, cappedPrefixBytes: 0 };
   }
@@ -1636,7 +1614,7 @@ async function readUsageEntriesFullCooperatively(
         }
       }
     }
-    const parsed = await parseUsageTextCooperatively(bytes.toString("utf-8"), signal);
+    const parsed = await parseUsageTextCooperatively(bytes, signal);
     usageReadCacheStats.fullReads += 1;
     // Rows removed by the entry cap start the retained rows later in the file. That is
     // NOT byte-window truncation, so it must not move truncatedPrefixBytes -- the two
@@ -1725,7 +1703,7 @@ async function readUsageEntriesIncrementally(
         chunks.push(chunk);
         position += length;
       }
-      const appended = await parseUsageTextCooperatively(Buffer.concat(chunks).toString("utf-8"), signal);
+      const appended = await parseUsageTextCooperatively(Buffer.concat(chunks), signal);
       appendedEntries = appended.entries;
       appendedLengths = appended.entryLengths;
       appendedDropped = appended.entriesDropped;
@@ -1914,19 +1892,17 @@ export function normalizePersistedUsageRow(value: unknown, projectDiagnostics = 
 export function readUsageEntries(): PersistedUsageEntry[] {
   const path = usageLogPath();
   if (!existsSync(path)) return [];
-  const lines = readFileSync(path, "utf-8").split(/\r?\n/);
-  const entries: PersistedUsageEntry[] = [];
-  const projectDiagnostics = upstreamDiagnosticLogProjection();
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = normalizePersistedUsageRow(JSON.parse(line), projectDiagnostics);
-      if (parsed) entries.push(parsed);
-    } catch {
-      /* keep reading after a partially written or hand-edited line */
-    }
-  }
-  return entries;
+  return parseUsageLines(completeUsageLines(readFileSync(path)));
+}
+
+/**
+ * The LF-terminated rows of a byte range. Everything after the last LF is an unfinished or torn
+ * write and is dropped even when it parses, because a row exists only once its LF is on disk.
+ */
+function completeUsageLines(bytes: Buffer): string[] {
+  const lines = bytes.toString("utf-8", 0, bytes.lastIndexOf(0x0a) + 1).split("\n");
+  lines.pop();
+  return lines;
 }
 
 function parseUsageLines(lines: string[], projectDiagnostics = upstreamDiagnosticLogProjection()): PersistedUsageEntry[] {
@@ -1963,18 +1939,18 @@ export function readRecentUsageEntries(limit: number, configDir?: string): Persi
     while (true) {
       const start = Math.max(0, size - windowBytes);
       const buf = Buffer.alloc(size - start);
-      readSync(fd, buf, 0, buf.length, start);
-      let text = buf.toString("utf-8");
+      // Decode only what the read returned; a file that shrank mid-read leaves the tail zeroed.
+      let bytes = buf.subarray(0, readSync(fd, buf, 0, buf.length, start));
       if (start > 0) {
-        const nl = text.indexOf("\n");
+        const nl = bytes.indexOf(0x0a);
         if (nl < 0) {
-          if (start === 0 || windowBytes >= maxWindowBytes) break;
+          if (windowBytes >= maxWindowBytes) break;
           windowBytes = Math.min(maxWindowBytes, windowBytes * 4);
           continue;
         }
-        text = text.slice(nl + 1);
+        bytes = bytes.subarray(nl + 1);
       }
-      const lines = text.split(/\r?\n/).filter(line => line.trim());
+      const lines = completeUsageLines(bytes);
       // Parse ALL lines first, then take the last N valid entries. This way corrupt
       // or partial lines are filtered out during parsing and we always return the
       // most recent N valid rows (not N physical lines minus corrupt ones).

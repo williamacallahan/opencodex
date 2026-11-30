@@ -817,7 +817,7 @@ describe("usage log", () => {
         usage: { inputTokens: 1, outputTokens: 2 },
         totalTokens: 3,
       }),
-    ].join("\n"));
+    ].join("\n") + "\n");
     const entries = readUsageEntries();
     expect(entries).toHaveLength(2);
     expect(entries[0]).not.toHaveProperty("attempts");
@@ -947,7 +947,7 @@ describe("usage log", () => {
       JSON.stringify({ requestId: "object-provider", provider: {}, timestamp: 2 }),
       JSON.stringify({ requestId: "array-provider", provider: [], timestamp: 2 }),
       persistedLine("b"),
-    ].join("\n"));
+    ].join("\n") + "\n");
 
     expect(readUsageEntries().map(entry => entry.requestId)).toEqual(["a", "b"]);
     expect((await readUsageEntriesForManagement()).map(entry => entry.requestId)).toEqual(["a", "b"]);

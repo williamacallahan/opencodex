@@ -1,6 +1,6 @@
 /** Cross-process ownership for the process-wide spend journal (#5123). */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
   SpendLedgerOwnerError,
   spendLedgerRestartEnvironment,
   spendLedgerOwnerSnapshot,
+  setSpendLedgerOwnerAfterLockForTest,
   type SpendLedgerOwnerLease,
 } from "../../src/lib/spend-ledger-owner";
 import {
@@ -606,5 +607,31 @@ describe("backing file identity", () => {
     try { sharedSpendLedger(); } catch (error) { failure = error; }
     expect(failure).toBeInstanceOf(SpendLedgerOwnerError);
     expect((failure as SpendLedgerOwnerError).code).toBe("SPEND_LEDGER_OWNER_NOT_HELD");
+  });
+
+  test("a directory that disappears or is replaced while ownership is taken fails typed and leaks no lock", () => {
+    const moved = `${home}.moved`;
+    mkdirSync(home, { recursive: true });
+    for (const replace of [false, true]) {
+      setSpendLedgerOwnerAfterLockForTest(() => {
+        renameSync(home, moved);
+        if (replace) {
+          // A look-alike lock file, so only the identity comparison can tell the directories apart.
+          mkdirSync(home, { mode: 0o700 });
+          writeFileSync(join(home, SPEND_LEDGER_OWNER_FILENAME), "");
+        }
+      });
+      try {
+        expect(() => acquireSpendLedgerOwner(home)).toThrow(expect.objectContaining({ code: "SPEND_LEDGER_OWNER_UNAVAILABLE" }));
+      } finally {
+        setSpendLedgerOwnerAfterLockForTest(undefined);
+      }
+      if (replace) rmSync(home, { recursive: true });
+      renameSync(moved, home);
+      // A lock leaked by the failed attempt would make this one report the home as busy.
+      const lease = acquireSpendLedgerOwner(home);
+      expect(spendLedgerOwnerSnapshot().ownership).toBe("held");
+      lease.release();
+    }
   });
 });
