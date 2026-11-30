@@ -38,6 +38,8 @@ export type ExemptionReason =
   | "capability-principal"
   /** A test seam, not an operator capability. */
   | "test-seam"
+  /** Posted by a scheduled program that relays measurements; there is no operator action to drive. */
+  | "machine-feed"
   /** The CLI reaches the same data through a local transport instead of HTTP. */
   | "local-transport"
   /** Machine scrape target whose HTTP exposition is the operator contract. */
@@ -365,6 +367,7 @@ export const MANAGEMENT_ROUTES: readonly ManagementRoute[] = [
   { method: "POST", path: "/api/keys/rotate/commit", module: "server/management/oauth-account-routes", mutates: true },
   { method: "POST", path: "/api/oauth/accounts/clear-cooldown", module: "server/management/oauth-account-routes", mutates: true },
   { method: "POST", path: "/api/oauth/accounts/import", module: "server/management/oauth-account-routes", mutates: true },
+  { method: "POST", path: "/api/oauth/accounts/quota-observations", module: "server/management/oauth-account-routes", mutates: true, exempt: { reason: "machine-feed", why: "A scheduled reader relays the shared-window usage it measured for pool accounts no request of this process reaches (providers/quota/anthropic-quota-observation.ts); an operator has no reading to type." } },
   { method: "POST", path: "/api/oauth/login", module: "server/management/oauth-account-routes", mutates: true },
   { method: "POST", path: "/api/oauth/login/cancel", module: "server/management/oauth-account-routes", mutates: true },
   { method: "POST", path: "/api/oauth/login/code", module: "server/management/oauth-account-routes", mutates: true },

@@ -1043,6 +1043,16 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     const cleared = anthropicRoutingFor(provider).clearAnthropicAccountCooldown(accountId);
     return jsonResponse({ ok: true, cleared });
   }
+  if (url.pathname === "/api/oauth/accounts/quota-observations" && req.method === "POST") {
+    const body = await readManagementJsonBodyOr(req, {}) as { provider?: unknown; observations?: unknown };
+    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
+    if (!isAnthropicOAuthInstance(provider)) return jsonResponse({ error: "quota-observations is only supported for anthropic" }, 400);
+    if (provider === "anthropic2" && !configuredAnthropicInstance(config, provider)) return jsonResponse({ error: "Anthropic pool instance is not configured" }, 409);
+    if (!Array.isArray(body.observations)) return jsonResponse({ error: "missing observations" }, 400);
+    const { recordAnthropicQuotaObservations } = await import("../../providers/quota/anthropic-quota-observation");
+    // Statuses only: an entry's email is never echoed.
+    return jsonResponse({ results: recordAnthropicQuotaObservations(provider, body.observations).map((status, index) => ({ index, status })) });
+  }
 
   if (url.pathname === "/api/oauth/accounts/import" && req.method === "POST") {
     const controller = new AbortController();

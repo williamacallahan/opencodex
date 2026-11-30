@@ -848,6 +848,7 @@ Labels are read on login/import or refresh, never inferred from quota percentage
 | `GET, PUT, PATCH /api/pool/settings` | Read or update pool policy for any kind (codex, anthropic, generic); answers with the same keys for all three and declares in `supported` which the kind honours | 400 unknown provider, a field the kind does not support, or an invalid value |
 | `GET, PUT, PATCH /api/oauth/accounts/pool` | Legacy per-pool policy for Anthropic and generic OAuth providers; superseded by `/api/pool/settings` and kept for existing clients | 400 codex or api-key provider, or invalid policy |
 | `POST /api/oauth/accounts/clear-cooldown` | Clear one OAuth account's runtime cooldown | 400 invalid provider/account |
+| `POST /api/oauth/accounts/quota-observations` | Record five-hour and weekly usage that another reader measured for Anthropic pool accounts (`{provider, observations: [{email, observedAt, weeklyPercent, weeklyResetAt, fiveHourPercent, fiveHourResetAt}]}`, times in epoch milliseconds); answers one `recorded`, `stale`, `unknown_account` or `invalid` status per entry | 400 non-Anthropic provider or missing `observations`; 409 unconfigured pool |
 | `PUT /api/oauth/accounts/alias` | Set or clear an OAuth account alias | 400 invalid provider/account/alias |
 | `GET, POST, DELETE /api/providers/keys` | List masked provider keys, add/activate one, or remove one | 400 invalid input; 404 provider/key missing |
 | `PUT /api/providers/keys/active` | Select a provider's active key | 400 invalid input; 404 provider/key missing |
