@@ -16,7 +16,7 @@ import {
   ArchiveTrimError, type CutoverReady, type LiveIdentity, type PendingTrim, type PublishedCutover, type SealedPrefix,
 } from "./archive-catalog-trim";
 import type { LeaseAuthority } from "./archive-lease";
-import { USAGE_LEDGER_TRIM_ATTEMPT_MS } from "./retention-contract";
+import { USAGE_LEDGER_TRIM_ATTEMPT_MS, usageLedgerTrimPreparationHeadroom } from "./retention-contract";
 import { USAGE_LEDGER_MAX_LINE_BYTES } from "./ledger-scanner";
 import {
   LF, OwnedFd, RowTimeBounds, copyRange, firstBoundaryAtOrAfter, hashRange, lastBoundaryBefore, newCopyTarget, openExclusive,
@@ -155,13 +155,14 @@ function capture(input: TrimInput, deadline: number): Captured | { readonly byte
     if (!stat.isFile() || stat.nlink !== 1n || !named || named.ino !== stat.ino || !onHomeMount(binding, stat)) return new Deferred("source-unsuitable");
     if (size <= input.maxBytes) return { bytes: size };
     const target = successorLimit(input.maxBytes);
-    if (target <= FENCED_DELTA_LIMIT_BYTES) return new Deferred("ceiling-too-small");
+    const room = FENCED_DELTA_LIMIT_BYTES + usageLedgerTrimPreparationHeadroom(input.maxBytes);
+    if (target <= room) return new Deferred("ceiling-too-small");
     const check = (): void => {
       if (!input.lease.held()) throw new Deferred("lease-lost");
       if (Date.now() > deadline) throw new Deferred("attempt-timeout");
     };
     // The first row boundary at or after the byte where the kept suffix would start; a row longer than the scanner reads is not searched past.
-    const cut = firstBoundaryAtOrAfter(file.fd, size - (target - FENCED_DELTA_LIMIT_BYTES) - 1, size, USAGE_LEDGER_MAX_LINE_BYTES + 2, check);
+    const cut = firstBoundaryAtOrAfter(file.fd, size - (target - room) - 1, size, USAGE_LEDGER_MAX_LINE_BYTES + 2, check);
     if (cut === undefined) return new Deferred("no-boundary");
     if (cut <= 0) return new Deferred("empty-prefix");
     if (cut >= size) return new Deferred("empty-suffix");
@@ -188,6 +189,8 @@ interface Attempt {
   sealed: SealedPrefix | undefined;
   /** What `recordOwnedTrimObject` was given for P, read from the descriptor that created it. */
   prefixFile: FileIdentity | undefined;
+  /** The descriptor whose hash was checked, kept open with its revision so the last look can tell a later rewrite. */
+  prefixChecked: { readonly file: OwnedFd; readonly revision: string } | undefined;
   /** Source bytes `[cut, stagedEof)` are in S. */
   stagedEof: number;
 }
@@ -205,6 +208,7 @@ const cleanupOf = (input: TrimInput): CleanupContext => ({
 function release(attempt: Attempt): void {
   attempt.source.file.close();
   attempt.successor?.file.close();
+  attempt.prefixChecked?.file.close();
 }
 
 function conclude(attempt: Attempt, reason: TrimDeferReason, outcome: AbortOutcome): TrimDeferral {
@@ -273,8 +277,13 @@ async function verifyStaged(attempt: Attempt): Promise<void> {
     // The descriptor must be the recorded object itself, alone: a second link means something else can still change it.
     if (!stat.isFile() || stat.nlink !== 1n || identityOf(stat).ino !== prefixFile.ino || identityOf(stat).birthNs !== prefixFile.birthNs || Number(stat.size) !== sealed.bytes
       || await hashRange(prefix.fd, 0, sealed.bytes, check) !== sealed.sha256) throw new Deferred("verification-failed");
-  } finally {
+    // Taken after the hash, from the same descriptor: a write between the two would be hashed unseen and published under this hash.
+    const hashed = fstatSync(prefix.fd, { bigint: true });
+    if (revisionOf(hashed) !== revisionOf(stat)) throw new Deferred("verification-failed");
+    attempt.prefixChecked = { file: prefix, revision: revisionOf(hashed) };
+  } catch (error) {
     prefix.close();
+    throw error;
   }
   const stagedLength = attempt.stagedEof - source.cut;
   const [fromSource, fromSuccessor] = [
@@ -347,7 +356,7 @@ export async function prepareTrim(input: TrimInput): Promise<PrepareOutcome> {
   }
   const attempt: Attempt = {
     input, operation, source: captured, deadline,
-    successor: undefined, sealed: undefined, prefixFile: undefined, stagedEof: captured.size,
+    successor: undefined, sealed: undefined, prefixFile: undefined, prefixChecked: undefined, stagedEof: captured.size,
   };
   try {
     input.checkpoint?.("preparing");
@@ -461,6 +470,8 @@ function finalizeTrim(attempt: Attempt, detachedFd: number | undefined): Finaliz
       || revisionOf(successorAgain) !== revisionOf(successorStat) || Number(successorAgain.size) !== recorded.successor.bytes) {
       throw new Deferred("source-changed");
     }
+    const checked = attempt.prefixChecked;
+    if (!checked || revisionOf(fstatSync(checked.file.fd, { bigint: true })) !== checked.revision) throw new Deferred("verification-failed");
     if (!prefix || !prefix.isFile() || prefix.nlink !== 1n || identityOf(prefix).ino !== attempt.prefixFile.ino
       || identityOf(prefix).birthNs !== attempt.prefixFile.birthNs || Number(prefix.size) !== attempt.sealed.bytes) {
       throw new Deferred("verification-failed");

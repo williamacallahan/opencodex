@@ -48,6 +48,7 @@
   "usage-archive-catalog-trim.test.ts": "usage",
   "usage-archive-attribution.test.ts": "usage",
   "usage-ledger-trim-engine.test.ts": "usage",
+  "usage-ledger-trim-engine-growth.test.ts": "usage",
   "usage-ledger-trim-run.test.ts": "usage",
   "usage-ledger-trim-crash.test.ts": "usage",
   "usage-ledger-retention-load.test.ts": "usage",
