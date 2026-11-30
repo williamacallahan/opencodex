@@ -364,6 +364,51 @@ function normalizeUtilizationFraction(value: string | null): number | undefined 
   return Math.round(numeric * 10_000) / 100;
 }
 
+/** Merge one reading into the account's row, keeping every window the reading does not name. */
+function mergeAnthropicObservedQuota(instance: AnthropicInstanceId, accountId: string, key: string, observed: ProviderQuota) {
+  // Hydrate before writing, for the same reason `recordPassiveAccountQuota` does: this write
+  // arrives unprompted, and `persistAccountQuotaCache` serializes the whole map. Landing before
+  // any reader has hydrated would persist this single row and erase every other provider's saved row.
+  hydrateAccountQuotaCache();
+  const candidate = accountQuotaCache.get(key);
+  const credential = getAccountCredential(instance, accountId);
+  const generation = credential && credentialGeneration(credential);
+  const previous = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
+  const nextQuota = normalizeAnthropicQuota({
+    ...normalizeAnthropicQuota(previous?.quota, observed.updatedAt), ...observed,
+    ...(observed.customWindows ? { customWindows: mergeAnthropicFamilyWindows(previous?.quota?.customWindows, observed.customWindows) } : {}),
+  }, observed.updatedAt);
+  accountQuotaCache.set(key, {
+    ...previous,
+    ...(generation ? { anthropicCredentialGeneration: generation, isCurrent: undefined } : {}),
+    // An observation does not prove that the last usage probe succeeded.
+    ts: previous?.ts ?? 0,
+    quota: nextQuota,
+  });
+  return { previous, nextQuota, generation };
+}
+
+/**
+ * Record shared-window usage another reader measured for this account at `observed.updatedAt`.
+ * No request of this process reaches an account that routing holds as spent, so its reading
+ * stays as it was until the window resets; a reading relayed from outside is the only newer
+ * evidence. The newest reading wins: one no newer than the stored reading is ignored.
+ */
+export function recordAnthropicAccountQuotaObservation(
+  instance: AnthropicInstanceId,
+  accountId: string,
+  observed: ProviderQuota,
+  writerGeneration: number,
+): boolean {
+  const key = accountCacheKey(instance, accountId);
+  if (!mayCommitAccountQuotaKey(key, writerGeneration)) return false;
+  const stored = getCachedProviderAccountQuota(instance, accountId);
+  if (stored && stored.updatedAt >= observed.updatedAt) return false;
+  mergeAnthropicObservedQuota(instance, accountId, key, observed);
+  persistAccountQuotaCache();
+  return true;
+}
+
 /**
  * Merge serving-account observations without advancing the usage probe's clock or
  * erasing model-specific windows. The caller owns credential attribution; this guard
@@ -385,27 +430,8 @@ export function recordAnthropicAccountQuotaFromHeadersForInstance(
   if (status !== undefined && status >= 200 && status < 300) clearAnthropicRequestedFamilyQuota(accountId, model);
   const observed = parseAnthropicRateLimitHeaders(headers, status);
   if (!observed) return;
-  // Hydrate before writing, for the same reason `recordPassiveAccountQuota` does: this write
-  // arrives unprompted from the request path, and `persistAccountQuotaCache` serializes the
-  // whole map. Landing before any reader has hydrated would persist this single row and erase
-  // every other provider's saved row.
-  hydrateAccountQuotaCache();
-  const candidate = accountQuotaCache.get(key);
-  const credential = getAccountCredential(instance, accountId);
-  const generation = credential && credentialGeneration(credential);
-  const previous = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
   if (observed.customWindows) observeAnthropicFamilyQuota(accountId, observed.customWindows, observed.updatedAt);
-  const nextQuota = normalizeAnthropicQuota({
-    ...normalizeAnthropicQuota(previous?.quota, observed.updatedAt), ...observed,
-    ...(observed.customWindows ? { customWindows: mergeAnthropicFamilyWindows(previous?.quota?.customWindows, observed.customWindows) } : {}),
-  }, observed.updatedAt);
-  accountQuotaCache.set(key, {
-    ...previous,
-    ...(generation ? { anthropicCredentialGeneration: generation, isCurrent: undefined } : {}),
-    // Headers do not prove that the last usage probe succeeded.
-    ts: previous?.ts ?? 0,
-    quota: nextQuota,
-  });
+  const { previous, nextQuota, generation } = mergeAnthropicObservedQuota(instance, accountId, key, observed);
   // Advisory evidence is published for the primary pool only; Pool 2 stays unknown to decisions.
   if (instance === "anthropic" && generation && generation === decisionCredentialGeneration && decisionQuotaSinkActive()) {
     bindRawDecisionWindows(observed, rawAnthropicHeaderWindows(headers, observed.updatedAt));
