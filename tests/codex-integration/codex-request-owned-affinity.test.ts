@@ -432,7 +432,7 @@ test("cooldown arriving after pool selection labels caller-main as a detour", as
   }
 });
 
-test("manual selection clears affinity but retains carried-state issuers until a full reset", async () => {
+test("manual selection keeps affinity and carried-state issuers until a full reset", async () => {
   const { resolveCodexAuthContext } = await import("../../src/codex/auth-context");
   const { rememberConversationStateIssuer, peekConversationStateIssuer, getThreadAffinity } = await import("../../src/codex/routing/thread-affinity");
   const { resetCodexRoutingForManualSelection, resetCodexRoutingForClearedSelection } = await import("../../src/codex/routing/active-account");
@@ -448,7 +448,7 @@ test("manual selection clears affinity but retains carried-state issuers until a
     rememberConversationStateIssuer("raw-key", "pool-b");
     expect(getThreadAffinity(key)).toBeDefined();
     resetCodexRoutingForManualSelection("__main__");
-    expect(getThreadAffinity(key)).toBeUndefined();
+    expect(getThreadAffinity(key)).toBeDefined();
     expect(peekConversationStateIssuer(key)).toBe("pool-a");
     expect(peekConversationStateIssuer("raw-key")).toBe("pool-b");
     clearThreadAccountMap();

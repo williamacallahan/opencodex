@@ -719,7 +719,7 @@ function pending(s: Scope, row: string, issuer: boolean): boolean {
       (issuer
         ? op.kind === "clearIssuers" ||
           (op.kind === "issuerDelete" && op.key === row)
-        : op.kind === "clearThreads" || (op.kind === "deleteKey" && op.key === row)),
+        : op.kind === "deleteKey" && op.key === row),
   );
 }
 function consulted(s: Scope, key: string): boolean {
@@ -1002,15 +1002,6 @@ export function recordAllCleared(): void {
       sql: "DELETE FROM threads; DELETE FROM issuers",
       args: [],
     });
-  }
-}
-/** A manual account switch clears pins but keeps the issuers of carried state. */
-export function recordThreadsCleared(): void {
-  const s = writableScope(true);
-  if (s) {
-    s.threadKeys.clear();
-    s.persistedThreads.clear();
-    enqueue(s, { kind: "clearThreads", sql: "DELETE FROM threads", args: [] });
   }
 }
 /** Test seam: feed the anchor observer directly, as a future derivation path might. */

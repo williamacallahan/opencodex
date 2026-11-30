@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { readCodexAccountRecord, saveCodexAccountCredential } from "../../src/codex/account-store";
 import { codexPoolAffinityKey } from "../../src/codex/auth-context";
 import { isRequestOwnedAffinityKey, requestOwnedAffinityKey } from "../../src/codex/request-owned-affinity";
+import { resetCodexRoutingForManualSelection } from "../../src/codex/routing/active-account";
 import { bindThreadAffinity, clearThreadAccountMap, getThreadAffinity, peekConversationStateIssuer, rememberConversationStateIssuer } from "../../src/codex/routing/thread-affinity";
 import { adoptStoredIssuer, adoptStoredThreadRows, flushCodexAffinityStoreForTests, noteCodexAffinityAnchorForTests, resetCodexAffinityStoreForTests } from "../../src/codex/routing/thread-affinity-store";
 import { acquireSpendLedgerOwner, type SpendLedgerOwnerLease } from "../../src/lib/spend-ledger-owner";
@@ -67,7 +68,7 @@ test("request-owned bindings and issuers are never saved or restored, even with 
   expect(adoptStoredIssuer(requestOwnedKey, Date.now())).toBeUndefined();
 });
 
-test("a manual switch keeps saved issuers while clearing saved pins", () => {
+test("a manual switch keeps saved pins and saved issuers", () => {
   lease = acquireSpendLedgerOwner();
   saveCodexAccountCredential("account-a", { accessToken: "access", refreshToken: "refresh", expiresAt: Date.now() + 60_000, chatgptAccountId: "chat-account" });
   const record = readCodexAccountRecord("account-a")!;
@@ -76,11 +77,11 @@ test("a manual switch keeps saved issuers while clearing saved pins", () => {
   bindThreadAffinity(conversationKey, "account-a", now);
   rememberConversationStateIssuer(conversationKey, "account-a", now, { generation: record.generation, chatgptAccountId: "chat-account" });
   flushCodexAffinityStoreForTests();
-  clearThreadAccountMap({ preserveConversationStateIssuers: true });
+  resetCodexRoutingForManualSelection("account-b");
   flushCodexAffinityStoreForTests();
-  expect(rows()).toEqual({ threads: 0, issuers: 1 });
+  expect(rows()).toEqual({ threads: 1, issuers: 1 });
   lease.release(); lease = acquireSpendLedgerOwner();
   const restored = codexPoolAffinityKey(headers())!;
-  expect(getThreadAffinity(restored)).toBeUndefined();
+  expect(getThreadAffinity(restored)?.accountId).toBe("account-a");
   expect(peekConversationStateIssuer(restored)).toBe("account-a");
 });

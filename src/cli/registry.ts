@@ -374,7 +374,7 @@ export const CLI_COMMANDS: CliCommandEntry[] = [
       "reset-credits <id|main> [--consume --yes]  Inspect or consume Codex reset credits.",
       "grok-reset-coupons [<id>] [--consume --yes] Inspect or redeem Grok reset coupons.",
       "main <subcommand>     Manage the physical native Codex login separately from Pool routing.",
-      "Switching the active account takes effect immediately; running threads move on their next request, and in-flight requests keep the account they captured.",
+      "Switching the active account takes effect from the next unbound request; running threads keep their account until it cannot serve.",
       "A selection-order change applies from the next unbound request and never moves a bound thread.",
     ],
   },

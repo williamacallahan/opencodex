@@ -947,19 +947,16 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     expect(result.stdout).toContain("needs-reauth");
   });
 
-  test("WP2 regression: use openai main prints takes-effect-immediately and auto-switch override notes", async () => {
+  test("WP2 regression: use openai main prints when the switch takes effect and auto-switch override notes", async () => {
     const result = await run(["use", "openai", "main"]);
 
     expect(result.code).toBe(0);
-    // A manual switch clears thread affinity outright (resetCodexRoutingForManualSelection
-    // calls clearThreadAccountMap as its first statement), so running threads do NOT keep
-    // their account -- they rebind on their next request, and the route reports
-    // appliesImmediately: true. Only requests already in flight keep what they captured.
-    // Do not reword back toward "new sessions" or "running threads keep their account":
-    // this test previously asserted that clause, which is what kept it alive.
-    expect(result.stderr).toContain("Takes effect immediately");
-    expect(result.stderr).toContain("in-flight requests keep the account they captured");
-    expect(result.stderr).not.toContain("running threads keep their current account");
+    // A manual switch keeps thread affinity (resetCodexRoutingForManualSelection clears no
+    // binding), so a running thread stays on its account until that account cannot serve it,
+    // and only unbound requests take the selected account.
+    expect(result.stderr).toContain("Takes effect from the next unbound request");
+    expect(result.stderr).toContain("running threads keep their account until it cannot serve");
+    expect(result.stderr).not.toContain("running threads move on their next request");
     expect(result.stderr).toContain("auto-switch (threshold 80%) may override this pin");
   });
 

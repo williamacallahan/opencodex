@@ -317,7 +317,7 @@ describe("Codex active selection transaction", () => {
         expect(await response.json()).toMatchObject({ activeCodexAccountId: MAIN,
           warning: "config_bookkeeping_failed", appliesImmediately: true });
         await expectSelection(live, MAIN);
-        expect(getThreadAffinity("existing-selection-thread")).toBeUndefined();
+        expect(getThreadAffinity("existing-selection-thread")?.accountId).toBe(ACCOUNT_A);
         expect(getEffectiveActiveCodexAccountId(live)).toBe(MAIN);
         await expectUpstreamIdentity(live, MAIN);
       }
@@ -330,7 +330,7 @@ describe("Codex active selection transaction", () => {
     const before = readFileSync(getConfigPath(), "utf8");
     expect((await select(live, accountId)).status).toBe(200);
     expect(readFileSync(getConfigPath(), "utf8")).toBe(before);
-    expect(getThreadAffinity("existing-selection-thread")).toBeUndefined();
+    expect(getThreadAffinity("existing-selection-thread")?.accountId).toBe(ACCOUNT_B);
     await expectSelection(live, accountId);
     await expectUpstreamIdentity(live, accountId);
   });

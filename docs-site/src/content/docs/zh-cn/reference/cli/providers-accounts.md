@@ -141,7 +141,7 @@ grok-reset-coupons [<id>] [--consume --yes] [--token-id <token-id>] [--operation
 import <provider> --format <format> (--file <path>|--stdin)  Import credentials from a named external format.
 import-orca --source <dir> --registry <file> [--apply]  Preview or apply imports from Orca-managed Codex homes.
 main <doctor|list|register|add|reauth|switch|recover>  Manage the Codex App login the pool calls 'main'.
-Codex pool selection applies to the next request after clearing existing affinity; in-flight requests keep their captured account.
+Codex pool selection applies to the next unbound request; running threads keep their account until it cannot serve.
 ```
 
 除 `import-orca` 外，子命令都要求代理正在运行，CLI 会自动解析其记录的运行时端口；`import-orca` 的预览完全在本地进行，而 `import-orca --apply` 要求代理已停止。成功操作的
