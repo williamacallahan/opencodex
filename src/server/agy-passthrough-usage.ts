@@ -25,7 +25,16 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
   const mediaType = contentType?.split(";")[0]?.trim().toLowerCase();
   const sse = mediaType === "text/event-stream";
   // Nothing else carries usage, so such a body is not copied or inflated at all.
-  if (!sse && mediaType !== "application/json") return undefined;
+  if (!sse && mediaType !== "application/json") {
+    logCtx.agyUsageObservation = "unsupported_media_type";
+    return undefined;
+  }
+  const coding = encoding?.trim().toLowerCase();
+  const format = coding === "gzip" || coding === "x-gzip" ? "gzip" : coding === "deflate" ? "deflate" : undefined;
+  if (coding && coding !== "identity" && !format) {
+    logCtx.agyUsageObservation = "unsupported_encoding";
+    return undefined;
+  }
   const maxJsonBytes = 512 * 1024;
   let remainingJsonBytes = maxJsonBytes;
   const observer = createPassthroughPayloadObserver(contentType, null, maxJsonBytes, payload => {
@@ -45,8 +54,6 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       latest = usageFromGemini({ cachedContentTokenCount: 0, ...raw } as Record<string, number>);
     }
   });
-  const coding = encoding?.trim().toLowerCase();
-  const format = coding === "gzip" || coding === "x-gzip" ? "gzip" : coding === "deflate" ? "deflate" : undefined;
   // Fixed-size output blocks, so a highly compressible body cannot expand into one large buffer.
   const decoder = format === "gzip" ? createGunzip({ chunkSize: 16_384 })
     : format === "deflate" ? createInflate({ chunkSize: 16_384 }) : undefined;
@@ -79,7 +86,6 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
   decoder?.once("end", () => drained?.resolve());
   decoder?.once("error", abandon);
   decoder?.once("close", () => { if (!decoder.readableEnded) abandon(); });
-  if (coding && coding !== "identity" && !format) failed = true;
   return {
     /** Never throws: it runs inside the relay's pump, where a throw would read as a transport failure. */
     observe(chunk: Uint8Array) {
@@ -94,15 +100,19 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       } catch { abandon(); }
     },
     async finish(complete: boolean) {
-      if (!complete || failed) { abandon(); return; }
-      if (decoder && drained) {
+      if (!complete) { abandon(); return; }
+      if (!failed && decoder && drained) {
         const timer = setTimeout(abandon, DRAIN_GRACE_MS);
         try { decoder.end(); await drained.promise; }
         catch { abandon(); }
         finally { clearTimeout(timer); }
       }
-      if (failed) return;
+      if (failed) {
+        logCtx.agyUsageObservation = "observation_incomplete";
+        return;
+      }
       observer.finish();
+      if (!latest) logCtx.agyUsageObservation = "no_usage_observed";
       // The lane logs the RPC method as its model, so only a response that names one gets a cache history.
       if (servingModel) logCtx.cacheHistoryModel = servingModel;
       if (latest) {

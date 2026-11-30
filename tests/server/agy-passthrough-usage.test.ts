@@ -123,10 +123,23 @@ describe("agy generation usage", () => {
     expect(judged.line).toContain("served_model=gemini-3.8-flash");
   });
 
-  test("keeps usage absent when there is no usage metadata", async () => {
+  test.each([
+    { status: 200, encoding: undefined, diagnostic: "agy_usage_observation=no_usage_observed" },
+    { status: 200, encoding: "br", diagnostic: "agy_usage_observation=unsupported_encoding" },
+    { status: 400, encoding: undefined, diagnostic: undefined },
+  ])("distinguishes missing usage on an Antigravity response with status $status and encoding $encoding", async ({ status, encoding, diagnostic }) => {
+    const body = event();
+    reply = () => new Response(body, { status, headers: {
+      "content-type": "text/event-stream", ...(encoding ? { "content-encoding": encoding } : {}),
+    } });
     const answer = await send();
+    expect(answer.status).toBe(status);
+    expect(answer.bytes).toEqual(Buffer.from(body));
     expect(answer.row.usage).toBeUndefined();
     expect(answer.line).toContain("telemetry=missing cache_eligible=false prompt_tokens=0 cached_tokens=0");
+    expect(answer.line).toContain(`succeeded=${status === 200} usage_status=unreported`);
+    if (diagnostic) expect(answer.line).toContain(diagnostic);
+    else expect(answer.line).not.toContain("agy_usage_observation=");
   });
 
   test("records usage without a cache counter as a measured zero", async () => {

@@ -379,7 +379,9 @@ Per-account summaries still key on `accountLogLabel` and ignore the tag
 `GET /api/diagnostics/prompt-cache` reports turns that expected reuse and lost at least 100,000 cached tokens in the last 15 minutes. `src/server/prompt-cache-breaks.ts` holds the newest 200 breaks in memory, cleared when the hub restarts. `tests/server/prompt-cache-breaks.test.ts` covers the threshold and retention; `tests/server/link-management-relay.test.ts` covers the authenticated endpoint.
 
 `src/server/prompt-cache-outcome.ts` emits `reuse_schema=1` with a process epoch, expectation,
-reason and coverage alongside the existing usage fields. The line also carries `account`, the
+reason and coverage alongside the usage fields. `succeeded` reports the finalized request outcome;
+`usage_status` reports the usage status of the answering attempt when known. This distinguishes a
+successful request with missing usage from a failed request or a short measured prompt. The line also carries `account`, the
 serving account's digest log label when `ACCOUNT_LOG_LABEL_RE` accepts it (never on a combo parent's
 line, which stands for every leg), and derives `key_hash`
 from the conversation id or else the harness session, so a conversation served by two accounts is

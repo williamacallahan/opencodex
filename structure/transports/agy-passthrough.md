@@ -59,7 +59,10 @@ Successful `streamGenerateContent` and `generateContent` answers expose the last
 to the request log through `src/server/agy-passthrough-usage.ts`, so the request's `prompt_cache.outcome` line
 carries its prompt and cached token counts. Cloud Code Assist's counters are proto3 JSON, which omits
 `cachedContentTokenCount` at its default, so this reader records an absent counter as a measured zero; only
-a usage block it could not read leaves the cache reading unknown. The lane logs the RPC method as its
+a usage block it could not read leaves the cache reading unknown. Successful generation replies without
+usable usage carry `agy_usage_observation` to distinguish unsupported encoding or media type, an
+incomplete observation, and supported responses where no usable usage was observed. The last case
+does not by itself prove that Google omitted usage. The lane logs the RPC method as its
 request-log model, so its prompt-cache history is kept per the `modelVersion` the response names, and the
 cache line reports that model as the served model so the model's own minimum cacheable prompt applies; a
 response that names none is not judged for cache reuse, because two models' turns would otherwise share one

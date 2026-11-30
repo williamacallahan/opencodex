@@ -192,6 +192,7 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
    * key alone can span parallel transcripts.
    */
   cacheHistoryModel?: string | null;
+  agyUsageObservation?: "unsupported_media_type" | "unsupported_encoding" | "observation_incomplete" | "no_usage_observed";
   requestedModel?: string;
   /** User-facing alias selector when routing resolved one; native model remains `model`. */
   requestedAlias?: string;
