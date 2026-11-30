@@ -32,6 +32,8 @@ export interface SpendLedgerOwnerLease {
 
 interface ActiveOwner {
   readonly home: string;
+  /** Device and inode of the directory when the lease was taken. */
+  readonly homeIdentity: { readonly dev: bigint; readonly ino: bigint };
   readonly database: Database;
   references: number;
 }
@@ -101,7 +103,8 @@ function assertPrivateFile(path: string): void {
   }
 }
 
-function prepareOwnerPath(configDir: string): { home: string; path: string } {
+/** `home` is the comparison key (case-folded on Windows); `directory` is the real spelling the lock file lives under. */
+function prepareOwnerPath(configDir: string): { home: string; directory: string; path: string } {
   const requested = resolve(configDir);
   // First statement before mutation: tests must never acquire against the real user home.
   assertNotRealHomeUnderTest(requested);
@@ -123,7 +126,7 @@ function prepareOwnerPath(configDir: string): { home: string; path: string } {
   if (process.platform !== "win32") chmodSync(path, 0o600);
   hardenSecretPath(path, { required: true });
   assertPrivateFile(path);
-  return { home: process.platform === "win32" ? home.toLowerCase() : home, path };
+  return { home: process.platform === "win32" ? home.toLowerCase() : home, directory: home, path };
 }
 
 function isBusy(error: unknown): boolean {
@@ -184,7 +187,7 @@ export function acquireSpendLedgerOwner(configDir = getConfigDir()): SpendLedger
     return leaseFor(activeOwner);
   }
 
-  let prepared: { home: string; path: string };
+  let prepared: { home: string; directory: string; path: string };
   try {
     prepared = prepareOwnerPath(configDir);
   } catch (cause) {
@@ -197,10 +200,22 @@ export function acquireSpendLedgerOwner(configDir = getConfigDir()): SpendLedger
   }
 
   let database: Database | undefined;
+  let homeIdentity: { readonly dev: bigint; readonly ino: bigint };
   try {
     assertPrivateSqliteSidecars(prepared.path);
+    // Observed before the lock so a directory swapped while the lock is taken is detected, not recorded.
+    const homeBefore = lstatSync(prepared.directory, { bigint: true });
+    const lockFileBefore = lstatSync(prepared.path, { bigint: true });
     database = new Database(prepared.path, { create: true });
     database.exec(`PRAGMA locking_mode = NORMAL; PRAGMA busy_timeout = ${busyTimeout}; BEGIN IMMEDIATE`);
+    afterLockTakenForTest?.();
+    const homeAfter = lstatSync(prepared.directory, { bigint: true });
+    const lockFileAfter = lstatSync(prepared.path, { bigint: true });
+    if (!homeBefore.isDirectory() || !homeAfter.isDirectory() || homeBefore.dev !== homeAfter.dev || homeBefore.ino !== homeAfter.ino
+      || !lockFileAfter.isFile() || lockFileBefore.dev !== lockFileAfter.dev || lockFileBefore.ino !== lockFileAfter.ino) {
+      throw new Error("the state directory changed while ownership was taken");
+    }
+    homeIdentity = { dev: homeBefore.dev, ino: homeBefore.ino };
   } catch (cause) {
     try { database?.close(); } catch { /* preserve acquisition failure */ }
     if (isBusy(cause)) {
@@ -216,7 +231,7 @@ export function acquireSpendLedgerOwner(configDir = getConfigDir()): SpendLedger
     );
   }
 
-  activeOwner = { home: prepared.home, database, references: 1 };
+  activeOwner = { home: prepared.home, homeIdentity, database, references: 1 };
   ownerGeneration += 1;
   const owner = activeOwner;
   for (const hook of acquiredHooks) {
@@ -283,9 +298,16 @@ export interface SpendLedgerStorage {
   readonly __spendLedgerStorage: unique symbol;
 }
 
-const mintedStorage = new WeakMap<object, { readonly path: string; readonly generation: number; readonly home: string }>();
+interface MintedStorage {
+  readonly path: string;
+  readonly generation: number;
+  readonly home: string;
+  readonly homeIdentity: { readonly dev: bigint; readonly ino: bigint };
+}
 
-function trustedStorage(storage: SpendLedgerStorage): { readonly path: string; readonly generation: number; readonly home: string } {
+const mintedStorage = new WeakMap<object, MintedStorage>();
+
+function trustedStorage(storage: SpendLedgerStorage): MintedStorage {
   const entry = typeof storage === "object" && storage !== null ? mintedStorage.get(storage) : undefined;
   if (!entry) {
     throw new SpendLedgerOwnerError(
@@ -323,8 +345,13 @@ export function mintSpendLedgerStorage(fileName: string): SpendLedgerStorage {
   // The token is deliberately empty: everything trustworthy about it is held here, under its
   // identity, where a spread cannot reach.
   const token = Object.freeze({}) as unknown as SpendLedgerStorage;
-  mintedStorage.set(token, { path: join(home, fileName), generation, home });
+  mintedStorage.set(token, { path: join(home, fileName), generation, home, homeIdentity: owner.homeIdentity });
   return token;
+}
+
+/** The leased directory as it was when the lease was taken, for a writer to compare at every open. */
+export function spendLedgerStorageHomeIdentity(storage: SpendLedgerStorage): { readonly dev: bigint; readonly ino: bigint } {
+  return trustedStorage(storage).homeIdentity;
 }
 
 /** The file this token stands for, as this module recorded it at mint time. */
@@ -395,6 +422,13 @@ export function bindSpendLedgerOwnerHome(configDir = getConfigDir()): void {
 
 export function spendLedgerOwnerSnapshot(): { readonly ownership: "held" | "unheld" } {
   return { ownership: activeOwner ? "held" : "unheld" };
+}
+
+let afterLockTakenForTest: (() => void) | undefined;
+
+/** Test seam: runs once the lock transaction is held, to change the directory under acquisition. */
+export function setSpendLedgerOwnerAfterLockForTest(hook: (() => void) | undefined): void {
+  afterLockTakenForTest = hook;
 }
 
 /** Test seam paired with discarding the process-wide ledger singleton. */

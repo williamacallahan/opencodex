@@ -1572,6 +1572,8 @@
     "usage-failure-projection.test.ts": "usage",
     "usage-ledger-retention.test.ts": "usage",
     "usage-ledger-scanner.test.ts": "usage",
+    "usage-ledger-append.test.ts": "usage",
+    "usage-ledger-torn-reads.test.ts": "usage",
     "usage-ledger-exact-spans.test.ts": "usage",
     "usage-log-ws-stage.test.ts": "usage",
     "usage-log.test.ts": "usage",
