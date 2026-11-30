@@ -10,16 +10,13 @@
  * retried, and the file's tail is quarantined before the next row so the fragment is not a row.
  *
  * A row refused inside the call is counted once and then thrown, as the plain append does; a row
- * already accepted into the FIFO that fails later is counted once and cannot throw to anyone.
- * A resumed descriptor that is not the literal file refuses the resume instead: it is closed,
- * every held row stays in order, and the appender is frozen again under a new fence.
- * A home bound to an archive also writes every held row to a journal (`ledger-append-journal.ts`)
- * before the call returns, so a killed process loses none of them; replay applies it at startup.
+ * already accepted that fails later is counted once. A resumed descriptor that is not the literal
+ * file refuses the resume: it is closed, every held row stays in order, and the appender is frozen
+ * again under a new fence. A home bound to an archive journals every held row
+ * (`ledger-append-journal.ts`) before the call returns; replay applies it at startup.
  *
- * Bun has no descriptor-relative opens or directory-descriptor chmod, so a path can still be
- * swapped between a check and the next syscall; the checks narrow that window, they do not close it.
- * The caller opens the successor on the serving thread, in its own turn before the resume turn.
- * A plain append after a failed retirement marker can still join the fragment; a later activation inspects the tail.
+ * Bun has no descriptor-relative opens, so a path can still be swapped between a check and the next
+ * syscall; the checks narrow that window. The caller opens the successor in its own turn before the resume turn.
  */
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
@@ -53,15 +50,15 @@ import {
   type LedgerHome,
   type LedgerSuccessorHandle,
 } from "./ledger-append-io";
-import { HeldLedgerJournal, takeReplayGrant, type JournalSliceResult } from "./ledger-append-journal";
-import { HELD_BYTE_LIMIT, HELD_ROW_LIMIT } from "./ledger-append-journal-file";
+import { HeldLedgerJournal, type JournalSliceResult } from "./ledger-append-journal";
+import { HELD_BYTE_LIMIT, HELD_ROW_LIMIT, isJournalNameFailure } from "./ledger-append-journal-file";
+import { takeReplayGrant, type ProvedLive } from "./ledger-replay-grant";
 
 export type { LedgerFileIdentity, LedgerSuccessorHandle } from "./ledger-append-io";
 export type LedgerAppendFence = Readonly<{ ownerGeneration: number; epoch: number }>;
 
 const DRAIN_SLICE_ROWS = 32;
 const DRAIN_SLICE_BYTES = 256 * 1024;
-
 /** Where a row ended up: the byte offset in the live file just past its LF. */
 export interface LandedUsageRow { readonly endOffset: number }
 
@@ -91,13 +88,14 @@ interface Coordinator {
   readonly journal: HeldLedgerJournal | null;
   /** Rows at the head of the batch being applied whose bytes landed and whose held entry was taken. */
   settled: number;
-  /** The row of the batch whose write failure was already counted; a retry of that row is not counted again. */
+  /** Index of the batch row whose failed write was counted: neither a retry nor a confirmed loss counts it again. */
   countedRow: number;
+  /** The file the resolution proved live: the first open must find exactly it. */
+  expectedLive: ProvedLive;
 }
 
 let coordinator: Coordinator | null = null;
-/** Never reset while the process lives, so a fence from an earlier activation can never match a later one. */
-let epochCounter = 0;
+let epochCounter = 0; // never reset: a fence from an earlier activation can never match a later one
 let drainWaiters: Array<() => void> = [];
 let releaseHookRegistered = false;
 
@@ -105,9 +103,7 @@ function fail(error: unknown): void {
   recordFencedLedgerAppendFailure(error, Date.now());
 }
 
-function report(message: string): void {
-  try { console.error(message); } catch { /* reporting must never strand the rows behind it */ }
-}
+const report = (message: string): void => { try { console.error(message); } catch { /* reporting must never strand the rows behind it */ } };
 
 function leaseHeld(active: Coordinator): boolean {
   return spendLedgerOwnerSnapshot().ownership === "held" && currentSpendLedgerOwnerGeneration() === active.ownerGeneration;
@@ -132,20 +128,24 @@ function retire(handle: LedgerHandle): void {
   if (failure !== undefined) report(`[usage-ledger] the unfinished tail could not be fenced on close (${failure})`);
 }
 
-/**
- * Turn on the fenced appender for this process's leased home. Throws if the spend lease is not held.
- * With a binding the held rows are journaled, and the activation needs the grant a replay of that
- * binding issued; without one nothing is journaled.
- */
+/** Turn on the fenced appender for this process's leased home (throws without the lease). A binding journals held rows and needs the grant of its replay, whose proved live file the first open must find. */
 export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void {
   if (coordinator) return;
   const token = mintSpendLedgerStorage("usage.jsonl");
   const path = spendLedgerStoragePath(token);
   const home = { path: dirname(path), identity: spendLedgerStorageHomeIdentity(token) };
   let journal: HeldLedgerJournal | null = null;
+  let proved: ProvedLive = null;
   if (binding) {
-    if (!takeReplayGrant(binding, currentSpendLedgerOwnerGeneration())) throw ledgerError("EJOURNAL_NOT_REPLAYED");
-    journal = new HeldLedgerJournal(home, path, binding.storeId);
+    const granted = takeReplayGrant(binding, currentSpendLedgerOwnerGeneration());
+    if (!granted) throw ledgerError("EJOURNAL_NOT_REPLAYED");
+    proved = granted.live;
+    if (proved === "absent" && existsSync(path)) throw ledgerError("EJOURNAL_UNPROVEN");
+    const generation = currentSpendLedgerOwnerGeneration();
+    journal = new HeldLedgerJournal(home, path, binding.storeId, {
+      leaseHeld: () => spendLedgerOwnerSnapshot().ownership === "held" && currentSpendLedgerOwnerGeneration() === generation,
+      onLoss: recorded => report(`[usage-ledger] a journal file was lost; the appender stays fenced${recorded ? " and a restart will refuse to replay" : ", and the refusal marker could not be recorded"}`),
+    });
   }
   recordOwnedConfigPath(home.path, path);
   coordinator = {
@@ -154,7 +154,7 @@ export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void
     home,
     ownerGeneration: currentSpendLedgerOwnerGeneration(),
     configHome: getConfigDir(),
-    mayCreate: !existsSync(path),
+    mayCreate: proved === "absent" || (proved === null && !existsSync(path)),
     handle: null,
     resumedUnproven: false,
     epoch: 0,
@@ -165,6 +165,7 @@ export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void
     journal,
     settled: 0,
     countedRow: -1,
+    expectedLive: proved,
   };
   if (!releaseHookRegistered) {
     releaseHookRegistered = true;
@@ -172,13 +173,12 @@ export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void
   }
 }
 
-/** Turn it off (final lease release, tests). Rows still held in memory only are counted failed once; journaled rows stay on disk for a replay. */
+/** Turn it off (final lease release, tests). Rows held in memory only, and journaled rows confirmed lost, are counted failed once; the rest stay on disk for a replay. */
 export function deactivateFencedLedgerAppends(): { failedRows: number } {
   const active = coordinator;
   if (!active) return { failedRows: 0 };
   coordinator = null;
-  // Journaled rows stay on disk for a replay, except those whose journal name was found missing or replaced.
-  const failedRows = active.journal ? active.journal.lostRows() : active.held.length;
+  const failedRows = active.journal ? active.journal.lostRows(active.countedRow) : active.held.length;
   active.held = [];
   active.heldBytes = 0;
   active.journal?.close();
@@ -193,7 +193,7 @@ export function fencedLedgerAppendsActive(): boolean {
   return coordinator !== null;
 }
 
-/** What is accepted and not yet gone: for a journaled home the rows still on disk, whether or not their held entry is gone. */
+/** What is accepted and not yet gone: for a journaled home, the rows still on disk. */
 const outstanding = (active: Coordinator): { rows: number; bytes: number } =>
   active.journal ? active.journal.outstanding : { rows: active.held.length, bytes: active.heldBytes };
 
@@ -224,6 +224,8 @@ function admit(active: Coordinator, row: HeldRow): void {
     active.journal?.append(row.bytes);
   } catch (error) {
     fail(error);
+    // A journal name that is lost or cannot be verified fences at once; only a resolution resumes the appender.
+    if (isJournalNameFailure(error) && active.state === "open") refuseResume(active, false);
     throw error;
   }
   active.held.push(row);
@@ -269,7 +271,8 @@ function landRow(active: Coordinator, row: HeldRow): LandOutcome {
     if (!active.handle) {
       stage = "open";
       recordOwnedConfigPath(active.home.path, active.path);
-      active.handle = openVerifiedLedger(active.path, active.home, active.mayCreate, () => { active.mayCreate = false; });
+      active.handle = openVerifiedLedger(active.path, active.home, active.mayCreate, () => { active.mayCreate = false; }, active.expectedLive);
+      active.expectedLive = null;
     } else {
       stage = "verify";
       try {

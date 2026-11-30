@@ -14,7 +14,7 @@ import { ArchiveTrimError, type LiveIdentity, type LiveState, type PendingTrim, 
 import type { LeaseAuthority } from "./archive-lease";
 import { OwnedFd, hashRange, openReadOnly } from "./ledger-retention-files";
 import {
-  abortAndClean, cleanAborted, lstatOrUndefined, livePathOf, observeLive, prefixPathOf, sameLiveIdentity, successorPathOf,
+  abortAndClean, cleanAborted, lstatOrUndefined, livePathOf, observeLive, onHomeMount, prefixPathOf, sameLiveIdentity, successorPathOf,
   type AbortOutcome, type CleanupContext,
 } from "./ledger-retention-objects";
 
@@ -47,6 +47,21 @@ function livePathNames(binding: BoundArchiveBinding, expected: LiveIdentity): bo
 }
 
 const notTheLedger = (): ResolveOutcome => ({ kind: "cutover-uncertain", detail: "the ledger path does not name the file this operation expects" });
+
+/**
+ * No trim ever ran: the ledger path itself decides what appends may resume on. A literal regular single-link file on the
+ * home's mount is the one recorded at the first bind (a ledger that was empty or absent then, and created since, is proved by
+ * its present identity); one at a path that was recorded and is now another file or gone is never replaced by creating anew.
+ */
+function proveEpochZeroLive(catalog: ArchiveCatalog, binding: BoundArchiveBinding): ResolveOutcome {
+  const { epoch, trimmedPrefixBytes } = catalog.liveState();
+  const named = lstatOrUndefined(livePathOf(binding));
+  const recorded = binding.identities.live;
+  if (!named) return recorded ? notTheLedger() : { kind: "nothing-pending", epoch, live: null, trimmedPrefixBytes };
+  const observed = observeLive(binding);
+  if (!observed || !onHomeMount(binding, named) || (recorded && (observed.identity.ino !== recorded.ino || observed.identity.birthNs !== recorded.birthNs))) return notTheLedger();
+  return { kind: "nothing-pending", epoch, live: observed.identity, trimmedPrefixBytes };
+}
 
 interface Hashed { readonly ino: string; readonly birthNs: string; readonly bytes: number; readonly revision: string }
 
@@ -130,7 +145,7 @@ export async function resolvePendingTrim(binding: BoundArchiveBinding, lease: Le
   const cleanup: CleanupContext = { lease };
   try {
     const last = catalog.lastTrim();
-    if (!last) return { kind: "nothing-pending", epoch: catalog.liveState().epoch, live: null, trimmedPrefixBytes: 0 };
+    if (!last) return proveEpochZeroLive(catalog, binding);
     if (last.phase === "PUBLISHED") {
       const { epoch, identity, trimmedPrefixBytes } = catalog.liveState();
       return identity && livePathNames(binding, identity) ? { kind: "nothing-pending", epoch, live: identity, trimmedPrefixBytes } : notTheLedger();

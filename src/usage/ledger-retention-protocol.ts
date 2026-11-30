@@ -6,6 +6,7 @@ import type { UserCostSnapshot } from "./user-cost-overlays";
 import type { FinalizeOutcome, TrimDeferral } from "./ledger-retention-engine";
 import type { ArchiveExpiryOutcome } from "./ledger-retention-expiry";
 import type { ResolveOutcome } from "./ledger-retention-resolve";
+import type { LedgerStartupOutcome } from "./ledger-retention-startup";
 
 export type RetentionRequest =
   | { readonly type: "prepare"; readonly ticket: WorkerLeaseTicket; readonly maxBytes: number; readonly attemptMs: number }
@@ -16,6 +17,8 @@ export type RetentionRequest =
   | { readonly type: "abandon" }
   /** Scan one published segment and attach its totals object; the worker does every read, hash and write, pricing rows with the serving process's `pricing`. */
   | { readonly type: "build-totals"; readonly ticket: WorkerLeaseTicket; readonly segmentId: string; readonly pricing: UserCostSnapshot }
+  /** Server startup: bind when `allowBind`, resolve, apply the held rows, sample the storage and the ledger's tail. */
+  | { readonly type: "startup"; readonly ticket: WorkerLeaseTicket; readonly allowBind: boolean }
   /** Finish the recorded deletion, then retire and remove up to the pass limit of segments whose expiry key is before `nowMs`, the coordinator's own cutoff. */
   | { readonly type: "expire-archive"; readonly ticket: WorkerLeaseTicket; readonly nowMs: number };
 
@@ -26,5 +29,6 @@ export type RetentionReply =
   | { readonly type: "finalized"; readonly outcome: FinalizeOutcome }
   | { readonly type: "resolved"; readonly outcome: ResolveOutcome }
   | { readonly type: "totals-built"; readonly outcome: CatalogTotalsOutcome }
+  | { readonly type: "startup-complete"; readonly outcome: LedgerStartupOutcome }
   | { readonly type: "archive-expired"; readonly outcome: ArchiveExpiryOutcome }
   | { readonly type: "error"; readonly name: string; readonly message: string };

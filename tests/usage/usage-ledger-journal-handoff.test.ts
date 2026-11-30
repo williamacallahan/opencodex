@@ -43,7 +43,8 @@ const ledgerText = (): string => readFileSync(fixture.ledger, "utf8");
 const failures = (): number => usageLedgerAppendFailureStats().count;
 
 async function until(condition: () => boolean): Promise<void> {
-  for (let tick = 0; tick < 500 && !condition(); tick++) await new Promise(resolve => setImmediate(resolve));
+  // The drain reads its journal with awaited file reads, so the wait is in time, not in event-loop turns.
+  for (let waited = 0; waited < 5_000 && !condition(); waited += 2) await new Promise(resolve => setTimeout(resolve, 2));
   expect(condition()).toBe(true);
 }
 
@@ -156,8 +157,8 @@ describe("the journal names are checked at every use", () => {
 
 describe("a batch that cannot be removed", () => {
   /**
-   * Row A lands, and from its hook two more rows are queued and the batch's name is swapped for a
-   * directory, so the file the batch was read from is no longer what the name refers to.
+   * Row A lands, and from its hook two more rows are queued and the batch gains a second link: the name still
+   * refers to the same inode, so nothing is proved lost, but the batch cannot be removed until the link is gone.
    */
   async function failAfterFirstRow(binding: BoundArchiveBinding, order: string[]) {
     const applying = join(fixture.home, `usage-replay-${binding.storeId}.applying`);
@@ -168,9 +169,7 @@ describe("a batch that cannot be removed", () => {
       hookFor("A", a)();
       appendFencedLedgerRow(b, hookFor("B", b));
       appendFencedLedgerRow(c, hookFor("C", c));
-      renameSync(applying, `${applying}.moved`);
-      mkdirSync(applying);
-      writeFileSync(join(applying, "squatter"), "x");
+      linkSync(applying, `${applying}.alias`);
     });
     resumeLedgerAppends(fence, openLedgerSuccessor(fixture.ledger));
     await until(() => heldLedgerAppends().fence !== undefined);
@@ -186,8 +185,7 @@ describe("a batch that cannot be removed", () => {
     expect(failures()).toBe(0);
     expect(errorSpy.mock.calls.some(call => String(call[0]).includes("could not be applied"))).toBe(true);
 
-    rmSync(applying, { recursive: true });
-    renameSync(`${applying}.moved`, applying);
+    unlinkSync(`${applying}.alias`);
     resumeLedgerAppends(heldLedgerAppends().fence!, openLedgerSuccessor(fixture.ledger));
     await heldLedgerAppendsDrained();
 
@@ -336,5 +334,34 @@ describe("a real trim, a kill in the journal apply, and the real resolution befo
     const expected = [...Array.from({ length: 1300 }, (_, index) => `r${index}`), "r1299"];
     expect([...idsIn(prefix), ...idsIn(readFileSync(fixture.ledger))]).toEqual(expected);
     expect(journalFiles()).toEqual([]);
+  });
+});
+
+describe("the first startup anchors a batch before any of its bytes, so a short write and a kill replay one occurrence", () => {
+  const STARTUP_CHILD = `${PRELUDE}
+const retention = await import(repo + "/src/usage/ledger-retention.ts");
+const outcome = await retention.runLedgerStartup({ home: c.home, allowBind: false }, { spawn: () => new Worker(repo + "/tests/helpers/journal-startup-worker.ts", { env: { ...process.env } }) });
+if (outcome.kind !== "bound") { console.error(JSON.stringify(outcome)); process.exit(2); }
+process.exit(0);
+`;
+  const same = row("same", 5);
+
+  test("a prefix of the row written by the real descriptor survives the kill, and each later start leaves the same bytes", () => {
+    // The ledger already ends with an occurrence identical to the batch's only row: a suffix comparison would call it applied.
+    const base = row("base", 5) + same;
+    writeFileSync(fixture.ledger, base);
+    const { storeId } = fixture.bound();
+    writeFileSync(join(fixture.home, `usage-replay-${storeId}.applying`), `OCX-HOLD-1 ${storeId}\nR ${same}`, { mode: 0o600 });
+
+    const killed = runJournalChild(fixture, STARTUP_CHILD, { shortWriteBytes: 10 });
+    expect(killed.signalCode).toBe("SIGKILL");
+    expect(ledgerText()).toBe(base + same.slice(0, 10));
+
+    for (let start = 0; start < 2; start++) {
+      const child = runJournalChild(fixture, STARTUP_CHILD, {});
+      expect(child.exitCode).toBe(0);
+      expect(ledgerText()).toBe(base + same);
+      expect(journalFiles()).toEqual([]);
+    }
   });
 });

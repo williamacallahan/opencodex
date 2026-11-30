@@ -11,7 +11,7 @@
 import { randomUUID } from "node:crypto";
 import { fstatSync } from "node:fs";
 import {
-  acquireSpendLedgerOwner, assertSpendLedgerOwnerHeld, currentSpendLedgerOwnerGeneration, onSpendLedgerOwnerReleasing,
+  acquireSpendLedgerOwner, assertSpendLedgerOwnerHeld, currentSpendLedgerOwnerGeneration, mintSpendLedgerStorage, onSpendLedgerOwnerReleasing, spendLedgerStorageHomeIdentity,
   type SpendLedgerOwnerLease,
 } from "../lib/spend-ledger-owner";
 import { spawnWorker } from "../lib/worker-embed";
@@ -25,6 +25,7 @@ import {
 import { closeLedgerFd, openLedgerSuccessor } from "./ledger-append-io";
 import { getConfigDir } from "../config";
 import { currentLedgerPublication, publishLedgerCutover, registerLedgerHomeSpelling, type LedgerCutover } from "./ledger-publication";
+import { clearReplayGrant, issueReplayGrant, setLedgerOperationRunning } from "./ledger-replay-grant";
 import { WorkerChannel, WorkerTimeoutError } from "./ledger-retention-channel";
 import { OwnedFd } from "./ledger-retention-files";
 import type { CatalogTotalsOutcome } from "./ledger-retention-catalog-totals";
@@ -32,6 +33,7 @@ import type { ArchiveExpiryDeferral, ArchiveExpiryOutcome } from "./ledger-reten
 import type { TrimDeferReason } from "./ledger-retention-engine";
 import type { RetentionReply } from "./ledger-retention-protocol";
 import type { ResolveOutcome } from "./ledger-retention-resolve";
+import type { LedgerStartupOutcome } from "./ledger-retention-startup";
 import { usageLogPath } from "./log";
 import { USAGE_LEDGER_TRIM_ATTEMPT_MS } from "./retention-contract";
 import { userCostSnapshot } from "./user-cost-overlays";
@@ -70,6 +72,8 @@ const liveCells = new Set<{ release(): void }>();
 let releaseHookRegistered = false;
 let inFlight: Promise<unknown> | null = null;
 let heldFence: LedgerAppendFence | null = null;
+/** Counts cancellations, so a startup can tell that one arrived while it ran. */
+let cancellations = 0;
 
 /**
  * Resolves once no trim command is outstanding, the worker has exited and the lease reference is released.
@@ -81,6 +85,7 @@ export function settleLedgerTrim(): Promise<void> {
 
 /** Ask the running trim to stop at its next check; the worker replies and exits, and `settleLedgerTrim` then resolves. */
 export function cancelLedgerTrim(): void {
+  cancellations += 1;
   for (const cell of liveCells) cell.release();
 }
 
@@ -121,13 +126,15 @@ interface Session {
   readonly home: string;
   readonly storeId: string | undefined;
   readonly generation: number;
+  /** The home directory as the lease owner recorded it when the lease was taken; the worker refuses any other directory at that path. */
+  readonly homeIdentity: WorkerLeaseTicket["homeIdentity"];
   /** The appender's old descriptor: the worker borrows it, and only this side closes it, once the worker is gone. */
   detached?: OwnedFd;
 }
 
 const ticketFor = (session: Session): WorkerLeaseTicket => ({
   home: session.home, ...(session.storeId === undefined ? {} : { storeId: session.storeId }),
-  generation: session.generation, bootNonce: randomUUID(), liveness: session.cell.buffer,
+  generation: session.generation, bootNonce: randomUUID(), liveness: session.cell.buffer, homeIdentity: session.homeIdentity,
 });
 
 /** Everything a run needs before its first command: the lease reference, the cancellation cell and a constructed worker. */
@@ -166,7 +173,10 @@ async function withSession<T>(
       onSpendLedgerOwnerReleasing(() => cancelLedgerTrim());
     }
     channel = new WorkerChannel(test?.spawn ? test.spawn() : spawnWorker(new URL("./ledger-retention-worker.ts", import.meta.url).href, "usage-ledger-retention-worker"));
-    session = { channel, cell, home: canonical, storeId: binding?.storeId, generation: currentSpendLedgerOwnerGeneration() };
+    session = {
+      channel, cell, home: canonical, storeId: binding?.storeId, generation: currentSpendLedgerOwnerGeneration(),
+      homeIdentity: spendLedgerStorageHomeIdentity(mintSpendLedgerStorage("usage.jsonl")),
+    };
     return await use(session);
   } catch (error) {
     if (error instanceof CleanupDefectError) throw error;
@@ -294,7 +304,8 @@ async function cutOver(
 
 function exclusive<T>(run: () => Promise<T>, busy: T): Promise<T> {
   if (inFlight) return Promise.resolve(busy);
-  const started = run().finally(() => { inFlight = null; });
+  setLedgerOperationRunning(true);
+  const started = run().finally(() => { inFlight = null; setLedgerOperationRunning(false); });
   inFlight = started;
   return started;
 }
@@ -311,6 +322,9 @@ function provedLive(outcome: ResolveOutcome): LiveIdentity | null {
 
 /** What a resolution returns: the worker's outcome, or that outcome inside `appender-frozen` when this process could not resume the fence it holds. */
 export type LedgerResolutionOutcome = ResolveOutcome | { kind: "appender-frozen"; resolved: ResolveOutcome };
+
+/** A resolution that proves which file the ledger path names, so held rows may be applied to it. */
+export type ProvedLedgerResolution = Extract<LedgerResolutionOutcome, { kind: "finished" | "aborted" | "nothing-pending" }>;
 
 export function runLedgerTrimResolution(input: { home: string }, test?: LedgerTrimTestOptions): Promise<LedgerResolutionOutcome> {
   return exclusive(() => withSession<LedgerResolutionOutcome>(input.home, "none", test, reason => ({ kind: "refused", refusal: reason }), async session => {
@@ -341,6 +355,48 @@ export function runLedgerTrimResolution(input: { home: string }, test?: LedgerTr
     if (outcome.kind === "aborted" && outcome.defect) throw new CleanupDefectError(outcome.defect);
     return result;
   }), { kind: "refused", refusal: "trim-in-progress" });
+}
+
+/**
+ * Server startup on the worker (`startupCommand`): bind when allowed, resolve, apply the held rows, sample. The grant for
+ * `activateFencedLedgerAppends` is issued here and only here, for the binding object returned, and only after the worker
+ * has exited and the pass is checked afresh: not cancelled, the lease generation current, the marker still naming the
+ * returned store. A new startup withdraws any earlier unspent grant first, so a refusal or failure leaves none. The grant
+ * carries the live file the worker proved, which the appender's first open must find. A positive-epoch resolution installs
+ * its publication like any resolution of a crashed trim.
+ */
+export function runLedgerStartup(input: { home: string; allowBind: boolean }, test?: LedgerTrimTestOptions): Promise<LedgerStartupOutcome> {
+  return exclusive(async () => {
+    clearReplayGrant();
+    const cancelledBefore = cancellations;
+    let proved: { readonly home: string; readonly generation: number } | undefined;
+    const outcome = await withSession<LedgerStartupOutcome>(input.home, "none", test, reason => ({ kind: "refused", reason }), async session => {
+      let reply: RetentionReply;
+      try {
+        reply = await session.channel.request({ type: "startup", ticket: ticketFor(session), allowBind: input.allowBind }, test?.attemptMs ?? 30 * 60_000);
+      } catch {
+        session.cell.release();
+        return { kind: "refused", reason: "worker-failed" };
+      }
+      if (reply.type !== "startup-complete") return { kind: "refused", reason: "worker-failed" };
+      proved = { home: session.home, generation: session.generation };
+      return reply.outcome;
+    }, () => (fencedLedgerAppendsActive() ? "appender-frozen" : undefined));
+    if (outcome.kind !== "bound" || !proved) return outcome;
+    // The worker has exited: nothing below can race its journal work.
+    const { binding, resolution } = outcome;
+    const marker = inspectArchiveBinding(proved.home, "marker");
+    if (cancellations !== cancelledBefore) return { kind: "refused", reason: "cancelled" };
+    if (binding.home !== proved.home || currentSpendLedgerOwnerGeneration() !== proved.generation || fencedLedgerAppendsActive()
+      || marker.state !== "bound" || marker.storeId !== binding.storeId) return { kind: "refused", reason: "replay-unavailable" };
+    try { assertSpendLedgerOwnerHeld(proved.home); } catch { return { kind: "refused", reason: "lease-not-held" }; }
+    const live = resolution.kind === "finished" ? resolution.publication.live : resolution.live;
+    issueReplayGrant(binding, proved.generation, live ?? "absent");
+    const publication = resolution.kind === "finished" ? resolution.publication
+      : resolution.live && resolution.epoch > 0 ? { epoch: resolution.epoch, live: resolution.live, trimmedPrefixBytes: resolution.trimmedPrefixBytes } : undefined;
+    if (publication) publishLedgerCutover({ home: proved.home, configuredHome: input.home, publication });
+    return outcome;
+  }, { kind: "refused", reason: "trim-in-progress" });
 }
 
 /**
