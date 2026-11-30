@@ -13,7 +13,6 @@ import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CONFIG_MUTATION_DB_FILENAME, CONFIG_MUTATION_DB_SIDECARS } from "../config/mutation-lock";
-import { ARCHIVE_MARKER_FILENAME } from "../usage/archive-names";
 import type { GenerationContext } from "./state-store-sweeper";
 import { renameAtomicFile } from "./windows-atomic-replace";
 import {
@@ -24,7 +23,6 @@ import {
   removeOwnedEntry,
   rootIdentity,
   uninstallRunsElevated,
-  usageBindingMarkerPresent,
   type RootIdentity,
 } from "./config-ownership-removal";
 
@@ -887,15 +885,12 @@ function callerSpelling(path: string, canonical: string, configDir: string): str
 const USAGE_HISTORY_PRESERVED_REASON = "usage history was preserved: the ledger, its archive and the archive binding stay in the config directory";
 
 /**
- * The history entries of a listing that holds nothing but usage history, the binding marker among it,
- * and residue of this program's own locks (the config mutation lock database and its sidecars, a
- * leftover uninstall lock file). Null for any other listing. The marker is matched the way the first
- * run's `lstat` matches it on a case-insensitive volume, and at least one other history entry must
- * exist. A name is not authority to delete a lock file another process may hold, so nothing here is
- * removed.
+ * The history entries of a listing that holds nothing but usage history (at least one entry) and
+ * residue of this program's own locks (the config mutation lock database and its sidecars, a
+ * leftover uninstall lock file). Null for any other listing. A name is not authority to delete a
+ * lock file another process may hold, so nothing here is removed.
  */
 export function historyOnlyListing(names: readonly string[]): string[] | null {
-  const markerName = ARCHIVE_MARKER_FILENAME.toLowerCase();
   const lockNames = new Set([
     CONFIG_OWNERSHIP_LOCK,
     ...OWNERSHIP_LOCK_SIDECARS.map(suffix => `${CONFIG_OWNERSHIP_LOCK}${suffix}`),
@@ -903,8 +898,7 @@ export function historyOnlyListing(names: readonly string[]): string[] | null {
     ...CONFIG_MUTATION_DB_SIDECARS.map(suffix => `${CONFIG_MUTATION_DB_FILENAME}${suffix}`),
   ]);
   const history = names.filter(name => isUsageHistoryPath([name]));
-  if (!history.some(name => name.toLowerCase() === markerName)) return null;
-  if (!history.some(name => name.toLowerCase() !== markerName)) return null;
+  if (history.length === 0) return null;
   if (history.length + names.filter(name => lockNames.has(name)).length !== names.length) return null;
   return history;
 }
@@ -969,7 +963,6 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
   // run. A run interrupted at any point leaves the tombstoned manifest, which carries the owner id,
   // the root and the exact snapshot, so a rerun finishes from it.
   let outcome: ConfigRemovalResult;
-  let preserveUsageHistory = false;
   try {
     const locked = withOwnershipLock(configDir, (): ConfigRemovalResult => {
       const ownership = loadOwnershipForUninstall(configDir);
@@ -992,16 +985,16 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
       if (!canonicalRootUnchanged(configDir, identity)) return rootMoved;
       removeAbandonedMetadataTemps(configDir, ownership.owner);
       const rootPath = configDir;
-      preserveUsageHistory = usageBindingMarkerPresent(configDir);
       const elevatedUid = process.platform !== "win32" && uninstallRunsElevated() ? process.geteuid?.() : undefined;
       for (const rel of ownership.manifest.paths) {
         const parts = rel.split("/");
         const path = join(configDir, ...parts);
-        if (preserveUsageHistory && isUsageHistoryPath(parts)) continue;
+        // Bound or not, the ledger and its archive are the only copy of the request history.
+        if (isUsageHistoryPath(parts)) continue;
         try {
           // lstat-based: a listed symlink whose target is gone is still ours to unlink, and a link on
           // the way to an entry is reported rather than read as absence.
-          if (ownedEntryPresent(rootPath, parts)) removeOwnedEntry(rootPath, parts, { elevatedUid, rootIdentity: identity, preserveUsageHistory });
+          if (ownedEntryPresent(rootPath, parts)) removeOwnedEntry(rootPath, parts, { elevatedUid, rootIdentity: identity, preserveUsageHistory: true });
         } catch (error) {
           return {
             status: "partial",
@@ -1041,12 +1034,12 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
   if (outcome.status !== "removed") return outcome;
   if (!canonicalRootUnchanged(configDir, identity)) return rootMoved;
   // The lock holder retired its own lock file on release; one that remains (Windows) is reported.
-  const residualPaths = readdirSync(configDir).map(name => join(configDir, name));
-  if (residualPaths.length > 0) {
+  const residualNames = readdirSync(configDir);
+  if (residualNames.length > 0) {
     return {
       status: "partial",
-      reason: preserveUsageHistory ? USAGE_HISTORY_PRESERVED_REASON : "unowned files remain in the config directory",
-      residualPaths,
+      reason: residualNames.some(name => isUsageHistoryPath([name])) ? USAGE_HISTORY_PRESERVED_REASON : "unowned files remain in the config directory",
+      residualPaths: residualNames.map(name => join(configDir, name)),
     };
   }
   try {

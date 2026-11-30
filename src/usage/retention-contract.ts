@@ -40,12 +40,39 @@ export const USAGE_LEDGER_TRIM_PREPARATION_HEADROOM_RATIO = 0.05;
 export const usageLedgerTrimPreparationHeadroom = (maxBytes: number): number =>
   Math.min(USAGE_LEDGER_TRIM_PREPARATION_HEADROOM_BYTES, Math.floor(maxBytes * USAGE_LEDGER_TRIM_PREPARATION_HEADROOM_RATIO));
 
+/** Startup refusals that mean "busy now": the same call succeeds once the other operation or the previous worker is gone. */
+export const USAGE_LEDGER_TRANSIENT_STARTUP_REASONS = ["catalog-busy", "trim-in-progress", "appender-frozen"] as const;
+
+/** Startup refusals that no retry changes: the ledger is fenced at once. */
+export const USAGE_LEDGER_PERMANENT_STARTUP_REASONS = [
+  "unsupported-platform", "unqualified-storage", "archive-missing", "not-owner", "unsafe-path", "foreign-store", "store-missing",
+  "binding-invalid", "store-relocated", "store-replaced", "creation-interrupted", "rollback-required", "rollback-failed",
+  "schema-unsupported", "lease-not-held", "home-replaced", "cancelled", "worker-failed",
+  "cleanup-failed", "cutover-uncertain", "journal-lost", "replay-unavailable", "storage-unsampled", "startup-refused", "startup-timeout",
+] as const;
+
+/** Why startup left the ledger unbound or refused it: closed codes only, never a path or exception text. */
+export const USAGE_LEDGER_STARTUP_REASONS = [...USAGE_LEDGER_TRANSIENT_STARTUP_REASONS, ...USAGE_LEDGER_PERMANENT_STARTUP_REASONS] as const;
+
+export type UsageLedgerStartupReason = (typeof USAGE_LEDGER_STARTUP_REASONS)[number];
+
+export const usageLedgerStartupReasonIsTransient = (reason: UsageLedgerStartupReason): boolean =>
+  USAGE_LEDGER_TRANSIENT_STARTUP_REASONS.some(transient => transient === reason);
+
 export interface UsageLedgerRetentionStatus {
   /** Absent when no limit is configured. */
   maxBytes?: number;
   currentBytes: number;
   /** Present when the ledger is over its limit and the trim is suspended, so the limit is not enforced. */
   enforcement?: "suspended";
+  /**
+   * Where startup stands, present only on a home that has an archive binding or an applicable limit: `starting` while the
+   * ledger is being resolved and replayed (the data plane refuses turns), `idle` once it is proved, `fenced` when startup
+   * refused it and rows are refused rather than written.
+   */
+  phase?: "starting" | "idle" | "fenced";
+  /** Why the ledger is fenced, or why a home that could have been bound was left whole. */
+  reason?: UsageLedgerStartupReason;
   /**
    * Free space on the filesystem holding the live ledger, sampled at `sampledAt`. While the trim is
    * suspended this is what bounds the ledger. `availableBytes: null` means the sample failed: unknown,

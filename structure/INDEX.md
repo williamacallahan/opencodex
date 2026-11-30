@@ -606,6 +606,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/error-detail.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/usage/filter-index-reader.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/usage/filter-index-schema.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
+| `src/usage/ledger-admission.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-append-accounting.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-apply.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-append-io.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |

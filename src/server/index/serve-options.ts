@@ -74,7 +74,7 @@ import {
   type ResponsesTerminalStatus,
 } from "../../bridge";
 import {
-  isDraining,
+  isDraining, inferenceRefused, inferenceGateStatus,
   registerTurn,
   tryAdmitTurn,
   unregisterTurn,
@@ -610,7 +610,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // Responses WebSocket (phase 120.2). Codex upgrades the same /v1/responses path; auth is
       // handshake-time only, so capture inbound headers and thread them into the pipeline.
       if (url.pathname === "/v1/responses" && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveResponsesApiAuth(req, policy);
@@ -686,7 +686,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // readiness gate is not mutated on shutdown (it is owned by the startup
         // sync). Report pending so `ocx ready --wait` and external supervisors
         // keep polling instead of promoting a proxy that is draining.
-        const status = isDraining() ? "pending" : readinessGate.getStatus();
+        const status = inferenceGateStatus() !== "ready" ? inferenceGateStatus() : readinessGate.getStatus();
         const body = {
           service: "opencodex",
           version: VERSION,
@@ -1311,7 +1311,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // Must be matched BEFORE the /v1/responses POST branch never sees it (distinct path) and
       // before the /v1/* 404 guard below.
       if (url.pathname === "/v1/responses/compact" && req.method === "POST") {
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveResponsesApiAuth(req, policy);
@@ -1351,7 +1351,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         && (url.pathname === "/v1/images/generations" || url.pathname === "/v1/images/edits")
       ) {
         disableResponsesRequestTimeout(req, requestServer);
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveApiAuth(req, policy);
@@ -1409,7 +1409,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // No timeout disable here. The relay is a bounded JSON round trip that owns one deadline
         // from entry; removing the idle timeout first would let an unfinished body hold an
         // admitted turn slot indefinitely, before that deadline ever starts.
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveApiAuth(req, policy);
@@ -1436,7 +1436,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
 
       if (url.pathname === "/v1/alpha/search" && req.method === "POST") {
         disableResponsesRequestTimeout(req, requestServer);
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveApiAuth(req, policy);
@@ -1461,7 +1461,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       }
 
       if (url.pathname === "/v1/responses" && req.method === "POST") {
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveResponsesApiAuth(req, policy);
@@ -1545,7 +1545,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // Admission must see the same bounded JSON route as the existing Messages endpoints.
       const messagesReq = hybridMessagesPath ? new Request(new URL(messagesPath + url.search, url), req) : req;
       if (messagesPath === "/v1/messages/count_tokens" && req.method === "POST") {
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveApiAuth(req, policy);
@@ -1564,7 +1564,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
 
       if (messagesPath === "/v1/messages" && req.method === "POST") {
         disableResponsesRequestTimeout(req, requestServer);
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveApiAuth(req, policy);
@@ -1612,7 +1612,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // OpenAI Chat Completions inbound (GitHub Copilot App / OpenAI-compatible clients).
       if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
         disableResponsesRequestTimeout(req, requestServer);
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const admission = resolveResponsesApiAuth(req, policy);
@@ -1652,7 +1652,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
 
       if (url.pathname === "/v1/audio/transcriptions" && req.method === "POST") {
         disableResponsesRequestTimeout(req, requestServer);
-        if (isDraining()) return drainingResponse(req, policy);
+        if (inferenceRefused()) return drainingResponse(req, policy);
         const admission = withRequestAttribution(req, resolveAudioAdmission(req.headers, config, admissionOptions));
         if (!admission) return withCors(formatErrorResponse(401, "authentication_error", "opencodex API key required"), req, policy);
         if (!isAllowedRequestOrigin(req, policy)) {
@@ -1681,7 +1681,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         && (url.pathname === "/v1/live" || url.pathname === "/v1/realtime/calls")
       ) {
         disableResponsesRequestTimeout(req, requestServer);
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const audioClient = resolveAudioClient(req, config, false, admissionOptions);
@@ -1725,7 +1725,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       const dictationSocket = url.pathname === "/v1/audio/transcriptions/stream"
         && req.headers.get("upgrade")?.toLowerCase() === "websocket";
       if (liveSidebandTarget || dictationSocket) {
-        if (isDraining()) {
+        if (inferenceRefused()) {
           return drainingResponse(req, policy);
         }
         const audioClient = resolveAudioClient(req, config, dictationSocket, admissionOptions);

@@ -12,7 +12,7 @@ import type { WsData } from "../ws-bridge";
 import { admissionFields, isAllowedRequestOrigin, resolveApiAuth, resolveResponsesApiAuth, withCors, type RequestPolicyView } from "../auth-cors";
 import { withCallerSessionIdentity } from "../caller-session-identity";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
-import { isDraining, type ActiveTurnLease } from "../lifecycle";
+import { inferenceRefused, type ActiveTurnLease } from "../lifecycle";
 import { handleOllamaGeneration, handleOllamaShow, handleOllamaTags, handleOllamaVersion, ollamaError, toOllamaRefusal } from "../ollama-inbound";
 import { OLLAMA_NATIVE_ROUTES } from "../ollama-native-paths";
 import { nextRequestLogId, type RequestLogContext } from "../request-log";
@@ -58,7 +58,7 @@ export async function dispatchOllamaRoute(req: Request, url: URL, deps: OllamaRo
   }
   const kind = route.kind;
   disableResponsesRequestTimeout(req, deps.requestServer);
-  if (isDraining()) return withCors(toOllamaRefusal(deps.drainingResponse(req, policy)), req, policy);
+  if (inferenceRefused()) return withCors(toOllamaRefusal(deps.drainingResponse(req, policy)), req, policy);
   const admission = resolveResponsesApiAuth(req, policy);
   if (!admission) return withCors(ollamaError(401, "opencodex API key required"), req, policy);
   if (!isAllowedRequestOrigin(req, policy)) return withCors(ollamaError(403, "cross-origin data-plane request blocked"), req, policy);

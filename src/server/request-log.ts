@@ -641,6 +641,11 @@ export function hydrateRequestLogsFromDisk(
 
 /** Seed the ring from rows read with their ledger offsets, so a later cutover can tell which of them it archived. */
 export function hydrateLocatedRequestLogs(rows: readonly LocatedUsageEntry[]): number {
+  // A bound writer's ring holds only entries with byte positions; an earlier seeding without them (a plain start on this home in this process) is replaced.
+  requestLog.length = 0;
+  requestLogPositions.length = 0;
+  requestLogBytes = 0;
+  requestLogsHydratedFromDisk = false;
   return seedRequestLogs(() => rows);
 }
 
