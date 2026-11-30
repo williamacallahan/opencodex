@@ -20,7 +20,7 @@ import { inspectArchiveBinding } from "./archive-catalog";
 import type { LiveIdentity, PublishedCutover } from "./archive-catalog-trim";
 import { canonicalHome, createLivenessCell, type WorkerLeaseTicket } from "./archive-lease";
 import {
-  fencedLedgerAppendsActive, freezeLedgerAppends, heldLedgerAppends, resumeLedgerAppends, type LedgerAppendFence,
+  fencedLedgerAppendsActive, freezeLedgerAppends, heldLedgerAppends, ledgerJournalPending, resumeLedgerAppends, type LedgerAppendFence,
 } from "./ledger-append";
 import { closeLedgerFd, openLedgerSuccessor } from "./ledger-append-io";
 import { getConfigDir } from "../config";
@@ -180,7 +180,8 @@ async function withSession<T>(
 }
 
 async function runTrim(input: { home: string; maxBytes: number }, test: LedgerTrimTestOptions | undefined): Promise<LedgerTrimOutcome> {
-  if (keptFence() || heldLedgerAppends().fence) return { kind: "deferred", reason: "appender-frozen" };
+  // A journal still draining belongs to the open appender; a cutover must not start until it is applied and removed.
+  if (keptFence() || heldLedgerAppends().fence || ledgerJournalPending()) return { kind: "deferred", reason: "appender-frozen" };
   return withSession<LedgerTrimOutcome>(input.home, "marker", test, reason => ({ kind: "deferred", reason }), async session => {
     const attemptMs = test?.attemptMs ?? USAGE_LEDGER_TRIM_ATTEMPT_MS;
     const started = Date.now();
@@ -229,8 +230,14 @@ async function cutOver(
     if (frozen.detachedFd !== undefined) session.detached = new OwnedFd(frozen.detachedFd);
     finalizing = channel.request({ type: "finalize", detachedFd: frozen.detachedFd }, context.finalizeMs);
   } catch (error) {
-    await channel.request({ type: "abandon" }, context.finalizeMs).catch(() => undefined);
-    return { kind: "deferred", reason: error instanceof WorkerTimeoutError ? "attempt-timeout" : "appender-unavailable" };
+    const abandoned = await channel.request({ type: "abandon" }, context.finalizeMs).catch(() => undefined);
+    const reason = error instanceof WorkerTimeoutError ? "attempt-timeout" : "appender-unavailable";
+    // Only a reply that confirms a durable abort lets this be an ordinary deferral. A refused abort, a timeout or a
+    // worker that exited leaves an operation that may still be pending, and a later trim would meet it with no trace of why.
+    const cleanup = abandoned?.type === "deferred" ? abandoned.deferral.cleanup : undefined;
+    if (cleanup === "confirmed") return { kind: "deferred", reason };
+    if (cleanup === "outstanding") return { kind: "deferred", reason, cleanup };
+    return { kind: "trim-unresolved", detail: `the cutover could not start (${reason}) and the abort of the prepared trim was not confirmed` };
   }
   let reply: RetentionReply;
   try {

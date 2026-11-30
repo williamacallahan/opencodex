@@ -68,19 +68,19 @@ export function closeLedgerFd(fd: number): void {
   try { closeSync(fd); } catch { /* the descriptor is already unusable */ }
 }
 
-function sameIdentity(left: LedgerFileIdentity, right: LedgerFileIdentity): boolean {
+export function sameIdentity(left: LedgerFileIdentity, right: LedgerFileIdentity): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
 /** The leased directory must still be the one that was leased; a swapped or removed one fails. */
-function verifyHome(home: LedgerHome): { mode: number } {
+export function verifyHome(home: LedgerHome): { mode: number } {
   const stat = lstatSync(home.path, { bigint: true });
   if (!stat.isDirectory() || !sameIdentity(stat, home.identity)) throw ledgerError("ELEDGER_IDENTITY");
   return { mode: Number(stat.mode & 0o777n) };
 }
 
 /** The descriptor and the literal path must name one single-link regular file. */
-function verifyFile(fd: number, path: string): LedgerFileIdentity {
+export function verifyFile(fd: number, path: string): LedgerFileIdentity {
   const opened = fstatSync(fd, { bigint: true });
   const named = lstatSync(path, { bigint: true });
   if (!opened.isFile() || !named.isFile() || opened.nlink !== 1n || named.nlink !== 1n || !sameIdentity(opened, named)) {

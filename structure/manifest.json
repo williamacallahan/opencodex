@@ -1046,6 +1046,9 @@
         "src/usage/",
         "src/usage/ledger-append-accounting.ts",
         "src/usage/ledger-append-io.ts",
+        "src/usage/ledger-append-journal-file.ts",
+        "src/usage/ledger-append-journal.ts",
+        "src/usage/ledger-append-replay.ts",
         "src/usage/ledger-append.ts"
       ]
     },
