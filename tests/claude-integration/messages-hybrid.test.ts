@@ -9,7 +9,7 @@ import { buildDesktop3pRegistry, desktop3pAlias } from "../../src/claude/desktop
 import { clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum } from "../../src/oauth/anthropic-routing";
 import { getAccountSet, saveCredential, setActiveAccount, setAccountPaused } from "../../src/oauth/store";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
-import { getRequestLogEntries } from "../../src/server/request-log";
+import { getRequestLogEntries, type RequestLogContext } from "../../src/server/request-log";
 import { MAX_ACTIVE_SESSION_LANES, tryAdmitTurn, type ActiveTurnLease } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
@@ -443,6 +443,51 @@ describe("hybrid Messages public HTTP transport", () => {
     });
     const response = await handleClaudeMessages(request, loadConfig(), { model: "unknown", provider: "unknown" },
       undefined, undefined, { hybridMessages: true });
+    expect(response.status).toBe(499);
+    expect(await response.json()).toMatchObject({ error: { message: "Client cancelled request" } });
+    expect(nativeCalls).toHaveLength(0);
+    expect(bridgeCalls).toHaveLength(0);
+  });
+
+  // A routed body of 2 MiB or more: the padding field is ignored by translation but counts toward the decoded size.
+  const largeRoutedBody = () => encode(raw.replace(nativeModel, routedModel)
+    .replace('"stream":false,', `"stream":false, "pad":"${"a".repeat(2 * 1024 * 1024)}",`));
+
+  test("a 2 MiB hybrid turn is translated and served", async () => {
+    await launch();
+    const response = await post("/hybrid/v1/messages", largeRoutedBody());
+    expect(response.status).toBe(200);
+    await response.arrayBuffer();
+    expect(bridgeCalls).toHaveLength(1);
+  });
+
+  test("a 2 MiB hybrid turn cancelled after its session lane is claimed returns 499 before translation", async () => {
+    await launch();
+    const controller = new AbortController();
+    const request = new Request(`http://127.0.0.1:${proxy!.port}/hybrid/v1/messages`, {
+      method: "POST", signal: controller.signal, body: largeRoutedBody(), headers: { "content-type": "application/json" },
+    });
+    const response = await handleClaudeMessages(request, loadConfig(), { model: "unknown", provider: "unknown" },
+      undefined, undefined, {
+        hybridMessages: true,
+        onHybridLane: () => { controller.abort(new Error("fixture caller cancelled")); return undefined; },
+      });
+    expect(response.status).toBe(499);
+    expect(await response.json()).toMatchObject({ error: { message: "Client cancelled request" } });
+    expect(nativeCalls).toHaveLength(0);
+    expect(bridgeCalls).toHaveLength(0);
+  });
+
+  test("a 2 MiB routed turn cancelled after its body was read returns 499 before translation", async () => {
+    await launch();
+    const controller = new AbortController();
+    const logCtx: RequestLogContext = { model: "unknown", provider: "unknown" };
+    // The handler records the request shape right after the read; cancel the caller at that moment.
+    Object.defineProperty(logCtx, "claudeRequestShape", { configurable: true, set() { controller.abort(new Error("fixture caller cancelled")); } });
+    const request = new Request(`http://127.0.0.1:${proxy!.port}/v1/messages`, {
+      method: "POST", signal: controller.signal, body: largeRoutedBody(), headers: { "content-type": "application/json" },
+    });
+    const response = await handleClaudeMessages(request, loadConfig(), logCtx);
     expect(response.status).toBe(499);
     expect(await response.json()).toMatchObject({ error: { message: "Client cancelled request" } });
     expect(nativeCalls).toHaveLength(0);

@@ -411,7 +411,7 @@ export function messagesConversationToIr(
           }
           const encrypted = signature.length === 0
             ? undefined
-            : signature.startsWith(OCX_REASONING_PREFIX) ? signature : encodeReasoningEnvelope({ sig: signature }, budget);
+            : signature.startsWith(OCX_REASONING_PREFIX) ? signature : encodeReasoningEnvelope({ sig: signature }, budget, { recordSize: true });
           if (encrypted) budget.chargeRetained(2 * encrypted.length, { kind: "reasoning" });
           if (thinking.length === 0 && !encrypted) break;
           pushReasoning(reasoningItemId(), thinking, encrypted);
@@ -421,7 +421,7 @@ export function messagesConversationToIr(
           flush();
           const data = typeof block.data === "string" ? block.data : "";
           if (data.length > 0) {
-            const encrypted = encodeReasoningEnvelope({ red: [data] }, budget);
+            const encrypted = encodeReasoningEnvelope({ red: [data] }, budget, { recordSize: true });
             budget.chargeRetained(2 * encrypted.length, { kind: "reasoning" });
             pushReasoning(reasoningItemId(), "", encrypted);
           }

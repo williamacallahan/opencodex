@@ -1,5 +1,6 @@
 {
   "claude-keychain-healthz.test.ts": "claude-integration",
   "claude-keychain-read.test.ts": "oauth",
-  "claude-messages-token-estimate.test.ts": "claude-integration"
+  "claude-messages-token-estimate.test.ts": "claude-integration",
+  "messages-turn-string-sizes.test.ts": "claude-integration"
 }

@@ -30,6 +30,7 @@ import {
   assertRouteAllowedByScope,
   resolveAdmissionModelScope,
 } from "./admission-model-scope";
+import { TurnStringSizes } from "../lib/turn-string-sizes";
 import { jsonUtf8Bytes } from "../lib/json-byte-size";
 import { redactSecretString } from "../lib/redact";
 import { enforceAnthropicImageLimits } from "../adapters/anthropic-image-guard";
@@ -96,7 +97,7 @@ import { captureRouteStaticPolicy, NoEligiblePolicyCandidateError, previewRouteM
 import { evidenceFromBody } from "../routing/request-evidence";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import type { OcxConfig } from "../types";
-import { readJsonRequestBody, readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
+import { readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
 import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, type RequestLogContext } from "./request-log";
@@ -242,9 +243,9 @@ function claudeInboundDisabled(config: OcxConfig): Response | null {
   return anthropicErrorResponse(403, `Messages API is disabled (${detail})`, "permission_error");
 }
 
-async function readAnthropicBody(req: Request, budget: TranslatorBudget, maxBytes: number): Promise<unknown> {
+async function readAnthropicBody(req: Request, budget: TranslatorBudget, maxBytes: number, sizes?: TurnStringSizes): Promise<unknown> {
   try {
-    return await readJsonRequestBody(req, budget, maxBytes);
+    return await readBoundedJsonRequestBody(req, maxBytes, budget, { sizes });
   } catch (err) {
     if (isTranslatorBudgetExceededError(err)) throw err;
     throw markProxyError(new AnthropicRequestError(err instanceof Error && messagesOverflowPresentation(err.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : "Invalid JSON body"));
@@ -620,14 +621,18 @@ export async function handleClaudeMessages(
   ingress: ClaudeIngressOptions = {},
 ): Promise<Response> {
   const translatorBudget = createTranslatorBudget();
+  // One reuse table per turn, dropped on every exit once the request side is done.
+  const sizes = TurnStringSizes.open(translatorBudget);
   try {
-    const response = await handleClaudeMessagesWithBudget(req, config, logCtx, translatorBudget, logIds, requestPolicy, ingress);
+    const response = await handleClaudeMessagesWithBudget(req, config, logCtx, translatorBudget, sizes, logIds, requestPolicy, ingress);
     const finalized = carryProxyError(response, finalizeTranslatorBudgetResponse(response, translatorBudget, req.signal));
     const evidence = comboFailureEvidence(response);
     return normalizeMessagesProxyRefusal(req, evidence === undefined ? finalized : attachComboFailureEvidence(finalized, evidence));
   } catch (error) {
     translatorBudget.dispose();
     throw error;
+  } finally {
+    sizes.release();
   }
 }
 
@@ -704,6 +709,7 @@ async function handleClaudeMessagesWithBudget(
   config: OcxConfig,
   logCtx: RequestLogContext,
   translatorBudget: TranslatorBudget,
+  sizes: TurnStringSizes,
   logIds?: {
     requestId: string; start: number; turnAdmissionLease?: AdmissionLease; admission?: DataPlaneAdmission;
     advisorAdmissionPolicy?: CapturedAdmissionPolicy;
@@ -722,6 +728,12 @@ async function handleClaudeMessagesWithBudget(
   const cc = claudeCodeForIngress(config.claudeCode, ingress.claudeIntercept === true);
   let nativeComboSource = false;
 
+  const clientCancelledResponse = (): Response => {
+    if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
+    const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");
+    if (logIds) response.headers.set("x-opencodex-request-id", logIds.requestId);
+    return response;
+  };
   let hybridBody: Rec | undefined;
   let hybridRefusalMessage = "Hybrid Messages body is invalid; expected supported content encoding and a JSON object with a non-empty model";
   if (ingress.hybridMessages) {
@@ -731,6 +743,7 @@ async function handleClaudeMessagesWithBudget(
       const body = await readBoundedJsonRequestBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
         retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
         rejectDuplicateTopLevelKeys: true,
+        sizes,
       });
       if (!isRec(body) || typeof body.model !== "string" || !body.model || !wire) throw markProxyError(new AnthropicRequestError("model is required"));
       const model = body.model;
@@ -743,12 +756,7 @@ async function handleClaudeMessagesWithBudget(
       hybridBody = body;
     } catch (error) {
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
-      if (req.signal.aborted) {
-        if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
-        const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");
-        if (logIds) response.headers.set("x-opencodex-request-id", logIds.requestId);
-        return response;
-      }
+      if (req.signal.aborted) return clientCancelledResponse();
       const oversized = error instanceof DecompressedBodyTooLargeError || isTranslatorBudgetExceededError(error);
       const response = anthropicErrorResponse(oversized ? 413 : 400, oversized
         ? "Hybrid Messages request exceeds the body limit"
@@ -825,7 +833,7 @@ async function handleClaudeMessagesWithBudget(
   // The Advisor caller policy is the admitted snapshot: capture it before the first await (#7859).
   const advisorAdmissionPolicy = logIds?.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, logIds?.admission);
   try {
-    anthropicBody = hybridBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
+    anthropicBody = hybridBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), sizes);
     if (isRec(anthropicBody)) {
       const shape = claudeRequestShape(req.headers, anthropicBody);
       const headerSession = alias ?? safeCallerSessionId(req.headers.get("x-claude-code-session-id"));
@@ -1006,6 +1014,12 @@ async function handleClaudeMessagesWithBudget(
       };
       delete anthropicBody.thinking;
     }
+    // Routed and hybrid turns both arrive here after the body read, its accounting and (hybrid) the
+    // session-lane claim; native, strict and count_tokens turns never reach translation and never poll.
+    if (sizes.needsPollBeforeTranslation) {
+      await Bun.sleep(1);
+      if (req.signal.aborted) return clientCancelledResponse();
+    }
     // On the direct lane the core receives only the request settings; the conversation is
     // already decoded into the IR. Without a plan the translation below runs as before.
     directPlan = ingress.hybridMessages ? undefined : planMessagesAntigravityDirect(anthropicBody, cc, config, translatorBudget, cacheAgentId);
@@ -1031,7 +1045,7 @@ async function handleClaudeMessagesWithBudget(
     // fields only, so the caller intent is applied to the TRANSLATED body rather than the
     // inbound one.
     if (fastRow) internalBody.service_tier = "priority";
-    internalBodyBytes = jsonUtf8Bytes(internalBody);
+    internalBodyBytes = jsonUtf8Bytes(internalBody, undefined, sizes);
     translatorBudget.chargeRetained(internalBodyBytes, { kind: "request_copies" });
     if (directPlan) directSettingsBodyBytes = internalBodyBytes;
     cacheKeySource = translation.cacheKeySource;
@@ -1089,7 +1103,7 @@ async function handleClaudeMessagesWithBudget(
     const thinking = claudeThinkingProjection();
     const key = `${thinking.text}|${thinking.signature}|${thinking.redacted}`;
     if (requestTokenFloor === undefined || requestTokenFloorKey !== key) {
-      requestTokenFloor = estimateClaudeRequestTokens(anthropicBody as Rec, requestedModel, thinking);
+      requestTokenFloor = estimateClaudeRequestTokens(anthropicBody as Rec, requestedModel, thinking, sizes);
       requestTokenFloorKey = key;
     }
     return requestTokenFloor;
@@ -1107,7 +1121,7 @@ async function handleClaudeMessagesWithBudget(
       internalBody = translation.body;
       if (fastRow) internalBody.service_tier = "priority";
       if (internalBody.stream !== true) internalBody.stream = true;
-      internalBodyBytes = jsonUtf8Bytes(internalBody);
+      internalBodyBytes = jsonUtf8Bytes(internalBody, undefined, sizes);
       internalBodyMutated = false;
       translatorBudget.chargeRetained(internalBodyBytes, { kind: "request_copies" });
       cacheKeySource = translation.cacheKeySource;
@@ -1462,7 +1476,7 @@ async function handleClaudeMessagesWithBudget(
         internalBodyMutated = true;
       }
     }
-    preParsedBodyBytes = internalBodyMutated ? jsonUtf8Bytes(internalBody) : internalBodyBytes;
+    preParsedBodyBytes = internalBodyMutated ? jsonUtf8Bytes(internalBody, undefined, sizes) : internalBodyBytes;
     internalReq = new Request("http://localhost/v1/responses", {
       method: "POST",
       headers,

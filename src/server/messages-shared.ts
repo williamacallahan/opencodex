@@ -30,6 +30,7 @@ import { countCjk, estimateTokensFromCharacterCounts } from "../lib/token-estima
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
 import { httpStatusFromTerminalError } from "../lib/errors";
 import { AnthropicRequestError, isRec, type Rec } from "../claude/inbound-records";
+import type { TurnStringSizes } from "../lib/turn-string-sizes";
 import type { RequestLogContext } from "./request-log";
 import { recordGenerationEvent } from "./request-log-generation-window";
 import { recordLocalFailureDetail } from "./request-log-failure-detail";
@@ -658,11 +659,15 @@ function estimateBase64AttachmentTokens(data: string): number {
  * describes the prompt this proxy forwards rather than the one the caller typed. Omitted, the
  * whole body counts — correct for the Anthropic-native wire, where nothing is projected away.
  * See `claude-request-projection.ts` for why a routed wire must project it out.
+ *
+ * `sizes` holds this turn's measurements of its large strings, so they are not serialized and
+ * scanned for CJK again; the estimate equals the one computed without it.
  */
 export function estimateClaudeRequestTokens(
   raw: { system?: unknown; messages?: unknown; tools?: unknown },
   modelId: string | undefined,
   thinking: ClaudeThinkingProjection = CLAUDE_NATIVE_THINKING,
+  sizes?: TurnStringSizes,
 ): number {
   let attachmentTokens = 0;
   // Blank base64 payloads ONLY in protocol content positions: message content blocks and
@@ -718,16 +723,38 @@ export function estimateClaudeRequestTokens(
     }
     return copy ?? messages;
   };
+  // A string measured this turn is serialized as "" and its recorded quoted length and CJK count
+  // are added back, so the totals equal serializing and scanning the full text.
+  let reusedChars = 0;
+  let reusedCjk = 0;
+  const serialize = (value: unknown): string => {
+    if (!sizes || sizes.empty) return JSON.stringify(value);
+    return JSON.stringify(value, (_key, field) => {
+      const measure = typeof field === "string" ? sizes?.lookup(field) : undefined;
+      if (!measure) return field;
+      reusedChars += measure.chars - 2;
+      reusedCjk += measure.cjk;
+      return "";
+    });
+  };
   const parts: string[] = [];
-  if (raw.system !== undefined) parts.push(typeof raw.system === "string" ? raw.system : JSON.stringify(raw.system));
+  if (typeof raw.system === "string") {
+    // Counted as-is, unquoted: its length is the text's and its CJK count is the recorded one.
+    const recorded = sizes?.lookup(raw.system);
+    if (recorded) {
+      reusedChars += raw.system.length;
+      reusedCjk += recorded.cjk;
+      parts.push("");
+    } else parts.push(raw.system);
+  } else if (raw.system !== undefined) parts.push(serialize(raw.system));
   if (raw.messages !== undefined) {
     const projected = projectClaudeRequest(raw, thinking);
-    parts.push(JSON.stringify(sanitizedMessages(projected.messages)));
+    parts.push(serialize(sanitizedMessages(projected.messages)));
   }
-  if (raw.tools !== undefined) parts.push(JSON.stringify(raw.tools));
+  if (raw.tools !== undefined) parts.push(serialize(raw.tools));
   if (parts.length === 0) return Math.max(1, attachmentTokens);
-  let totalChars = parts.length - 1; // Matches "\n" join separators as non-CJK chars.
-  let totalCjk = 0;
+  let totalChars = reusedChars + parts.length - 1; // Matches "\n" join separators as non-CJK chars.
+  let totalCjk = reusedCjk;
   for (const part of parts) {
     totalChars += part.length;
     totalCjk += countCjk(part);

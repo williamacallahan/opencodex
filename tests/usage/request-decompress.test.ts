@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
 import {
   DecompressedBodyTooLargeError,
   decodeRequestBody,
@@ -757,5 +758,40 @@ describe("a decode whose caller cancelled is not waited for", () => {
     const outcome = await decodeRequestBody(gzipSync(Buffer.from("ok")), "gzip", undefined, AbortSignal.abort(reason))
       .then(() => "decoded" as const, (error: unknown) => error);
     expect(outcome).toBe(reason);
+  });
+});
+
+describe("a Messages body read with a per-turn string-size table", () => {
+  const TWO_MIB = 2 * 1024 * 1024;
+  /** A JSON object whose encoded size is exactly `totalBytes`. */
+  const bodyOfBytes = (totalBytes: number): { text: string; value: { t: string } } => {
+    const filler = "a".repeat(totalBytes - '{"t":""}'.length);
+    return { text: `{"t":"${filler}"}`, value: { t: filler } };
+  };
+  const post = (body: BodyInit): Request => new Request("http://localhost/v1/messages", { method: "POST", body });
+
+  test("returns the parsed body and reports whether it is large enough to poll before translation", async () => {
+    const small = new TurnStringSizes();
+    expect(await readBoundedJsonRequestBody(post(bodyOfBytes(1000).text), 4 * TWO_MIB, undefined, { sizes: small }))
+      .toEqual(bodyOfBytes(1000).value);
+    expect(small.needsPollBeforeTranslation).toBe(false);
+
+    const below = new TurnStringSizes();
+    await readBoundedJsonRequestBody(post(bodyOfBytes(TWO_MIB - 1).text), 4 * TWO_MIB, undefined, { sizes: below });
+    expect(below.needsPollBeforeTranslation).toBe(false);
+
+    const large = new TurnStringSizes();
+    expect(await readBoundedJsonRequestBody(post(bodyOfBytes(TWO_MIB).text), 4 * TWO_MIB, undefined, { sizes: large }))
+      .toEqual(bodyOfBytes(TWO_MIB).value);
+    expect(large.needsPollBeforeTranslation).toBe(true);
+  });
+
+  test("admits a body exactly at the limit and refuses one byte over it", async () => {
+    const { text, value } = bodyOfBytes(TWO_MIB);
+    const limit = new TextEncoder().encode(text).byteLength;
+    expect(await readBoundedJsonRequestBody(post(text), limit, undefined, { sizes: new TurnStringSizes() })).toEqual(value);
+    const error = await captureBodyTooLarge(() =>
+      readBoundedJsonRequestBody(post(text), limit - 1, undefined, { sizes: new TurnStringSizes() }));
+    expect(error).toMatchObject({ limit: limit - 1 });
   });
 });
