@@ -14,6 +14,7 @@ import { classifyCredential } from "../routing/identity-domains";
 import type { OcxProviderConfig, OcxUsage } from "../types";
 import { anthropicUsageToOcx, type PassthroughBodyGuard } from "./messages-shared";
 import type { NativeOAuthBinding } from "./messages-native-oauth";
+import { PromptCacheContinuity, type ContinuityEstimate, type ContinuityTurn } from "./prompt-cache-continuity";
 import type { PromptCacheOutcomeInput } from "./prompt-cache-outcome";
 import type { PrefixWalk } from "./prompt-cache-prefix";
 import { PromptCacheReuseLedger, type ReuseClassification, type SendObservation } from "./prompt-cache-reuse";
@@ -67,6 +68,7 @@ const faultDetail = (error: unknown) => (error instanceof Error ? `${error.name}
 
 class NativeCacheObserver {
   readonly ledger = new PromptCacheReuseLedger();
+  readonly continuity = new PromptCacheContinuity();
   readonly bindings = new WeakMap<RequestLogContext, ObservedSend>();
   readonly pending = new Map<number, ObservedSend>();
   readonly detachShutdown = registerOptionalShutdownHook("prompt-cache-observations", () => stopNativePromptCacheObservations());
@@ -371,6 +373,10 @@ export function observeNativePromptCacheResponse(source: ReadableStream<Uint8Arr
 }
 export function nativePromptCacheOutcome(logCtx: RequestLogContext | undefined, input: PromptCacheOutcomeInput) {
   return observations().finish(logCtx, input);
+}
+/** Shares the ledger's lifetime, so a stopped observer forgets every conversation's previous turn. */
+export function estimatePromptCacheContinuity(turn: ContinuityTurn): ContinuityEstimate {
+  return observations().continuity.observe(turn);
 }
 export function stopNativePromptCacheObservations(): void {
   observer?.close();

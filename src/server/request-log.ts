@@ -1625,6 +1625,7 @@ function writeFinalRequestLog(
     succeeded: effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete",
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     comboParent: isCombo,
+    startedAt: start,
     ...(logCtx.conversationId ? { conversationId: logCtx.conversationId } : {}),
   }, logCtx));
   // Formatted from the finalized snapshot, so the ring shows exactly what the ledger holds.

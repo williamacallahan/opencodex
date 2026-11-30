@@ -390,8 +390,29 @@ and dispatch-based expiry. A reader finishing before its matching predecessor fi
 loss denominator. Missing, contradictory or unattributable final measurements leave the affected
 prefix unknown rather than retain or select an opening denominator. Failed sends,
 local answers and combo-parent summaries do not supply expected-token denominators. Combo children
-are excluded before capture. Translated transports and relays with hidden accounts remain explicitly
-unknown; relay detection uses the matching `nativeCacheProvider` and `sentProvider` context fields.
+are excluded before capture. Translated transports and relays with hidden accounts get no ledger
+verdict; relay detection uses the matching `nativeCacheProvider` and `sentProvider` context fields.
+
+`src/server/prompt-cache-continuity.ts` estimates reuse for every eligible turn the ledger leaves
+`unknown`, except `worker_failed`, `credential_changed` and `cache_domain_changed`, which recordings
+count by name. That covers every route that is not a first-party Anthropic send (the ChatGPT pool,
+codex-lb, Kimi) and Anthropic turns whose prefix the ledger could not anchor. It keeps, per
+conversation key, served model and Claude Code agent id (a subagent that shares its parent's key has
+its own transcript), the previous turn's serving account, prompt size, finish time and
+request-shape hashes, for up to 16,384 histories. A turn that arrives within 5 minutes of that
+finish, on the same account, with a prompt at least half the previous one, reports
+`reuse/token_continuity`: it expected the smaller of the two prompts rounded down to 128 tokens, and
+a turn that read under 90% of that reports the difference as `lost_cached_tokens` with a
+`break_cause` (`tools_changed`, `system_changed`, `first_message_changed`, `prompt_shrunk`,
+`request_unchanged`, or `request_unknown` when the request was not Claude Messages and recorded no
+shape). A turn that read 90% or more expects exactly what it read, so an ordinary shortfall is never
+loss. A first turn reports `fill/no_observed_predecessor`, a later arrival `expired/ttl_elapsed`,
+another account `moved/credential_changed`, and a prompt under half the previous one
+`fill/prefix_changed`; none of those carries expected or lost tokens. The estimate reads token
+counts, not prefix bytes, so it under-counts loss after the 5-minute horizon and cannot say which
+bytes changed. Before it existed no alert evaluated an OpenAI turn: all 16,540 turns of the two
+OpenAI routes logged `unknown` over 12 hours on 2026-11-30 while 62 of them re-read 22 million
+tokens the turn before had cached (`tests/usage/prompt-cache-continuity.test.ts`).
 
 The native observer records dispatch identity before sending and readiness from a valid complete
 `message_start`, or a valid buffered Messages result. Non-strict prefill is observed before OAuth

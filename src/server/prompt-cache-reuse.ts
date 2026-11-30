@@ -8,7 +8,9 @@ type CoverageReason = "tracking_horizon" | "startup" | "capacity_evicted" | "wor
 export type ReuseReason = CoverageReason | PrefixUnsupportedReason | "same_account_anchor" | "shared_cache_domain" | "cache_domain_changed" | "credential_changed" | "ttl_elapsed"
   | "prefill_overlap" | "no_observed_predecessor" | "prefill_unconfirmed" | "history_unavailable"
   | "lookback_gap" | "breakpoints_removed" | "prefix_changed" | "hidden_account" | "predecessor_pending"
-  | "send_unavailable" | "epoch_changed";
+  | "send_unavailable" | "epoch_changed"
+  /** Estimated from token counts by prompt-cache-continuity.ts, not anchored on a hashed prefix. */
+  | "token_continuity";
 export interface ReuseClassification {
   readonly reuse_expectation: "reuse" | "moved" | "expired" | "overlap" | "fill" | "unknown";
   readonly reuse_reason: ReuseReason;
