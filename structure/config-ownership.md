@@ -62,7 +62,10 @@ before the tombstone can still create its file afterwards; see the last item bel
   including one from a process that cached the ownership earlier, is refused as an uninstall in
   progress, not treated as an unowned home. A home cached as unowned is re-read on later
   registrations, so an owner marker another process writes late is picked up, and a root that has
-  become empty is claimed like an absent one. An uncached or previously unowned registration with a
+  become empty is claimed like an absent one. A populated home with no manifest is listed once to
+  establish that; later registrations only check that one entry seen then still exists, and list
+  again when it does not, so an atomic write to a home that predates ownership metadata does not
+  list the directory on the serving thread. An uncached or previously unowned registration with a
   manifest but no valid matching ownership pair waits up to 100 ms for publication to finish, including when the owner
   file exists but its JSON is still being written. A complete pair loads immediately; a tombstoned
   manifest without an owner is not treated as creation. Expiry records nothing, and damaged or

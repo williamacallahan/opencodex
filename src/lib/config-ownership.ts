@@ -157,6 +157,35 @@ const warnedFullManifest = new Set<string>();
  */
 const expiredCreationWait = new Map<string, string>();
 /**
+ * For a home found populated with no ownership metadata: one entry name that listing saw. Only an
+ * empty directory can be given ownership, and deciding that lists the directory. Registrations run
+ * on every atomic write, so a home that predates ownership metadata would otherwise be listed on
+ * the serving thread for each one. While the remembered entry still exists the directory is not
+ * empty, so it is not listed again; once it is gone the next registration lists it afresh.
+ */
+const populatedUnownedHome = new Map<string, string>();
+
+/** An entry of a populated home likely to outlive the next write: not an atomic-write temporary. */
+function populatedHomeWitness(configDir: string): string | undefined {
+  try {
+    const names = readdirSync(configDir);
+    return names.find(name => !name.endsWith(".tmp")) ?? names[0];
+  } catch {
+    return undefined;
+  }
+}
+
+function homeStillHolds(configDir: string, name: string | undefined): boolean {
+  if (name === undefined) return false;
+  try {
+    lstatSync(join(configDir, name));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Open while this process runs `ocx uninstall` itself. Its own registrations then skip the
  * tombstone check: the same process runs removeOwnedConfigState afterwards, whose locked snapshot
  * includes whatever they add, so nothing it records is orphaned. Without this, a rerun after an
@@ -240,6 +269,7 @@ export function reconcileConfigOwnershipRoots(context: GenerationContext): numbe
     if (hasLiveOwnedPath) continue;
     ownershipCache.delete(root);
     expiredCreationWait.delete(root);
+    populatedUnownedHome.delete(root);
     removed += 1;
   }
   lastReconciledGeneration = context.generation;
@@ -555,6 +585,7 @@ export function initializeConfigOwnership(configDir: string): boolean {
   if (!existsSync(configDir)) {
     ownershipCache.delete(cacheKey);
     expiredCreationWait.delete(cacheKey);
+    populatedUnownedHome.delete(cacheKey);
     mkdirSync(configDir, { recursive: true, mode: 0o700 });
   }
   let ownership = ownershipCache.get(cacheKey);
@@ -571,9 +602,14 @@ export function initializeConfigOwnership(configDir: string): boolean {
       // pair and lets a valid one register instead of sticking unowned.
       ownership = loadOwnership(configDir);
       if (ownership !== null) expiredCreationWait.delete(cacheKey);
+    } else if (observed === null && ownership === null && homeStillHolds(configDir, populatedUnownedHome.get(cacheKey))) {
+      // No manifest, and an entry the last listing saw is still there: not empty, so nothing to load or create.
     } else {
       ownership = loadOrCreateOwnership(configDir);
       const current = creationWaitIdentity(configDir);
+      const witness = ownership === null && current === null ? populatedHomeWitness(configDir) : undefined;
+      if (witness !== undefined) populatedUnownedHome.set(cacheKey, witness);
+      else populatedUnownedHome.delete(cacheKey);
       // Record only the identity the wait actually ran out on: unchanged across it, so its last
       // failed read describes the same state. A pair that changed during the wait, including one
       // that completed just after that read, spends its own wait on the next registration.
