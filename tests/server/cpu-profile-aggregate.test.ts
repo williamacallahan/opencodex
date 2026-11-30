@@ -84,7 +84,13 @@ describe("aggregateCpuProfile", () => {
 
   test("an empty capture yields empty lists", async () => {
     expect(await aggregateCpuProfile({ traces: [], sources: [] }, ROOT)).toEqual({
-      samples: 0, topSelf: [], topInclusive: [], topStacks: [],
+      samples: 0,
+      busyRuns: {
+        count: 0, totalMs: 0, longestMs: 0, timestampsUsable: true,
+        histogram: [5, 20, 50, 100, 250, 500, null].map(upToMs => ({ upToMs, runs: 0, totalMs: 0 })),
+      },
+      longestRuns: [],
+      topSelf: [], topInclusive: [], topStacks: [],
     });
   });
 });
@@ -168,5 +174,105 @@ describe("distinct-key cap", () => {
   test("droppedSamples is absent when every sample was counted", async () => {
     const result = await aggregateCpuProfile({ traces: [{ frames: [js("a", `${ROOT}/src/a.ts`, 1)] }], sources: [] }, ROOT);
     expect("droppedSamples" in result).toBe(false);
+  });
+});
+
+describe("busy runs", () => {
+  // 0.0625 s is exact in binary, so gaps of whole intervals compare without rounding noise.
+  const INTERVAL = 0.0625;
+  const leaf = js("leaf", `${ROOT}/src/leaf.ts`, 4);
+  const handler = js("handler", `${ROOT}/src/handler.ts`, 9);
+  type Sample = { timestamp?: number; frames: TestFrame[] };
+  /** `count` samples one interval apart from `start`. */
+  const burst = (start: number, count: number, frames: TestFrame[] = [leaf, handler]): Sample[] =>
+    Array.from({ length: count }, (_, index) => ({ timestamp: start + index * INTERVAL, frames }));
+  const runsOf = (traces: Sample[]) => aggregateCpuProfile({ interval: INTERVAL, traces, sources: [] }, ROOT);
+
+  test("three runs separated by idle gaps get exact counts, buckets, order and offsets", async () => {
+    const result = await runsOf([
+      ...burst(0, 1),
+      ...burst(1, 3),
+      ...burst(3, 6),
+      ...burst(3 + 6 * INTERVAL, 3, [handler, native("parse"), js("ext", "/opt/elsewhere/x.js", 1), js("emit", "node:events", 2, 9)]),
+    ]);
+    expect(result.busyRuns).toEqual({
+      count: 3,
+      totalMs: 812.5,
+      longestMs: 562.5,
+      timestampsUsable: true,
+      histogram: [
+        { upToMs: 5, runs: 0, totalMs: 0 },
+        { upToMs: 20, runs: 0, totalMs: 0 },
+        { upToMs: 50, runs: 0, totalMs: 0 },
+        { upToMs: 100, runs: 1, totalMs: 62.5 },
+        { upToMs: 250, runs: 1, totalMs: 187.5 },
+        { upToMs: 500, runs: 0, totalMs: 0 },
+        { upToMs: null, runs: 1, totalMs: 562.5 },
+      ],
+    });
+    expect(result.longestRuns.map(run => [run.startOffsetMs, run.durationMs, run.samples])).toEqual([
+      [3000, 562.5, 9],
+      [1000, 187.5, 3],
+      [0, 62.5, 1],
+    ]);
+  });
+
+  test("a run's phases rank repository functions by inclusive samples and leave native, external and built-in frames out", async () => {
+    const result = await runsOf([
+      ...burst(0, 6),
+      ...burst(6 * INTERVAL, 3, [handler, native("parse"), js("ext", "/opt/elsewhere/x.js", 1), js("emit", "node:events", 2, 9)]),
+    ]);
+    expect(result.longestRuns[0]!.phases).toEqual([
+      { function: "handler", source: "src/handler.ts", samples: 9, share: 1 },
+      { function: "leaf", source: "src/leaf.ts", samples: 6, share: 0.6667 },
+    ]);
+    expect(JSON.stringify(result.longestRuns)).not.toContain(ROOT);
+  });
+
+  test("a sample with no frames stays in its run and counts toward the run's samples", async () => {
+    const result = await runsOf([...burst(0, 1), { timestamp: INTERVAL, frames: [] }, ...burst(2 * INTERVAL, 2)]);
+    expect(result.busyRuns.count).toBe(1);
+    expect(result.longestRuns[0]).toMatchObject({ samples: 4, durationMs: 250 });
+    expect(result.longestRuns[0]!.phases[0]).toEqual({ function: "handler", source: "src/handler.ts", samples: 3, share: 0.75 });
+  });
+
+  test("more than eight runs keeps the eight longest, longest first, and counts them all", async () => {
+    const traces = Array.from({ length: 10 }, (_, index) => burst(index * 100, index + 1)).flat();
+    const result = await runsOf(traces);
+    expect(result.busyRuns.count).toBe(10);
+    expect(result.longestRuns.map(run => run.samples)).toEqual([10, 9, 8, 7, 6, 5, 4, 3]);
+  });
+
+  test("a run still open at the end of the capture is closed and counted", async () => {
+    const result = await runsOf(burst(5, 4));
+    expect(result.busyRuns.count).toBe(1);
+    expect(result.longestRuns).toHaveLength(1);
+    expect(result.longestRuns[0]).toMatchObject({ startOffsetMs: 0, durationMs: 250, samples: 4 });
+  });
+
+  test("a gap of exactly three intervals continues the run and a larger gap splits it", async () => {
+    const same = await runsOf([{ timestamp: 0, frames: [leaf] }, { timestamp: 3 * INTERVAL, frames: [leaf] }]);
+    const split = await runsOf([{ timestamp: 0, frames: [leaf] }, { timestamp: 4 * INTERVAL, frames: [leaf] }]);
+    expect(same.busyRuns.count).toBe(1);
+    expect(split.busyRuns.count).toBe(2);
+  });
+
+  test("missing or non-finite timestamps make the whole capture one run sized by its samples", async () => {
+    const result = await runsOf([{ frames: [leaf] }, { timestamp: Number.NaN, frames: [leaf] }, { timestamp: Number.POSITIVE_INFINITY, frames: [leaf] }, { frames: [] }, { frames: [leaf] }]);
+    expect(result.busyRuns).toMatchObject({ count: 1, timestampsUsable: false, longestMs: 312.5 });
+    expect(result.longestRuns[0]).toMatchObject({ startOffsetMs: 0, samples: 5 });
+  });
+
+  test("a timestamp that does not increase stays in the current run", async () => {
+    const result = await runsOf([0, INTERVAL, INTERVAL, 0.03, 2 * INTERVAL].map(timestamp => ({ timestamp, frames: [leaf] })));
+    expect(result.busyRuns).toMatchObject({ count: 1, timestampsUsable: true });
+    expect(result.longestRuns[0]).toMatchObject({ samples: 5, durationMs: 187.5 });
+  });
+
+  test("without a declared interval the median step between samples stands in for it", async () => {
+    const traces = [...burst(0, 3), ...burst(1, 2)];
+    const result = await aggregateCpuProfile({ traces, sources: [] }, ROOT);
+    expect(result.busyRuns).toMatchObject({ count: 2, timestampsUsable: true });
+    expect(result.longestRuns.map(run => run.durationMs)).toEqual([187.5, 125]);
   });
 });

@@ -6,9 +6,11 @@
  * Only bounded plain-ASCII function names, this repository's relative source paths, built-in
  * specifiers and line numbers leave it. Absolute paths never do: a path under the repository root
  * is made relative, any other absolute path is reduced to its file name, and a source of an
- * unrecognized form is "(unknown)".
+ * unrecognized form is "(unknown)". A time-ordered view of how long the thread stays busy without
+ * a break is folded in the same pass by `cpu-profile-runs.ts`.
  */
 import type { SamplingProfileStackTraces } from "bun:jsc";
+import { createRunTracker, sampleIntervalSeconds, type CpuProfileBusyRuns, type CpuProfileRun, type CpuProfileRunTracker } from "./cpu-profile-runs";
 
 export const CPU_PROFILE_LIST_LIMIT = 40;
 export const CPU_PROFILE_STACK_DEPTH = 16;
@@ -31,7 +33,10 @@ const MAX_SERIALIZATIONS = 8;
 type Frame = SamplingProfileStackTraces["traces"][number]["frames"][number];
 
 export interface CpuProfileStackTraces {
-  traces: Array<{ frames: Array<Pick<Frame, "name" | "sourceID" | "sourceURL" | "line">> }>;
+  /** Seconds between samples, as the profiler declares it. */
+  interval?: number;
+  /** `timestamp` is seconds on a monotonic clock; only differences between samples mean anything. */
+  traces: Array<{ timestamp?: number; frames: Array<Pick<Frame, "name" | "sourceID" | "sourceURL" | "line">> }>;
   sources: Array<Pick<SamplingProfileStackTraces["sources"][number], "sourceID" | "url">>;
 }
 
@@ -56,12 +61,16 @@ export interface CpuProfileAggregate {
   topStacks: CpuProfileStackEntry[];
   /** Samples a full ranking had no room to record; absent when every sample was counted. */
   droppedSamples?: number;
+  busyRuns: CpuProfileBusyRuns;
+  longestRuns: CpuProfileRun[];
 }
 
 interface ResolvedFrame {
   name: string;
   source: string;
   line: number | undefined;
+  /** True when the source is a file of this repository, so a phase of a run can name it. */
+  inRepo: boolean;
 }
 
 /** Bounds the size and keeps the output plain: only printable ASCII leaves. */
@@ -84,12 +93,15 @@ function renderSource(raw: string, repoRoot: string | null): string {
   return `(external)/${plain(location.slice(location.lastIndexOf("/") + 1), FUNCTION_NAME_MAX_CHARS)}`;
 }
 
+const isRepositorySource = (source: string): boolean =>
+  source !== "(native)" && source !== SOURCE_UNKNOWN && !source.startsWith("(external)/") && !BUILTIN_SOURCE.test(source);
+
 function resolveFrame(frame: CpuProfileStackTraces["traces"][number]["frames"][number], urls: Map<number, string>, repoRoot: string | null): ResolvedFrame {
   const name = frame.name ? plain(frame.name, FUNCTION_NAME_MAX_CHARS) : "(anonymous)";
   const raw = frame.sourceURL || urls.get(frame.sourceID);
   const source = frame.sourceID === NATIVE_SOURCE_ID ? "(native)" : raw ? renderSource(raw, repoRoot) : SOURCE_UNKNOWN;
   const line = Number.isInteger(frame.line) && frame.line > 0 && frame.line !== UNKNOWN_LINE ? frame.line : undefined;
-  return { name, source, line };
+  return { name, source, line, inRepo: isRepositorySource(source) };
 }
 
 function render(frame: ResolvedFrame): string {
@@ -120,7 +132,7 @@ interface FoldState {
   dropped: number;
 }
 
-function foldTrace(state: FoldState, frameList: CpuProfileStackTraces["traces"][number]["frames"], urls: Map<number, string>, repoRoot: string | null): void {
+function foldTrace(state: FoldState, frameList: CpuProfileStackTraces["traces"][number]["frames"], urls: Map<number, string>, repoRoot: string | null, runs: CpuProfileRunTracker): void {
   if (frameList.length === 0) return;
   const frames = frameList.map(frame => resolveFrame(frame, urls, repoRoot));
   const innermost = frames[0]!;
@@ -130,6 +142,7 @@ function foldTrace(state: FoldState, frameList: CpuProfileStackTraces["traces"][
     const key = `${frame.name}\0${frame.source}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    if (frame.inRepo) runs.countPhase(key, frame);
     counted = bump(state.inclusive, key, { ...frame, line: undefined }) && counted;
   }
   const rendered = frames.slice(0, CPU_PROFILE_STACK_DEPTH).map(render);
@@ -146,9 +159,13 @@ export async function aggregateCpuProfile(stackTraces: CpuProfileStackTraces, re
   for (const source of stackTraces.sources) if (source.url) urls.set(source.sourceID, source.url);
 
   const state: FoldState = { self: new Map(), inclusive: new Map(), stacks: new Map(), dropped: 0 };
+  const runs = createRunTracker(sampleIntervalSeconds(stackTraces.interval, stackTraces.traces));
   const total = stackTraces.traces.length;
   for (let index = 0; index < total; index++) {
-    foldTrace(state, stackTraces.traces[index]!.frames, urls, repoRoot);
+    const trace = stackTraces.traces[index]!;
+    // Before the empty-stack return in foldTrace: a sample with no frames was still taken while executing.
+    runs.beginSample(trace.timestamp);
+    foldTrace(state, trace.frames, urls, repoRoot, runs);
     if ((index + 1) % CPU_PROFILE_FOLD_SLICE === 0) await nextTurn();
   }
 
@@ -164,17 +181,29 @@ export async function aggregateCpuProfile(stackTraces: CpuProfileStackTraces, re
   return {
     samples: total,
     ...(state.dropped > 0 ? { droppedSamples: state.dropped } : {}),
+    ...runs.finish(),
     topSelf: ranked(state.self, CPU_PROFILE_LIST_LIMIT).map(toEntry),
     topInclusive: ranked(state.inclusive, CPU_PROFILE_LIST_LIMIT).map(toEntry),
     topStacks: ranked(state.stacks, CPU_PROFILE_LIST_LIMIT).map(({ value, samples }) => ({ frames: value, samples, share: share(samples) })),
   };
 }
 
-/** Halves the three lists together, at most seven times, until the serialized body fits. */
-export function fitCpuProfileBody<T extends Pick<CpuProfileAggregate, "topSelf" | "topInclusive" | "topStacks">>(body: T): T {
+type FittableBody = Pick<CpuProfileAggregate, "topSelf" | "topInclusive" | "topStacks"> & { longestRuns?: CpuProfileRun[] };
+const exceedsBodyCap = (body: FittableBody): boolean => Buffer.byteLength(JSON.stringify(body)) > CPU_PROFILE_BODY_MAX_BYTES;
+
+/**
+ * Halves the three lists together, at most seven times, until the serialized body fits. The run
+ * summaries are small and fixed in size; they give way only after the lists are empty.
+ */
+export function fitCpuProfileBody<T extends FittableBody>(body: T): T {
   for (let serialization = 1; serialization <= MAX_SERIALIZATIONS; serialization++) {
-    if (Buffer.byteLength(JSON.stringify(body)) <= CPU_PROFILE_BODY_MAX_BYTES) break;
+    if (!exceedsBodyCap(body)) break;
     for (const list of [body.topStacks, body.topInclusive, body.topSelf]) list.length >>= 1;
+  }
+  const fitting: FittableBody = body;
+  if (fitting.longestRuns && exceedsBodyCap(fitting)) {
+    for (const run of fitting.longestRuns) run.phases = [];
+    if (exceedsBodyCap(fitting)) fitting.longestRuns = [];
   }
   return body;
 }
