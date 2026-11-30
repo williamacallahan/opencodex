@@ -13,6 +13,8 @@
  * already accepted into the FIFO that fails later is counted once and cannot throw to anyone.
  * A resumed descriptor that is not the literal file refuses the resume instead: it is closed,
  * every held row stays in order, and the appender is frozen again under a new fence.
+ * A home bound to an archive also writes every held row to a journal (`ledger-append-journal.ts`)
+ * before the call returns, so a killed process loses none of them; replay applies it at startup.
  *
  * Bun has no descriptor-relative opens or directory-descriptor chmod, so a path can still be
  * swapped between a check and the next syscall; the checks narrow that window, they do not close it.
@@ -31,8 +33,10 @@ import {
   spendLedgerStorageHomeIdentity,
   spendLedgerStoragePath,
 } from "../lib/spend-ledger-owner";
+import type { BoundArchiveBinding } from "./archive-catalog";
 import { recordFencedLedgerAppendFailure } from "./ledger-append-accounting";
 import {
+  closeLedgerFd,
   consumeLedgerSuccessor,
   handleFor,
   isIssuedLedgerSuccessor,
@@ -49,12 +53,12 @@ import {
   type LedgerHome,
   type LedgerSuccessorHandle,
 } from "./ledger-append-io";
+import { HeldLedgerJournal, takeReplayGrant, type JournalSliceResult } from "./ledger-append-journal";
+import { HELD_BYTE_LIMIT, HELD_ROW_LIMIT } from "./ledger-append-journal-file";
 
 export type { LedgerFileIdentity, LedgerSuccessorHandle } from "./ledger-append-io";
 export type LedgerAppendFence = Readonly<{ ownerGeneration: number; epoch: number }>;
 
-const HELD_ROW_LIMIT = 256;
-const HELD_BYTE_LIMIT = 8 * 1024 * 1024;
 const DRAIN_SLICE_ROWS = 32;
 const DRAIN_SLICE_BYTES = 256 * 1024;
 
@@ -80,6 +84,12 @@ interface Coordinator {
   held: HeldRow[];
   heldBytes: number;
   draining: boolean;
+  /** Only a home bound to an archive journals its held rows; any other holds them in memory as before. */
+  readonly journal: HeldLedgerJournal | null;
+  /** Rows at the head of the batch being applied whose bytes landed and whose held entry was taken. */
+  settled: number;
+  /** The row of the batch whose write failure was already counted; a retry of that row is not counted again. */
+  countedRow: number;
 }
 
 let coordinator: Coordinator | null = null;
@@ -106,8 +116,10 @@ function wakeDrainWaiters(): void {
   for (const wake of waiters) wake();
 }
 
+const idle = (active: Coordinator): boolean => active.held.length === 0 && !active.journal?.pending;
+
 function notifyIfDrained(): void {
-  if (coordinator && coordinator.held.length > 0) return;
+  if (coordinator && !idle(coordinator)) return;
   wakeDrainWaiters();
 }
 
@@ -117,12 +129,21 @@ function retire(handle: LedgerHandle): void {
   if (failure !== undefined) report(`[usage-ledger] the unfinished tail could not be fenced on close (${failure})`);
 }
 
-/** Turn on the fenced appender for this process's leased home. Throws if the spend lease is not held. */
-export function activateFencedLedgerAppends(): void {
+/**
+ * Turn on the fenced appender for this process's leased home. Throws if the spend lease is not held.
+ * With a binding the held rows are journaled, and the activation needs the grant a replay of that
+ * binding issued; without one nothing is journaled.
+ */
+export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void {
   if (coordinator) return;
   const token = mintSpendLedgerStorage("usage.jsonl");
   const path = spendLedgerStoragePath(token);
   const home = { path: dirname(path), identity: spendLedgerStorageHomeIdentity(token) };
+  let journal: HeldLedgerJournal | null = null;
+  if (binding) {
+    if (!takeReplayGrant(binding, currentSpendLedgerOwnerGeneration())) throw ledgerError("EJOURNAL_NOT_REPLAYED");
+    journal = new HeldLedgerJournal(home, path, binding.storeId);
+  }
   recordOwnedConfigPath(home.path, path);
   coordinator = {
     state: "open",
@@ -138,6 +159,9 @@ export function activateFencedLedgerAppends(): void {
     held: [],
     heldBytes: 0,
     draining: false,
+    journal,
+    settled: 0,
+    countedRow: -1,
   };
   if (!releaseHookRegistered) {
     releaseHookRegistered = true;
@@ -145,17 +169,19 @@ export function activateFencedLedgerAppends(): void {
   }
 }
 
-/** Turn it off (final lease release, tests). Rows still held are counted failed once; returns how many. */
+/** Turn it off (final lease release, tests). Rows still held in memory only are counted failed once; journaled rows stay on disk for a replay. */
 export function deactivateFencedLedgerAppends(): { failedRows: number } {
   const active = coordinator;
   if (!active) return { failedRows: 0 };
   coordinator = null;
-  const failedRows = active.held.length;
+  // Journaled rows stay on disk for a replay, except those whose journal name was found missing or replaced.
+  const failedRows = active.journal ? active.journal.lostRows() : active.held.length;
   active.held = [];
   active.heldBytes = 0;
+  active.journal?.close();
   if (active.handle) retire(active.handle);
   active.handle = null;
-  for (let index = 0; index < failedRows; index++) fail({ code: "ESHUTDOWN" });
+  for (let index = 0; index < failedRows; index++) fail({ code: active.journal ? "EJOURNAL_LOST" : "ESHUTDOWN" });
   wakeDrainWaiters();
   return { failedRows };
 }
@@ -164,19 +190,42 @@ export function fencedLedgerAppendsActive(): boolean {
   return coordinator !== null;
 }
 
-/**
- * The one place a row is held. Beyond the bound the row is counted failed and thrown, and it is
- * the newest row that is refused.
- */
-function enqueue(active: Coordinator, row: HeldRow, end: "front" | "back"): void {
-  if (active.held.length >= HELD_ROW_LIMIT || active.heldBytes + row.bytes.length > HELD_BYTE_LIMIT) {
+/** What is accepted and not yet gone: for a journaled home the rows still on disk, whether or not their held entry is gone. */
+const outstanding = (active: Coordinator): { rows: number; bytes: number } =>
+  active.journal ? active.journal.outstanding : { rows: active.held.length, bytes: active.heldBytes };
+
+/** Beyond the bound the newest row is counted failed and thrown. */
+function checkRoom(active: Coordinator, row: HeldRow): void {
+  const held = outstanding(active);
+  if (held.rows >= HELD_ROW_LIMIT || held.bytes + row.bytes.length > HELD_BYTE_LIMIT) {
     const error = ledgerError("ENOBUFS");
     fail(error);
     throw error;
   }
-  if (end === "front") active.held.unshift(row);
-  else active.held.push(row);
+}
+
+/** A row put back at the head after a refused write; it was held before, so it is never journaled twice. */
+function requeueFront(active: Coordinator, row: HeldRow): void {
+  checkRoom(active, row);
+  active.held.unshift(row);
   active.heldBytes += row.bytes.length;
+}
+
+/**
+ * The one place a new row is held. A journal write that fails counts once and throws, and the row
+ * is never queued or tried again; rows already journaled stay replayable.
+ */
+function admit(active: Coordinator, row: HeldRow): void {
+  checkRoom(active, row);
+  try {
+    active.journal?.append(row.bytes);
+  } catch (error) {
+    fail(error);
+    throw error;
+  }
+  active.held.push(row);
+  active.heldBytes += row.bytes.length;
+  if (active.journal && active.state === "open") scheduleDrain(active);
 }
 
 /** Called by appendUsageEntry with one serialized row ending in LF. `onLanded` runs once after the LF byte is written. */
@@ -190,13 +239,14 @@ export function appendFencedLedgerRow(lineWithLF: string, onLanded: () => void):
     throw error;
   }
   const row: HeldRow = { bytes: Buffer.from(lineWithLF, "utf-8"), onLanded };
-  if (active.state === "open" && active.held.length === 0) {
+  // A journaled home writes directly only once its journal is gone, callbacks included.
+  if (active.state === "open" && active.held.length === 0 && !active.journal?.pending) {
     const outcome = landRow(active, row);
     if (outcome.status === "failed") throw outcome.error;
-    if (outcome.status === "refused") enqueue(active, row, "back");
+    if (outcome.status === "refused") admit(active, row);
     return;
   }
-  enqueue(active, row, "back");
+  admit(active, row);
 }
 
 type LandOutcome =
@@ -256,20 +306,21 @@ function landRow(active: Coordinator, row: HeldRow): LandOutcome {
   return { status: "landed" };
 }
 
-function refuseResume(active: Coordinator): void {
+function refuseResume(active: Coordinator, counted = true): void {
   // The descriptor is the caller's until it proves to be the literal file, so no marker is written to it.
   if (active.handle) retireLedgerHandle(active.handle);
   active.handle = null;
   active.resumedUnproven = false;
   active.state = "frozen";
   active.epoch = ++epochCounter;
-  active.refusedResumes += 1;
+  if (counted) active.refusedResumes += 1;
 }
 
 /** Cutover turn 1. No file I/O. Stops writes, detaches the open descriptor (not closed) and returns it. */
 export function freezeLedgerAppends(): { fence: LedgerAppendFence; detachedFd: number | undefined } {
   const active = coordinator;
-  if (!active || active.state !== "open") throw ledgerError("EBUSY");
+  // A journal that is not yet applied and removed belongs to the open appender: a second cutover must wait for it.
+  if (!active || active.state !== "open" || active.journal?.pending) throw ledgerError("EBUSY");
   active.state = "frozen";
   active.resumedUnproven = false;
   active.epoch = ++epochCounter;
@@ -297,10 +348,10 @@ export function resumeLedgerAppends(fence: LedgerAppendFence, verified: LedgerSu
 }
 
 function scheduleDrain(active: Coordinator): void {
-  if (active.draining || active.held.length === 0) return;
+  if (active.draining || idle(active)) return;
   active.draining = true;
   const epoch = active.epoch;
-  setImmediate(() => drainSlice(active, epoch));
+  setImmediate(() => (active.journal ? drainJournaled(active, epoch) : drainSlice(active, epoch)));
 }
 
 function drainSlice(active: Coordinator, epoch: number): void {
@@ -319,16 +370,94 @@ function drainSlice(active: Coordinator, epoch: number): void {
     active.heldBytes -= next.bytes.length;
     rows += 1;
     bytes += next.bytes.length;
-    if (landRow(active, next).status === "refused") enqueue(active, next, "front");
+    if (landRow(active, next).status === "refused") requeueFront(active, next);
   }
   if (!current()) return;
   if (active.held.length > 0) scheduleDrain(active);
   else notifyIfDrained();
 }
 
-/** Resolves when no row is held (tests and shutdown). */
+/**
+ * One slice of a journaled home: the journal applies its batch to the proved live descriptor and
+ * each landed row takes its held entry. `draining` stays set until the slice ends, so a callback
+ * that appends joins the journal instead of scheduling a second drain.
+ */
+function drainJournaled(active: Coordinator, epoch: number): void {
+  const current = (): boolean => coordinator === active && active.state === "open" && active.epoch === epoch;
+  if (!current()) return;
+  let result: JournalSliceResult;
+  try {
+    if (!leaseHeld(active)) throw ledgerError("SPEND_LEDGER_OWNER_NOT_HELD");
+    if (getConfigDir() !== active.configHome) throw ledgerError("ELEDGER_HOME");
+    const handle = active.handle;
+    if (!handle || !active.journal) throw ledgerError("EBADF");
+    try {
+      reverifyLedger(handle, active.path, active.home);
+    } catch (error) {
+      if (!active.resumedUnproven) throw error;
+      active.draining = false;
+      refuseResume(active);
+      return;
+    }
+    active.resumedUnproven = false;
+    active.mayCreate = false;
+    repairLedgerPermissions(handle, Date.now());
+    result = active.journal.drainSlice(handle, { rows: DRAIN_SLICE_ROWS, bytes: DRAIN_SLICE_BYTES }, index => landedFromJournal(active, index, current));
+  } catch (error) {
+    active.draining = false;
+    if (current()) applicationFailed(active, error);
+    return;
+  }
+  if (result === "applied") {
+    active.settled = 0;
+    active.countedRow = -1;
+  }
+  if (!current()) return;
+  active.draining = false;
+  if (result === "done" || idle(active)) notifyIfDrained();
+  else scheduleDrain(active);
+}
+
+/** A row of the batch reached the ledger: its held entry, if it still has one, runs its hook. */
+function landedFromJournal(active: Coordinator, index: number, current: () => boolean): boolean {
+  if (index >= active.settled) {
+    active.settled = index + 1;
+    const next = active.held.shift();
+    if (next) {
+      active.heldBytes -= next.bytes.length;
+      try { next.onLanded(); } catch (error) { report(`[usage-ledger] the append hook failed (${ledgerErrorCode(error)})`); }
+    }
+  }
+  return current();
+}
+
+/**
+ * The batch could not be applied: both journal files stay, no hook is dropped, and the appender
+ * freezes until a resolution resumes it. Only a failed write of a row's own bytes counts, once per
+ * row however often it is retried; a rename, anchor, identity or unlink error counts nothing and is
+ * reported. The descriptor is closed without a marker so an anchored fragment stays comparable.
+ */
+function applicationFailed(active: Coordinator, error: unknown): void {
+  const row = (error as { rowIndex?: unknown } | null)?.rowIndex;
+  if (typeof row === "number") {
+    if (row !== active.countedRow) fail(error);
+    active.countedRow = row;
+  } else {
+    report(`[usage-ledger] a journaled batch could not be applied (${ledgerErrorCode(error)})`);
+  }
+  if (active.handle) closeLedgerFd(active.handle.fd);
+  active.handle = null;
+  refuseResume(active, false);
+}
+
+/** True while a journal is not yet applied and removed: a new cutover must wait for it. */
+export function ledgerJournalPending(): boolean {
+  return coordinator?.journal?.pending ?? false;
+}
+
+/** Resolves when no row is held and no journal file remains (tests and shutdown). */
 export function heldLedgerAppendsDrained(): Promise<void> {
-  if (!coordinator || coordinator.held.length === 0) return Promise.resolve();
+  if (!coordinator || idle(coordinator)) return Promise.resolve();
   return new Promise(resolve => { drainWaiters.push(resolve); });
 }
 
@@ -338,12 +467,16 @@ export function heldLedgerAppends(): Readonly<{
   bytes: number;
   fence: LedgerAppendFence | undefined;
   refusedResumes: number;
+  /** A journal file was found removed or replaced: rows behind it are not durable and no process-kill guarantee holds for them. */
+  journalLost: boolean;
 }> {
   const active = coordinator;
+  const held = active ? outstanding(active) : { rows: 0, bytes: 0 };
   return {
-    rows: active?.held.length ?? 0,
-    bytes: active?.heldBytes ?? 0,
+    rows: held.rows,
+    bytes: held.bytes,
     fence: active?.state === "frozen" ? { ownerGeneration: active.ownerGeneration, epoch: active.epoch } : undefined,
     refusedResumes: active?.refusedResumes ?? 0,
+    journalLost: active?.journal?.lost ?? false,
   };
 }
