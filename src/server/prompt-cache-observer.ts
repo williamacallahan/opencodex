@@ -375,7 +375,7 @@ export function nativePromptCacheOutcome(logCtx: RequestLogContext | undefined, 
   return observations().finish(logCtx, input);
 }
 /** Shares the ledger's lifetime, so a stopped observer forgets every conversation's previous turn. */
-export function estimatePromptCacheContinuity(turn: ContinuityTurn): ContinuityEstimate {
+export function estimatePromptCacheContinuity(turn: ContinuityTurn): ContinuityEstimate | undefined {
   return observations().continuity.observe(turn);
 }
 export function stopNativePromptCacheObservations(): void {

@@ -92,8 +92,9 @@ export interface PromptCacheOutcomeInput {
   locallyAnswered: boolean;
   comboParent: boolean;
   conversationId?: string;
-  /** When the hub received the request, so a long generation is not counted as idle time. */
+  /** When the hub received the request and finished it, so a long generation is not counted as idle time. */
   startedAt?: number;
+  finishedAt?: number;
 }
 
 /** The whole prompt: inputTokens already includes cache detail; a raw additive report is completed here. */
@@ -131,11 +132,16 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     && input.usageStatus === "reported" && telemetry === "reported"
     && prompt >= minimumCacheablePromptTokens(input.servedModel);
   const keyHash = conversation ? createHash("sha256").update(conversation).digest("hex").slice(0, 16) : undefined;
+  // An eligible turn printed with no read counter reported writes only; that is a measured zero read.
+  const read = cached ?? 0;
+  const finishedAt = input.finishedAt ?? Date.now();
   // Every eligible turn is observed, so a turn the ledger judged is still the next turn's predecessor.
-  const estimate = eligible && keyHash !== undefined && cached !== undefined
+  // A counter that is negative or exceeds the prompt is an upstream defect, not a cache reading.
+  const estimate = eligible && keyHash !== undefined && Number.isSafeInteger(read) && read >= 0 && read <= prompt
     ? estimatePromptCacheContinuity({
-      conversation: keyHash, account: logCtx?.accountLogLabel ?? input.provider, model: input.servedModel,
-      promptTokens: prompt, cachedTokens: cached, startedAt: input.startedAt ?? Date.now(), finishedAt: Date.now(),
+      conversation: keyHash, provider: family, account: logCtx?.accountLogLabel ?? input.provider, model: input.servedModel,
+      promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
+      startedAt: input.startedAt ?? finishedAt, finishedAt,
       ...(logCtx?.claudeRequestShape ? { shape: logCtx.claudeRequestShape } : {}),
     })
     : undefined;
@@ -143,7 +149,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
       expected_cached_tokens: estimate.expected_cached_tokens,
-      lost_cached_tokens: estimate.expected_cached_tokens === undefined ? undefined : Math.max(0, estimate.expected_cached_tokens - cached!) }
+      lost_cached_tokens: estimate.expected_cached_tokens === undefined ? undefined : Math.max(0, estimate.expected_cached_tokens - read) }
     : ledgerReuse;
   const fields: Array<[string, string | number | boolean | undefined]> = [
     ["event", "prompt_cache.outcome"],

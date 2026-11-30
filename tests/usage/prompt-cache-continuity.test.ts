@@ -8,35 +8,39 @@ import type { ClaudeRequestShape } from "../../src/server/claude-request-shape";
  * `reuse_expectation=unknown` with no expected or lost tokens, so no alert could see a conversation
  * re-read its whole prompt. These cases read the emitted line, the contract the alerts parse.
  */
-const turn = (overrides: Partial<PromptCacheOutcomeInput> & { prompt: number; cached: number }): PromptCacheOutcomeInput => {
-  const { prompt, cached, ...rest } = overrides;
+const MINUTE = 60_000;
+const T0 = 1_800_000_000_000;
+/** One turn that arrived `startMinute` after T0 and took `tookMinutes` to answer. */
+const turn = (overrides: Partial<PromptCacheOutcomeInput> & { prompt: number; cached: number; startMinute?: number; tookMinutes?: number }): PromptCacheOutcomeInput => {
+  const { prompt, cached, startMinute = 0, tookMinutes = 0.1, ...rest } = overrides;
+  const startedAt = T0 + startMinute * MINUTE;
   return {
-    provider: "openai-p427146", requestedModel: "gpt-6.2-sol", servedModel: "gpt-6.2-sol", usageStatus: "reported",
+    provider: "openai-pabc123", requestedModel: "gpt-6.2-sol", servedModel: "gpt-6.2-sol", usageStatus: "reported",
     wireParsed: true, nativeCacheWire: true, succeeded: true, locallyAnswered: false, comboParent: false,
     conversationId: "conversation-a", usage: { inputTokens: prompt, outputTokens: 40, cachedInputTokens: cached },
+    startedAt, finishedAt: startedAt + tookMinutes * MINUTE,
     ...rest,
   };
 };
 const shape = (tools: string, firstMessage = "f".repeat(16)): ClaudeRequestShape => ({
   agentId: "absent", parentAgentId: "absent", system: "5".repeat(16), tools, messageCount: 12, firstMessage,
 });
-const context = (requestShape?: ClaudeRequestShape, accountLogLabel = "p427146") => ({
-  model: "gpt-6.2-sol", provider: "openai-p427146", accountLogLabel, ...(requestShape ? { claudeRequestShape: requestShape } : {}),
+const context = (requestShape?: ClaudeRequestShape, accountLogLabel = "pabc123") => ({
+  model: "gpt-6.2-sol", provider: "openai-pabc123", accountLogLabel, ...(requestShape ? { claudeRequestShape: requestShape } : {}),
 });
 const field = (line: string, name: string) => new RegExp(` ${name}=(\\S+)`).exec(line)?.[1];
+const outcome = (line: string) => `${field(line, "reuse_expectation")}/${field(line, "reuse_reason")}`;
 
 describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge", () => {
   beforeEach(() => stopNativePromptCacheObservations());
 
   test("a conversation's first turn is a fill, and its next turn that reads the previous prompt held its cache", () => {
     const first = promptCacheOutcomeLine(turn({ prompt: 491_303, cached: 0 }), context());
-    expect(field(first, "reuse_expectation")).toBe("fill");
-    expect(field(first, "reuse_reason")).toBe("no_observed_predecessor");
+    expect(outcome(first)).toBe("fill/no_observed_predecessor");
     expect(first).not.toContain("expected_cached_tokens=");
 
-    const second = promptCacheOutcomeLine(turn({ prompt: 491_977, cached: 487_936 }), context());
-    expect(field(second, "reuse_expectation")).toBe("reuse");
-    expect(field(second, "reuse_reason")).toBe("token_continuity");
+    const second = promptCacheOutcomeLine(turn({ prompt: 491_977, cached: 487_936, startMinute: 1 }), context());
+    expect(outcome(second)).toBe("reuse/token_continuity");
     // The ordinary shortfall under the previous prompt is not counted as loss.
     expect(field(second, "expected_cached_tokens")).toBe("487936");
     expect(field(second, "lost_cached_tokens")).toBe("0");
@@ -45,8 +49,8 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
 
   test("a turn that reads almost nothing of the previous prompt reports the lost tokens and that the tool list changed", () => {
     promptCacheOutcomeLine(turn({ prompt: 108_997, cached: 58_112 }), context(shape("a".repeat(16))));
-    const broken = promptCacheOutcomeLine(turn({ prompt: 136_167, cached: 0 }), context(shape("b".repeat(16))));
-    expect(field(broken, "reuse_expectation")).toBe("reuse");
+    const broken = promptCacheOutcomeLine(turn({ prompt: 136_167, cached: 0, startMinute: 1 }), context(shape("b".repeat(16))));
+    expect(outcome(broken)).toBe("reuse/token_continuity");
     // 108,997 rounded down to the provider's 128-token cache step.
     expect(field(broken, "expected_cached_tokens")).toBe("108928");
     expect(field(broken, "lost_cached_tokens")).toBe("108928");
@@ -54,65 +58,107 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(broken).toMatch(/key_hash=[0-9a-f]{16}$/);
   });
 
-  test("the cause names what the request changed, or that it changed nothing", () => {
+  test("a partial read loses the rest, and the cause names what the request's opening changed", () => {
     const tools = "a".repeat(16);
     const lose = (id: string, before: ClaudeRequestShape | undefined, after: ClaudeRequestShape | undefined, prompt = 300_000) => {
       promptCacheOutcomeLine(turn({ prompt: 300_000, cached: 290_000, conversationId: id }), context(before));
-      return field(promptCacheOutcomeLine(turn({ prompt, cached: 14_080, conversationId: id }), context(after)), "break_cause");
+      return promptCacheOutcomeLine(turn({ prompt, cached: 14_080, conversationId: id, startMinute: 1 }), context(after));
     };
-    expect(lose("first-message", shape(tools, "1".repeat(16)), shape(tools, "2".repeat(16)))).toBe("first_message_changed");
-    expect(lose("system", shape(tools), { ...shape(tools), system: "6".repeat(16) })).toBe("system_changed");
-    expect(lose("trimmed", shape(tools), shape(tools), 290_000)).toBe("prompt_shrunk");
-    expect(lose("same", shape(tools), shape(tools), 301_000)).toBe("request_unchanged");
+    const firstMessage = lose("first-message", shape(tools, "1".repeat(16)), shape(tools, "2".repeat(16)));
+    expect(field(firstMessage, "break_cause")).toBe("first_message_changed");
+    // 300,000 rounds down to 299,904; the 14,080 it did read is not lost.
+    expect(field(firstMessage, "lost_cached_tokens")).toBe("285824");
+    expect(field(lose("system", shape(tools), { ...shape(tools), system: "6".repeat(16) }), "break_cause")).toBe("system_changed");
+    expect(field(lose("trimmed", shape(tools), shape(tools), 290_000), "break_cause")).toBe("prompt_shrunk");
+    expect(field(lose("same", shape(tools), shape(tools), 301_000), "break_cause")).toBe("opening_unchanged");
     // A Responses or Chat request records no shape to compare.
-    expect(lose("no-shape", undefined, undefined, 301_000)).toBe("request_unknown");
+    expect(field(lose("no-shape", undefined, undefined, 301_000), "break_cause")).toBe("opening_unknown");
   });
 
-  test("an idle gap, another account, and a compaction are not counted as lost reuse", () => {
-    const outcome = (line: string) => `${field(line, "reuse_expectation")}/${field(line, "reuse_reason")}`;
+  test("another account, another provider, and a compaction are not counted as lost reuse", () => {
+    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: "account" }), context());
+    const account = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, conversationId: "account", provider: "openai-pdef456", startMinute: 1 }), context(undefined, "pdef456"));
+    expect(outcome(account)).toBe("moved/credential_changed");
 
-    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: "idle" }), context());
-    const idle = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, conversationId: "idle", startedAt: Date.now() + 6 * 60_000 }), context());
-    expect(outcome(idle)).toBe("expired/ttl_elapsed");
-
-    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: "moved" }), context());
-    const moved = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, conversationId: "moved", provider: "openai-pc11288" }), context(undefined, "pc11288"));
-    expect(outcome(moved)).toBe("moved/credential_changed");
+    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: "provider" }), context());
+    const provider = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, conversationId: "provider", provider: "codex-lb", startMinute: 1 }),
+      { model: "gpt-6.2-sol", provider: "codex-lb" });
+    expect(outcome(provider)).toBe("moved/cache_domain_changed");
 
     promptCacheOutcomeLine(turn({ prompt: 700_000, cached: 690_000, conversationId: "compacted" }), context());
-    const compacted = promptCacheOutcomeLine(turn({ prompt: 40_000, cached: 17_152, conversationId: "compacted" }), context());
+    const compacted = promptCacheOutcomeLine(turn({ prompt: 40_000, cached: 17_152, conversationId: "compacted", startMinute: 1 }), context());
     expect(outcome(compacted)).toBe("fill/prefix_changed");
 
-    for (const line of [idle, moved, compacted]) expect(line).not.toContain("lost_cached_tokens=");
+    for (const line of [account, provider, compacted]) expect(line).not.toContain("lost_cached_tokens=");
+  });
+
+  test("reuse is expected for 30 idle minutes on the ChatGPT backend and 5 elsewhere", () => {
+    const afterIdle = (id: string, idleMinutes: number, overrides: Partial<PromptCacheOutcomeInput> = {}, log: { model: string; provider: string; accountLogLabel?: string } = context()) => {
+      promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: id, tookMinutes: 0, ...overrides }), log);
+      return outcome(promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, conversationId: id, startMinute: idleMinutes, ...overrides }), log));
+    };
+    expect(afterIdle("chatgpt-29", 29)).toBe("reuse/token_continuity");
+    expect(afterIdle("chatgpt-31", 31)).toBe("expired/ttl_elapsed");
+    const kimi = { provider: "kimi-code", requestedModel: "k3.1-pro", servedModel: "k3.1-pro" };
+    const kimiLog = { model: "k3.1-pro", provider: "kimi-code" };
+    expect(afterIdle("kimi-4", 4, kimi, kimiLog)).toBe("reuse/token_continuity");
+    expect(afterIdle("kimi-6", 6, kimi, kimiLog)).toBe("expired/ttl_elapsed");
   });
 
   test("a long generation is not idle time: the gap runs from the previous finish to this request's arrival", () => {
-    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: "slow" }), context());
-    // Arrived a minute after the previous turn finished; its own reply then took far longer than the horizon.
-    const slow = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, conversationId: "slow", startedAt: Date.now() + 60_000 }), context());
-    expect(field(slow, "reuse_expectation")).toBe("reuse");
+    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: "slow", tookMinutes: 0 }), context());
+    // Arrived 29 minutes after the previous turn finished, then took 10 more to answer.
+    const slow = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, conversationId: "slow", startMinute: 29, tookMinutes: 10 }), context());
+    expect(outcome(slow)).toBe("reuse/token_continuity");
     expect(field(slow, "lost_cached_tokens")).toBe("199936");
+  });
+
+  test("turns that overlap are not judged against each other, and an earlier arrival does not replace a later one", () => {
+    // B arrives after A and finishes first; A then finishes with a cold read.
+    const b = promptCacheOutcomeLine(turn({ prompt: 60_000, cached: 0, conversationId: "overlap", startMinute: 1, tookMinutes: 1 }), context());
+    expect(outcome(b)).toBe("fill/no_observed_predecessor");
+    const a = promptCacheOutcomeLine(turn({ prompt: 61_000, cached: 0, conversationId: "overlap", startMinute: 0, tookMinutes: 3 }), context());
+    expect(field(a, "reuse_expectation")).toBe("unknown");
+    // B is still the conversation's newest turn: the next one is judged against B's 60,000, not A's 61,000.
+    const next = promptCacheOutcomeLine(turn({ prompt: 62_000, cached: 0, conversationId: "overlap", startMinute: 4 }), context());
+    expect(field(next, "expected_cached_tokens")).toBe("59904");
+  });
+
+  test("on Anthropic a turn is expected to read only what the previous turn read and wrote", () => {
+    const anthropic = (cacheRead: number, cacheWrite: number, uncached: number, startMinute: number) => promptCacheOutcomeLine({
+      ...turn({ prompt: 0, cached: 0, startMinute }), provider: "anthropic-pabc123", requestedModel: "claude-opus-5-5", servedModel: "claude-opus-5-5",
+      usage: { inputTokens: uncached, outputTokens: 40, cacheReadInputTokens: cacheRead, cacheCreationInputTokens: cacheWrite },
+    }, { model: "claude-opus-5-5", provider: "anthropic-pabc123" });
+    // 16,384-token prompt of which only a 4,096-token prefix was written to cache.
+    anthropic(0, 4_096, 12_288, 0);
+    const held = anthropic(4_096, 0, 12_500, 1);
+    expect(outcome(held)).toBe("reuse/token_continuity");
+    expect(field(held, "expected_cached_tokens")).toBe("4096");
+    expect(field(held, "lost_cached_tokens")).toBe("0");
   });
 
   test("a subagent sharing its parent's conversation key is judged against its own previous turn", () => {
     const parent = shape("a".repeat(16));
     const child = { ...shape("c".repeat(16)), agentId: "9".repeat(16) };
     promptCacheOutcomeLine(turn({ prompt: 60_000, cached: 0 }), context(parent));
-    promptCacheOutcomeLine(turn({ prompt: 20_000, cached: 0 }), context(child));
-    promptCacheOutcomeLine(turn({ prompt: 61_000, cached: 59_904 }), context(parent));
+    promptCacheOutcomeLine(turn({ prompt: 20_000, cached: 0, startMinute: 1 }), context(child));
+    promptCacheOutcomeLine(turn({ prompt: 61_000, cached: 59_904, startMinute: 2 }), context(parent));
     // Grew by a large tool result: it read all of its own 20,000-token turn, not the parent's 61,000.
-    const grown = promptCacheOutcomeLine(turn({ prompt: 35_000, cached: 19_968 }), context(child));
-    expect(field(grown, "reuse_expectation")).toBe("reuse");
+    const grown = promptCacheOutcomeLine(turn({ prompt: 35_000, cached: 19_968, startMinute: 3 }), context(child));
+    expect(outcome(grown)).toBe("reuse/token_continuity");
     expect(field(grown, "lost_cached_tokens")).toBe("0");
   });
 
-  test("a turn without a conversation, or one that could not hit the cache, keeps the unjudged verdict", () => {
+  test("a turn without a conversation, a failed turn, and an impossible counter keep the unjudged verdict", () => {
     const keyless = promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: undefined }));
     expect(field(keyless, "reuse_expectation")).toBe("unknown");
     const failed = promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, succeeded: false }), context());
     expect(field(failed, "reuse_expectation")).toBe("unknown");
     // A failed turn is not a predecessor either: the next one is still the conversation's first.
-    const next = promptCacheOutcomeLine(turn({ prompt: 200_500, cached: 0 }), context());
+    const next = promptCacheOutcomeLine(turn({ prompt: 200_500, cached: 0, startMinute: 1 }), context());
     expect(field(next, "reuse_reason")).toBe("no_observed_predecessor");
+    // A relay reporting a negative read must not turn into more lost tokens than were cached.
+    const negative = promptCacheOutcomeLine(turn({ prompt: 200_600, cached: -128, startMinute: 2 }), context());
+    expect(field(negative, "reuse_expectation")).toBe("unknown");
   });
 });
