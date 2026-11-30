@@ -220,18 +220,46 @@ export interface IngestOptions {
   clearLastErrorOnInsert?: boolean;
 }
 
+/**
+ * Where a pass starts: the stored watermark and whether it sits inside an oversized record. The two
+ * are one fact, so a caller reads them together and the pass never reads either again to decide
+ * where to scan; another process may advance the index between the caller's read and the pass.
+ */
+export interface IngestBaseline {
+  offset: number;
+  inOversizedRecord: boolean;
+}
+
+/** Read the stored baseline with one statement, so the offset and the flag come from one state. */
+export function readIngestBaseline(dbHandle: Database): IngestBaseline {
+  const rows = dbHandle.query("SELECT key, value FROM schema_meta WHERE key IN (?, ?)")
+    .all(HISTORY_META_KEYS.indexedOffset, HISTORY_META_KEYS.tailInOversizedRecord) as { key: string; value: string }[];
+  const stored = new Map(rows.map(row => [row.key, row.value]));
+  const offset = Number(stored.get(HISTORY_META_KEYS.indexedOffset));
+  return {
+    offset: Number.isFinite(offset) ? offset : 0,
+    inOversizedRecord: stored.get(HISTORY_META_KEYS.tailInOversizedRecord) === "1",
+  };
+}
+
+/**
+ * Index the ledger from `baseline`. The first batch commits only while the stored pair still equals
+ * the baseline; a pass whose index moved on since the caller read it writes nothing and throws
+ * `RequestHistoryIndexStaleError`.
+ */
 export function ingestSourceTail(
   dbHandle: Database,
   path: string,
-  fromOffset: number,
+  baseline: IngestBaseline,
   options: IngestOptions = {},
 ): number {
+  const fromOffset = baseline.offset;
   let inserted = 0;
   let pending: PendingRow[] = [];
   // The watermark and oversized flag this pass last wrote, or started from. Another process can
   // refresh the same database, so every batch publishes only while the stored pair still matches.
-  let publishedOffset = metaNumber(dbHandle, HISTORY_META_KEYS.indexedOffset);
-  let publishedInOversizedRecord = metaValue(dbHandle, HISTORY_META_KEYS.tailInOversizedRecord) === "1";
+  let publishedOffset = baseline.offset;
+  let publishedInOversizedRecord = baseline.inOversizedRecord;
   const insert = dbHandle.prepare(ROW_INSERT);
   const insertAttempt = dbHandle.prepare(ATTEMPT_INSERT);
   // A replayed or duplicated request id keeps its first occurrence, so the later row's attempts
@@ -301,7 +329,7 @@ export function ingestSourceTail(
     let fragments: Buffer[] = [];
     let fragmentBytes = 0;
     // A previous pass ended inside a line already over the record ceiling: skip to its LF.
-    let oversized = fromOffset > 0 && metaValue(dbHandle, HISTORY_META_KEYS.tailInOversizedRecord) === "1";
+    let oversized = fromOffset > 0 && baseline.inOversizedRecord;
     while (position < size) {
       const requested = Math.min(readBuffer.length, size - position);
       const bytesRead = readSync(fd, readBuffer, 0, requested, position);

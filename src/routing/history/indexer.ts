@@ -26,7 +26,6 @@ import { upstreamDiagnosticLogProjection } from "../../server/request-log-termin
 import {
   currentUsageLogRevision,
   encodePersistedRequestedModel,
-  usageLogPath,
   type PersistedUsageEntry,
   type UsageLogRevision,
 } from "../../usage/log";
@@ -45,6 +44,7 @@ import {
 } from "./cursor";
 import {
   ingestSourceTail,
+  readIngestBaseline,
   metaValue,
   recordSourceMeta,
   RequestHistoryIndexStaleError,
@@ -400,36 +400,36 @@ function ensureSchemaAndIdentity(dbHandle: Database): "ready" | "rebuilt" {
   }
 }
 
-/** An empty index for a missing ledger. Nothing here can ingest, so it is work of constant size. */
-function resetForMissingLedger(dbHandle: Database, reason: string): void {
-  prepareIndexReplacement();
-  resetAndCreateSchema(dbHandle);
-  setMeta(dbHandle, HISTORY_META_KEYS.lastError, reason);
-  recordSourceMeta(dbHandle, null);
-  setMeta(dbHandle, HISTORY_META_KEYS.sourceSize, 0);
-  setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
-  integrity.acceptRebuilt(dbHandle, dbPath);
-  corruptHandle = null;
+/**
+ * An empty index for a missing ledger. Nothing here can ingest, so it is work of constant size. The
+ * file is replaced, never emptied in place: dropping a populated index's tables frees every page
+ * on the serving thread, work proportional to the index.
+ */
+function resetForMissingLedger(reason: string): Database {
+  const fresh = destroyAndRecreate(dbPath, reason);
+  recordSourceMeta(fresh, null);
+  setMeta(fresh, HISTORY_META_KEYS.sourceSize, 0);
+  setMeta(fresh, HISTORY_META_KEYS.builtAtMs, Date.now());
+  integrity.acceptRebuilt(fresh, dbPath);
+  return fresh;
 }
 
-/** `endOffset` bounds the ingest to the size the caller checked; later appends arrive as a tail. */
-function fullRebuild(dbHandle: Database, reason: string, endOffset?: number): void {
-  const path = usageLogPath();
-  if (!existsSync(path)) {
-    resetForMissingLedger(dbHandle, reason);
-    return;
-  }
-  prepareIndexReplacement();
-  resetAndCreateSchema(dbHandle);
-  setMeta(dbHandle, HISTORY_META_KEYS.lastError, reason);
-  recordSourceMeta(dbHandle, sourceIdentity());
-  const inserted = ingestSourceTail(dbHandle, path, 0, endOffset === undefined ? {} : { endOffset });
-  const current = readIndexedMeta(dbHandle);
-  setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, inserted);
-  setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, Math.max(current.indexedOffset, 0));
-  setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
-  integrity.acceptRebuilt(dbHandle, dbPath);
-  corruptHandle = null;
+/**
+ * Rebuild the index of the ledger `revision` describes into a replacement file, ingesting up to the
+ * size that revision captured; later appends arrive as a tail. A null revision means no ledger, so
+ * there is nothing to ingest even if a file has appeared since the caller looked.
+ */
+function fullRebuild(reason: string, revision: UsageLogRevision | null): Database {
+  if (revision === null) return resetForMissingLedger(reason);
+  const fresh = destroyAndRecreate(dbPath, reason);
+  recordSourceMeta(fresh, revision);
+  const inserted = ingestSourceTail(fresh, revision.path, { offset: 0, inOversizedRecord: false }, { expected: revision, endOffset: Number(revision.size) });
+  const current = readIndexedMeta(fresh);
+  setMeta(fresh, HISTORY_META_KEYS.indexedRows, inserted);
+  setMeta(fresh, HISTORY_META_KEYS.indexedOffset, Math.max(current.indexedOffset, 0));
+  setMeta(fresh, HISTORY_META_KEYS.builtAtMs, Date.now());
+  integrity.acceptRebuilt(fresh, dbPath);
+  return fresh;
 }
 
 /**
@@ -495,7 +495,7 @@ function installBuild(buildPath: string, indexPath: string): void {
 type RefreshCaller = "routing" | "reader";
 
 /** Full rebuild, on the worker when the ledger is large enough to stall the event loop. */
-function rebuildFromLedger(handle: Database, reason: string, caller: RefreshCaller): void {
+function rebuildFromLedger(reason: string, caller: RefreshCaller): void {
   prepareIndexReplacement();
   const revision = sourceIdentity();
   const tooLargeInline = revision !== null && Number(revision.size) >= inlineRebuildMaxBytes;
@@ -526,7 +526,7 @@ function rebuildFromLedger(handle: Database, reason: string, caller: RefreshCall
   }
   // Synchronous, and async readers share one refresh flight, so this runs once per flight. The
   // ingest stops at the size checked above; appends since then arrive as the next refresh's tail.
-  fullRebuild(handle, reason, revision === null ? undefined : Number(revision.size));
+  fullRebuild(reason, revision);
   workerFailure = null;
 }
 
@@ -548,31 +548,36 @@ function refreshOnceLockedSync(caller: RefreshCaller, passBytes: number, limitOf
   if (workerRebuild) throw new RebuildHandedOff(workerRebuild);
   openIndexDb();
   const state = ensureSchemaAndIdentity(db!);
-  const handle = db!;
   const revision = sourceIdentity();
   if (state === "rebuilt") {
-    rebuildFromLedger(handle, "rebuilt after identity/schema mismatch", caller);
-    return metaFor(handle);
+    rebuildFromLedger("rebuilt after identity/schema mismatch", caller);
+    return metaFor(db!);
   }
+  // A rebuild replaces the file, so no handle is held across one.
+  const handle = db!;
   const current = readIndexedMeta(handle);
   if (revision === null) {
     // Source gone: the derived index must not outlive its canonical ledger.
-    if (current.indexedRows > 0) resetForMissingLedger(handle, "source ledger missing; index reset");
-    return metaFor(handle);
+    if (current.indexedRows > 0) resetForMissingLedger("source ledger missing; index reset");
+    return metaFor(db!);
   }
-  const tailNextOffset = current.indexedOffset;
+  // One read of the offset and the oversized flag: the pass below compares the index against it.
+  const baseline = readIngestBaseline(handle);
+  const tailNextOffset = baseline.offset;
   if (Number(revision.size) < tailNextOffset) {
     // Truncated source: offsets no longer make sense.
-    rebuildFromLedger(handle, "source truncated; index rebuilt", caller);
-    return metaFor(handle);
+    rebuildFromLedger("source truncated; index rebuilt", caller);
+    return metaFor(db!);
   }
-  if (tailNextOffset < Number(revision.size)) {
+  // A reader whose pinned size is at or below the stored offset has nothing left to index; a pass
+  // would only risk moving the watermark back.
+  if (tailNextOffset < Number(revision.size) && tailNextOffset < limitOffset) {
     // Every pass indexes a bounded slice, so a backlog never stalls the serving thread: an
     // unbounded reader pass once indexed three days of ledger in one go and froze every request for
     // five minutes. A routing-time read leaves the rest for the next call; a reader loops.
     // A clean tail ingest proves the index is healthy: clear any earlier rebuild marker inside the
     // same SQLite transaction so status readers can distinguish rebuilds from tails.
-    ingestSourceTail(handle, revision.path, tailNextOffset, {
+    ingestSourceTail(handle, revision.path, baseline, {
       endOffset: Math.min(tailNextOffset + passBytes, limitOffset),
       clearLastErrorOnInsert: true,
     });
@@ -594,9 +599,9 @@ function refreshLockedSync(caller: RefreshCaller, passBytes: number, limitOffset
       corruptHandle = db;
       integrity.markCorrupt(db);
     }
-    const handle = destroyAndRecreate(dbPath, "SQLite corruption; index rebuilt");
-    rebuildFromLedger(handle, "SQLite corruption; index rebuilt", caller);
-    return metaFor(handle);
+    destroyAndRecreate(dbPath, "SQLite corruption; index rebuilt");
+    rebuildFromLedger("SQLite corruption; index rebuilt", caller);
+    return metaFor(db!);
   }
 }
 
@@ -720,7 +725,7 @@ async function rebuildManually(lifetime: number): Promise<RequestHistoryIndexMet
   if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
   while (workerRebuild) await workerRebuild.promise.catch(() => undefined);
   if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
-  const handle = openIndexDb();
+  openIndexDb();
   const revision = sourceIdentity();
   if (revision !== null && Number(revision.size) >= workerRebuildMinBytes) {
     workerFailure = null;
@@ -734,12 +739,11 @@ async function rebuildManually(lifetime: number): Promise<RequestHistoryIndexMet
         // A close is final; any other worker failure falls back to the inline rebuild below.
         if (lifetime !== indexLifetime || error instanceof RequestHistoryIndexClosedError) throw error;
       }
-      fullRebuild(openIndexDb(), "manual rebuild requested");
-      return metaFor(db!);
+      openIndexDb();
+      return metaFor(fullRebuild("manual rebuild requested", sourceIdentity()));
     }
   }
-  fullRebuild(handle, "manual rebuild requested");
-  return metaFor(handle);
+  return metaFor(fullRebuild("manual rebuild requested", revision));
 }
 
 function queryRows(

@@ -75,7 +75,7 @@ export function buildIndexFile(buildPath: string, reason: string, revision: Usag
     resetAndCreateSchema(build);
     setMeta(build, HISTORY_META_KEYS.lastError, reason);
     recordSourceMeta(build, revision);
-    const inserted = ingestSourceTail(build, revision.path, 0, {
+    const inserted = ingestSourceTail(build, revision.path, { offset: 0, inOversizedRecord: false }, {
       expected: revision,
       endOffset: Number(revision.size),
     });
