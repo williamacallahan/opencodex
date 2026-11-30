@@ -135,7 +135,9 @@ export type ResidentInput = Omit<ResidentResponseState, "kind" | "sizeBytes">;
 
 export type PreviousResponseReplayFailure = {
   code: "previous_response_not_found";
-  reason: "spill_missing" | "spill_corrupt" | "spill_failed" | "spill_too_large" | "scope_mismatch" | "owner_mismatch";
+  reason: "spill_missing" | "spill_corrupt" | "spill_failed" | "spill_too_large" | "scope_mismatch" | "owner_mismatch"
+    /** Retryable: the spill could not be read right now, so its entry and file are kept. */
+    | "read_unavailable";
 };
 
 const states = new Map<string, StoredResponseState>();
@@ -936,6 +938,11 @@ function materializeEntry(
   const result = readResponseSpill(id, entry.spill);
   if (!result.ok) {
     spillCounters.readFailures += 1;
+    // A read that could not complete says nothing about the file's content: keep the entry
+    // and the file so a retry can still replay it.
+    if (result.reason === "unavailable") {
+      return { ok: false, failure: { code: "previous_response_not_found", reason: "read_unavailable" } };
+    }
     const failure: PreviousResponseReplayFailure = {
       code: "previous_response_not_found",
       reason: result.reason === "missing"

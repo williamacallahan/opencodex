@@ -23,6 +23,7 @@ import { updateInboundBodyReservation } from "../inbound-body-budget";
 import { serializedJsonByteLength } from "../json-serialized-bytes";
 import {
   clientCancelledResponse,
+  previousResponseReplayRefusal,
   decodeRequestErrorResponse,
   comboUnavailable,
   unreadableEncryptedAgentTaskResponse,
@@ -507,13 +508,7 @@ export async function prepareResponsesRequest(
       console.warn("[opencodex] refusing continuation because the client task scope does not match replay state");
     }
     // Local replay failures require full client replay.
-    if (replayFailure) {
-      return markProxyError(formatErrorResponse(
-        400,
-        "previous_response_not_found",
-        "Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id.",
-      ));
-    }
+    if (replayFailure) return markProxyError(previousResponseReplayRefusal(replayFailure, logCtx));
   }
   const previousResponseInputExpanded = options.comboReplaySnapshot?.previousResponseInputExpanded
     ?? (body !== originalBody

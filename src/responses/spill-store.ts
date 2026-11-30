@@ -113,7 +113,7 @@ export function responseSpillPayloadCap(): number {
 
 export type ResponseSpillReadResult =
   | { ok: true; payload: ResponseSpillPayload }
-  | { ok: false; reason: "missing" | "corrupt" | "too_large" };
+  | { ok: false; reason: "missing" | "corrupt" | "too_large" | "unavailable" };
 
 export interface ResponseSpillCleanupResult {
   scanned: number;
@@ -837,6 +837,17 @@ export async function writeResponseSpillDurablyAsync(
   }
 }
 
+/**
+ * What a filesystem error says about the stored entry. ENOENT on the file is `missing`, and a
+ * directory where the file should be is `corrupt`, both terminal. Anything else (permission,
+ * I/O error, descriptor exhaustion, interruption, a bad parent component) says nothing about
+ * the bytes, so the entry and its file are kept and the read is `unavailable`, retryable.
+ */
+function spillReadErrorReason(error: unknown): "missing" | "corrupt" | "unavailable" {
+  if (isErrno(error, "ENOENT")) return "missing";
+  return isErrno(error, "EISDIR") ? "corrupt" : "unavailable";
+}
+
 export function readResponseSpill(responseId: string, ref: ResponseSpillRef): ResponseSpillReadResult {
   if (!validSpillRef(ref)) return { ok: false, reason: "corrupt" };
   // Refuse before any read/parse: an oversized declared payload would otherwise
@@ -857,7 +868,7 @@ export function readResponseSpill(responseId: string, ref: ResponseSpillRef): Re
     if (stat.size !== ref.payloadBytes) return { ok: false, reason: "corrupt" };
     bytes = readFileSync(path);
   } catch (error) {
-    return { ok: false, reason: isErrno(error, "ENOENT") ? "missing" : "corrupt" };
+    return { ok: false, reason: spillReadErrorReason(error) };
   }
   if (bytes.byteLength !== ref.payloadBytes || sha256(bytes) !== ref.digest) return { ok: false, reason: "corrupt" };
   try {
