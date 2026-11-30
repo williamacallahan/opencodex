@@ -138,9 +138,11 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const finishedAt = input.finishedAt ?? Date.now();
   // Every eligible turn is observed, so a turn the ledger judged is still the next turn's predecessor.
   // A counter that is negative or exceeds the prompt is an upstream defect, not a cache reading.
-  const estimate = eligible && keyHash !== undefined && Number.isSafeInteger(read) && read >= 0 && read <= prompt
+  // Null means the lane could not name its serving model: two models' turns would share one history.
+  const historyModel = logCtx?.cacheHistoryModel === undefined ? input.servedModel : logCtx.cacheHistoryModel;
+  const estimate = eligible && keyHash !== undefined && historyModel !== null && Number.isSafeInteger(read) && read >= 0 && read <= prompt
     ? estimatePromptCacheContinuity({
-      conversation: keyHash, provider: family, account: logCtx?.accountLogLabel ?? input.provider, model: input.servedModel,
+      conversation: keyHash, provider: family, account: logCtx?.accountLogLabel ?? input.provider, model: historyModel,
       promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
       startedAt: input.startedAt ?? finishedAt, finishedAt,
       ...(logCtx?.claudeRequestShape ? { shape: logCtx.claudeRequestShape } : {}),

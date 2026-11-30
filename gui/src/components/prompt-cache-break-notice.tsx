@@ -14,14 +14,17 @@ export function PromptCacheBreakNotice({ apiBase }: { apiBase: string }) {
   useEffect(() => {
     let cancelled = false;
     let inFlight = false;
+    let refused = false;
     let active: BoundedFetch | null = null;
     const poll = async () => {
-      if (inFlight) return;
+      if (inFlight || refused) return;
       inFlight = true;
       const bounded = createBoundedFetch(10_000);
       active = bounded;
       try {
         const response = await fetch(`${apiBase}/api/diagnostics/prompt-cache`, { signal: bounded.signal });
+        // A linked child hub may not read this hub-wide view; asking again every 30 seconds changes nothing.
+        if (response.status === 403) { refused = true; throw new Error("prompt cache diagnostics refused"); }
         if (!response.ok) throw new Error("prompt cache diagnostics unavailable");
         const snapshot = await response.json() as { providers?: ProviderBreaks[] };
         if (!cancelled) setProviders(Array.isArray(snapshot.providers) ? snapshot.providers : []);

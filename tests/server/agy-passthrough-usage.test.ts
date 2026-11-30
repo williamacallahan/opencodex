@@ -106,6 +106,21 @@ describe("agy generation usage", () => {
     process.stdout.write(`${answer.line}\n`);
   });
 
+  test("judges cache reuse only when the response names its serving model", async () => {
+    // The lane logs the RPC method as its model, so without a model two models' turns would share one history.
+    reply = () => new Response(event(metadata), { headers: { "content-type": "text/event-stream" } });
+    expect((await send()).line).toContain("reuse_expectation=unknown");
+
+    clearRequestLogsForTests();
+    info.mockClear();
+    const named = `data: ${JSON.stringify({ response: { usageMetadata: metadata, modelVersion: "gemini-3.8-flash" } })}\r\n\r\n`;
+    reply = () => new Response(named, { headers: { "content-type": "text/event-stream" } });
+    const judged = await send();
+    expect(judged.line).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
+    // The request log still names the RPC method, which operators read to prove an account served.
+    expect(judged.row.model).toBe("streamGenerateContent");
+  });
+
   test("keeps usage absent when there is no usage metadata", async () => {
     const answer = await send();
     expect(answer.row.usage).toBeUndefined();

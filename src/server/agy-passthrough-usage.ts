@@ -9,6 +9,8 @@ const DRAIN_GRACE_MS = 100;
 const MAX_PENDING_WRITES = 256;
 const MAX_PENDING_BYTES = 1024 * 1024;
 const MAX_SSE_LINE_BYTES = 64 * 1024;
+/** A model id as Gemini writes `modelVersion`; anything else is not kept. */
+const SERVING_MODEL = /^[A-Za-z0-9][A-Za-z0-9._\-/]{0,95}$/;
 
 /**
  * Reads token usage from a relayed Cloud Code response without making the reader part of the
@@ -17,6 +19,7 @@ const MAX_SSE_LINE_BYTES = 64 * 1024;
  */
 export function observeAgyUsage(contentType: string | null, encoding: string | null, logCtx: RequestLogContext) {
   let latest: OcxUsage | undefined;
+  let servingModel: string | undefined;
   let failed = false;
   let lineBytes = 0;
   const mediaType = contentType?.split(";")[0]?.trim().toLowerCase();
@@ -30,6 +33,8 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) continue;
       const response = (envelope as { response?: unknown }).response;
       if (!response || typeof response !== "object" || Array.isArray(response)) continue;
+      const version = (response as { modelVersion?: unknown }).modelVersion;
+      if (typeof version === "string" && SERVING_MODEL.test(version)) servingModel = version;
       const metadata = (response as { usageMetadata?: unknown }).usageMetadata;
       if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) continue;
       const raw = metadata as Record<string, unknown>;
@@ -96,6 +101,8 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       }
       if (failed) return;
       observer.finish();
+      // The lane logs the RPC method as its model, so only a response that names one gets a cache history.
+      if (servingModel) logCtx.cacheHistoryModel = servingModel;
       if (latest) {
         recordKeyAttemptUsage(logCtx, latest);
         // These are raw Gemini counters, not bridge-normalized zero defaults.

@@ -747,6 +747,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   const logCtx: RequestLogContext = {
     model: parts.method.slice("/v1internal:".length),
     provider: ANTIGRAVITY_OAUTH_STORE_KEY,
+    cacheHistoryModel: null,
     accountLogLabel: oauthAccountLogLabel(choice.accountId, ANTIGRAVITY_OAUTH_STORE_KEY),
     ...admissionFields(admission),
     ...(admission.attribution
