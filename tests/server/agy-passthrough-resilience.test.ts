@@ -11,7 +11,7 @@ import { clearGenericFailoverHealth, rotateGenericOAuthAccountOn429 } from "../.
 import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
-import { extractTopLevelJsonStringField, handleAgyPassthrough, setAgyUploadDeadlineMsForTests } from "../../src/server/agy-passthrough";
+import { extractTopLevelJsonStringField, handleAgyPassthrough, setAgyMaxConcurrentUploadsForTests, setAgyUploadDeadlineMsForTests } from "../../src/server/agy-passthrough";
 import {
   beginShutdownDrain,
   getActiveTurnCount,
@@ -98,6 +98,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
   afterEach(() => {
     resetLifecycleDrainStateForTests();
     setAgyUploadDeadlineMsForTests(undefined);
+    setAgyMaxConcurrentUploadsForTests(undefined);
     setAgyIdleSocketTimeoutMsForTests(undefined);
     bindNativeHarnessConfig(null);
     clearGenericFailoverHealth();
@@ -856,7 +857,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     };
     saveConfig(config);
     bindNativeHarnessConfig(config);
-    setAgyUploadDeadlineMsForTests(40);
+    setAgyUploadDeadlineMsForTests(250);
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       // This stream never sends a byte and never closes: only the deadline ends the read.
@@ -867,7 +868,10 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         body: stalled,
         duplex: "half",
       } as RequestInit & { duplex: "half" });
-      const res = await handleAgyPassthrough(req, { config, draining: false });
+      const pending = handleAgyPassthrough(req, { config, draining: false });
+      await waitForActiveTurns(1);
+      expect(getActiveTurnCount()).toBe(1);
+      const res = await pending;
       expect(res.status).toBe(408);
       expect(getActiveTurnCount()).toBe(0);
       const line = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.includes("[agy-passthrough] local refusal "));
@@ -883,6 +887,59 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(okRes.status).toBe(200);
       expect(await okRes.text()).toBe('{"candidates":[]}');
     } finally {
+      warnSpy.mockRestore();
+      await upstream.stop(true);
+    }
+  });
+
+  test("an upload past the concurrent-upload bound is refused before it takes a turn", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}` },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    setAgyMaxConcurrentUploadsForTests(1);
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    let finish: (() => void) | undefined;
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) { finish = () => controller.close(); },
+      pull: () => new Promise<void>(() => {}),
+    });
+    const held = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      method: "POST",
+      headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+      body: stalled,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+    const heldPending = handleAgyPassthrough(held, { config, draining: false });
+    try {
+      await waitForActiveTurns(1);
+      expect(getActiveTurnCount()).toBe(1);
+      const refused = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        body: '{"project":"proj-shared"}',
+      }), { config, draining: false });
+      expect(refused.status).toBe(503);
+      // The refused upload took no turn, so the held one is still the only active turn.
+      expect(getActiveTurnCount()).toBe(1);
+      const line = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.includes("[agy-passthrough] local refusal "));
+      expect(line).toContain('"reason":"upload-capacity"');
+    } finally {
+      finish?.();
+      const heldRes = await heldPending;
+      await heldRes.text().catch(() => undefined);
       warnSpy.mockRestore();
       await upstream.stop(true);
     }

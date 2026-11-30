@@ -77,6 +77,17 @@ let agyUploadDeadlineMs = AGY_UPLOAD_DEADLINE_MS;
 export function setAgyUploadDeadlineMsForTests(value: number | undefined): void {
   agyUploadDeadlineMs = value ?? AGY_UPLOAD_DEADLINE_MS;
 }
+/**
+ * Uploads allowed to hold a turn at once, kept below the 256-turn gate so a burst of slow uploads
+ * cannot occupy every slot and refuse unrelated inference. `agy` sends a handful at a time.
+ */
+const MAX_CONCURRENT_AGY_UPLOADS = 64;
+let agyMaxConcurrentUploads = MAX_CONCURRENT_AGY_UPLOADS;
+let agyUploadsInFlight = 0;
+/** Test-only: shrink the concurrent-upload bound so the refusal is reachable in one test. */
+export function setAgyMaxConcurrentUploadsForTests(value: number | undefined): void {
+  agyMaxConcurrentUploads = value ?? MAX_CONCURRENT_AGY_UPLOADS;
+}
 /** Bound on a relayed answer copied for reading; a larger one is not read (agy still gets it whole). */
 const MAX_OBSERVED_ANSWER_BYTES = 4 * 1024 * 1024;
 const MAX_AGY_503_SENDS = 2;
@@ -733,227 +744,257 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   if (req.method !== "POST") return refuseLocal(405, "Cloud Code calls are POST", "method");
 
   disableResponsesRequestTimeout(req, ctx.server);
+  if (agyUploadsInFlight >= agyMaxConcurrentUploads) {
+    return refuseLocal(503, "too many Antigravity uploads are in flight; retry", "upload-capacity");
+  }
   // The turn is taken before the body read, so a request that is already uploading when a hub drain
   // starts is an active turn the drain waits for, instead of a 503 refused at the end of its upload.
-  // The upload deadline bounds that occupancy inside the shutdown deadline, and every exit before the
-  // upstream stream starts releases the turn; `settle` releases it once an admitted stream ends.
+  // The upload deadline bounds that occupancy inside the shutdown deadline, at most
+  // MAX_CONCURRENT_AGY_UPLOADS uploads hold a turn at once, and every exit before the upstream stream
+  // starts releases the turn; `settle` releases it once an admitted stream ends.
   const lease = tryAdmitTurn(undefined, req.signal);
   if (!lease) {
     const reason = isDraining() ? "draining" : inferenceRefused() ? "ledger-not-ready" : "turn-capacity";
     return refuseLocal(503, "hub is at its active-turn limit or restarting", reason);
   }
-  const abandonLocal = (response: Response, reason: string): Response => {
-    lease.release();
-    logLocalRefusal(requestId, response.status, reason, arrivedAt);
-    return response;
+  agyUploadsInFlight += 1;
+  let uploadSlotHeld = true;
+  const releaseUploadSlot = () => {
+    if (!uploadSlotHeld) return;
+    uploadSlotHeld = false;
+    agyUploadsInFlight -= 1;
   };
-  const abandon = (status: number, message: string, reason: string, headers: Record<string, string> = {}): Response =>
-    abandonLocal(refuse(status, message, headers), reason);
-  const uploadAbort = new AbortController();
-  let uploadExpired = false;
-  const abortUploadOnClientAbort = () => uploadAbort.abort(req.signal.reason);
-  if (req.signal.aborted) abortUploadOnClientAbort();
-  else req.signal.addEventListener("abort", abortUploadOnClientAbort, { once: true });
-  const uploadDeadline = setTimeout(() => {
-    uploadExpired = true;
-    uploadAbort.abort(new Error("agy upload deadline"));
-  }, agyUploadDeadlineMs);
-  let bytes: Uint8Array<ArrayBuffer> | null;
+  let handedOff = false;
+  // A throw anywhere between admission and the send must not keep the turn: the finally below owns it
+  // until the streamed response hands it to settlement.
   try {
-    bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES, uploadAbort.signal);
-  } finally {
-    clearTimeout(uploadDeadline);
-    req.signal.removeEventListener("abort", abortUploadOnClientAbort);
-  }
-  if (bytes === null) {
-    if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
-    if (uploadExpired) return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
-    return abandon(413, "request body exceeds the pass-through limit", "body-too-large");
-  }
-  const caller = callerKey(admission, authorization);
-  const body = await agyBodyView(bytes, req.headers.get("content-encoding"), parts.method);
-  if (body === null) return abandon(415, "unsupported request content-encoding", "content-encoding");
-  const project = body.project;
-  // A recheck run reads quota only: a turn on a held account would spend what the check exists to protect.
-  if (parts.recheckRun !== undefined && !RECHECK_METHOD.test(parts.method)) {
-    return abandon(403, "a recheck run sends only agy's start-up and quota calls", "recheck-method");
-  }
-  if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
-
-  const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
-    project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist",
-  });
-  if (choice.kind !== "account") return abandonLocal(choiceRefusal(choice), choice.kind);
-  // Captured with the account choice: a roster change or another sign-in in the slot fences the quota write.
-  const quotaWriterGeneration = captureConfigGeneration();
-  const quotaLogin = agyLogin(choice.accountId);
-  let snapshot: Awaited<ReturnType<typeof getValidAccessSnapshotForAccount>>;
-  try {
-    snapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, choice.accountId, { requireUsableAccount: true });
-  } catch {
-    return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
-  }
-
-  const headers = messagesEndToEndHeaders(req.headers, true);
-  for (const name of [...headers.keys()]) {
-    if (name === "authorization" || name === "cookie" || name.startsWith("x-opencodex-")) headers.delete(name);
-  }
-  headers.set("authorization", `Bearer ${snapshot.accessToken}`);
-
-  const start = Date.now();
-  const logCtx: RequestLogContext = {
-    model: parts.method.slice("/v1internal:".length),
-    provider: ANTIGRAVITY_OAUTH_STORE_KEY,
-    cacheHistoryModel: null,
-    accountLogLabel: oauthAccountLogLabel(choice.accountId, ANTIGRAVITY_OAUTH_STORE_KEY),
-    ...admissionFields(admission),
-    ...(admission.attribution
-      ? withHubWorkloadOperation(withBodyHarnessSession(admission.attribution, body.session, body.agent), sessionlessOperation(parts.method, body))
-      : {}),
-  };
-  const controller = new AbortController();
-  const onClientAbort = () => controller.abort(req.signal.reason);
-  req.signal.addEventListener("abort", onClientAbort, { once: true });
-  lease.bindAbortController(controller);
-  let settled = false;
-  let upstreamStatus = 0;
-  const settle = (status: number | "complete") => {
-    if (settled) return;
-    settled = true;
-    req.signal.removeEventListener("abort", onClientAbort);
-    lease.unbindAbortController(controller);
-    lease.release();
-    addFinalRequestLog(requestId, start, logCtx, status === "complete" ? upstreamStatus : status);
-  };
-
-  const failLog = (defaultPhase: "unknown" | "body", error: unknown, reusedSocket?: boolean) => logPassthroughUpstreamFailure({
-    prefix: "[agy-passthrough]",
-    targetKey: "method",
-    target: parts.method,
-    account: logCtx.accountLogLabel,
-    defaultPhase,
-    startedAt: start,
-    cancelled: req.signal.aborted || controller.signal.aborted,
-    draining: isDraining(),
-    reusedSocket,
-  }, error);
-
-  const refuseAbortedOrUnreachable = () => {
-    const cancelled = req.signal.aborted || controller.signal.aborted;
-    settle(isDraining() ? 503 : cancelled ? 499 : 502);
-    if (isDraining()) return refuse(503, "hub is restarting");
-    return cancelled ? refuse(499, "request cancelled") : refuse(503, "could not reach Google Cloud Code");
-  };
-
-  const targetUrl = new URL(cloudCodeOrigin(config) + parts.method + url.search);
-  const method = parts.method.slice("/v1internal:".length);
-  let upstream: ExactResponse | undefined;
-  for (let attempt = 0; attempt < MAX_AGY_503_SENDS; attempt += 1) {
-    const inferenceAttempt = beginInferenceAttempt(logCtx, {
-      provider: ANTIGRAVITY_OAUTH_STORE_KEY,
-      model: logCtx.model,
-      adapter: "google",
-    });
-    inferenceAttempt.seal(logCtx.accountLogLabel);
+    const abandonLocal = (response: Response, reason: string): Response => {
+      logLocalRefusal(requestId, response.status, reason, arrivedAt);
+      return response;
+    };
+    const abandon = (status: number, message: string, reason: string, headers: Record<string, string> = {}): Response =>
+      abandonLocal(refuse(status, message, headers), reason);
+    const uploadAbort = new AbortController();
+    // The first terminal condition wins, so a slow cancellation cannot relabel a size refusal as 408 or
+    // a timeout as a client abort.
+    let uploadTerminal: "timeout" | "client-abort" | undefined;
+    const abortUploadOnClientAbort = () => {
+      uploadTerminal ??= "client-abort";
+      uploadAbort.abort(req.signal.reason);
+    };
+    if (req.signal.aborted) abortUploadOnClientAbort();
+    else req.signal.addEventListener("abort", abortUploadOnClientAbort, { once: true });
+    const uploadDeadline = setTimeout(() => {
+      uploadTerminal ??= "timeout";
+      uploadAbort.abort(new Error("agy upload deadline"));
+    }, agyUploadDeadlineMs);
+    let bytes: Uint8Array<ArrayBuffer> | null;
     try {
-      upstream = await sendExactly(
-        targetUrl,
-        headers,
-        bytes,
-        controller.signal,
-        undefined,
-        undefined,
-        "POST",
-        () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
-      );
-    } catch (error) {
-      failLog("unknown", error);
-      return refuseAbortedOrUnreachable();
+      bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES, uploadAbort.signal);
+    } finally {
+      clearTimeout(uploadDeadline);
+      req.signal.removeEventListener("abort", abortUploadOnClientAbort);
+      releaseUploadSlot();
     }
-    upstreamStatus = upstream.status;
-    noteAgySent(choice.accountId, quotaLogin);
+    if (bytes === null) {
+      if (uploadTerminal === "client-abort") return abandon(499, "request cancelled", "client-abort");
+      if (uploadTerminal === "timeout") return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
+      return abandon(413, "request body exceeds the pass-through limit", "body-too-large");
+    }
+    if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+    const caller = callerKey(admission, authorization);
+    const body = await agyBodyView(bytes, req.headers.get("content-encoding"), parts.method);
+    if (body === null) return abandon(415, "unsupported request content-encoding", "content-encoding");
+    const project = body.project;
+    // A recheck run reads quota only: a turn on a held account would spend what the check exists to protect.
+    if (parts.recheckRun !== undefined && !RECHECK_METHOD.test(parts.method)) {
+      return abandon(403, "a recheck run sends only agy's start-up and quota calls", "recheck-method");
+    }
+    if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
 
-    const retryCause = upstream.status === 503 ? deriveRequestFailureCause({ status: upstream.status }) : undefined;
-    const retryAllowed = upstream.status === 503
-      && attempt + 1 < MAX_AGY_503_SENDS
-      && !req.signal.aborted
-      && !controller.signal.aborted
-      && !isDraining()
-      && upstream.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) !== REPLAY_REFUSAL_NO_RETRY_VALUE
-      && retryCause !== undefined
-      && authorizeResend("headers-only", retryCause).allowed;
-    if (retryAllowed) {
-      const delayMs = retryBackoffDelayMs(attempt, {
-        baseDelayMs: AGY_503_RETRY_BASE_DELAY_MS,
-        maxDelayMs: AGY_503_RETRY_MAX_DELAY_MS,
-        headers: upstream.headers,
-        retryAfterIsLowerBound: true,
+    const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
+      project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist",
+    });
+    if (choice.kind !== "account") return abandonLocal(choiceRefusal(choice), choice.kind);
+    // Captured with the account choice: a roster change or another sign-in in the slot fences the quota write.
+    const quotaWriterGeneration = captureConfigGeneration();
+    const quotaLogin = agyLogin(choice.accountId);
+    let snapshot: Awaited<ReturnType<typeof getValidAccessSnapshotForAccount>>;
+    try {
+      snapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, choice.accountId, { requireUsableAccount: true });
+    } catch {
+      // A client that left during the refresh is a cancellation, not a pool failure.
+      if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+      return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
+    }
+    if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+
+    const headers = messagesEndToEndHeaders(req.headers, true);
+    for (const name of [...headers.keys()]) {
+      if (name === "authorization" || name === "cookie" || name.startsWith("x-opencodex-")) headers.delete(name);
+    }
+    headers.set("authorization", `Bearer ${snapshot.accessToken}`);
+
+    const start = Date.now();
+    const logCtx: RequestLogContext = {
+      model: parts.method.slice("/v1internal:".length),
+      provider: ANTIGRAVITY_OAUTH_STORE_KEY,
+      cacheHistoryModel: null,
+      accountLogLabel: oauthAccountLogLabel(choice.accountId, ANTIGRAVITY_OAUTH_STORE_KEY),
+      ...admissionFields(admission),
+      ...(admission.attribution
+        ? withHubWorkloadOperation(withBodyHarnessSession(admission.attribution, body.session, body.agent), sessionlessOperation(parts.method, body))
+        : {}),
+    };
+    const controller = new AbortController();
+    const onClientAbort = () => controller.abort(req.signal.reason);
+    req.signal.addEventListener("abort", onClientAbort, { once: true });
+    lease.bindAbortController(controller);
+    let settled = false;
+    let upstreamStatus = 0;
+    const settle = (status: number | "complete") => {
+      if (settled) return;
+      settled = true;
+      req.signal.removeEventListener("abort", onClientAbort);
+      lease.unbindAbortController(controller);
+      lease.release();
+      addFinalRequestLog(requestId, start, logCtx, status === "complete" ? upstreamStatus : status);
+    };
+
+    const failLog = (defaultPhase: "unknown" | "body", error: unknown, reusedSocket?: boolean) => logPassthroughUpstreamFailure({
+      prefix: "[agy-passthrough]",
+      targetKey: "method",
+      target: parts.method,
+      account: logCtx.accountLogLabel,
+      defaultPhase,
+      startedAt: start,
+      cancelled: req.signal.aborted || controller.signal.aborted,
+      draining: isDraining(),
+      reusedSocket,
+    }, error);
+
+    const refuseAbortedOrUnreachable = () => {
+      const cancelled = req.signal.aborted || controller.signal.aborted;
+      settle(isDraining() ? 503 : cancelled ? 499 : 502);
+      if (isDraining()) return refuseLocal(503, "hub is restarting", "draining");
+      return cancelled ? refuseLocal(499, "request cancelled", "client-abort") : refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable");
+    };
+
+    const targetUrl = new URL(cloudCodeOrigin(config) + parts.method + url.search);
+    const method = parts.method.slice("/v1internal:".length);
+    let upstream: ExactResponse | undefined;
+    for (let attempt = 0; attempt < MAX_AGY_503_SENDS; attempt += 1) {
+      const inferenceAttempt = beginInferenceAttempt(logCtx, {
+        provider: ANTIGRAVITY_OAUTH_STORE_KEY,
+        model: logCtx.model,
+        adapter: "google",
       });
-      if (delayMs <= RETRY_AFTER_CEILING_MS) {
-        inferenceAttempt.finish(upstream.status);
-        attributePhysicalAttempt(inferenceAttempt.attempt);
-        // Clear the active attempt so an abort during the wait settles the request without overwriting attempt 1's 503.
-        delete logCtx.activeAttempt;
-        delete logCtx.activeAttemptStartedAt;
-        try {
-          await releaseResponseBodyBestEffort(upstream.body, controller.signal);
-          await sleepWithAbort(delayMs, controller.signal);
-        } catch {
-          return refuseAbortedOrUnreachable();
-        }
-        if (isDraining()) {
-          settle(503);
-          return refuse(503, "hub is restarting");
-        }
-        continue;
+      inferenceAttempt.seal(logCtx.accountLogLabel);
+      try {
+        upstream = await sendExactly(
+          targetUrl,
+          headers,
+          bytes,
+          controller.signal,
+          undefined,
+          undefined,
+          "POST",
+          () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
+        );
+      } catch (error) {
+        failLog("unknown", error);
+        return refuseAbortedOrUnreachable();
       }
-    }
-    break;
-  }
-  if (!upstream) {
-    settle(503);
-    return refuse(503, "could not reach Google Cloud Code");
-  }
+      upstreamStatus = upstream.status;
+      noteAgySent(choice.accountId, quotaLogin);
 
-  // Cool at once, so agy's next loadCodeAssist already moves the caller; holdSpentAccountOn429 may lengthen it.
-  // A hold still running is re-sent rather than cut short by this answer's Retry-After, and a stated delay joins it,
-  // so the body check below can lengthen it but never shorten it.
-  if (upstream.status === 429) {
-    const header = upstream.headers.get("retry-after");
-    const statedMs = parseRetryAfterMs(header, Date.now(), { preserveServerDelay: true });
-    const statedSeconds = statedMs === undefined ? undefined : Math.ceil(statedMs / 1000);
-    const seconds = statedSeconds !== undefined ? extendAgyHold(choice.accountId, statedSeconds) : remainingAgyHoldSeconds(choice.accountId);
-    coolAgyAccount(config, choice.accountId, seconds !== undefined ? String(seconds) : header);
+      const retryCause = upstream.status === 503 ? deriveRequestFailureCause({ status: upstream.status }) : undefined;
+      const retryAllowed = upstream.status === 503
+        && attempt + 1 < MAX_AGY_503_SENDS
+        && !req.signal.aborted
+        && !controller.signal.aborted
+        && !isDraining()
+        && upstream.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) !== REPLAY_REFUSAL_NO_RETRY_VALUE
+        && retryCause !== undefined
+        && authorizeResend("headers-only", retryCause).allowed;
+      if (retryAllowed) {
+        const delayMs = retryBackoffDelayMs(attempt, {
+          baseDelayMs: AGY_503_RETRY_BASE_DELAY_MS,
+          maxDelayMs: AGY_503_RETRY_MAX_DELAY_MS,
+          headers: upstream.headers,
+          retryAfterIsLowerBound: true,
+        });
+        if (delayMs <= RETRY_AFTER_CEILING_MS) {
+          inferenceAttempt.finish(upstream.status);
+          attributePhysicalAttempt(inferenceAttempt.attempt);
+          // Clear the active attempt so an abort during the wait settles the request without overwriting attempt 1's 503.
+          delete logCtx.activeAttempt;
+          delete logCtx.activeAttemptStartedAt;
+          try {
+            await releaseResponseBodyBestEffort(upstream.body, controller.signal);
+            await sleepWithAbort(delayMs, controller.signal);
+          } catch {
+            return refuseAbortedOrUnreachable();
+          }
+          if (isDraining()) {
+            settle(503);
+            return refuseLocal(503, "hub is restarting", "draining");
+          }
+          continue;
+        }
+      }
+      break;
+    }
+    if (!upstream) {
+      settle(503);
+      return refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable");
+    }
+
+    // Cool at once, so agy's next loadCodeAssist already moves the caller; holdSpentAccountOn429 may lengthen it.
+    // A hold still running is re-sent rather than cut short by this answer's Retry-After, and a stated delay joins it,
+    // so the body check below can lengthen it but never shorten it.
+    if (upstream.status === 429) {
+      const header = upstream.headers.get("retry-after");
+      const statedMs = parseRetryAfterMs(header, Date.now(), { preserveServerDelay: true });
+      const statedSeconds = statedMs === undefined ? undefined : Math.ceil(statedMs / 1000);
+      const seconds = statedSeconds !== undefined ? extendAgyHold(choice.accountId, statedSeconds) : remainingAgyHoldSeconds(choice.accountId);
+      coolAgyAccount(config, choice.accountId, seconds !== undefined ? String(seconds) : header);
+    }
+    // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
+    if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});
+    let clientBody = upstream.body;
+    if (upstream.status >= 200 && upstream.status < 300 && (method === "loadCodeAssist" || isQuotaMethod(method))) {
+      const [forClient, forObserver] = upstream.body.tee();
+      clientBody = forClient;
+      void observeRelayedAnswer(forObserver, upstream.headers.get("content-encoding"), choice.accountId, method, quotaWriterGeneration, quotaLogin, config);
+    } else if (upstream.status === 429) {
+      const [forClient, forObserver] = upstream.body.tee();
+      clientBody = forClient;
+      void holdSpentAccountOn429(forObserver, upstream.headers.get("content-encoding"), choice.accountId, config);
+    } else if (upstream.status === 403) {
+      const [forClient, forObserver] = upstream.body.tee();
+      clientBody = forClient;
+      void quarantineVerifyRefusal(forObserver, upstream.headers.get("content-encoding"), choice.accountId, snapshot.generation, quotaWriterGeneration);
+    }
+    const finalUpstream = upstream;
+    const usageObserver = upstream.status >= 200 && upstream.status < 300 && GENERATE_METHOD.test(parts.method)
+      ? observeAgyUsage(upstream.headers.get("content-type"), upstream.headers.get("content-encoding"), logCtx) : undefined;
+    const response = new Response(
+      createSettledPassthroughBody({
+        source: clientBody,
+        // The log write and the turn lease must not depend on the usage reader: a fault there settles anyway.
+        settle: status => { if (usageObserver) void usageObserver.finish(status === "complete").catch(() => {}).then(() => settle(status)); else settle(status); },
+        onChunk: usageObserver?.observe,
+        abort: () => controller.abort(),
+        isAborted: () => req.signal.aborted,
+        onError: error => failLog("body", error, finalUpstream.reusedSocket),
+      }),
+      { status: finalUpstream.status, statusText: finalUpstream.statusText, headers: messagesEndToEndHeaders(finalUpstream.headers) },
+    );
+    handedOff = true;
+    return response;
+  } finally {
+    releaseUploadSlot();
+    if (!handedOff) lease.release();
   }
-  // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
-  if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});
-  let clientBody = upstream.body;
-  if (upstream.status >= 200 && upstream.status < 300 && (method === "loadCodeAssist" || isQuotaMethod(method))) {
-    const [forClient, forObserver] = upstream.body.tee();
-    clientBody = forClient;
-    void observeRelayedAnswer(forObserver, upstream.headers.get("content-encoding"), choice.accountId, method, quotaWriterGeneration, quotaLogin, config);
-  } else if (upstream.status === 429) {
-    const [forClient, forObserver] = upstream.body.tee();
-    clientBody = forClient;
-    void holdSpentAccountOn429(forObserver, upstream.headers.get("content-encoding"), choice.accountId, config);
-  } else if (upstream.status === 403) {
-    const [forClient, forObserver] = upstream.body.tee();
-    clientBody = forClient;
-    void quarantineVerifyRefusal(forObserver, upstream.headers.get("content-encoding"), choice.accountId, snapshot.generation, quotaWriterGeneration);
-  }
-  const finalUpstream = upstream;
-  const usageObserver = upstream.status >= 200 && upstream.status < 300 && GENERATE_METHOD.test(parts.method)
-    ? observeAgyUsage(upstream.headers.get("content-type"), upstream.headers.get("content-encoding"), logCtx) : undefined;
-  return new Response(
-    createSettledPassthroughBody({
-      source: clientBody,
-      // The log write and the turn lease must not depend on the usage reader: a fault there settles anyway.
-      settle: status => { if (usageObserver) void usageObserver.finish(status === "complete").catch(() => {}).then(() => settle(status)); else settle(status); },
-      onChunk: usageObserver?.observe,
-      abort: () => controller.abort(),
-      isAborted: () => req.signal.aborted,
-      onError: error => failLog("body", error, finalUpstream.reusedSocket),
-    }),
-    { status: finalUpstream.status, statusText: finalUpstream.statusText, headers: messagesEndToEndHeaders(finalUpstream.headers) },
-  );
 }

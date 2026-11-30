@@ -12,11 +12,13 @@ prefix on the public listener only, through one dynamic-import line in
   `google-antigravity` is refused. The inbound `User-Agent` must start with `antigravity/`. Only
   `POST /v1internal:<method>` paths exist; anything else is a local 404. The active-turn lease is taken
   after those checks and before the request body is read, so a request already uploading when a hub drain
-  starts is a turn the drain waits for instead of a 503 refused at the end of its upload. An upload that
-  has not finished within 120 seconds is refused with 408 and its turn is released, well inside the hub's
-  240-second shutdown deadline. Every refusal the lane decides before sending logs one
-  `[agy-passthrough] local refusal` line carrying the request id, status, a reason slug and elapsed
-  milliseconds; it never carries the path (which holds the hub key), the body or the account.
+  starts is a turn the drain waits for instead of a 503 refused at the end of its upload. At most 64
+  uploads hold a turn at once, so a burst of slow uploads cannot occupy every slot of the 256-turn gate
+  and refuse unrelated inference, and an upload that has not finished within 120 seconds is refused with
+  408 and its turn is released, well inside the hub's 240-second shutdown deadline. Every refusal the
+  lane decides before sending logs one `[agy-passthrough] local refusal` line carrying the request id,
+  status, a reason slug and elapsed milliseconds; it never carries the path (which holds the hub key),
+  the body or the account.
 - **What changes.** The bearer becomes a pooled account's access token. The `/agy/<key>` prefix,
   hop-by-hop fields, Host, cookies, `x-opencodex-*` and the ingress forwarding headers
   (`messagesEndToEndHeaders(…, true)`) are removed. Everything else agy sent, its own `User-Agent`
