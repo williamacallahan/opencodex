@@ -74,10 +74,14 @@ export const catalogSpan = (raw: PublishedSegment): { firstRowAt: number; lastRo
   raw.rows.known ? { firstRowAt: raw.rows.firstMs, lastRowAt: raw.rows.lastMs } : null;
 
 /**
- * Whether a legacy segment's rows may be copies of a published segment's: an unknown span on either
- * side counts as overlapping, because the same rows cannot be proved apart.
+ * Whether a legacy segment's rows may be copies of a published or retired segment's: an unknown span on either
+ * side counts as overlapping, because the same rows cannot be proved apart. Retired segments leave only the
+ * span their rows covered, so a legacy span that overlaps it, or has none, stays ambiguous.
  */
 export function reachesCatalogSegments(span: { firstRowAt: number | null; lastRowAt: number | null } | null, listing: Pick<ArchiveListing, "catalog">): boolean {
+  const retired = listing.catalog?.retired ?? null;
+  if (retired !== null && (span === null || span.firstRowAt === null || span.lastRowAt === null
+    || (span.firstRowAt <= retired.throughMs && span.lastRowAt >= retired.fromMs))) return true;
   return listing.catalog?.segments.some(({ rows }) => span === null || span.firstRowAt === null || span.lastRowAt === null || !rows.known
     || (span.firstRowAt <= rows.lastMs && span.lastRowAt >= rows.firstMs)) ?? false;
 }

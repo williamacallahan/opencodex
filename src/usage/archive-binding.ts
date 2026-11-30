@@ -18,7 +18,7 @@ import { ARCHIVE_MARKER_FILENAME } from "./archive-names";
 export { ARCHIVE_MARKER_FILENAME };
 export const ARCHIVE_STORE_DIRNAME = ".opencodex-usage-store";
 export const ARCHIVE_CATALOG_FILENAME = "catalog.sqlite";
-export const ARCHIVE_SCHEMA_VERSION = 3;
+export const ARCHIVE_SCHEMA_VERSION = 4;
 const MARKER_MAX_BYTES = 16 * 1024;
 const CANONICAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 

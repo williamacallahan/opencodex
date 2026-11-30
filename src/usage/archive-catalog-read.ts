@@ -32,6 +32,8 @@ export interface ArchiveCatalogView {
   segments: readonly PublishedSegment[];
   /** Every record, whatever its phase; only attached ones are readable. */
   totals: readonly CatalogTotalsRecord[];
+  /** The span of every retired segment's rows; a legacy copy overlapping it stays withheld. */
+  retired: { fromMs: number; throughMs: number } | null;
 }
 
 const lstatOrNothing = (path: string): BigIntStats | undefined => {
@@ -150,18 +152,19 @@ function refresh(home: string): ArchiveCatalogView | undefined {
     try {
       const read = contended(() => catalog.readSnapshot(() => {
         const live = catalog.liveState();
+        const retired = catalog.retiredSpan();
         const version = catalog.dataVersion();
-        if (catalog.pendingTrim()) return { live, version, segments: undefined, totals: [] };
+        if (catalog.pendingTrim()) return { live, version, retired, segments: undefined, totals: [] };
         const segments = catalog.publishedSegments();
         const ids = new Set(segments.map(segment => segment.segmentId));
-        return { live, version, segments, totals: catalog.totalsRecords().filter(record => ids.has(record.segmentId)) };
+        return { live, version, retired, segments, totals: catalog.totalsRecords().filter(record => ids.has(record.segmentId)) };
       }));
       // A commit after the transaction ended is a newer state than the one just read: read again.
       if (contended(() => catalog.dataVersion()) !== read.version) continue;
       known.binding = binding;
       known.markerStamp = stampOf(binding.markerPath);
       known.version = read.version;
-      known.view = read.segments && { binding, live: read.live, segments: read.segments, totals: read.totals };
+      known.view = read.segments && { binding, live: read.live, segments: read.segments, totals: read.totals, retired: read.retired };
       if (known.view) readAt.set(known.view, { catalog, version: read.version });
       return serve(known);
     } catch (error) {

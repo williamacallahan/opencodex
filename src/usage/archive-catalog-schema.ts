@@ -17,18 +17,22 @@ import { servingThreadLease, type LeaseAuthority } from "./archive-lease";
  * `live` is the current ledger identity and its epoch. `segments` holds only published prefixes, one
  * per finished trim. `trim_operation` is the singleton state machine of the latest trim, and
  * `trim_object` keeps every object id any trim ever reserved, so an id is never reused, and
- * `trim_receipt` keeps one immutable publication receipt per published operation, holding everything the publication returns, so it does not depend on a visible segment row. `totals` holds a segment's totals object.
+ * `trim_receipt` keeps one immutable publication receipt per published operation, holding everything the publication returns, so it does not depend on a visible segment row. `totals` holds a segment's totals object, and `pending_deletion` the one retired segment whose objects are not yet removed.
  */
 export const CATALOG_DDL: readonly string[] = [
   "CREATE TABLE store (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), store_id TEXT NOT NULL, schema_version INTEGER NOT NULL, identity TEXT NOT NULL) STRICT",
-  "CREATE TABLE live (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), epoch INTEGER NOT NULL CHECK (epoch >= 0), identity TEXT) STRICT",
-  "CREATE TABLE segments (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL CHECK (bytes >= 0), sha256 TEXT NOT NULL, ino TEXT NOT NULL, birth_ns TEXT NOT NULL, first_row_ms INTEGER, last_row_ms INTEGER, op_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL UNIQUE CHECK (epoch >= 1), CHECK ((first_row_ms IS NULL) = (last_row_ms IS NULL))) STRICT",
+  // The interval from the oldest first row to the newest last row of every segment ever retired; it only widens, and a legacy copy inside it stays withheld. Both ends are NULL until the first retirement.
+  "CREATE TABLE live (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), epoch INTEGER NOT NULL CHECK (epoch >= 0), identity TEXT, retired_from_ms INTEGER, retired_through_ms INTEGER, CHECK ((retired_from_ms IS NULL) = (retired_through_ms IS NULL)), CHECK (retired_from_ms IS NULL OR (retired_from_ms >= 0 AND retired_from_ms <= retired_through_ms))) STRICT",
+  "CREATE TABLE segments (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL CHECK (bytes >= 0), sha256 TEXT NOT NULL, ino TEXT NOT NULL, birth_ns TEXT NOT NULL, first_row_ms INTEGER, last_row_ms INTEGER, op_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL UNIQUE CHECK (epoch >= 1), expires_after_ms INTEGER, CHECK ((first_row_ms IS NULL) = (last_row_ms IS NULL))) STRICT",
+  // The seek of the next expiry; a NULL key (age not provable) is never indexed.
+  "CREATE INDEX segments_expiry ON segments (expires_after_ms, id) WHERE expires_after_ms IS NOT NULL",
   // One catalog-owned totals object per segment: `reserved` (name only), `created` (the file's identity, recorded before its first byte), `attached` (complete: length and revision).
   "CREATE TABLE totals (segment_id TEXT PRIMARY KEY REFERENCES segments (id), phase TEXT NOT NULL CHECK (phase IN ('reserved', 'created', 'attached')), ino TEXT, birth_ns TEXT, bytes INTEGER, revision TEXT, CHECK ((phase = 'reserved' AND ino IS NULL AND birth_ns IS NULL AND bytes IS NULL AND revision IS NULL) OR (phase = 'created' AND ino IS NOT NULL AND birth_ns IS NOT NULL AND bytes IS NULL AND revision IS NULL) OR (phase = 'attached' AND ino IS NOT NULL AND birth_ns IS NOT NULL AND bytes >= 0 AND revision IS NOT NULL))) STRICT",
   "CREATE TABLE trim_operation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), op_id TEXT NOT NULL, phase TEXT NOT NULL CHECK (phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY', 'PUBLISHED', 'ABORTED')), plan TEXT NOT NULL, sealed TEXT, ready TEXT, abort_reason TEXT, cleanup_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_confirmed IN (0, 1))) STRICT",
   "CREATE TABLE trim_receipt (op_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL UNIQUE CHECK (epoch >= 1), successor TEXT NOT NULL, segment TEXT NOT NULL) STRICT",
   "CREATE TABLE trim_object (object_id TEXT PRIMARY KEY, op_id TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('prefix', 'successor')), ino TEXT, birth_ns TEXT, CHECK ((ino IS NULL) = (birth_ns IS NULL))) STRICT",
-  "CREATE TABLE pending_deletion (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), segment_id TEXT NOT NULL) STRICT",
+  // The one retired segment whose files are not yet confirmed gone: a self-contained copy of its raw and totals records, with no foreign key to visible membership.
+  "CREATE TABLE pending_deletion (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), segment_id TEXT NOT NULL, raw TEXT NOT NULL, totals TEXT) STRICT",
 ];
 
 /**
@@ -232,7 +236,9 @@ export function accountedObjectNames(catalogPath: string): ReadonlySet<string> {
       `SELECT 'segment-' || id || '.jsonl' AS name FROM segments UNION
        SELECT 'segment-' || t.object_id || '.jsonl' AS name FROM trim_object t JOIN trim_operation o ON o.op_id = t.op_id
        WHERE t.role = 'prefix' AND (o.phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY') OR (o.phase = 'ABORTED' AND o.cleanup_confirmed = 0)) UNION
-       SELECT 'totals-' || segment_id || '.json' AS name FROM totals`,
+       SELECT 'totals-' || segment_id || '.json' AS name FROM totals UNION
+       SELECT 'segment-' || segment_id || '.jsonl' AS name FROM pending_deletion UNION
+       SELECT 'totals-' || segment_id || '.json' AS name FROM pending_deletion WHERE totals IS NOT NULL`,
     ).all().map(row => row.name));
   } catch (error) {
     if (isHotJournalError(error)) throw new ArchiveRefusalError("rollback-required");

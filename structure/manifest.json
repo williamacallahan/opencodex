@@ -1061,6 +1061,7 @@
         "src/usage/archive-answer.ts",
         "src/usage/archive-binding.ts",
         "src/usage/archive-catalog-entries.ts",
+        "src/usage/archive-catalog-expiry.ts",
         "src/usage/archive-catalog-pass.ts",
         "src/usage/archive-catalog-read.ts",
         "src/usage/archive-catalog-schema.ts",
