@@ -21,8 +21,8 @@ import type {
   WithExpectedConfigGenerationSync,
 } from "../codex/convergence-types";
 
-const CONFIG_MUTATION_DB_FILENAME = "config-mutation.sqlite";
-const CONFIG_MUTATION_DB_SIDECARS = ["-journal", "-wal", "-shm"] as const;
+export const CONFIG_MUTATION_DB_FILENAME = "config-mutation.sqlite";
+export const CONFIG_MUTATION_DB_SIDECARS = ["-journal", "-wal", "-shm"] as const;
 let warnedConfigMutationDirectoryAcl = false;
 
 export class ConfigMutationLockError extends Error {

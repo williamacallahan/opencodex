@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, unlinkSync, type Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { ARCHIVE_MARKER_FILENAME } from "../usage/archive-binding";
 import { isWindowsReparsePoint, nativeReparseProbeApplies } from "./private-sqlite-path";
 import { isCurrentWindowsProcessElevated } from "./windows-elevation";
 import { verifyWindowsEntriesAcl, WINDOWS_OWNER_ACL_TIMEOUT_MS, type WindowsAclEntry } from "./windows-owner-acl";
@@ -277,6 +278,38 @@ export interface OwnedRemovalOptions {
   elevatedUid?: number;
   /** The root's identity when it was resolved; every check also requires the root to still be it. */
   rootIdentity?: RootIdentity;
+  /** Leave every usage-history path (`isUsageHistoryPath`) untouched: never opened, listed, followed or unlinked. */
+  preserveUsageHistory?: boolean;
+}
+
+/**
+ * The home entries that hold request history, kept together because the ledger, its archive and the
+ * binding between them are one unit: removing any part strands the rest. Besides the exact names
+ * the unit includes every top-level name under the prefixes `usage.jsonl.` (trim and replay temp and
+ * rotated copies), `usage-replay` and `usage-store` (the binding marker and its temp files), so a
+ * file a later change adds under one of them is protected before it exists. Names compare
+ * case-insensitively because the home may sit on a case-insensitive filesystem.
+ */
+const USAGE_HISTORY_PREFIXES = ["usage.jsonl.", "usage-replay", "usage-store"] as const;
+
+export function isUsageHistoryPath(parts: readonly string[]): boolean {
+  const top = parts[0]?.toLowerCase();
+  if (top === undefined) return false;
+  return top === "usage.jsonl" || top === "usage-archive" || USAGE_HISTORY_PREFIXES.some(prefix => top.startsWith(prefix));
+}
+
+/**
+ * Whether the binding marker name exists in the home. Only an `lstat` of the literal name decides: the
+ * marker may be corrupt, a link or unreadable and still means the home holds history. A lookup that
+ * fails for any reason other than absence counts as present.
+ */
+export function usageBindingMarkerPresent(configDir: string): boolean {
+  try {
+    lstatSync(join(configDir, ARCHIVE_MARKER_FILENAME));
+    return true;
+  } catch (error) {
+    return errorCode(error) !== "ENOENT";
+  }
 }
 
 /**
@@ -285,6 +318,7 @@ export interface OwnedRemovalOptions {
  * every child and before the rmdir.
  */
 export function removeOwnedEntry(rootPath: string, parts: readonly string[], options: OwnedRemovalOptions = {}): void {
+  if (options.preserveUsageHistory && isUsageHistoryPath(parts)) return;
   assertRealDirectoryChain(rootPath, parts.slice(0, -1), options);
   const path = join(rootPath, ...parts);
   const entry = lstatSync(path);
@@ -310,6 +344,8 @@ export function removeOwnedEntry(rootPath: string, parts: readonly string[], opt
 function rootTree(
   rootPath: string,
   resolveLink: (link: string) => { path: string; visited: string[] } | null,
+  /** Usage history is pruned by name at the root, never listed or stat'ed; a link into it is refused. */
+  skipUsageHistory = false,
 ): { directories: string[]; links: string[] } | null {
   const directories: string[] = [];
   const links: string[] = [];
@@ -318,11 +354,13 @@ function rootTree(
     const directory = pending.pop()!;
     directories.push(directory);
     for (const name of readdirSync(directory)) {
+      if (skipUsageHistory && directory === rootPath && isUsageHistoryPath([name])) continue;
       const child = join(directory, name);
       const entry = lstatSync(child);
       if (isLinkEntry(child, entry)) {
         const resolved = resolveLink(child);
         if (resolved === null || !isAtOrInsideRoot(rootPath, resolved.path)) return null;
+        if (skipUsageHistory && linksIntoUsageHistory(rootPath, resolved.path)) return null;
         links.push(...resolved.visited);
       } else if (entry.isDirectory()) {
         pending.push(child);
@@ -330,6 +368,11 @@ function rootTree(
     }
   }
   return { directories, links };
+}
+
+function linksIntoUsageHistory(rootPath: string, target: string): boolean {
+  const rel = relative(rootPath, target);
+  return rel !== "" && isUsageHistoryPath(rel.split(sep));
 }
 
 function rootAncestors(rootPath: string): string[] {
@@ -393,7 +436,7 @@ function onlyThisAccountCanChange(configDir: string): boolean {
     }
     const rootPath = realpathSync.native(configDir);
     // An elevated Windows run accepts no link or reparse point anywhere in the tree.
-    const tree = rootTree(rootPath, () => null);
+    const tree = rootTree(rootPath, () => null, usageBindingMarkerPresent(configDir));
     if (tree === null) return false;
     return windowsAclAllows([
       ...rootAncestors(rootPath).map(path => ({ path, directory: true, policy: "trusted-ancestry" as const })),
@@ -413,7 +456,7 @@ function onlyThisAccountCanChange(configDir: string): boolean {
     const linkVisited: Visited = new Set();
     const walked = walkTrusted(dirname(link), [basename(link)], euid, 0, linkVisited, true);
     return walked.complete ? { path: realpathSync.native(walked.path), visited: [...linkVisited] } : null;
-  });
+  }, usageBindingMarkerPresent(configDir));
   if (tree === null) return false;
   const ancestors = rootAncestors(rootPath);
   if (!ancestors.every(path => posixTrustedAncestor(lstatSync(path), euid))) return false;
