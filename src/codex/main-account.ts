@@ -231,7 +231,12 @@ function statIdentity(path: string): FileIdentity | null {
 /** The parsed login, shared by every reader until auth.json's revision moves; readers only spread it. */
 const mainAuthJsonMemo = new FileRevisionMemo<MainAuthJsonCredential>({ privateFile: false });
 
-function readMainAuthJsonCredential(): MainAuthJsonCredential | null {
+/**
+ * `uncached` reads the bytes from disk without recalling or remembering: a compare-before-publish
+ * check must see what is on disk now, not a revision-matched copy of what was read earlier.
+ */
+function readMainAuthJsonCredential(options?: { uncached?: boolean }): MainAuthJsonCredential | null {
+  const uncached = options?.uncached === true;
   let path: string;
   let raw: string;
   let readFrom: ReturnType<typeof mainAuthJsonMemo.revisionOf>;
@@ -239,12 +244,12 @@ function readMainAuthJsonCredential(): MainAuthJsonCredential | null {
     // Inside the try: a dangling auth.json symlink makes the resolve itself throw, and that is
     // an unreadable credential like any other, not an unhandled error for the caller's route.
     path = resolveWriteTarget(join(resolveCodexHomeDir(), "auth.json"));
-    const remembered = mainAuthJsonMemo.recall(path);
+    const remembered = uncached ? undefined : mainAuthJsonMemo.recall(path);
     if (remembered) return remembered;
     readFrom = mainAuthJsonMemo.revisionOf(path);
     raw = readNativeMainAuthBytes(path, "plain").toString("utf8");
   } catch {
-    mainAuthJsonMemo.forget();
+    if (!uncached) mainAuthJsonMemo.forget();
     return null;
   }
   try {
@@ -271,7 +276,7 @@ function readMainAuthJsonCredential(): MainAuthJsonCredential | null {
       ...(refreshToken ? { refreshToken } : {}),
       chatgptAccountId,
     };
-    mainAuthJsonMemo.remember(path, credential, readFrom);
+    if (!uncached) mainAuthJsonMemo.remember(path, credential, readFrom);
     return credential;
   } catch {
     return null;
@@ -333,7 +338,7 @@ export function hasMainAccountRefreshGrant(): boolean {
 }
 
 function assertMainAuthJsonSnapshotUnchanged(expected: MainAuthJsonCredential): void {
-  const current = readMainAuthJsonCredential();
+  const current = readMainAuthJsonCredential({ uncached: true });
   if (!current || current.path !== expected.path || current.rawSha256 !== expected.rawSha256) {
     throw new MainAuthJsonChangedDuringRefreshError();
   }

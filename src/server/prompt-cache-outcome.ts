@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { nativePromptCacheOutcome } from "./prompt-cache-observer";
 import type { RequestLogContext } from "./request-log";
+import { ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { baseProviderLabel } from "../providers/label";
 import { getProviderRegistryEntry } from "../providers/registry";
 import { classifyCacheTelemetryProvenance, type CacheTelemetryProvenance, type UsageStatus } from "../usage/log";
@@ -117,6 +118,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const prompt = promptTokens(input.usage);
   const family = providerFamily(input.provider);
   const cached = input.usage?.cacheReadInputTokens ?? input.usage?.cachedInputTokens;
+  const conversation = input.conversationId ?? logCtx?.harnessSessionId;
   const eligible = input.succeeded && !input.locallyAnswered && !input.comboParent
     && input.usageStatus === "reported" && telemetry === "reported"
     && prompt >= minimumCacheablePromptTokens(input.servedModel);
@@ -141,8 +143,13 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["reuse_coverage_reason", reuse.reuse_coverage_reason],
     ["expected_cached_tokens", reuse.expected_cached_tokens],
     ["lost_cached_tokens", reuse.lost_cached_tokens],
-    ["key_hash", input.conversationId
-      ? createHash("sha256").update(input.conversationId).digest("hex").slice(0, 16) : undefined],
+    // The account that served the turn, for providers whose provider_id does not carry one (the
+    // Antigravity pass-through), and the harness session where no conversation id exists: a
+    // conversation key served by two accounts lost its prompt cache at the provider.
+    // A combo parent's line stands for every leg, so it names no account.
+    ["account", !input.comboParent && ACCOUNT_LOG_LABEL_RE.test(logCtx?.accountLogLabel ?? "") ? logCtx!.accountLogLabel : undefined],
+    ["key_hash", conversation
+      ? createHash("sha256").update(conversation).digest("hex").slice(0, 16) : undefined],
   ];
   return `[opencodex] level=info ${fields.filter(([, value]) => value !== undefined)
     .map(([name, value]) => `${name}=${logfmtValue(value!)}`).join(" ")}`;

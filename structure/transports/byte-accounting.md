@@ -98,7 +98,7 @@ the byte length of `JSON.stringify(parsed)`: numeric normalization can make it l
 text. `src/server/json-serialized-bytes.ts` computes that length with an iterative walk, so a valid
 body nested deeper than the call stack is measured instead of throwing during accounting. These
 observations retain the existing ownership and release lifecycle and do not consume the translator's
-hard byte cap. Per-body limits, parsing, compression, and reader error envelopes are unchanged.
+hard byte cap. Compressed bodies decode one at a time, in start order, so at most one decoded output exists at once while the serving thread stays free; a failed decode does not stall the next. A request whose signal aborts while its decode is pending rejects with the abort reason instead of being parsed. Per-body limits, parsing, compression, and reader error envelopes are unchanged.
 `tests/usage/request-decompress.test.ts` covers exact accounting across codecs and Unicode/numeric
 normalization, UTF-8 counting without encoded copies, release after malformed or optional empty input,
 and serialized-length parity with `JSON.stringify` including nesting it cannot walk.

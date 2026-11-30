@@ -1410,9 +1410,9 @@ describe("strict Messages OAuth public HTTP transport", () => {
   }, 10_000);
 
   for (const kind of ["headerless", "short-transient"] as const) {
-    test(`strict OAuth rotates subsequent requests away after ${kind} 429 even past short delays`, async () => {
+    test(`strict OAuth keeps a session on its account after one ${kind} 429 and rotates it after a second`, async () => {
       await seed(2);
-      await launch(() => captured.length === 2 ? new Response(JSON.stringify({
+      await launch(() => captured.length === 2 || captured.length === 3 ? new Response(JSON.stringify({
         type: "error", error: { type: "rate_limit_error", message: "rate limited" },
       }), {
         status: 429,
@@ -1426,10 +1426,13 @@ describe("strict Messages OAuth public HTTP transport", () => {
       const firstBearer = captured[0]!.headers.get("authorization");
       expect(captured[1]!.headers.get("authorization")).toBe(firstBearer);
       await Bun.sleep(150);
+      const repeat = await post("/v1/messages", raw, undefined, sticky);
+      expect(repeat.status).toBe(429); await repeat.arrayBuffer();
+      expect(captured[2]!.headers.get("authorization")).toBe(firstBearer);
       const next = await post("/v1/messages", raw, undefined, sticky);
       expect(next.status).toBe(200); await next.arrayBuffer();
-      expect(captured).toHaveLength(3);
-      expect(captured[2]!.headers.get("authorization")).not.toBe(firstBearer);
+      expect(captured).toHaveLength(4);
+      expect(captured[3]!.headers.get("authorization")).not.toBe(firstBearer);
     });
   }
 });

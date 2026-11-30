@@ -60,18 +60,21 @@ export class FileRevisionMemo<T> {
       this.entry = null;
       return undefined;
     }
-    if (this.options.privateFile && process.platform !== "win32" && (now.mode & 0o777n) !== 0o600n) return undefined;
-    if (Date.now() - statTimeMs(now.mtimeNs) < FILE_REVISION_SETTLE_MS) return undefined;
+    if (this.options.privateFile && process.platform !== "win32" && (now.mode & 0o7777n) !== 0o600n) return undefined;
     return entry.value;
   }
 
   /**
    * Keep `value` for `path`. `readFrom` is the revision taken before the bytes were read: a file
-   * replaced between that read and now must not lend its revision to the older content.
+   * replaced between that read and now must not lend its revision to the older content. A file
+   * modified within {@link FILE_REVISION_SETTLE_MS} is not kept at all: a second write inside the
+   * timestamp granularity could leave its revision unchanged, and a value kept now would be served
+   * once that window passed.
    */
   remember(path: string, value: T, readFrom: FileRevision | null): void {
     const after = this.revisionOf(path);
     this.entry = after && readFrom && sameFileRevision(readFrom, after)
+      && Date.now() - statTimeMs(after.mtimeNs) >= FILE_REVISION_SETTLE_MS
       ? { path, revision: after, value }
       : null;
   }

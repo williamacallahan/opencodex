@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
-import { FILE_REVISION_SETTLE_MS } from "../../src/lib/file-identity";
+import { FILE_REVISION_SETTLE_MS, FileRevisionMemo } from "../../src/lib/file-identity";
 import {
   getCodexAccountCredential,
   readCodexAccountRecord,
@@ -165,5 +165,34 @@ describe("the native main login is read from the file's revision", () => {
     expect(getMainAccountCredentialStatus().hasRefreshGrant).toBe(true);
     unlinkSync(authPath);
     expect(getMainAccountCredentialStatus().hasRefreshGrant).toBe(false);
+  });
+});
+
+describe("the revision memo keeps only a settled revision", () => {
+  test("a value read while the file was still fresh is not served after the settle window", async () => {
+    const path = join(home, "fresh.json");
+    const memo = new FileRevisionMemo<string>({ privateFile: false });
+    writeFileSync(path, "one");
+    const readFrom = memo.revisionOf(path);
+    memo.remember(path, "one", readFrom);
+    await settle();
+    expect(memo.recall(path)).toBeUndefined();
+
+    const settledFrom = memo.revisionOf(path);
+    memo.remember(path, "one", settledFrom);
+    expect(memo.recall(path)).toBe("one");
+  });
+
+  test.skipIf(process.platform === "win32")("a private file with special mode bits is not served from memory", async () => {
+    const path = join(home, "private.json");
+    const memo = new FileRevisionMemo<string>({ privateFile: true });
+    writeFileSync(path, "one", { mode: 0o600 });
+    await settle();
+    memo.remember(path, "one", memo.revisionOf(path));
+    expect(memo.recall(path)).toBe("one");
+
+    chmodSync(path, 0o2600);
+    memo.remember(path, "one", memo.revisionOf(path));
+    expect(memo.recall(path)).toBeUndefined();
   });
 });

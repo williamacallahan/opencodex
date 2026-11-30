@@ -22,11 +22,10 @@ import { dirname } from "node:path";
 import { getConfigDir } from "../../config";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
 import { UNDECLARED_WORKLOAD_SOURCES, type RequestAttributionFilter } from "../../server/request-attribution";
-import { upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection } from "../../server/request-log-terminal-status";
+import { upstreamDiagnosticLogProjection } from "../../server/request-log-terminal-status";
 import {
   currentUsageLogRevision,
   encodePersistedRequestedModel,
-  normalizePersistedUsageRow,
   usageLogPath,
   type PersistedUsageEntry,
   type UsageLogRevision,
@@ -56,6 +55,13 @@ import { buildFilePath, removeAbandonedBuilds, removeBuildFiles } from "./build-
 import { RebuildWorkerJob } from "./rebuild-job";
 import { RequestHistoryIntegrityMonitor, type RequestHistoryIntegrityOptions } from "./integrity";
 import { isHistoryIndexCorruption } from "./sqlite-errors";
+import {
+  HistoryLedgerMismatchError,
+  hydrateHistoryRows,
+  readHistoryLedgerSource,
+  type HistoryLedgerSource,
+  type HistoryRowLocator,
+} from "./hydrate";
 
 export {
   REQUEST_HISTORY_INSERT_BATCH,
@@ -111,6 +117,9 @@ const WORKER_FAILURES_BEFORE_INLINE = 3;
 // Async readers wait for at most this many worker rebuilds before reporting the
 // index busy (a ledger replaced again during every build).
 const MAX_ASYNC_REFRESH_BUILDS = 4;
+// A ledger at or above this size is never rebuilt on the calling thread: an inline rebuild is work
+// proportional to the ledger, and one unbounded ingest froze the serving thread for minutes.
+const INLINE_REBUILD_MAX_BYTES = 64 * 1024 * 1024;
 
 /** The index is being rebuilt in the background; routing treats history as unknown meanwhile. */
 export class RequestHistoryIndexBusyError extends Error {
@@ -163,6 +172,7 @@ let workerFailure: { at: number; error: unknown; consecutive: number } | null = 
 let workerFailureCooldownMs = WORKER_FAILURE_COOLDOWN_MS;
 let workerRebuildMinBytes = REQUEST_HISTORY_WORKER_REBUILD_MIN_BYTES;
 let maxAsyncRefreshBuilds = MAX_ASYNC_REFRESH_BUILDS;
+let inlineRebuildMaxBytes = INLINE_REBUILD_MAX_BYTES;
 let buildSequence = 0;
 // Bumped by closeRequestHistoryIndex, so a rebuild finishing after a close is discarded.
 let indexLifetime = 0;
@@ -207,6 +217,11 @@ export function setRequestHistoryWorkerFailureCooldownMsForTests(ms: number | un
 /** Test seam: how many worker rebuilds one async refresh waits for; `undefined` restores the default. */
 export function setRequestHistoryAsyncRefreshBuildsForTests(builds: number | undefined): void {
   maxAsyncRefreshBuilds = builds ?? MAX_ASYNC_REFRESH_BUILDS;
+}
+
+/** Test seam: the ledger size from which rebuilds never run inline; `undefined` restores the default. */
+export function setRequestHistoryInlineRebuildMaxBytesForTests(bytes: number | undefined): void {
+  inlineRebuildMaxBytes = bytes ?? INLINE_REBUILD_MAX_BYTES;
 }
 
 function indexDbPath(): string {
@@ -319,6 +334,7 @@ function openIndexDb(): Database {
       // it as current instead of destroying the file we just created.
       setMeta(handle, HISTORY_META_KEYS.schemaVersion, HISTORY_SCHEMA_VERSION);
       setMeta(handle, HISTORY_META_KEYS.indexedOffset, 0);
+      setMeta(handle, HISTORY_META_KEYS.tailInOversizedRecord, "0");
       setMeta(handle, HISTORY_META_KEYS.indexedRows, 0);
       setMeta(handle, HISTORY_META_KEYS.builtAtMs, Date.now());
       setMeta(handle, HISTORY_META_KEYS.lastError, "created");
@@ -384,23 +400,30 @@ function ensureSchemaAndIdentity(dbHandle: Database): "ready" | "rebuilt" {
   }
 }
 
-function fullRebuild(dbHandle: Database, reason: string): void {
+/** An empty index for a missing ledger. Nothing here can ingest, so it is work of constant size. */
+function resetForMissingLedger(dbHandle: Database, reason: string): void {
   prepareIndexReplacement();
   resetAndCreateSchema(dbHandle);
   setMeta(dbHandle, HISTORY_META_KEYS.lastError, reason);
+  recordSourceMeta(dbHandle, null);
+  setMeta(dbHandle, HISTORY_META_KEYS.sourceSize, 0);
+  setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
+  integrity.acceptRebuilt(dbHandle, dbPath);
+  corruptHandle = null;
+}
+
+/** `endOffset` bounds the ingest to the size the caller checked; later appends arrive as a tail. */
+function fullRebuild(dbHandle: Database, reason: string, endOffset?: number): void {
   const path = usageLogPath();
-  const revision = sourceIdentity();
-  recordSourceMeta(dbHandle, revision);
   if (!existsSync(path)) {
-    setMeta(dbHandle, HISTORY_META_KEYS.sourceSize, 0);
-    setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, 0);
-    setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, 0);
-    setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
-    integrity.acceptRebuilt(dbHandle, dbPath);
-    corruptHandle = null;
+    resetForMissingLedger(dbHandle, reason);
     return;
   }
-  const inserted = ingestSourceTail(dbHandle, path, 0);
+  prepareIndexReplacement();
+  resetAndCreateSchema(dbHandle);
+  setMeta(dbHandle, HISTORY_META_KEYS.lastError, reason);
+  recordSourceMeta(dbHandle, sourceIdentity());
+  const inserted = ingestSourceTail(dbHandle, path, 0, endOffset === undefined ? {} : { endOffset });
   const current = readIndexedMeta(dbHandle);
   setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, inserted);
   setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, Math.max(current.indexedOffset, 0));
@@ -475,10 +498,13 @@ type RefreshCaller = "routing" | "reader";
 function rebuildFromLedger(handle: Database, reason: string, caller: RefreshCaller): void {
   prepareIndexReplacement();
   const revision = sourceIdentity();
+  const tooLargeInline = revision !== null && Number(revision.size) >= inlineRebuildMaxBytes;
   if (revision !== null && Number(revision.size) >= workerRebuildMinBytes) {
     const failure = workerFailure;
+    // Repeated worker failures earn a reader an inline rebuild only where one is bounded; a larger
+    // ledger waits out the cooldown like routing does, then tries a new worker.
     const inlineForReader = caller === "reader" && failure !== null
-      && failure.consecutive >= WORKER_FAILURES_BEFORE_INLINE;
+      && failure.consecutive >= WORKER_FAILURES_BEFORE_INLINE && !tooLargeInline;
     if (!inlineForReader) {
       if (failure !== null && workerCoolingDown()) {
         const cause = failure.error instanceof Error ? failure.error.message : String(failure.error);
@@ -492,15 +518,33 @@ function rebuildFromLedger(handle: Database, reason: string, caller: RefreshCall
       if (rebuild) throw new RebuildHandedOff(rebuild);
     }
   }
-  // Synchronous, and async readers share one refresh flight, so this runs once per flight.
-  fullRebuild(handle, reason);
+  if (tooLargeInline) {
+    throw new RequestHistoryIndexBusyError(
+      "request-history index needs a worker rebuild of a ledger too large to rebuild inline",
+      1,
+    );
+  }
+  // Synchronous, and async readers share one refresh flight, so this runs once per flight. The
+  // ingest stops at the size checked above; appends since then arrive as the next refresh's tail.
+  fullRebuild(handle, reason, revision === null ? undefined : Number(revision.size));
   workerFailure = null;
 }
 
-/** Ledger bytes one routing-time refresh may index; well above the 1 MiB indexed-row ceiling. */
+/**
+ * Ledger bytes one refresh may index in one synchronous pass; well above the 1 MiB indexed-row
+ * ceiling. A routing-time read stops after one pass; a reader repeats passes with the serving
+ * thread released between them (`refreshWaitingForWorker`).
+ */
 export const ROUTING_TAIL_INGEST_MAX_BYTES = 8 * 1024 * 1024;
+/** One reader pass: above the indexed-row ceiling so a row always fits, small enough to stay short. */
+export const READER_TAIL_PASS_BYTES = 2 * 1024 * 1024;
 
-function refreshOnceLockedSync(caller: RefreshCaller): RequestHistoryIndexMeta {
+/** Give the serving thread at least as long as the pass just took, within these bounds. */
+function pauseAfterReaderPass(passMs: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, Math.min(500, Math.max(10, passMs))));
+}
+
+function refreshOnceLockedSync(caller: RefreshCaller, passBytes: number, limitOffset = Number.POSITIVE_INFINITY): RequestHistoryIndexMeta {
   if (workerRebuild) throw new RebuildHandedOff(workerRebuild);
   openIndexDb();
   const state = ensureSchemaAndIdentity(db!);
@@ -513,7 +557,7 @@ function refreshOnceLockedSync(caller: RefreshCaller): RequestHistoryIndexMeta {
   const current = readIndexedMeta(handle);
   if (revision === null) {
     // Source gone: the derived index must not outlive its canonical ledger.
-    if (current.indexedRows > 0) fullRebuild(handle, "source ledger missing; index reset");
+    if (current.indexedRows > 0) resetForMissingLedger(handle, "source ledger missing; index reset");
     return metaFor(handle);
   }
   const tailNextOffset = current.indexedOffset;
@@ -523,24 +567,28 @@ function refreshOnceLockedSync(caller: RefreshCaller): RequestHistoryIndexMeta {
     return metaFor(handle);
   }
   if (tailNextOffset < Number(revision.size)) {
-    // A routing-time read indexes a bounded slice and leaves the rest for the next call, so a
-    // backlog never stalls the request that happens to find it.
+    // Every pass indexes a bounded slice, so a backlog never stalls the serving thread: an
+    // unbounded reader pass once indexed three days of ledger in one go and froze every request for
+    // five minutes. A routing-time read leaves the rest for the next call; a reader loops.
     // A clean tail ingest proves the index is healthy: clear any earlier rebuild marker inside the
     // same SQLite transaction so status readers can distinguish rebuilds from tails.
     ingestSourceTail(handle, revision.path, tailNextOffset, {
-      ...(caller === "routing" ? { endOffset: tailNextOffset + ROUTING_TAIL_INGEST_MAX_BYTES } : {}),
+      endOffset: Math.min(tailNextOffset + passBytes, limitOffset),
       clearLastErrorOnInsert: true,
     });
   }
   return metaFor(handle);
 }
 
-function refreshLockedSync(caller: RefreshCaller): RequestHistoryIndexMeta {
+function refreshLockedSync(caller: RefreshCaller, passBytes: number, limitOffset = Number.POSITIVE_INFINITY): RequestHistoryIndexMeta {
   try {
-    return refreshOnceLockedSync(caller);
+    return refreshOnceLockedSync(caller, passBytes, limitOffset);
   } catch (error) {
     // Metadata reads and incremental writes can encounter damage even between
     // scheduled checks. Operational failures (busy, locked, I/O, full) propagate.
+    // A pass that found the ledger or the index changed under it wrote nothing; the next refresh
+    // starts from the changed state, so the caller sees the same retryable answer as a rebuild.
+    if (error instanceof RequestHistoryIndexStaleError) throw new RequestHistoryIndexBusyError(error.message);
     if (!isHistoryIndexCorruption(error)) throw error;
     if (db) {
       corruptHandle = db;
@@ -560,7 +608,7 @@ function refreshLockedSync(caller: RefreshCaller): RequestHistoryIndexMeta {
 export function openRequestHistoryIndexSync(): RequestHistoryIndexMeta {
   if (manualRebuild) throw new RequestHistoryIndexBusyError();
   try {
-    return refreshLockedSync("routing");
+    return refreshLockedSync("routing", ROUTING_TAIL_INGEST_MAX_BYTES);
   } catch (error) {
     if (error instanceof RebuildHandedOff || error instanceof IntegrityHandedOff) throw new RequestHistoryIndexBusyError();
     throw error;
@@ -569,6 +617,10 @@ export function openRequestHistoryIndexSync(): RequestHistoryIndexMeta {
 
 async function refreshWaitingForWorker(fromManualRebuild = false): Promise<RequestHistoryIndexMeta> {
   const lifetime = indexLifetime;
+  // The ledger (device, inode, size) as this flight began: no pass reads past that size, so appends
+  // arriving as fast as passes finish belong to the next flight. A replaced or shrunk ledger resets it.
+  let pin: { dev: string; ino: string; size: number } | undefined;
+  let reachedOffset = -1;
   for (let builds = 0; ; ) {
     if (manualRebuild && !fromManualRebuild) {
       await manualRebuild;
@@ -577,7 +629,25 @@ async function refreshWaitingForWorker(fromManualRebuild = false): Promise<Reque
     }
     let handedOff: RebuildHandedOff;
     try {
-      return refreshLockedSync("reader");
+      const passStartedAt = performance.now();
+      const before = sourceIdentity();
+      if (pin !== undefined && (before === null || before.dev !== pin.dev || before.ino !== pin.ino
+        || Number(before.size) < pin.size)) {
+        // Replaced or shrunk: the old pin and progress mean nothing now.
+        pin = undefined;
+        reachedOffset = -1;
+      }
+      if (pin === undefined && before !== null) pin = { dev: before.dev, ino: before.ino, size: Number(before.size) };
+      const meta = refreshLockedSync("reader", READER_TAIL_PASS_BYTES, pin?.size);
+      if (pin === undefined || meta.indexedOffset >= pin.size) return meta;
+      if (meta.indexedOffset < reachedOffset) reachedOffset = -1;
+      // Oversized lines are skipped across passes, so only an unterminated tail shorter than a
+      // pass makes none: an append still in flight.
+      if (meta.indexedOffset === reachedOffset) return meta;
+      reachedOffset = meta.indexedOffset;
+      await pauseAfterReaderPass(performance.now() - passStartedAt);
+      if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+      continue;
     } catch (error) {
       if (error instanceof IntegrityHandedOff) {
         await error.promise;
@@ -672,18 +742,12 @@ async function rebuildManually(lifetime: number): Promise<RequestHistoryIndexMet
   return metaFor(handle);
 }
 
-type HistoryQueryRow = {
-  row_json: string;
-  timestamp?: number;
-  request_id?: string;
-};
-
 function queryRows(
   handle: Database,
   filters: RequestHistoryFilters,
   cursor: HistoryCursor | null,
   limit: number,
-): { rows: Array<HistoryQueryRow>; fetched: number } {
+): { rows: HistoryRowLocator[]; fetched: number } {
   const where: string[] = [];
   const values: Array<string | number> = [];
   const add = (clause: string, value: string | number) => {
@@ -714,14 +778,14 @@ function queryRows(
   } else if (filters.to !== undefined) add("timestamp <= ?", filters.to);
   const order = "ORDER BY timestamp DESC, request_id DESC LIMIT ?";
   const select = (clauses: string[]) =>
-    `SELECT row_json, timestamp, request_id FROM requests${clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""} ${order}`;
+    `SELECT byte_offset AS byteOffset, byte_length AS byteLength, request_id AS requestId, timestamp FROM requests${clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""} ${order}`;
   // `undeclared` is one equality branch per source, each walking (workload_source, timestamp DESC)
   // in order, merged by a final sort of at most limit+1 rows per branch. An IN list would seek but
   // then sort every matching row, which is most of the table when few callers declare a workload.
   const rows = (filters.undeclared
     ? handle.query(`${UNDECLARED_WORKLOAD_SOURCES.map(() => `SELECT * FROM (${select(["workload_source = ?", ...where])})`).join(" UNION ALL ")} ${order}`)
       .all(...UNDECLARED_WORKLOAD_SOURCES.flatMap(source => [source, ...values, limit + 1]), limit + 1)
-    : handle.query(select(where)).all(...values, limit + 1)) as Array<HistoryQueryRow>;
+    : handle.query(select(where)).all(...values, limit + 1)) as HistoryRowLocator[];
   return { rows, fetched: rows.length };
 }
 
@@ -754,14 +818,39 @@ export async function withRequestHistoryRead<T>(read: (handle: Database, meta: R
   }
 }
 
-function hydrateRow(row: HistoryQueryRow | undefined, projectDiagnostics = upstreamDiagnosticLogFields): PersistedUsageEntry | null {
-  if (!row) return null;
-  try {
-    return normalizePersistedUsageRow(JSON.parse(row.row_json), projectDiagnostics) ?? null;
-  } catch {
-    /* defensive: a damaged row is skipped, canonical ledger unaffected */
+/** What one read selected, with the ledger the index says its locators address. */
+interface SelectedHistory<S> {
+  selected: S;
+  meta: RequestHistoryIndexMeta;
+  source: HistoryLedgerSource;
+}
+
+/**
+ * Select locators from SQLite, release that read, then hydrate them from the ledger. A ledger that no
+ * longer matches the index discards the whole answer, refreshes the index once and retries; a second
+ * mismatch is the busy answer the routes already map to 503, never a partial page or a false 404.
+ */
+export async function withHydratedHistoryRead<S, T>(
+  select: (handle: Database) => S,
+  use: (
+    selected: SelectedHistory<S>,
+    hydrate: (locators: readonly HistoryRowLocator[]) => Promise<Array<PersistedUsageEntry | null>>,
+  ) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    // One read transaction, so the locators and the ledger identity they address come from the same
+    // snapshot; it ends here, before any ledger I/O.
+    const snapshot = await withRequestHistoryRead((handle, meta): SelectedHistory<S> => handle.transaction(
+      (): SelectedHistory<S> => ({ selected: select(handle), meta, source: readHistoryLedgerSource(handle) }),
+    ).deferred());
+    const projectDiagnostics = upstreamDiagnosticLogProjection();
+    try {
+      return await use(snapshot, locators => hydrateHistoryRows(locators, snapshot.source, projectDiagnostics));
+    } catch (error) {
+      if (!(error instanceof HistoryLedgerMismatchError)) throw error;
+      if (attempt > 0) throw new RequestHistoryIndexBusyError("request-history ledger changed while it was read");
+    }
   }
-  return null;
 }
 
 export async function queryRequestHistory(
@@ -777,30 +866,30 @@ export async function queryRequestHistory(
     Math.max(1, Math.trunc(pageSize ?? REQUEST_HISTORY_DEFAULT_PAGE_SIZE)),
     REQUEST_HISTORY_MAX_PAGE_SIZE,
   );
-  const { rows, fetched, meta } = await withRequestHistoryRead((handle, meta) => ({
-    ...queryRows(handle, filters, cursor, limit), meta,
-  }));
-  const hasMore = fetched > limit;
-  const pageRows = rows.slice(0, limit);
-  const entries: PersistedUsageEntry[] = [];
-  const projectDiagnostics = upstreamDiagnosticLogProjection();
-  for (const row of pageRows) {
-    const entry = hydrateRow(row, projectDiagnostics);
-    if (entry) entries.push(entry);
-  }
-  let nextCursor: string | undefined;
-  if (hasMore && pageRows.length > 0) {
-    const last = pageRows[pageRows.length - 1]!;
-    nextCursor = encodeHistoryCursor({ t: last.timestamp!, i: last.request_id! });
-  }
-  return { rows: entries, ...(nextCursor ? { nextCursor } : {}), hasMore, meta };
+  return withHydratedHistoryRead(
+    handle => queryRows(handle, filters, cursor, limit),
+    async ({ selected: { rows, fetched }, meta }, hydrate) => {
+      const hasMore = fetched > limit;
+      // The lookahead row only proves there is another page; it is never read from the ledger.
+      const pageRows = rows.slice(0, limit);
+      const entries = (await hydrate(pageRows)).filter((entry): entry is PersistedUsageEntry => entry !== null);
+      let nextCursor: string | undefined;
+      if (hasMore && pageRows.length > 0) {
+        const last = pageRows[pageRows.length - 1]!;
+        nextCursor = encodeHistoryCursor({ t: last.timestamp, i: last.requestId });
+      }
+      return { rows: entries, ...(nextCursor ? { nextCursor } : {}), hasMore, meta };
+    },
+  );
 }
 
 export async function requestHistoryRowById(requestId: string): Promise<PersistedUsageEntry | null> {
-  const row = await withRequestHistoryRead(handle => handle.query("SELECT row_json FROM requests WHERE request_id = ?").get(requestId) as
-    | { row_json: string }
-    | undefined);
-  return hydrateRow(row);
+  return withHydratedHistoryRead(
+    handle => handle.query(
+      "SELECT byte_offset AS byteOffset, byte_length AS byteLength, request_id AS requestId, timestamp FROM requests WHERE request_id = ?",
+    ).get(requestId) as HistoryRowLocator | null,
+    async ({ selected }, hydrate) => (selected ? (await hydrate([selected]))[0] ?? null : null),
+  );
 }
 
 export async function requestHistoryIndexStatus(): Promise<RequestHistoryIndexMeta> {

@@ -18,7 +18,11 @@
 // with their composite filter indexes.
 // Version 7 adds the harness columns (client, workload source, native harness session id); ingest
 // classifies pre-existing rows' workload source so `undeclared` seeks an index instead of a LIKE.
-export const HISTORY_SCHEMA_VERSION = 7;
+// Version 8 stops copying the ledger row into the index: `requests` records the row's byte offset and
+// LF-inclusive length in `usage.jsonl` and readers hydrate from there. Routing health reads `top_mode`
+// and the `request_attempts` projection instead of parsing JSON, and `idx_health_account` serves its
+// account-scoped read.
+export const HISTORY_SCHEMA_VERSION = 8;
 export const HISTORY_DB_FILENAME = "routing-history.sqlite";
 
 export const HISTORY_META_KEYS = {
@@ -30,6 +34,8 @@ export const HISTORY_META_KEYS = {
   sourceSize: "source_size",
   sourceMtimeMs: "source_mtime_ms",
   indexedOffset: "indexed_offset",
+  // "1" when `indexed_offset` lies inside a line over the record ceiling that the next pass must skip.
+  tailInOversizedRecord: "tail_in_oversized_record",
   indexedRows: "indexed_rows",
   builtAtMs: "built_at_ms",
   lastError: "last_error",
@@ -59,13 +65,11 @@ CREATE TABLE IF NOT EXISTS requests (
   duration_ms      INTEGER NOT NULL,
   first_output_ms  INTEGER,
   usage_status     TEXT,
-  usage_json       TEXT,
   total_tokens     INTEGER,
   error_code       TEXT,
   terminal_status  TEXT,
   close_reason     TEXT,
   attempt_count    INTEGER NOT NULL DEFAULT 1,
-  decision_json    TEXT,
   user_agent       TEXT,
   client_address   TEXT,
   workload         TEXT,
@@ -74,7 +78,9 @@ CREATE TABLE IF NOT EXISTS requests (
   client           TEXT,
   workload_source  TEXT,
   harness_session_id TEXT,
-  row_json         TEXT NOT NULL
+  byte_offset      INTEGER NOT NULL,
+  byte_length      INTEGER NOT NULL,
+  top_mode         INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(timestamp DESC, request_id DESC);
@@ -95,8 +101,28 @@ CREATE INDEX IF NOT EXISTS idx_requests_conversation_key ON requests(conversatio
 CREATE INDEX IF NOT EXISTS idx_requests_client ON requests(client, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_workload_source ON requests(workload_source, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_harness_session ON requests(harness_session_id, timestamp DESC, request_id DESC);
--- Routing-time health evidence (routing/health.ts): rare multi-attempt rows outside top-level provider/model.
-CREATE INDEX IF NOT EXISTS idx_requests_multi_attempt_ts ON requests(timestamp) WHERE attempt_count > 1;
+-- Account-scoped routing health (routing/health.ts): the direct read for one provider, model and account.
+CREATE INDEX IF NOT EXISTS idx_health_account ON requests(provider, model, api_key_id, timestamp DESC, request_id DESC) WHERE api_key_id IS NOT NULL;
+
+-- One row per physical attempt of a multi-attempt request (health-samples.ts). top_target is 1 when
+-- the attempt's provider and model equal the parent row's own.
+CREATE TABLE IF NOT EXISTS request_attempts (
+  provider        TEXT NOT NULL,
+  model           TEXT NOT NULL,
+  timestamp       INTEGER NOT NULL,
+  request_id      TEXT NOT NULL,
+  pos             INTEGER NOT NULL,
+  top_target      INTEGER NOT NULL,
+  status          INTEGER NOT NULL,
+  duration_ms     INTEGER NOT NULL,
+  error_code      TEXT,
+  close_reason    TEXT,
+  terminal_status TEXT,
+  PRIMARY KEY (provider, model, timestamp DESC, request_id, pos)
+) WITHOUT ROWID;
+-- Other-parent health read: attempts to a candidate from parents whose own target differs, newest
+-- first. Without the partial index that read walks the candidate's own-target attempts too.
+CREATE INDEX IF NOT EXISTS idx_attempts_other_parent ON request_attempts(provider, model, timestamp DESC, request_id, pos) WHERE top_target = 0;
 `;
 
 // The index is a disposable projection, so it lives in its own directory: a deployment can keep

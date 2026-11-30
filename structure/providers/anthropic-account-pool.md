@@ -429,8 +429,10 @@ without clearing affinity; a request gets one same-account wait up to one second
 one eligible sibling detour. Repeated consecutive 429 refusals without an intervening success escalate
 the admission pause (15s to 120s), clear sticky detour grace when a sibling is eligible, and permit
 headerless refusals to detour on later requests; non-retryable single-send refusals (`canRetry: false`)
-apply the admission backoff floor and release affinity when an alternate exists without marking
-shared-quota health. A first headerless refusal without an eligible alternate stays request-local;
+follow the same strike rule without an inline retry: only a repeat pauses admission and releases the account's
+bindings when a sibling is eligible, never marking shared-quota health. A first headerless refusal stays
+request-local with every binding in place; a session that lane refuses twice within `ANTHROPIC_DETOUR_GRACE_MS`
+rebinds alone to an eligible sibling; one request supplies one strike per account;
 a valid Retry-After always sets its deadline, including on an inline retry. Success clears strikes
 only for the credential generation that physically sent it. Timer rounding at the captured retry deadline permits that
 retry, while a concurrent admission-pause extension still blocks it. Headerless/invalid-hint

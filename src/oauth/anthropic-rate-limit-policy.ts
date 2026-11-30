@@ -37,6 +37,7 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
   // stored account set (one row per account) and pruned with the pauses.
   let recent: Map<string, { at: number; generation: string }> | undefined;
   let strikes: Map<string, { count: number; lastAt: number; generation: string }> | undefined;
+  let sessionRefusals: Map<string, { count: number; lastAt: number }> | undefined;
   function pauseAnthropicRateAdmission(accountId: string, until: number): void {
     const credential = getAccountCredential(instance, accountId);
     if (!credential) return;
@@ -54,7 +55,7 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
   function recordAnthropicRateRefusal(
     accountId: string,
     now: number,
-    options?: { minPauseMs?: number; clearDetourGrace?: boolean },
+    options?: { minPauseMs?: number },
   ): { strikes: number; pauseUntil: number | undefined } | undefined {
     const credential = getAccountCredential(instance, accountId);
     if (!credential) return undefined;
@@ -65,19 +66,33 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
     const count = prev && prev.generation === generation && now - prev.lastAt <= ANTHROPIC_DETOUR_GRACE_MS ? prev.count + 1 : 1;
     table.set(accountId, { count, lastAt: now, generation });
     const baseMs = options?.minPauseMs ?? 0;
-    const strictEscalatedMs = baseMs >= 15_000 && count >= 2 ? Math.min(120_000, 15_000 * 2 ** (count - 1)) : 0;
+    // A repeat whose stated delay is already 15 s or more starts one doubling higher.
+    const statedDelayEscalatedMs = baseMs >= 15_000 && count >= 2 ? Math.min(120_000, 15_000 * 2 ** (count - 1)) : 0;
     const repeatEscalatedMs = count >= 2 ? Math.min(120_000, 15_000 * 2 ** (count - 2)) : 0;
-    const pauseMs = Math.max(baseMs, strictEscalatedMs, repeatEscalatedMs);
+    const pauseMs = Math.max(baseMs, statedDelayEscalatedMs, repeatEscalatedMs);
     let pauseUntil: number | undefined;
     if (pauseMs > 0) {
       pauseUntil = now + pauseMs;
       pauseAnthropicRateAdmission(accountId, pauseUntil);
     }
-    if (options?.clearDetourGrace || count >= 2) recent?.delete(accountId);
+    if (count >= 2) recent?.delete(accountId);
     return { strikes: count, pauseUntil };
   }
   function noteAnthropicRateSuccess(accountId: string): void {
     strikes?.delete(accountId);
+  }
+  /**
+   * Count one session's refusals on one account inside the detour grace window.
+   * ponytail: counted by time alone, because a session's own success is not visible here; a session
+   * refused twice in the window moves even if it succeeded in between. Reset on its 2xx if that matters.
+   */
+  function recordAnthropicSessionRefusal(accountId: string, sessionKey: string, now: number): number {
+    const table = sessionRefusals ??= new Map();
+    for (const [key, row] of table) if (now - row.lastAt > ANTHROPIC_DETOUR_GRACE_MS) table.delete(key);
+    const key = `${accountId}\0${sessionKey}`;
+    const count = (table.get(key)?.count ?? 0) + 1;
+    if (count >= 2) table.delete(key); else table.set(key, { count, lastAt: now });
+    return count;
   }
   function anthropicRatePauseUntil(accountId: string, now = Date.now()): number | undefined {
     const pause = pauses?.get(accountId);
@@ -98,7 +113,7 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
     }
     return true;
   }
-  function clearAnthropicRatePauses(): void { pauses = undefined; recent = undefined; strikes = undefined; }
+  function clearAnthropicRatePauses(): void { pauses = undefined; recent = undefined; strikes = undefined; sessionRefusals = undefined; }
   function reconcileAnthropicRatePauses(context: GenerationContext): number {
     let removed = 0;
     for (const id of pauses?.keys() ?? []) {
@@ -117,6 +132,7 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
     return removed;
   }
   return Object.freeze({ instance, pauseAnthropicRateAdmission, recordAnthropicRateRefusal, noteAnthropicRateSuccess,
+    recordAnthropicSessionRefusal,
     anthropicRatePauseUntil, anthropicRatePausedRecently,
     clearAnthropicRatePauses, reconcileAnthropicRatePauses, sweepExpiredAnthropicRatePauses });
 }

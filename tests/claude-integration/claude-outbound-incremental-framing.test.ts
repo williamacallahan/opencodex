@@ -107,4 +107,28 @@ describe("claude outbound SSE: incremental framing and collected deltas", () => 
       expect(budget.snapshot().currentBytes).toBe(Buffer.byteLength(thinking) - Buffer.byteLength(seed) + Buffer.byteLength(JSON.stringify(block)));
     } finally { budget.dispose(); }
   });
+
+  test("a collector that overflows mid-stream cancels its still-open source and gives back its charges", async () => {
+    const chunks = Array<string>(16).fill(" ".repeat(128)).concat("{}");
+    const bytes = Buffer.byteLength(chunks.join(""));
+    const frames = [sse("content_block_start", { content_block: { type: "tool_use" } }),
+      ...chunks.map(partial_json => sse("content_block_delta", { delta: { type: "input_json_delta", partial_json } })),
+      sse("content_block_stop", {})];
+    const encoder = new TextEncoder();
+    let cancelledWith: unknown;
+    let cancelled = false;
+    // Never closed: only a cancel from the collector can end this producer.
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) { for (const frame of frames) controller.enqueue(encoder.encode(frame)); },
+      cancel(reason) { cancelled = true; cancelledWith = reason; },
+    });
+    const budget = createTestTranslatorBudget({ maxTurnBytes: 2 * bytes - 1 });
+    try {
+      const failure = await collectAnthropicMessage(source, "m", budget).then(() => undefined, (error: unknown) => error);
+      expect(failure).toMatchObject({ code: "translation_buffer_limit", kind: "retained_collectors" });
+      expect(cancelled).toBe(true);
+      expect(cancelledWith).toBe(failure);
+      expect(budget.snapshot().currentBytes).toBe(0);
+    } finally { budget.dispose(); }
+  });
 });

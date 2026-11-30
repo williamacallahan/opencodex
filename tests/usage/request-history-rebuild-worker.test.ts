@@ -89,13 +89,15 @@ async function waitFor(predicate: () => boolean, timeoutMs = 8_000): Promise<boo
   return predicate();
 }
 
-function snapshotIndex(): { rows: Array<{ request_id: string; row_json: string }>; offset: number; indexedRows: number; sourceSize: number } {
+interface IndexedLocator { request_id: string; byte_offset: number; byte_length: number; top_mode: number }
+
+function snapshotIndex(): { rows: IndexedLocator[]; offset: number; indexedRows: number; sourceSize: number } {
   const handle = requestHistoryDb();
   const meta = Object.fromEntries(
     (handle.query("SELECT key, value FROM schema_meta").all() as Array<{ key: string; value: string }>).map(row => [row.key, row.value]),
   );
   return {
-    rows: handle.query("SELECT request_id, row_json FROM requests ORDER BY request_id").all() as Array<{ request_id: string; row_json: string }>,
+    rows: handle.query("SELECT request_id, byte_offset, byte_length, top_mode FROM requests ORDER BY request_id").all() as IndexedLocator[],
     offset: Number(meta.indexed_offset),
     indexedRows: Number(meta.indexed_rows),
     sourceSize: Number(meta.source_size),
@@ -274,7 +276,9 @@ describe("request-history worker rebuild (#6990)", () => {
     // The refresh recorded the ledger size before this append; the worker stops there.
     appendUsageEntry(entry("late-1", 50_000));
     appendUsageEntry(entry("late-2", 50_001));
-    const meta = await pending;
+    // The flight is pinned to the ledger it began with; the appended rows are the next flight's tail.
+    expect((await pending).indexedRows).toBe(300);
+    const meta = await openRequestHistoryIndex();
     expect(meta.indexedRows).toBe(302);
     expect(meta.indexedOffset).toBe(currentUsageLogRevision()!.size);
   });

@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { brotliCompressSync, deflateRawSync, deflateSync } from "node:zlib";
+import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import {
   DecompressedBodyTooLargeError,
@@ -692,5 +692,44 @@ describe("serializedJsonByteLength", () => {
     } finally {
       stringify.mockRestore();
     }
+  });
+});
+
+describe("decode jobs run one at a time", () => {
+  test("two decodes started together finish in start order even when the first is much larger", async () => {
+    const large = gzipSync(Buffer.alloc(48 * 1024 * 1024));
+    const small = gzipSync(Buffer.from("tiny"));
+    const finished: string[] = [];
+    const first = decodeRequestBody(large, "gzip").then(bytes => { finished.push("large"); return bytes.byteLength; });
+    const second = decodeRequestBody(small, "gzip").then(bytes => { finished.push("small"); return bytes.byteLength; });
+    expect(await Promise.all([first, second])).toEqual([48 * 1024 * 1024, 4]);
+    expect(finished).toEqual(["large", "small"]);
+  });
+
+  test("a failed decode does not stop the next one", async () => {
+    const failing = decodeRequestBody(new Uint8Array([1, 2, 3]), "gzip");
+    const following = decodeRequestBody(gzipSync(Buffer.from("ok")), "gzip");
+    await expect(failing).rejects.toThrow();
+    expect(new TextDecoder().decode(await following)).toBe("ok");
+  });
+});
+
+describe("a request cancelled during its decode is not admitted", () => {
+  test("the read rejects with the abort reason instead of returning the parsed body", async () => {
+    // The large job occupies the decoder, so the request's own decode is pending while it is aborted.
+    const blocker = decodeRequestBody(gzipSync(Buffer.alloc(96 * 1024 * 1024)), "gzip");
+    const controller = new AbortController();
+    const request = new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "content-encoding": "gzip" },
+      body: gzipSync(Buffer.from(JSON.stringify(PAYLOAD))),
+    });
+    const read = readBoundedJsonRequestBody(request, MAX_DECOMPRESSED_BODY_BYTES, undefined, { signal: controller.signal });
+    const outcome = read.then(() => "parsed" as const, (error: unknown) => error);
+    await Bun.sleep(5);
+    const reason = new Error("client went away");
+    controller.abort(reason);
+    expect(await outcome).toBe(reason);
+    await blocker;
   });
 });

@@ -56,6 +56,17 @@ describe("prompt cache byte prefixes", () => {
     expect(user.positions[0]?.digest).not.toBe(single.positions[0]?.digest);
   });
 
+  test("a string content and its one text block share an identity; different text does not", async () => {
+    const request = (role: string, content: unknown) => ({ model: "test-model", messages: [{ role, content }, { role: "assistant", content: [text("reply")] }] });
+    for (const role of ["user", "assistant"]) {
+      const marked = (await walk(request(role, [{ ...text('quote " 雪\n'), cache_control: marker }])));
+      expect((await walk(request(role, 'quote " 雪\n'))).positions).toEqual(marked.positions);
+      expect((await walk(request(role, "other"))).positions[0]?.digest).not.toBe(marked.positions[0]?.digest);
+    }
+    const system = (value: unknown) => walk({ model: "test-model", system: value, messages: [{ role: "user", content: [text("hello")] }] });
+    expect((await system("same")).positions).toEqual((await system([text("same")])).positions);
+  });
+
   test("moving legal markers changes placement but not content identity", async () => {
     const old = (await walk(body([{ ...text("first"), cache_control: marker }, text("second")])));
     for (const first of [text("first"), { cache_control: marker, ...text("first") }, { type: "text", cache_control: marker, text: "first" }]) {
