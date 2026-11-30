@@ -325,6 +325,7 @@
         "src/adapters/",
         "src/chat/",
         "src/lib/",
+        "src/lib/turn-string-sizes.ts",
         "src/server/",
         "src/responses/"
       ]

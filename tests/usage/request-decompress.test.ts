@@ -1,6 +1,9 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
+import { countCjk } from "../../src/lib/token-estimate";
+import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
 import {
   DecompressedBodyTooLargeError,
   decodeRequestBody,
@@ -757,5 +760,30 @@ describe("a decode whose caller cancelled is not waited for", () => {
     const outcome = await decodeRequestBody(gzipSync(Buffer.from("ok")), "gzip", undefined, AbortSignal.abort(reason))
       .then(() => "decoded" as const, (error: unknown) => error);
     expect(outcome).toBe(reason);
+  });
+});
+
+describe("a Messages body read with a per-turn string-size table", () => {
+  test("the parsed-copy charge equals the serialized size and the table answers the repeated strings' sizes", async () => {
+    const repeated = '"quoted" \\ back\n\u0001 \u2028 中文 😀 '.repeat(40);
+    const other = `${repeated}tail`;
+    const body = { system: repeated, messages: [{ role: "user", content: [{ type: "text", text: repeated }, { type: "text", text: other }] }], n: 1e21 };
+    const wire = JSON.stringify(body);
+    const budget = createTranslatorBudget({ maxTurnBytes: 1 });
+    const sizes = new TurnStringSizes();
+    try {
+      const parsed = await readBoundedJsonRequestBody(
+        new Request("http://localhost/v1/messages", { method: "POST", body: wire }), 4 * wire.length, budget, { sizes });
+      const parsedOracle = Buffer.byteLength(JSON.stringify(parsed), "utf8");
+      // The wire and the text copy are released; the parsed copy is what remains charged.
+      expect(budget.snapshot().currentBytes).toBe(parsedOracle);
+      for (const text of [repeated, other]) {
+        const quoted = JSON.stringify(text);
+        expect(sizes.lookup(text)).toEqual({ bytes: Buffer.byteLength(quoted, "utf8"), chars: quoted.length, cjk: countCjk(text) });
+      }
+      expect(jsonUtf8Bytes(parsed, undefined, sizes)).toBe(parsedOracle);
+    } finally {
+      budget.dispose();
+    }
   });
 });

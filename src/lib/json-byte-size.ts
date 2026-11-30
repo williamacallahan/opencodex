@@ -1,3 +1,4 @@
+import type { TurnStringSizes } from "./turn-string-sizes";
 import { TRANSLATOR_MAX_TURN_BYTES, TranslatorBudgetExceededError } from "./translator-budget";
 
 /** Count one JSON string formed from parts without joining, serializing or encoding it. */
@@ -35,13 +36,23 @@ export function jsonStringPartsUtf8Bytes(parts: readonly string[], limit = TRANS
   return bytes;
 }
 
-/** Measure plain JSON data without allocating its serialized string or UTF-8 copy. */
-export function jsonUtf8Bytes(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES): number {
+/**
+ * Measure plain JSON data without allocating its serialized string or UTF-8 copy.
+ * `sizes` lets a large string already measured this turn contribute its recorded size; the
+ * limit is still checked against that size, so the result and the refusal point equal the walk's.
+ */
+export function jsonUtf8Bytes(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES, sizes?: TurnStringSizes): number {
   let bytes = 0;
   const countString = (text: string): void => {
     // Every UTF-16 code unit needs at least one JSON UTF-8 byte; reject large inputs
     // before walking them. Escapes and unpaired surrogates are counted below.
     if (text.length + 2 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
+    const known = sizes?.lookup(text);
+    if (known) {
+      if (known.bytes > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
+      bytes += known.bytes;
+      return;
+    }
     let local = bytes + 2;
     for (let i = 0; i < text.length; i++) {
       const code = text.charCodeAt(i);

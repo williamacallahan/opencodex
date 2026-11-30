@@ -103,6 +103,28 @@ hard byte cap. Compressed bodies decode one at a time, in start order, so at mos
 normalization, UTF-8 counting without encoded copies, release after malformed or optional empty input,
 and serialized-length parity with `JSON.stringify` including nesting it cannot walk.
 
+A routed or hybrid Messages turn sizes its large strings once. `handleClaudeMessages` opens a
+`TurnStringSizes` (`src/lib/turn-string-sizes.ts`) beside the turn's translator budget and releases it in a
+`finally`; no other request can reach it. Entries are keyed by string content, so a measurement is a pure
+function of its key, and beyond the caps, after release, or without a table the exact counters run and return the
+same numbers. Every refusal threshold still applies to the recorded size.
+
+Ingress records: while `src/server/request-decompress.ts` measures the parsed body, each string value of 512 to
+65,536 UTF-16 units, at any position (`system`, message and `tool_result` text, `tool_use.input`, tool
+definitions, thinking text and signatures), stores its quoted UTF-8 size, quoted UTF-16 length and CJK count, up to
+4,096 entries and 16 Mi units. Object keys are never recorded.
+
+Reuse: the translated-body measurements in `claude-messages.ts` (`src/lib/json-byte-size.ts`, for values and for keys
+equal to a recorded string); the token estimate in `src/server/messages-shared.ts` (message and tool values, array
+`system` values, and a plain string `system`, which is counted unquoted from its recorded length and CJK count); and
+the sizing of a reasoning envelope's own strings. The base64 envelope `src/claude/inbound.ts` and
+`src/protocols/codecs/messages-ir.ts` mint during request translation is recorded too, as length plus 2; response-side
+encoders (`src/claude/outbound.ts`, the bridge) pass no `recordSize` and never insert. Strict native Messages reads and
+`count_tokens` pass no table, and native passthrough turns record at ingress but translate nothing.
+
+Retention: the table keeps up to 16 Mi UTF-16 units of string content per turn until the handler returns, which for a
+buffered non-streaming reply is after the whole reply.
+
 The final native ChatGPT Responses HTTP send in `src/server/responses/fetch-helpers.ts` encodes JSON
 strings of at least 1 MiB as a UTF-8 buffer for Bun upload compatibility. This is a transport copy,
 not a counting allocation or retained continuation. Existing body admission limits still apply;

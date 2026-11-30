@@ -358,7 +358,7 @@ function assistantMessageToItems(content: unknown, input: Rec[], budget: Transla
             break;
           }
         }
-        const encrypted = signature.length === 0 ? undefined : signature.startsWith(OCX_REASONING_PREFIX) ? signature : encodeReasoningEnvelope({ sig: signature }, budget);
+        const encrypted = signature.length === 0 ? undefined : signature.startsWith(OCX_REASONING_PREFIX) ? signature : encodeReasoningEnvelope({ sig: signature }, budget, { recordSize: true });
         if (encrypted) budget.chargeRetained(2 * encrypted.length, { kind: "reasoning" });
         if (thinking.length === 0 && !encrypted) break;
         input.push({ type: "reasoning", id: `rs_${crypto.randomUUID().replace(/-/g, "")}`, summary: thinking.length > 0 ? [{ type: "summary_text", text: thinking }] : [], ...(encrypted ? { encrypted_content: encrypted } : {}) });
@@ -368,7 +368,7 @@ function assistantMessageToItems(content: unknown, input: Rec[], budget: Transla
         flush();
         const data = typeof raw.data === "string" ? raw.data : "";
         if (data.length > 0) {
-          const encrypted = encodeReasoningEnvelope({ red: [data] }, budget);
+          const encrypted = encodeReasoningEnvelope({ red: [data] }, budget, { recordSize: true });
           budget.chargeRetained(2 * encrypted.length, { kind: "reasoning" });
           input.push({ type: "reasoning", id: `rs_${crypto.randomUUID().replace(/-/g, "")}`, summary: [], encrypted_content: encrypted });
         }

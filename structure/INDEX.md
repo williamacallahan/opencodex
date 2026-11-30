@@ -382,6 +382,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/lib/native-harness.ts` | [`transports/agy-passthrough.md`](transports/agy-passthrough.md)<br>[`transports/vibe-passthrough.md`](transports/vibe-passthrough.md) |
 | `src/lib/response-service-tier.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/tool-argument-integers.ts` | [`providers-and-adapters.md`](providers-and-adapters.md) |
+| `src/lib/turn-string-sizes.ts` | [`transports/byte-accounting.md`](transports/byte-accounting.md) |
 | `src/lib/upstream-condition.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/upstream-retry.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/upstream-validation-detail.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |

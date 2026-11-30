@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { brotliDecompress, gunzip, inflateRaw, inflate, zstdDecompress } from "node:zlib";
 import { promisify } from "node:util";
 import type { TranslatorBudget } from "../lib/translator-budget";
+import type { TurnStringSizes } from "../lib/turn-string-sizes";
 import { updateInboundBodyReservation } from "./inbound-body-budget";
 import { serializedJsonByteLength } from "./json-serialized-bytes";
 
@@ -398,6 +399,8 @@ export async function readBoundedJsonRequestBody(
     emptyBodyFallback?: unknown; signal?: AbortSignal; retainWire?: (bytes: Uint8Array) => void;
     /** Refuse a repeated top-level key, for callers that route on the parsed value but forward the raw bytes. */
     rejectDuplicateTopLevelKeys?: boolean;
+    /** The Messages turn's string-size table: the parsed-body measurement records its large strings into it. */
+    sizes?: TurnStringSizes;
   },
 ): Promise<unknown> {
   const encoding = req.headers.get("content-encoding");
@@ -457,7 +460,7 @@ export async function readBoundedJsonRequestBody(
     text = undefined;
     // Keep the serialized-size contract: normalization can expand numeric literals. The
     // measurement walks iteratively, so a deeply nested valid body cannot overflow the stack.
-    const parsedBytes = serializedJsonByteLength(parsed);
+    const parsedBytes = serializedJsonByteLength(parsed, options?.sizes);
     budget?.observeAcceptedRequestCopy(parsedBytes);
     updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes, parsedBytes));
     if (options?.retainWire && raw !== undefined) options.retainWire(raw);

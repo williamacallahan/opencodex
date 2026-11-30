@@ -1732,6 +1732,7 @@
   "messages-hybrid.test.ts": "claude-integration",
   "provider-quota-codex-lb.test.ts": "providers",
   "claude-messages-token-estimate.test.ts": "claude-integration",
+  "messages-turn-string-sizes.test.ts": "claude-integration",
   "responses-spill-async-posix.test.ts": "responses",
   "agy-passthrough-resilience.test.ts": "server",
   "oauth-store-cache.test.ts": "oauth",

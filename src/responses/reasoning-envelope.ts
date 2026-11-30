@@ -13,6 +13,7 @@
  */
 
 import { createTranslatorBudget, type TranslatorBudget } from "../lib/translator-budget";
+import { TurnStringSizes } from "../lib/turn-string-sizes";
 import { jsonUtf8Bytes } from "../lib/json-byte-size";
 import { isRec } from "../claude/inbound-records";
 
@@ -69,10 +70,19 @@ function decodeNativeReasoning(value: unknown): NativeReasoning | undefined {
   return typeof id === "string" && id.length > 0 ? { enc, model, tag, id } : { enc, model, tag };
 }
 
-export function encodeReasoningEnvelope(envelope: ReasoningEnvelope, budget?: TranslatorBudget): string {
+/**
+ * `recordSize` is passed only by request translation: the turn's size table is for strings the
+ * request carries in, so an envelope minted while converting a response never enters it.
+ */
+export function encodeReasoningEnvelope(
+  envelope: ReasoningEnvelope,
+  budget?: TranslatorBudget,
+  options: { recordSize?: boolean } = {},
+): string {
   const activeBudget = budget ?? createTranslatorBudget();
   try {
-    const jsonBytes = jsonUtf8Bytes(envelope);
+    const sizes = TurnStringSizes.of(activeBudget);
+    const jsonBytes = jsonUtf8Bytes(envelope, undefined, sizes);
     const base64Bytes = 4 * Math.ceil(jsonBytes / 3);
     // Reserve before materialization: UTF-16 JSON, UTF-8 buffer, base64 string,
     // and the prefixed result may coexist. Returned-value ownership stays with
@@ -85,7 +95,10 @@ export function encodeReasoningEnvelope(envelope: ReasoningEnvelope, budget?: Tr
       { kind: "reasoning" },
     );
     try {
-      return OCX_REASONING_PREFIX + Buffer.from(JSON.stringify(envelope), "utf-8").toString("base64");
+      const encoded = OCX_REASONING_PREFIX + Buffer.from(JSON.stringify(envelope), "utf-8").toString("base64");
+      // The prefix and base64 alphabet need no JSON escaping, so the translated body's sizing finds this size already known.
+      if (options.recordSize && sizes?.admits(encoded)) sizes.storeAscii(encoded);
+      return encoded;
     } finally {
       reservation.release();
     }
