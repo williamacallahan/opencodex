@@ -458,6 +458,39 @@ describe("anthropic account pool", () => {
     expect(resolveAnthropicAccountForSession("idle-nowhere-better", config, now)).toMatchObject({ accountId: aId, reason: "affinity" });
   });
 
+  test("an idle session stays while a manual selection waits for its first session, or when no measured account is under its threshold", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 90 });
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 95 });
+    const config = cfg(true, 80);
+    const idleSince = () => Date.now() - 61 * 60_000;
+
+    // C has no reading, and placement ranks it last, so leaving A would only hand A back.
+    bindAnthropicSessionAffinity("idle", aId, idleSince());
+    expect(resolveAnthropicAccountForSession("idle", config)).toMatchObject({ accountId: aId, reason: "affinity" });
+
+    setCachedProviderAccountQuotaForTests("anthropic", cId, { fiveHourPercent: 10 });
+    bindAnthropicSessionAffinity("idle", aId, idleSince());
+    await setActiveAccount("anthropic", aId);
+    resetAnthropicRoutingForManualSelection(aId);
+    expect(resolveAnthropicAccountForSession("idle", config)).toMatchObject({ accountId: aId, reason: "affinity" });
+
+    expect(await admitAnthropic("fresh", config)).toMatchObject({ accountId: aId, reason: "manual" });
+    bindAnthropicSessionAffinity("idle", aId, idleSince());
+    expect(resolveAnthropicAccountForSession("idle", config).accountId).toBe(cId);
+  });
+
+  test("a turn with no session key does not restart round-robin for the sessions that follow", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    for (const id of [aId, bId, cId]) setCachedProviderAccountQuotaForTests("anthropic", id, { fiveHourPercent: 10 });
+    const config = cfg(true, 80, { strategy: "round-robin", stickyLimit: 1 });
+
+    const first = (await admitAnthropic("s1", config)).accountId;
+    expect((await admitAnthropic("", config)).reason).toBe("active");
+    const picks = [first, (await admitAnthropic("s2", config)).accountId, (await admitAnthropic("s3", config)).accountId];
+    expect(new Set(picks)).toEqual(new Set([aId, bId, cId]));
+  });
+
   test("null/empty session key holds active under RR instead of rotating every turn", async () => {
     const { aId, bId, cId } = await seedThreeAccounts();
     setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 10 });

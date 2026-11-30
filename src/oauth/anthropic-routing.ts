@@ -1110,10 +1110,13 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
           && isPoolCredentialUsable(affined.accountId, now, set);
         // Past the cache lifetime a move is free, so the session leaves an account that is past its
         // switch threshold for one that is not, instead of rewriting a live cache when its account runs out.
-        const leavesIdle = now - affined.lastUsedAt > PROMPT_CACHE_MAX_LIFETIME_MS
+        // An operator's pick still waiting for its first session is not spent on this one, and the better
+        // account must be a measured one: placement ranks an unmeasured account last and would hand back
+        // this account or another over its threshold.
+        const leavesIdle = !manualPreference && now - affined.lastUsedAt > PROMPT_CACHE_MAX_LIFETIME_MS
           && !isActiveUnderFillFirstThreshold(config, affined.accountId, model)
-          && eligible.some(id => id !== affined.accountId && isActiveUnderFillFirstThreshold(config, id, model)
-            && (!model || !anthropicModelExhausted(id, model)));
+          && eligible.some(id => id !== affined.accountId && hasKnownUsage(config, id, model)
+            && isActiveUnderFillFirstThreshold(config, id, model) && (!model || !anthropicModelExhausted(id, model)));
         if (!leavesIdle && stillUsable && eligible.includes(affined.accountId) && (!model || !anthropicModelExhausted(affined.accountId, model))) {
           sessionAffinity.set(key, { ...affined, lastUsedAt: now }, set);
           return { accountId: affined.accountId, reason: "affinity", routePosition: decision?.position };
@@ -1403,11 +1406,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       && !routeCandidates(eligibleNow, options.routeDecision).includes(accountId))) return false;
     if (set.activeAccountId !== committed.accountId || set.selectionRevision !== committed.revision) return false;
     if (isAnthropicAccountPoolEnabled(options.config)) {
-      if (anthropicPoolStrategy(options.config) === "round-robin" && options.reason !== "affinity") {
+      // Only a placement the ring made, or an operator's pick, advances it. A keyless turn on the active
+      // account or a refusal's alternate is not a placement, and re-seeding the ring for one cleared its
+      // weights, so the next new session took the first account again. A rotation that disagrees with its
+      // peek (a reading crossed the threshold between the two) keeps the ring as advanced.
+      if (anthropicPoolStrategy(options.config) === "round-robin" && (options.reason === "round-robin" || options.reason === "manual")) {
         const limit = stickyLimitForPool(options.config);
         const picked = pickRoundRobinAccount(poolKey,
           roundRobinCandidates(options.config, routeCandidates(eligibleNow, options.routeDecision ?? null), options.model), limit);
-        if (picked !== accountId) seedPoolRotationAccount(poolKey, accountId);
+        if (picked !== accountId && options.reason === "manual") seedPoolRotationAccount(poolKey, accountId);
         notePoolRotationSuccess(poolKey, accountId, limit);
       }
       const key = affinityKey(options.sessionKey);
