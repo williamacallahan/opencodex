@@ -63,7 +63,14 @@ async function decodeTotals(entry: ArchiveSegmentEntry): Promise<ArchiveFoldRepl
 /** The fold's reply for a catalog entry: its decoded totals; nothing while no totals are attached (pending); or a typed failure, never pending. */
 async function catalogReply(entry: ArchiveSegmentEntry): Promise<ArchiveFoldReply> {
   const record = entry.catalog!.totals;
-  if (!record) return {};
+  if (!record) {
+    // Not built yet is pending only while the published object is still there to build from.
+    try {
+      return await archiveObjectVerifies(entry, entry.catalog!.raw) ? {} : { failure: { reason: "segment-changed" } };
+    } catch (error) {
+      return { failure: failureOf(error) };
+    }
+  }
   if (record.bytes > CATALOG_TOTALS_MAX_BYTES) return { failure: { reason: "build-error" } };
   return decodeTotals(entry);
 }

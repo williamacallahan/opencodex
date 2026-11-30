@@ -14,7 +14,7 @@ import type { AttachedTotals } from "./archive-catalog-totals";
 import type { PublishedSegment } from "./archive-catalog-trim";
 import type { ArchiveListing, ArchiveSegmentEntry, ArchiveSegmentState } from "./archive-query";
 import { archiveTotalsBuildFailure, buildArchiveTotalsInBackground, isArchiveTimestamp, type ArchiveBuildFailure } from "./archive-totals";
-import { runCatalogTotals } from "./ledger-retention";
+import { runCatalogTotals, type LedgerTrimTestOptions } from "./ledger-retention";
 
 /** A published segment and the totals attached to it, if any, with the binding that verifies both. */
 export interface ArchiveCatalogEntry {
@@ -82,11 +82,25 @@ export function reachesCatalogSegments(span: { firstRowAt: number | null; lastRo
     || (span.firstRowAt <= rows.lastMs && span.lastRowAt >= rows.firstMs)) ?? false;
 }
 
-const failures = new Map<string, ArchiveBuildFailure>();
+/** A failed build, with when it failed and how long later a request or the startup pass may queue the segment again. */
+interface RememberedFailure { failure: ArchiveBuildFailure; at: number; retryAfterMs: number }
+const failures = new Map<string, RememberedFailure>();
+/** Segments whose totals a build in this process attached: a listing that predates the build still shows none. */
+const attachedHere = new Set<string>();
+const RETRY_FIRST_MS = 60_000;
+const RETRY_CAP_MS = 15 * 60_000;
+let clock: () => number = Date.now;
+/** Test seam: the clock the retry delay is measured on. */
+export const setCatalogBuildClockForTests = (now: (() => number) | null): void => { clock = now ?? Date.now; };
 
-/** The failure a catalog entry's last build left in this process, or the legacy one for a legacy entry. */
+/** The failure a catalog entry's last build left in this process, or the legacy one for a legacy entry; it stays reported while a retry waits. */
 export const entryBuildFailure = (entry: ArchiveSegmentEntry): ArchiveBuildFailure | undefined =>
-  entry.catalog ? failures.get(entry.catalog.raw.segmentId) : archiveTotalsBuildFailure(entry.path);
+  entry.catalog ? failures.get(entry.catalog.raw.segmentId)?.failure : archiveTotalsBuildFailure(entry.path);
+
+function rememberFailure(segmentId: string, failure: ArchiveBuildFailure): void {
+  const before = failures.get(segmentId);
+  failures.set(segmentId, { failure, at: clock(), retryAfterMs: before ? Math.min(RETRY_CAP_MS, before.retryAfterMs * 2) : RETRY_FIRST_MS });
+}
 
 /** A verification or read that threw, as the failure a reader reports: a filesystem code, else a changed object. */
 export function failureOf(error: unknown): ArchiveBuildFailure {
@@ -94,32 +108,41 @@ export function failureOf(error: unknown): ArchiveBuildFailure {
   return typeof code === "string" ? { reason: "io-error", code } : { reason: "segment-changed" };
 }
 
-/** A catalog entry whose totals are not attached and whose build has not failed: the one a read may ask for. */
-export const needsCatalogTotals = (entry: ArchiveSegmentEntry): boolean =>
-  entry.catalog !== undefined && entry.catalog.totals === undefined && !failures.has(entry.catalog.raw.segmentId);
+/** A catalog entry whose totals are not attached and whose last build did not fail, or failed long enough ago: the one a read may ask for. */
+export function needsCatalogTotals(entry: ArchiveSegmentEntry): boolean {
+  if (entry.catalog === undefined || entry.catalog.totals !== undefined || attachedHere.has(entry.catalog.raw.segmentId)) return false;
+  const failed = failures.get(entry.catalog.raw.segmentId);
+  return failed === undefined || clock() - failed.at >= failed.retryAfterMs;
+}
 
 let building: Promise<number> | undefined;
 
 /**
  * Build the missing totals among `entries` one at a time, through the exclusive trim coordinator: an
  * outcome of `pending` (no lease, or a build already running) starts nothing more, and a failure is
- * remembered so it is reported, never retried as missing. Resolves with how many were left unbuilt.
+ * remembered so it is reported, and queued again only after a delay that doubles from one minute to fifteen.
+ * A caller that joins a running batch waits for it and then builds what of its own set is still missing.
+ * Resolves with how many were left unbuilt.
  */
-export function queueCatalogTotals(entries: readonly ArchiveSegmentEntry[]): Promise<number> {
+export function queueCatalogTotals(entries: readonly ArchiveSegmentEntry[], test?: LedgerTrimTestOptions): Promise<number> {
   const wanted = entries.filter(needsCatalogTotals);
   if (wanted.length === 0) return Promise.resolve(0);
-  if (building) return building;
+  if (building) return building.then(() => queueCatalogTotals(entries, test));
   const run = (async (): Promise<number> => {
     let left = wanted.length;
     for (const entry of wanted) {
       const { binding, raw } = entry.catalog!;
       try {
-        const outcome = await runCatalogTotals({ home: binding.home, segmentId: raw.segmentId });
+        const outcome = await runCatalogTotals({ home: binding.home, segmentId: raw.segmentId }, test);
         if (outcome.kind === "pending") break;
-        if (outcome.kind === "failed") failures.set(raw.segmentId, outcome.failure);
+        if (outcome.kind === "failed") rememberFailure(raw.segmentId, outcome.failure);
+        else {
+          failures.delete(raw.segmentId);
+          attachedHere.add(raw.segmentId);
+        }
         left -= 1;
       } catch (error) {
-        failures.set(raw.segmentId, { reason: "build-error" });
+        rememberFailure(raw.segmentId, { reason: "build-error" });
         console.warn(`[usage-archive] totals for catalog segment ${raw.segmentId} could not be built: ${error instanceof Error ? error.message : String(error)}`);
         break;
       }

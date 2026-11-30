@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { open as openAsync } from "node:fs/promises";
+import { entryBuildFailure, queueCatalogTotals, setCatalogBuildClockForTests } from "../../src/usage/archive-catalog-entries";
+import { readArchiveListing } from "../../src/usage/archive-query";
+import { testWorker } from "../helpers/trim-home";
 import { basename, join } from "node:path";
 import { currentSpendLedgerOwnerGeneration } from "../../src/lib/spend-ledger-owner";
 import { CATALOG_TOTALS_MAX_BYTES } from "../../src/usage/archive-catalog-totals";
@@ -449,4 +452,71 @@ describe("one request whose attempts span three providers and two models", () =>
     }
     expect((await archiveGet("&account=p0a1b2c")).body).toMatchObject({ complete: false, summary: null });
   }, 60_000);
+});
+
+const catalogEntries = async () => (await readArchiveListing()).segments.filter(entry => entry.catalog);
+const attachedIds = (binding: BoundArchiveBinding): string[] =>
+  fixture.durable(binding, catalog => catalog.totalsRecords().filter(record => record.phase === "attached").map(record => record.segmentId));
+
+describe("totals builds of a catalog segment", () => {
+  test("a failed build is queued again only after its delay, which doubles, and a success attaches", async () => {
+    let now = 1_000_000;
+    setCatalogBuildClockForTests(() => now);
+    try {
+      const binding = fixture.bound();
+      const raw = publishSegment(fixture, fixture.ownerCatalog(binding), { content: catalogRows(0, 40) });
+      // A worker that cannot start fails the build the way a full disk would: the segment stays as it was.
+      const broken = (): Worker => { throw new Error("no worker"); };
+      expect(await queueCatalogTotals(await catalogEntries(), { spawn: broken })).toBe(0);
+      expect((await archiveGet()).body).toMatchObject({ complete: false, coverage: { failed: [{ segment: segmentName(raw.segmentId) }] } });
+      now += 59_000;
+      await queueCatalogTotals(await catalogEntries(), { spawn: testWorker });
+      expect(attachedIds(binding)).toEqual([]);
+      expect((await archiveGet()).body.coverage.failed).toHaveLength(1);
+      now += 2_000;
+      await queueCatalogTotals(await catalogEntries(), { spawn: testWorker });
+      expect(attachedIds(binding)).toEqual([raw.segmentId]);
+      expect(entryBuildFailure((await catalogEntries())[0]!)).toBeUndefined();
+      expect((await archiveGet()).body.complete).toBe(true);
+    } finally {
+      setCatalogBuildClockForTests(null);
+    }
+  });
+
+  test("a batch that joins one already running for other segments still builds its own", async () => {
+    const binding = fixture.bound();
+    const owner = fixture.ownerCatalog(binding);
+    for (let index = 0; index < 2; index++) publishSegment(fixture, owner, { content: catalogRows(index * 40, 40) });
+    const [first, second] = await catalogEntries();
+    const running = queueCatalogTotals([first!], { spawn: testWorker });
+    const joined = queueCatalogTotals([first!, second!], { spawn: testWorker });
+    expect(await joined).toBe(0);
+    await running;
+    expect(attachedIds(binding).sort()).toEqual([first!.catalog!.raw.segmentId, second!.catalog!.raw.segmentId].sort());
+  });
+});
+
+describe("a published segment whose raw file is gone", () => {
+  test("with no totals attached is a failed segment, not a pending one", async () => {
+    const owner = fixture.ownerCatalog(fixture.bound());
+    const raw = publishSegment(fixture, owner, { content: catalogRows(0, 40) });
+    fixture.lease!.release();
+    unlinkSync(join(fixture.storeDir, segmentName(raw.segmentId)));
+    expect((await archiveGet()).body).toMatchObject({ complete: false, ...failed(raw.segmentId, "segment-changed") });
+  });
+});
+
+describe("a catalog that cannot be read", () => {
+  test("answers 500 archive_catalog_unavailable without Retry-After or a path, in both routes", async () => {
+    fixture.bound();
+    const swap = join(fixture.home, "damaged.tmp");
+    writeFileSync(swap, "not a database");
+    renameSync(swap, fixture.catalogPath);
+    for (const response of [await archiveGet(), await rowsGet(FIRST_AT, FIRST_AT + HOUR)]) {
+      expect(response.status).toBe(500);
+      expect(response.retryAfter).toBeNull();
+      expect(response.body).toEqual({ error: { code: "archive_catalog_unavailable", message: "the usage archive catalog cannot be read" } });
+      expect(response.text).not.toContain(fixture.home);
+    }
+  });
 });
