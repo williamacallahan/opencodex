@@ -7,6 +7,7 @@ import { captureProviderGather } from "../../src/codex/catalog/gather-capture";
 import { fetchProviderModelsWithAuth, refreshingModelsAuthResolver } from "../../src/codex/catalog/provider-models";
 import { applyProviderConfigHints } from "../../src/codex/catalog/model-hints";
 import { catalogRowModelPolicy, freezeCatalogPolicyInput, resolveModelPolicy } from "../../src/providers/resolved-model-policy";
+import { mergeReasoningModelCapabilities, reasoningCapabilitiesFromConfig, REASONING_CAPABILITY_FIELDS } from "../../src/providers/reasoning-capabilities";
 import type { OcxProviderConfig, OcxConfig, OcxParsedRequest } from "../../src/types";
 import type { RequestLogContext } from "../../src/server/request-log";
 
@@ -222,6 +223,38 @@ describe("catalog policy prepared once per captured provider", () => {
       expect(fallback.maxInputTokens).toBeUndefined();
       expect(fallback.inputModalities).toBeUndefined();
     }
+  });
+
+  test("per-model capability declarations resolve to what merging every declaration gives", () => {
+    const captured = captureProviderGather("fixture", manyModelProvider({
+      reasoningEfforts: ["low"],
+      modelCapabilities: {
+        Alpha: { supportsReasoning: true, supportsThinkingToggle: false },
+        ALPHA: { supportsThinkingToggle: true, defaultThinkingEnabled: true },
+        beta: { supportsReasoning: false },
+        delta: { supportsReasoning: true, supportsReasoningEffort: false },
+        "vision-x": { inputModalities: ["text", "image"], supportsReasoning: true },
+      },
+    }), refreshingModelsAuthResolver).provider;
+    // The prepared provider map folds case-equal declarations first; the row then overlays its
+    // exact declaration on it. This is the whole-map computation the catalog projection replaced.
+    const folded = mergeReasoningModelCapabilities(undefined, captured.modelCapabilities);
+    const fullMerge = (id: string) => {
+      const exact = captured.modelCapabilities?.[id];
+      return reasoningCapabilitiesFromConfig({
+        ...captured,
+        modelCapabilities: exact ? mergeReasoningModelCapabilities(folded, { [id]: exact }) : folded,
+      }, id);
+    };
+    for (const id of ["Alpha", "alpha", "ALPHA", "BETA", "beta", "delta", "vision-x", "gamma-undeclared"]) {
+      const row = catalogRowModelPolicy("fixture", captured, id);
+      const projected = Object.fromEntries(REASONING_CAPABILITY_FIELDS.flatMap(field => row[field] === undefined ? [] : [[field, row[field]]]));
+      expect({ id, ...projected }).toEqual({ id, ...fullMerge(id) });
+    }
+    // The declarations decide something here, so equality is not satisfied by empty results.
+    expect(catalogRowModelPolicy("fixture", captured, "Alpha")).toMatchObject({ supportsReasoning: true, supportsThinkingToggle: true, defaultThinkingEnabled: true });
+    expect(catalogRowModelPolicy("fixture", captured, "BETA").supportsReasoning).toBe(false);
+    expect(catalogRowModelPolicy("fixture", captured, "gamma-undeclared").supportsReasoning).toBe(true);
   });
 
   test("two gathers that differ in one provider-wide field never share policy", () => {

@@ -328,9 +328,16 @@ export function readCatalog(path: string, options?: { shared?: boolean }): RawCa
     if (remembered) return remembered;
     const readFrom = memo.revisionOf(path);
     if (!readFrom) return null;
-    const catalog = parseCatalogJson(readFileSync(path, "utf-8"));
+    const raw = readFileSync(path, "utf-8");
+    const catalog = parseCatalogJson(raw);
     if (!catalog) return null;
-    memo.remember(path, freezeJson(catalog), readFrom);
+    try {
+      memo.remember(path, freezeJson(catalog), readFrom);
+    } catch {
+      // Freezing declined the file (for example a deeply nested optional field): serve an
+      // independent parse of the same bytes, never kept, rather than dropping its models.
+      return parseCatalogJson(raw);
+    }
     return catalog;
   } catch { return null; }
 }

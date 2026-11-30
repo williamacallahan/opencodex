@@ -1,5 +1,5 @@
 import type { ModelCapabilities, OcxProviderConfig, ReasoningCapabilities } from "../types";
-import { declaredModelCapabilities, mergeReasoningModelCapabilities, reasoningCapabilitiesFromConfig, REASONING_CAPABILITY_FIELDS } from "./reasoning-capabilities";
+import { declaredModelCapabilities, mergedModelCapabilityFor, mergeReasoningModelCapabilities, reasoningCapabilitiesFromConfig, REASONING_CAPABILITY_FIELDS } from "./reasoning-capabilities";
 import { MODEL_ADAPTER_OVERRIDE_ALLOWED, modelInList, pinnedWireAdapter } from "../types";
 import { isCanonicalOpenAiForwardProvider } from "./openai-tiers";
 import { resolveProviderAuthTransport } from "./fastwire";
@@ -380,13 +380,15 @@ function resolvePrepared(input: ResolveModelPolicyInput, prepared: PreparedProvi
     : exactMaxInputTokens;
   const exactMaxOutputTokens = modelValue(providerPolicy.modelMaxOutputTokens);
   const modelMaxOutputTokens = exactMaxOutputTokens ?? providerPolicy.defaultMaxOutputTokens;
+  const declaredCapabilities = input.modelCapabilities
+    ? mergedModelCapabilityFor(providerPolicy.modelCapabilities, input.modelId, input.modelCapabilities)
+    : declaredModelCapabilities(providerPolicy.modelCapabilities, input.modelId);
   const reasoningCapabilities = reasoningCapabilitiesFromConfig({
     ...providerPolicy,
     adapter: providerPolicy.adapter ?? provider.adapter,
     baseUrl: providerPolicy.baseUrl ?? provider.baseUrl,
-    ...(input.modelCapabilities ? { modelCapabilities: mergeReasoningModelCapabilities(
-      providerPolicy.modelCapabilities, { [input.modelId]: input.modelCapabilities },
-    ) } : {}),
+    // The resolver reads only this model's declaration, so overlay just that one.
+    modelCapabilities: declaredCapabilities ? { [input.modelId]: declaredCapabilities } : undefined,
   }, input.modelId);
   const modelReasoningEfforts = reasoningCapabilities.supportsReasoningEffort === false ? []
     : modelValue(providerPolicy.modelReasoningEfforts) ?? providerPolicy.reasoningEfforts;
