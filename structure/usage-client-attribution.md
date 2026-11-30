@@ -397,8 +397,11 @@ verdict; relay detection uses the matching `nativeCacheProvider` and `sentProvid
 
 `src/server/prompt-cache-continuity.ts` estimates reuse for every eligible turn the ledger leaves
 `unknown`, except `worker_failed`, `credential_changed` and `cache_domain_changed`, which recordings
-count by name. That covers every route that is not a first-party Anthropic send (the ChatGPT pool,
-codex-lb, Kimi) and Anthropic turns whose prefix the ledger could not anchor. It keeps, per
+count by name, and the turn keeps a history only when its request recorded a Claude Messages shape
+or its lane sets `cacheHistoryModel`. That covers every route that is not a first-party Anthropic
+send (the ChatGPT pool, codex-lb, Kimi) and Anthropic turns whose prefix the ledger could not anchor.
+A Responses or Chat Completions client records no shape, and a conversation key alone can span
+parallel transcripts, so its turns stay unjudged rather than compare transcripts with each other. It keeps, per
 conversation key, served model and Claude Code agent id (a subagent that shares its parent's key has
 its own transcript), the previous turn's provider, serving account, prompt size, what it left
 cached, arrival and finish times and request-shape hashes, for up to 16,384 histories. What a turn
@@ -419,12 +422,14 @@ the previous one `fill/prefix_changed`; none of those carries expected or lost t
 arrived before the remembered turn finished is not judged and never replaces a later arrival. A
 read counter that is negative or larger than the prompt is not scored. The estimate reads token
 counts, not prefix bytes: it under-counts loss after the horizon and after a compaction that kept a
-warm opening, cannot say which bytes changed, and trusts the conversation key, so two transcripts
-that share a caller-supplied session id and no agent id are compared with each other (the strict
-Messages lane records no request shape, so its subagents share their parent's history). A request
+warm opening, cannot say which bytes changed, and identifies a transcript only by the request
+shape's agent id: a turn with no shape keeps no history, so parallel transcripts sharing one
+caller-supplied session id are never compared with each other, though a real loss on such a lane is
+not reported. A request
 answered on a retry is judged by the answering attempt's own usage status. A lane whose logged model
 is not a model sets `cacheHistoryModel` on its log context: the Antigravity pass-through starts it at
-null, which leaves the turn unjudged, and sets it from the response's `modelVersion`. Before the estimate
+null, which leaves the turn unjudged, and sets it from the response's `modelVersion`, which is what
+keeps its turns judged without a request shape. Before the estimate
 existed no alert evaluated an OpenAI turn: all 16,540 turns of the two OpenAI routes logged
 `unknown` over 12 hours on 2026-11-30 while 62 of them re-read 22 million tokens the turn before
 had cached (`tests/usage/prompt-cache-continuity.test.ts`).

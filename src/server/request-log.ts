@@ -188,6 +188,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
    * The model a prompt-cache history is kept per, for a lane whose `model` is not one. The Antigravity
    * pass-through logs the RPC method as `model`, so it starts this at null (no history is judged) and
    * sets it once the response names the serving model. Undefined everywhere else: `model` is used.
+   * A turn without a request shape keeps no history unless its lane sets this, because a conversation
+   * key alone can span parallel transcripts.
    */
   cacheHistoryModel?: string | null;
   requestedModel?: string;

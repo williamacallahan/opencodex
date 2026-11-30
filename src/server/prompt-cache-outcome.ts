@@ -140,12 +140,18 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   // A counter that is negative or exceeds the prompt is an upstream defect, not a cache reading.
   // Null means the lane could not name its serving model: two models' turns would share one history.
   const historyModel = logCtx?.cacheHistoryModel === undefined ? input.servedModel : logCtx.cacheHistoryModel;
-  const estimate = eligible && keyHash !== undefined && historyModel !== null && Number.isSafeInteger(read) && read >= 0 && read <= prompt
+  // A request with no shape cannot name its transcript, so a conversation key shared by parallel
+  // transcripts would compare them with each other: such a turn keeps no history and stays unjudged.
+  // A lane that names its serving model on the log context (the Antigravity pass-through) keeps one.
+  const shape = logCtx?.claudeRequestShape;
+  const estimate = eligible && keyHash !== undefined && historyModel !== null
+    && (shape !== undefined || logCtx?.cacheHistoryModel !== undefined)
+    && Number.isSafeInteger(read) && read >= 0 && read <= prompt
     ? estimatePromptCacheContinuity({
       conversation: keyHash, provider: family, account: logCtx?.accountLogLabel ?? input.provider, model: historyModel,
       promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
       startedAt: input.startedAt ?? finishedAt, finishedAt,
-      ...(logCtx?.claudeRequestShape ? { shape: logCtx.claudeRequestShape } : {}),
+      ...(shape ? { shape } : {}),
     })
     : undefined;
   const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
