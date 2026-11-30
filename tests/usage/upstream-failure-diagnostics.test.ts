@@ -1044,6 +1044,17 @@ describe("prompt_cache.outcome line", () => {
     expect(line).toMatch(/key_hash=[0-9a-f]{16}$/);
     expect(line).not.toContain("conv-1");
   });
+  test("a pass-through line names its account by log label and keys on the harness session", () => {
+    const session = "d2afdc36-13da-4858-aa92-ac62f023dcb9";
+    const line = promptCacheOutcomeLine({ ...base, provider: "google-antigravity", usage: undefined },
+      { model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o1a2b3c", harnessSessionId: session });
+    expect(line).toContain(" account=o1a2b3c ");
+    expect(line).toMatch(/key_hash=[0-9a-f]{16}$/);
+    expect(line).not.toContain(session);
+    // Only a digest label is printed: a hand-written account namespace never reaches the line.
+    expect(promptCacheOutcomeLine({ ...base, usage: undefined },
+      { model: "fixture", provider: "codex-lb", accountLogLabel: "work@example.com" })).not.toContain("account=");
+  });
   test("an Anthropic-style report adds reads and writes to the uncached input and groups seats into the family", () => {
     const line = promptCacheOutcomeLine({ ...base, provider: "anthropic-pf2cf1b", servedModel: "claude-opus-5-5",
       requestedModel: "claude-opus-5-5",

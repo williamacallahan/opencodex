@@ -325,7 +325,10 @@ Per-account summaries still key on `accountLogLabel` and ignore the tag
 ## Prompt cache reuse
 
 `src/server/prompt-cache-outcome.ts` emits `reuse_schema=1` with a process epoch, expectation,
-reason and coverage alongside the existing usage fields. `src/server/prompt-cache-observer.ts`
+reason and coverage alongside the existing usage fields. The line also carries `account`, the
+serving account's digest log label when `ACCOUNT_LOG_LABEL_RE` accepts it, and derives `key_hash`
+from the conversation id or else the harness session, so a conversation served by two accounts is
+visible for providers whose `provider_id` names no account. `src/server/prompt-cache-observer.ts`
 binds the final native physical send to its response and supplies its completed, merged usage;
 opening counters cannot replace later cache counters or determine final lost tokens. Final usage also
 reconciles the ledger anchors created by that physical send, preserving their original prefill readiness
