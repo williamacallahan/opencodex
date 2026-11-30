@@ -110,6 +110,11 @@ describe("retainedHistory on /api/usage", () => {
     writeLedger(3);
     expect((await getWarm("/api/usage?range=all")).body).not.toHaveProperty("retainedHistory");
     expect((await getWarm("/api/usage?range=all&provider=openai")).body).not.toHaveProperty("retainedHistory");
+    for (const mode of ["jev=1", "failures=1"]) {
+      const answer = await getWarm(`/api/usage?${mode}`);
+      expect(answer.status).toBe(200);
+      expect(answer.body).not.toHaveProperty("retainedHistory");
+    }
   });
 
   test("a publication that cut nothing never carries the field", async () => {
@@ -144,6 +149,12 @@ describe("retainedHistory on /api/usage", () => {
     const filtered = await getWarm("/api/usage?range=all&provider=openai");
     expect(filtered.status).toBe(200);
     expect(filtered.body.retainedHistory).toEqual(expected);
+
+    for (const mode of ["jev=1", "failures=1"]) {
+      const answer = await getWarm(`/api/usage?${mode}`);
+      expect(answer.status).toBe(200);
+      expect(answer.body.retainedHistory).toEqual(expected);
+    }
   });
 
   test("the legacy truncation flags keep their values beside it", async () => {

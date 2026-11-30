@@ -295,7 +295,7 @@ export default function AddProviderModal({
           <button type="button" className="btn btn-ghost btn-icon" aria-label={t("common.close")} onClick={onClose}><IconX /></button>
         </div>
 
-        {!preset && <UsageIncompleteNotice data={usagePoll.data} />}
+        {!preset && <UsageIncompleteNotice data={usagePoll.data} retention={false} />}
         {!preset ? (
           <ProviderCatalog
             presets={presets}

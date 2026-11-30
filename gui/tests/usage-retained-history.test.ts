@@ -62,6 +62,24 @@ test("the notice names the archive retention once per answer that carries the fi
   });
 });
 
+test("the provider picker keeps the incomplete warning but omits the retention notice", async () => {
+  await withDom(async container => {
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(container);
+    const render = async (data: unknown) => {
+      await act(async () => {
+        root.render(createElement(LanguageProvider, null, createElement(UsageIncompleteNotice, { data, retention: false })));
+      });
+      return container.textContent ?? "";
+    };
+    expect(await render({ retainedHistory: retained })).toBe("");
+    const text = await render({ usageIncomplete: true, retainedHistory: retained });
+    expect(occurrences(text, en["usage.incomplete"])).toBe(1);
+    expect(text).not.toContain(sentence);
+    await act(async () => { root.unmount(); });
+  });
+});
+
 test("a malformed retention is ignored, and the incomplete notice keeps its own wording and condition", async () => {
   await withDom(async container => {
     const { createRoot } = await import("react-dom/client");

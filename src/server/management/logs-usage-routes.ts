@@ -288,7 +288,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       const { since } = rangeWindow(range, now);
       try {
         const aggregate = await getJevStatsAggregate({ comboId, since });
-        return jsonResponse({
+        return jsonResponse(withRetainedHistory({
           ...aggregate.accumulator.summarize(range, now),
           ...(aggregate.usageIncomplete
             ? { usageIncomplete: true as const, usageIncompleteReason: "oversized_rows" as const }
@@ -297,7 +297,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
           truncatedPrefixBytes: 0,
           entriesTruncated: false,
           entriesDropped: 0,
-        });
+        }));
       } catch {
         return jsonResponse({ error: "read_failed" }, 500);
       }
@@ -308,7 +308,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
     // a projection it did not ask for.
     if (url.searchParams.get("failures") === "1") {
       const projection = await getFailureProjection();
-      return jsonResponse({
+      return jsonResponse(withRetainedHistory({
         fingerprintVersion: projection.fingerprintVersion,
         historyIncomplete: projection.historyIncomplete,
         unattributedFailures: projection.unattributedFailures,
@@ -318,7 +318,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
         // stay internal -- a grouping that promises to carry no content has to keep that
         // promise at its boundary too.
         failures: projection.groups,
-      });
+      }));
     }
     const range = parseRange(url.searchParams.get("range"));
     const surface = parseUsageSurface(url.searchParams.get("surface"));
