@@ -734,8 +734,8 @@ describe("a request cancelled during its decode is not admitted", () => {
   });
 });
 
-describe("a decode whose caller cancelled is not waited for or run", () => {
-  test("an aborted queued request rejects before the head decode ends, is never decoded, and the queue goes on", async () => {
+describe("a decode whose caller cancelled is not waited for", () => {
+  test("an aborted queued request rejects before the head decode ends with its abort reason, and the queue goes on", async () => {
     let headDone = false;
     const head = decodeRequestBody(gzipSync(Buffer.alloc(96 * 1024 * 1024)), "gzip").then(bytes => { headDone = true; return bytes.byteLength; });
     const controller = new AbortController();
