@@ -99,38 +99,24 @@ export function prepareLunaReplay(body: unknown, expanded: boolean, headers: Hea
 }
 
 /**
- * Every result answers an earlier call and every call has at least one result. Codex sends shell results as
- * `function_call_output` and code mode yields several results for one call, so more than one result is complete.
+ * Deliberately narrow: the stateless port had no check between 272bd82487 and 05985e8717, and every rule added beyond
+ * this one re-bound a valid client shape to a cooling owner, so only a result naming an absent call is refused.
  */
-export function hasCompleteToolPairs(input: unknown[]): boolean {
-  const open = new Map<string, boolean>();
-  const approvals = new Set<string>();
-  let computerCalls = 0;
-  const answers: Record<string, string[]> = {
-    function_call_output: ["function_call", "local_shell_call"], custom_tool_call_output: ["custom_tool_call"],
-  };
+export function hasOrphanToolResult(input: unknown[]): boolean {
+  const calls = new Set<string>();
   for (const item of input) {
     if (!isPlainObject(item)) continue;
     if (item.type === "function_call" || item.type === "custom_tool_call" || item.type === "local_shell_call") {
-      // Codex expects a result only for a shell call that carries a call id.
-      if (item.type === "local_shell_call" && item.call_id == null) continue;
-      if (typeof item.call_id !== "string" || !item.call_id.trim()) return false;
-      open.set(`${item.type}:${item.call_id}`, false);
-    } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
-      const key = typeof item.call_id === "string" ? answers[item.type]!.find(type => open.has(`${type}:${item.call_id}`)) : undefined;
-      if (!key || item.output == null) return false;
-      open.set(`${key}:${item.call_id}`, true);
-    } else if (item.type === "computer_call") computerCalls += 1;
-    else if (item.type === "computer_call_output") { if (computerCalls === 0) return false; }
-    else if (item.type === "mcp_approval_request") { if (typeof item.id === "string") approvals.add(item.id); }
-    else if (item.type === "mcp_approval_response" && !approvals.has(String(item.approval_request_id))) return false;
+      if (typeof item.call_id === "string") calls.add(item.call_id);
+    } else if ((item.type === "function_call_output" || item.type === "custom_tool_call_output")
+      && typeof item.call_id === "string" && !calls.has(item.call_id)) return true;
   }
-  return [...open.values()].every(Boolean);
+  return false;
 }
 
 export function portSpentLunaReasoning(body: unknown, expanded: boolean, headers: Headers): unknown | undefined {
   const full = stripPreviousResponseId(body, expanded);
-  if (!isPlainObject(full) || full.store === true || !Array.isArray(full.input) || !hasCompleteToolPairs(full.input)) return undefined;
+  if (!isPlainObject(full) || full.store === true || !Array.isArray(full.input) || hasOrphanToolResult(full.input)) return undefined;
   const boundary = closedReasoningPrefix(full.input);
   const input: unknown[] = [];
   for (const [index, item] of full.input.entries()) {

@@ -197,6 +197,10 @@ test.each([
   ["two results for one call, the second after another complete pair",
     [question, reasoning("native"), call("native"), output("native"), call("other"), output("other"), secondResult],
     [call("native"), output("native"), call("other"), output("other"), secondResult]],
+  ["a keyless function_call_output carrying external task input",
+    [question, reasoning("native"), { type: "function_call_output", output: "external task" }, call("native"), output("native")],
+    [call("native"), output("native")]],
+  ["a call with no result yet", [question, reasoning("native"), call("native")], [call("native")]],
 ] as const)("a handle-less store:false transcript with %s starts on Reserve", async (_, input, pairs) => {
   expect((await post([question])).text).toContain(reasoning("native").encrypted_content);
   clearThreadAccountMap();
@@ -207,26 +211,6 @@ test.each([
   expect(result.text).toContain("resp_lenient");
   expect(log.attempts?.filter(attempt => attempt.sendCount).map(attempt => attempt.wireModel)).toEqual(["gpt-reserve"]);
   expect(nativeBody?.input.filter(entry => entry.call_id)).toEqual(pairs);
-});
-
-test.each([
-  ["an orphan computer result", { type: "computer_call_output", call_id: "call_pc", output: { type: "computer_screenshot" } }],
-  ["an orphan approval response", { type: "mcp_approval_response", approval_request_id: "mcpr_gone", approve: true }],
-  ["a result without output", { type: "function_call_output", call_id: "call_native" }],
-] as const)("a handle-less store:false transcript with %s stays bound to its missing owner", async (_, extra) => {
-  const input = [question, reasoning("native"), call("native"), ...(extra.type === "function_call_output" ? [extra] : [output("native"), extra])];
-  const result = await post(input);
-  expect(result.status).toBe(409);
-  expect(nativeRequest).toBeUndefined();
-  expect(relayInput).toEqual([]);
-});
-
-test("a handle-less store:false call with no result stays bound to its missing owner", async () => {
-  const result = await post([question, reasoning("native"), call("native")]);
-  expect(result.status).toBe(409);
-  expect(result.headers.get("x-should-retry")).toBe("false");
-  expect(nativeRequest).toBeUndefined();
-  expect(relayInput).toEqual([]);
 });
 
 test("a live but unavailable owner refused with no send retries the only seat once as Reserve", async () => {
