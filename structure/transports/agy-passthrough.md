@@ -45,6 +45,21 @@ prefix on the public listener only, through one dynamic-import line in
   is listed by `GET /api/providers` with `nativeHarness: "agy"`, the catalog lists none of its
   models, and any translated route to it refuses with a 400 naming the agy harness.
 
+## Observed generation usage
+
+Successful `streamGenerateContent` and `generateContent` answers expose the last wrapped Gemini `usageMetadata`
+to the request log through `src/server/agy-passthrough-usage.ts`, so the request's `prompt_cache.outcome` line
+carries its prompt and cached token counts. A present `cachedContentTokenCount`, zero included, is a reported
+cache reading; an absent one leaves the cache reading unknown. The reader sees each chunk after the relay has
+enqueued it for the client and never changes, delays or fails the relayed bytes: every fault and every bound
+gives the usage up instead. It reads SSE and JSON through the bounded payload observer, and gzip and deflate
+through a decoder with 16 KiB output blocks fed without awaiting; brotli, zstd and stacked codings are not
+read. Usage is dropped when an SSE line passes 64 KiB, when 256 writes or 1 MiB wait on the decoder, when the
+decoder errors, and when a finished response's compressed copy has not drained within 100 ms, which bounds how
+long the request log and the turn lease wait on the reader. A cancelled or failed relay records no usage. The
+reader adds about 1 microsecond per SSE event (measured on a 2,000-event stream), independent of chunking
+(`tests/server/agy-passthrough-usage.test.ts`).
+
 ## Observed quota
 
 Under `nativeHarnessOnly` the hub sends Google no quota probe, so the pool's quota comes only from

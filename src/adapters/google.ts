@@ -677,7 +677,7 @@ function toolChoiceToGeminiToolConfig(parsed: OcxParsedRequest): Record<string, 
   };
 }
 
-function usageFromGemini(usage: Record<string, number> | undefined): OcxUsage | undefined {
+export function usageFromGemini(usage: Record<string, number> | undefined): OcxUsage | undefined {
   if (!usage) return undefined;
   return {
     inputTokens: usage.promptTokenCount ?? 0,
