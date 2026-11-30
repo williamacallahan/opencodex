@@ -169,6 +169,7 @@ Aside 配置档的变更在这种情况下仍会保存一件事：确认之后�
 | `POST /api/startup-action` | 安装或修复服务或 Codex shim | 400 无效动作；500 动作失败 |
 | `GET, POST /api/windows-tray` | 读取 Windows 托盘状态，或安装、启动、停止、卸载它 | 400 不支持的平台/动作；500 操作失败 |
 | `GET /api/diagnostics/project-config` | 读取缓存的项目配置警告 | — |
+| `GET /api/diagnostics/prompt-cache` | 读取最近的提示缓存丢失 | — |
 | `POST /api/sync` | 将当前模型目录同步到 Codex | 500 同步失败 |
 | `GET /api/update/check` | 异步检查 `latest` 或 `preview` 软件包通道，并在成功时刷新缓存 | 400 无效标签 |
 | `POST /api/update/run` | 异步检查新的软件包版本，然后启动更新任务，并可选择重启 | 400 无效请求体；任务特定的冲突/错误状态 |

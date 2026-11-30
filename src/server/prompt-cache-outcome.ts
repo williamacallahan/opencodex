@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
+import { PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, recordPromptCacheBreak } from "./prompt-cache-breaks";
 import type { RequestLogContext } from "./request-log";
 import { ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { baseProviderLabel } from "../providers/label";
@@ -151,6 +152,12 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
       expected_cached_tokens: estimate.expected_cached_tokens,
       lost_cached_tokens: estimate.expected_cached_tokens === undefined ? undefined : Math.max(0, estimate.expected_cached_tokens - read) }
     : ledgerReuse;
+  if (reuse.reuse_expectation === "reuse" && reuse.lost_cached_tokens !== undefined
+    && reuse.lost_cached_tokens >= PROMPT_CACHE_BREAK_MIN_LOST_TOKENS && reuse.expected_cached_tokens !== undefined && keyHash !== undefined) {
+    recordPromptCacheBreak({ at: finishedAt, provider: family, providerId: input.provider, model: input.requestedModel,
+      conversation: keyHash, expectedTokens: reuse.expected_cached_tokens, lostTokens: reuse.lost_cached_tokens,
+      ...(estimated && estimate.break_cause ? { cause: estimate.break_cause } : {}) });
+  }
   const fields: Array<[string, string | number | boolean | undefined]> = [
     ["event", "prompt_cache.outcome"],
     ["provider_name", family],

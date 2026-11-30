@@ -1,3 +1,4 @@
+import { promptCacheBreakCopy } from "./prompt-cache-break-copy";
 import { desktopCompatibilityCopy } from "./desktop-compatibility-copy";
 import { shellV2Copy } from "./shell-v2-copy";
 import { codexCliUpdateCopy } from "./codex-cli-update-copy";
@@ -19,6 +20,7 @@ import { telemetryProfileCopy } from "./v2-pages/telemetry-profile-copy";
  * `{var}` are plain interpolations.
  */
 export const en = {
+  ...promptCacheBreakCopy['en'],
   "tokens.sent": "Sent", "tokens.received": "Received", "tokens.cacheRead": "Cache read", "tokens.cacheWrite": "Cache write",
   "tokens.ofSent": "{percent} of sent", "tokens.cacheWriteNotReported": "Cache write: not reported",
   "tokens.cacheIncludedNote": "Cache counts are included in sent tokens.",

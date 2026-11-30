@@ -1,3 +1,4 @@
+import { promptCacheBreakCopy } from "./prompt-cache-break-copy";
 import { desktopCompatibilityCopy } from "./desktop-compatibility-copy";
 import { shellV2Copy } from "./shell-v2-copy";
 import { codexCliUpdateCopy } from "./codex-cli-update-copy";
@@ -19,6 +20,7 @@ import type { TKey } from "./en";
  * Technical terms and model identifiers intentionally remain English.
  */
 export const pt: Record<TKey, string> = {
+  ...promptCacheBreakCopy['pt'],
   "tokens.sent": "Enviados", "tokens.received": "Recebidos", "tokens.cacheRead": "Leitura de cache", "tokens.cacheWrite": "Gravação de cache",
   "tokens.ofSent": "{percent} dos enviados", "tokens.cacheWriteNotReported": "Gravação de cache: não informada",
   "tokens.cacheIncludedNote": "Os tokens de cache estão incluídos nos tokens enviados.", "tokens.breakdownAria": "Enviados {sent}, recebidos {received}, leitura de cache {read} ({readShare}), gravação de cache {write} ({writeShare})",

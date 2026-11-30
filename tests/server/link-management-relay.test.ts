@@ -25,6 +25,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { Database } from "bun:sqlite";
 import { settleUsageColdRebuildForTests } from "../../src/usage/cold-rebuild-slot";
 import { usageFilterIndexPath } from "../../src/usage/filter-index";
+import { recordPromptCacheBreak } from "../../src/server/prompt-cache-breaks";
 
 const ENV_KEY = "link-mgmt-env-admission";
 const OTHER_KEY = "link-mgmt-other-admission";
@@ -243,6 +244,20 @@ afterEach(async () => {
 });
 
 describe("Remote Link management relay on the Home", () => {
+  test("prompt cache diagnostics has the same authentication as project diagnostics", async () => {
+    const at = Date.now();
+    recordPromptCacheBreak({ at, provider: "openai", providerId: "openai-seat", model: "example-model", conversation: "0123456789abcdef", expectedTokens: 108_928, lostTokens: 108_928, cause: "tools_changed" });
+    const base = server!.url.origin;
+    const paths = ["/api/diagnostics/project-config", "/api/diagnostics/prompt-cache"];
+    const denied = await Promise.all(paths.map(path => get(base, path, undefined)));
+    expect(denied[1]!.status).toBe(denied[0]!.status);
+    expect(denied[1]!.status).toBe(401);
+    const response = await get(base, paths[1]!, undefined, { headers: { "x-opencodex-api-key": ADMIN_KEY } });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ windowMs: 900_000, minLostTokens: 100_000,
+      providers: [{ provider: "openai", turns: 1, lostTokens: 108_928, causes: { tools_changed: 1 } }],
+      breaks: [{ at, provider: "openai", providerId: "openai-seat", model: "example-model", conversation: "0123456789abcdef", expectedTokens: 108_928, lostTokens: 108_928, cause: "tools_changed" }] });
+  });
   test("new source filters stay bound to the admitted link key for GET and HEAD", async () => {
     const base = await linkBase();
     const now = Date.now();

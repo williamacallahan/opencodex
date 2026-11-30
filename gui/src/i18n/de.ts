@@ -1,3 +1,4 @@
+import { promptCacheBreakCopy } from "./prompt-cache-break-copy";
 import { desktopCompatibilityCopy } from "./desktop-compatibility-copy";
 import { shellV2Copy } from "./shell-v2-copy";
 import { codexCliUpdateCopy } from "./codex-cli-update-copy";
@@ -18,6 +19,7 @@ import type { TKey } from "./en";
  * German i18n catalog, generated from en.ts. Must match the `TKey` set (compile-checked).
  */
 export const de: Record<TKey, string> = {
+  ...promptCacheBreakCopy['de'],
   "tokens.sent": "Gesendet", "tokens.received": "Empfangen", "tokens.cacheRead": "Cache gelesen", "tokens.cacheWrite": "Cache geschrieben",
   "tokens.ofSent": "{percent} der gesendeten Token", "tokens.cacheWriteNotReported": "Cache-Schreibvorgänge: nicht gemeldet",
   "tokens.cacheIncludedNote": "Cache-Token sind in den gesendeten Token enthalten.", "tokens.breakdownAria": "Gesendet {sent}, empfangen {received}, Cache gelesen {read} ({readShare}), Cache geschrieben {write} ({writeShare})",
