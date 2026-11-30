@@ -95,65 +95,59 @@ interface HealthSample {
   errorCode?: string | null;
 }
 
-interface HealthRow extends HealthSample {
-  rowJson?: string | null;
+/** A parent row from the direct read, left-joined to its own attempts when `topMode` is 2. */
+interface DirectHealthRow extends HealthSample {
+  requestId: string;
+  topMode: number;
+  attemptPos: number | null;
+  attemptStatus: number | null;
+  attemptDurationMs: number | null;
+  attemptErrorCode: string | null;
+  attemptCloseReason: string | null;
+  attemptTerminalStatus: string | null;
+}
+
+/** One physical attempt of a multi-attempt parent whose own target is a different one. */
+interface OtherParentAttemptRow extends HealthSample {
+  requestId: string;
+  pos: number;
 }
 
 /**
- * Per-attempt samples for a candidate from a row's persisted entry.
- * Combo/failover requests store each upstream try in `entry.attempts` while
- * the top-level row records the final outcome; a provider/model that failed
- * as a non-final attempt must still contribute its own health samples.
- *
- * Only physical sends are evidence: an attempt answered locally or refused
- * before it left the proxy says nothing about the target. The row's terminal
- * facts belong to its last physical send. Returns `undefined` when the row
- * itself is the sample (no attempts, a single attempt, or none named for this
- * candidate) and `[]` when the row sent nothing upstream at all.
+ * The newest direct parents for the candidate, each with the candidate's attempts when the parent
+ * expanded (`top_mode = 2`). The account variant seeks `idx_health_account`; the other seeks
+ * `idx_requests_provider_model_ts`, so neither flips to a single-column index. The CTE is
+ * materialized so the limit applies to parents before attempts are joined.
  */
-function attemptSamplesFor(
-  row: Pick<HealthRow, "timestamp" | "rowJson">,
-  provider: string,
-  model: string,
-): HealthSample[] | undefined {
-  if (!row.rowJson) return undefined;
-  try {
-    const parsed = JSON.parse(row.rowJson) as {
-      attempts?: unknown;
-      closeReason?: unknown;
-      terminalStatus?: unknown;
-      failureCause?: unknown;
-    };
-    // A local refusal logged before any attempt began never reached a target.
-    if (!Array.isArray(parsed.attempts)) return parsed.failureCause === "local-refusal" ? [] : undefined;
-    const attempts = parsed.attempts.filter(
-      (attempt): attempt is Record<string, unknown> =>
-        !!attempt && typeof attempt === "object" && !Array.isArray(attempt),
-    );
-    const sent = attempts.filter(attempt => attempt.locallyAnswered !== true && attempt.sendCount !== 0);
-    if (sent.length === 0) return [];
-    const mine = attempts.filter(attempt => attempt.provider === provider && attempt.model === model);
-    if (attempts.length <= 1 || mine.length === 0) return undefined;
-    const finalSend = sent.at(-1);
-    const samples: HealthSample[] = [];
-    for (const record of mine) {
-      if (!sent.includes(record)) continue;
-      if (typeof record.status !== "number" || typeof record.durationMs !== "number") continue;
-      const isFinal = record === finalSend;
-      samples.push({
-        status: record.status,
-        closeReason: isFinal && typeof parsed.closeReason === "string" ? parsed.closeReason : null,
-        terminalStatus: isFinal && typeof parsed.terminalStatus === "string" ? parsed.terminalStatus : null,
-        durationMs: record.durationMs,
-        timestamp: row.timestamp,
-        errorCode: typeof record.errorCode === "string" ? record.errorCode : null,
-      });
-    }
-    return samples;
-  } catch {
-    return undefined;
-  }
-}
+const directHealthSql = (accountScoped: boolean): string => `
+WITH parents AS MATERIALIZED (
+  SELECT request_id, timestamp, top_mode, status, duration_ms, error_code, close_reason, terminal_status
+  FROM requests INDEXED BY ${accountScoped ? "idx_health_account" : "idx_requests_provider_model_ts"}
+  WHERE provider = ?1 AND model = ?2 AND timestamp >= ?3${accountScoped ? " AND api_key_id = ?4" : ""}
+  ORDER BY timestamp DESC, request_id DESC LIMIT ${HEALTH_MAX_SAMPLES}
+)
+SELECT p.request_id AS requestId, p.timestamp, p.top_mode AS topMode, p.status, p.duration_ms AS durationMs,
+       p.error_code AS errorCode, p.close_reason AS closeReason, p.terminal_status AS terminalStatus,
+       a.pos AS attemptPos, a.status AS attemptStatus, a.duration_ms AS attemptDurationMs,
+       a.error_code AS attemptErrorCode, a.close_reason AS attemptCloseReason,
+       a.terminal_status AS attemptTerminalStatus
+FROM parents AS p
+LEFT JOIN request_attempts AS a
+  ON p.top_mode = 2 AND a.provider = ?1 AND a.model = ?2 AND a.timestamp = p.timestamp AND a.request_id = p.request_id
+ORDER BY p.timestamp DESC, p.request_id DESC, a.pos`;
+
+/**
+ * Attempts of other multi-attempt parents that sent to the candidate. No account filter: a parent's
+ * account belongs to its own top-level target, not to the attempt. The limit counts attempts, so a
+ * parent without a matching attempt never uses up a place. `idx_attempts_other_parent` holds only
+ * these rows, so the read never walks the candidate's own-target attempts.
+ */
+export const OTHER_PARENT_HEALTH_SQL = `
+SELECT request_id AS requestId, timestamp, pos, status, duration_ms AS durationMs,
+       error_code AS errorCode, close_reason AS closeReason, terminal_status AS terminalStatus
+FROM request_attempts INDEXED BY idx_attempts_other_parent
+WHERE provider = ?1 AND model = ?2 AND timestamp >= ?3 AND top_target = 0
+ORDER BY timestamp DESC, request_id, pos LIMIT ${HEALTH_MAX_SAMPLES}`;
 
 /**
  * Live Codex pool account state for an `openai` policy candidate.
@@ -258,48 +252,31 @@ function computeHistoricalHealthEvidence(
   try {
     openRequestHistoryIndexSync();
     handle = requestHistoryDb();
-    const where: string[] = ["provider = ?", "model = ?", "timestamp >= ?"];
-    const values: Array<string | number> = [input.provider, input.model, now - HEALTH_WINDOW_MS];
-    if (input.accountRef) {
-      // Unary + keeps SQLite on idx_requests_provider_model_ts instead of flipping to idx_requests_api_key.
-      where.push("+api_key_id = ?");
-      values.push(input.accountRef);
-    }
-    const rows = handle.query(
-      `SELECT status, close_reason AS closeReason, terminal_status AS terminalStatus,
-              CASE WHEN json_valid(row_json) THEN json_extract(row_json, '$.errorCode') END AS errorCode,
-              duration_ms AS durationMs, timestamp, row_json AS rowJson
-       FROM requests WHERE ${where.join(" AND ")}
-       ORDER BY timestamp DESC LIMIT ?`,
-    ).all(...values, HEALTH_MAX_SAMPLES) as HealthRow[];
-    // Rows whose top-level target differs from this candidate may still carry
-    // candidate attempts (combo/failover): expand those too. The serialized
-    // provider/model LIKE prefilter keeps the LIMIT from being consumed by
-    // rows that cannot contribute samples for this candidate.
-    const escapeLike = (value: string): string => value.replace(/[\\%_]/g, match => `\\${match}`);
-    const attemptRows = handle.query(
-      `SELECT timestamp, row_json AS rowJson
-       FROM requests WHERE timestamp >= ? AND attempt_count > 1
-         AND row_json LIKE ? ESCAPE '\\'
-         AND row_json LIKE ? ESCAPE '\\'
-         AND NOT (provider = ? AND model = ?)
-       ORDER BY timestamp DESC LIMIT ?`,
-    ).all(
-      now - HEALTH_WINDOW_MS,
-      `%\"provider\":\"${escapeLike(input.provider)}\"%`,
-      `%\"model\":\"${escapeLike(input.model)}\"%`,
-      input.provider,
-      input.model,
-      HEALTH_MAX_SAMPLES,
-    ) as Array<Pick<HealthRow, "timestamp" | "rowJson">>;
+    const windowStart = now - HEALTH_WINDOW_MS;
+    const directRows = (input.accountRef
+      ? handle.query(directHealthSql(true)).all(input.provider, input.model, windowStart, input.accountRef)
+      : handle.query(directHealthSql(false)).all(input.provider, input.model, windowStart)) as DirectHealthRow[];
+    const otherRows = handle.query(OTHER_PARENT_HEALTH_SQL)
+      .all(input.provider, input.model, windowStart) as OtherParentAttemptRow[];
 
+    // Rows come back parent by parent, newest first, attempts by position. Direct parents precede
+    // other-parent attempts so a timestamp tie keeps the direct sample first after the stable sort.
     const samples: HealthSample[] = [];
-    for (const row of rows) {
-      samples.push(...(attemptSamplesFor(row, input.provider, input.model) ?? [row]));
+    for (const row of directRows) {
+      if (row.topMode === 1) {
+        samples.push(row);
+      } else if (row.topMode === 2 && row.attemptPos !== null) {
+        samples.push({
+          status: row.attemptStatus!,
+          closeReason: row.attemptCloseReason,
+          terminalStatus: row.attemptTerminalStatus,
+          durationMs: row.attemptDurationMs!,
+          timestamp: row.timestamp,
+          errorCode: row.attemptErrorCode,
+        });
+      }
     }
-    for (const row of attemptRows) {
-      samples.push(...(attemptSamplesFor(row, input.provider, input.model) ?? []));
-    }
+    samples.push(...otherRows);
     // Newest first for the consecutive-failure walk; attempt samples inherit
     // their row's timestamp.
     samples.sort((a, b) => b.timestamp - a.timestamp);

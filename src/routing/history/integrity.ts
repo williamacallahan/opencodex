@@ -7,12 +7,31 @@
  * serving-thread scan is needed, and operational failures only delay retry.
  */
 
+import { statSync } from "node:fs";
 import { RebuildWorkerJob } from "./rebuild-job";
 
 export const REQUEST_HISTORY_INTEGRITY_INTERVAL_MS = 5 * 60_000;
 export const REQUEST_HISTORY_INTEGRITY_FAILURE_COOLDOWN_MS = 30_000;
 // quick_check on a 2.1 GB index measured 49.9 s; the disposable worker keeps the serving thread free.
 export const REQUEST_HISTORY_INTEGRITY_CHECK_TIMEOUT_MS = 300_000;
+// quick_check reads the whole file, so a fixed limit turns into a permanent refusal once the file
+// outgrows it: a 4.75 GB index read at 13 MB/s on a busy host and never passed in 300 s. The limit
+// therefore allows this read rate over the file, and is never shorter than the configured one.
+const INTEGRITY_CHECK_MIN_BYTES_PER_SECOND = 8 * 1024 * 1024;
+
+/** Time one integrity check of a `fileBytes` index may take before it is abandoned. */
+export function integrityCheckTimeoutMs(configuredMs: number, fileBytes: number): number {
+  return Math.max(configuredMs, Math.ceil(fileBytes / INTEGRITY_CHECK_MIN_BYTES_PER_SECOND) * 1000);
+}
+
+function indexFileBytes(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    // The check itself reports a missing or unreadable file; the configured limit covers it.
+    return 0;
+  }
+}
 
 type IntegrityJob = Pick<RebuildWorkerJob, "check" | "dispose" | "afterExit">;
 
@@ -167,7 +186,8 @@ export class RequestHistoryIntegrityMonitor {
   private async run(check: ActiveCheck, job: IntegrityJob, cancelled: Promise<CheckOutcome>, release: () => void): Promise<void> {
     let expire!: (outcome: CheckOutcome) => void;
     const timeout = new Promise<CheckOutcome>(resolve => { expire = resolve; });
-    const clear = this.scheduleTimeout(() => expire({ kind: "timeout", error: new Error("request-history integrity check timed out") }), this.checkTimeoutMs);
+    const limitMs = integrityCheckTimeoutMs(this.checkTimeoutMs, indexFileBytes(check.generation.path));
+    const clear = this.scheduleTimeout(() => expire({ kind: "timeout", error: new Error("request-history integrity check timed out") }), limitMs);
     const observed = Promise.resolve().then(async (): Promise<CheckOutcome> => {
       if (check.cancelled) return { kind: "cancelled" };
       try {

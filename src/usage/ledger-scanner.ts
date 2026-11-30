@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
-import { upstreamDiagnosticLogProjection } from "../server/request-log-terminal-status";
+import { upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection } from "../server/request-log-terminal-status";
 import {
   currentUsageLogRevision,
   exactFileIdentity,
@@ -512,9 +512,27 @@ export async function scanUsageLedgerCooperatively(
   }
 }
 
+/**
+ * What an index recorded about one row it will hydrate by exact span: the LF-inclusive byte length
+ * and the request id and timestamp the row must still carry. A span that frames other bytes means
+ * the ledger is not the file the index described.
+ */
+export interface UsageLedgerExactSpan {
+  length: number;
+  requestId: string;
+  timestamp: number;
+}
+
 export interface ReadUsageLedgerRowsOptions {
   /** Ascending, distinct row-start offsets reported by an earlier scan of the same file. */
   offsets: readonly number[];
+  /**
+   * Parallel to `offsets`. Rows are then read as exactly `length` bytes, decoded the way the
+   * request-history ingest decodes them, and must carry the recorded request id and timestamp.
+   */
+  spans?: readonly UsageLedgerExactSpan[];
+  /** Diagnostic projection for exact-span rows; one per batch keeps credential reads off the row loop. */
+  projectDiagnostics?: typeof upstreamDiagnosticLogFields;
   /** Identity those offsets were captured under; a replaced file invalidates all of them. */
   expectedIdentityKey: string;
   /** Revision the offsets were captured under. Any movement re-validates the boundary. */
@@ -535,6 +553,11 @@ export interface UsageLedgerRowRead {
   entries: PersistedUsageEntry[];
   /** Offsets that no longer frame a complete, normalizable row. */
   unreadableOffsets: number[];
+  /**
+   * Exact-span reads only: offsets whose row is the one the index recorded but that normalization
+   * rejects, which a history page has always skipped rather than treated as a moved ledger.
+   */
+  unnormalizedOffsets: number[];
 }
 
 /**
@@ -563,7 +586,7 @@ export async function readUsageLedgerRowsAtOffsets(
       // selection against one means the projection outlived its source.
       if (options.offsets.length === 0
         && options.expectedIdentityKey === usageLogIdentityKey(null)) {
-        return { entries: [], unreadableOffsets: [] };
+        return { entries: [], unreadableOffsets: [], unnormalizedOffsets: [] };
       }
       throw rebuildRequired("identity_mismatch");
     }
@@ -587,11 +610,13 @@ export async function readUsageLedgerRowsAtOffsets(
     const boundary = options.expectedProcessedThroughBytes;
     if (boundary !== undefined) {
       if (size < boundary) throw rebuildRequired("shrink");
-      for (const offset of options.offsets) {
+      options.offsets.forEach((offset, index) => {
         // An offset at or past the boundary belongs to a different snapshot than the one the
-        // caller validated.
-        if (offset < 0 || offset >= boundary) throw rebuildRequired("content_changed");
-      }
+        // caller validated; so does a span that runs past it.
+        if (offset < 0 || offset >= boundary || offset + (options.spans?.[index]?.length ?? 1) > boundary) {
+          throw rebuildRequired("content_changed");
+        }
+      });
     }
     // The revision moved since the index snapshot: verify the boundary the offsets were
     // captured at before trusting any of them. A same-size rewrite of that tail is caught
@@ -618,6 +643,38 @@ export async function readUsageLedgerRowsAtOffsets(
         throw rebuildRequired("content_changed");
       }
     }
+
+    // An exact span is the row plus its LF; the framing is the index's, so nothing is searched for.
+    const spanAt = (offset: number, length: number): Buffer | null => {
+      if (!Number.isSafeInteger(length) || length < 1 || length > USAGE_LEDGER_MAX_LINE_BYTES + 1) return null;
+      if (offset + length > size) return null;
+      let bytes: Buffer;
+      if (offset >= windowStart && offset + length <= windowStart + windowLength) {
+        bytes = window.subarray(offset - windowStart, offset - windowStart + length);
+      } else if (length <= window.byteLength) {
+        // Read ahead: the next spans of a page are usually adjacent.
+        const read = readFully(window, offset, Math.min(window.byteLength, size - offset));
+        if (read < length) return null;
+        windowStart = offset;
+        windowLength = read;
+        bytes = window.subarray(0, length);
+      } else {
+        if (readFully(row, offset, length) < length) return null;
+        windowStart = -1;
+        windowLength = 0;
+        bytes = row.subarray(0, length);
+      }
+      return bytes[length - 1] === 0x0a ? bytes.subarray(0, length - 1) : null;
+    };
+    const readFully = (target: Buffer, offset: number, length: number): number => {
+      let total = 0;
+      while (total < length) {
+        const read = readSync(fd, target, total, length - total, offset + total);
+        if (read <= 0) break;
+        total += read;
+      }
+      return total;
+    };
 
     const lineAt = (offset: number): Buffer | null => {
       if (offset >= windowStart && offset < windowStart + windowLength) {
@@ -655,30 +712,47 @@ export async function readUsageLedgerRowsAtOffsets(
       return null;
     };
 
-    const walk = (visit: (bytes: Buffer, offset: number) => boolean): number[] => {
+    const walk = (visit: (bytes: Buffer, offset: number, index: number) => boolean): number[] => {
       const unreadableOffsets: number[] = [];
-      for (const offset of options.offsets) {
+      for (const [index, offset] of options.offsets.entries()) {
         throwIfAborted(options.signal);
         if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size) {
           unreadableOffsets.push(offset);
           continue;
         }
-        const bytes = lineAt(offset);
+        const span = options.spans?.[index];
+        const bytes = span ? spanAt(offset, span.length) : lineAt(offset);
         if (!bytes) {
           unreadableOffsets.push(offset);
           continue;
         }
-        if (!visit(bytes, offset)) unreadableOffsets.push(offset);
+        if (!visit(bytes, offset, index)) unreadableOffsets.push(offset);
       }
       return unreadableOffsets;
     };
 
     const entries: PersistedUsageEntry[] = [];
+    const unnormalizedOffsets: number[] = [];
     const captured = createHash("sha256");
-    const unreadableOffsets = walk((bytes, offset) => {
+    const unreadableOffsets = walk((bytes, offset, index) => {
       captured.update(bytes);
       captured.update("\0");
       captured.update(String(offset));
+      const span = options.spans?.[index];
+      if (span) {
+        let raw: unknown;
+        try {
+          raw = JSON.parse(bytes.toString("utf-8"));
+        } catch {
+          return false;
+        }
+        const identity = raw as { requestId?: unknown; timestamp?: unknown } | null;
+        if (identity?.requestId !== span.requestId || identity.timestamp !== span.timestamp) return false;
+        const exactEntry = normalizePersistedUsageRow(raw, options.projectDiagnostics);
+        if (exactEntry) entries.push(exactEntry);
+        else unnormalizedOffsets.push(offset);
+        return true;
+      }
       let entry: PersistedUsageEntry | undefined;
       try {
         entry = normalizePersistedUsageRow(JSON.parse(decoder.decode(bytes)));
@@ -715,6 +789,9 @@ export async function readUsageLedgerRowsAtOffsets(
       if (physical !== undefined && endingRevision.size <= physical) {
         throw rebuildRequired("content_changed");
       }
+      // The read window holds the bytes just read; a rewrite is only visible in a fresh read.
+      windowStart = -1;
+      windowLength = 0;
       const verified = createHash("sha256");
       const recheck = walk((bytes, offset) => {
         verified.update(bytes);
@@ -727,7 +804,7 @@ export async function readUsageLedgerRowsAtOffsets(
         throw rebuildRequired("content_changed");
       }
     }
-    return { entries, unreadableOffsets };
+    return { entries, unreadableOffsets, unnormalizedOffsets };
   } finally {
     closeSync(fd);
   }

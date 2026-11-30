@@ -16,6 +16,7 @@ import {
 } from "../../usage/log";
 import { requestAttributionLogFields, rowWorkloadSource } from "../../server/request-attribution";
 import { normalizeRecordedClient } from "../../usage/client";
+import { projectHealthSamples } from "./health-samples";
 import { HISTORY_DDL, HISTORY_META_KEYS, HISTORY_SCHEMA_VERSION } from "./schema";
 
 export const REQUEST_HISTORY_INSERT_BATCH = 500;
@@ -68,11 +69,13 @@ function metaNumber(dbHandle: Database, key: string): number {
 
 export function resetAndCreateSchema(dbHandle: Database): void {
   tailObservations.delete(dbHandle);
+  dbHandle.exec("DROP TABLE IF EXISTS request_attempts");
   dbHandle.exec("DROP TABLE IF EXISTS requests");
   dbHandle.exec("DROP TABLE IF EXISTS schema_meta");
   dbHandle.exec(HISTORY_DDL);
   setMeta(dbHandle, HISTORY_META_KEYS.schemaVersion, HISTORY_SCHEMA_VERSION);
   setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, 0);
+  setMeta(dbHandle, HISTORY_META_KEYS.tailInOversizedRecord, "0");
   setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, 0);
   setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
   setMeta(dbHandle, HISTORY_META_KEYS.lastError, "rebuilt");
@@ -88,48 +91,76 @@ export function recordSourceMeta(dbHandle: Database, revision: UsageLogRevision 
   setMeta(dbHandle, HISTORY_META_KEYS.sourceMtimeMs, revision?.mtimeMs ?? 0);
 }
 
-/** Extract the `requests` row columns from a canonical persisted entry. */
-function extractRow(entry: PersistedUsageEntry): Array<string | number | null> {
+type BoundValue = string | number | null;
+
+/** One parsed ledger row, ready to insert: the `requests` values and its physical attempts. */
+interface PendingRow {
+  values: BoundValue[];
+  attempts: BoundValue[][];
+}
+
+/**
+ * Extract the `requests` row and its attempt rows from a canonical persisted entry. `byteOffset` and
+ * `byteLength` are measured on the ledger bytes (LF included), never on the decoded text, so they
+ * stay exact for CRLF rows and multi-byte text.
+ */
+function extractRow(entry: PersistedUsageEntry, byteOffset: number, byteLength: number): PendingRow {
   const attempts = entry.attempts;
   // Raw ledger lines reach here unnormalized; a hand-edited non-string must not reach a bound column.
   const attribution = requestAttributionLogFields(entry);
-  return [
-    entry.requestId,
-    entry.timestamp,
-    entry.provider,
-    entry.model,
-    // Old canonical JSONL rows can predate bounded selector persistence. Encode
-    // the disposable projection on rebuild so exact filters match across versions.
-    typeof entry.requestedModel === "string" ? encodePersistedRequestedModel(entry.requestedModel) : null,
-    entry.status,
-    entry.surface ?? null,
-    entry.inboundProtocol ?? null,
-    entry.apiKeyId ?? null,
-    entry.conversationId ?? null,
-    entry.routeDecision?.routeKind ?? null,
-    entry.routeDecision?.profile?.id ?? null,
-    entry.routeDecision?.profile?.revision ?? null,
-    (attempts?.length ?? 0) > 1 ? 1 : 0,
-    entry.durationMs,
-    entry.firstOutputMs ?? null,
-    entry.usageStatus,
-    entry.usage ? JSON.stringify(entry.usage) : null,
-    entry.totalTokens ?? null,
-    entry.errorCode ?? null,
-    entry.terminalStatus ?? null,
-    entry.closeReason ?? null,
-    attempts?.length ?? 1,
-    entry.routeDecision ? JSON.stringify(entry.routeDecision) : null,
-    attribution.userAgent ?? null,
-    attribution.clientAddress ?? null,
-    attribution.workload ?? null,
-    attribution.clientHost ?? null,
-    attribution.conversationKey ?? null,
-    normalizeRecordedClient(entry.client) ?? null,
-    rowWorkloadSource(attribution) ?? null,
-    attribution.harnessSessionId ?? null,
-    JSON.stringify(entry),
-  ];
+  const health = projectHealthSamples(entry);
+  return {
+    values: [
+      entry.requestId,
+      entry.timestamp,
+      entry.provider,
+      entry.model,
+      // Old canonical JSONL rows can predate bounded selector persistence. Encode
+      // the disposable projection on rebuild so exact filters match across versions.
+      typeof entry.requestedModel === "string" ? encodePersistedRequestedModel(entry.requestedModel) : null,
+      entry.status,
+      entry.surface ?? null,
+      entry.inboundProtocol ?? null,
+      entry.apiKeyId ?? null,
+      entry.conversationId ?? null,
+      entry.routeDecision?.routeKind ?? null,
+      entry.routeDecision?.profile?.id ?? null,
+      entry.routeDecision?.profile?.revision ?? null,
+      (attempts?.length ?? 0) > 1 ? 1 : 0,
+      entry.durationMs,
+      entry.firstOutputMs ?? null,
+      entry.usageStatus,
+      entry.totalTokens ?? null,
+      entry.errorCode ?? null,
+      entry.terminalStatus ?? null,
+      entry.closeReason ?? null,
+      attempts?.length ?? 1,
+      attribution.userAgent ?? null,
+      attribution.clientAddress ?? null,
+      attribution.workload ?? null,
+      attribution.clientHost ?? null,
+      attribution.conversationKey ?? null,
+      normalizeRecordedClient(entry.client) ?? null,
+      rowWorkloadSource(attribution) ?? null,
+      attribution.harnessSessionId ?? null,
+      byteOffset,
+      byteLength,
+      health.topMode,
+    ],
+    attempts: health.attempts.map(attempt => [
+      attempt.provider,
+      attempt.model,
+      entry.timestamp,
+      entry.requestId,
+      attempt.pos,
+      attempt.topTarget ? 1 : 0,
+      attempt.status,
+      attempt.durationMs,
+      attempt.errorCode,
+      attempt.closeReason,
+      attempt.terminalStatus,
+    ]),
+  };
 }
 
 const ROW_INSERT = `
@@ -137,16 +168,25 @@ INSERT OR IGNORE INTO requests (
   request_id, timestamp, provider, model, requested_model, status, surface,
   inbound_protocol, api_key_id, conversation_id, route_kind, profile_id,
   profile_revision, fallback, duration_ms, first_output_ms, usage_status,
-  usage_json, total_tokens, error_code, terminal_status, close_reason,
-  attempt_count, decision_json, user_agent, client_address, workload,
-  client_host, conversation_key, client, workload_source, harness_session_id, row_json
+  total_tokens, error_code, terminal_status, close_reason,
+  attempt_count, user_agent, client_address, workload,
+  client_host, conversation_key, client, workload_source, harness_session_id,
+  byte_offset, byte_length, top_mode
 ) VALUES (
   ?, ?, ?, ?, ?, ?, ?,
   ?, ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?, ?, ?
+  ?, ?, ?, ?,
+  ?, ?, ?, ?,
+  ?, ?, ?, ?,
+  ?, ?, ?, ?, ?,
+  ?, ?, ?
 )`;
+
+const ATTEMPT_INSERT = `
+INSERT INTO request_attempts (
+  provider, model, timestamp, request_id, pos, top_target, status, duration_ms,
+  error_code, close_reason, terminal_status
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 function parsedEntryFromLine(line: string): PersistedUsageEntry | null {
   if (!line.trim()) return null;
@@ -187,24 +227,51 @@ export function ingestSourceTail(
   options: IngestOptions = {},
 ): number {
   let inserted = 0;
-  let pending: Array<Array<string | number | null>> = [];
+  let pending: PendingRow[] = [];
+  // The watermark and oversized flag this pass last wrote, or started from. Another process can
+  // refresh the same database, so every batch publishes only while the stored pair still matches.
+  let publishedOffset = metaNumber(dbHandle, HISTORY_META_KEYS.indexedOffset);
+  let publishedInOversizedRecord = metaValue(dbHandle, HISTORY_META_KEYS.tailInOversizedRecord) === "1";
   const insert = dbHandle.prepare(ROW_INSERT);
+  const insertAttempt = dbHandle.prepare(ATTEMPT_INSERT);
+  // A replayed or duplicated request id keeps its first occurrence, so the later row's attempts
+  // are dropped with it rather than attached to the earlier parent. Returns 1 for a real insert.
+  const insertPending = (row: PendingRow): number => {
+    const { changes } = insert.run(...row.values);
+    if (changes === 0) return 0;
+    for (const attempt of row.attempts) insertAttempt.run(...attempt);
+    return changes;
+  };
   let fd: number | undefined;
   try {
-    const commitBatch = () => {
-      dbHandle.transaction((rows: Array<Array<string | number | null>>) => {
-        for (const row of rows) {
-          // `changes` counts real inserts only; INSERT OR IGNORE replays add 0.
-          inserted += insert.run(...row).changes;
+    // Rows, attempts and the watermark that covers them commit together, so a failure leaves no
+    // row beyond `indexedOffset` and `indexedRows` equals the rows actually present.
+    const commitBatch = (watermark: number, inOversizedRecord: boolean, finish?: (batchInserted: number) => void) => {
+      let batchInserted = 0;
+      dbHandle.transaction((rows: PendingRow[]) => {
+        const storedInOversizedRecord = metaValue(dbHandle, HISTORY_META_KEYS.tailInOversizedRecord) === "1";
+        if (metaNumber(dbHandle, HISTORY_META_KEYS.indexedOffset) !== publishedOffset
+          || storedInOversizedRecord !== publishedInOversizedRecord) {
+          throw new RequestHistoryIndexStaleError("request-history index advanced while indexing");
         }
+        for (const row of rows) batchInserted += insertPending(row);
+        setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, watermark);
+        setMeta(dbHandle, HISTORY_META_KEYS.tailInOversizedRecord, inOversizedRecord ? "1" : "0");
+        setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, metaNumber(dbHandle, HISTORY_META_KEYS.indexedRows) + batchInserted);
+        finish?.(batchInserted);
       })(pending);
+      publishedOffset = watermark;
+      publishedInOversizedRecord = inOversizedRecord;
+      inserted += batchInserted;
       pending = [];
     };
-    const ingestLine = (line: Buffer) => {
+    let pendingEnd = fromOffset;
+    const ingestLine = (line: Buffer, byteOffset: number, byteLength: number) => {
       const entry = parsedEntryFromLine(line.toString("utf-8"));
       if (!entry) return;
-      pending.push(extractRow(entry));
-      if (pending.length >= REQUEST_HISTORY_INSERT_BATCH) commitBatch();
+      pending.push(extractRow(entry, byteOffset, byteLength));
+      pendingEnd = byteOffset + byteLength;
+      if (pending.length >= REQUEST_HISTORY_INSERT_BATCH) commitBatch(pendingEnd, false);
     };
 
     fd = openSync(path, "r");
@@ -216,6 +283,9 @@ export function ingestSourceTail(
         throw new RequestHistoryIndexStaleError("usage log changed before indexing");
       }
     }
+    // A ledger shorter than the pass start is a truncation: nothing may be committed against it, so
+    // the next refresh takes the truncation path.
+    if (Number(stat.size) < fromOffset) throw new RequestHistoryIndexStaleError("usage log is shorter than the indexed offset");
     const revision = tailRevision(stat);
     const observed = tailObservations.get(dbHandle);
     if (observed?.path === path && observed.revision === revision
@@ -230,7 +300,8 @@ export function ingestSourceTail(
     let nextOffset = fromOffset;
     let fragments: Buffer[] = [];
     let fragmentBytes = 0;
-    let oversized = false;
+    // A previous pass ended inside a line already over the record ceiling: skip to its LF.
+    let oversized = fromOffset > 0 && metaValue(dbHandle, HISTORY_META_KEYS.tailInOversizedRecord) === "1";
     while (position < size) {
       const requested = Math.min(readBuffer.length, size - position);
       const bytesRead = readSync(fd, readBuffer, 0, requested, position);
@@ -243,7 +314,7 @@ export function ingestSourceTail(
           const line = fragments.length === 0
             ? segment
             : Buffer.concat([...fragments, segment], fragmentBytes + segment.length);
-          ingestLine(line);
+          ingestLine(line, nextOffset, position + index + 1 - nextOffset);
         }
         fragments = [];
         fragmentBytes = 0;
@@ -263,23 +334,19 @@ export function ingestSourceTail(
       }
       position += bytesRead;
     }
-    const indexedRows = metaNumber(dbHandle, HISTORY_META_KEYS.indexedRows);
     const builtAtMs = Date.now();
     const sourceMtimeMs = Number(stat.mtimeNs) / 1_000_000;
-    dbHandle.transaction((rows: Array<Array<string | number | null>>) => {
-      for (const row of rows) {
-        inserted += insert.run(...row).changes;
-      }
-      setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, nextOffset);
-      setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, indexedRows + inserted);
+    // An unfinished line that already exceeds the ceiling is never reread: the watermark moves
+    // inside it and the flag makes the next pass skip to its LF, whatever the pass width.
+    if (oversized) nextOffset = size;
+    commitBatch(nextOffset, oversized, batchInserted => {
       setMeta(dbHandle, HISTORY_META_KEYS.sourceSize, size);
       setMeta(dbHandle, HISTORY_META_KEYS.sourceMtimeMs, sourceMtimeMs);
       setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, builtAtMs);
-      if (options.clearLastErrorOnInsert && inserted > 0) {
+      if (options.clearLastErrorOnInsert && inserted + batchInserted > 0) {
         setMeta(dbHandle, HISTORY_META_KEYS.lastError, "");
       }
-    })(pending);
-    pending = [];
+    });
     if (nextOffset < size && tailRevision(fstatSync(fd, { bigint: true })) === revision) {
       tailObservations.set(dbHandle, { path, revision, nextOffset, endOffset: options.endOffset });
     }
@@ -289,5 +356,6 @@ export function ingestSourceTail(
     // Windows file locks: an unterminated prepared statement keeps the DB
     // file busy after close (verified on Bun 1.3.14). Finalize always.
     insert.finalize();
+    insertAttempt.finalize();
   }
 }
