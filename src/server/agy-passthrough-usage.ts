@@ -75,13 +75,11 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       }
     }
     observer.observe(chunk);
+    // Identity and decoded bytes hit the same bound. The observer releases its buffer on overflow.
+    if (!sse && (remainingJsonBytes -= chunk.byteLength) < 0) abandon();
   };
   decoder?.on("data", (part: Buffer) => {
-    try {
-      accept(part);
-      // Past the observer's JSON limit no usage can be read, so the rest is not inflated.
-      if (!sse && (remainingJsonBytes -= part.byteLength) < 0) abandon();
-    } catch { abandon(); }
+    try { accept(part); } catch { abandon(); }
   });
   decoder?.once("end", () => drained?.resolve());
   decoder?.once("error", abandon);

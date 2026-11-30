@@ -202,15 +202,19 @@ describe("agy generation usage", () => {
     expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
   });
 
-  test("gives up usage for compressed JSON past the reader's limit and for a body that is neither SSE nor JSON", async () => {
-    // 600 KiB of decoded JSON, over the 512 KiB the reader may hold, with the usage at the very end.
-    const large = JSON.stringify([{ response: { candidates: [{ text: "x".repeat(600 * 1024) }] } }, { response: { usageMetadata: metadata } }]);
-    const compressed = gzipSync(Buffer.from(large));
-    reply = () => new Response(compressed, { headers: { "content-type": "application/json", "content-encoding": "gzip" } });
+  test.each(["identity", "gzip"])("reports the JSON observation limit for %s without changing the reply", async encoding => {
+    const json = Buffer.from(JSON.stringify([{ response: { candidates: [{ text: "x".repeat(600 * 1024) }] } }, { response: { usageMetadata: metadata } }]));
+    const body = encoding === "gzip" ? gzipSync(json) : json;
+    reply = () => new Response(body, { headers: { "content-type": "application/json", "content-encoding": encoding } });
     const oversized = await send("generateContent");
-    expect(oversized.bytes).toEqual(compressed);
+    expect(oversized.status).toBe(200);
+    expect(oversized.headers["content-encoding"]).toBe(encoding);
+    expect(oversized.bytes).toEqual(body);
     expect(oversized.row.usage).toBeUndefined();
+    expect(oversized.line).toContain("agy_usage_observation=observation_incomplete");
+  });
 
+  test("does not observe a response that is neither SSE nor JSON", async () => {
     const text = event(metadata);
     reply = () => new Response(text, { headers: { "content-type": "text/plain" } });
     const plain = await send();
