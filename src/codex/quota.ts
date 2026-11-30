@@ -6,6 +6,7 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, r
 import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
 import { withConfigDirHardeningSettled } from "../config/paths";
+import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import { captureConfigGeneration, type GenerationContext } from "../lib/state-store-sweeper";
 import { isThirtyDayOnlyCodexPlan } from "./plan";
 import { stampCodexQuotaUsageObservation } from "./quota-observation-freshness";
@@ -47,6 +48,7 @@ let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistStartedAt: number | null = null;
 /** The latest admitted snapshot write; settles even when admission times out. */
 let persistWrite: Promise<void> = Promise.resolve();
+let queuedPersist: (() => Promise<void>) | undefined;
 /** Bumped by a full clear so a fired callback still waiting for ACL admission writes nothing. */
 let persistGeneration = 0;
 /** Test seam: wait for a fired persistence callback's admitted write. */
@@ -937,7 +939,8 @@ function schedulePersistAccountQuotas(): void {
     // taken inside the callback, and a timed-out admission skips this best-effort write.
     const dir = getConfigDir();
     const generation = persistGeneration;
-    persistWrite = withConfigDirHardeningSettled(dir, () => {
+    const alreadyQueued = queuedPersist !== undefined;
+    queuedPersist = () => withConfigDirHardeningSettled(dir, () => {
       if (generation !== persistGeneration) return;
       const quotas: Record<string, StoredAccountQuota> = {};
       for (const [accountId, quota] of accountQuota.entries()) {
@@ -949,10 +952,20 @@ function schedulePersistAccountQuotas(): void {
         ...(mainPolicyQuota ? { mainPolicyQuota } : {}),
         history: quotaHistory.serialize(),
       };
-      atomicWriteFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(body)}\n`);
-    }).catch(() => {
-      // Best-effort persistence only.
-    });
+      const path = join(dir, QUOTA_CACHE_FILENAME);
+      const content = `${JSON.stringify(body)}\n`;
+      // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
+      if (windowsHardeningApplies()) return atomicWriteFile(path, content);
+      return atomicWriteFileAsync(path, content, undefined, undefined, {
+        atomicSyncRename: true,
+        renameHooks: { validateBeforeRename: () => { if (generation !== persistGeneration) throw new Error("Quota persistence cancelled"); } },
+      });
+    }).then(() => undefined);
+    if (!alreadyQueued) persistWrite = persistWrite.then(() => {
+      const write = queuedPersist;
+      queuedPersist = undefined;
+      return write?.();
+    }).catch(() => { /* Best-effort persistence only. */ });
   }, delay);
 }
 

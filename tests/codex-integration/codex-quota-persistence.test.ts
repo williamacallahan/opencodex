@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const previousHome = process.env.OPENCODEX_HOME;
@@ -45,27 +45,49 @@ afterEach(async () => {
 });
 
 describe("Codex quota snapshot persistence", () => {
-  test("a short burst keeps the 250 ms idle debounce and writes the latest quota", () => {
+  test("a later snapshot follows an in-flight write", async () => {
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    advance(250);
+    await Promise.resolve();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 20 });
+    advance(250);
+    await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(20);
+  });
+
+  test("a clear during an in-flight write never leaves a partial file", async () => {
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    advance(250);
+    await Promise.resolve();
+    clearAccountQuota();
+    await settleQuotaPersistenceForTests();
+    if (existsSync(join(home, FILE))) expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    else expect(existsSync(join(home, FILE))).toBe(false);
+  });
+
+  test("a short burst keeps the 250 ms idle debounce and writes the latest quota", async () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     advance(100);
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 20 });
     advance(249);
     expect(existsSync(join(home, FILE))).toBe(false);
     advance(1);
+    await settleQuotaPersistenceForTests();
     expect(snapshot()["pool-a"]?.weeklyPercent).toBe(20);
   });
 
-  test("sustained updates persist the latest quota at each one-second deadline", () => {
+  test("sustained updates persist the latest quota at each one-second deadline", async () => {
     for (let batch = 0; batch < 2; batch++) {
       for (let update = 1; update <= 10; update++) {
         setAccountQuotaFromParsed("pool-a", { weeklyPercent: batch * 10 + update });
         advance(100);
       }
+      await settleQuotaPersistenceForTests();
       expect(snapshot()["pool-a"]?.weeklyPercent).toBe((batch + 1) * 10);
     }
   });
 
-  test("clearing one account keeps the pending deadline and excludes its row", () => {
+  test("clearing one account keeps the pending deadline and excludes its row", async () => {
     setAccountQuotaFromParsed("removed", { weeklyPercent: 75 });
     for (let update = 1; update <= 9; update++) {
       setAccountQuotaFromParsed("kept", { weeklyPercent: update });
@@ -73,10 +95,11 @@ describe("Codex quota snapshot persistence", () => {
     }
     clearAccountQuota("removed");
     advance(100);
+    await settleQuotaPersistenceForTests();
     expect(snapshot()).toEqual({ kept: expect.objectContaining({ weeklyPercent: 9 }) });
   });
 
-  test("clearing all accounts cancels the old write and resets the deadline for a new home", () => {
+  test("clearing all accounts cancels the old write and resets the deadline for a new home", async () => {
     const oldHome = home;
     for (let update = 0; update < 9; update++) {
       setAccountQuotaFromParsed("old-account", { weeklyPercent: update });
@@ -91,19 +114,22 @@ describe("Codex quota snapshot persistence", () => {
     expect(existsSync(join(home, FILE))).toBe(false);
     expect(existsSync(join(oldHome, FILE))).toBe(false);
     advance(1);
+    await settleQuotaPersistenceForTests();
     expect(snapshot()).toEqual({ "new-account": expect.objectContaining({ weeklyPercent: 15 }) });
   });
 
-  test("a failed write remains best-effort and the next update gets a fresh debounce", () => {
+  test("a failed write remains best-effort and the next update gets a fresh debounce", async () => {
     mkdirSync(join(home, FILE));
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     expect(() => advance(250)).not.toThrow();
+    await settleQuotaPersistenceForTests();
     rmdirSync(join(home, FILE));
     advance(1_000);
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 20 });
     advance(249);
     expect(existsSync(join(home, FILE))).toBe(false);
     advance(1);
+    await settleQuotaPersistenceForTests();
     expect(snapshot()["pool-a"]?.weeklyPercent).toBe(20);
   });
 });

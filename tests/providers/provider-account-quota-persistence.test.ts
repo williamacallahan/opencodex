@@ -7,6 +7,7 @@ import {
   readPersistedAccountQuotas,
   readPersistedKiroVerdicts,
   schedulePersistAccountQuotas,
+  settleAccountQuotaPersistForTests,
 } from "../../src/providers/account-quota-disk";
 import type { ProviderQuota } from "../../src/providers/quota-types";
 import { kiroEvidenceIdentity } from "../../src/providers/kiro-account-state-disk";
@@ -81,7 +82,7 @@ describe("provider account quota persistence", () => {
     expect([...readPersistedAccountQuotas().keys()]).toEqual([agy]);
   });
 
-  test("an older Claude snapshot keeps its future weekly reset, not an undated five-hour reading", () => {
+  test("an older Claude snapshot keeps its future weekly reset, not an undated five-hour reading", async () => {
     const now = Date.now();
     const week = "anthropic\u0000weekly";
     const next = "anthropic2\u0000next";
@@ -104,17 +105,17 @@ describe("provider account quota persistence", () => {
     for (const key of [week, next]) expect(loaded.get(key)).toEqual(expected);
   });
 
-  test("a corrupt file is ignored instead of breaking startup", () => {
+  test("a corrupt file is ignored instead of breaking startup", async () => {
     writeFileSync(join(home, FILE), "{ not json");
     expect(readPersistedAccountQuotas().size).toBe(0);
   });
 
-  test("a file from a future schema version is ignored", () => {
+  test("a file from a future schema version is ignored", async () => {
     writeFileSync(join(home, FILE), JSON.stringify({ version: 2, rows: { [KEY]: quota(5) } }));
     expect(readPersistedAccountQuotas().size).toBe(0);
   });
 
-  test("a missing file is not an error", () => {
+  test("a missing file is not an error", async () => {
     expect(existsSync(join(home, FILE))).toBe(false);
     expect(readPersistedAccountQuotas().size).toBe(0);
   });
@@ -165,17 +166,38 @@ describe("provider quota snapshot deadlines", () => {
     jest.useRealTimers();
   });
 
-  test("a short burst keeps the 250 ms idle debounce", () => {
+  test("a later snapshot follows an in-flight write", async () => {
+    schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
+    advance(250);
+    await Promise.resolve();
+    schedulePersistAccountQuotas(() => [[KEY, quota(20)]]);
+    advance(250);
+    await settleAccountQuotaPersistForTests();
+    expect(readPersistedAccountQuotas().get(KEY)?.monthlyPercent).toBe(20);
+  });
+
+  test("cancelling an in-flight write preserves a complete snapshot", async () => {
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, rows: { [KEY]: quota(5) } }));
+    schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
+    advance(250);
+    await Promise.resolve();
+    cancelPendingAccountQuotaPersist();
+    await settleAccountQuotaPersistForTests();
+    expect([5, 10]).toContain(readPersistedAccountQuotas().get(KEY)?.monthlyPercent);
+  });
+
+  test("a short burst keeps the 250 ms idle debounce", async () => {
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
     advance(100);
     schedulePersistAccountQuotas(() => [[KEY, quota(20)]]);
     advance(249);
     expect(existsSync(join(home, FILE))).toBe(false);
     advance(1);
+    await settleAccountQuotaPersistForTests();
     expect(readPersistedAccountQuotas().get(KEY)?.monthlyPercent).toBe(20);
   });
 
-  test("sustained updates persist the latest row and verdict callbacks every second", () => {
+  test("sustained updates persist the latest row and verdict callbacks every second", async () => {
     const key = "kiro\u0000acct-a";
     const identity = "a".repeat(64);
     for (let batch = 0; batch < 2; batch++) {
@@ -185,12 +207,13 @@ describe("provider quota snapshot deadlines", () => {
           () => [[key, { exhausted: percent >= 20, identity, observedAt: Date.now() }]]);
         advance(100);
       }
+      await settleAccountQuotaPersistForTests();
       expect(readPersistedAccountQuotas().get(key)?.monthlyPercent).toBe((batch + 1) * 10);
       expect(readPersistedKiroVerdicts().get(key)?.exhausted).toBe(batch === 1);
     }
   });
 
-  test("cancellation resets the deadline before the next home schedules a write", () => {
+  test("cancellation resets the deadline before the next home schedules a write", async () => {
     const oldHome = home;
     for (let update = 0; update < 9; update++) {
       schedulePersistAccountQuotas(() => [[KEY, quota(update)]]);
@@ -205,22 +228,25 @@ describe("provider quota snapshot deadlines", () => {
       expect(existsSync(join(home, FILE))).toBe(false);
       expect(existsSync(join(oldHome, FILE))).toBe(false);
       advance(1);
+      await settleAccountQuotaPersistForTests();
       expect([...readPersistedAccountQuotas().keys()]).toEqual(["cursor\u0000new-account"]);
     } finally {
       removeTreeWithRetry(oldHome);
     }
   });
 
-  test("a failed write remains best-effort and the next update gets a fresh debounce", () => {
+  test("a failed write remains best-effort and the next update gets a fresh debounce", async () => {
     mkdirSync(join(home, FILE));
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
     expect(() => advance(250)).not.toThrow();
+    await settleAccountQuotaPersistForTests();
     rmdirSync(join(home, FILE));
     advance(1_000);
     schedulePersistAccountQuotas(() => [[KEY, quota(20)]]);
     advance(249);
     expect(existsSync(join(home, FILE))).toBe(false);
     advance(1);
+    await settleAccountQuotaPersistForTests();
     expect(readPersistedAccountQuotas().get(KEY)?.monthlyPercent).toBe(20);
   });
 });

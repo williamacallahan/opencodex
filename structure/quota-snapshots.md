@@ -74,8 +74,11 @@ observations cannot postpone the scheduled write beyond that deadline; event-loo
 and disk failures remain best-effort. This uses the same maximum deferral as the quota
 reset ledger in `src/quota/reset-seen-store.ts` without making producer calls write synchronously.
 
-The timer snapshots the latest accepted state and resolves the configured home when it
-runs. Completion, failure, and cancellation reset the deadline. Clearing all Codex quotas
+Each timer queues at most one write behind an in-flight write, replacing the queued request;
+the snapshot is built when that write starts. Writes are async except on Windows, where the
+synchronous writer prevents config-root ACL propagation racing publication. Atomic rename keeps
+the prior complete file if the process exits before publication. Neither writer has a shutdown flush.
+Completion, failure, and cancellation reset the deadline. Clearing all Codex quotas
 cancels its pending snapshot; clearing one account persists the remaining rows with the
 existing deadline. Provider cancellation discards the pending row and verdict callbacks.
 Atomic replacement and account identity checks stay with the existing writer and producer.
