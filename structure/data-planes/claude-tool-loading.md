@@ -30,7 +30,10 @@ original catalog on its own; policy-owned requests are excluded. Rebuilt request
 and cache diagnostics follow the projected body identity. Currently declared unused deferred
 functions stay out of that outbound initial catalog before discovery; successful discovery places
 them into developer-role `additional_tools` after the matching result. Replay preserves that
-position; no session cache or new inferred capability is created. Eager tools, tools used before discovery, and explicitly forced undiscovered tools
+position; no session cache or new inferred capability is created. Every projected request also opens
+its input with one constant empty `additional_tools` item, loaded or not: the ChatGPT backend lays a
+prompt out differently once any such item exists, so without the opening item the first load re-reads
+the whole prompt uncached and only later loads are append-only. Eager tools, tools used before discovery, and explicitly forced undiscovered tools
 remain in the initial catalog. Without an eager declared `ToolSearch`, translation is unchanged. Missing/revoked definitions, error results,
 plain-text markers and unrelated calls cannot authorize additions; ambiguous IDs/catalogs keep
 the original translation. Schemas and strictness remain unchanged. Compaction, schema changes
@@ -55,6 +58,11 @@ prefix stability, authorization boundaries, configuration salvage, and real late
 in both opt-in directions, including a fallback onto Chat that retains every original tool.
 `tests/claude-integration/claude-tool-loading-destinations.test.ts` covers excluded physical
 destinations, an ordinary gateway positive control and provider-ID selector migration.
+
+A relay that rewrites the request on seeing the item changes more than the catalog: codex-lb marks
+any request carrying `additional_tools` as Responses Lite and sets `parallel_tool_calls` to false, so
+a selected `codex-lb` route answers with one tool call per response, where the ChatGPT pool reached
+directly keeps parallel calls.
 
 A Responses destination that accepts the request but silently drops `additional_tools` must not
 be selected either: the loaded definition never reaches the model. DeepSeek's official Responses

@@ -1462,6 +1462,17 @@ original complete tool catalog even when selected. These destinations flatten or
 `additional_tools`, so they cannot preserve this chronological loading prefix. Keep this opt-in
 off for any other gateway that promotes discoveries to top-level `tools`.
 
+Every rewritten request opens its input with one constant, empty `additional_tools` item, before
+any tool has loaded. The ChatGPT backend lays a prompt out differently once any such item exists:
+without the opening item the first load re-reads the whole prompt uncached (0 of 37,800 tokens when
+measured) and only later loads are append-only; with it the first load reads 99.1% from cache. A
+selected destination must therefore accept an empty bundle as well as a filled one.
+
+A relay can change the request when it sees the item. codex-lb marks any request that carries
+`additional_tools` as Responses Lite and sets `parallel_tool_calls` to false, so a selected
+`codex-lb` route answers with one tool call per response where the same model on a direct ChatGPT
+route keeps making several. Select such a relay only when serial tool calls are acceptable.
+
 The optimization needs a string `metadata.user_id` and an eager declared `ToolSearch` function.
 Unused deferred definitions stay out of the initial catalog before discovery as well as after it;
 a successful structured ToolSearch result adds their currently declared definitions at that position.

@@ -74,7 +74,9 @@ for (const [baseUrl, append, responsesPath] of [
     const expected = shouldAppend ? ["ToolSearch"] : ["ToolSearch", "lookup"];
     expect(captured[0].tools.map((tool: any) => tool.name)).toEqual(expected);
     expect(captured[1].tools).toEqual(captured[0].tools);
-    expect(captured[0].input.some((item: any) => item.type === "additional_tools")).toBe(false);
-    expect(captured[1].input.some((item: any) => item.type === "additional_tools")).toBe(shouldAppend);
+    // A projected request opens with the constant empty bundle; only the discovered one carries a tool.
+    const bundles = (body: any) => body.input.filter((item: any) => item.type === "additional_tools").map((item: any) => item.tools.length);
+    expect(bundles(captured[0])).toEqual(shouldAppend ? [0] : []);
+    expect(bundles(captured[1])).toEqual(shouldAppend ? [0, 1] : []);
   });
 }

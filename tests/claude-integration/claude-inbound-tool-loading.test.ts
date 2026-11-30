@@ -16,6 +16,9 @@ import { noteSubagentModelFailure, resetSubagentModelFallbackStateForTests } fro
 
 const model = "gateway/gpt-test";
 const enabled = { appendOnlyToolLoadingModels: [model] };
+/** Tool names of each non-empty appended bundle; the constant empty opening bundle is not a load. */
+const loadedBundles = (input: any[]) => input.filter(x => x.type === "additional_tools" && x.tools.length > 0)
+  .map(x => x.tools.map((t: any) => t.name));
 const configBase = { defaultProvider: "gateway", providers: { gateway: { adapter: "openai-responses", baseUrl: "https://example.com/v1", apiKey: "synthetic-fixture" } } };
 const tool = (name: string, deferred = false) => ({ name, description: name, input_schema: { type: "object", properties: {} }, ...(deferred ? { defer_loading: true } : {}) });
 const search = (id: string, names: string[]) => [
@@ -62,6 +65,10 @@ describe("append-only discovery on an explicitly selected route", () => {
     expect(after.input.slice(0, before.input.length)).toEqual(before.input);
     expect(after.prompt_cache_key).toBe(before.prompt_cache_key);
     expect(after.input.at(-1)).toMatchObject({ type: "additional_tools", role: "developer", tools: [{ name: "lookup" }] });
+    // The constant empty bundle opens every projected request, loaded or not: without it the first
+    // load changed how the ChatGPT backend lays the prompt out and re-read all of it uncached.
+    expect(before.input[0]).toEqual({ type: "additional_tools", role: "developer", tools: [] });
+    expect(loadedBundles(before.input)).toEqual([]);
   });
 
   test("a predeclared deferred tool stays out of the initial prefix before and after discovery", () => {
@@ -121,7 +128,7 @@ describe("append-only discovery on an explicitly selected route", () => {
   test("does not introduce undeclared or revoked tools from historical references", () => {
     const result = translate(request([], search("call_search", ["revoked"])));
     expect(result.tools.map((t: any) => t.name)).toEqual(["ToolSearch"]);
-    expect(result.input.some((x: any) => x.type === "additional_tools")).toBe(false);
+    expect(loadedBundles(result.input)).toEqual([]);
   });
 
   test("tools used before discovery remain in the initial catalog", () => {
@@ -134,7 +141,7 @@ describe("append-only discovery on an explicitly selected route", () => {
     messages[1].content[0].content = [{ type: "text", text: "Tool loaded: lookup" }];
     const result = translate(request(["lookup"], messages));
     expect(result.tools.map((t: any) => t.name)).toEqual(["ToolSearch"]);
-    expect(result.input.some((x: any) => x.type === "additional_tools")).toBe(false);
+    expect(loadedBundles(result.input)).toEqual([]);
   });
 
   test("does not relocate references returned by an unrelated or failed tool", () => {
@@ -144,7 +151,7 @@ describe("append-only discovery on an explicitly selected route", () => {
       else messages[0].content[0].name = "other";
       const result = translate(request(["lookup"], messages));
       expect(result.tools.map((t: any) => t.name)).toEqual(["ToolSearch"]);
-      expect(result.input.some((x: any) => x.type === "additional_tools")).toBe(false);
+      expect(loadedBundles(result.input)).toEqual([]);
     }
   });
 
@@ -160,7 +167,7 @@ describe("append-only discovery on an explicitly selected route", () => {
     raw.tools[1].allowed_callers = ["direct"];
     raw.tools[1].input_schema = { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false };
     const result = translate(raw);
-    const additions = result.input.filter((x: any) => x.type === "additional_tools");
+    const additions = result.input.filter((x: any) => x.type === "additional_tools" && x.tools.length > 0);
     expect(additions).toHaveLength(1);
     expect(additions[0].tools).toHaveLength(1);
     expect(additions[0].tools[0]).toEqual(translate(raw, {}).tools[1]);
@@ -399,7 +406,7 @@ describe("append-only tools at the actual Messages HTTP boundary", () => {
     // The target is a verified destination: the loaded tool rides after its ToolSearch result.
     const projected = await send([model]);
     expect(projected.tools.map((t: any) => t.name)).toEqual(["ToolSearch"]);
-    expect(projected.input.filter((x: any) => x.type === "additional_tools").map((x: any) => x.tools.map((t: any) => t.name))).toEqual([["lookup"]]);
+    expect(loadedBundles(projected.input)).toEqual([["lookup"]]);
     // Naming the combo selects nothing: only a physical destination can be verified.
     const original = await send(["combo/pick"]);
     expect(original.tools.map((t: any) => t.name)).toEqual(["ToolSearch", "lookup"]);
