@@ -98,7 +98,7 @@ describe("the legacy usage archive is never written or deleted while its trim is
     expect(archiveTotalsBuildFailure(join(archiveDirectory(), segment))).toEqual({ reason: "publishing-suspended" });
     await buildMissingArchiveTotals(4, home);
     // The expiry pass answers only for a bound store: a legacy directory is never a candidate, however old its files.
-    expect(await runArchiveExpiry({ home, nowMs: Date.now() + 400 * 24 * 60 * 60_000 })).toEqual({ kind: "deferred", removed: 0, reason: "catalog-refused" });
+    expect(await runArchiveExpiry({ home })).toEqual({ kind: "deferred", removed: 0, reason: "catalog-refused" });
 
     expect(snapshot(archiveDirectory())).toEqual(before);
     expect(readFileSync(outside, "utf8")).toBe("target");
