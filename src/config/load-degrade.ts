@@ -58,18 +58,26 @@ import {
 } from "./schema/leaf-validators";
 import { hasWarnedInheritedFastWireConflict, markWarnedInheritedFastWireConflict } from "./warn-memo";
 
-export function hardenExistingSecret(path: string): void {
-  if (existsSync(path) && !isPassiveRead()) {
-    if (process.platform === "win32") {
-      // Preserve the ACL helper's metadata observation across reads. Windows chmod does
-      // not establish a private DACL and can invalidate that observation before every load.
-      hardenSecretPath(path, { required: false });
-    } else {
-      // chmod changes ctime even when the mode is already 0600, and the local-credentials watcher
-      // answers each attribute event with a durable generation rewrite: about three fsyncs a second
-      // on the request thread on the hub (2026-11-20). Only a wrong mode needs the write.
-      try { if ((statSync(path).mode & 0o7777) !== 0o600) chmodSync(path, 0o600); } catch { /* best-effort */ }
-    }
+/**
+ * Repair `path`'s permissions where this process may. Returns false when the repair was attempted
+ * and failed (an ACL helper that reported `ok: false`, or a chmod that threw), so a caller that
+ * caches what it reads can keep the permission check ahead of the cache.
+ */
+export function hardenExistingSecret(path: string): boolean {
+  if (!existsSync(path) || isPassiveRead()) return true;
+  if (process.platform === "win32") {
+    // Preserve the ACL helper's metadata observation across reads. Windows chmod does
+    // not establish a private DACL and can invalidate that observation before every load.
+    return hardenSecretPath(path, { required: false }).ok;
+  }
+  // chmod changes ctime even when the mode is already 0600, and the local-credentials watcher
+  // answers each attribute event with a durable generation rewrite: about three fsyncs a second
+  // on the request thread on the hub (2026-11-20). Only a wrong mode needs the write.
+  try {
+    if ((statSync(path).mode & 0o7777) !== 0o600) chmodSync(path, 0o600);
+    return true;
+  } catch {
+    return false;
   }
 }
 /** Load only: discard invalid optional pins without rewriting the file or losing providers. */

@@ -202,7 +202,7 @@ function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }):
     }
   }
   hardenConfigDir();
-  hardenExistingSecret(path);
+  const hardened = hardenExistingSecret(path);
   const readFrom = options?.forMutation ? null : recordStoreMemo.revisionOf(path);
   const normalized: CodexAccountStore = {};
   try {
@@ -226,7 +226,10 @@ function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }):
     // Shared by every reader until the file changes, so an edit must fail here rather than be served.
     for (const record of Object.values(normalized)) Object.freeze(record.credential);
     for (const record of Object.values(normalized)) Object.freeze(record);
-    recordStoreMemo.remember(path, Object.freeze(normalized), readFrom);
+    Object.freeze(normalized);
+    // A store whose permissions could not be repaired is not remembered: the next read must retry the repair.
+    if (hardened) recordStoreMemo.remember(path, normalized, readFrom);
+    else recordStoreMemo.forget();
   }
   // Outside the parse try: roster publication is advisory and must never route a loaded store into the invalid-config backup path.
   notifyCodexStoreLoaded(normalized);
