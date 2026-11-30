@@ -185,7 +185,7 @@ Pool mode needs stable public names and a store that survives concurrent refresh
   credential identity, never the alias.
 - The credential store is generation-guarded and refresh-locked (`src/codex/account-store.ts`): a
   refresh persists only if the generation it started from still holds, and a lost race raises a
-  generation-conflict error instead of overwriting the newer credential.
+  generation-conflict error instead of overwriting the newer credential. A read-only load is served from one frozen parse per file revision (`FileRevisionMemo` in `src/lib/file-identity.ts`: device, inode, size, and nanosecond mtime and ctime, trusted only once the file has been unmodified for 50 ms and still mode 0600), so a request does not re-read the store; every mutation loads its own copy from disk under the credential lock, and a persist drops the remembered parse before it writes. The native main login in `src/codex/main-account.ts` is remembered the same way and dropped by both of its writers. `tests/codex-integration/codex-account-store-revision-memo.test.ts` covers external rewrites, same-size rewrites, in-process saves, an unreadable file and a reader's edit.
   The lock is held and released by file identity rather than by path. A lock that exists but is
   not yet readable counts as held until it ages past the stale window, because its owner creates
   the file and writes its metadata as two steps, and a holder deletes the lock only while the

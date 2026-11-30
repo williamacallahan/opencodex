@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+
 /** Acquire stats with { bigint: true }; never widen a Number to form an identity. */
 export type FileIdentity = Readonly<{ dev: bigint; ino: bigint }>;
 
@@ -12,4 +14,69 @@ export function sameFileIdentity(a: FileIdentity, b: FileIdentity): boolean {
 
 export function fileIdentityKey(id: FileIdentity): string {
   return `${id.dev}:${id.ino}`;
+}
+
+/** Everything `stat` reports that moves when a file's bytes can have changed. */
+export type FileRevision = Readonly<{ dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }>;
+
+export function sameFileRevision(a: FileRevision, b: FileRevision): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+/**
+ * A second write inside the filesystem's timestamp granularity can leave a revision unchanged, so
+ * a revision is trusted only once the file has been unmodified this long.
+ */
+export const FILE_REVISION_SETTLE_MS = 50;
+
+/**
+ * One parsed file, served while its revision is the one it was parsed from.
+ *
+ * The revision is the only invalidation: no time to live. `privateFile` also requires mode 0600
+ * off Windows, so a credential file whose permissions were loosened takes the caller's uncached
+ * path, which hardens it. A value is shared by every reader until the file changes; a caller that
+ * edits what it reads must load its own copy instead.
+ */
+export class FileRevisionMemo<T> {
+  private entry: { path: string; revision: FileRevision; value: T } | null = null;
+
+  constructor(private readonly options: { privateFile: boolean }) {}
+
+  /** The current revision of `path`, for {@link remember}'s `readFrom`; null when it cannot be read. */
+  revisionOf(path: string): (FileRevision & { mode: bigint }) | null {
+    try {
+      const { dev, ino, size, mtimeNs, ctimeNs, mode } = statSync(path, { bigint: true });
+      return { dev, ino, size, mtimeNs, ctimeNs, mode };
+    } catch {
+      return null;
+    }
+  }
+
+  recall(path: string): T | undefined {
+    const entry = this.entry;
+    if (!entry || entry.path !== path) return undefined;
+    const now = this.revisionOf(path);
+    if (!now || !sameFileRevision(now, entry.revision)) {
+      this.entry = null;
+      return undefined;
+    }
+    if (this.options.privateFile && process.platform !== "win32" && (now.mode & 0o777n) !== 0o600n) return undefined;
+    if (Date.now() - statTimeMs(now.mtimeNs) < FILE_REVISION_SETTLE_MS) return undefined;
+    return entry.value;
+  }
+
+  /**
+   * Keep `value` for `path`. `readFrom` is the revision taken before the bytes were read: a file
+   * replaced between that read and now must not lend its revision to the older content.
+   */
+  remember(path: string, value: T, readFrom: FileRevision | null): void {
+    const after = this.revisionOf(path);
+    this.entry = after && readFrom && sameFileRevision(readFrom, after)
+      ? { path, revision: after, value }
+      : null;
+  }
+
+  forget(): void {
+    this.entry = null;
+  }
 }

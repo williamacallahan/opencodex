@@ -1,0 +1,169 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
+import { flushConfigDirHardeningForTests } from "../../src/config/paths";
+import { FILE_REVISION_SETTLE_MS } from "../../src/lib/file-identity";
+import {
+  getCodexAccountCredential,
+  readCodexAccountRecord,
+  saveCodexAccountCredential,
+} from "../../src/codex/account-store";
+import { readCatalog } from "../../src/codex/catalog/parsing";
+import { getMainAccountCredentialStatus } from "../../src/codex/main-account";
+import { removeTreeWithRetry } from "../helpers/remove-tree";
+
+const ICACLS_OK = { success: true, exitCode: 0, timedOut: false, stdout: "" };
+const previousHome = process.env.OPENCODEX_HOME;
+let home = "";
+let accountsPath = "";
+
+const credential = (accessToken: string) => ({
+  accessToken,
+  refreshToken: "refresh-token-a",
+  expiresAt: Date.now() + 3_600_000,
+  chatgptAccountId: "acct-memo",
+});
+
+/** Long enough that a read is served from the remembered revision, so a stale answer would show. */
+const settle = () => Bun.sleep(FILE_REVISION_SETTLE_MS + 30);
+
+beforeEach(() => {
+  setIcaclsRunnerForTests(() => ICACLS_OK);
+  setAsyncIcaclsRunnerForTests(async () => ICACLS_OK);
+  home = mkdtempSync(join(tmpdir(), "ocx-codex-accounts-memo-"));
+  accountsPath = join(home, "codex-accounts.json");
+  process.env.OPENCODEX_HOME = home;
+});
+
+afterEach(async () => {
+  await flushConfigDirHardeningForTests();
+  setIcaclsRunnerForTests(null);
+  setAsyncIcaclsRunnerForTests(null);
+  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = previousHome;
+  removeTreeWithRetry(home);
+});
+
+describe("Codex account store reads follow the file's revision", () => {
+  test("a rewrite by another process is read on the next load", async () => {
+    saveCodexAccountCredential("pool-a", credential("access-one"));
+    await settle();
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-one");
+
+    const rewritten = readFileSync(accountsPath, "utf-8").replace("access-one", "access-two-longer");
+    writeFileSync(accountsPath, rewritten, { mode: 0o600 });
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-two-longer");
+  });
+
+  test("a same-size rewrite right after a load is not served stale", async () => {
+    saveCodexAccountCredential("pool-a", credential("access-1"));
+    await settle();
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-1");
+
+    writeFileSync(accountsPath, readFileSync(accountsPath, "utf-8").replace("access-1", "access-2"), { mode: 0o600 });
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-2");
+    writeFileSync(accountsPath, readFileSync(accountsPath, "utf-8").replace("access-2", "access-3"), { mode: 0o600 });
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-3");
+  });
+
+  test("a save in this process is read back at once", async () => {
+    saveCodexAccountCredential("pool-a", credential("access-one"));
+    await settle();
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-one");
+
+    saveCodexAccountCredential("pool-a", credential("access-two"));
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-two");
+    expect(readCodexAccountRecord("pool-a")?.generation).toBe(2);
+  });
+
+  test("a file that turns unreadable is not answered from the earlier load", async () => {
+    saveCodexAccountCredential("pool-a", credential("access-one"));
+    await settle();
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-one");
+
+    writeFileSync(accountsPath, "{ not json", { mode: 0o600 });
+    expect(getCodexAccountCredential("pool-a")).toBeNull();
+  });
+
+  test("editing a record a reader was handed does not change what the next reader gets", async () => {
+    saveCodexAccountCredential("pool-a", credential("access-one"));
+    await settle();
+    const handed = readCodexAccountRecord("pool-a")!;
+    try {
+      (handed as { generation: number }).generation = 99;
+      (handed.credential as { accessToken: string }).accessToken = "edited";
+    } catch {
+      // A shared record refuses the edit; either way the next reader must see the stored values.
+    }
+    await settle();
+    expect(readCodexAccountRecord("pool-a")?.generation).toBe(1);
+    expect(getCodexAccountCredential("pool-a")?.accessToken).toBe("access-one");
+  });
+});
+
+describe("shared catalog reads follow the file's revision", () => {
+  const catalogBody = (slug: string) => JSON.stringify({ models: [{ slug, context_window: 1000 }] });
+
+  test("a shared read sees a rewrite, refuses edits, and leaves an unshared read free to edit its own copy", async () => {
+    const path = join(home, "catalog.json");
+    writeFileSync(path, catalogBody("model-a"));
+    await settle();
+    const shared = readCatalog(path, { shared: true })!;
+    expect(shared.models?.[0]?.slug).toBe("model-a");
+    expect(() => { (shared.models![0] as { slug: string }).slug = "edited"; }).toThrow(TypeError);
+
+    const own = readCatalog(path)!;
+    (own.models![0] as { slug: string }).slug = "mine";
+    own.models!.push({ slug: "added" });
+    await settle();
+    expect(readCatalog(path, { shared: true })?.models?.map(entry => entry.slug)).toEqual(["model-a"]);
+
+    writeFileSync(path, catalogBody("model-b-longer"));
+    expect(readCatalog(path, { shared: true })?.models?.[0]?.slug).toBe("model-b-longer");
+  });
+
+  test("a catalog that turns unreadable or disappears is not answered from the earlier parse", async () => {
+    const path = join(home, "catalog.json");
+    writeFileSync(path, catalogBody("model-a"));
+    await settle();
+    expect(readCatalog(path, { shared: true })?.models?.[0]?.slug).toBe("model-a");
+
+    writeFileSync(path, "{ not json");
+    expect(readCatalog(path, { shared: true })).toBeNull();
+    unlinkSync(path);
+    expect(readCatalog(path, { shared: true })).toBeNull();
+  });
+});
+
+describe("the native main login is read from the file's revision", () => {
+  const previousCodexHome = process.env.CODEX_HOME;
+  const authBody = (refreshToken: string | null) => JSON.stringify({
+    tokens: { access_token: "not-a-jwt", ...(refreshToken ? { refresh_token: refreshToken } : {}), account_id: "acct-main" },
+  });
+
+  afterEach(() => {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
+  });
+
+  test("a rewritten or removed auth.json changes the reported credential status at once", async () => {
+    process.env.CODEX_HOME = home;
+    const authPath = join(home, "auth.json");
+    writeFileSync(authPath, authBody("refresh-one"), { mode: 0o600 });
+    await settle();
+    expect(getMainAccountCredentialStatus().hasRefreshGrant).toBe(true);
+    await settle();
+    expect(getMainAccountCredentialStatus().hasRefreshGrant).toBe(true);
+
+    writeFileSync(authPath, authBody(null), { mode: 0o600 });
+    expect(getMainAccountCredentialStatus().hasRefreshGrant).toBe(false);
+
+    writeFileSync(authPath, authBody("refresh-two"), { mode: 0o600 });
+    await settle();
+    expect(getMainAccountCredentialStatus().hasRefreshGrant).toBe(true);
+    unlinkSync(authPath);
+    expect(getMainAccountCredentialStatus().hasRefreshGrant).toBe(false);
+  });
+});

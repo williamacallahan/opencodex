@@ -38,6 +38,7 @@ import {
 import type { NormalizedComboConfig } from "../../combos/types";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { redactSecretString } from "../../lib/redact";
+import { FileRevisionMemo } from "../../lib/file-identity";
 import upstreamModelsSnapshot from "../data/upstream-models.json";
 
 
@@ -294,10 +295,43 @@ export function parseCatalogJson(raw: string): RawCatalog | null {
   } catch { return null; }
 }
 
-export function readCatalog(path: string): RawCatalog | null {
+function freezeJson<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeJson(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** Catalog and models-cache paths in use; a test process that walks many homes starts over at the cap. */
+const SHARED_CATALOG_PATHS_MAX = 8;
+const sharedCatalogs = new Map<string, FileRevisionMemo<RawCatalog>>();
+
+/**
+ * Parse the catalog at `path`. Every call returns its own copy, which the sync and restore paths
+ * edit before writing. `shared` is for a reader that only reads: it gets one frozen parse per file
+ * revision, shared with every other such reader, so a request does not re-read and re-parse a file
+ * that changes about hourly.
+ */
+export function readCatalog(path: string, options?: { shared?: boolean }): RawCatalog | null {
   try {
-    if (!existsSync(path)) return null;
-    return parseCatalogJson(readFileSync(path, "utf-8"));
+    if (!options?.shared) {
+      if (!existsSync(path)) return null;
+      return parseCatalogJson(readFileSync(path, "utf-8"));
+    }
+    let memo = sharedCatalogs.get(path);
+    if (!memo) {
+      if (sharedCatalogs.size >= SHARED_CATALOG_PATHS_MAX) sharedCatalogs.clear();
+      sharedCatalogs.set(path, memo = new FileRevisionMemo<RawCatalog>({ privateFile: false }));
+    }
+    const remembered = memo.recall(path);
+    if (remembered) return remembered;
+    const readFrom = memo.revisionOf(path);
+    if (!readFrom) return null;
+    const catalog = parseCatalogJson(readFileSync(path, "utf-8"));
+    if (!catalog) return null;
+    memo.remember(path, freezeJson(catalog), readFrom);
+    return catalog;
   } catch { return null; }
 }
 
@@ -847,7 +881,7 @@ export function normalizeRoutedCatalogEntry(
 /** Resolve reasoning-summary support from the active Codex catalog for wire sanitization. */
 export function catalogModelSupportsReasoningSummaries(modelId: string): boolean | undefined {
   if (typeof modelId !== "string" || modelId.length === 0) return undefined;
-  const catalog = readCatalog(readCodexCatalogPath()) ?? readCatalog(activeCodexModelsCachePath());
+  const catalog = readCatalog(readCodexCatalogPath(), { shared: true }) ?? readCatalog(activeCodexModelsCachePath(), { shared: true });
   const models = catalog?.models ?? [];
   const exact = models.find(entry => entry.slug === modelId || entry.id === modelId);
   if (typeof exact?.supports_reasoning_summaries === "boolean") {

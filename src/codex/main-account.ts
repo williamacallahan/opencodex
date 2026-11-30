@@ -4,7 +4,7 @@ import { classifyChatgptRefreshFailure, noteChatgptRefreshFailure } from "./chat
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { createHash } from "node:crypto";
 import { lstatSync, statSync } from "node:fs";
-import { sameFileIdentity, type FileIdentity } from "../lib/file-identity";
+import { FileRevisionMemo, sameFileIdentity, type FileIdentity } from "../lib/file-identity";
 import { dirname, join, resolve } from "node:path";
 import { readCodexTokens } from "./auth-collision";
 import {
@@ -228,15 +228,23 @@ function statIdentity(path: string): FileIdentity | null {
   }
 }
 
+/** The parsed login, shared by every reader until auth.json's revision moves; readers only spread it. */
+const mainAuthJsonMemo = new FileRevisionMemo<MainAuthJsonCredential>({ privateFile: false });
+
 function readMainAuthJsonCredential(): MainAuthJsonCredential | null {
   let path: string;
   let raw: string;
+  let readFrom: ReturnType<typeof mainAuthJsonMemo.revisionOf>;
   try {
     // Inside the try: a dangling auth.json symlink makes the resolve itself throw, and that is
     // an unreadable credential like any other, not an unhandled error for the caller's route.
     path = resolveWriteTarget(join(resolveCodexHomeDir(), "auth.json"));
+    const remembered = mainAuthJsonMemo.recall(path);
+    if (remembered) return remembered;
+    readFrom = mainAuthJsonMemo.revisionOf(path);
     raw = readNativeMainAuthBytes(path, "plain").toString("utf8");
   } catch {
+    mainAuthJsonMemo.forget();
     return null;
   }
   try {
@@ -253,7 +261,7 @@ function readMainAuthJsonCredential(): MainAuthJsonCredential | null {
     const chatgptAccountId = extractAccountId(idToken, accessToken)
       ?? nonEmptyString(tokens.account_id)
       ?? "";
-    return {
+    const credential: MainAuthJsonCredential = {
       path,
       rawSha256: sha256(raw),
       identity: statIdentity(path),
@@ -263,6 +271,8 @@ function readMainAuthJsonCredential(): MainAuthJsonCredential | null {
       ...(refreshToken ? { refreshToken } : {}),
       chatgptAccountId,
     };
+    mainAuthJsonMemo.remember(path, credential, readFrom);
+    return credential;
   } catch {
     return null;
   }
@@ -343,6 +353,7 @@ function assertMainAuthJsonIdentityUnchanged(expected: MainAuthJsonCredential): 
 }
 
 function publishMainAuthJson(expected: MainAuthJsonCredential, content: string): void {
+  mainAuthJsonMemo.forget();
   writeNativeMainAuthFile(expected.path, content, {
     beforeRename: () => {
       assertMainAuthJsonSnapshotUnchanged(expected);
@@ -496,6 +507,7 @@ function createNativeMainAuthJson(path: string, tokens: NativeMainReauthTokens):
     },
     last_refresh: new Date().toISOString(),
   }, null, 2) + "\n";
+  mainAuthJsonMemo.forget();
   try {
     atomicWriteFileNoFollow(path, content, undefined, {}, { exclusive: true });
   } catch (error) {

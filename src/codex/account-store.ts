@@ -17,6 +17,7 @@ import {
   withConfigMutationLockSync,
 } from "../config";
 import { notifyCodexStoreLoaded } from "../lib/decision-quota-sink";
+import { FileRevisionMemo } from "../lib/file-identity";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
 import type { CodexAccount, CodexAccountCredentialRecord, CodexAccountCredentials } from "../types";
 import { advanceCodexCredentialMutationEpoch } from "./credential-mutation-epoch";
@@ -174,19 +175,35 @@ export function peekCodexAccountGenerationLive(id: string, generation: number): 
   return !!record?.credential && record.deletedAt == null && record.generation === generation;
 }
 
-/** Read the Codex account record store from disk with hardened permissions, and hand it to the opt-in decision-quota slot (a no-op unless JEV quota signals are active). */
-function loadCodexAccountRecordStore(): CodexAccountStore {
-  const result = loadCodexAccountRecordStoreResult();
+/**
+ * Read the Codex account record store with hardened permissions, and hand it to the opt-in decision-quota slot (a no-op unless JEV quota signals are active).
+ *
+ * A read-only caller gets the store parsed from the file's current revision, shared with every other
+ * reader, so it must not edit what it receives. A caller that edits and persists passes `forMutation`
+ * and gets its own copy read from disk: a shared copy edited before a failed write would be served.
+ */
+function loadCodexAccountRecordStore(options?: { forMutation?: boolean }): CodexAccountStore {
+  const result = loadCodexAccountRecordStoreResult(options);
   return result.status === "ok" ? result.records : {};
 }
 
 type CodexAccountRecordStoreResult = { status: "ok"; records: CodexAccountStore } | { status: "failed" };
 
+const recordStoreMemo = new FileRevisionMemo<CodexAccountStore>({ privateFile: true });
+
 /** Retain read/parse failure separately for consumers that must preserve existing evidence. */
-function loadCodexAccountRecordStoreResult(): CodexAccountRecordStoreResult {
+function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }): CodexAccountRecordStoreResult {
   const path = codexAccountsPath();
+  if (!options?.forMutation) {
+    const remembered = recordStoreMemo.recall(path);
+    if (remembered) {
+      notifyCodexStoreLoaded(remembered);
+      return { status: "ok", records: remembered };
+    }
+  }
   hardenConfigDir();
   hardenExistingSecret(path);
+  const readFrom = options?.forMutation ? null : recordStoreMemo.revisionOf(path);
   const normalized: CodexAccountStore = {};
   try {
     const raw = JSON.parse(readFileSync(path, "utf-8")) as RawCodexAccountStore;
@@ -196,6 +213,7 @@ function loadCodexAccountRecordStoreResult(): CodexAccountRecordStoreResult {
       if (record) normalized[id] = record;
     }
   } catch (error) {
+    recordStoreMemo.forget();
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       notifyCodexStoreLoaded({});
       return { status: "ok", records: {} };
@@ -203,6 +221,12 @@ function loadCodexAccountRecordStoreResult(): CodexAccountRecordStoreResult {
     backupInvalidConfig(path);
     notifyCodexStoreLoaded({});
     return { status: "failed" };
+  }
+  if (!options?.forMutation) {
+    // Shared by every reader until the file changes, so an edit must fail here rather than be served.
+    for (const record of Object.values(normalized)) Object.freeze(record.credential);
+    for (const record of Object.values(normalized)) Object.freeze(record);
+    recordStoreMemo.remember(path, Object.freeze(normalized), readFrom);
   }
   // Outside the parse try: roster publication is advisory and must never route a loaded store into the invalid-config backup path.
   notifyCodexStoreLoaded(normalized);
@@ -214,6 +238,7 @@ function persist(store: CodexAccountStore): void {
   const dir = getConfigDir();
   assertNotRealHomeUnderTest(dir);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  recordStoreMemo.forget();
   publishCredentialSync(() => atomicWriteFile(codexAccountsPath(), JSON.stringify(store, null, 2) + "\n"));
   notifyCodexStoreLoaded(store);
 }
@@ -271,7 +296,7 @@ export function saveCodexAccountCredential(
   options: { validationPending?: boolean } = {},
 ): number {
   return withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore();
+    const store = loadCodexAccountRecordStore({ forMutation: true });
     const current = store[id];
     const refreshGrantFingerprint = current?.credential?.refreshToken === cred.refreshToken
       ? current.refreshGrantFingerprint ?? refreshGrantFingerprintForToken(cred.refreshToken)
@@ -298,7 +323,7 @@ export function saveCodexAccountCredential(
 
 export function markCodexAccountValidated(id: string, atMs: number = Date.now(), generation?: number): void {
   withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore();
+    const store = loadCodexAccountRecordStore({ forMutation: true });
     const current = store[id];
     if (!current || current.deletedAt != null || !current.credential) return;
     if (current.codexValidationPending && generation === undefined) return;
@@ -343,7 +368,7 @@ export function markCodexAccountValidationFailed(
   options: MarkCodexAccountValidationFailedOptions = {},
 ): boolean {
   return withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore();
+    const store = loadCodexAccountRecordStore({ forMutation: true });
     const current = store[id];
     if (!current || current.deletedAt != null || !current.credential) return false;
     // Deferred validation is settled only by a caller that names the generation it observed.
@@ -379,7 +404,7 @@ export function isCodexValidationAuthRefused(record: CodexAccountCredentialRecor
  */
 export function markCodexAccountValidationAttemptFailed(id: string, atMs: number, expectedGeneration: number): void {
   withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore();
+    const store = loadCodexAccountRecordStore({ forMutation: true });
     const current = store[id];
     if (!current?.codexValidationPending || current.deletedAt != null || current.generation !== expectedGeneration) return;
     store[id] = { ...current, lastCodexValidationAttemptFailedAt: atMs };
@@ -443,7 +468,7 @@ export function capturePoolQuotaWriter(accountId: string, dispatched: Dispatched
       return { accountId, credentialGeneration: dispatched.generation, historyIdentity: current.quotaHistoryIdentity };
     }
     return withCredentialMutationLockSync(() => {
-      const store = loadCodexAccountRecordStore();
+      const store = loadCodexAccountRecordStore({ forMutation: true });
       const locked = store[accountId];
       if (!matchesDispatchedPoolCredential(locked, dispatched)) return undefined;
       if (!validQuotaHistoryIdentity(locked.quotaHistoryIdentity)) {
@@ -529,7 +554,7 @@ export function saveCodexAccountCredentialIfGeneration(
   cred: CodexAccountCredentials,
 ): boolean {
   return withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore();
+    const store = loadCodexAccountRecordStore({ forMutation: true });
     const current = store[id];
     if (!current || current.generation !== generation || current.deletedAt != null || !current.credential) {
       return false;
@@ -588,7 +613,7 @@ export function commitRefreshedCodexCredentialWithAliases(
   cred: CodexAccountCredentials,
 ): { committed: boolean; propagatedAliases: { id: string; generation: number }[] } {
   return withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore();
+    const store = loadCodexAccountRecordStore({ forMutation: true });
     const current = store[id];
     if (!current || current.generation !== generation || current.deletedAt != null || !current.credential || current.credential.sourceAuthPath) {
       return { committed: false, propagatedAliases: [] };
@@ -648,7 +673,7 @@ export function commitRefreshedCodexCredentialWithAliases(
 
 export function tombstoneCodexAccount(id: string): number {
   return withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore();
+    const store = loadCodexAccountRecordStore({ forMutation: true });
     const current = store[id];
     const generation = (current?.generation ?? 0) + 1;
     store[id] = { generation, deletedAt: Date.now() };
@@ -1199,7 +1224,7 @@ function resolveOrcaSourceToken(id: string, forced?: ForcedRefreshFence): CodexR
   }
 
   return withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore();
+    const store = loadCodexAccountRecordStore({ forMutation: true });
     const record = store[id];
     const prior = record?.credential;
     if (!record || record.deletedAt != null || !prior?.sourceAuthPath || !prior.sourceSubject) {

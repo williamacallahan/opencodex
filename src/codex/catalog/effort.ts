@@ -104,7 +104,7 @@ export interface CatalogModelLadder {
 export function catalogModelLadders(slugs: readonly string[]): Map<string, CatalogModelLadder> {
   const out = new Map<string, CatalogModelLadder>();
   if (slugs.length === 0) return out;
-  const catalog = readCatalog(readCodexCatalogPath());
+  const catalog = readCatalog(readCodexCatalogPath(), { shared: true });
   if (!catalog) return out;
   for (const entry of catalog.models ?? []) {
     if (typeof entry.slug !== "string") continue;

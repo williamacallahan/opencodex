@@ -29,7 +29,7 @@ export function buildCodexModelList({
   const catalogPath = readCodexCatalogPath();
   const nativeSource = {
     baseline: readNativeBaseline(catalogPath),
-    retainedBySlug: retainedNativeSourcePriorities(readCatalog(catalogPath)?.models ?? []),
+    retainedBySlug: retainedNativeSourcePriorities(readCatalog(catalogPath, { shared: true })?.models ?? []),
   };
   const maMode = config.multiAgentMode === "v1" || config.multiAgentMode === "v2" ? config.multiAgentMode : "default";
   // Account rows include hidden supported ids so newly re-enabled natives reappear before sync.

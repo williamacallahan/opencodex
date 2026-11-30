@@ -186,13 +186,13 @@ export function buildToolBridgeMaps(parsed: OcxParsedRequest, budget?: Translato
   for (const t of authorizedTools) {
     // Upstream output is untrusted: only restore calls for tools the caller authorized.
     const wireName = namespacedToolName(t.namespace, t.name);
-    budget?.chargeRetained(new TextEncoder().encode(wireName).byteLength, { kind: "retained_collectors" });
+    budget?.chargeRetained(Buffer.byteLength(wireName, "utf8"), { kind: "retained_collectors" });
     declaredToolNames.add(wireName);
     // Retained by reference (the schema is already resident in parsed.context.tools),
     // so this adds a map entry rather than a copy of every tool's parameters.
     if (t.parameters && typeof t.parameters === "object") toolParameterSchemas.set(wireName, t.parameters);
     if (t.namespace) {
-      budget?.chargeRetained(new TextEncoder().encode(JSON.stringify([wireName, t.namespace, t.name])).byteLength, { kind: "retained_collectors" });
+      budget?.chargeRetained(Buffer.byteLength(JSON.stringify([wireName, t.namespace, t.name]), "utf8"), { kind: "retained_collectors" });
       toolNsMap.set(wireName, { namespace: t.namespace, name: t.name, ...(t.freeform ? { freeform: true } : {}) });
       // Dotted echo alias (`ns.name`, #3402): same tool identity as the flattened wire name,
       // so a provider that echoes the dotted spelling still restores against this entry.
@@ -200,9 +200,9 @@ export function buildToolBridgeMaps(parsed: OcxParsedRequest, budget?: Translato
       // Ambiguous aliases were resolved to null above; skipping them falls back to the
       // unambiguous `ns__name` form, which every provider can still echo.
       if (dottedAliasOwners.get(dottedName) !== null && dottedName !== wireName) {
-        budget?.chargeRetained(new TextEncoder().encode(dottedName).byteLength, { kind: "retained_collectors" });
+        budget?.chargeRetained(Buffer.byteLength(dottedName, "utf8"), { kind: "retained_collectors" });
         declaredToolNames.add(dottedName);
-        budget?.chargeRetained(new TextEncoder().encode(JSON.stringify([dottedName, t.namespace, t.name])).byteLength, { kind: "retained_collectors" });
+        budget?.chargeRetained(Buffer.byteLength(JSON.stringify([dottedName, t.namespace, t.name]), "utf8"), { kind: "retained_collectors" });
         toolNsMap.set(dottedName, { namespace: t.namespace, name: t.name, ...(t.freeform ? { freeform: true } : {}) });
         if (t.parameters && typeof t.parameters === "object") toolParameterSchemas.set(dottedName, t.parameters);
       }
@@ -224,18 +224,18 @@ export function buildToolBridgeMaps(parsed: OcxParsedRequest, budget?: Translato
         bareAliasOwners.get(t.name) === JSON.stringify([t.namespace, t.name])
         && !NAMESPACED_BARE_ALIAS_EXCLUDED_NAMES.has(t.name)
       ) {
-        budget?.chargeRetained(new TextEncoder().encode(t.name).byteLength, { kind: "retained_collectors" });
+        budget?.chargeRetained(Buffer.byteLength(t.name, "utf8"), { kind: "retained_collectors" });
         declaredToolNames.add(t.name);
-        budget?.chargeRetained(new TextEncoder().encode(JSON.stringify([t.name, t.namespace, t.name])).byteLength, { kind: "retained_collectors" });
+        budget?.chargeRetained(Buffer.byteLength(JSON.stringify([t.name, t.namespace, t.name]), "utf8"), { kind: "retained_collectors" });
         toolNsMap.set(t.name, { namespace: t.namespace, name: t.name, ...(t.freeform ? { freeform: true } : {}) });
         if (t.parameters && typeof t.parameters === "object") toolParameterSchemas.set(t.name, t.parameters);
       }
     }
     if (t.freeform) {
-      budget?.chargeRetained(new TextEncoder().encode(t.name).byteLength, { kind: "retained_collectors" });
+      budget?.chargeRetained(Buffer.byteLength(t.name, "utf8"), { kind: "retained_collectors" });
       freeformToolNames.add(t.name);
       if (!t.namespace || t.namespace === "functions") {
-        budget?.chargeRetained(new TextEncoder().encode(t.name).byteLength, { kind: "retained_collectors" });
+        budget?.chargeRetained(Buffer.byteLength(t.name, "utf8"), { kind: "retained_collectors" });
         bareCustomToolNames.add(t.name);
       }
     } else if (
@@ -245,11 +245,11 @@ export function buildToolBridgeMaps(parsed: OcxParsedRequest, budget?: Translato
       && !t.videoGeneration
       && (!t.namespace || t.namespace === "functions")
     ) {
-      budget?.chargeRetained(new TextEncoder().encode(t.name).byteLength, { kind: "retained_collectors" });
+      budget?.chargeRetained(Buffer.byteLength(t.name, "utf8"), { kind: "retained_collectors" });
       bareFunctionToolNames.add(t.name);
     }
     if (t.toolSearch) {
-      budget?.chargeRetained(new TextEncoder().encode(t.name).byteLength, { kind: "retained_collectors" });
+      budget?.chargeRetained(Buffer.byteLength(t.name, "utf8"), { kind: "retained_collectors" });
       toolSearchToolNames.add(t.name);
     }
   }
@@ -284,10 +284,10 @@ export function buildToolBridgeMaps(parsed: OcxParsedRequest, budget?: Translato
     if (!t.namespace || !bareChoiceNames.has(t.name) || bareNameCounts.get(t.name) !== 1 || declaredToolNames.has(t.name)) continue;
     // Restore the identity; declare the name only when it is not a helper spelling.
     if (!NAMESPACED_BARE_ALIAS_EXCLUDED_NAMES.has(t.name)) {
-      budget?.chargeRetained(new TextEncoder().encode(t.name).byteLength, { kind: "retained_collectors" });
+      budget?.chargeRetained(Buffer.byteLength(t.name, "utf8"), { kind: "retained_collectors" });
       declaredToolNames.add(t.name);
     }
-    budget?.chargeRetained(new TextEncoder().encode(JSON.stringify([t.name, t.namespace, t.name])).byteLength, { kind: "retained_collectors" });
+    budget?.chargeRetained(Buffer.byteLength(JSON.stringify([t.name, t.namespace, t.name]), "utf8"), { kind: "retained_collectors" });
     toolNsMap.set(t.name, { namespace: t.namespace, name: t.name, ...(t.freeform ? { freeform: true } : {}) });
     if (t.parameters && typeof t.parameters === "object") {
       toolParameterSchemas.set(t.name, t.parameters);
@@ -382,6 +382,7 @@ export interface MultiAgentGuidanceOptions {
 
 
 export interface MultiAgentGuidanceDeps {
+  config?: OcxConfig;
   resolveEffectiveSubagentRoster?: (
     configuredModels: readonly string[],
     surface: SpawnAgentSurface,
@@ -424,14 +425,14 @@ export async function resolveEffectiveSubagentRoster(
  * believed. It does not rewrite the file — the row on disk stays whatever the last sync wrote,
  * and `ocx sync` remains what refreshes it.
  */
-async function freshSubagentCatalogEntries(): Promise<RawEntry[]> {
+async function freshSubagentCatalogEntries(config?: OcxConfig): Promise<RawEntry[]> {
   const { readCatalog, readCodexCatalogPath, nativeContextLimits } = await import("../../codex/catalog");
   const { applyNativeOpenAiContextOverride } = await import("../../codex/catalog/parsing");
-  const entries = readCatalog(readCodexCatalogPath())?.models ?? [];
+  const entries = readCatalog(readCodexCatalogPath(), { shared: true })?.models ?? [];
   if (entries.length === 0) return [];
   let limits: ReturnType<typeof nativeContextLimits>;
   try {
-    limits = nativeContextLimits(loadConfig());
+    limits = nativeContextLimits(config ?? loadConfig());
   } catch {
     // An unreadable config must not cost the caller its roster; serve the file as written.
     return entries;
@@ -444,11 +445,11 @@ async function freshSubagentCatalogEntries(): Promise<RawEntry[]> {
 }
 
 /** Reuse one parsed catalog snapshot across every roster projection for this request. */
-async function createRequestScopedSubagentRosterResolver(): Promise<NonNullable<
+async function createRequestScopedSubagentRosterResolver(config?: OcxConfig): Promise<NonNullable<
   MultiAgentGuidanceDeps["resolveEffectiveSubagentRoster"]
 >> {
   const { effectiveSubagentRoster } = await import("../../codex/catalog");
-  const catalogEntries = await freshSubagentCatalogEntries();
+  const catalogEntries = await freshSubagentCatalogEntries(config);
   return (configuredModels, surface) =>
     effectiveSubagentRoster(configuredModels, surface, catalogEntries);
 }
@@ -508,7 +509,7 @@ export async function multiAgentGuidanceText(
       ...(injectionModel ? [injectionModel] : []),
     ];
     const resolveRoster = deps.resolveEffectiveSubagentRoster
-      ?? await createRequestScopedSubagentRosterResolver();
+      ?? await createRequestScopedSubagentRosterResolver(deps.config);
     const effective = await resolveRoster(configuredForGuidance, "v2");
     // Resolve the roster and preferred roles independently so a bare native can project onto its
     // generated account rows without making an unrelated provider/gpt-* row look equivalent.
