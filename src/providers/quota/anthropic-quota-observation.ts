@@ -19,14 +19,15 @@ import { recordAnthropicAccountQuotaObservation } from "./account-cache";
 /**
  * `recorded`: the reading replaced the stored one. `stale`: the stored reading is as new or newer.
  * `unknown_account`: no single account holds that email. `invalid`: the entry is malformed, dated
- * in the future, or names a window that had already reset when it was read.
+ * in the future, or names a reset outside the window that follows the reading.
  */
 export type AnthropicQuotaObservationStatus = "recorded" | "stale" | "unknown_account" | "invalid";
 
+const HOUR_MS = 3_600_000;
 const SHARED_WINDOWS = [
-  { window: "five-hour", percent: "fiveHourPercent", resetAt: "fiveHourResetAt" },
-  { window: "weekly", percent: "weeklyPercent", resetAt: "weeklyResetAt" },
-] as const satisfies readonly { window: AnthropicQuotaWindow; percent: keyof ProviderQuota; resetAt: keyof ProviderQuota }[];
+  { window: "five-hour", percent: "fiveHourPercent", resetAt: "fiveHourResetAt", spanMs: 5 * HOUR_MS },
+  { window: "weekly", percent: "weeklyPercent", resetAt: "weeklyResetAt", spanMs: 7 * 24 * HOUR_MS },
+] as const satisfies readonly { window: AnthropicQuotaWindow; percent: keyof ProviderQuota; resetAt: keyof ProviderQuota; spanMs: number }[];
 
 type ParsedObservation = { email: string; quota: ProviderQuota; open: Set<AnthropicQuotaWindow> };
 
@@ -42,9 +43,9 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
     const percent = entry[shared.percent];
     const resetAt = entry[shared.resetAt];
     if (percent === undefined && resetAt === undefined) continue;
-    // A percent without its reset would never expire, so the pair is required together.
+    // A percent whose reset is missing, or lies past the window's own length, would outlive its window.
     if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 || percent > 100
-      || typeof resetAt !== "number" || !Number.isFinite(resetAt) || resetAt <= observedAt) return null;
+      || typeof resetAt !== "number" || !(resetAt > observedAt && resetAt <= observedAt + shared.spanMs)) return null;
     quota[shared.percent] = percent;
     quota[shared.resetAt] = resetAt;
     if (percent < 100) open.add(shared.window);
@@ -54,7 +55,7 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
 
 /**
  * Record each relayed reading on the pool account that holds its email and lift a quota cooldown
- * the reading disproves: a 429 refusal older than the reading whose every named window reads open.
+ * the reading disproves (`clearAnthropicAccountCooldownForReading`).
  */
 export function recordAnthropicQuotaObservations(
   instance: AnthropicInstanceId,
@@ -70,7 +71,7 @@ export function recordAnthropicQuotaObservations(
     if (holders.length !== 1) return "unknown_account";
     const accountId = holders[0]!.id;
     if (!recordAnthropicAccountQuotaObservation(instance, accountId, parsed.quota, writerGeneration)) return "stale";
-    if (parsed.open.size) anthropicRoutingFor(instance).clearAnthropicAccountCooldownForReset(accountId, parsed.quota.updatedAt, parsed.open);
+    anthropicRoutingFor(instance).clearAnthropicAccountCooldownForReading(accountId, parsed.quota.updatedAt, parsed.open);
     return "recorded";
   });
 }

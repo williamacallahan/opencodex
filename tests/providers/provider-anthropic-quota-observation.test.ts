@@ -89,6 +89,24 @@ test("a reading taken after a weekly refusal lifts its cooldown only when the we
   expect(routing.getEligibleAnthropicAccounts()).toContain("spent-seat");
 });
 
+test("no reading lifts a refusal that named no window", async () => {
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  const resetAt = now + 20 * HOUR;
+  routing.recordAnthropicAccount429(config, "spent-seat", null, now - 10 * HOUR, new Headers({
+    "anthropic-ratelimit-unified-status": "rejected",
+    "anthropic-ratelimit-unified-reset": String(Math.floor(resetAt / 1000)),
+  }));
+  expect(routing.getEligibleAnthropicAccounts()).not.toContain("spent-seat");
+
+  const relayed = await relay([{
+    email: SPENT, observedAt: now - 60_000, weeklyPercent: 3, weeklyResetAt: resetAt, fiveHourPercent: 0, fiveHourResetAt: now + HOUR,
+  }]);
+
+  expect(relayed.statuses).toEqual(["recorded"]);
+  expect(routing.getEligibleAnthropicAccounts()).not.toContain("spent-seat");
+});
+
 test("malformed, future-dated and unmatched entries change nothing", async () => {
   const now = Date.now();
   const weeklyResetAt = now + 20 * HOUR;
@@ -99,10 +117,13 @@ test("malformed, future-dated and unmatched entries change nothing", async () =>
     { email: SPENT, observedAt: now - 60_000, weeklyPercent: 0, weeklyResetAt: now - 2 * HOUR },
     { email: SPENT, observedAt: now - 60_000, weeklyPercent: 140, weeklyResetAt },
     { email: SPENT, observedAt: now - 60_000 },
+    // A reset further away than the window is long would keep the percent past its window.
+    { email: SPENT, observedAt: now - 60_000, weeklyPercent: 100, weeklyResetAt: now + 30 * 24 * HOUR },
+    { email: SPENT, observedAt: now - 60_000, fiveHourPercent: 100, fiveHourResetAt: 9e15 },
     { email: "absent@example.com", observedAt: now - 60_000, weeklyPercent: 0, weeklyResetAt },
   ]);
 
-  expect(relayed.statuses).toEqual(["invalid", "invalid", "invalid", "invalid", "invalid", "unknown_account"]);
+  expect(relayed.statuses).toEqual(["invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "unknown_account"]);
   expect(getCachedProviderAccountQuota("anthropic", "spent-seat")).toBeNull();
   expect((await relay([], "openai")).status).toBe(400);
   expect((await relay("not-a-list")).status).toBe(400);

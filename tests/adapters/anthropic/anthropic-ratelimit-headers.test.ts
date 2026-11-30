@@ -412,6 +412,17 @@ describe("Anthropic observation and probe clocks", () => {
     expect(calls).toBe(2);
   });
 
+  test("a model-family header is merged into the probe row instead of replacing it", async () => {
+    const [id] = await seed(1);
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; return usageResponse(); }) as typeof fetch;
+    await fetchProviderAccountQuotas("anthropic");
+    recordAnthropicAccountQuotaFromHeaders(id!, new Headers({ "anthropic-ratelimit-unified-7d_oi-utilization": "0.5" }), 0, 200);
+    expect(getCachedProviderAccountQuota("anthropic", id!)?.fiveHourPercent).toBe(12);
+    await fetchProviderAccountQuotas("anthropic");
+    expect(calls).toBe(1);
+  });
+
   for (const observeAfterRestart of [false, true]) {
     test(`restart keeps Anthropic probes due with new headers: ${observeAfterRestart}`, async () => {
       const [id] = await seed(1);

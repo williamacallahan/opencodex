@@ -330,6 +330,7 @@ type RoutingFacadeSymbol =
   | "getAnthropicAccountHealthSnapshot"
   | "clearAnthropicAccountCooldown"
   | "clearAnthropicAccountCooldownForReset"
+  | "clearAnthropicAccountCooldownForReading"
   | "sweepExpiredAnthropicRoutingHealth"
   | "clearAnthropicAccountPoolState"
   | "anthropicSessionAffinitySizeForTests"
@@ -517,6 +518,24 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     upstreamHealth.delete(accountId);
     noteAnthropicCooldownMutation(accountId);
     return "cleared";
+  }
+
+  /**
+   * Lift a quota cooldown that a usage reading taken at `readAt` disproves: a 429 refusal recorded
+   * before the reading whose named windows all read open. As with a usage probe, no reading covers
+   * a refusal that named no window, and a reading that does not cover the hold changes nothing.
+   */
+  function clearAnthropicAccountCooldownForReading(
+    accountId: string,
+    readAt: number,
+    openWindows: ReadonlySet<AnthropicQuotaWindow>,
+  ): boolean {
+    const entry = upstreamHealth.get(accountId);
+    const windows = entry ? recoverableQuotaWindows(entry) : null;
+    if (!entry || entry.recordedAt >= readAt || !windows?.length || !windows.every(window => openWindows.has(window))) return false;
+    upstreamHealth.delete(accountId);
+    noteAnthropicCooldownMutation(accountId);
+    return true;
   }
 
   function sweepExpiredAnthropicRoutingHealth(now = Date.now()): number {
@@ -1521,7 +1540,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     instance, affinityResetGeneration: () => affinityResetGeneration, captureAnthropicManualSelectionGeneration, anthropicAccountPoolConfig,
     isAnthropicAccountPoolEnabled, anthropicAutoSwitchThreshold, anthropicAccountAutoSwitchThreshold,
     captureAnthropicCooldownRecovery, settleAnthropicCooldownRecovery, getAnthropicAccountHealthSnapshot,
-    clearAnthropicAccountCooldown, clearAnthropicAccountCooldownForReset, sweepExpiredAnthropicRoutingHealth, clearAnthropicAccountPoolState,
+    clearAnthropicAccountCooldown, clearAnthropicAccountCooldownForReset, clearAnthropicAccountCooldownForReading, sweepExpiredAnthropicRoutingHealth, clearAnthropicAccountPoolState,
     anthropicSessionAffinitySizeForTests, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
     forgetAnthropicFailoverQuorum, getAnthropicPoolRetryAfterSeconds, anthropicPoolCooldownError,
     anthropicPoolUsageLimitAfterRefusal, pickAlternateAnthropicAccount,
@@ -1610,6 +1629,13 @@ export function clearAnthropicAccountCooldownForReset(
   return anthropicRoutingFor("anthropic").clearAnthropicAccountCooldownForReset(accountId, claimedAt, clearedWindows);
 }
 
+export function clearAnthropicAccountCooldownForReading(
+  accountId: string,
+  readAt: number,
+  openWindows: ReadonlySet<AnthropicQuotaWindow>,
+): boolean {
+  return anthropicRoutingFor("anthropic").clearAnthropicAccountCooldownForReading(accountId, readAt, openWindows);
+}
 export function sweepExpiredAnthropicRoutingHealth(now = Date.now()): number {
   return anthropicRoutingFor("anthropic").sweepExpiredAnthropicRoutingHealth(now);
 }

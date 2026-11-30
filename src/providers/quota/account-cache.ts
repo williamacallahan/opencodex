@@ -430,8 +430,10 @@ export function recordAnthropicAccountQuotaFromHeadersForInstance(
   if (status !== undefined && status >= 200 && status < 300) clearAnthropicRequestedFamilyQuota(accountId, model);
   const observed = parseAnthropicRateLimitHeaders(headers, status);
   if (!observed) return;
-  if (observed.customWindows) observeAnthropicFamilyQuota(accountId, observed.customWindows, observed.updatedAt);
   const { previous, nextQuota, generation } = mergeAnthropicObservedQuota(instance, accountId, key, observed);
+  // After the merge: a family observation moves the generation a probe-written row is current under,
+  // and the merge must still read that row.
+  if (observed.customWindows) observeAnthropicFamilyQuota(accountId, observed.customWindows, observed.updatedAt);
   // Advisory evidence is published for the primary pool only; Pool 2 stays unknown to decisions.
   if (instance === "anthropic" && generation && generation === decisionCredentialGeneration && decisionQuotaSinkActive()) {
     bindRawDecisionWindows(observed, rawAnthropicHeaderWindows(headers, observed.updatedAt));
