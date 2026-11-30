@@ -111,7 +111,7 @@ describe("binding a home to an archive store", () => {
     expect(marker.state).toBe("bound");
     expect(marker.storeId).toBe(binding.storeId);
     expect(catalogRows()).toEqual({
-      tables: ["live", "pending_deletion", "segments", "store", "totals", "trim_object", "trim_operation", "trim_receipt"], storeId: binding.storeId, schemaVersion: 4,
+      tables: ["live", "pending_deletion", "segments", "store", "totals", "trim_object", "trim_operation", "trim_receipt"], storeId: binding.storeId, schemaVersion: 5,
     });
     expect(readdirSync(storeDirectory())).toEqual(["catalog.sqlite"]);
     expect(readdirSync(home).filter(name => name.startsWith("usage-store"))).toEqual(["usage-store.json"]);
@@ -677,7 +677,7 @@ describe("opening the catalog", () => {
     const binding = bound(bindArchiveStore(home, ticket()));
     const reader = openArchiveCatalog(binding, "read-only");
     try {
-      expect(reader).toMatchObject({ storeId: binding.storeId, schemaVersion: 4, mode: "read-only" });
+      expect(reader).toMatchObject({ storeId: binding.storeId, schemaVersion: 5, mode: "read-only" });
       expect(reader.pendingTrim()).toBeUndefined();
       expect(reader.liveState()).toMatchObject({ epoch: 0 });
     } finally { reader.close(); }

@@ -1,9 +1,8 @@
 /**
- * The durable state machine of one ledger trim, kept in the archive catalog: one operation at a time, moving
- * `PREPARING` -> `PREFIX_SEALED` -> `CUTOVER_READY` -> `PUBLISHED`, or to `ABORTED` before `PUBLISHED`. Each call
- * is one transaction, refused with a typed `ArchiveTrimError` unless the operation is in the preceding phase. The
- * catalog records what the caller proved about files and never touches one; publication, the only step readers
- * see, makes the successor live and the prefix a segment in one transaction.
+ * The durable state machine of one ledger trim in the archive catalog: one operation at a time, moving
+ * `PREPARING` -> `PREFIX_SEALED` -> `CUTOVER_READY` -> `PUBLISHED`, or to `ABORTED` before `PUBLISHED`. Each call is
+ * one transaction, refused with a typed `ArchiveTrimError` unless the operation is in the preceding phase. The catalog
+ * records what the caller proved about files and never touches one; publication makes the successor live and the prefix a segment.
  */
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -117,12 +116,14 @@ export interface PublishedCutover {
   readonly epoch: number;
   readonly live: LiveIdentity;
   readonly segment: PublishedSegment;
+  readonly trimmedPrefixBytes: number; // bytes ever cut from the ledger's front, this cut included
 }
 
 export interface LiveState {
   readonly epoch: number;
   /** Null when the home had no ledger when it was bound and no trim has published one. */
   readonly identity: LiveIdentity | null;
+  readonly trimmedPrefixBytes: number; // bytes ever cut from the ledger's front; 0 at epoch 0
 }
 
 export interface TrimOperations extends CatalogTotalsOperations, CatalogExpiryOperations {
@@ -132,15 +133,11 @@ export interface TrimOperations extends CatalogTotalsOperations, CatalogExpiryOp
   recordOwnedTrimObject(opId: string, object: OwnedObject): void;
   sealPrefix(opId: string, segment: SealedPrefix): void;
   recordCutoverReady(opId: string, record: CutoverReady): void;
-  /**
-   * Publishes in one transaction and writes an immutable receipt. A repeat for a published operation, even after
-   * a later operation began, returns that operation's own publication and writes nothing.
-   */
+  /** Publishes in one transaction and writes an immutable receipt; a repeat, even after a later operation began, returns that publication and writes nothing. */
   finishTrim(opId: string, successor: LiveIdentity): PublishedCutover;
   /**
-   * From any phase before `PUBLISHED`. At `CUTOVER_READY` it needs `observedLive` equal to the recorded source
-   * (identity, final length, revision); the successor is `cutover-happened`, anything else `cutover-unresolved`.
-   * Object records stay readable until `confirmTrimCleanup`; no file is touched.
+   * From any phase before `PUBLISHED`. At `CUTOVER_READY` it needs `observedLive` equal to the recorded source (identity,
+   * final length, revision); the successor is `cutover-happened`, anything else `cutover-unresolved`. Object records stay readable until `confirmTrimCleanup`.
    */
   abortTrim(opId: string, reason: string, observedLive?: ObservedLive): void;
   /** `ABORTED` only: the caller removed or accounted for the operation's objects, so a new operation may begin. */
@@ -187,7 +184,7 @@ interface OperationRow {
   op_id: string; phase: TrimPhase; plan: string; sealed: string | null; ready: string | null;
   abort_reason: string | null; cleanup_confirmed: number;
 }
-interface ReceiptRow { op_id: string; epoch: number; successor: string; segment: string }
+interface ReceiptRow { op_id: string; epoch: number; successor: string; segment: string; trimmed_prefix_bytes: number }
 /** The operation joined with one object row; the object columns are null when it has none. */
 interface JoinedRow extends OperationRow { object_id: string | null; role: "prefix" | "successor" | null; ino: string | null; birth_ns: string | null }
 
@@ -307,6 +304,7 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
     const { prefixRevision, ...published } = segment;
     return {
       opId: receipt.op_id, epoch: receipt.epoch, live: parseStored(liveIdentitySchema, receipt.successor, "publication receipt"),
+      trimmedPrefixBytes: receipt.trimmed_prefix_bytes,
       segment: { ...published, ...(prefixRevision === undefined ? {} : { revision: prefixRevision }) },
     };
   }
@@ -414,7 +412,7 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
       guard();
       const successor = parseInput(liveIdentitySchema, candidate, "the successor identity");
       return transact(() => {
-        const receipt = db.query<ReceiptRow, [string]>("SELECT op_id, epoch, successor, segment FROM trim_receipt WHERE op_id = ?").get(opId);
+        const receipt = db.query<ReceiptRow, [string]>("SELECT op_id, epoch, successor, segment, trimmed_prefix_bytes FROM trim_receipt WHERE op_id = ?").get(opId);
         if (receipt) {
           const published = publicationOf(receipt);
           if (!sameLive(published.live, successor)) throw refuse("successor-mismatch", "the operation published another successor");
@@ -426,11 +424,12 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
           throw refuse("successor-mismatch", "the successor is not the one the cutover record names");
         }
         if (!prefixObject || !sealed) throw refuse("corrupt-record", "a cutover-ready operation has no prefix object or seal");
-        const live = db.query<{ epoch: number }, []>("SELECT epoch FROM live").get();
+        const live = db.query<{ epoch: number; trimmed: number }, []>("SELECT epoch, trimmed_prefix_bytes AS trimmed FROM live").get();
         if (!live) throw refuse("corrupt-record", "the live row is missing");
         const epoch = live.epoch + 1;
+        const trimmedPrefixBytes = live.trimmed + ready.prefix.bytes;
         const identity = JSON.stringify(ready.successor.identity);
-        db.query("UPDATE live SET epoch = ?, identity = ? WHERE singleton = 1").run(epoch, identity);
+        db.query("UPDATE live SET epoch = ?, identity = ?, trimmed_prefix_bytes = ? WHERE singleton = 1").run(epoch, identity, trimmedPrefixBytes);
         db.query(
           `INSERT INTO segments (id, bytes, sha256, ino, birth_ns, first_row_ms, last_row_ms, op_id, epoch, expires_after_ms)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -444,10 +443,11 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
           bytes: ready.prefix.bytes, sha256: ready.prefix.sha256, rows: ready.prefix.rows, epoch,
           ...(ready.prefixRevision === undefined ? {} : { revision: ready.prefixRevision }),
         };
-        db.query("INSERT INTO trim_receipt (op_id, epoch, successor, segment) VALUES (?, ?, ?, ?)")
-          .run(opId, epoch, identity, JSON.stringify({ ...segment, revision: undefined, prefixRevision: segment.revision }));
+        db.query("INSERT INTO trim_receipt (op_id, epoch, successor, segment, trimmed_prefix_bytes, source_bytes, archived_bytes, successor_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(opId, epoch, identity, JSON.stringify({ ...segment, revision: undefined, prefixRevision: segment.revision }),
+            trimmedPrefixBytes, ready.source.finalBytes, ready.prefix.bytes, ready.successor.bytes);
         db.query("UPDATE trim_operation SET phase = 'PUBLISHED' WHERE op_id = ?").run(opId);
-        return { opId, epoch, live: ready.successor.identity, segment };
+        return { opId, epoch, live: ready.successor.identity, segment, trimmedPrefixBytes };
       });
     },
 
@@ -490,9 +490,9 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
     publishedSegments: () => reading(() => readPublishedSegments(db)),
 
     liveState() {
-      const row = reading(() => db.query<{ epoch: number; identity: string | null }, []>("SELECT epoch, identity FROM live").get());
+      const row = reading(() => db.query<{ epoch: number; identity: string | null; trimmed: number }, []>("SELECT epoch, identity, trimmed_prefix_bytes AS trimmed FROM live").get());
       if (!row) throw refuse("corrupt-record", "the live row is missing");
-      return { epoch: row.epoch, identity: row.identity === null ? null : parseStored(liveIdentitySchema, row.identity, "live identity") };
+      return { epoch: row.epoch, identity: row.identity === null ? null : parseStored(liveIdentitySchema, row.identity, "live identity"), trimmedPrefixBytes: row.trimmed };
     },
   };
   return { operations, close: shut };

@@ -37,7 +37,7 @@ afterEach(() => {
 });
 
 const SEED = row("s1", 5) + row("s2", 5);
-const NOTHING_PENDING = { kind: "nothing-pending", epoch: 0, live: null } as const;
+const NOTHING_PENDING = { kind: "nothing-pending", epoch: 0, live: null, trimmedPrefixBytes: 0 } as const;
 const journalFiles = (): string[] => readdirSync(fixture.home).filter(name => name.startsWith("usage-replay")).sort();
 const ledgerText = (): string => readFileSync(fixture.ledger, "utf8");
 const failures = (): number => usageLedgerAppendFailureStats().count;
@@ -61,7 +61,7 @@ describe("a replay grants an activation only for a resolution that proved the le
   const refused: LedgerResolutionOutcome[] = [
     { kind: "refused", refusal: "catalog-busy" },
     { kind: "cutover-uncertain", detail: "the ledger path does not name the file this operation expects" },
-    { kind: "appender-frozen", resolved: { kind: "nothing-pending", epoch: 1, live: null } },
+    { kind: "appender-frozen", resolved: { kind: "nothing-pending", epoch: 1, live: null, trimmedPrefixBytes: 0 } },
   ];
 
   test.each(refused)("$kind grants nothing, even with an empty journal, and touches no journal file", outcome => {

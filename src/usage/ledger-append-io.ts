@@ -15,7 +15,7 @@ export type LedgerWriteStep = (fd: number, buffer: Uint8Array, offset: number, l
  * A descriptor opened by `openLedgerSuccessor`, the only opener that guarantees O_APPEND. The
  * module remembers the objects it issued, so an object that merely looks like one is not one.
  */
-export type LedgerSuccessorHandle = Readonly<{ fd: number; dev: bigint; ino: bigint }>;
+export type LedgerSuccessorHandle = Readonly<{ fd: number; dev: bigint; ino: bigint; size: bigint }>;
 
 const issuedSuccessors = new WeakSet<object>();
 
@@ -36,6 +36,8 @@ export interface LedgerHandle {
   /** A write through this handle began and has not completed, so the file may end in a fragment. */
   torn: boolean;
   permissionCheckedAt: number;
+  /** The file's length as the last verification or write left it: where the next appended byte lands. */
+  endOffset: number;
 }
 
 export interface LedgerHome {
@@ -80,13 +82,13 @@ export function verifyHome(home: LedgerHome): { mode: number } {
 }
 
 /** The descriptor and the literal path must name one single-link regular file. */
-export function verifyFile(fd: number, path: string): LedgerFileIdentity {
+export function verifyFile(fd: number, path: string): LedgerFileIdentity & Readonly<{ size: bigint }> {
   const opened = fstatSync(fd, { bigint: true });
   const named = lstatSync(path, { bigint: true });
   if (!opened.isFile() || !named.isFile() || opened.nlink !== 1n || named.nlink !== 1n || !sameIdentity(opened, named)) {
     throw ledgerError("ELEDGER_IDENTITY");
   }
-  return { dev: opened.dev, ino: opened.ino };
+  return { dev: opened.dev, ino: opened.ino, size: opened.size };
 }
 
 /**
@@ -103,7 +105,7 @@ export function openLedgerSuccessor(
   try {
     options.onOpened?.();
     const identity = verifyFile(fd, path);
-    const handle: LedgerSuccessorHandle = Object.freeze({ fd, dev: identity.dev, ino: identity.ino });
+    const handle: LedgerSuccessorHandle = Object.freeze({ fd, dev: identity.dev, ino: identity.ino, size: identity.size });
     issuedSuccessors.add(handle);
     return handle;
   } catch (error) {
@@ -132,6 +134,7 @@ export function handleFor(opened: LedgerSuccessorHandle): LedgerHandle {
     tailSettled: false,
     torn: false,
     permissionCheckedAt: Number.NEGATIVE_INFINITY,
+    endOffset: Number(opened.size),
   };
 }
 
@@ -140,6 +143,7 @@ export function reverifyLedger(handle: LedgerHandle, path: string, home: LedgerH
   const { mode } = verifyHome(home);
   const identity = verifyFile(handle.fd, path);
   if (!sameIdentity(identity, handle.identity)) throw ledgerError("ELEDGER_IDENTITY");
+  handle.endOffset = Number(identity.size);
   if (process.platform !== "win32" && mode !== 0o700) tryChmod(home.path);
 }
 
@@ -197,5 +201,6 @@ export function settleLedgerTail(handle: LedgerHandle): void {
     else if (last[0] !== 0x0a) repair = NUL_THEN_LF;
   }
   if (repair) writeAll(handle.fd, repair);
+  handle.endOffset = size + (repair?.length ?? 0);
   handle.tailSettled = true;
 }

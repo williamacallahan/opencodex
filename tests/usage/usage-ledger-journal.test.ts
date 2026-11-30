@@ -92,7 +92,7 @@ process.exit(0);
 const journalFiles = (): string[] => readdirSync(fixture.home).filter(name => name.startsWith("usage-replay")).sort();
 const ledgerBytes = (): Buffer => readFileSync(fixture.ledger);
 const expectLedger = (text: string): void => expect(ledgerBytes().toString("utf8")).toBe(text);
-const NOTHING_PENDING = { kind: "nothing-pending", epoch: 0, live: null } as const;
+const NOTHING_PENDING = { kind: "nothing-pending", epoch: 0, live: null, trimmedPrefixBytes: 0 } as const;
 
 function replayInFreshProcess(extra: Record<string, unknown> = {}) {
   return runJournalChild(fixture, REPLAY_CHILD, extra);

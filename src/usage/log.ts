@@ -12,8 +12,9 @@ import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics } from "../server/request-log-terminal-status";
 import { recordUsageLedgerAppendFailure } from "./ledger-append-accounting";
-import { appendFencedLedgerRow, fencedLedgerAppendsActive } from "./ledger-append";
+import { appendFencedLedgerRow, fencedLedgerAppendsActive, type LandedUsageRow } from "./ledger-append";
 import { currentLedgerPublication, type LedgerPublication } from "./ledger-publication";
+import { readLocatedUsageTail } from "./usage-tail";
 import { usageDisplayTotalTokens } from "./totals";
 import { normalizeRecordedClient, type UsageClient } from "./client";
 import {
@@ -1211,14 +1212,15 @@ export function setUsageLedgerAppendHook(hook: (() => void) | null): void {
   afterUsageLedgerAppend = hook;
 }
 
-export function appendUsageEntry(entry: PersistedUsageEntry): void {
+/** `onLanded` runs once the row is on disk, with the byte offset in the live file just past it; only the fenced appender reports one. */
+export function appendUsageEntry(entry: PersistedUsageEntry, onLanded?: (row: LandedUsageRow) => void): void {
   const normalized = normalizeUsageEntry(entry);
   // Once invalid attempts are removed, persist their loss so future reads can still report it.
   const line = `${JSON.stringify(normalized.attemptNormalizationDropped === true
     ? { ...normalized, attemptNormalizationDropped: true }
     : normalized)}\n`;
   if (fencedLedgerAppendsActive()) {
-    appendFencedLedgerRow(line, () => afterUsageLedgerAppend?.());
+    appendFencedLedgerRow(line, onLanded ? row => { try { onLanded(row); } finally { afterUsageLedgerAppend?.(); } } : () => afterUsageLedgerAppend?.());
     return;
   }
   const path = usageLogPath();
@@ -1929,51 +1931,20 @@ function parseUsageLines(lines: string[], projectDiagnostics = upstreamDiagnosti
   return entries;
 }
 
+/** One ledger row with the byte offset in the live file just past its LF. */
+export interface LocatedUsageEntry { readonly entry: PersistedUsageEntry; readonly endOffset: number }
+
 /**
- * Read only the newest `limit` usage.jsonl rows without loading the whole append-only
- * file into memory. Used by request-log hydration on `ocx start`.
+ * The newest `limit` usage.jsonl rows, oldest first, read from a bounded tail window instead of the whole
+ * file (request-log hydration on `ocx start`). `endOffset` is relative to the file this call opened.
  */
+export function readRecentUsageEntriesWithOffsets(limit: number, configDir?: string): LocatedUsageEntry[] {
+  return readLocatedUsageTail(usageLogPath(configDir), limit, RECENT_USAGE_MAX_READ_BYTES, () => {
+    const projectDiagnostics = upstreamDiagnosticLogProjection();
+    return line => normalizePersistedUsageRow(JSON.parse(line), projectDiagnostics);
+  });
+}
+
 export function readRecentUsageEntries(limit: number, configDir?: string): PersistedUsageEntry[] {
-  if (!Number.isFinite(limit) || limit <= 0) return [];
-  const path = usageLogPath(configDir);
-  if (!existsSync(path)) return [];
-  let fd: number | undefined;
-  try {
-    fd = openSync(path, "r");
-    const size = fstatSync(fd).size;
-    if (size <= 0) return [];
-    // Trace-sized rows need a larger per-row budget than the pre-trace ledger,
-    // but startup hydration must never grow into an unbounded whole-file read.
-    const maxWindowBytes = Math.min(size, RECENT_USAGE_MAX_READ_BYTES);
-    let windowBytes = Math.min(maxWindowBytes, Math.max(64 * 1024, Math.ceil(limit) * 20 * 1024));
-    while (true) {
-      const start = Math.max(0, size - windowBytes);
-      const buf = Buffer.alloc(size - start);
-      // Decode only what the read returned; a file that shrank mid-read leaves the tail zeroed.
-      let bytes = buf.subarray(0, readSync(fd, buf, 0, buf.length, start));
-      if (start > 0) {
-        const nl = bytes.indexOf(0x0a);
-        if (nl < 0) {
-          if (windowBytes >= maxWindowBytes) break;
-          windowBytes = Math.min(maxWindowBytes, windowBytes * 4);
-          continue;
-        }
-        bytes = bytes.subarray(nl + 1);
-      }
-      const lines = completeUsageLines(bytes);
-      // Parse ALL lines first, then take the last N valid entries. This way corrupt
-      // or partial lines are filtered out during parsing and we always return the
-      // most recent N valid rows (not N physical lines minus corrupt ones).
-      const entries = parseUsageLines(lines);
-      if (entries.length >= limit || start === 0 || windowBytes >= maxWindowBytes) return entries.slice(-limit);
-      windowBytes = Math.min(maxWindowBytes, windowBytes * 4);
-    }
-    return [];
-  } catch {
-    return [];
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
-  }
+  return readRecentUsageEntriesWithOffsets(limit, configDir).map(row => row.entry);
 }

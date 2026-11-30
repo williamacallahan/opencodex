@@ -59,6 +59,7 @@ import {
   modelIdentityLogFields, recordObservedServedModel,
   type AttemptRecoveryKind,
   type CacheTelemetryProvenance,
+  type LocatedUsageEntry,
   type PersistedRequestSpend,
   type PersistedUsageAttempt,
   type PersistedUsageEntry,
@@ -416,31 +417,61 @@ const requestLogEntryBytes = new WeakMap<RequestLogEntry, number>();
 let requestLogBytes = 0;
 /** True after hydrateRequestLogsFromDisk ran once in this process. */
 let requestLogsHydratedFromDisk = false;
-/** Rows imported from the ledger, as opposed to events this process logged; they are the ring's oldest rows. */
-const hydratedRequestLogEntries = new WeakSet<RequestLogEntry>();
-/** The published ledger the hydrated rows were read from; a later cutover retires them. */
-let hydratedPublication: LedgerPublication | undefined;
+/** One insertion's place in the ledger, kept apart from the payload because one frozen object may be inserted twice. */
+interface InsertionPosition {
+  /** Where the row ends in the ledger as if it had never been trimmed: the cumulative cut plus its offset in the live file. Unset until it lands; an unset one is not judged by a cutover. */
+  end?: number;
+}
+/** Index for index with `requestLog`. */
+const requestLogPositions: InsertionPosition[] = [];
+/** The published ledger the ring was last reconciled with; a different one means a cutover happened since. */
+let reconciledPublication: LedgerPublication | undefined;
+const cumulativeCutBytes = (publication: LedgerPublication | undefined): number => publication?.trimmedPrefixBytes ?? 0;
 
 function retainedRequestLogBytes(entry: RequestLogEntry): number {
   return Buffer.byteLength(JSON.stringify(entry), "utf8");
 }
 
-function removeOldestRequestLogEntry(): number {
-  const entry = requestLog.shift();
-  if (!entry) return 0;
+/** The ring's one accounting for a row leaving it, whichever way it leaves. */
+function forgetRequestLogEntry(entry: RequestLogEntry): number {
   const bytes = requestLogEntryBytes.get(entry) ?? retainedRequestLogBytes(entry);
   requestLogEntryBytes.delete(entry);
   requestLogBytes = Math.max(0, requestLogBytes - bytes);
   return bytes;
 }
 
-function retainRequestLogEntry(entry: RequestLogEntry): void {
+function removeOldestRequestLogEntry(): number {
+  const entry = requestLog.shift();
+  requestLogPositions.shift();
+  return entry ? forgetRequestLogEntry(entry) : 0;
+}
+
+/** Drop the entries whose rows the ledger moved to the archive: landed ones ending at or before the cumulative cut. */
+function dropArchivedRequestLogEntries(cutBytes: number): void {
+  let kept = 0;
+  requestLog.forEach((entry, index) => {
+    const { end } = requestLogPositions[index]!;
+    if (end !== undefined && end <= cutBytes) {
+      forgetRequestLogEntry(entry);
+      return;
+    }
+    requestLog[kept] = entry;
+    requestLogPositions[kept++] = requestLogPositions[index]!;
+  });
+  requestLog.length = kept;
+  requestLogPositions.length = kept;
+}
+
+function retainRequestLogEntry(entry: RequestLogEntry): InsertionPosition {
   const bytes = retainedRequestLogBytes(entry);
+  const position: InsertionPosition = {};
   requestLog.push(entry);
+  requestLogPositions.push(position);
   requestLogEntryBytes.set(entry, bytes);
   requestLogBytes += bytes;
   while (requestLog.length > MAX_LOG_SIZE) removeOldestRequestLogEntry();
   enforceAppOwnedMemoryBudgetIfNeeded();
+  return position;
 }
 
 export function requestLogRetainedStoreSnapshot(): RetainedStoreSnapshot {
@@ -605,24 +636,34 @@ function normalizeRouteDecisionTraceForLog(
 export function hydrateRequestLogsFromDisk(
   reader: () => PersistedUsageEntry[] = () => readRecentUsageEntries(MAX_LOG_SIZE),
 ): number {
+  return seedRequestLogs(() => reader().map(entry => ({ entry })));
+}
+
+/** Seed the ring from rows read with their ledger offsets, so a later cutover can tell which of them it archived. */
+export function hydrateLocatedRequestLogs(rows: readonly LocatedUsageEntry[]): number {
+  return seedRequestLogs(() => rows);
+}
+
+function seedRequestLogs(read: () => readonly { readonly entry: PersistedUsageEntry; readonly endOffset?: number }[]): number {
   if (requestLogsHydratedFromDisk) return 0;
   if (requestLog.length > 0) {
     requestLogsHydratedFromDisk = true;
     return 0;
   }
   try {
-    hydratedPublication = currentLedgerPublication(getConfigDir);
-    const persisted = reader();
+    reconciledPublication = currentLedgerPublication(getConfigDir);
+    const cutBytes = cumulativeCutBytes(reconciledPublication);
+    const persisted = read();
     requestLogsHydratedFromDisk = true;
     if (persisted.length === 0) return 0;
     const slice = persisted.length > MAX_LOG_SIZE
       ? persisted.slice(persisted.length - MAX_LOG_SIZE)
       : persisted;
     const projectDiagnostics = upstreamDiagnosticLogProjection();
-    for (const entry of slice) {
+    for (const { entry, endOffset } of slice) {
       const hydrated = requestLogEntryFromPersistedUsage(entry, { projectDiagnostics });
-      hydratedRequestLogEntries.add(hydrated);
-      retainRequestLogEntry(hydrated);
+      const position = retainRequestLogEntry(hydrated);
+      if (endOffset !== undefined) position.end = cutBytes + endOffset;
     }
     return slice.length;
   } catch (err) {
@@ -632,19 +673,6 @@ export function hydrateRequestLogsFromDisk(
     );
     return 0;
   }
-}
-
-/**
- * Rebuild the Logs ring after retention deleted rows from the ledger, so /api/logs stops serving
- * history the ledger no longer has. Observers are not replayed: they watch NEW rows arrive.
- */
-export function rehydrateRequestLogsAfterLedgerReplacement(
-  reader: () => PersistedUsageEntry[] = () => readRecentUsageEntries(MAX_LOG_SIZE),
-): number {
-  requestLog.length = 0;
-  requestLogBytes = 0;
-  requestLogsHydratedFromDisk = false;
-  return hydrateRequestLogsFromDisk(reader);
 }
 
 export function addRequestLog(entry: RequestLogEntry) {
@@ -681,7 +709,7 @@ export function addRequestLog(entry: RequestLogEntry) {
   if (jevDecision) retained.jevDecision = jevDecision;
   else if (retained !== entry) delete retained.jevDecision;
   entry = retained;
-  retainRequestLogEntry(entry);
+  const position = retainRequestLogEntry(entry);
   for (const observer of requestLogObserversForTests) {
     try { observer(entry); } catch { /* test observation must never fail request logging */ }
   }
@@ -757,7 +785,7 @@ export function addRequestLog(entry: RequestLogEntry) {
       ...(entry.conversationStateScrub === "account-change"
         ? { conversationStateScrub: "account-change" }
         : {}),
-    });
+    }, landed => { position.end = cumulativeCutBytes(currentLedgerPublication(getConfigDir)) + landed.endOffset; });
   } catch {
     /* request logging must never fail a user request */
   }
@@ -1768,12 +1796,11 @@ export function recordAttemptCredentialSource(
 }
 
 export function getRequestLogEntries(): RequestLogEntry[] {
-  // Rows imported from a ledger a cutover has since replaced are history that ledger no longer holds; events logged
-  // since stay.
+  // Once per cutover: rows the archive now holds leave the ring, rows the live file still holds stay with their fields.
   const publication = currentLedgerPublication(getConfigDir);
-  if (publication !== hydratedPublication) {
-    hydratedPublication = publication;
-    while (requestLog[0] && hydratedRequestLogEntries.has(requestLog[0])) removeOldestRequestLogEntry();
+  if (publication !== reconciledPublication) {
+    reconciledPublication = publication;
+    dropArchivedRequestLogEntries(cumulativeCutBytes(publication));
   }
   return requestLog;
 }
@@ -1781,6 +1808,7 @@ export function getRequestLogEntries(): RequestLogEntry[] {
 /** Test-only process-state reset for isolated integration harnesses. */
 export function clearRequestLogsForTests(): void {
   requestLog.length = 0;
+  requestLogPositions.length = 0;
   requestLogBytes = 0;
   requestLogsHydratedFromDisk = false;
   requestLogObserversForTests.clear();

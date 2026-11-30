@@ -19,6 +19,7 @@ import {
   addFinalRequestLog,
   clearRequestLogsForTests,
   getRequestLogEntries,
+  hydrateLocatedRequestLogs,
   hydrateRequestLogsFromDisk,
   requestLogRetainedStoreSnapshot,
 } from "../../src/server/request-log";
@@ -57,20 +58,20 @@ const lines = (prefix: string, count: number, over: Partial<PersistedUsageEntry>
   Array.from({ length: count }, (_, index) => `${JSON.stringify(row(`${prefix}-${index}`, over))}\n`).join("");
 
 /** Installs a cutover for the ledger that is on disk now, as a resolution does for a file already replaced. */
-function installCutover(): void {
+function installCutover(trimmedPrefixBytes?: number): void {
   const stat = statSync(ledger(), { bigint: true });
   installedEpoch += 1;
   publishLedgerCutover({
     home, configuredHome: home,
-    publication: { epoch: installedEpoch, live: { ino: stat.ino.toString(), birthNs: stat.birthtimeNs.toString(), mount: { root: "/", source: "test", fsType: "test" } } },
+    publication: { epoch: installedEpoch, live: { ino: stat.ino.toString(), birthNs: stat.birthtimeNs.toString(), mount: { root: "/", source: "test", fsType: "test" } }, trimmedPrefixBytes },
   });
 }
 
 /** What a trim does to every reader: a new file holding fewer rows replaces the ledger, then the cutover is installed. */
-function cutOver(successor: string): void {
+function cutOver(successor: string, trimmedPrefixBytes?: number): void {
   writeFileSync(`${ledger()}.next`, successor);
   renameSync(`${ledger()}.next`, ledger());
-  installCutover();
+  installCutover(trimmedPrefixBytes);
 }
 
 /** Runs the real scan, then cuts over before the caller learns the scan finished: its rows are the retired file's. */
@@ -254,16 +255,24 @@ describe("warm readers stop serving retired rows", () => {
     expect(healthEvidenceForCandidate(input).sampleCount).toBeUndefined();
   });
 
-  test("the Logs ring drops the rows it imported from the retired ledger and keeps the events logged since", () => {
-    const imported = Array.from({ length: 3 }, (_, index) => row(`old-${index}`));
-    expect(hydrateRequestLogsFromDisk(() => imported)).toBe(3);
+  test("the Logs ring drops the rows the cumulative cut moved to the archive and keeps the rest, landed or not", () => {
+    const imported = Array.from({ length: 3 }, (_, index) => ({ entry: row(`old-${index}`), endOffset: (index + 1) * 100 }));
+    expect(hydrateLocatedRequestLogs(imported)).toBe(3);
     addFinalRequestLog("live-1", Date.now(), { provider: "openai", model: "gpt-5.5" }, 200, { closeReason: "non_stream" });
     expect(getRequestLogEntries().map(entry => entry.requestId)).toEqual(["old-0", "old-1", "old-2", "live-1"]);
 
-    cutOver(lines("new", 1));
+    cutOver(lines("new", 1), 200);
 
-    expect(getRequestLogEntries().map(entry => entry.requestId)).toEqual(["live-1"]);
-    expect(requestLogRetainedStoreSnapshot().count).toBe(1);
+    expect(getRequestLogEntries().map(entry => entry.requestId)).toEqual(["old-2", "live-1"]);
+    expect(requestLogRetainedStoreSnapshot().count).toBe(2);
+  });
+
+  test("rows hydrated without ledger offsets are never judged by a cutover", () => {
+    expect(hydrateRequestLogsFromDisk(() => [row("old-0"), row("old-1")])).toBe(2);
+
+    cutOver(lines("new", 1), 1_000_000);
+
+    expect(getRequestLogEntries().map(entry => entry.requestId)).toEqual(["old-0", "old-1"]);
   });
 
   test("a key rollup scan the scanner rejects after a cutover is redone, never recorded as a failure", async () => {

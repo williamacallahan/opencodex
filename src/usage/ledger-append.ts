@@ -62,9 +62,12 @@ export type LedgerAppendFence = Readonly<{ ownerGeneration: number; epoch: numbe
 const DRAIN_SLICE_ROWS = 32;
 const DRAIN_SLICE_BYTES = 256 * 1024;
 
+/** Where a row ended up: the byte offset in the live file just past its LF. */
+export interface LandedUsageRow { readonly endOffset: number }
+
 interface HeldRow {
   readonly bytes: Buffer;
-  readonly onLanded: () => void;
+  readonly onLanded: (row: LandedUsageRow) => void;
 }
 
 interface Coordinator {
@@ -229,7 +232,7 @@ function admit(active: Coordinator, row: HeldRow): void {
 }
 
 /** Called by appendUsageEntry with one serialized row ending in LF. `onLanded` runs once after the LF byte is written. */
-export function appendFencedLedgerRow(lineWithLF: string, onLanded: () => void): void {
+export function appendFencedLedgerRow(lineWithLF: string, onLanded: (row: LandedUsageRow) => void): void {
   const active = coordinator;
   if (!active) throw ledgerError("ESHUTDOWN");
   // Judged at admission as well as at dispatch, so a row for another home is never queued here.
@@ -258,6 +261,7 @@ type LandOutcome =
 /** Write one row, or count it failed. Never writes a byte of a failed row again. */
 function landRow(active: Coordinator, row: HeldRow): LandOutcome {
   let stage: "owner" | "open" | "verify" | "write" = "owner";
+  let endOffset = 0;
   try {
     // The lease is judged without touching the path, so a missing directory cannot read as a lost lease.
     if (!leaseHeld(active)) throw ledgerError("SPEND_LEDGER_OWNER_NOT_HELD");
@@ -287,6 +291,7 @@ function landRow(active: Coordinator, row: HeldRow): LandOutcome {
     if (!handle.tailSettled) settleLedgerTail(handle);
     handle.tailSettled = false;
     writeAll(handle.fd, row.bytes);
+    endOffset = handle.endOffset += row.bytes.length;
     handle.tailSettled = true;
     handle.torn = false;
   } catch (error) {
@@ -298,7 +303,7 @@ function landRow(active: Coordinator, row: HeldRow): LandOutcome {
     return { status: "failed", error };
   }
   try {
-    row.onLanded();
+    row.onLanded({ endOffset });
   } catch (error) {
     // The row is already on disk: report it, never rewrite it and never count it as failed.
     report(`[usage-ledger] the append hook failed (${ledgerErrorCode(error)})`);
@@ -402,7 +407,7 @@ function drainJournaled(active: Coordinator, epoch: number): void {
     active.resumedUnproven = false;
     active.mayCreate = false;
     repairLedgerPermissions(handle, Date.now());
-    result = active.journal.drainSlice(handle, { rows: DRAIN_SLICE_ROWS, bytes: DRAIN_SLICE_BYTES }, index => landedFromJournal(active, index, current));
+    result = active.journal.drainSlice(handle, { rows: DRAIN_SLICE_ROWS, bytes: DRAIN_SLICE_BYTES }, (index, endOffset) => landedFromJournal(active, index, endOffset, current));
   } catch (error) {
     active.draining = false;
     if (current()) applicationFailed(active, error);
@@ -419,13 +424,13 @@ function drainJournaled(active: Coordinator, epoch: number): void {
 }
 
 /** A row of the batch reached the ledger: its held entry, if it still has one, runs its hook. */
-function landedFromJournal(active: Coordinator, index: number, current: () => boolean): boolean {
+function landedFromJournal(active: Coordinator, index: number, endOffset: number, current: () => boolean): boolean {
   if (index >= active.settled) {
     active.settled = index + 1;
     const next = active.held.shift();
     if (next) {
       active.heldBytes -= next.bytes.length;
-      try { next.onLanded(); } catch (error) { report(`[usage-ledger] the append hook failed (${ledgerErrorCode(error)})`); }
+      try { next.onLanded({ endOffset }); } catch (error) { report(`[usage-ledger] the append hook failed (${ledgerErrorCode(error)})`); }
     }
   }
   return current();
