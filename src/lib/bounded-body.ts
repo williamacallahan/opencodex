@@ -27,7 +27,7 @@ export interface BoundedBodyOptions {
 	 * The decoder must enforce maxBytes during inflation, not after allocating the output.
 	 * Both the compressed input and decoded output use this reader's byte ceiling.
 	 */
-	decodeBody?: (bytes: Uint8Array, contentEncoding: string | null, maxBytes: number) => Uint8Array | Promise<Uint8Array>;
+	decodeBody?: (bytes: Uint8Array, contentEncoding: string | null, maxBytes: number, signal?: AbortSignal) => Uint8Array | Promise<Uint8Array>;
 	/** Total wall-clock deadline. Exposed for focused tests. */
 	totalTimeoutMs?: number;
 	/** Deadline between non-empty raw chunks. Exposed for focused tests. */
@@ -325,16 +325,20 @@ export async function readBoundedResponseBody(
 	// Remembered so a deadline that fires while an asynchronous decode is pending, when no read is
 	// waiting to be interrupted, still decides the verdict afterwards.
 	let totalDeadlineFired = false;
+	// Ends a queued or running decode as soon as the caller aborts or the total deadline expires,
+	// instead of after the decoder's turn.
+	const decodeCancel = new AbortController();
+	const totalDeadlineReason = new DOMException("Error body total timeout", "TimeoutError");
 	const total = bodyDeadline(
 		options.totalTimeoutMs ?? BOUNDED_BODY_TIMEOUT_MS,
-		() => { totalDeadlineFired = true; waiting.interrupt({ value: TOTAL_TIMEOUT }); },
+		() => { totalDeadlineFired = true; decodeCancel.abort(totalDeadlineReason); waiting.interrupt({ value: TOTAL_TIMEOUT }); },
 	);
 	let inactivity = bodyDeadline(
 		options.firstByteTimeoutMs ?? options.inactivityTimeoutMs ?? BOUNDED_BODY_TIMEOUT_MS,
 		() => waiting.interrupt({ value: INACTIVITY_TIMEOUT }),
 	);
 
-	const onAbort = () => waiting.interrupt({ error: signal?.reason });
+	const onAbort = () => { decodeCancel.abort(signal?.reason); waiting.interrupt({ error: signal?.reason }); };
 	signal?.addEventListener("abort", onAbort, { once: true });
 	// Close the narrow race between the preflight check and listener install.
 	if (signal?.aborted) onAbort();
@@ -370,8 +374,14 @@ export async function readBoundedResponseBody(
 			const { value, done } = outcome as ReadableStreamReadResult<Uint8Array>;
 			if (done) {
 				const raw = retained.subarray(0, retainedBytes);
-				const bytes = options.decodeBody
-					? await options.decodeBody(raw, response.headers.get("content-encoding"), maxBytes) : raw;
+				let bytes: Uint8Array = raw;
+				if (options.decodeBody) {
+					try {
+						bytes = await options.decodeBody(raw, response.headers.get("content-encoding"), maxBytes, decodeCancel.signal);
+					} catch (error) {
+						if (error !== totalDeadlineReason) throw error;
+					}
+				}
 				if (signal?.aborted) throw signal.reason;
 				if (totalDeadlineFired) {
 					return {

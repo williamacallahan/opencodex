@@ -269,25 +269,54 @@ async function inflateDeflateBody(compressed: Uint8Array<ArrayBuffer>, opts: { m
 /**
  * Decode jobs run one at a time. The decoders are asynchronous so the serving thread stays free,
  * but that lets concurrent uploads each hold a decoded buffer at once; chaining them keeps at most
- * one decoded output in production, the bound the synchronous decoders had. A failed job is
- * swallowed on the chain only, so it never stalls the next one.
+ * one decoded output in production, the bound the synchronous decoders had. A failed or skipped job
+ * is swallowed on the chain only, so it never stalls the next one.
+ *
+ * A job keeps its input only until its turn comes. When its signal has aborted by then, the job is
+ * skipped undecoded, and a caller whose signal aborts while the job waits or decodes settles at once
+ * with the signal's reason; the job's late result is dropped.
  */
 let decodeChain: Promise<unknown> = Promise.resolve();
 
-function runDecodeJob<T>(job: () => Promise<T>): Promise<T> {
-  const run = decodeChain.then(job);
-  decodeChain = run.catch(() => undefined);
-  return run;
+function runDecodeJob(
+  raw: Uint8Array,
+  signal: AbortSignal | undefined,
+  decode: (input: Uint8Array) => Promise<Uint8Array>,
+): Promise<Uint8Array> {
+  signal?.throwIfAborted();
+  let waiting: Uint8Array | undefined = raw;
+  const run = decodeChain.then(async (): Promise<Uint8Array> => {
+    const input = waiting;
+    waiting = undefined;
+    // An abort empties `waiting`; the check also covers an abort that landed just before this turn.
+    if (input === undefined || signal?.aborted) throw signal?.reason;
+    return decode(input);
+  });
+  decodeChain = run.then(() => undefined, () => undefined);
+  if (!signal) return run;
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const onAbort = (): void => {
+      waiting = undefined;
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    run.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }
 
+/**
+ * `signal` ends the wait for a compressed body: a caller that aborts while queued or decoding gets
+ * the signal's reason immediately, and an aborted request's body is never decoded.
+ */
 export async function decodeRequestBody(
   raw: Uint8Array,
   contentEncoding: string | null,
   maxBytes: number = MAX_DECOMPRESSED_BODY_BYTES,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const encoding = (contentEncoding ?? "").trim().toLowerCase();
   if (encoding === "" || encoding === "identity") return assertBodySizeWithinLimit(raw, maxBytes);
-  return runDecodeJob(() => decodeCompressedBody(raw, encoding, maxBytes));
+  return runDecodeJob(raw, signal, input => decodeCompressedBody(input, encoding, maxBytes));
 }
 
 async function decodeCompressedBody(raw: Uint8Array, encoding: string, maxBytes: number): Promise<Uint8Array> {
@@ -398,7 +427,7 @@ export async function readBoundedJsonRequestBody(
   let decoded: Uint8Array | undefined;
   let text: string | undefined;
   try {
-    decoded = await decodeRequestBody(raw, encoding, maxBytes);
+    decoded = await decodeRequestBody(raw, encoding, maxBytes, readSignal);
     // The wire read honors the signal only while reading; a request cancelled during the decode
     // must not go on to be parsed and admitted.
     if (readSignal?.aborted) throw readSignal.reason;

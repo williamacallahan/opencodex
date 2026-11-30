@@ -833,3 +833,29 @@ describe("readBoundedResponseBody deadlines cover the decode", () => {
 		expect(await outcome).toBe(reason);
 	});
 });
+
+describe("readBoundedResponseBody does not wait for a decoder that is still queued", () => {
+	// A decoder that would never finish on its own: only the cancellation signal it is given ends it.
+	const stuckUntilCancelled = (_bytes: Uint8Array, _coding: string | null, _max: number, cancel?: AbortSignal): Promise<Uint8Array> =>
+		new Promise((_, reject) => cancel?.addEventListener("abort", () => reject(cancel.reason), { once: true }));
+
+	test("a total deadline that expires while the decode waits reports the timeout", async () => {
+		const result = await readBoundedResponseBody(responseFromChunks(encoder.encode("abc")), {
+			totalTimeoutMs: 20, inactivityTimeoutMs: 0, decodeBody: stuckUntilCancelled,
+		});
+		expect(result.totalTimedOut).toBe(true);
+		expect(result.displaySafe).toBe(false);
+	});
+
+	test("a signal aborted while the decode waits rejects with its reason", async () => {
+		const controller = new AbortController();
+		const reason = new Error("caller gave up");
+		const read = readBoundedResponseBody(responseFromChunks(encoder.encode("abc")), {
+			signal: controller.signal, decodeBody: stuckUntilCancelled,
+		});
+		const outcome = read.then(() => "read" as const, (error: unknown) => error);
+		await Bun.sleep(10);
+		controller.abort(reason);
+		expect(await outcome).toBe(reason);
+	});
+});

@@ -144,7 +144,7 @@ unless its lenient decode identifies a cyber-policy refusal, which must still st
 
 For raw encoded bodies only, `readBoundedResponseBody` accepts `decodeBody`: the bounded content
 decoder runs after capped raw EOF and before UTF-8 decoding. It enforces the same byte ceiling during
-inflation. A signal abort or total deadline that fires while the decode runs discards the result: the abort reason is rethrown, and a total-deadline expiry reports `totalTimedOut` with no display-safe body. Strict Messages passes `decodeRequestBody` from `src/server/request-decompress.ts` for passive
+inflation. A signal abort or total deadline that fires while the decode is queued or running ends the wait at once and discards the result: the abort reason is rethrown, and a total-deadline expiry reports `totalTimedOut` with no display-safe body; the decoder receives the cancellation signal and skips a job cancelled before its turn. Strict Messages passes `decodeRequestBody` from `src/server/request-decompress.ts` for passive
 refusal clones; other callers keep Fetch's already-decoded body. Timeout prefixes are never inflated.
 
 `src/oauth/orcarouter.ts` applies this reader to a successful `POST /api/v1/auth/keys` response
