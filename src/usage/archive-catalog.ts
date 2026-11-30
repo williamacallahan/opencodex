@@ -15,19 +15,18 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { assertPrivateSqliteEntryOrMissing, UnsafeSqlitePathError } from "../lib/private-sqlite-path";
-import {
-  assertSpendLedgerOwnerHeld, assertStorageOwned, currentSpendLedgerOwnerGeneration, spendLedgerStoragePath, type SpendLedgerStorage,
-} from "../lib/spend-ledger-owner";
+import { assertStorageOwned, spendLedgerStoragePath, type SpendLedgerStorage } from "../lib/spend-ledger-owner";
+import { canonicalHome, servingThreadLease, type LeaseAuthority } from "./archive-lease";
 import {
   ARCHIVE_CATALOG_FILENAME, ARCHIVE_CREATION_STEPS, ARCHIVE_MARKER_FILENAME, ARCHIVE_SCHEMA_VERSION, ARCHIVE_STORE_DIRNAME,
   ArchiveRefusalError, assertArchiveStorageQualified, assertOwnDirectory, assertOwnFile, assertRollbackJournalHeader,
-  directoryIdentityOf, identityOf, lstatOrAbsent, markerTempName, newStoreId, parseMarker, publishMarkerExclusive,
+  directoryIdentityOf, identityOf, archiveSegmentIdOf, lstatOrAbsent, markerTempName, newStoreId, parseMarker, publishMarkerExclusive,
   readMarkerFile, replaceMarker, sameDirectoryIdentity, sameIdentity, syncDirectory, syncFile,
   type ArchiveCreationStep, type ArchiveRefusalReason, type BindingIdentities, type BindingMarker, type FileIdentity,
 } from "./archive-binding";
 import { trimOperations, type TrimOperations } from "./archive-catalog-trim";
 import {
-  assertCatalogSidecars, assertStoreRow, createCatalogFile, isBusyError, isHotJournalError, readCatalogContent, rollBackHotJournal,
+  accountedObjectIds, assertCatalogSidecars, assertStoreRow, createCatalogFile, isBusyError, isHotJournalError, readCatalogContent, rollBackHotJournal,
   writeCatalogSchema,
 } from "./archive-catalog-schema";
 import { usageArchiveDirectory } from "./archive-segments";
@@ -108,7 +107,18 @@ function layoutFor(canonical: string): Layout {
   };
 }
 
-function examine(home: string): Examined {
+/** A segment-shaped entry is tolerated only as a regular single-link file whose id the catalog accounts for; anything else is foreign. */
+function assertSegmentEntriesAccounted(layout: Layout, entries: readonly string[]): void {
+  const shaped = entries.filter(name => archiveSegmentIdOf(name) !== undefined);
+  if (shaped.length === 0) return;
+  const accounted = accountedObjectIds(layout.catalogPath);
+  for (const name of shaped) {
+    const stat = lstatOrAbsent(join(layout.storeDir, name));
+    if (!stat || !stat.isFile() || stat.nlink !== 1n || !accounted.has(archiveSegmentIdOf(name)!)) throw refusal("foreign-store", undefined, obstruction(name));
+  }
+}
+
+function examine(home: string, full = true): Examined {
   const configured = lstatOrAbsent(home);
   if (!configured) return { binding: { state: "unbound" } };
   // The configured path itself must not be a link; only the directories above it are resolved.
@@ -147,6 +157,21 @@ function examine(home: string): Examined {
   const recordedStore = marker.identities.store;
   const recordedCatalog = marker.identities.catalog;
   const context = { marker, layout, homeStat, archiveStat, strayMarkerTemp };
+  if (!full) {
+    // Marker scope stops here for every marker state: no store listing, no catalog stat and no SQLite, for a caller that inspects fully itself.
+    if (marker.state === "bound") {
+      return {
+        binding: {
+          state: "bound", storeId: marker.storeId, schemaVersion: marker.schemaVersion, home: layout.home, markerPath: layout.markerPath,
+          archiveDir: layout.archiveDir, storeDir: layout.storeDir, catalogPath: layout.catalogPath, identities: marker.identities,
+        },
+        ...context,
+      };
+    }
+    // `next` is only what the marker alone shows; a full inspection decides the step a bind performs.
+    const next = recordedStore === null ? "create-store" : recordedCatalog === null ? "create-catalog" : "initialize-catalog";
+    return { binding: { state: "creating", storeId: marker.storeId, next }, ...context };
+  }
   if (recordedStore === null) {
     if (marker.state === "bound" || recordedCatalog !== null) throw refusal("binding-invalid");
     // The directory may exist without proof that this sequence made it: keep it and refuse.
@@ -159,7 +184,7 @@ function examine(home: string): Examined {
   const entries = readdirSync(layout.storeDir);
   const stuckStep: ArchiveCreationStep = recordedCatalog === null ? "catalog-created" : "catalog-initialized";
   const sidecars = ["-journal", "-wal", "-shm"].map(suffix => `${ARCHIVE_CATALOG_FILENAME}${suffix}`);
-  const stray = entries.find(name => name !== ARCHIVE_CATALOG_FILENAME && !sidecars.includes(name));
+  const stray = entries.find(name => name !== ARCHIVE_CATALOG_FILENAME && !sidecars.includes(name) && !(!interrupted && archiveSegmentIdOf(name) !== undefined));
   if (stray !== undefined) {
     throw interrupted ? refusal("creation-interrupted", stuckStep, obstruction(stray)) : refusal("foreign-store", undefined, obstruction(stray));
   }
@@ -189,6 +214,7 @@ function examine(home: string): Examined {
   if (recordedCatalog === null) throw refusal("binding-invalid");
   if (!sameIdentity(recordedCatalog, identityOf(catalogStat))) throw refusal("store-replaced");
   const content = readCatalogContent(layout.catalogPath, marker, interrupted ? "creating" : "bound");
+  if (!interrupted) assertSegmentEntriesAccounted(layout, entries);
   if (interrupted) {
     return { binding: { state: "creating", storeId: marker.storeId, next: content === "empty" ? "initialize-catalog" : "mark-bound" }, ...context };
   }
@@ -206,9 +232,9 @@ function examine(home: string): Examined {
  * What this home holds, read-only on every platform. `unbound` means no marker and no store directory
  * exist; anything else that is not a verified binding or a resumable creation is `refused`.
  */
-export function inspectArchiveBinding(home: string): ArchiveBindingState {
+export function inspectArchiveBinding(home: string, scope: "full" | "marker" = "full"): ArchiveBindingState {
   try {
-    return examine(home).binding;
+    return examine(home, scope === "full").binding;
   } catch (error) {
     return refusedFrom(error);
   }
@@ -228,7 +254,7 @@ function assertLease(lease: UsageOwnerTicket, layout: Layout): void {
  * Examine, and when only a hot rollback journal stands in the way, let the lease holder roll it back
  * and examine again from the start (header, structure, `store` row and identities).
  */
-function examineRecovering(home: string, authorize: (layout: Layout) => void, expectedStoreId?: string): Examined {
+function examineRecovering(home: string, authorize: (layout: Layout) => void, expectedStoreId?: string, lease?: LeaseAuthority): Examined {
   try {
     return examine(home);
   } catch (error) {
@@ -241,7 +267,7 @@ function examineRecovering(home: string, authorize: (layout: Layout) => void, ex
   if (!marker?.identities.catalog) throw refusal("rollback-required");
   // Before any read-write open: the store on disk must be the one the caller's binding names.
   if (expectedStoreId !== undefined && marker.storeId !== expectedStoreId) throw refusal("store-replaced");
-  rollBackHotJournal({ home: layout.home, catalogPath: layout.catalogPath, identities: marker.identities });
+  rollBackHotJournal({ home: layout.home, catalogPath: layout.catalogPath, identities: marker.identities }, lease);
   return examine(home);
 }
 
@@ -377,6 +403,19 @@ export function bindArchiveStore(home: string, lease: UsageOwnerTicket): Archive
   return advanceArchiveCreation(home, lease, "bound");
 }
 
+/**
+ * Inspection for the lease holder: like `inspectArchiveBinding`, but a hot rollback journal is rolled back
+ * first, under the authority the caller was given (a worker has no access to the lease module).
+ */
+export function recoverArchiveBinding(home: string, lease: LeaseAuthority): ArchiveBindingState {
+  if (!lease.held() || lease.home !== canonicalHome(home)) return { state: "refused", reason: "not-owner" };
+  try {
+    return examineRecovering(home, () => undefined, undefined, lease).binding;
+  } catch (error) {
+    return refusedFrom(error);
+  }
+}
+
 /** The catalog could not be opened; carries the refusal reason and no path. */
 export class ArchiveCatalogError extends Error {
   constructor(readonly reason: ArchiveRefusalReason) {
@@ -398,14 +437,17 @@ export interface ArchiveCatalog extends TrimOperations {
  * `owner` mode needs the spend-ledger lease for the home, rolls a hot journal back first, and opens
  * read-write without creating; `read-only` never writes, leaves no sidecar, and throws
  * `rollback-required` for a hot journal. The header must show a rollback-journal database, the file's
- * identity must not change across the open, and the `store` row is read after it.
+ * identity must not change across the open, and the `store` row is read after it. `lease` is the authority
+ * every owner write asks; without one the serving thread's lease module answers, which a worker thread cannot.
  */
-export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-only" | "owner"): ArchiveCatalog {
+export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-only" | "owner", lease?: LeaseAuthority): ArchiveCatalog {
+  const authority = lease ?? servingThreadLease(binding.home);
   let current: ArchiveBindingState;
   if (mode === "owner") {
-    try { assertSpendLedgerOwnerHeld(binding.home); } catch { throw new ArchiveCatalogError("not-owner"); }
+    // An authority issued for another home is no authority here, whatever it says about its own.
+    if (authority.home !== binding.home || !authority.held()) throw new ArchiveCatalogError("not-owner");
     try {
-      current = examineRecovering(binding.home, () => undefined, binding.storeId).binding;
+      current = examineRecovering(binding.home, () => undefined, binding.storeId, authority).binding;
     } catch (error) {
       const refused = refusedFrom(error);
       throw new ArchiveCatalogError(refused.state === "refused" ? refused.reason : "binding-invalid");
@@ -415,14 +457,14 @@ export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-onl
   }
   if (current.state === "refused") throw new ArchiveCatalogError(current.reason);
   if (current.state !== "bound" || current.storeId !== binding.storeId) throw new ArchiveCatalogError("binding-invalid");
-  // The catalog is bound to the lease generation it was opened under; the guard in the trim module checks it on every write.
-  const generation = currentSpendLedgerOwnerGeneration();
   let db: Database | undefined;
   try {
     assertCatalogSidecars(current.catalogPath);
     assertRollbackJournalHeader(current.catalogPath);
     const before = lstatOrAbsent(current.catalogPath);
     if (!before) throw new ArchiveCatalogError("store-missing");
+    // The read-write open can roll a journal back, so the authority is asked again right before it.
+    if (mode === "owner" && !authority.held()) throw new ArchiveCatalogError("not-owner");
     db = mode === "owner" ? new Database(current.catalogPath, { readwrite: true }) : new Database(current.catalogPath, { readonly: true });
     const after = lstatOrAbsent(current.catalogPath);
     // A file swapped in while it was being opened is not the verified catalog.
@@ -441,6 +483,6 @@ export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-onl
     if (isBusyError(error)) throw new ArchiveCatalogError("catalog-busy");
     throw new ArchiveCatalogError("binding-invalid");
   }
-  const session = trimOperations(db, mode, current.home, current.identities.home.mount, mode === "owner" ? generation : null);
+  const session = trimOperations(db, mode, current.identities.home.mount, mode === "owner" ? { home: authority.home, generation: authority.generation, held: () => authority.home === current.home && authority.held() } : null);
   return { storeId: current.storeId, schemaVersion: current.schemaVersion, mode, close: session.close, ...session.operations };
 }
