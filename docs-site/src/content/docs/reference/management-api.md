@@ -1009,11 +1009,35 @@ stack) and `topStacks` (the 16 innermost frames, grouped). Every `share` is the
 fraction of all samples. Sources are repository-relative paths, built-in module
 specifiers, or `(native)`; absolute paths and request data are never returned.
 
-Only one capture runs at a time; a request that arrives during one gets 409 with a
-`Retry-After` header and starts nothing. A capture ends early when the client
-disconnects or the hub starts shutting down. Sampling costs a few percent of
-serving-thread CPU while it runs. The route needs the admin credential like the other
-management routes and has no CLI command.
+The lists say what the thread spends time on in total. Two more fields say how long it
+stays busy without a break, which is what makes other requests wait. The profiler
+records a sample only while JavaScript runs, so a gap of more than three sampling
+intervals between samples means the thread was idle, and a *busy run* is the stretch of
+samples between two such gaps. `busyRuns` holds `count`, `totalMs`, `longestMs`, and a
+`histogram` of runs by duration (`upToMs` 5, 20, 50, 100, 250, 500, then `null` for
+longer runs, each with its `runs` and `totalMs`); `timestampsUsable: false` means no
+sample had a usable timestamp, so the whole capture is reported as one run sized by its
+sample count. `longestRuns` lists the 8 longest runs, longest first. Each has
+`startOffsetMs` (from the first sample), `durationMs`, `samples`, and `phases`: the 8
+functions of this repository that appear in the most of that run's samples, each with
+`samples` and its `share` of the run. Native, built-in and external frames are left out of `phases`.
+A long run whose phases are dominated by one handler points at one slow piece of work;
+a long run spread over many functions points at many short pieces of work back to back. These fields stay
+in the response when the three lists are shortened to fit its size limit.
+
+A capture may record at most 10000 samples, that is `seconds` x 1,000,000 /
+`intervalMicros`; a request over that budget gets 400. `intervalMicros` is 1000-10000
+(default 2000), so the default capture takes 5000 samples. Only one capture runs at a
+time; a request that arrives during one gets 409 with a `Retry-After` header and starts
+nothing. A capture ends early when the client disconnects or the hub starts shutting
+down, and neither case returns a report (shutdown answers 503). When the capture
+ends, the hub folds the samples in slices that let other requests run; a ranking that
+fills up counts the samples it could not record as `droppedSamples`. Sampling costs a
+few percent of serving-thread CPU while it runs.
+
+The route needs the admin credential specifically: a dashboard session is refused with
+403. It has no CLI command. Call the hub's management address directly, because the
+dashboard relay enforces a 15-second deadline that a longer capture exceeds.
 
 ### System lifecycle
 
@@ -1043,7 +1067,7 @@ the 503 without reporting model capacity; provider overload errors retain their 
 | Method and path | Purpose | Notable errors |
 | --- | --- | --- |
 | `GET /api/system/memory` | Return scalar process, heap, stream, response-state, watchdog, and active-turn metrics. Response-state diagnostics include spill-write status, consecutive failures, fixed privacy-safe failure class, and last failure/success timestamps. `spillLastWriteFailureOrigin` is `retry_returned_timeout`, `timeout_memo_refusal`, or null; cumulative `spillAclRetryReturnedTimeouts` and `spillAclTimeoutMemoRefusals` count terminal failed publications; cumulative `spillCapacityRefusals` and `spillHeadroomEvictions` count continuations refused at the spill ceiling and continuations evicted to make room for a newer one. See [Windows spill diagnostics](/troubleshooting/windows-memory/) for process-local semantics. Raw errors and paths are never returned. | — |
-| `POST /api/system/cpu-profile` | Sample the serving thread for 1-30 seconds and return the JavaScript functions it spent its time in. Optional JSON `seconds` (integer 1-30, default 10) and `intervalMicros` (integer 500-10000, default 2000). See [CPU profile](#cpu-profile). | 400 invalid or unknown field, malformed JSON; 409 a capture is already running (`Retry-After` gives the seconds left) |
+| `POST /api/system/cpu-profile` | Sample the serving thread for 1-30 seconds and return the JavaScript functions it spent its time in. Optional JSON `seconds` (integer 1-30, default 10) and `intervalMicros` (integer 1000-10000, default 2000), at most 10000 samples. Admin credential only. See [CPU profile](#cpu-profile). | 400 invalid or unknown field, malformed JSON, over the sample budget; 403 not the admin credential; 409 a capture is already running (`Retry-After` gives the seconds left); 503 the hub is shutting down |
 | `POST /api/system/restart` | Begin a drain-aware process restart without removing client injection; optional JSON `drainGraceMs` explicitly shortens the default 60s grace | Returns 202; repeated calls report the existing grace; 400 invalid body or grace |
 | `POST /api/stop` | Stop the service, restore native Codex, remove managed Grok injection, and drain the proxy | 409 service ownership conflict; 409 `respawnable_service` when a Windows Task Scheduler wrapper could respawn the proxy and the caller is not `ocx stop` (nothing is changed); 409 `self_unload_service` when this proxy is running as the installed launchd/systemd service, because stopping the manager from inside it would end the process before native Codex is restored — run `ocx stop` instead (nothing is changed); 409 when the installed manager refuses to stop; 409 `service_state_unknown` when the Task Scheduler state cannot be read (nothing is changed; repair the query and retry) |
 | `GET /api/system/codex-app-server` | Report whether running Codex app-servers predate the current model catalog | — |

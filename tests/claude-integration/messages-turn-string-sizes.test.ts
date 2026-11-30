@@ -118,6 +118,23 @@ const bodies: Array<[label: string, body: Rec, options?: { translate?: boolean }
     system: [{ type: "text", text: ascii, cache_control: { type: "ephemeral" } }, { type: "text", text: latin }],
     tools: [{ name: "Read", description: cjk, input_schema: { type: "object", properties: { file_path: { type: "string", description: ascii } } }, cache_control: { type: "ephemeral" } }],
   })],
+  ["string system, image and document attachments, nested tool_result content", turn([
+    user([
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo".repeat(300) } },
+      { type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x".repeat(500) } },
+      { type: "text", text: cjk },
+    ]),
+    assistant([{ type: "tool_use", id: "toolu_4", name: "Read", input: { file_path: "/a", note: escaped } }]),
+    user([{ type: "tool_result", tool_use_id: "toolu_4", content: [
+      { type: "text", text: latin },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo".repeat(200) } },
+    ] }]),
+  ], { system: `${cjk}${ascii}`, tools: [readTool] })],
+  ["array system with only short strings and a signed thinking block", turn([
+    user("short question"),
+    assistant([{ type: "thinking", thinking: "brief", signature }, { type: "text", text: "short answer" }]),
+    user([{ type: "text", text: astral }]),
+  ], { system: [{ type: "text", text: "be brief" }], tools: [readTool] })],
 ];
 
 describe("sizing a Messages turn with its string-size table equals the exact counters", () => {
@@ -252,5 +269,135 @@ describe("translated-body sizing keeps its refusal point", () => {
     expect(jsonUtf8Bytes(pair, pairBytes, sizes)).toBe(pairBytes);
     expect(() => jsonUtf8Bytes(pair, pairBytes - 1, sizes)).toThrow(TranslatorBudgetExceededError);
     expect(() => jsonUtf8Bytes(pair, pairBytes - 1)).toThrow(TranslatorBudgetExceededError);
+  });
+});
+
+describe("projectedJsonMeasure counts plain JSON exactly like serializing it", () => {
+  const longAscii = "The quick brown fox. ".repeat(60);
+  const longCjk = "中文テスト한국어漢字😀𠀀 ".repeat(60);
+  const longEscaped = '"q" \\ \n\u0001 \u2028 \u2029 \ud800 x\udc00 y'.repeat(40);
+  const strings = [
+    "", "a", "plain", 'quo"te', "back\\slash", "line\nbreak\ttab\r", "\u0000\u001f\u007f", "\u2028\u2029",
+    "\ud800", "\udc00", "a\ud800b", "\ud83d\ude00", "\ud83d", "中文", "한국어", "ひらがなカタカナ", "𠀀", "😀", "é€",
+    longAscii, longCjk, longEscaped,
+  ];
+  const keys = ["", "a", "key with space", 'k"ey', "k\\ey", "k\ney", "\ud800", "中文", "한", "𠀀", "__proto__", "toJSON", longAscii, longCjk];
+  const numbers = [0, -0, 1, -1, 1.5, -2.5e-7, 1e21, 1e-7, 123456789012345680000, Number.MAX_SAFE_INTEGER, Number.MIN_VALUE, Number.MAX_VALUE, NaN, Infinity, -Infinity];
+
+  /** A table holding every long string above, as the Messages handler's inbound walk would. */
+  function populatedTable(): TurnStringSizes {
+    const sizes = TurnStringSizes.open(createTestTranslatorBudget());
+    for (const text of [...strings, ...keys]) if (sizes.admits(text)) sizes.store(text, exactMeasure(text).bytes, exactMeasure(text).chars);
+    return sizes;
+  }
+
+  function expectExact(sizes: TurnStringSizes, value: unknown): void {
+    const measured = sizes.projectedJsonMeasure(value);
+    const serialized = JSON.stringify(value);
+    expect(measured).toEqual({ chars: serialized.length, cjk: countCjk(serialized) });
+  }
+
+  function seededRandom(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let mixed = Math.imul(state ^ (state >>> 15), state | 1);
+      mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+      return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function generate(random: () => number, depth: number): unknown {
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)] as T;
+    const roll = random();
+    if (depth >= 6 || roll < 0.45) {
+      const leaf = Math.floor(random() * 4);
+      return leaf === 0 ? pick(strings) : leaf === 1 ? pick(numbers) : leaf === 2 ? pick([true, false, null]) : pick(strings);
+    }
+    if (roll < 0.7) return Array.from({ length: Math.floor(random() * 5) }, () => generate(random, depth + 1));
+    const entries = Array.from({ length: Math.floor(random() * 5) }, () => [pick(keys), generate(random, depth + 1)] as const);
+    return Object.fromEntries(entries);
+  }
+
+  test("empty containers, scalars and every special string, with and without a table", () => {
+    for (const sizes of [TurnStringSizes.open(createTestTranslatorBudget()), populatedTable()]) {
+      for (const value of [[], {}, [[]], [{}], { a: {} }, { a: [] }, null, true, false, ...numbers, ...strings]) expectExact(sizes, value);
+    }
+  });
+
+  test("objects of zero, one and many keys keep braces, commas and colons exact", () => {
+    const sizes = populatedTable();
+    for (const count of [0, 1, 2, 3, 10]) {
+      expectExact(sizes, Object.fromEntries(Array.from({ length: count }, (_, index) => [`key${index}`, index])));
+      expectExact(sizes, Array.from({ length: count }, (_, index) => ({ [`k${index}`]: [index, null] })));
+    }
+  });
+
+  test("seeded random nested documents measure exactly, every one of them on the exact path", () => {
+    const random = seededRandom(20261130);
+    for (const sizes of [TurnStringSizes.open(createTestTranslatorBudget()), populatedTable()]) {
+      for (let index = 0; index < 1500; index++) {
+        const value = generate(random, 0);
+        expect(sizes.projectedJsonMeasure(value)).toBeDefined();
+        expectExact(sizes, value);
+      }
+    }
+  });
+
+  test("a long string found in the table is counted from the table, an unlisted lookalike from its text", () => {
+    const sizes = populatedTable();
+    const lookalike = `${longCjk}\ud800`;
+    expectExact(sizes, { [longCjk]: [longCjk, lookalike], longEscaped });
+  });
+
+  test("NaN and Infinity serialize as null and are counted as such", () => {
+    const sizes = populatedTable();
+    expect(JSON.stringify([NaN, Infinity, { a: -Infinity }])).toBe("[null,null,{\"a\":null}]");
+    expectExact(sizes, [NaN, Infinity, { a: -Infinity }]);
+  });
+
+  test("a value JSON.stringify omits or rewrites is never miscounted: the measure refuses and the serializer runs", () => {
+    const sizes = populatedTable();
+    expect(JSON.stringify({ a: undefined, b: 1 })).toBe("{\"b\":1}");
+    expect(JSON.stringify([undefined, () => 1])).toBe("[null,null]");
+    for (const value of [
+      { a: undefined, b: 1 }, [undefined], [1, () => 1], { f() { return 1; } }, { s: Symbol("x") },
+      // eslint-disable-next-line no-sparse-arrays
+      [1, , 3], { n: 10n },
+      undefined, () => 1, Symbol("x"), 10n,
+    ]) expect(sizes.projectedJsonMeasure(value)).toBeUndefined();
+  });
+
+  test("shapes with their own serialization are left to the serializer", () => {
+    const sizes = populatedTable();
+    class Point { x = 1; }
+    for (const value of [new Date(0), new Map([["a", 1]]), new Set([1]), new Point(), { toJSON: () => 1 }, [new Date(0)], { nested: new Point() }, new Uint8Array(2)]) {
+      expect(sizes.projectedJsonMeasure(value)).toBeUndefined();
+    }
+    expectExact(sizes, { toJSON: "not a function", __proto__: null });
+    expectExact(sizes, Object.assign(Object.create(null) as object, { a: [1, "é"] }));
+  });
+
+  test("depth beyond the cap and cycles are left to the serializer", () => {
+    const sizes = populatedTable();
+    const nest = (levels: number): unknown => Array.from({ length: levels }).reduce<unknown>(inner => [inner], 1);
+    expectExact(sizes, nest(32));
+    expect(sizes.projectedJsonMeasure(nest(40))).toBeUndefined();
+    const cycle: Rec = {};
+    cycle.self = cycle;
+    expect(sizes.projectedJsonMeasure(cycle)).toBeUndefined();
+    expect(() => JSON.stringify(cycle)).toThrow(TypeError);
+  });
+
+  test("a body past the total unit cap is left to the serializer", () => {
+    const sizes = TurnStringSizes.open(createTestTranslatorBudget());
+    expect(sizes.projectedJsonMeasure(["a".repeat(MAX_REUSED_STRING_TOTAL_UNITS + 1)])).toBeUndefined();
+  });
+
+  test("the estimator gives the same count for a projected body that holds an undefined-valued property", () => {
+    const body = turn([user([{ type: "text", text: ascii }]), assistant([{ type: "tool_use", id: "toolu_u", name: "Read", input: { a: undefined, b: ascii } }])], { tools: [readTool] });
+    const sizes = TurnStringSizes.open(createTestTranslatorBudget());
+    serializedJsonByteLength(JSON.parse(JSON.stringify(body)), sizes);
+    expect(estimateClaudeRequestTokens(body, MODEL, undefined, sizes)).toBe(estimateClaudeRequestTokens(body, MODEL));
   });
 });

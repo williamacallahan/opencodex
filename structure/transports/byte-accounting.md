@@ -116,7 +116,9 @@ definitions, thinking text and signatures), stores its quoted UTF-8 size, quoted
 
 Reuse: the translated-body measurements in `claude-messages.ts` (`src/lib/json-byte-size.ts`, for values and for keys
 equal to a recorded string); the token estimate in `src/server/messages-shared.ts` (message and tool values, array
-`system` values, and a plain string `system`, which is counted unquoted from its recorded length and CJK count); and
+`system` values, and a plain string `system`, which is counted unquoted from its recorded length and CJK count),
+which counts plain JSON through `projectedJsonMeasure` without building the serialized string and leaves any value it
+cannot count exactly (`undefined`, `toJSON`, a non-plain prototype, depth over 32) to `JSON.stringify`; and
 the sizing of a reasoning envelope's own strings. The base64 envelope `src/claude/inbound.ts` and
 `src/protocols/codecs/messages-ir.ts` mint during request translation is recorded too, as length plus 2; response-side
 encoders (`src/claude/outbound.ts`, the bridge) pass no `recordSize` and never insert. Strict native Messages reads and
