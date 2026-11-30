@@ -791,7 +791,7 @@ function queryRows(
     where.push("(timestamp, request_id) < (?, ?)");
     values.push(cursor.t, cursor.i);
   } else if (filters.to !== undefined) add("timestamp <= ?", filters.to);
-  const order = "ORDER BY timestamp DESC, request_id DESC LIMIT ?";
+  const order = "ORDER BY timestamp DESC, requestId DESC LIMIT ?";
   const select = (clauses: string[]) =>
     `SELECT byte_offset AS byteOffset, byte_length AS byteLength, request_id AS requestId, timestamp FROM requests${clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""} ${order}`;
   // `undeclared` is one equality branch per source, each walking (workload_source, timestamp DESC)
