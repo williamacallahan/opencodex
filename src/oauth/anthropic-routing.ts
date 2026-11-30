@@ -344,6 +344,7 @@ type RoutingFacadeSymbol =
   | "resolveAnthropicAccountForSession"
   | "resolveAnthropicDispatchAccountId"
   | "bindAnthropicSessionAffinity"
+  | "moveAnthropicSessionAffinity"
   | "clearAnthropicSessionAffinityForAccount"
   | "rotateAnthropicAccountOn429"
   | "rotateAnthropicAccountOnRefusal"
@@ -1196,6 +1197,19 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     sessionAffinity.set(key, { accountId, lastUsedAt: now }, set);
   }
 
+  /**
+   * Rebind a session away from the account that refused it. A session bound to a third account was
+   * only passing through `fromAccountId`, and its prompt cache is not there, so it keeps its binding.
+   */
+  function moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, now = Date.now()): boolean {
+    const key = affinityKey(sessionKey);
+    if (!key) return false;
+    const bound = sessionAffinity.get(key, undefined, now);
+    if (bound && bound.accountId !== fromAccountId) return false;
+    bindAnthropicSessionAffinity(sessionKey, toAccountId, now);
+    return true;
+  }
+
   function clearAnthropicSessionAffinityForAccount(accountId: string): void {
     sessionAffinity.invalidate(getAccountSet(PROVIDER), id => id !== accountId);
     // The roster just lost or changed a member. This is the account-removal path, so the next
@@ -1544,7 +1558,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     anthropicSessionAffinitySizeForTests, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
     forgetAnthropicFailoverQuorum, getAnthropicPoolRetryAfterSeconds, anthropicPoolCooldownError,
     anthropicPoolUsageLimitAfterRefusal, pickAlternateAnthropicAccount,
-    resolveAnthropicAccountForSession, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity,
+    resolveAnthropicAccountForSession, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity, moveAnthropicSessionAffinity,
     clearAnthropicSessionAffinityForAccount, rotateAnthropicAccountOn429, rotateAnthropicAccountOnRefusal,
     recordAnthropicAccount429, recordAnthropicAccountRefusal, promoteAnthropicActiveAccount,
     commitAnthropicSelectionRouting, resetAnthropicRoutingForManualSelection, flushAnthropicManualSelectionReset, resetAnthropicSessionAffinityConfirmed, flushAnthropicAccountPause, getAnthropicPoolAccessToken,
@@ -1708,6 +1722,15 @@ export function bindAnthropicSessionAffinity(
   now = Date.now(),
 ): void {
   return anthropicRoutingFor("anthropic").bindAnthropicSessionAffinity(sessionKey, accountId, now);
+}
+
+export function moveAnthropicSessionAffinity(
+  sessionKey: string | null | undefined,
+  fromAccountId: string,
+  toAccountId: string,
+  now = Date.now(),
+): boolean {
+  return anthropicRoutingFor("anthropic").moveAnthropicSessionAffinity(sessionKey, fromAccountId, toAccountId, now);
 }
 
 export function clearAnthropicSessionAffinityForAccount(accountId: string): void {

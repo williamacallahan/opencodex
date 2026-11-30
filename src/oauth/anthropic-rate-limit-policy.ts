@@ -75,24 +75,30 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
       pauseUntil = now + pauseMs;
       pauseAnthropicRateAdmission(accountId, pauseUntil);
     }
-    if (count >= 2) recent?.delete(accountId);
     return { strikes: count, pauseUntil };
   }
   function noteAnthropicRateSuccess(accountId: string): void {
     strikes?.delete(accountId);
   }
   /**
-   * Count one session's refusals on one account inside the detour grace window.
+   * Count one session's refused requests on one account inside the detour grace window. `count: false`
+   * reads the tally for a request that was already counted. The row stays until the session's move is
+   * applied (`forgetAnthropicSessionRefusals`) or the window lapses, so a move earned on a send that
+   * could not act on it is still owed on the next one.
    * ponytail: counted by time alone, because a session's own success is not visible here; a session
    * refused twice in the window moves even if it succeeded in between. Reset on its 2xx if that matters.
    */
-  function recordAnthropicSessionRefusal(accountId: string, sessionKey: string, now: number): number {
+  function recordAnthropicSessionRefusal(accountId: string, sessionKey: string, now: number, count = true): number {
     const table = sessionRefusals ??= new Map();
     for (const [key, row] of table) if (now - row.lastAt > ANTHROPIC_DETOUR_GRACE_MS) table.delete(key);
     const key = `${accountId}\0${sessionKey}`;
-    const count = (table.get(key)?.count ?? 0) + 1;
-    if (count >= 2) table.delete(key); else table.set(key, { count, lastAt: now });
-    return count;
+    const seen = table.get(key)?.count ?? 0;
+    if (!count) return seen;
+    table.set(key, { count: seen + 1, lastAt: now });
+    return seen + 1;
+  }
+  function forgetAnthropicSessionRefusals(accountId: string, sessionKey: string): void {
+    sessionRefusals?.delete(`${accountId}\0${sessionKey}`);
   }
   function anthropicRatePauseUntil(accountId: string, now = Date.now()): number | undefined {
     const pause = pauses?.get(accountId);
@@ -132,7 +138,7 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
     return removed;
   }
   return Object.freeze({ instance, pauseAnthropicRateAdmission, recordAnthropicRateRefusal, noteAnthropicRateSuccess,
-    recordAnthropicSessionRefusal,
+    recordAnthropicSessionRefusal, forgetAnthropicSessionRefusals,
     anthropicRatePauseUntil, anthropicRatePausedRecently,
     clearAnthropicRatePauses, reconcileAnthropicRatePauses, sweepExpiredAnthropicRatePauses });
 }

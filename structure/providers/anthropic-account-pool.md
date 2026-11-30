@@ -427,12 +427,12 @@ its unified reset or the sixty-second default; Retry-After retains precedence. F
 rejection does not assert shared exhaustion. A transient Retry-After pauses account admission
 without clearing affinity; a request gets one same-account wait up to one second and at most
 one eligible sibling detour. Repeated consecutive 429 refusals without an intervening success escalate
-the admission pause (15s to 120s), clear sticky detour grace when a sibling is eligible, and permit
+the admission pause (15s to 120s), keep the detour grace (a commit after the pause must not rebind), and permit
 headerless refusals to detour on later requests; non-retryable single-send refusals (`canRetry: false`)
 follow the same strike rule without an inline retry, never marking shared-quota health. No count of these refusals
 releases the account's bindings (a release re-reads each session's prompt cache elsewhere): a sibling serves requests
-that arrive during the pause, and their sessions return when it ends. A session rebinds alone, on either lane, on its
-second refused request on the account within `ANTHROPIC_DETOUR_GRACE_MS`; one request supplies one strike per account;
+that arrive during the pause, and their sessions return when it ends. A session bound to the refusing account (or to
+none) rebinds alone on its second refused request there within `ANTHROPIC_DETOUR_GRACE_MS`; one strike per request;
 a valid Retry-After always sets its deadline, including on an inline retry. Success clears strikes
 only for the credential generation that physically sent it. Timer rounding at the captured retry deadline permits that
 retry, while a concurrent admission-pause extension still blocks it. Headerless/invalid-hint
