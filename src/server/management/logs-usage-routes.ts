@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { UsageColdReadPendingError } from "../../usage/cold-rebuild-slot";
 import { observedUsageRevision, observeUsageRevision } from "../../usage/revision-observation";
 import { currentLedgerPublication } from "../../usage/ledger-publication";
+import { USAGE_ARCHIVE_RETENTION_DAYS } from "../../usage/retention-contract";
 import { readFileSync } from "node:fs";
 import type { CatalogModel } from "../../codex/catalog";
 import { catalogModelSlug, invalidateCodexModelsCache, nativeModelRows, uniqueCatalogModelsForPublicList } from "../../codex/catalog";
@@ -118,6 +119,12 @@ function usageSummaryExpiresAt(
 function refreshedUsageSummary<T extends UsageSummary & { historyTruncated: boolean }>(summary: T, range: UsageRange, now: number): T {
   const { since } = rangeWindow(range, now);
   return { ...summary, since, generatedAt: now };
+}
+
+/** After a published cut, totals cover the live ledger only; every `/api/usage` answer, cached or fresh, says so. */
+function withRetainedHistory<T extends object>(body: T): T | (T & { retainedHistory: { archiveRetentionDays: number } }) {
+  const trimmed = currentLedgerPublication(getConfigDir)?.trimmedPrefixBytes ?? 0;
+  return trimmed > 0 ? { ...body, retainedHistory: { archiveRetentionDays: USAGE_ARCHIVE_RETENTION_DAYS } } : body;
 }
 
 function configuredUsageKeyIds(config: OcxConfig): string[] {
@@ -359,7 +366,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
         && cached.timeZone === observedTimeZone
         && now < cached.expiresAt;
       if (cached && cachedValid && now < cached.freshUntil) {
-        return jsonResponse(refreshedUsageSummary(cached.summary, range, now));
+        return jsonResponse(withRetainedHistory(refreshedUsageSummary(cached.summary, range, now)));
       }
       if (cached && !cachedValid && !rewritten) discardUsageSummaryCacheEntry(cacheKey);
       if (filterRequested) {
@@ -386,7 +393,8 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
           snapshotWindowEnd: accumulator.snapshotWindow.end,
           ...(filteredAggregate.snapshotAt !== undefined ? { snapshotAt: new Date(filteredAggregate.snapshotAt).toISOString() } : {}),
         };
-        return unconfigured ? Response.json(body, { headers: { "cache-control": "no-store" } }) : jsonResponse(body);
+        const answer = withRetainedHistory(body);
+        return unconfigured ? Response.json(answer, { headers: { "cache-control": "no-store" } }) : jsonResponse(answer);
       }
 
       const configuredApiKeyIds = (config.apiKeys ?? []).map(key => key.id);
@@ -445,12 +453,12 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       } catch (failure) {
         // While the rebuild runs, a summary still valid for this file is the dated answer.
         if (failure instanceof UsageColdReadPendingError && cached && cachedValid && !ledgerCrossed()) {
-          return jsonResponse({ ...refreshedUsageSummary(cached.summary, range, now), snapshotAt: new Date(cached.revisionReadAt).toISOString() });
+          return jsonResponse(withRetainedHistory({ ...refreshedUsageSummary(cached.summary, range, now), snapshotAt: new Date(cached.revisionReadAt).toISOString() }));
         }
         throw failure;
       }
       if (ledgerCrossed()) throw new UsageColdReadPendingError("running");
-      return jsonResponse(cacheBaseSummaries(aggregate, now));
+      return jsonResponse(withRetainedHistory(cacheBaseSummaries(aggregate, now)));
     } catch (failure) {
       if (sessionGuard && sessionGuard(ctx, "dashboard")) return expiredUsageSession();
       if (failure instanceof UsageColdReadPendingError) {
