@@ -1,0 +1,97 @@
+import { createGunzip, createInflate } from "node:zlib";
+import { usageFromGemini } from "../adapters/google";
+import type { OcxUsage } from "../types";
+import { createPassthroughPayloadObserver } from "./agy-passthrough-send";
+import { recordKeyAttemptUsage, type RequestLogContext } from "./request-log";
+
+/** How long a finished response waits for its compressed copy to drain before the usage is given up. */
+const DRAIN_GRACE_MS = 100;
+const MAX_PENDING_WRITES = 256;
+const MAX_PENDING_BYTES = 1024 * 1024;
+const MAX_SSE_LINE_BYTES = 64 * 1024;
+
+/**
+ * Reads token usage from a relayed Cloud Code response without making the reader part of the
+ * client's backpressure, the request's settlement, or its failure modes: every fault and every
+ * bound gives the usage up and leaves the relayed bytes alone.
+ */
+export function observeAgyUsage(contentType: string | null, encoding: string | null, logCtx: RequestLogContext) {
+  let latest: OcxUsage | undefined;
+  let failed = false;
+  let lineBytes = 0;
+  const sse = contentType?.split(";")[0]?.trim().toLowerCase() === "text/event-stream";
+  const observer = createPassthroughPayloadObserver(contentType, null, 512 * 1024, payload => {
+    for (const envelope of Array.isArray(payload) ? payload : [payload]) {
+      if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) continue;
+      const response = (envelope as { response?: unknown }).response;
+      if (!response || typeof response !== "object" || Array.isArray(response)) continue;
+      const metadata = (response as { usageMetadata?: unknown }).usageMetadata;
+      if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) continue;
+      const raw = metadata as Record<string, unknown>;
+      const counters = ["promptTokenCount", "candidatesTokenCount", "cachedContentTokenCount", "thoughtsTokenCount"];
+      if (counters.some(key => raw[key] !== undefined && (typeof raw[key] !== "number" || !Number.isFinite(raw[key])))) continue;
+      latest = usageFromGemini(raw as Record<string, number>);
+    }
+  });
+  const coding = encoding?.trim().toLowerCase();
+  const format = coding === "gzip" || coding === "x-gzip" ? "gzip" : coding === "deflate" ? "deflate" : undefined;
+  // Fixed-size output blocks, so a highly compressible body cannot expand into one large buffer.
+  const decoder = format === "gzip" ? createGunzip({ chunkSize: 16_384 })
+    : format === "deflate" ? createInflate({ chunkSize: 16_384 }) : undefined;
+  const drained = decoder && Promise.withResolvers<void>();
+  let pending = 0;
+  // Wakes settlement itself rather than waiting for the decoder's native teardown.
+  const abandon = () => { failed = true; drained?.resolve(); decoder?.destroy(); };
+  const accept = (chunk: Uint8Array) => {
+    if (failed) return;
+    if (sse) {
+      // Scans only the new bytes, so the same stream gives the same verdict however it is chunked.
+      for (let start = 0; start < chunk.length;) {
+        const lf = chunk.indexOf(10, start);
+        lineBytes += (lf < 0 ? chunk.length : lf) - start;
+        if (lineBytes > MAX_SSE_LINE_BYTES) { abandon(); return; }
+        if (lf < 0) break;
+        lineBytes = 0;
+        start = lf + 1;
+      }
+    }
+    observer.observe(chunk);
+  };
+  decoder?.on("data", (part: Buffer) => {
+    try { accept(part); } catch { abandon(); }
+  });
+  decoder?.once("end", () => drained?.resolve());
+  decoder?.once("error", abandon);
+  decoder?.once("close", () => { if (!decoder.readableEnded) abandon(); });
+  if (coding && coding !== "identity" && !format) failed = true;
+  return {
+    /** Never throws: it runs inside the relay's pump, where a throw would read as a transport failure. */
+    observe(chunk: Uint8Array) {
+      if (failed || chunk.byteLength === 0) return;
+      try {
+        if (!decoder) { accept(chunk); return; }
+        if (pending >= MAX_PENDING_WRITES || decoder.writableLength + chunk.byteLength > MAX_PENDING_BYTES) {
+          abandon(); return;
+        }
+        pending++;
+        decoder.write(new Uint8Array(chunk), () => { pending--; });
+      } catch { abandon(); }
+    },
+    async finish(complete: boolean) {
+      if (!complete || failed) { abandon(); return; }
+      if (decoder && drained) {
+        const timer = setTimeout(abandon, DRAIN_GRACE_MS);
+        try { decoder.end(); await drained.promise; }
+        catch { abandon(); }
+        finally { clearTimeout(timer); }
+      }
+      if (failed) return;
+      observer.finish();
+      if (latest) {
+        recordKeyAttemptUsage(logCtx, latest);
+        // These are raw Gemini counters, not bridge-normalized zero defaults.
+        logCtx.usageWireParsed = false;
+      }
+    },
+  };
+}

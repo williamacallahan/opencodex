@@ -19,6 +19,7 @@ import { promisify } from "node:util";
 import { brotliDecompress, gunzip, inflate, zstdDecompress } from "node:zlib";
 import { admissionFields, resolveDataPlaneAdmissionSecret, withRequestAttribution, type DataPlaneAdmission } from "./auth-cors";
 import { logUnlabelledGenerateShape, type JsonScanners } from "./agy-unlabelled-shape";
+import { observeAgyUsage } from "./agy-passthrough-usage";
 import { withBodyHarnessSession, withHubWorkloadOperation } from "./request-attribution";
 import { readBoundedRequestBytes } from "./index/bounded-request";
 import { isDraining, tryAdmitTurn } from "./lifecycle";
@@ -883,10 +884,14 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     void quarantineVerifyRefusal(forObserver, upstream.headers.get("content-encoding"), choice.accountId, snapshot.generation, quotaWriterGeneration);
   }
   const finalUpstream = upstream;
+  const usageObserver = upstream.status >= 200 && upstream.status < 300 && GENERATE_METHOD.test(parts.method)
+    ? observeAgyUsage(upstream.headers.get("content-type"), upstream.headers.get("content-encoding"), logCtx) : undefined;
   return new Response(
     createSettledPassthroughBody({
       source: clientBody,
-      settle,
+      // The log write and the turn lease must not depend on the usage reader: a fault there settles anyway.
+      settle: status => { if (usageObserver) void usageObserver.finish(status === "complete").catch(() => {}).then(() => settle(status)); else settle(status); },
+      onChunk: usageObserver?.observe,
       abort: () => controller.abort(),
       isAborted: () => req.signal.aborted,
       onError: error => failLog("body", error, finalUpstream.reusedSocket),
