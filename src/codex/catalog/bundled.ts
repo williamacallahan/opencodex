@@ -746,11 +746,17 @@ export function loadCatalogForSync(path: string): RawCatalog | null {
     ?? catalog;
 }
 
-export function readCurrentCatalogOrCache(): RawCatalog | null {
+// A read-only parser may decline a file (for example while freezing a deeply nested
+// optional field). Preserve the independent-parse behavior rather than dropping its models.
+function currentCatalogFile(path: string, options?: { shared?: boolean }): RawCatalog | null {
+  return (options?.shared ? readCatalog(path, options) : null) ?? readCatalog(path);
+}
+
+export function readCurrentCatalogOrCache(options?: { shared?: boolean }): RawCatalog | null {
   const path = readCodexCatalogPath();
   const bundled = isDefaultCatalogPath(path) ? bundledCodexCatalogSnapshot() : null;
   if (bundled) return JSON.parse(JSON.stringify(bundled)) as RawCatalog;
-  return readCatalog(path) ?? readCatalog(activeCodexModelsCachePath());
+  return currentCatalogFile(path, options) ?? currentCatalogFile(activeCodexModelsCachePath(), options);
 }
 
 /**
@@ -761,12 +767,12 @@ export function readCurrentCatalogOrCache(): RawCatalog | null {
  * observed in the user's catalog/cache may be account-scoped even when this release does not know
  * it statically yet.
  */
-export function readCurrentCodexCatalog(): RawCatalog | null {
-  return readCatalog(readCodexCatalogPath());
+export function readCurrentCodexCatalog(options?: { shared?: boolean }): RawCatalog | null {
+  return currentCatalogFile(readCodexCatalogPath(), options);
 }
 
-export function readCurrentCodexModelsCache(): RawCatalog | null {
-  return readCatalog(activeCodexModelsCachePath());
+export function readCurrentCodexModelsCache(options?: { shared?: boolean }): RawCatalog | null {
+  return currentCatalogFile(activeCodexModelsCachePath(), options);
 }
 
 export function loadCatalogTemplate(): RawEntry | null {

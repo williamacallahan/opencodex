@@ -107,7 +107,7 @@ import type {
 } from "../convergence-types";
 import { modelCapabilities, modelInputModalities } from "./model-hints";
 import { configuredComboTargetModelsByProvider } from "./combo-member";
-import { resolveModelPolicy } from "../../providers/resolved-model-policy";
+import { freezeCatalogPolicyInput, resolveModelPolicy } from "../../providers/resolved-model-policy";
 
 /** Concurrent gatherRoutedModels callers with the same catalog identity share one live discovery.
  *  Keyed by gatherFlightKey so a different config cannot join or evict the wrong flight. */
@@ -388,7 +388,7 @@ export function captureProviderGather(
   // A present modelDefaultReasoningEfforts object is a whole-map catalog authority, including
   // explicit {}. enrichProviderFromRegistry already preserves/fills that contract; replacing it
   // with the resolver's per-key registry fill would turn "no configured default" into a seed default.
-  const provider = recursivelyFreeze(enriched);
+  const provider = freezeCatalogPolicyInput(name, enriched);
   const fastPolicyAuthority = captureFastPolicyAuthority(
     name,
     provider,

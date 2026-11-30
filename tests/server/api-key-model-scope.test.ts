@@ -6,7 +6,7 @@ import { join } from "node:path";
 // The schema this exercises is reached through `src/config`, the entry the
 // runtime evaluates first. Importing `config/schema/*` directly enters that
 // module cycle from the wrong end and throws a TDZ ReferenceError.
-import { loadConfig } from "../../src/config";
+import { loadConfig, saveConfig } from "../../src/config";
 import {
   admissionModelDeniedBody,
   AdmissionModelDeniedError,
@@ -18,8 +18,10 @@ import {
   routeAllowedByScope,
 } from "../../src/server/admission-model-scope";
 import { routeModel } from "../../src/router";
+import { startServer } from "../../src/server";
+import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 import type { OcxConfig } from "../../src/types";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { removeTreeAfterBackgroundWork, removeTreeWithRetry } from "../helpers/remove-tree";
 
 const KEY = "ocx_data_" + "a".repeat(40);
 const OTHER_KEY = "ocx_data_" + "b".repeat(40);
@@ -157,4 +159,58 @@ describe("per-key model and provider scope", () => {
     // to the permission fields rather than hardening the whole record.
     expect(loadKeysFrom([{ ...scoped, name: 7 }, open])).toHaveLength(2);
   });
+
+  test("GET /v1/models answers each key's own scope with each row's own limits, on a cold and a warm catalog", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ocx-key-scope-list-"));
+    process.env.OPENCODEX_HOME = home;
+    // Keyed admission needs a non-loopback bind: a loopback bind never reads the presented key
+    // and admits every caller as unscoped (resolveApiAdmission). The same setup as
+    // tests/server/api-key-attribution.test.ts, including its token environment.
+    const previousDataToken = process.env.OPENCODEX_API_AUTH_TOKEN;
+    const previousAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    process.env.OPENCODEX_ADMIN_AUTH_TOKEN = "admin-secret-for-key-scope";
+    const at = "2026-01-01T00:00:00.000Z";
+    const keys = {
+      beta: "ocx_data_" + "c".repeat(40),
+      alphaLarge: "ocx_data_" + "d".repeat(40),
+      open: OTHER_KEY,
+    };
+    saveConfig({
+      port: 0,
+      hostname: "0.0.0.0",
+      defaultProvider: "alpha-host",
+      providers: {
+        "alpha-host": { adapter: "openai-chat", baseUrl: "https://alpha-host.test/v1", liveModels: false, models: ["small", "large"], modelContextWindows: { small: 20000, large: 90000 } },
+        "beta-host": { adapter: "openai-chat", baseUrl: "https://beta-host.test/v1", liveModels: false, models: ["small"], modelContextWindows: { small: 30000 } },
+      },
+      apiKeys: [
+        { id: "beta", name: "beta", key: keys.beta, createdAt: at, allowedProviders: ["beta-host"] },
+        { id: "alpha-large", name: "alpha-large", key: keys.alphaLarge, createdAt: at, allowedModels: ["alpha-host/large"] },
+        { id: "open", name: "open", key: keys.open, createdAt: at },
+      ],
+    });
+    const server = startServer(0);
+    try {
+      const routedRows = async (key: string) => {
+        const response = await fetch(new URL("/v1/models", server.url), { headers: { authorization: `Bearer ${key}` } });
+        expect(response.status).toBe(200);
+        const body = await response.json() as { data: Array<{ id: string; context_window?: number }> };
+        return body.data.filter(row => /^(alpha|beta)-host\//.test(row.id)).map(row => `${row.id}:${row.context_window}`).sort();
+      };
+      // The second pass of each key is answered with the prepared policy and shared parse warm.
+      for (let pass = 0; pass < 2; pass++) {
+        expect(await routedRows(keys.open)).toEqual(["alpha-host/large:90000", "alpha-host/small:20000", "beta-host/small:30000"]);
+        expect(await routedRows(keys.beta)).toEqual(["beta-host/small:30000"]);
+        expect(await routedRows(keys.alphaLarge)).toEqual(["alpha-host/large:90000"]);
+      }
+    } finally {
+      await server.stop(true);
+      await removeTreeAfterBackgroundWork(home);
+      if (previousDataToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+      else process.env.OPENCODEX_API_AUTH_TOKEN = previousDataToken;
+      if (previousAdminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+      else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = previousAdminToken;
+    }
+  }, { timeout: SERVER_BUDGET_MS });
 });

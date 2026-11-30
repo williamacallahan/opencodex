@@ -60,13 +60,16 @@ function settleMsFor(revision: FileRevision): number {
 export class FileRevisionMemo<T> {
   private entry: { path: string; revision: FileRevision; value: T } | null = null;
 
-  constructor(private readonly options: { privateFile: boolean }) {}
+  constructor(private readonly options: { privateFile: boolean; now?: () => number }) {}
 
-  /** The current revision of `path`, for {@link remember}'s `readFrom`; null when it cannot be read. */
-  revisionOf(path: string): (FileRevision & { mode: bigint }) | null {
+  /**
+   * The current revision of `path`, stamped with the clock at this stat, for {@link remember}'s
+   * `readFrom`; null when it cannot be read. Take it immediately before reading the bytes.
+   */
+  revisionOf(path: string): (FileRevision & { mode: bigint; takenAtMs: number }) | null {
     try {
       const { dev, ino, size, mtimeNs, ctimeNs, mode } = statSync(path, { bigint: true });
-      return { dev, ino, size, mtimeNs, ctimeNs, mode };
+      return { dev, ino, size, mtimeNs, ctimeNs, mode, takenAtMs: (this.options.now ?? Date.now)() };
     } catch {
       return null;
     }
@@ -86,16 +89,18 @@ export class FileRevisionMemo<T> {
 
   /**
    * Keep `value` for `path`. `readFrom` is the revision taken before the bytes were read: a file
-   * replaced between that read and now must not lend its revision to the older content. A file
-   * changed (mtime or ctime, whichever is later) within {@link FILE_REVISION_SETTLE_MS} (or
-   * {@link COARSE_FILE_REVISION_SETTLE_MS} when its timestamps are whole seconds) is not kept at all: a second write inside the timestamp
-   * granularity could leave its revision unchanged, and a value kept now would be served once that
-   * window passed.
+   * replaced between that read and now must not lend its revision to the older content. It must
+   * also have been settled when the read started, not merely by now: a file changed (mtime or
+   * ctime, whichever is later) within {@link FILE_REVISION_SETTLE_MS} (or
+   * {@link COARSE_FILE_REVISION_SETTLE_MS} when its timestamps are whole seconds) of the read
+   * start can be rewritten in place inside the timestamp granularity while the read is under way,
+   * leaving the same revision over different bytes, and a slow read must not turn that window into
+   * a kept value.
    */
-  remember(path: string, value: T, readFrom: FileRevision | null): void {
+  remember(path: string, value: T, readFrom: (FileRevision & { takenAtMs: number }) | null): void {
     const after = this.revisionOf(path);
     this.entry = after && readFrom && sameFileRevision(readFrom, after)
-      && Date.now() - statTimeMs(lastChangeNs(after)) >= settleMsFor(after)
+      && readFrom.takenAtMs - statTimeMs(lastChangeNs(readFrom)) >= settleMsFor(readFrom)
       ? { path, revision: after, value }
       : null;
   }

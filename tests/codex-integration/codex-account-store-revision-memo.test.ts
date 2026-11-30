@@ -1,16 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
-import { FILE_REVISION_SETTLE_MS, FileRevisionMemo, type FileRevision } from "../../src/lib/file-identity";
+import { COARSE_FILE_REVISION_SETTLE_MS, FILE_REVISION_SETTLE_MS, FileRevisionMemo, statTimeMs, type FileRevision } from "../../src/lib/file-identity";
 import {
   getCodexAccountCredential,
   readCodexAccountRecord,
   saveCodexAccountCredential,
 } from "../../src/codex/account-store";
 import { readCatalog } from "../../src/codex/catalog/parsing";
+import { readCurrentCodexCatalog, readCurrentCodexModelsCache } from "../../src/codex/catalog/bundled";
 import { getMainAccountCredentialStatus } from "../../src/codex/main-account";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -197,6 +198,49 @@ describe("the revision memo keeps only a settled revision", () => {
   });
 });
 
+describe("a revision is kept only if it had settled when the read started", () => {
+  test("a read that starts inside the settle window and ends outside it keeps nothing", async () => {
+    const path = join(home, "slow-read.json");
+    const memo = new FileRevisionMemo<string>({ privateFile: false });
+    writeFileSync(path, "A");
+    const readFrom = memo.revisionOf(path);
+    // The bytes were read here; a same-length rewrite inside the timestamp granularity may follow,
+    // and the reader is delayed past the window before it reports.
+    await settle();
+    memo.remember(path, "A", readFrom);
+    expect(memo.recall(path)).toBeUndefined();
+    writeFileSync(path, "B");
+    expect(memo.recall(path)).toBeUndefined();
+  });
+
+  test("whole-second timestamps need the coarse window to have passed at the read start", () => {
+    const path = join(home, "coarse-read.json");
+    writeFileSync(path, "A");
+    const lastChangeMs = (() => {
+      const { mtimeNs, ctimeNs } = statSync(path, { bigint: true });
+      return statTimeMs(mtimeNs > ctimeNs ? mtimeNs : ctimeNs);
+    })();
+    const wholeSecond = (clock: () => number) => new class extends FileRevisionMemo<string> {
+      override revisionOf(target: string) {
+        const revision = super.revisionOf(target);
+        return revision && { ...revision, mtimeNs: revision.mtimeNs - (revision.mtimeNs % 1_000_000_000n), ctimeNs: revision.ctimeNs - (revision.ctimeNs % 1_000_000_000n) };
+      }
+    }({ privateFile: false, now: clock });
+    // Read started one second after a whole-second write: inside the 2 s window, so not kept,
+    // and a later clock at report time changes nothing.
+    let now = lastChangeMs + 1_000;
+    const early = wholeSecond(() => now);
+    const startedEarly = early.revisionOf(path);
+    now = lastChangeMs + 10 * COARSE_FILE_REVISION_SETTLE_MS;
+    early.remember(path, "A", startedEarly);
+    expect(early.recall(path)).toBeUndefined();
+    // Read started after the window: kept.
+    const late = wholeSecond(() => now);
+    late.remember(path, "A", late.revisionOf(path));
+    expect(late.recall(path)).toBe("A");
+  });
+});
+
 describe("a revision with whole-second timestamps settles slower", () => {
   // Real filesystems with fine ctime cannot be made to report a whole-second ctime, and a real ctime
   // is always the moment of the last utimes call, so the stat is given a whole-second ctime: the
@@ -206,7 +250,7 @@ describe("a revision with whole-second timestamps settles slower", () => {
       super({ privateFile: false });
     }
 
-    override revisionOf(path: string): (FileRevision & { mode: bigint }) | null {
+    override revisionOf(path: string): (FileRevision & { mode: bigint; takenAtMs: number }) | null {
       const revision = super.revisionOf(path);
       if (!revision) return null;
       const source = this.ctimeFollowsMtime ? revision.mtimeNs : revision.ctimeNs;
@@ -262,4 +306,44 @@ describe("a revision whose mtime is old but whose ctime is recent", () => {
     memo.remember(path, "parsed", memo.revisionOf(path));
     expect(memo.recall(path)).toBeUndefined();
   });
+});
+
+describe("native catalog readers for a request share one parse per file revision", () => {
+  const previousCodexHome = process.env.CODEX_HOME;
+  const catalogBody = (slug: string) => JSON.stringify({ models: [{ slug, context_window: 1000 }] });
+
+  afterEach(() => {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
+  });
+
+  for (const [label, fileName, read] of [
+    ["models cache", "models_cache.json", readCurrentCodexModelsCache],
+    ["catalog", "opencodex-catalog.json", readCurrentCodexCatalog],
+  ] as const) {
+    test(`the ${label} reader is shared and frozen on request, free to edit otherwise, and follows a rewrite`, async () => {
+      process.env.CODEX_HOME = home;
+      const path = join(home, fileName);
+      writeFileSync(path, catalogBody("model-a"));
+      await settle();
+      const shared = read({ shared: true })!;
+      expect(shared.models?.[0]?.slug).toBe("model-a");
+      expect(() => { (shared.models![0] as { slug: string }).slug = "edited"; }).toThrow(TypeError);
+      expect(read({ shared: true })).toBe(shared);
+
+      const own = read()!;
+      (own.models![0] as { slug: string }).slug = "mine";
+      own.models!.push({ slug: "added" });
+      expect(own).not.toBe(shared);
+      expect(read({ shared: true })?.models?.map(entry => entry.slug)).toEqual(["model-a"]);
+      expect(read()?.models?.map(entry => entry.slug)).toEqual(["model-a"]);
+
+      writeFileSync(path, catalogBody("model-b-longer"));
+      expect(read({ shared: true })?.models?.[0]?.slug).toBe("model-b-longer");
+      writeFileSync(path, "{ not json");
+      expect(read({ shared: true })).toBeNull();
+      unlinkSync(path);
+      expect(read({ shared: true })).toBeNull();
+    });
+  }
 });

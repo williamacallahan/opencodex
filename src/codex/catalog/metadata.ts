@@ -858,10 +858,10 @@ export function observedAccountBoundNativeEntries(
  */
 export function accountBoundNativeOpenAiSlugs(
   observedEntries: readonly RawEntry[] = [
-    ...(readCurrentCodexModelsCache()?.models ?? []).filter(isPlainObject),
+    ...(readCurrentCodexModelsCache({ shared: true })?.models ?? []).filter(isPlainObject),
     // Existing generated rows are also safe to reuse after a process starts without a cache
     // invalidation pass; bare user-authored catalog rows are intentionally not trusted here.
-    ...(readCurrentCodexCatalog()?.models ?? []).filter(entry =>
+    ...(readCurrentCodexCatalog({ shared: true })?.models ?? []).filter(entry =>
       isPlainObject(entry) && trustedAccountBoundNativeCatalogSlug(entry) !== undefined),
   ],
 ): string[] {
@@ -883,8 +883,8 @@ export function accountBoundNativeOpenAiSlugs(
 export function accountBoundNativeOpenAiSlugsBySelector(
   config: AccountSelectorConfig,
   observedEntries: readonly RawEntry[] = [
-    ...(readCurrentCodexModelsCache()?.models ?? []).filter(isPlainObject),
-    ...(readCurrentCodexCatalog()?.models ?? []).filter(entry =>
+    ...(readCurrentCodexModelsCache({ shared: true })?.models ?? []).filter(isPlainObject),
+    ...(readCurrentCodexCatalog({ shared: true })?.models ?? []).filter(entry =>
       isPlainObject(entry) && trustedAccountBoundNativeCatalogSlug(entry) !== undefined),
   ],
 ): ReadonlyMap<string, readonly string[]> {
@@ -925,7 +925,7 @@ export function observedAccountBoundNativeOpenAiSlugs(
 }
 
 function catalogNativeSlugs(): string[] {
-  const cat = readCurrentCatalogOrCache();
+  const cat = readCurrentCatalogOrCache({ shared: true });
   const models = (cat?.models ?? []).filter(isPlainObject);
   const live = models.flatMap(entry => {
     const slug = typeof entry.slug === "string" ? entry.slug : "";

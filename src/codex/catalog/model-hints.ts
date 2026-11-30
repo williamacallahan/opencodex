@@ -94,7 +94,7 @@ import type { CatalogModel } from "./parsing";
 import { disabledNativeSlugs, hasComboTargets, hasNativeOpenAiCapabilityMetadata, NATIVE_GPT56_MAX_INPUT_TOKENS, nativeContextLimits, nativeOpenAiCapabilityDisplayName, nativeDefaultReasoningEffort, nativeInputModalities, nativeOpenAiAutoCompactTokenLimit, nativeOpenAiContextWindow, nativeOpenAiMaxInputTokens, nativeOpenAiMaxOutputTokens, nativeOpenAiSlugs, nativeParallelToolCalls, nativeReasoningEfforts } from "./metadata";
 import { deriveComboCatalogModel, normalizedOpenAiApiSignature, openAiApiCollisionWarnings, replaceLastComboCatalogOmissions, warnUncataloguedComboOnce } from "./aggregation";
 import type { ComboCatalogOmission } from "./aggregation";
-import { clampObservedModelLimits, resolveModelPolicy } from "../../providers/resolved-model-policy";
+import { catalogRowModelPolicy, clampObservedModelLimits } from "../../providers/resolved-model-policy";
 import { mapFill } from "../../providers/resolved-model-policy-merge";
 import type { CatalogGatherProviderAuthEvidence } from "./filesystem-evidence";
 import type {
@@ -290,15 +290,7 @@ export function applyProviderConfigHints(
   metadataConfigDir?: string,
   includeVisionSidecar = true,
 ): CatalogModel {
-  const staticPolicy = resolveModelPolicy({
-    providerName: name,
-    modelId: model.id,
-    provider: prov,
-    transportMatchedRegistry: false,
-    modelCapabilities: prov.modelCapabilities?.[model.id],
-    ...(prov.authMode ? { effectiveAuth: { authMode: prov.authMode } } : {}),
-    ...(effectiveAlias !== undefined ? { effectiveAlias } : {}),
-  });
+  const modelPolicy = catalogRowModelPolicy(name, prov, model.id);
   const displayName = configuredModelDisplayName(prov, model.id);
   // The alias decision is resolved once at flight admission (captureProviderGather) and threaded
   // through as `effectiveAlias`. Re-deriving it here would read PROVIDER_REGISTRY after admission,
@@ -308,22 +300,22 @@ export function applyProviderConfigHints(
   const providerAlias = typeof effectiveAlias === "string" || effectiveAlias === null
     ? effectiveAlias
     : model.providerAlias;
-  const configuredCap = staticPolicy.model.contextWindow ?? configuredContextWindow(prov, model.id);
-  const configuredMaxInput = staticPolicy.model.maxInputTokens;
+  const configuredCap = modelPolicy.contextWindow ?? configuredContextWindow(prov, model.id);
+  const configuredMaxInput = modelPolicy.maxInputTokens;
   const azureMetadata = azureVendorModelMetadata(prov.baseUrl, model.id, metadataConfigDir);
   const maxOutputTokens = routedMaxOutputTokens(name, prov, model, model.id, metadataModelIdCaseFold, metadataConfigDir);
   const configuredAutoCompact = configuredAutoCompactTokenLimit(prov, model.id);
   // The resolver owns exact capability precedence and legacy exact/colon-family/case-fold fallback.
   // Removing an exact capability row therefore returns this projection to legacy-map inference.
-  const resolvedModalities = staticPolicy.model.inputModalities ?? model.inputModalities
+  const resolvedModalities = modelPolicy.inputModalities ?? model.inputModalities
     ?? (azureMetadata?.input ? modelInputModalities({ id: model.id, input_modalities: azureMetadata.input }, undefined) : undefined);
   const inputModalities = resolvedModalities ? [...resolvedModalities] : undefined;
   const reasoningSource = reasoningHintSources.get(model) ?? model;
   const declaredCapabilities = declaredModelCapabilities(prov.modelCapabilities, model.id);
   const reasoningCapabilities: Partial<CatalogModel> = {};
   for (const field of REASONING_CAPABILITY_FIELDS) {
-    const value = modelInList(prov.noReasoningModels, model.id) ? staticPolicy.model[field]
-      : declaredCapabilities?.[field] ?? reasoningSource[field] ?? staticPolicy.model[field];
+    const value = modelInList(prov.noReasoningModels, model.id) ? modelPolicy[field]
+      : declaredCapabilities?.[field] ?? reasoningSource[field] ?? modelPolicy[field];
     if (typeof value === "boolean") reasoningCapabilities[field] = value;
   }
   if (reasoningCapabilities.supportsReasoning === false) {
@@ -336,9 +328,9 @@ export function applyProviderConfigHints(
   const suppressSyntheticMax = modelRecordValue(prov.modelSuppressSyntheticMax, model.id)
     ?? (model.antigravityEffortWireModelIds !== undefined);
   const defaultReasoningEffort = reasoningCapabilities.supportsReasoningEffort === false ? undefined
-    : staticPolicy.model.defaultReasoningEffort ?? reasoningSource.defaultReasoningEffort;
-  const supportsReasoningSummaries = staticPolicy.model.supportsReasoningSummaries;
-  const supportsVerbosity = staticPolicy.model.supportsVerbosity;
+    : modelPolicy.defaultReasoningEffort ?? reasoningSource.defaultReasoningEffort;
+  const supportsReasoningSummaries = modelPolicy.supportsReasoningSummaries;
+  const supportsVerbosity = modelPolicy.supportsVerbosity;
   const fastPolicy = fastPolicyForModel(prov, model.id, name);
   // Frozen gather providers retain the captured Fast authority. That late/captured eligibility
   // owns catalog publication, including an explicit provider-level false.
@@ -365,7 +357,7 @@ export function applyProviderConfigHints(
   // 已发现窗口只允许被配置值压低；缺窗口时，已开的 Context cap 就是实际窗口。
   const discoveredWindow = githubCopilotCatalogContextWindow(name, prov, model.id,
     !model.contextWindowInference && typeof model.contextWindow === "number" && model.contextWindow > 0 ? model.contextWindow : undefined);
-  const projectedLimits = clampObservedModelLimits(staticPolicy.model, {
+  const projectedLimits = clampObservedModelLimits(modelPolicy, {
     ...(discoveredWindow !== undefined ? { contextWindow: discoveredWindow } : {}),
     ...(typeof model.maxInputTokens === "number" && model.maxInputTokens > 0 ? { maxInputTokens: model.maxInputTokens } : {}),
   });

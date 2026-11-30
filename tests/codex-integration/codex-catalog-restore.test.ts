@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { restoreCodexCatalog } from "../../src/codex/catalog";
+import { readCurrentCodexCatalog } from "../../src/codex/catalog/bundled";
+import { FILE_REVISION_SETTLE_MS } from "../../src/lib/file-identity";
 import { resolveCodexCatalogSerializationDatabasePath, resolveEffectiveUserIdentity } from "../../src/codex/user-identity";
 import { flushWindowsSecretAclReapsBeforeRemoval } from "../../src/lib/windows-secret-acl";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -128,6 +130,25 @@ describe("Codex catalog restore", () => {
     expect(result).toMatchObject({ removed: 1, kept: 2 });
     const slugs = JSON.parse(readFileSync(catalogPath, "utf8")).models.map((m: { slug: string }) => m.slug);
     expect(slugs).toEqual(["gpt-5.5", "user-native"]);
+  }, { timeout: 15_000 });
+
+  test("restore rewrites the catalog while a read-only reader holds the frozen shared parse", async () => {
+    const catalogPath = join(codexHome, "catalog.json");
+    writeFileSync(join(codexHome, "config.toml"), 'model_catalog_json = "catalog.json"\n', "utf8");
+    writeFileSync(catalogPath, JSON.stringify({
+      models: [
+        { slug: "gpt-5.5", base_instructions: "You are Codex." },
+        { slug: "opencode-go/deepseek-v4.1-flash" },
+      ],
+    }, null, 2) + "\n");
+    await Bun.sleep(FILE_REVISION_SETTLE_MS + 30);
+    const shared = readCurrentCodexCatalog({ shared: true })!;
+    expect(readCurrentCodexCatalog({ shared: true })).toBe(shared);
+    expect(Object.isFrozen(shared)).toBe(true);
+
+    // Restore rewrites the catalog: a writer handed the frozen shared parse would throw here.
+    expect(restoreCodexCatalog()).toMatchObject({ removed: 1, kept: 1 });
+    expect(readCurrentCodexCatalog({ shared: true })?.models?.map(m => m.slug)).toEqual(["gpt-5.5"]);
   }, { timeout: 15_000 });
 
   test.each([false, true])("restore excludes retired native rows with backup=%s", withBackup => {
