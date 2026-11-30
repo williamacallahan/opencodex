@@ -733,3 +733,29 @@ describe("a request cancelled during its decode is not admitted", () => {
     await blocker;
   });
 });
+
+describe("a decode whose caller cancelled is not waited for or run", () => {
+  test("an aborted queued request rejects before the head decode ends, is never decoded, and the queue goes on", async () => {
+    let headDone = false;
+    const head = decodeRequestBody(gzipSync(Buffer.alloc(96 * 1024 * 1024)), "gzip").then(bytes => { headDone = true; return bytes.byteLength; });
+    const controller = new AbortController();
+    const reason = new Error("client went away");
+    // These bytes are not gzip: decoding them would reject with a decode error, not the abort reason.
+    const queued = decodeRequestBody(new Uint8Array([1, 2, 3, 4]), "gzip", undefined, controller.signal)
+      .then(() => "decoded" as const, (error: unknown) => error);
+    const following = decodeRequestBody(gzipSync(Buffer.from("ok")), "gzip");
+    await Bun.sleep(5);
+    controller.abort(reason);
+    expect(await queued).toBe(reason);
+    expect(headDone).toBe(false);
+    expect(new TextDecoder().decode(await following)).toBe("ok");
+    expect(await head).toBe(96 * 1024 * 1024);
+  });
+
+  test("a request aborted before it is queued rejects with its reason", async () => {
+    const reason = new Error("already gone");
+    const outcome = await decodeRequestBody(gzipSync(Buffer.from("ok")), "gzip", undefined, AbortSignal.abort(reason))
+      .then(() => "decoded" as const, (error: unknown) => error);
+    expect(outcome).toBe(reason);
+  });
+});

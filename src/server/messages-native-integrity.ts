@@ -206,7 +206,7 @@ export async function publicStrictMessagesResponse(response: Response, mask: Cre
         const readSignal = AbortSignal.any([signal, AbortSignal.timeout(BOUNDED_BODY_TIMEOUT_MS)]);
         const read = await readBoundedResponseBytes(response, { maxBytes: BOUNDED_BODY_MAX_BYTES, signal: readSignal });
         if (read.oversized) throw new RangeError("Encoded refusal exceeds inspection limit");
-        const decoded = await decodeRequestBody(read.bytes, coding, BOUNDED_BODY_MAX_BYTES);
+        const decoded = await decodeRequestBody(read.bytes, coding, BOUNDED_BODY_MAX_BYTES, readSignal);
         // The deadline covers the decode too: past it the diagnostic is withheld like any other timeout.
         readSignal.throwIfAborted();
         const text = new TextDecoder().decode(decoded);

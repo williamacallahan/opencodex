@@ -4,7 +4,7 @@
  * ingesting the whole ledger.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -119,5 +119,41 @@ describe("inline rebuild ceiling", () => {
     const meta = await openRequestHistoryIndex();
     expect(meta.indexedRows).toBe(40);
     expect(rowsInIndex()).toBe(40);
+  });
+});
+
+describe("an inline reset replaces the index file instead of emptying it", () => {
+  // An open descriptor keeps the old file's inode allocated, so a new file can never reuse its number.
+  let pinnedOldIndex: number | undefined;
+  afterEach(() => {
+    if (pinnedOldIndex !== undefined) closeSync(pinnedOldIndex);
+    pinnedOldIndex = undefined;
+  });
+
+  async function indexLargeLedger(): Promise<{ indexPath: string; inodeBefore: number }> {
+    writeLedger(ledger(40));
+    const { dbPath } = await openRequestHistoryIndex();
+    expect(rowsInIndex()).toBe(40);
+    pinnedOldIndex = openSync(dbPath, "r");
+    setRequestHistoryInlineRebuildMaxBytesForTests(1024);
+    return { indexPath: dbPath, inodeBefore: statSync(dbPath).ino };
+  }
+
+  test("a ledger rewritten in place to a small one gets a new index file holding exactly its rows", async () => {
+    const { indexPath, inodeBefore } = await indexLargeLedger();
+    writeFileSync(usageLogPath(), ledger(3));
+    const meta = await openRequestHistoryIndex();
+    expect(statSync(indexPath).ino).not.toBe(inodeBefore);
+    expect(meta.indexedRows).toBe(3);
+    expect(rowsInIndex()).toBe(3);
+  });
+
+  test("a ledger that disappears gets a new, empty index file", async () => {
+    const { indexPath, inodeBefore } = await indexLargeLedger();
+    rmSync(usageLogPath());
+    const meta = await openRequestHistoryIndex();
+    expect(statSync(indexPath).ino).not.toBe(inodeBefore);
+    expect(meta.indexedRows).toBe(0);
+    expect(rowsInIndex()).toBe(0);
   });
 });

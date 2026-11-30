@@ -21,7 +21,7 @@ import {
   setRequestHistoryWorkerRebuildMinBytesForTests,
 } from "../../src/routing/history/indexer";
 import { RebuildWorkerJob } from "../../src/routing/history/rebuild-job";
-import { ingestSourceTail, metaValue, RequestHistoryIndexStaleError, resetAndCreateSchema } from "../../src/routing/history/ingest";
+import { ingestSourceTail, metaValue, readIngestBaseline, RequestHistoryIndexStaleError, resetAndCreateSchema } from "../../src/routing/history/ingest";
 import { HISTORY_META_KEYS } from "../../src/routing/history/schema";
 import { resetUsageReadCacheForTests, usageLogPath, type PersistedUsageEntry } from "../../src/usage/log";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
@@ -208,14 +208,14 @@ describe("request-history locators and attempts", () => {
       resetAndCreateSchema(db);
       // A real SQLite abort on the first attempt row, which only the 501st request has.
       db.exec("CREATE TRIGGER inject_failure BEFORE INSERT ON request_attempts BEGIN SELECT RAISE(ABORT, 'injected'); END");
-      expect(() => ingestSourceTail(db, usageLogPath(), 0)).toThrow();
+      expect(() => ingestSourceTail(db, usageLogPath(), { offset: 0, inOversizedRecord: false })).toThrow();
       const present = (db.query("SELECT count(*) AS count FROM requests").get() as { count: number }).count;
       expect(present).toBe(500);
       expect(metaValue(db, HISTORY_META_KEYS.indexedRows)).toBe("500");
       expect(metaValue(db, HISTORY_META_KEYS.indexedOffset)).toBe(String(firstBatchBytes));
 
       db.exec("DROP TRIGGER inject_failure");
-      expect(ingestSourceTail(db, usageLogPath(), Number(metaValue(db, HISTORY_META_KEYS.indexedOffset)))).toBe(1);
+      expect(ingestSourceTail(db, usageLogPath(), readIngestBaseline(db))).toBe(1);
       expect(metaValue(db, HISTORY_META_KEYS.indexedRows)).toBe("501");
       expect((db.query("SELECT count(*) AS count FROM requests").get() as { count: number }).count).toBe(501);
     } finally {
@@ -237,10 +237,33 @@ describe("request-history locators and attempts", () => {
       second.exec(`CREATE TEMP TRIGGER other_process AFTER UPDATE ON schema_meta
         WHEN NEW.key = 'indexed_rows' AND NEW.value = '500'
         BEGIN UPDATE schema_meta SET value = '1' WHERE key = 'indexed_offset'; END`);
-      expect(() => ingestSourceTail(second, usageLogPath(), 0)).toThrow(RequestHistoryIndexStaleError);
+      expect(() => ingestSourceTail(second, usageLogPath(), { offset: 0, inOversizedRecord: false })).toThrow(RequestHistoryIndexStaleError);
       const count = (first.query("SELECT count(*) AS count FROM requests").get() as { count: number }).count;
       expect(count).toBe(500);
       expect(metaValue(first, HISTORY_META_KEYS.indexedRows)).toBe("500");
+    } finally {
+      second.close();
+      first.close();
+    }
+  });
+
+  test("a pass compares against its caller's snapshot, so an index another connection advanced since is left alone", async () => {
+    let text = "";
+    for (let index = 0; index < 10; index++) text += `${JSON.stringify(entry(`row-${index}`, 1_000 + index))}\n`;
+    writeLedger(text);
+    const file = join(testDir, "snapshot.sqlite");
+    const first = new Database(file, { create: true });
+    const second = new Database(file);
+    try {
+      first.exec("PRAGMA journal_mode = WAL");
+      resetAndCreateSchema(first);
+      const snapshot = readIngestBaseline(first);
+      expect(snapshot).toEqual({ offset: 0, inOversizedRecord: false });
+      // The other connection indexes the whole ledger after the first caller took its snapshot.
+      expect(ingestSourceTail(second, usageLogPath(), readIngestBaseline(second))).toBe(10);
+      expect(() => ingestSourceTail(first, usageLogPath(), snapshot)).toThrow(RequestHistoryIndexStaleError);
+      expect(metaValue(first, HISTORY_META_KEYS.indexedOffset)).toBe(String(Buffer.byteLength(text)));
+      expect(metaValue(first, HISTORY_META_KEYS.indexedRows)).toBe("10");
     } finally {
       second.close();
       first.close();
@@ -252,7 +275,7 @@ describe("request-history locators and attempts", () => {
     const db = new Database(":memory:");
     try {
       resetAndCreateSchema(db);
-      expect(() => ingestSourceTail(db, usageLogPath(), 10_000)).toThrow(RequestHistoryIndexStaleError);
+      expect(() => ingestSourceTail(db, usageLogPath(), { offset: 10_000, inOversizedRecord: false })).toThrow(RequestHistoryIndexStaleError);
       expect(metaValue(db, HISTORY_META_KEYS.indexedOffset)).toBe("0");
     } finally {
       db.close();

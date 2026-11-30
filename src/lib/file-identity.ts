@@ -30,6 +30,21 @@ export function sameFileRevision(a: FileRevision, b: FileRevision): boolean {
 export const FILE_REVISION_SETTLE_MS = 50;
 
 /**
+ * A filesystem that rounds timestamps to whole seconds (FAT, some network mounts, old ext3) shows
+ * mtime and ctime with a zero nanosecond part; a rewrite of the same size anywhere in that second
+ * leaves the revision unchanged, so such a revision settles only after two seconds.
+ */
+export const COARSE_FILE_REVISION_SETTLE_MS = 2_000;
+
+const NS_PER_SECOND = 1_000_000_000n;
+
+function settleMsFor(revision: FileRevision): number {
+  return revision.mtimeNs % NS_PER_SECOND === 0n && revision.ctimeNs % NS_PER_SECOND === 0n
+    ? COARSE_FILE_REVISION_SETTLE_MS
+    : FILE_REVISION_SETTLE_MS;
+}
+
+/**
  * One parsed file, served while its revision is the one it was parsed from.
  *
  * The revision is the only invalidation: no time to live. `privateFile` also requires mode 0600
@@ -67,14 +82,15 @@ export class FileRevisionMemo<T> {
   /**
    * Keep `value` for `path`. `readFrom` is the revision taken before the bytes were read: a file
    * replaced between that read and now must not lend its revision to the older content. A file
-   * modified within {@link FILE_REVISION_SETTLE_MS} is not kept at all: a second write inside the
-   * timestamp granularity could leave its revision unchanged, and a value kept now would be served
-   * once that window passed.
+   * modified within {@link FILE_REVISION_SETTLE_MS} (or {@link COARSE_FILE_REVISION_SETTLE_MS} when
+   * its timestamps are whole seconds) is not kept at all: a second write inside the timestamp
+   * granularity could leave its revision unchanged, and a value kept now would be served once that
+   * window passed.
    */
   remember(path: string, value: T, readFrom: FileRevision | null): void {
     const after = this.revisionOf(path);
     this.entry = after && readFrom && sameFileRevision(readFrom, after)
-      && Date.now() - statTimeMs(after.mtimeNs) >= FILE_REVISION_SETTLE_MS
+      && Date.now() - statTimeMs(after.mtimeNs) >= settleMsFor(after)
       ? { path, revision: after, value }
       : null;
   }

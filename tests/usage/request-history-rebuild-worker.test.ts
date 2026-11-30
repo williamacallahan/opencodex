@@ -41,6 +41,9 @@ import { flushWindowsSecretAclReapsBeforeRemoval } from "../../src/lib/windows-s
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
+// An ingest starting at the ledger's first byte, outside any oversized record.
+const FROM_START = { offset: 0, inOversizedRecord: false };
+
 let testDir = "";
 let previousHome: string | undefined;
 
@@ -364,18 +367,18 @@ describe("request-history unchanged partial tail", () => {
       const complete = JSON.stringify(entry("complete", 1)) + "\n";
       const partial = JSON.stringify(entry("partial", 2));
       fs.writeFileSync(path, complete + partial);
-      expect(ingestSourceTail(handle, path, 0)).toBe(1);
+      expect(ingestSourceTail(handle, path, FROM_START)).toBe(1);
       const offset = Buffer.byteLength(complete);
       const changes = () => (handle.query("SELECT total_changes() AS n").get() as { n: number }).n;
       const before = changes();
       const read = spyOn(fs, "readSync");
       try {
-        for (let index = 0; index < 3; index++) expect(ingestSourceTail(handle, path, offset)).toBe(0);
+        for (let index = 0; index < 3; index++) expect(ingestSourceTail(handle, path, { offset, inOversizedRecord: false })).toBe(0);
         expect(read).not.toHaveBeenCalled();
         expect(changes()).toBe(before);
         expect(Number(metaValue(handle, HISTORY_META_KEYS.indexedOffset))).toBe(offset);
         fs.appendFileSync(path, "\n");
-        expect(ingestSourceTail(handle, path, offset)).toBe(1);
+        expect(ingestSourceTail(handle, path, { offset, inOversizedRecord: false })).toBe(1);
         expect(Number(metaValue(handle, HISTORY_META_KEYS.indexedRows))).toBe(2);
       } finally {
         read.mockRestore();
@@ -386,21 +389,21 @@ describe("request-history unchanged partial tail", () => {
   test("same-size edits, replacements and paths invalidate an observation", () => {
     withIndex((handle, path) => {
       fs.writeFileSync(path, "partial");
-      ingestSourceTail(handle, path, 0);
+      ingestSourceTail(handle, path, FROM_START);
       const read = spyOn(fs, "readSync");
       try {
         fs.writeFileSync(path, "changed");
         const clock = new Date(Date.now() - 10_000);
         fs.utimesSync(path, clock, clock);
-        ingestSourceTail(handle, path, 0);
+        ingestSourceTail(handle, path, FROM_START);
         expect(read).toHaveBeenCalledTimes(1);
         fs.writeFileSync(`${path}.next`, "replace");
         fs.renameSync(`${path}.next`, path);
-        ingestSourceTail(handle, path, 0);
+        ingestSourceTail(handle, path, FROM_START);
         expect(read).toHaveBeenCalledTimes(2);
         const other = `${path}.other`;
         fs.writeFileSync(other, "another");
-        ingestSourceTail(handle, other, 0);
+        ingestSourceTail(handle, other, FROM_START);
         expect(read).toHaveBeenCalledTimes(3);
       } finally {
         read.mockRestore();
@@ -411,14 +414,14 @@ describe("request-history unchanged partial tail", () => {
   test("schema reset and a new database handle do not reuse old tail state", () => {
     withIndex((handle, path) => {
       fs.writeFileSync(path, "partial");
-      ingestSourceTail(handle, path, 0);
+      ingestSourceTail(handle, path, FROM_START);
       const read = spyOn(fs, "readSync");
       const other = new Database(":memory:");
       try {
         resetAndCreateSchema(handle);
-        ingestSourceTail(handle, path, 0);
+        ingestSourceTail(handle, path, FROM_START);
         resetAndCreateSchema(other);
-        ingestSourceTail(other, path, 0);
+        ingestSourceTail(other, path, FROM_START);
         expect(read).toHaveBeenCalledTimes(2);
       } finally {
         read.mockRestore();
@@ -431,13 +434,13 @@ describe("request-history unchanged partial tail", () => {
     withIndex((handle, path) => {
       const text = JSON.stringify(entry("bounded", 1)) + "\n";
       fs.writeFileSync(path, text);
-      expect(ingestSourceTail(handle, path, 0, { endOffset: 5 })).toBe(0);
-      expect(ingestSourceTail(handle, path, 0)).toBe(1);
+      expect(ingestSourceTail(handle, path, FROM_START, { endOffset: 5 })).toBe(0);
+      expect(ingestSourceTail(handle, path, FROM_START)).toBe(1);
       resetAndCreateSchema(handle);
       fs.writeFileSync(path, "partial");
-      ingestSourceTail(handle, path, 0);
+      ingestSourceTail(handle, path, FROM_START);
       const exact = fs.statSync(path, { bigint: true });
-      expect(() => ingestSourceTail(handle, path, 0, {
+      expect(() => ingestSourceTail(handle, path, FROM_START, {
         expected: { dev: exact.dev.toString(), ino: (exact.ino + 1n).toString() },
       })).toThrow(RequestHistoryIndexStaleError);
     });
@@ -453,9 +456,9 @@ describe("request-history unchanged partial tail", () => {
         return original(...args);
       });
       try {
-        expect(() => ingestSourceTail(handle, path, 0)).toThrow("synthetic ledger read failure");
-        expect(ingestSourceTail(handle, path, 0)).toBe(0);
-        expect(ingestSourceTail(handle, path, 0)).toBe(0);
+        expect(() => ingestSourceTail(handle, path, FROM_START)).toThrow("synthetic ledger read failure");
+        expect(ingestSourceTail(handle, path, FROM_START)).toBe(0);
+        expect(ingestSourceTail(handle, path, FROM_START)).toBe(0);
         expect(reads).toBe(2);
       } finally {
         read.mockRestore();
@@ -474,9 +477,9 @@ describe("request-history unchanged partial tail", () => {
         return count;
       });
       try {
-        ingestSourceTail(handle, path, 0);
-        ingestSourceTail(handle, path, 0);
-        ingestSourceTail(handle, path, 0);
+        ingestSourceTail(handle, path, FROM_START);
+        ingestSourceTail(handle, path, FROM_START);
+        ingestSourceTail(handle, path, FROM_START);
         expect(reads).toBe(2);
       } finally {
         read.mockRestore();
@@ -490,7 +493,7 @@ describe("request-history unchanged partial tail", () => {
       const txSpy = spyOn(handle, "transaction");
       try {
         expect(metaValue(handle, HISTORY_META_KEYS.lastError)).toBe("rebuilt");
-        expect(ingestSourceTail(handle, path, 0, { clearLastErrorOnInsert: true })).toBe(2);
+        expect(ingestSourceTail(handle, path, FROM_START, { clearLastErrorOnInsert: true })).toBe(2);
         expect(txSpy).toHaveBeenCalledTimes(1);
         expect(Number(metaValue(handle, HISTORY_META_KEYS.indexedRows))).toBe(2);
         expect(metaValue(handle, HISTORY_META_KEYS.lastError)).toBe("");

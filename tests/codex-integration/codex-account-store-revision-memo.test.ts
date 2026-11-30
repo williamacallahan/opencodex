@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
-import { FILE_REVISION_SETTLE_MS, FileRevisionMemo } from "../../src/lib/file-identity";
+import { FILE_REVISION_SETTLE_MS, FileRevisionMemo, type FileRevision } from "../../src/lib/file-identity";
 import {
   getCodexAccountCredential,
   readCodexAccountRecord,
@@ -194,5 +194,46 @@ describe("the revision memo keeps only a settled revision", () => {
     chmodSync(path, 0o2600);
     memo.remember(path, "one", memo.revisionOf(path));
     expect(memo.recall(path)).toBeUndefined();
+  });
+});
+
+describe("a revision with whole-second timestamps settles slower", () => {
+  // Real filesystems with fine ctime cannot be made to report a whole-second ctime, so the stat is
+  // given one; the mtime is set through the filesystem.
+  class WholeSecondMemo extends FileRevisionMemo<string> {
+    override revisionOf(path: string): (FileRevision & { mode: bigint }) | null {
+      const revision = super.revisionOf(path);
+      return revision && { ...revision, ctimeNs: revision.ctimeNs - (revision.ctimeNs % 1_000_000_000n) };
+    }
+  }
+
+  function keptAfter(ageMs: number): string | undefined {
+    const path = join(home, "coarse.json");
+    writeFileSync(path, "{}");
+    // Whole seconds, at least `ageMs` old.
+    const mtimeSeconds = Math.floor((Date.now() - ageMs) / 1000);
+    utimesSync(path, mtimeSeconds, mtimeSeconds);
+    const memo = new WholeSecondMemo({ privateFile: false });
+    memo.remember(path, "parsed", memo.revisionOf(path));
+    return memo.recall(path);
+  }
+
+  test("a value is not kept while a same-size rewrite could still share its revision", () => {
+    // Between 1 and 2 seconds old: long past the fine-grained window, inside the coarse one.
+    expect(keptAfter(1_000)).toBeUndefined();
+  });
+
+  test("a value is kept once the file is older than the coarse bound", () => {
+    expect(keptAfter(3_000)).toBe("parsed");
+  });
+
+  test("a fine-grained revision is kept after the short window", () => {
+    const path = join(home, "fine.json");
+    writeFileSync(path, "{}");
+    const mtimeMs = Date.now() - 1_000;
+    utimesSync(path, mtimeMs / 1000 + 0.123, mtimeMs / 1000 + 0.123);
+    const memo = new FileRevisionMemo<string>({ privateFile: false });
+    memo.remember(path, "parsed", memo.revisionOf(path));
+    expect(memo.recall(path)).toBe("parsed");
   });
 });
