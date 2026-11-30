@@ -15,10 +15,12 @@ import {
 import {
   ArchiveCatalogError, bindArchiveStore, inspectArchiveBinding, openArchiveCatalog, type ArchiveCatalog, type BoundArchiveBinding,
 } from "../../src/usage/archive-catalog";
+import { withVerifiedArchiveObject } from "../../src/usage/archive-catalog-read";
 import { CATALOG_DDL, createCatalogFile, rollBackHotJournal } from "../../src/usage/archive-catalog-schema";
 import {
-  ArchiveTrimError, type CutoverReady, type LiveIdentity, type ObservedLive, type PendingTrim, type SealedPrefix, type TrimPhase, type TrimPlan,
+  ArchiveTrimError, type CutoverReady, type LiveIdentity, type ObservedLive, type PendingTrim, type PublishedSegment, type SealedPrefix, type TrimPhase, type TrimPlan,
 } from "../../src/usage/archive-catalog-trim";
+import { revisionOf } from "../../src/usage/ledger-retention-files";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const HOME_MOUNT: MountRecord = { root: "/vol/home", source: "/dev/test", fsType: "ext4" };
@@ -80,10 +82,11 @@ const planFor = (overrides: Partial<TrimPlan> = {}): TrimPlan => ({
 const sealedFor = (pending: PendingTrim): SealedPrefix => ({
   objectId: pending.prefixObjectId, bytes: 60, sha256: "a".repeat(64), rows: { known: true, firstMs: 1_700_000_000_000, lastMs: 1_700_000_900_000 },
 });
+const PREFIX_REVISION = "60:1700000000000000000:1700000000000000001";
 const readyFor = (pending: PendingTrim, epoch = 0): CutoverReady => ({
   source: { identity: pending.plan.source, finalBytes: 120, revision: "rev-2" },
   successor: { objectId: pending.successorObjectId, identity: successorAt(epoch), bytes: 60, sha256: "b".repeat(64) },
-  prefix: sealedFor(pending),
+  prefix: sealedFor(pending), prefixRevision: PREFIX_REVISION,
 });
 const observedSource = (ready: CutoverReady): ObservedLive => ({ identity: ready.source.identity, bytes: ready.source.finalBytes, revision: ready.source.revision });
 
@@ -157,7 +160,7 @@ describe("the trim operation", () => {
       const published = owner.finishTrim(pending.opId, SUCCESSOR_LIVE);
       const segment = {
         segmentId: pending.prefixObjectId, opId: pending.opId, identity: PREFIX_FILE, bytes: 60, sha256: "a".repeat(64),
-        rows: sealedFor(pending).rows, epoch: 1,
+        rows: sealedFor(pending).rows, epoch: 1, revision: PREFIX_REVISION,
       };
       expect(published).toEqual({ opId: pending.opId, epoch: 1, live: SUCCESSOR_LIVE, segment });
       withReader(binding, reader => {
@@ -794,5 +797,43 @@ describe("hardening of the landed catalog code", () => {
     chmodSync(catalogPath(), 0o700);
     expect(refusalReason()).toBe("rolled-back");
     expect(existsSync(`${catalogPath()}-journal`)).toBe(false);
+  });
+});
+
+describe("the revision of a published prefix", () => {
+  /** A real prefix file in the store, published with the revision a trim records from the descriptor it hashed (or none). */
+  function publishRealPrefix(binding: BoundArchiveBinding, recordRevision: boolean): { segment: PublishedSegment; path: string } {
+    return withOwner(binding, owner => {
+      const pending = owner.beginTrim(planFor());
+      const path = join(storeDirectory(), `segment-${pending.prefixObjectId}.jsonl`);
+      writeFileSync(path, "x".repeat(60), { mode: 0o600 });
+      const stat = statSync(path, { bigint: true });
+      owner.recordOwnedTrimObject(pending.opId, { objectId: pending.prefixObjectId, ino: String(stat.ino), birthNs: String(stat.birthtimeNs) });
+      owner.sealPrefix(pending.opId, sealedFor(pending));
+      owner.recordOwnedTrimObject(pending.opId, { objectId: pending.successorObjectId, ino: SUCCESSOR_LIVE.ino, birthNs: SUCCESSOR_LIVE.birthNs });
+      const { prefixRevision: _fixture, ...withoutRevision } = readyFor(pending);
+      owner.recordCutoverReady(pending.opId, recordRevision ? { ...withoutRevision, prefixRevision: revisionOf(stat) } : withoutRevision);
+      const { segment } = owner.finishTrim(pending.opId, SUCCESSOR_LIVE);
+      return { segment, path };
+    });
+  }
+
+  test("a segment carries the revision its hashed prefix had, and the verified open serves that file", async () => {
+    const binding = bound();
+    const { segment, path } = publishRealPrefix(binding, true);
+
+    expect(segment.revision).toBe(revisionOf(statSync(path, { bigint: true })));
+    expect(withReader(binding, reader => reader.publishedSegments())).toEqual([segment]);
+    expect(await withVerifiedArchiveObject(binding, segment, async fd => readFileSync(fd, "utf8"))).toBe("x".repeat(60));
+  });
+
+  test("a receipt without a revision gives a segment the verified open refuses, though its file is intact", async () => {
+    const binding = bound();
+    const { segment, path } = publishRealPrefix(binding, false);
+
+    expect(segment.revision).toBeUndefined();
+    expect(withReader(binding, reader => reader.publishedSegments())).toEqual([segment]);
+    expect(await withVerifiedArchiveObject(binding, segment, async fd => readFileSync(fd, "utf8"))).toBeUndefined();
+    expect(readFileSync(path, "utf8")).toBe("x".repeat(60));
   });
 });

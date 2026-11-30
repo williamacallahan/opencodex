@@ -9,6 +9,7 @@
  * over its limit is left whole and nothing in the archive directory is written or deleted. The
  * ledger therefore grows past `usageLedgerMaxBytes`, and `usageLedgerRetentionStatus` says so.
  */
+import type { CatalogTotalsOutcome } from "./ledger-retention-catalog-totals";
 import type * as Run from "./ledger-retention-run";
 import { currentUsageLogRevision } from "./log";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "./retention-contract";
@@ -72,6 +73,11 @@ export function runLedgerTrim(input: { home: string; maxBytes: number }, test?: 
 /** Settle a trim a crashed process left behind; the worker hashes and decides, and a fence this process holds is resumed when the live file is proved. */
 export function runLedgerTrimResolution(input: { home: string }, test?: Run.LedgerTrimTestOptions): Promise<Run.LedgerResolutionOutcome> {
   return invoke<Run.LedgerResolutionOutcome>({ kind: "refused", refusal: "cancelled" }, loaded => loaded.runLedgerTrimResolution(input, test));
+}
+
+/** Build one published segment's totals object on the worker; `pending` unless this process holds the home's lease and nothing else is running. */
+export function runCatalogTotals(input: { home: string; segmentId: string }, test?: Run.LedgerTrimTestOptions): Promise<CatalogTotalsOutcome> {
+  return invoke<CatalogTotalsOutcome>({ kind: "pending" }, loaded => loaded.runCatalogTotals(input, test));
 }
 
 /** Resolves once every invocation, including one still loading, has finished and its lease reference is released. */

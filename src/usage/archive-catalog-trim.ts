@@ -1,19 +1,17 @@
 /**
- * The durable state machine of one ledger trim, kept in the archive catalog. Nothing in the hub calls it.
- *
- * One operation exists at a time (a singleton row) and moves through
- * `PREPARING` -> `PREFIX_SEALED` -> `CUTOVER_READY` -> `PUBLISHED`, or to `ABORTED` from any phase before
- * `PUBLISHED`. Each call is one durable SQLite transaction, refused with a typed `ArchiveTrimError` unless
- * the operation is in the phase that precedes it and the operation id matches. The catalog records what the
- * caller proved about files; it never opens, creates or deletes one. Publication is the only step readers
- * can see: in one transaction the live identity becomes the successor and the prefix becomes a segment.
+ * The durable state machine of one ledger trim, kept in the archive catalog: one operation at a time, moving
+ * `PREPARING` -> `PREFIX_SEALED` -> `CUTOVER_READY` -> `PUBLISHED`, or to `ABORTED` before `PUBLISHED`. Each call
+ * is one transaction, refused with a typed `ArchiveTrimError` unless the operation is in the preceding phase. The
+ * catalog records what the caller proved about files and never touches one; publication, the only step readers
+ * see, makes the successor live and the prefix a segment in one transaction.
  */
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { LeaseAuthority } from "./archive-lease";
-import { isCanonicalObjectId, type FileIdentity, type MountRecord } from "./archive-binding";
+import { isCanonicalObjectId, sameIdentity, type FileIdentity, type MountRecord } from "./archive-binding";
 import { isBusyError } from "./archive-catalog-schema";
+import { catalogTotalsOperations, readPublishedSegments, type CatalogTotalsOperations } from "./archive-catalog-totals";
 
 export type TrimPhase = "PREPARING" | "PREFIX_SEALED" | "CUTOVER_READY" | "PUBLISHED" | "ABORTED";
 const UNRESOLVED: readonly TrimPhase[] = ["PREPARING", "PREFIX_SEALED", "CUTOVER_READY"];
@@ -70,6 +68,8 @@ export interface SealedPrefix {
 }
 
 export interface CutoverReady {
+  /** The hashed prefix's revision (size, nanosecond mtime and ctime) as `verifyStaged` read it from the descriptor it hashed. */
+  readonly prefixRevision?: string;
   /** The ledger's identity and the final captured end of file; `finalBytes - cutOffset` is the successor's length. */
   readonly source: { readonly identity: LiveIdentity; readonly finalBytes: number; readonly revision: string };
   readonly successor: { readonly objectId: string; readonly identity: LiveIdentity; readonly bytes: number; readonly sha256: string };
@@ -103,6 +103,8 @@ export interface PublishedSegment {
   readonly rows: RowTimes;
   /** The live epoch at which this segment became visible. */
   readonly epoch: number;
+  /** The revision of the prefix as hashed, kept in the receipt; a segment without one is never opened for reading. */
+  readonly revision?: string;
 }
 
 export interface PublishedCutover {
@@ -119,7 +121,7 @@ export interface LiveState {
   readonly identity: LiveIdentity | null;
 }
 
-export interface TrimOperations {
+export interface TrimOperations extends CatalogTotalsOperations {
   /** Owner mode only; `operation-unresolved` while an operation is before `PUBLISHED`. */
   beginTrim(plan: TrimPlan): PendingTrim;
   /** The prefix object in `PREPARING`, the successor in `PREPARING` or `PREFIX_SEALED`; an identical repeat is a no-op. */
@@ -167,11 +169,11 @@ const planSchema = z.object({
 const readySchema = z.object({
   source: z.object({ identity: liveIdentitySchema, finalBytes: count, revision: z.string().min(1) }),
   successor: z.object({ objectId: z.string().min(1), identity: liveIdentitySchema, bytes: count, sha256 }),
-  prefix: sealedSchema,
+  prefix: sealedSchema, prefixRevision: z.string().min(1).optional(),
 });
 const publishedSegmentSchema = z.object({
   segmentId: z.string().min(1), opId: z.string().min(1), identity: z.object({ ino: digits, birthNs: birthTime }), bytes: count, sha256,
-  rows: rowTimesSchema, epoch: z.number().int().safe().min(1),
+  rows: rowTimesSchema, epoch: z.number().int().safe().min(1), prefixRevision: z.string().min(1).optional(),
 });
 const ownedObjectSchema = z.object({ objectId: z.string().min(1), ino: digits, birthNs: birthTime });
 const observedLiveSchema = z.object({ identity: liveIdentitySchema, bytes: count, revision: z.string().min(1) });
@@ -183,17 +185,12 @@ interface OperationRow {
 interface ReceiptRow { op_id: string; epoch: number; successor: string; segment: string }
 /** The operation joined with one object row; the object columns are null when it has none. */
 interface JoinedRow extends OperationRow { object_id: string | null; role: "prefix" | "successor" | null; ino: string | null; birth_ns: string | null }
-interface SegmentRow {
-  id: string; bytes: number; sha256: string; ino: string; birth_ns: string; first_row_ms: number | null;
-  last_row_ms: number | null; op_id: string; epoch: number;
-}
 
 const refuse = (kind: ArchiveTrimErrorKind, message: string): ArchiveTrimError => new ArchiveTrimError(kind, message);
 const sameMount = (left: MountRecord, right: MountRecord): boolean =>
   left.root === right.root && left.source === right.source && left.fsType === right.fsType;
 const sameLive = (left: LiveIdentity, right: LiveIdentity): boolean =>
   left.ino === right.ino && left.birthNs === right.birthNs && sameMount(left.mount, right.mount);
-const sameFile = (left: FileIdentity, right: FileIdentity): boolean => left.ino === right.ino && left.birthNs === right.birthNs;
 const sameSealed = (left: SealedPrefix, right: SealedPrefix): boolean => JSON.stringify(left) === JSON.stringify(right);
 
 function parseInput<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
@@ -209,11 +206,6 @@ function parseStored<T>(schema: z.ZodType<T>, text: string, what: string): T {
   if (!parsed.success) throw refuse("corrupt-record", `stored ${what} is malformed`);
   return parsed.data;
 }
-
-const segmentOf = (row: SegmentRow): PublishedSegment => ({
-  segmentId: row.id, opId: row.op_id, identity: { ino: row.ino, birthNs: row.birth_ns }, bytes: row.bytes, sha256: row.sha256, epoch: row.epoch,
-  rows: row.first_row_ms === null || row.last_row_ms === null ? { known: false } : { known: true, firstMs: row.first_row_ms, lastMs: row.last_row_ms },
-});
 
 export interface TrimSession { readonly operations: TrimOperations; close(): void }
 
@@ -306,10 +298,15 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
   function publicationOf(receipt: ReceiptRow): PublishedCutover {
     const segment = parseStored(publishedSegmentSchema, receipt.segment, "publication receipt");
     if (!isCanonicalObjectId(segment.segmentId)) throw refuse("corrupt-record", "a stored receipt id is not a canonical id");
-    return { opId: receipt.op_id, epoch: receipt.epoch, live: parseStored(liveIdentitySchema, receipt.successor, "publication receipt"), segment };
+    const { prefixRevision, ...published } = segment;
+    return {
+      opId: receipt.op_id, epoch: receipt.epoch, live: parseStored(liveIdentitySchema, receipt.successor, "publication receipt"),
+      segment: { ...published, ...(prefixRevision === undefined ? {} : { revision: prefixRevision }) },
+    };
   }
 
   const operations: TrimOperations = {
+    ...catalogTotalsOperations(db, reading, body => { guard(); return transact(body); }),
     beginTrim(candidate) {
       guard();
       const plan = parseInput(planSchema, candidate, "the trim plan");
@@ -358,11 +355,11 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
         }
         const recorded = isPrefix ? operation.prefixObject : operation.successorObject;
         if (recorded) {
-          if (sameFile(recorded, object)) return;
+          if (sameIdentity(recorded, object)) return;
           throw refuse("object-conflict", "the object is already recorded with another identity");
         }
         const other = isPrefix ? operation.successorObject : operation.prefixObject;
-        if (sameFile(object, operation.plan.source) || (other && sameFile(object, other))) {
+        if (sameIdentity(object, operation.plan.source) || (other && sameIdentity(object, other))) {
           throw refuse("object-conflict", "the object has the identity of the ledger or of the operation's other object");
         }
         db.query("UPDATE trim_object SET ino = ?, birth_ns = ? WHERE object_id = ?").run(object.ino, object.birthNs, object.objectId);
@@ -393,8 +390,8 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
         if (!sameLive(plan.source, record.source.identity)) throw refuse("invalid-input", "the source is not the one planned");
         if (record.source.finalBytes < plan.capturedBytes) throw refuse("invalid-input", "the final end of file is before the captured one");
         const { successor } = record;
-        if (sameFile(successor.identity, record.source.identity)) throw refuse("invalid-input", "the successor is the source");
-        if (successor.objectId !== operation.successorObjectId || !sameFile(successor.identity, successorObject)
+        if (sameIdentity(successor.identity, record.source.identity)) throw refuse("invalid-input", "the successor is the source");
+        if (successor.objectId !== operation.successorObjectId || !sameIdentity(successor.identity, successorObject)
           || !sameMount(successor.identity.mount, homeMount)) {
           throw refuse("successor-mismatch", "the successor is not the object recorded for this operation");
         }
@@ -437,8 +434,10 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
         const segment: PublishedSegment = {
           segmentId: prefixObject.objectId, opId, identity: { ino: prefixObject.ino, birthNs: prefixObject.birthNs },
           bytes: ready.prefix.bytes, sha256: ready.prefix.sha256, rows: ready.prefix.rows, epoch,
+          ...(ready.prefixRevision === undefined ? {} : { revision: ready.prefixRevision }),
         };
-        db.query("INSERT INTO trim_receipt (op_id, epoch, successor, segment) VALUES (?, ?, ?, ?)").run(opId, epoch, identity, JSON.stringify(segment));
+        db.query("INSERT INTO trim_receipt (op_id, epoch, successor, segment) VALUES (?, ?, ?, ?)")
+          .run(opId, epoch, identity, JSON.stringify({ ...segment, revision: undefined, prefixRevision: segment.revision }));
         db.query("UPDATE trim_operation SET phase = 'PUBLISHED' WHERE op_id = ?").run(opId);
         return { opId, epoch, live: ready.successor.identity, segment };
       });
@@ -480,14 +479,7 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
 
     lastTrim: readOperation,
 
-    publishedSegments() {
-      return reading(() => db.query<SegmentRow, []>(
-        "SELECT id, bytes, sha256, ino, birth_ns, first_row_ms, last_row_ms, op_id, epoch FROM segments ORDER BY epoch",
-      ).all().map(row => {
-        if (!isCanonicalObjectId(row.id)) throw refuse("corrupt-record", "a stored segment id is not a canonical id");
-        return segmentOf(row);
-      }));
-    },
+    publishedSegments: () => reading(() => readPublishedSegments(db)),
 
     liveState() {
       const row = reading(() => db.query<{ epoch: number; identity: string | null }, []>("SELECT epoch, identity FROM live").get());

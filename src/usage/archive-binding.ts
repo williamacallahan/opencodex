@@ -18,7 +18,7 @@ import { ARCHIVE_MARKER_FILENAME } from "./archive-names";
 export { ARCHIVE_MARKER_FILENAME };
 export const ARCHIVE_STORE_DIRNAME = ".opencodex-usage-store";
 export const ARCHIVE_CATALOG_FILENAME = "catalog.sqlite";
-export const ARCHIVE_SCHEMA_VERSION = 2;
+export const ARCHIVE_SCHEMA_VERSION = 3;
 const MARKER_MAX_BYTES = 16 * 1024;
 const CANONICAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -37,6 +37,11 @@ export const archiveSegmentIdOf = (name: string): string | undefined => {
   const id = name.startsWith("segment-") && name.endsWith(".jsonl") ? name.slice(8, -6) : undefined;
   return id !== undefined && isCanonicalObjectId(id) ? id : undefined;
 };
+/** The one name a segment's totals object has in the store directory: its own namespace, never the legacy `usage-archive/` files. */
+export const catalogTotalsFileName = (segmentId: string): string => `totals-${assertCanonicalObjectId(segmentId)}.json`;
+/** Whether a store entry is named like an object this store creates: a segment prefix or a totals object. */
+export const isStoreObjectName = (name: string): boolean => archiveSegmentIdOf(name) !== undefined
+  || (name.startsWith("totals-") && name.endsWith(".json") && isCanonicalObjectId(name.slice(7, -5)));
 
 /** Why a home cannot be bound or opened. Carries no path. */
 export type ArchiveRefusalReason =

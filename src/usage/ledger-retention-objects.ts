@@ -62,8 +62,14 @@ const sameFile = (recorded: FileIdentity, stat: BigIntStats): boolean => {
   return recorded.ino === actual.ino && recorded.birthNs === actual.birthNs;
 };
 
+/** Whether the prefix path still names the recorded object at its sealed length: a regular single-link file of that identity. */
+export function prefixIsRecorded(binding: BoundArchiveBinding, objectId: string, recorded: FileIdentity, bytes: number): boolean {
+  const stat = lstatOrUndefined(prefixPathOf(binding, objectId));
+  return stat !== undefined && stat.isFile() && stat.nlink === 1n && sameFile(recorded, stat) && Number(stat.size) === bytes;
+}
+
 /** Remove one recorded object by identity. `unexplained` leaves whatever is at the path untouched. */
-function removeIfOwned(path: string, recorded: OwnedObject | null, cleanup: CleanupContext, mayUnlink: () => boolean): "removed" | "absent" | "unexplained" {
+export function removeIfOwned(path: string, recorded: OwnedObject | null, cleanup: CleanupContext, mayUnlink: () => boolean): "removed" | "absent" | "unexplained" {
   const stat = lstatOrUndefined(path);
   if (!stat) return "absent";
   if (!recorded || !stat.isFile() || stat.nlink !== 1n || !sameFile(recorded, stat)) return "unexplained";

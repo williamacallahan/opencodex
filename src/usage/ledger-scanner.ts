@@ -27,9 +27,9 @@ export interface ScanUsageLedgerOptions {
   signal?: AbortSignal;
   /**
    * Another file of ledger rows, such as an archive segment; defaults to the live `usage.jsonl`. With
-   * it, `startAtBytes` may be any row start without the append-scan identity and digest.
+   * it, `startAtBytes` may be any row start without the append-scan identity and digest. `borrowedFd` is a descriptor the caller opened, verified and keeps: the scan reads it, never reopens the path and does not close it.
    */
-  path?: string;
+  path?: string; borrowedFd?: number;
   /**
    * Receives each complete row and the absolute byte offset it starts at, so a derived
    * index can address the same row later without re-reading the whole ledger.
@@ -302,10 +302,10 @@ export async function scanUsageLedgerCooperatively(
   throwIfAborted(options.signal);
 
   const path = options.path ?? usageLogPath();
-  const currentPathRevision = (): UsageLogRevision | null => options.path === undefined ? currentUsageLogRevision() : revisionAtPath(path);
+  const currentPathRevision = (): UsageLogRevision | null => options.borrowedFd !== undefined ? revisionFromStat(path, options.borrowedFd, fstatSync(options.borrowedFd)) : options.path === undefined ? currentUsageLogRevision() : revisionAtPath(path);
   let fd: number;
   try {
-    fd = openSync(path, "r");
+    fd = options.borrowedFd ?? openSync(path, "r");
   } catch (error) {
     if (isMissingFileError(error)) {
       if (startAtBytes > 0
@@ -527,7 +527,7 @@ export async function scanUsageLedgerCooperatively(
       processedThroughDigest,
     };
   } finally {
-    closeSync(fd);
+    if (options.borrowedFd === undefined) closeSync(fd);
   }
 }
 

@@ -20,13 +20,13 @@ import { canonicalHome, servingThreadLease, type LeaseAuthority } from "./archiv
 import {
   ARCHIVE_CATALOG_FILENAME, ARCHIVE_CREATION_STEPS, ARCHIVE_MARKER_FILENAME, ARCHIVE_SCHEMA_VERSION, ARCHIVE_STORE_DIRNAME,
   ArchiveRefusalError, assertArchiveStorageQualified, assertOwnDirectory, assertOwnFile, assertRollbackJournalHeader,
-  directoryIdentityOf, identityOf, archiveSegmentIdOf, lstatOrAbsent, markerTempName, newStoreId, parseMarker, publishMarkerExclusive,
+  directoryIdentityOf, identityOf, isStoreObjectName, lstatOrAbsent, markerTempName, newStoreId, parseMarker, publishMarkerExclusive,
   readMarkerFile, replaceMarker, sameDirectoryIdentity, sameIdentity, syncDirectory, syncFile,
   type ArchiveCreationStep, type ArchiveRefusalReason, type BindingIdentities, type BindingMarker, type FileIdentity,
 } from "./archive-binding";
 import { trimOperations, type TrimOperations } from "./archive-catalog-trim";
 import {
-  accountedObjectIds, assertCatalogSidecars, assertStoreRow, createCatalogFile, isBusyError, isHotJournalError, readCatalogContent, rollBackHotJournal,
+  accountedObjectNames, assertCatalogSidecars, assertStoreRow, createCatalogFile, isBusyError, isHotJournalError, readCatalogContent, rollBackHotJournal,
   writeCatalogSchema,
 } from "./archive-catalog-schema";
 import { usageArchiveDirectory } from "./archive-segments";
@@ -107,20 +107,23 @@ function layoutFor(canonical: string): Layout {
   };
 }
 
-/** A segment-shaped entry is tolerated only as a regular single-link file whose id the catalog accounts for; anything else is foreign. */
+/** A segment- or totals-shaped entry is tolerated only as a regular single-link file the catalog accounts for; anything else is foreign. */
 function assertSegmentEntriesAccounted(layout: Layout, entries: readonly string[]): void {
-  const shaped = entries.filter(name => archiveSegmentIdOf(name) !== undefined);
+  const shaped = entries.filter(isStoreObjectName);
   if (shaped.length === 0) return;
-  const accounted = accountedObjectIds(layout.catalogPath);
+  const accounted = accountedObjectNames(layout.catalogPath);
   for (const name of shaped) {
     const stat = lstatOrAbsent(join(layout.storeDir, name));
-    if (!stat || !stat.isFile() || stat.nlink !== 1n || !accounted.has(archiveSegmentIdOf(name)!)) throw refusal("foreign-store", undefined, obstruction(name));
+    if (!stat || !stat.isFile() || stat.nlink !== 1n || !accounted.has(name)) throw refusal("foreign-store", undefined, obstruction(name));
   }
 }
 
-function examine(home: string, full = true): Examined {
+/** `passive` is a full inspection that leaves the store's raw entries unexamined: a reader that must not stat objects a worker is replacing. */
+function examine(home: string, scope: "full" | "marker" | "passive" = "full"): Examined {
   const configured = lstatOrAbsent(home);
   if (!configured) return { binding: { state: "unbound" } };
+  // A reader's question is only whether a bound store exists: without the literal marker no ownership or link rule applies, so a linked home or archive keeps its legacy reads.
+  if (scope === "marker" && !lstatOrAbsent(join(home, ARCHIVE_MARKER_FILENAME))) return { binding: { state: "unbound" } };
   // The configured path itself must not be a link; only the directories above it are resolved.
   assertOwnDirectory(configured, "writableByOthers");
   const canonical = realpathSync.native(home);
@@ -157,7 +160,7 @@ function examine(home: string, full = true): Examined {
   const recordedStore = marker.identities.store;
   const recordedCatalog = marker.identities.catalog;
   const context = { marker, layout, homeStat, archiveStat, strayMarkerTemp };
-  if (!full) {
+  if (scope === "marker") {
     // Marker scope stops here for every marker state: no store listing, no catalog stat and no SQLite, for a caller that inspects fully itself.
     if (marker.state === "bound") {
       return {
@@ -184,7 +187,7 @@ function examine(home: string, full = true): Examined {
   const entries = readdirSync(layout.storeDir);
   const stuckStep: ArchiveCreationStep = recordedCatalog === null ? "catalog-created" : "catalog-initialized";
   const sidecars = ["-journal", "-wal", "-shm"].map(suffix => `${ARCHIVE_CATALOG_FILENAME}${suffix}`);
-  const stray = entries.find(name => name !== ARCHIVE_CATALOG_FILENAME && !sidecars.includes(name) && !(!interrupted && archiveSegmentIdOf(name) !== undefined));
+  const stray = entries.find(name => name !== ARCHIVE_CATALOG_FILENAME && !sidecars.includes(name) && !(!interrupted && isStoreObjectName(name)));
   if (stray !== undefined) {
     throw interrupted ? refusal("creation-interrupted", stuckStep, obstruction(stray)) : refusal("foreign-store", undefined, obstruction(stray));
   }
@@ -214,7 +217,7 @@ function examine(home: string, full = true): Examined {
   if (recordedCatalog === null) throw refusal("binding-invalid");
   if (!sameIdentity(recordedCatalog, identityOf(catalogStat))) throw refusal("store-replaced");
   const content = readCatalogContent(layout.catalogPath, marker, interrupted ? "creating" : "bound");
-  if (!interrupted) assertSegmentEntriesAccounted(layout, entries);
+  if (!interrupted && scope === "full") assertSegmentEntriesAccounted(layout, entries);
   if (interrupted) {
     return { binding: { state: "creating", storeId: marker.storeId, next: content === "empty" ? "initialize-catalog" : "mark-bound" }, ...context };
   }
@@ -232,9 +235,9 @@ function examine(home: string, full = true): Examined {
  * What this home holds, read-only on every platform. `unbound` means no marker and no store directory
  * exist; anything else that is not a verified binding or a resumable creation is `refused`.
  */
-export function inspectArchiveBinding(home: string, scope: "full" | "marker" = "full"): ArchiveBindingState {
+export function inspectArchiveBinding(home: string, scope: "full" | "marker" | "passive" = "full"): ArchiveBindingState {
   try {
-    return examine(home, scope === "full").binding;
+    return examine(home, scope).binding;
   } catch (error) {
     return refusedFrom(error);
   }
@@ -428,6 +431,10 @@ export interface ArchiveCatalog extends TrimOperations {
   readonly storeId: string;
   readonly schemaVersion: number;
   readonly mode: "read-only" | "owner";
+  /** The connection's `PRAGMA data_version`: it changes when another connection commits, and is comparable only on this object. */
+  dataVersion(): number;
+  /** Runs `read` inside one deferred read transaction, so everything it reads is one committed state; holds the shared lock only that long. */
+  readSnapshot<T>(read: () => T): T;
   /** Shuts the connection; every later call on this object throws `catalog-closed`. */
   close(): void;
 }
@@ -440,7 +447,7 @@ export interface ArchiveCatalog extends TrimOperations {
  * identity must not change across the open, and the `store` row is read after it. `lease` is the authority
  * every owner write asks; without one the serving thread's lease module answers, which a worker thread cannot.
  */
-export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-only" | "owner", lease?: LeaseAuthority): ArchiveCatalog {
+export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-only" | "owner", lease?: LeaseAuthority, scope: "full" | "passive" = "full"): ArchiveCatalog {
   const authority = lease ?? servingThreadLease(binding.home);
   let current: ArchiveBindingState;
   if (mode === "owner") {
@@ -453,7 +460,7 @@ export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-onl
       throw new ArchiveCatalogError(refused.state === "refused" ? refused.reason : "binding-invalid");
     }
   } else {
-    current = inspectArchiveBinding(binding.home);
+    current = inspectArchiveBinding(binding.home, scope);
   }
   if (current.state === "refused") throw new ArchiveCatalogError(current.reason);
   if (current.state !== "bound" || current.storeId !== binding.storeId) throw new ArchiveCatalogError("binding-invalid");
@@ -484,5 +491,9 @@ export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-onl
     throw new ArchiveCatalogError("binding-invalid");
   }
   const session = trimOperations(db, mode, current.identities.home.mount, mode === "owner" ? { home: authority.home, generation: authority.generation, held: () => authority.home === current.home && authority.held() } : null);
-  return { storeId: current.storeId, schemaVersion: current.schemaVersion, mode, close: session.close, ...session.operations };
+  if (scope === "passive") db.exec("PRAGMA busy_timeout = 50");
+  return {
+    storeId: current.storeId, schemaVersion: current.schemaVersion, mode, close: session.close, ...session.operations,
+    dataVersion: () => db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version, readSnapshot: read => db.transaction(read)(),
+  };
 }

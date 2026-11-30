@@ -10,11 +10,15 @@
  * offset after the start can prove the window's rows are over, and a segment is read to its end.
  * Every row is filtered by its own timestamp. A segment without current totals has no offsets, so it
  * is reported pending rather than scanned from its start. Segments are read oldest first under the
- * totals' counting rule, so a row is returned once.
+ * totals' counting rule, so a row is returned once. A catalog segment is read through a descriptor verified
+ * as its published object, and its rows are held until it verifies again: a failure discards them.
  */
-import { archiveFileRevision, segmentOverlaps, uncountedMayOverlap, type ArchiveSegmentBuilt, type ArchiveSegmentState } from "./archive-query";
 import type { ArchiveFilter } from "./archive-answer";
+import { archiveObjectVerifies, failureOf } from "./archive-catalog-entries";
+import { withVerifiedArchiveObject } from "./archive-catalog-read";
+import { archiveFileRevision, segmentOverlaps, uncountedMayOverlap, type ArchiveSegmentBuilt, type ArchiveSegmentState } from "./archive-query";
 import { ATTRIBUTION_DIMENSIONS, ROW_DIMENSIONS, rowAttributionKeys, rowDimensionValues } from "./archive-row-attribution";
+import type { ArchiveBuildFailure } from "./archive-totals";
 import { scanUsageLedgerCooperatively, UsageLedgerRebuildRequiredError } from "./ledger-scanner";
 import type { PersistedUsageEntry } from "./log";
 
@@ -169,47 +173,56 @@ export async function readArchivedRows(
     segments.push(read);
     // The offsets and the counting rule describe the file as it was listed; any other file, or the
     // same one grown, shortened or removed since, is not what they describe.
-    if (await archiveFileRevision(state.path) !== state.segmentRevision) {
+    if (!state.catalog && await archiveFileRevision(state.path) !== state.segmentRevision) {
       read.endedBy = "segment-changed";
       changed = true;
       continue;
     }
     let stopped = false;
     let untimed = 0;
+    let failure: ArchiveBuildFailure | undefined;
     let scan: Awaited<ReturnType<typeof scanUsageLedgerCooperatively>> | undefined;
+    const held: PersistedUsageEntry[] = state.catalog ? [] : rows;
+    const scanFrom = (borrowedFd?: number): ReturnType<typeof scanUsageLedgerCooperatively> => scanUsageLedgerCooperatively({
+      path: state.path,
+      ...(borrowedFd !== undefined ? { borrowedFd } : {}),
+      startAtBytes: fromByte,
+      signal: AbortSignal.any([deadline, full.signal]),
+      ...(options.chunkBytes !== undefined ? { chunkBytes: options.chunkBytes } : {}),
+      onEntry: entry => {
+        if (full.signal.aborted) return;
+        // A record with no finite timestamp cannot be placed in or out of any window: skipped, not filtered.
+        if (!Number.isFinite(entry.timestamp)) {
+          untimed += 1;
+          return;
+        }
+        if (!matches(entry, query)) return;
+        held.push(entry);
+        if (rows.length + (held === rows ? 0 : held.length) > query.limit) full.abort();
+      },
+    });
     try {
-      scan = await scanUsageLedgerCooperatively({
-        path: state.path,
-        startAtBytes: fromByte,
-        signal: AbortSignal.any([deadline, full.signal]),
-        ...(options.chunkBytes !== undefined ? { chunkBytes: options.chunkBytes } : {}),
-        onEntry: entry => {
-          if (full.signal.aborted) return;
-          // A record with no finite timestamp cannot be placed in or out of any window: skipped, not filtered.
-          if (!Number.isFinite(entry.timestamp)) {
-            untimed += 1;
-            return;
-          }
-          if (!matches(entry, query)) return;
-          rows.push(entry);
-          if (rows.length > query.limit) full.abort();
-        },
-      });
+      const scanned = state.catalog ? await withVerifiedArchiveObject(state.catalog.binding, state.catalog.raw, scanFrom) : await scanFrom();
+      if (scanned === undefined) failure = { reason: "segment-changed" };
+      else scan = scanned;
     } catch (error) {
       stopped = true;
+      if (state.catalog && !deadline.aborted && !full.signal.aborted) failure = failureOf(error);
       // Replaced or shortened while it was read: the rows already read are still archived rows, but
       // its later ones were not read, which the answer reports.
-      if (error instanceof UsageLedgerRebuildRequiredError && !deadline.aborted && !full.signal.aborted) {
+      else if (error instanceof UsageLedgerRebuildRequiredError && !deadline.aborted && !full.signal.aborted) {
         read.endedBy = "segment-changed";
         changed = true;
         continue;
-      }
-      if (!deadline.aborted && !full.signal.aborted) throw error;
+      } else if (!deadline.aborted && !full.signal.aborted) throw error;
     }
+    if (state.catalog && !failure && !await archiveObjectVerifies(state, state.catalog.raw)) failure = { reason: "segment-changed" };
+    if (failure) { segments.pop(); pending.push({ ...state, failure }); continue; }
+    if (held !== rows) rows.push(...held);
     // The limit is decided in onEntry; only a thrown scan can mean the deadline.
     read.endedBy = full.signal.aborted ? "limit" : stopped && deadline.aborted ? "deadline" : "segment-end";
     if (read.endedBy === "segment-end"
-      && (scan?.revision?.size !== state.bytes || await archiveFileRevision(state.path) !== state.segmentRevision)) {
+      && (scan?.revision?.size !== state.bytes || (!state.catalog && await archiveFileRevision(state.path) !== state.segmentRevision))) {
       read.endedBy = "segment-changed";
       changed = true;
       continue;

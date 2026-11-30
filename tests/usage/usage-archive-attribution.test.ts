@@ -187,6 +187,28 @@ describe("archive attribution matches the live summary", () => {
     }
   });
 
+  test("a legacy sidecar declines every provider, model and provider-and-model selection of some of a request's attempts", async () => {
+    const row = {
+      requestId: "three-attempts", timestamp: AT, provider: "combo", model: "team-combo", requestedModel: "team-combo", status: 200,
+      durationMs: 300, usageStatus: "reported", usage: { inputTokens: 70, outputTokens: 7 }, client: "codex_cli",
+      attempts: [
+        attempt(1, { provider: "alpha", model: "unpriced-model", status: 429, usageStatus: "unreported" }),
+        attempt(2, { provider: "beta", model: "unpriced-model", usage: { inputTokens: 30, outputTokens: 3 } }),
+        attempt(3, { provider: "gamma", model: "gpt-5.5", usage: { inputTokens: 40, outputTokens: 4 } }),
+      ],
+    };
+    mkdirSync(dirname(usageLogPath()), { recursive: true });
+    writeFileSync(usageLogPath(), jsonl([row]));
+    await writeArchiveTotals(writeSegment(join(home, "usage-archive"), "906", jsonl([row]), "2026-11-20T10-05-00.000Z"));
+    await retireLiveLedger();
+    const hour = Math.floor(AT / HOUR) * HOUR;
+    for (const filter of ["provider=alpha", "provider=gamma", "model=gpt-5.5", "model=unpriced-model", "provider=beta&model=unpriced-model"]) {
+      const archive = await get<ArchiveBody & { complete: boolean; coverage: { inexact: Array<{ reason: string }> } }>(`/api/usage/archive?since=${hour}&until=${hour + HOUR}&${filter}`);
+      expect({ filter, complete: archive.complete, summary: archive.summary, reasons: archive.coverage.inexact.map(item => item.reason) })
+        .toEqual({ filter, complete: false, summary: null, reasons: ["split-overlap"] });
+    }
+  });
+
   test("two attempts in one provider and model bucket give the live estimated cost under a provider filter", async () => {
     const row = {
       requestId: "same-bucket", timestamp: AT, provider: "openai", model: "gpt-5.5", status: 200, durationMs: 200,

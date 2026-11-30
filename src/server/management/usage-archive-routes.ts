@@ -11,10 +11,12 @@
  */
 import { getConfigDir } from "../../config/paths";
 import { REQUEST_HISTORY_MAX_PAGE_SIZE, RequestHistoryIndexBusyError } from "../../routing/history/indexer";
-import { answerArchiveTotals, type ArchiveFilter } from "../../usage/archive-answer";
+import { answerArchiveTotals, type ArchiveFilter, type ArchiveTotalsAnswer } from "../../usage/archive-answer";
+import { foldCatalogListing, legacyPinsCurrent, loadCatalogWindowStates, type LegacyPin } from "../../usage/archive-catalog-pass";
+import { catalogReadRetryable, catalogViewCurrent, hasCatalogSegments, queueMissingTotals } from "../../usage/archive-catalog-entries";
 import { scheduleUsageFilterIndexRefresh } from "../../usage/filter-index";
 import {
-  ambiguousWindowSegments, loadWindowSegments, mayDuplicateLiveLedger, missingWindowSegments, queueMissingTotals, readArchiveListing,
+  ambiguousWindowSegments, loadWindowSegments, mayDuplicateLiveLedger, missingWindowSegments, readArchiveListing,
   type ArchiveSegmentState,
 } from "../../usage/archive-query";
 import { inArchiveRowsReadQueue, readArchivedRows, type ArchivedRowsQuery } from "../../usage/archive-rows";
@@ -116,29 +118,46 @@ async function archiveTotalsResponse(ctx: ManagementContext): Promise<Response> 
   try {
     listing = await readArchiveListing();
   } catch (error) {
-    // The listing found the ledger replaced under it: the same retryable answer as a crossed totals answer.
-    if (error instanceof UsageLedgerRebuildRequiredError) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
+    // The listing found the ledger replaced under it, or a trim pending in the catalog: the same retryable answer as a crossed totals answer.
+    if (error instanceof UsageLedgerRebuildRequiredError || catalogReadRetryable(error)) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
     throw error;
   }
-  const answer = await answerArchiveTotals(listing, since, until, filter);
+  // A home with published segments folds them with its legacy ones in this request, a segment at a time, and keeps nothing of the fold; any other reads as it always has.
+  let answer: ArchiveTotalsAnswer;
+  let pins: readonly LegacyPin[] = [];
+  if (hasCatalogSegments(listing)) {
+    const folded = await foldCatalogListing(listing, since, until, filter, ctx.req.signal);
+    if (!folded) throw new RequestHistoryIndexBusyError("archive totals are being computed for other requests; retry shortly");
+    ({ answer, pins } = folded);
+  } else {
+    answer = await answerArchiveTotals(listing, since, until, filter);
+  }
   // An abandoned request starts no builds: the reader that wanted them is gone.
   if (!ctx.req.signal.aborted) queueMissingTotals(answer.windowSegments);
   const ambiguous = [...await ambiguousWindowSegments(listing, since, until), ...answer.liveDuplicateSegments];
   const missing = await missingWindowSegments(listing, since, until);
   // The listing's live head and minimum, and the segments counted against them, describe one ledger: an answer
   // that crossed a cutover would pair a retired head with the successor's minimum.
-  if (currentLedgerPublication(getConfigDir) !== publication) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
+  // Every asynchronous check first; then the two synchronous ones with no await before the response is built, so a
+  // trim that publishes during the legacy stats is seen.
+  const legacyCurrent = await legacyPinsCurrent(pins);
+  if (!legacyCurrent || currentLedgerPublication(getConfigDir) !== publication || !catalogViewCurrent(listing)) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
   const complete = answer.pendingSegments.length === 0 && answer.failedSegments.length === 0 && answer.inexactSegments.length === 0
     && ambiguous.length === 0 && missing.length === 0;
   const capped = answer.foldedRows > 0 || answer.overlapRowsDropped > 0 || ARCHIVE_DIMENSIONS.some(dimension => answer.overflowRows[dimension] > 0);
   catchUpLiveLedgerMinimum(listing, answer.liveDuplicateSegments.length, ctx.req.signal);
-  // A breakdown whose pricing classes cannot be rebuilt carries them as null rather than a guess.
-  const unpriced = new Set(answer.unpricedBreakdowns);
+  // A breakdown whose pricing classes cannot be rebuilt carries them as null rather than a guess; so does every
+  // pricing figure of an answer that applied a catalog selection of part of a request's attempts, which no stored figure prices.
+  const withheld = answer.pricingWithheld;
+  const unpriced = new Set(withheld ? ARCHIVE_DIMENSIONS : answer.unpricedBreakdowns);
+  const withoutPricing = <T extends object>(sums: T): T => ({ ...sums, estimatedCostUsd: null, pricedRequests: null, unpricedRequests: null, unmeteredRequests: null });
   const breakdowns = Object.fromEntries(ARCHIVE_DIMENSIONS.map(dimension => {
     const breakdown = answer.byDimension[dimension];
-    return [breakdownName(dimension), unpriced.has(dimension)
-      ? { ...breakdown, rows: breakdown.rows.map(row => ({ ...row, pricedRequests: null, unpricedRequests: null, unmeteredRequests: null })) }
-      : breakdown];
+    return [breakdownName(dimension), withheld
+      ? { ...breakdown, rows: breakdown.rows.map(withoutPricing) }
+      : unpriced.has(dimension)
+        ? { ...breakdown, rows: breakdown.rows.map(row => ({ ...row, pricedRequests: null, unpricedRequests: null, unmeteredRequests: null })) }
+        : breakdown];
   }));
   return jsonResponse({
     since: new Date(since).toISOString(),
@@ -153,7 +172,7 @@ async function archiveTotalsResponse(ctx: ManagementContext): Promise<Response> 
       pendingSegments: answer.pendingSegments.map(state => state.name),
       failed: failedCoverage(answer.failedSegments),
       inexact: answer.inexactSegments,
-      unpricedBreakdowns: answer.unpricedBreakdowns.map(breakdownName),
+      unpricedBreakdowns: [...unpriced].map(breakdownName),
       // Read only to report: neither counted nor skipped, since nothing proves which copy is archived once.
       ambiguousSegments: ambiguous.map(entry => entry.name),
       // Deprecated: the archive-wide count of those files, kept for existing callers; it decides nothing.
@@ -173,7 +192,7 @@ async function archiveTotalsResponse(ctx: ManagementContext): Promise<Response> 
     // figures short or doubled: the answer says so and carries no numbers rather than numbers that
     // look complete.
     ...(complete
-      ? { complete: true, summary: answer.summary, byHour: answer.byHour, ...breakdowns }
+      ? { complete: true, summary: withheld ? withoutPricing(answer.summary) : answer.summary, byHour: withheld ? answer.byHour.map(withoutPricing) : answer.byHour, ...breakdowns }
       : { complete: false, summary: null, byHour: null, ...Object.fromEntries(Object.keys(breakdowns).map(name => [name, null])) }),
   }, 200, ctx.req, ctx.config);
 }
@@ -226,12 +245,14 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
     try {
       listing = await readArchiveListing(undefined, deadline);
     } catch (error) {
-      if (error instanceof UsageLedgerRebuildRequiredError) return null;
+      if (error instanceof UsageLedgerRebuildRequiredError || catalogReadRetryable(error)) return null;
       if (!deadline.aborted) throw error;
       // The listing ran out of time: nothing was read, which the reader reports as the deadline.
       listing = { segments: [], ambiguous: [], missing: [], liveLedgerSince: null, liveLedgerPresent: false, liveLedgerVerified: false };
     }
-    const loaded = await loadWindowSegments(listing, query.since, query.until, deadline);
+    const loaded = hasCatalogSegments(listing)
+      ? await loadCatalogWindowStates(listing, query.since, query.until, deadline)
+      : await loadWindowSegments(listing, query.since, query.until, deadline);
     // A load cut short by the deadline leaves totals unread, not missing: nothing is queued from it.
     if (!deadline.aborted) queueMissingTotals(loaded);
     // A segment the live ledger may also hold is withheld and reported, like an ambiguous one.
@@ -240,6 +261,8 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
     const ambiguous = [...await ambiguousWindowSegments(listing, query.since, query.until, deadline), ...withheld];
     const missing = await missingWindowSegments(listing, query.since, query.until, deadline);
     const result = await readArchivedRows(states, query, deadline);
+    // A catalog that moved while the rows were read is the retryable answer, never rows from two epochs.
+    if (!catalogViewCurrent(listing)) return null;
     return { listing, ambiguous, missing, result, withheld: deadline.aborted ? 0 : withheld.length };
   }, abandoned);
   // A read that crossed a cutover takes the same retryable answer as a busy queue, never a mixed head and minimum.
