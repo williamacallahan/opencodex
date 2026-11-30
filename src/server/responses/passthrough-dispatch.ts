@@ -210,7 +210,7 @@ export async function preparePassthroughExchange(
     | "passiveQuotaWriterGeneration"
     | "oauthDispatch"
     | "recoverAutoPausedSelection"
-    | "resolveSelectionAdapter"
+    | "resolveSelectionAdapter" | "bindClaudeToolLoading"
     | "resolveCopilotSelection"
     | "copilotRefusalResponse"
     | "oauth401ReplayAttempted"
@@ -1629,7 +1629,7 @@ export async function preparePassthroughExchange(
     captureAffinityResponse(upstreamResponse);
     if (usesCodexForwardPoolAuth(admissionState.authCtx, route.provider)) {
       const authBeforeWalk = admissionState.authCtx;
-      const settled = await settlePoolResponse({ callerAuthHeaders, config, route, parsed, logCtx,
+      const settled = await settlePoolResponse({ callerAuthHeaders, config, route, parsed, logCtx, bindClaudeToolLoading: transportState.bindClaudeToolLoading,
         options: { ...options, workflowRootId }, firstAuthCtx: admissionState.authCtx, firstResponse: upstreamResponse,
         reserveWalk: options.reserveWalk, reserveDeadline, firstPlacement: admissionState.authCtx === firstPoolContext,
         sameAccountOnly: codex401ReplayKind === "stored", ambiguousResendSpent: sendBudgetState.ambiguousResendSpent,

@@ -26,7 +26,7 @@ import {
   resetUpstreamHostHealth,
 } from "../../codex/upstream-host-health";
 import { safeOriginLabel, fetchWithHeaderTimeout, providerFetch } from "./fetch-helpers";
-import type { AdapterRequest } from "../../adapters/base";
+import type { AdapterRequest, ProviderAdapter } from "../../adapters/base";
 import { sharedPoolBackpressure } from "../../routing/probe-lease";
 import { formatErrorResponse } from "../../bridge";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
@@ -567,6 +567,8 @@ export interface CodexPoolAccountRetryArgs {
   };
   firstAuthCtx: Extract<CodexAuthContext, { kind: "pool" | "main-pool" }>;
   firstResponse: Response;
+  /** The alternate must use the first send's tool layout or its next turn rereads the prompt. */
+  bindClaudeToolLoading?: (adapter: ProviderAdapter, provider: OcxProviderConfig) => void;
   outcomeStatus: number;
   /**
    * Forbid resolving a DIFFERENT account for this retry.
@@ -984,6 +986,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
   }
   const wireProvider = resolveWireProtocolOverride(route.providerName, route.modelId, retryProvider, inboundWire, route.staticPolicy);
   const retryAdapter = resolveAdapter(wireProvider, config.cacheRetention, route.providerName);
+  args.bindClaudeToolLoading?.(retryAdapter, wireProvider);
   bindSharedCodexWireIdentity(retryAdapter, wireProvider, callerAuthHeaders, options.admission, retryAuthCtx.kind, options.claudeCodexWire);
   bindRouteReasoningReplayScope({
     parsed,

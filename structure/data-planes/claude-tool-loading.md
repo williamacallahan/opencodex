@@ -27,7 +27,7 @@ adapter projects a shallow build-input copy; the original `_rawBody` and parsed 
 available for retries, sidecars and other destinations. A combo child is judged like any other
 concrete route, by its own physical provider and model, so each failover leg projects or keeps the
 original catalog on its own; policy-owned requests are excluded. Rebuilt requests project afresh,
-and cache diagnostics follow the projected body identity. Currently declared unused deferred
+and cache diagnostics follow the projected body identity. An alternate-account retry of the same turn is projected like the first send. Currently declared unused deferred
 functions stay out of that outbound initial catalog before discovery; successful discovery places
 them into developer-role `additional_tools` after the matching result. Replay preserves that
 position; no session cache or new inferred capability is created. Every projected request also opens
