@@ -30,7 +30,18 @@ candidates are preferred; unknown and all-drained sets retain the legacy ranking
 Thresholds are preferences, not exclusions: model routes do not widen merely because candidates
 are drained. Manual/affinity and identity-less RR/fill-first priorities remain subject to the requested
 model's shared/family exhaustion evidence; unrelated family windows cannot displace them.
-round-robin is not usage-driven. With pooling disabled, reactive recovery ignores stored policy.
+Round-robin places a session that has no binding only on accounts with measured headroom for the
+requested model and, among those, on accounts under their threshold; when none is under, it rotates
+over all of them (`roundRobinCandidates`, the rule the Codex pool documents in
+[codex-round-robin-placement.md](codex-round-robin-placement.md)). Resolve's peek, the commit's
+pick and a refusal's alternate read that one list: while the commit also counted spent accounts,
+each mismatch re-seeded the ring and every new session took the first account.
+
+A binding idle longer than the longest prompt-cache lifetime (one hour) is placed again like an
+unbound session when its account is at or over its threshold and another eligible account with
+headroom is under its own. That move rewrites no cache, and staying would rewrite a live one when the
+account runs out. A binding used within the hour, on an account under its threshold, or with no such
+alternative stays. With pooling disabled, reactive recovery ignores stored policy.
 Pause, reauthentication, cooldown and credential admission continue to take precedence over zero.
 
 > Decision record: [ADR-6014](../decisions/ADR-6014-anthropic-account-threshold.md)

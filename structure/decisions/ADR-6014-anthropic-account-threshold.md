@@ -24,7 +24,9 @@
   The existing cache remains the freshness/unknown authority. Known below-threshold candidates
   are preferred using their own policy, but usage never makes an account ineligible.
   Manual/affinity and identity-less strategy fast paths keep their existing priority. Quota and
-  fill-first use policy with pooling enabled; round-robin and pool-off recovery stay unchanged.
+  fill-first use policy with pooling enabled; pool-off recovery stays unchanged.
+  Round-robin placement and a binding idle past the cache lifetime use it as well
+  ([thresholds](../providers/anthropic-account-thresholds.md)).
 - Benefits, tradeoffs, and impact: No config migration or additional secret store. Account DTOs
   expose override/default/effective values without credentials. The dedicated PUT, explicit CLI
   `--account` and reused compact card control share the contract. Same-provider mutation ownership

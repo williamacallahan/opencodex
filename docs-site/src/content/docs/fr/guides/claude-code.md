@@ -42,7 +42,7 @@ Comportement lorsque cette option est activée :
   lorsqu'il est connu.
 - La récupération, y compris le basculement 429, utilise `quotaWindow` pour classer les comptes de
   remplacement admissibles, sans modifier les limites existantes de temporisation ou de basculement ;
-  `round-robin` ignore `quotaWindow`.
+  `round-robin` ne lit `quotaWindow` que pour écarter les comptes ayant atteint leur seuil.
 
 Voir [Configuration](/fr/reference/configuration/providers/#anthropicaccountpool-expérimental).
 
