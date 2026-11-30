@@ -75,13 +75,14 @@ exactly, so the index can over-select but never reject a row the accumulator wou
 accumulator re-applies the authoritative filter to every candidate, and whole-ledger invalid and
 oversized diagnostics come from the index rather than from the selected rows.
 
-The candidate index is a disposable SQLite projection (`usage-filter-index.sqlite`) that records each
+The candidate index is a disposable SQLite projection (`usage-filter-index-v7.sqlite`, the schema version being part of the name) that records each
 complete row's byte offset, the fields above, and one attribution per provider/model the row can
 match. `src/usage/ledger-scanner.ts` supplies both halves: `scanUsageLedgerCooperatively` reports the
 row offset during ingest, and `readUsageLedgerRowsAtOffsets` re-reads only the selected rows under the
-same identity, row-ceiling and torn-suffix rules. The first filtered query after the index is missing
-or invalid pays one cooperative full ingest; appends ingest only new bytes, and every later filter
-reuses the projection. Candidate offsets are selected and consumed in bounded keyset pages, with a
+same identity, row-ceiling and torn-suffix rules. The first filtered request after a cold start (the
+index missing or invalid) gets the pending answer, a 503 with `Retry-After`, while the background
+build runs one cooperative full ingest; it never ingests inline. Appends ingest only new bytes, and
+every later filter reuses the projection. Candidate offsets are selected and consumed in bounded keyset pages, with a
 timer yield between pages; each page rechecks the published generation before it is read, so broad
 filters neither retain the complete offset set nor monopolize the event loop. A replaced, truncated
 or same-size rewritten ledger rebuilds it, a write
@@ -121,7 +122,7 @@ holds the event loop. It joins no running ingest and does nothing unless the ind
 passive read schedules nothing (`structure/usage-archive.md`).
 
 Each candidate page is one keyset statement per branch, and every branch index is ordered
-`(generation, <equality prefix>, byte_offset, ...)` so its own `ORDER BY byte_offset LIMIT` is
+`(generation_id, <equality prefix>, byte_offset, ...)` so its own `ORDER BY byte_offset LIMIT` is
 served by the index walk. This is why the window filter uses `idx_usage_rows_window` rather than a
 timestamp-ordered index, why a lone provider or model pages from
 `idx_usage_attr_{provider,model}_offset`, and why the Codex roster is expanded one label per branch
@@ -136,9 +137,12 @@ and pins branch-cursor order, the page bound, and the corrupt-projection rebuild
 
 The index keeps its `-wal` and `-shm` sidecars after the last connection closes
 (`SQLITE_FCNTL_PERSIST_WAL` on every connection that can write, set only once the file classified
-as this projection). The writer runs `PRAGMA wal_checkpoint(TRUNCATE)` before it closes and a
-`journal_size_limit` is set, so a clean close leaves the kept WAL empty; while a reader in another
-process pins it, the WAL keeps its frames until a later writer's checkpoint. Creation registers the
+as this projection). No refresh forces a checkpoint. SQLite checkpoints automatically at 1000
+frames, and the 4 MiB `journal_size_limit` is the size the WAL file is truncated back to when a
+checkpoint lets the log restart, not a cap: a reader holding a read transaction keeps the log from
+restarting, so the WAL grows past the limit until that reader releases, while new readers see every
+commit throughout. The one explicit checkpoint is a `PASSIVE` one at the end of a reclaim run that
+returned pages with `incremental_vacuum`, so the main file shrinks on disk. Creation registers the
 sidecar names up front; an existing projection whose names were never recorded (a 0-byte file left
 by a crash before the first open) registers them on the first open after they exist. SQLite's
 default deletes them on the final close, which changed the config directory on
@@ -164,7 +168,11 @@ snapshot taken with a torn suffix has a physical size above its cursor; a later 
 therefore a rebuild rather than an append, while an unchanged torn suffix settles as "unchanged"
 without re-reading the ledger.
 
-Rows belong to a generation; a small registry lists every generation and meta names the one
+Rows belong to a generation. SQLite keys rows and attributions on an integer `generation_id`
+allocated by the registry (`INTEGER PRIMARY KEY AUTOINCREMENT`, so a retired number is never reused
+in one file); the UUID stays the public token in meta, snapshots, pagers and test hooks, because a
+number identifies a generation only within one file. A published token the registry cannot map is an
+unusable projection, never generation zero. The registry lists every generation and meta names the one
 published. A rebuild stages a fresh generation under a writer lease and publishes it in one short
 transaction fenced on the generation and cursor it started from. That transaction switches the
 generation and ends the writer's lease and deletes no rows: the replaced generation's registry row,
@@ -226,15 +234,53 @@ is alive is never reclaimed. The registry row and the lease commit together, and
 the published generation and the lease inside its own write transaction before deleting, so a
 generation that registered, or was published, after the candidate check is never treated as retired;
 a live writer's staging is left alone and its own publish fails the fence and retries. A lease whose
-generation is no longer registered cannot belong to a live writer and is pruned.
+generation is no longer registered cannot belong to a live writer and is pruned. After a reclaim
+pass, `PRAGMA incremental_vacuum(64)` runs one step per timer turn, outside any delete or publish
+transaction, until the freelist is empty or a step frees nothing, so retired pages leave the file;
+a refresh that finds free pages schedules the same maintenance. A fresh file sets
+`auto_vacuum = INCREMENTAL` before any table exists.
+
+The schema lives in `src/usage/filter-index-schema.ts` (version 7), and the version is part of the
+index's filename, so a new version is a new file built by the ordinary fresh-create path. A file at
+this build's name whose stamp is not exactly this version (older, newer, absent while tables exist,
+or unreadable) is refused: it is never repaired, never has its schema or rows written, and is never
+deleted; the writer reports it unusable and reads decline it. SQLite itself may create or checkpoint
+that file's `-wal`/`-shm` when it is opened, including through the read-only handle the stamp is read
+through, and this build does not prevent that. The one case that opens such a file read-write is a
+file whose read-only look fails with `SQLITE_CANTOPEN`, which is what a WAL database without its
+`-wal` and `-shm` sidecars does (a crash cleanup, a restore of the main file alone): the
+non-`extendOnly` writer, after the private-file checks, opens it once, which recreates the sidecars,
+and then judges the stamp as above, so a file stamped otherwise is still refused. A file with no
+tables (zero bytes, or a crash before the first table) is initialized. `verifiedUsageLedgerMinimum`
+reports a refused newer file unverified without scheduling a refresh. This build never opens, reads
+or deletes the pre-v7 file `usage-filter-index.sqlite` or its sidecars; it is left in place for the
+operator to remove. `extendOnly` can never create or repair: it accepts only an existing, private,
+complete, current file through a non-creating open, and reports `UsageFilterIndexRebuildNeededError`
+for a missing, empty or incomplete file, for a file that vanishes before the open, and for a
+corrupt or missing-table failure during the append, so the background build does the repair.
+
+Metadata is read with one `SELECT key, value` into a map, so the cursor, digest, counts and both
+invalidation counters that `generationValidated` compares come from one snapshot; write fences keep
+their own point reads. Reads share one read-only connection (`src/usage/filter-index-reader.ts`),
+kept while the file's (dev, inode) is unchanged, closed on shutdown through the optional shutdown
+registry and by the test reset, and borrowed for synchronous work only: every read transaction ends
+on every return and throw, a pager borrows it per page, and closing a pager retires only that pager.
+The passive read commits its first snapshot before awaiting the ledger check and validates a second
+one afterward. Reads that return early because the file is gone or the home changed tell the reader owner,
+which closes the stale handle; after the shutdown sweep nothing opens, neither a reader nor a writer,
+and the read declines. Anything that needs
+the index exclusively (a lock-contention test, an operator) must release that connection first.
 
 Opening the projection is safe against a concurrent first open. The busy timeout is set before the
 first read, and a classification that meets another writer's lock rethrows the busy error into the
 caller's retry; it never reads as a foreign file. A fresh file gets its whole schema in one
 `BEGIN IMMEDIATE` transaction that re-classifies under the lock, so no process can observe the meta
 table without the data tables, and a schema another process committed first is adopted and
-verified. An outdated schema is recreated only after re-checking it under the same lock, so two
-processes that both saw it stale cannot drop each other's fresh tables.
+verified. A file stamped with this version that lost a table is repaired in place under the same
+lock, re-checking first so two processes that both saw it stale cannot drop each other's fresh
+tables; the registry's id counter is carried across the repair, and every ingest batch, heartbeat,
+lease end and publish re-checks that its (public token, integer id) pair is still registered, so a
+writer that kept an id a repair reissued aborts instead of writing under another generation.
 
 The projection is created 0600 through the shared private-SQLite path. It and its WAL and
 shared-memory sidecars are registered for uninstall when this module creates them, or, beside an

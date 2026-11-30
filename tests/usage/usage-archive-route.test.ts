@@ -11,6 +11,7 @@ import { Database } from "bun:sqlite";
 import {
   readUsageFilterCandidates, readUsageFilterCandidatesPassive, setUsageFilterIndexTestHooksForTests, usageFilterIndexPath,
 } from "../../src/usage/filter-index";
+import { closeUsageFilterIndexReader } from "../../src/usage/filter-index-reader";
 import { usageLogPath } from "../../src/usage/log";
 import { resetUsageRevisionObservationsForTests } from "../../src/usage/revision-observation";
 import type { OcxConfig } from "../../src/types";
@@ -104,6 +105,8 @@ function indexReaderProcess(): { ask: <T>(command: string) => Promise<T>; close:
 
 /** Hold the usage filter index exclusively, as another connection's write can, until `release`. */
 function lockIndexExclusively(): { release: () => void } {
+  // Exclusive access needs every other connection gone, the process's own shared reader included.
+  closeUsageFilterIndexReader();
   const holder = new Database(usageFilterIndexPath(home));
   holder.exec("PRAGMA locking_mode = EXCLUSIVE");
   holder.exec("BEGIN EXCLUSIVE");
@@ -614,6 +617,7 @@ describe("GET /api/usage/archive", () => {
     expect((await untilLiveLedgerSince(query, iso(at(8, 0)))).coverage.liveLedgerSince).toBe(iso(at(8, 0)));
     truncateSync(usageLogPath(), 421);
     // Another connection holds the index exclusively, so the passive read cannot read its metadata.
+    closeUsageFilterIndexReader();
     const holder = new Database(usageFilterIndexPath(home));
     holder.exec("PRAGMA locking_mode = EXCLUSIVE");
     holder.exec("BEGIN EXCLUSIVE");
@@ -670,6 +674,7 @@ describe("GET /api/usage/archive", () => {
         expect(await ask<Record<string, unknown>>(passive)).toEqual(reader === "candidate" ? { read: true } : { liveLedgerSince: iso(at(8, 0)) });
       }
       truncateSync(usageLogPath(), 421);
+      await ask("release-reader");
       const lock = lockIndexExclusively();
       try {
         expect(await ask<Record<string, unknown>>(passive)).toEqual(reader === "candidate" ? { read: false } : { liveLedgerSince: null });
@@ -714,6 +719,7 @@ describe("GET /api/usage/archive", () => {
       expect((await untilLiveLedgerSince(query, iso(at(8, 0)))).coverage.liveLedgerSince).toBe(iso(at(8, 0)));
       // Truncated to a length above the other process's last sight of the file but below the index.
       truncateSync(usageLogPath(), Buffer.byteLength(headA) + 42);
+      if (indexState === "locked") await ask("release-reader");
       const lock = indexState === "locked" ? lockIndexExclusively() : null;
       try {
         await ask(passive);

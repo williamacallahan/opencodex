@@ -1073,6 +1073,8 @@
       "documents": [
         "src/usage/client.ts",
         "src/usage/source-filter.ts",
+        "src/usage/filter-index-schema.ts",
+        "src/usage/filter-index-reader.ts",
         "src/usage/summary.ts",
         "src/server/request-log.ts",
         "src/server/request-log-attempt-usage.ts",

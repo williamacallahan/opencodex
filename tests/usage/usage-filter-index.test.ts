@@ -38,11 +38,13 @@ import {
 } from "../../src/usage/source-filter";
 import {
   setUsageFilterIndexTestHooksForTests,
+  USAGE_FILTER_INDEX_DB_FILENAME,
   USAGE_FILTER_INDEX_INSERT_BATCH,
   usageFilterCandidatePlan,
   usageFilterIndexPath,
   UsageFilterIndexPageError,
 } from "../../src/usage/filter-index";
+import { closeUsageFilterIndexReader } from "../../src/usage/filter-index-reader";
 import { settleUsageFilterIndexReclaimForTests } from "../../src/usage/filter-index";
 import * as filterIndexModule from "../../src/usage/filter-index";
 import {
@@ -462,6 +464,12 @@ describe("filtered usage candidate index", () => {
   });
 });
 
+/** Registers a generation by its public token and returns the integer key SQLite rows carry. */
+function registerGeneration(db: Database, generation: string): number {
+  return (db.query("INSERT INTO usage_filter_index_generations (generation, created_at) VALUES (?, ?) RETURNING generation_id")
+    .get(generation, NOW) as { generation_id: number }).generation_id;
+}
+
 function indexDatabase(): Database {
   return new Database(usageFilterIndexPath(testDir), { readonly: true });
 }
@@ -469,7 +477,7 @@ function indexDatabase(): Database {
 function indexRowCount(generation: string): number {
   const db = indexDatabase();
   try {
-    return (db.query("SELECT COUNT(*) AS c FROM usage_rows WHERE generation = ?")
+    return (db.query("SELECT COUNT(*) AS c FROM usage_rows r JOIN usage_filter_index_generations g USING (generation_id) WHERE g.generation = ?")
       .get(generation) as { c: number }).c;
   } finally {
     db.close();
@@ -489,7 +497,7 @@ function publishedGeneration(): string {
 function indexGenerations(): string[] {
   const db = indexDatabase();
   try {
-    return (db.query("SELECT DISTINCT generation FROM usage_rows ORDER BY generation")
+    return (db.query("SELECT DISTINCT g.generation AS generation FROM usage_rows r JOIN usage_filter_index_generations g USING (generation_id) ORDER BY g.generation")
       .all() as Array<{ generation: string }>).map(row => row.generation);
   } finally {
     db.close();
@@ -560,15 +568,13 @@ describe("filtered usage index crash and multi-writer safety", () => {
 
     // A second process has staged rows and is still ingesting: its lease records a live pid.
     const db = new Database(usageFilterIndexPath(testDir));
+    const otherId = registerGeneration(db, "other-writer");
     db.query(
-      "INSERT OR REPLACE INTO usage_filter_index_generations (generation, created_at) VALUES ('other-writer', ?)",
-    ).run(NOW);
+      "INSERT OR REPLACE INTO usage_filter_index_writers (generation_id, pid, started_at, heartbeat_at) VALUES (?, ?, ?, ?)",
+    ).run(otherId, process.pid, NOW, NOW);
     db.query(
-      "INSERT OR REPLACE INTO usage_filter_index_writers (generation, pid, started_at, heartbeat_at) VALUES ('other-writer', ?, ?, ?)",
-    ).run(process.pid, NOW, NOW);
-    db.query(
-      "INSERT OR REPLACE INTO usage_rows (generation, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES ('other-writer', 1, ?, NULL, NULL, NULL, NULL, 0)",
-    ).run(NOW);
+      "INSERT OR REPLACE INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES (?, 1, ?, NULL, NULL, NULL, NULL, 0)",
+    ).run(otherId, NOW);
     db.close();
 
     writeRows(rows.slice(0, 3));
@@ -578,10 +584,9 @@ describe("filtered usage index crash and multi-writer safety", () => {
       beforePublish: ({ dbPath }) => {
         const probe = new Database(dbPath, { readonly: true });
         try {
-          observedPublished = (probe.query("SELECT COUNT(*) AS c FROM usage_rows WHERE generation = ?")
-            .get(published) as { c: number }).c;
-          observedOther = (probe.query("SELECT COUNT(*) AS c FROM usage_rows WHERE generation = 'other-writer'")
-            .get() as { c: number }).c;
+          const countRows = "SELECT COUNT(*) AS c FROM usage_rows r JOIN usage_filter_index_generations g USING (generation_id) WHERE g.generation = ?";
+          observedPublished = (probe.query(countRows).get(published) as { c: number }).c;
+          observedOther = (probe.query(countRows).get("other-writer") as { c: number }).c;
         } finally {
           probe.close();
         }
@@ -619,15 +624,14 @@ describe("filtered usage index crash and multi-writer safety", () => {
         const other = new Database(dbPath);
         try {
           other.exec("BEGIN IMMEDIATE");
+          const otherId = registerGeneration(other, "other-writer");
+          const stagedId = "(SELECT generation_id FROM usage_filter_index_generations WHERE generation = ?)";
           other.query(
-            "INSERT OR REPLACE INTO usage_rows SELECT 'other-writer', byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable FROM usage_rows WHERE generation = ?",
-          ).run(stagedGeneration);
+            `INSERT OR REPLACE INTO usage_rows SELECT ?, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable FROM usage_rows WHERE generation_id = ${stagedId}`,
+          ).run(otherId, stagedGeneration);
           other.query(
-            "INSERT OR REPLACE INTO usage_attributions SELECT 'other-writer', byte_offset, provider, model FROM usage_attributions WHERE generation = ?",
-          ).run(stagedGeneration);
-          other.query(
-            "INSERT OR REPLACE INTO usage_filter_index_generations (generation, created_at) VALUES ('other-writer', ?)",
-          ).run(Date.now());
+            `INSERT OR REPLACE INTO usage_attributions SELECT ?, byte_offset, provider, model FROM usage_attributions WHERE generation_id = ${stagedId}`,
+          ).run(otherId, stagedGeneration);
           other.query("UPDATE usage_filter_index_meta SET value = 'other-writer' WHERE key = 'generation'").run();
           other.exec("COMMIT");
         } finally {
@@ -741,15 +745,13 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
 
     // A writer that vanished without running its finally leaves a lease with a dead pid.
     const db = new Database(usageFilterIndexPath(testDir));
+    const crashedId = registerGeneration(db, "crashed-writer");
     db.query(
-      "INSERT OR REPLACE INTO usage_filter_index_generations (generation, created_at) VALUES ('crashed-writer', ?)",
-    ).run(NOW);
+      "INSERT OR REPLACE INTO usage_filter_index_writers (generation_id, pid, started_at, heartbeat_at) VALUES (?, 999999, ?, ?)",
+    ).run(crashedId, NOW, NOW);
     db.query(
-      "INSERT OR REPLACE INTO usage_filter_index_writers (generation, pid, started_at, heartbeat_at) VALUES ('crashed-writer', 999999, ?, ?)",
-    ).run(NOW, NOW);
-    db.query(
-      "INSERT OR REPLACE INTO usage_rows (generation, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES ('crashed-writer', 1, ?, NULL, NULL, NULL, NULL, 0)",
-    ).run(NOW);
+      "INSERT OR REPLACE INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES (?, 1, ?, NULL, NULL, NULL, NULL, 0)",
+    ).run(crashedId, NOW);
     db.close();
     expect(totalIndexRows()).toBe(ledgerRowCount() + 1);
 
@@ -781,13 +783,15 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
         const other = new Database(dbPath);
         try {
           other.exec("BEGIN IMMEDIATE");
+          const generationId = (other.query("SELECT generation_id FROM usage_filter_index_generations WHERE generation = ?")
+            .get(generation) as { generation_id: number }).generation_id;
           other.query(
-            "INSERT OR REPLACE INTO usage_rows (generation, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-          ).run(generation, afterFirst, secondAppend.timestamp, secondAppend.apiKeyId ?? null,
+            "INSERT OR REPLACE INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+          ).run(generationId, afterFirst, secondAppend.timestamp, secondAppend.apiKeyId ?? null,
             secondAppend.client ?? null, secondAppend.surface ?? null, secondAppend.admissionKind ?? null);
           other.query(
-            "INSERT OR REPLACE INTO usage_attributions (generation, byte_offset, provider, model) VALUES (?, ?, ?, ?)",
-          ).run(generation, afterFirst, secondAppend.provider, secondAppend.model);
+            "INSERT OR REPLACE INTO usage_attributions (generation_id, byte_offset, provider, model) VALUES (?, ?, ?, ?)",
+          ).run(generationId, afterFirst, secondAppend.provider, secondAppend.model);
           other.query("UPDATE usage_filter_index_meta SET value = ? WHERE key = 'indexed_offset'").run(String(grown));
           other.query("UPDATE usage_filter_index_meta SET value = ? WHERE key = 'indexed_rows'").run("12");
           other.exec("COMMIT");
@@ -941,7 +945,7 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
         try {
           const registry = probe.query("SELECT 1 AS present FROM usage_filter_index_generations WHERE generation = ?")
             .get(generation) as { present: number } | null;
-          const lease = probe.query("SELECT pid FROM usage_filter_index_writers WHERE generation = ?")
+          const lease = probe.query("SELECT w.pid AS pid FROM usage_filter_index_writers w JOIN usage_filter_index_generations g USING (generation_id) WHERE g.generation = ?")
             .get(generation) as { pid: number } | null;
           observed.push(`${registry === null ? "none" : "registry"}/${lease === null ? "none" : "lease"}`);
         } catch (error) {
@@ -992,8 +996,7 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
 
     // A registry row without a lease looks abandoned to the pre-check.
     const db = new Database(usageFilterIndexPath(testDir));
-    db.query("INSERT OR REPLACE INTO usage_filter_index_generations (generation, created_at) VALUES ('racing-writer', ?)")
-      .run(NOW);
+    const racingId = registerGeneration(db, "racing-writer");
     db.close();
 
     let registered = false;
@@ -1005,8 +1008,8 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
         const other = new Database(dbPath);
         try {
           other.query(
-            "INSERT OR REPLACE INTO usage_filter_index_writers (generation, pid, started_at, heartbeat_at) VALUES ('racing-writer', ?, ?, ?)",
-          ).run(process.pid, NOW, NOW);
+            "INSERT OR REPLACE INTO usage_filter_index_writers (generation_id, pid, started_at, heartbeat_at) VALUES (?, ?, ?, ?)",
+          ).run(racingId, process.pid, NOW, NOW);
         } finally {
           other.close();
         }
@@ -1035,7 +1038,7 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
     await getFilteredUsageAggregate({ provider: "kimi" });
     const db = new Database(usageFilterIndexPath(testDir));
     db.query(
-      "INSERT OR REPLACE INTO usage_filter_index_writers (generation, pid, started_at, heartbeat_at) VALUES ('orphan-lease', 999999, ?, ?)",
+      "INSERT OR REPLACE INTO usage_filter_index_writers (generation_id, pid, started_at, heartbeat_at) VALUES (987654, 999999, ?, ?)",
     ).run(NOW, NOW);
     db.close();
 
@@ -1045,7 +1048,7 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
 
     const probe = new Database(usageFilterIndexPath(testDir), { readonly: true });
     try {
-      expect(probe.query("SELECT 1 FROM usage_filter_index_writers WHERE generation = 'orphan-lease'").get())
+      expect(probe.query("SELECT 1 FROM usage_filter_index_writers WHERE generation_id = 987654").get())
         .toBeNull();
     } finally {
       probe.close();
@@ -1280,8 +1283,11 @@ describe("filtered usage index availability", () => {
     for (const result of [first, other, appended]) expect(result.filterIndex).toBeDefined();
     // The append really went through a writable refresh, not a retained answer.
     expect(appended.filterIndex?.totalRows).toBe(21);
-    // The kept WAL is empty after the writer's clean close.
-    expect(statSync(`${usageFilterIndexPath(testDir)}-wal`).size).toBe(0);
+    // The appended rows stay readable through further refreshes (the WAL size contract is pinned in
+    // usage-filter-index-reclaim.test.ts, where a pinned reader makes it observable).
+    appendRows([{ ...syntheticRow(100), requestId: "later" }]);
+    const second = await getFilteredUsageAggregate({ provider: "openai" });
+    expect(second.filterIndex?.totalRows).toBe(22);
   });
 
   test("a projection whose sidecars are not in the uninstall manifest is repaired on the next write", async () => {
@@ -1293,12 +1299,14 @@ describe("filtered usage index availability", () => {
     const indexPath = usageFilterIndexPath(testDir);
     const manifestPath = join(testDir, ".opencodex-uninstall.json");
     const owned = () => (JSON.parse(readFileSync(manifestPath, "utf8")) as { paths: string[] }).paths;
-    const sidecars = ["usage-filter-index.sqlite-wal", "usage-filter-index.sqlite-shm"];
+    const sidecars = [`${USAGE_FILTER_INDEX_DB_FILENAME}-wal`, `${USAGE_FILTER_INDEX_DB_FILENAME}-shm`];
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { paths: string[] };
     writeFileSync(manifestPath, JSON.stringify({ ...manifest, paths: manifest.paths.filter(path => !sidecars.includes(path)) }, null, 2));
     // The background reclaimer may still hold the projection open; removing its sidecars under it, or
     // resetting the module while it runs, would test the race instead of the repair.
     await settleUsageFilterIndexReclaimForTests();
+    // The shared reader maps the shared-memory file, so it is released before the file is removed.
+    closeUsageFilterIndexReader();
     for (const suffix of ["-wal", "-shm"]) rmSync(`${indexPath}${suffix}`, { force: true });
     resetUsageAggregateCacheForTests();
     resetAppOwnedMemoryForTests();
@@ -1321,7 +1329,7 @@ describe("filtered usage index availability", () => {
     const indexPath = usageFilterIndexPath(testDir);
     writeFileSync(indexPath, "", { mode: 0o600 });
     const manifestPath = join(testDir, ".opencodex-uninstall.json");
-    const projection = ["usage-filter-index.sqlite", "usage-filter-index.sqlite-wal", "usage-filter-index.sqlite-shm"];
+    const projection = [USAGE_FILTER_INDEX_DB_FILENAME, `${USAGE_FILTER_INDEX_DB_FILENAME}-wal`, `${USAGE_FILTER_INDEX_DB_FILENAME}-shm`];
     const ownedSidecars = () => (JSON.parse(readFileSync(manifestPath, "utf8")) as { paths: string[] }).paths
       .filter(path => projection.includes(path)).sort();
     expect((await getFilteredUsageAggregate({ provider: "openai" })).filterIndex).toBeDefined();
@@ -1834,9 +1842,9 @@ describe("filtered usage index selection evidence", () => {
       .toContain("idx_usage_attr_model_offset");
     // A provider+model pair keeps both equalities in the prefix of the tight index.
     expect(paged({ provider: "openai", model: "m-0", apiKeyId: null }))
-      .toContain("idx_usage_attr_provider (generation=? AND provider=? AND model=? AND byte_offset>");
+      .toContain("idx_usage_attr_provider (generation_id=? AND provider=? AND model=? AND byte_offset>");
     expect(paged({ provider: null, model: null, apiKeyId: null }))
-      .toContain("idx_usage_rows_window (generation=? AND byte_offset>");
+      .toContain("idx_usage_rows_window (generation_id=? AND byte_offset>");
   });
 
   test("every source filter selects exactly the rows matchesUsageSource keeps", async () => {

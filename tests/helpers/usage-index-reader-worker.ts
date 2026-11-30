@@ -6,6 +6,7 @@
 import { runPassiveRead } from "../../src/lib/passive-read";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { readUsageFilterCandidates, readUsageFilterCandidatesPassive } from "../../src/usage/filter-index";
+import { closeUsageFilterIndexReader } from "../../src/usage/filter-index-reader";
 import type { OcxConfig } from "../../src/types";
 import { ManagementRequest } from "./management-auth";
 
@@ -28,6 +29,10 @@ async function answer(command: string, args: string[]): Promise<unknown> {
     }
     case "passive-minimum":
       return { liveLedgerSince: (await runPassiveRead(() => archive(args[0]!))).coverage.liveLedgerSince };
+    case "release-reader":
+      // The shared read connection would keep another process from taking the index exclusively.
+      closeUsageFilterIndexReader();
+      return { released: true };
     case "count": {
       const read = await readUsageFilterCandidates({ provider: null, model: null, apiKeyId: null, window: { since: Number(args[0]), until: Number(args[1]) } });
       let candidates = 0;

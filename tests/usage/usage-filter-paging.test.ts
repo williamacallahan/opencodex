@@ -14,7 +14,6 @@ import {
   setUsageFilterIndexTestHooksForTests,
   usageFilterCandidatePlan,
   usageFilterIndexPath,
-  USAGE_FILTER_INDEX_SCHEMA_VERSION,
 } from "../../src/usage/filter-index";
 import * as filterIndexModule from "../../src/usage/filter-index";
 import { resetUsageReadCacheForTests, type PersistedUsageEntry } from "../../src/usage/log";
@@ -344,43 +343,5 @@ describe("filtered usage index paging contract", () => {
     expect(result.accumulator.summarize("all", NOW).summary.requests).toBe(rows.length);
     expect(result.filterIndex?.candidateRows).toBe(rows.length);
     expect(totalIndexRows()).toBe(rows.length);
-  });
-
-  test("an older schema version rebuilds its indexes instead of serving the old order", async () => {
-    // The candidate indexes changed shape with the pager, so a version 4 projection carries
-    // indexes that cannot deliver the page order. It is recreated and rebuilt from the ledger
-    // rather than migrated; leaving it in place would silently restore the per-page sort.
-    const rows = Array.from({ length: 300 }, (_, index) => ({ ...syntheticRow(index), provider: "openai" }));
-    writeRows(rows);
-    await getFilteredUsageAggregate({ provider: "openai" });
-
-    const db = new Database(usageFilterIndexPath(testDir));
-    try {
-      db.query("UPDATE usage_filter_index_meta SET value = '4' WHERE key = 'schema_version'").run();
-      // A genuine version 4 projection carried this index. Recreating the schema drops it, so its
-      // absence afterwards is what proves the rebuild happened rather than a version match.
-      db.exec("CREATE INDEX idx_usage_rows_ts ON usage_rows(generation, timestamp, byte_offset)");
-    } finally {
-      db.close();
-    }
-    resetUsageAggregateCacheForTests();
-
-    const result = await getFilteredUsageAggregate({ provider: "openai" });
-    expect(result.accumulator.summarize("all", NOW).summary.requests).toBe(rows.length);
-
-    // The rebuilt projection carries the current version and the offset-ordered indexes.
-    const rebuilt = new Database(usageFilterIndexPath(testDir), { readonly: true });
-    try {
-      const version = rebuilt.query("SELECT value FROM usage_filter_index_meta WHERE key = 'schema_version'")
-        .get() as { value: string } | null;
-      expect(Number(version?.value)).toBe(USAGE_FILTER_INDEX_SCHEMA_VERSION);
-      const names = (rebuilt.query("SELECT name FROM sqlite_master WHERE type = 'index'")
-        .all() as Array<{ name: string }>).map(row => row.name);
-      expect(names).toContain("idx_usage_rows_window");
-      expect(names).toContain("idx_usage_attr_provider_offset");
-      expect(names).not.toContain("idx_usage_rows_ts");
-    } finally {
-      rebuilt.close();
-    }
   });
 });
