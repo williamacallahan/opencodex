@@ -40,7 +40,9 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       const raw = metadata as Record<string, unknown>;
       const counters = ["promptTokenCount", "candidatesTokenCount", "cachedContentTokenCount", "thoughtsTokenCount"];
       if (counters.some(key => raw[key] !== undefined && (typeof raw[key] !== "number" || !Number.isFinite(raw[key])))) continue;
-      latest = usageFromGemini(raw as Record<string, number>);
+      // Cloud Code's counters are proto3 JSON, which omits cachedContentTokenCount at its default
+      // zero, so an absent counter here is a measured miss; a present one overrides this (#1550).
+      latest = usageFromGemini({ cachedContentTokenCount: 0, ...raw } as Record<string, number>);
     }
   });
   const coding = encoding?.trim().toLowerCase();

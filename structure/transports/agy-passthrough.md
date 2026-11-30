@@ -49,13 +49,14 @@ prefix on the public listener only, through one dynamic-import line in
 
 Successful `streamGenerateContent` and `generateContent` answers expose the last wrapped Gemini `usageMetadata`
 to the request log through `src/server/agy-passthrough-usage.ts`, so the request's `prompt_cache.outcome` line
-carries its prompt and cached token counts. Google's counters are proto3 JSON, which omits
-`cachedContentTokenCount` at its default, so a present counter and an absent one are both reported cache
-readings (an absent one is a measured zero); only a usage block the reader could not read leaves the cache
-reading unknown. The lane logs the RPC method as its request-log model, so its prompt-cache history is kept
-per the `modelVersion` the response names, and the cache line reports that model as the served model so the
-model's own minimum cacheable prompt applies; a response that names none is not judged for cache reuse,
-because two models' turns would otherwise share one history. The reader sees each chunk after the relay has
+carries its prompt and cached token counts. Cloud Code Assist's counters are proto3 JSON, which omits
+`cachedContentTokenCount` at its default, so this reader records an absent counter as a measured zero; only
+a usage block it could not read leaves the cache reading unknown. The lane logs the RPC method as its
+request-log model, so its prompt-cache history is kept per the `modelVersion` the response names, and the
+cache line reports that model as the served model so the model's own minimum cacheable prompt applies; a
+response that names none is not judged for cache reuse, because two models' turns would otherwise share one
+history. Each subagent cascade keeps its own history too, keyed by the cascade id the body's labels name, so
+a cold subagent turn is not judged against its parent's prompt. The reader sees each chunk after the relay has
 enqueued it for the client and never changes, delays or fails the relayed bytes: every fault and every bound
 gives the usage up instead. It reads SSE and JSON through the bounded payload observer, and gzip and deflate
 through a decoder with 16 KiB output blocks fed without awaiting; brotli, zstd and stacked codings are not
