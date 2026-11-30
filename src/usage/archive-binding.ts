@@ -17,7 +17,7 @@ import { z } from "zod";
 export const ARCHIVE_MARKER_FILENAME = "usage-store.json";
 export const ARCHIVE_STORE_DIRNAME = ".opencodex-usage-store";
 export const ARCHIVE_CATALOG_FILENAME = "catalog.sqlite";
-export const ARCHIVE_SCHEMA_VERSION = 1;
+export const ARCHIVE_SCHEMA_VERSION = 2;
 const MARKER_MAX_BYTES = 16 * 1024;
 
 /** Why a home cannot be bound or opened. Carries no path. */
@@ -45,7 +45,13 @@ export type ArchiveRefusalReason =
   /** A `creating` marker whose next step cannot be proved resumable; the refusal names the step. */
   | "creation-interrupted"
   /** SQLite needs to roll back a hot journal before the catalog can be read; only a lease-holding open does that. */
-  | "rollback-required";
+  | "rollback-required"
+  /** The lease holder's rollback of a hot journal did not complete; the journal and database are left as SQLite left them. */
+  | "rollback-failed"
+  /** Another connection holds a lock on the catalog; the same call succeeds once it is released. */
+  | "catalog-busy"
+  /** The marker records a schema version this code does not read. A catalog is never migrated in place. */
+  | "schema-unsupported";
 
 /** The durable steps of creation, in order; each name is the boundary reached once the step is synced. */
 export const ARCHIVE_CREATION_STEPS = [
@@ -367,6 +373,23 @@ export function assertArchiveStorageQualified(
     return { ...identityOf(directory.stat), mount };
   });
   return { home: identities[0]!, archive: identities[1]! };
+}
+
+/** Whether the file starts with a SQLite header whose format versions say write-ahead logging. */
+export function hasWalHeader(path: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    return false;
+  }
+  try {
+    const header = Buffer.alloc(100);
+    const read = readSync(fd, header, 0, header.length, 0);
+    return read === header.length && header.toString("latin1", 0, 16) === "SQLite format 3\0" && (header[18] === 2 || header[19] === 2);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** SQLite's header must name a database that is not in WAL mode: read and write format versions both 1. */
