@@ -46,16 +46,20 @@ export async function readBoundedRequestText(req: Request, limit: number): Promi
  *
  * An optional `signal` bounds how long the peer may take to finish sending: on abort the read resolves
  * null and cancels the stream once, so a caller that admits the request before reading its body can
- * also decide how long that body may occupy the admission. The caller distinguishes an aborted read
- * from an over-limit one by its own signal state, because a reader that could only report "refused"
- * would leave the two indistinguishable.
+ * also decide how long that body may occupy the admission. The caller records which terminal condition
+ * ended the read from its own signal state as it happens, because this reader reports one null for
+ * every refusal.
+ *
+ * Cancellation never blocks the return. A stream whose `cancel()` never settles would otherwise hold
+ * the caller for as long as the peer keeps the socket open, which is exactly the bound the abort
+ * exists to impose.
  */
 export async function readBoundedRequestBytes(req: Request, limit: number, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null> {
   const contentLengthHeader = req.headers.get("content-length");
   if (contentLengthHeader !== null) {
     const declared = Number(contentLengthHeader.trim());
     if (Number.isInteger(declared) && declared > limit) {
-      await req.body?.cancel().catch(() => {});
+      void req.body?.cancel().catch(() => {});
       return null;
     }
   }
@@ -86,8 +90,9 @@ export async function readBoundedRequestBytes(req: Request, limit: number, signa
   } finally {
     if (onAbort !== undefined && signal !== undefined) signal.removeEventListener("abort", onAbort);
     // Cancel rather than only releasing the lock: on the reject path the peer may still be
-    // sending, and an uncancelled body keeps that transfer alive.
-    await reader.cancel().catch(() => {});
+    // sending, and an uncancelled body keeps that transfer alive. The return does not wait for
+    // the cancellation to settle, so a peer cannot extend the read past its abort.
+    void reader.cancel().catch(() => {});
   }
   if (chunks.length === 0) return new Uint8Array(0);
   if (chunks.length === 1) {
