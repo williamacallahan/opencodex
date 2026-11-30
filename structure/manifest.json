@@ -1085,6 +1085,7 @@
         "src/usage/ledger-retention-catalog-totals.ts",
         "src/usage/ledger-retention-channel.ts",
         "src/usage/ledger-retention-engine.ts",
+        "src/usage/ledger-retention-expiry.ts",
         "src/usage/ledger-retention-files.ts",
         "src/usage/ledger-retention-objects.ts",
         "src/usage/ledger-retention-protocol.ts",

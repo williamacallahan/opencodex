@@ -6,7 +6,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { archiveTotalsName } from "../../src/usage/archive-segments";
 import { buildMissingArchiveTotals } from "../../src/usage/archive-query";
 import { archiveTotalsBuildFailure, scheduleArchiveTotalsBuild } from "../../src/usage/archive-totals";
-import { enforceUsageLedgerSizeLimit } from "../../src/usage/ledger-retention";
+import { enforceUsageLedgerSizeLimit, runArchiveExpiry } from "../../src/usage/ledger-retention";
 import { usageLedgerRetentionStatus } from "../../src/server/usage-ledger-retention";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "../../src/usage/retention-contract";
 import { usageLogPath } from "../../src/usage/log";
@@ -97,6 +97,8 @@ describe("the legacy usage archive is never written or deleted while its trim is
     await expect(scheduleArchiveTotalsBuild(join(archiveDirectory(), segment))).rejects.toThrow();
     expect(archiveTotalsBuildFailure(join(archiveDirectory(), segment))).toEqual({ reason: "publishing-suspended" });
     await buildMissingArchiveTotals(4, home);
+    // The expiry pass answers only for a bound store: a legacy directory is never a candidate, however old its files.
+    expect(await runArchiveExpiry({ home, nowMs: Date.now() + 400 * 24 * 60 * 60_000 })).toEqual({ kind: "deferred", removed: 0, reason: "catalog-refused" });
 
     expect(snapshot(archiveDirectory())).toEqual(before);
     expect(readFileSync(outside, "utf8")).toBe("target");

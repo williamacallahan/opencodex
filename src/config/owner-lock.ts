@@ -1,7 +1,7 @@
 import { closeSync, openSync, statfsSync } from "node:fs";
 import { join } from "node:path";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
-import type { Pointer } from "bun:ffi";
+import { fileFlockAvailable, tryFileFlock, type FlockResult } from "../lib/file-flock";
 
 /**
  * A kernel `flock` the owner of a home's `ocx.pid` and `runtime-port.json` holds while it owns them.
@@ -30,39 +30,6 @@ import type { Pointer } from "bun:ffi";
  * reader proves nothing, so the existing checks decide as before.
  */
 const LOCK_FILE = "ocx.owner.lock";
-const LOCK_EX = 2;
-const LOCK_NB = 4;
-
-/** `locked`, `contended` (another open file description holds it), or `failed` (any other error). */
-type Flock = (fd: number, operation: number) => "locked" | "contended" | "failed";
-let flockFn: Flock | null | undefined;
-
-function loadFlock(): Flock | null {
-  if (flockFn !== undefined) return flockFn;
-  const linux = process.platform === "linux";
-  const library = linux ? "libc.so.6" : process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : null;
-  flockFn = null;
-  if (library === null) return null;
-  // errno is thread-local, so it is read through the libc accessor right after the failed call.
-  const errnoSymbol = linux ? "__errno_location" : "__error";
-  const EWOULDBLOCK = linux ? 11 : 35;
-  try {
-    const { dlopen, FFIType, read } = require("bun:ffi") as typeof import("bun:ffi");
-    const libc = dlopen(library, {
-      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-      [errnoSymbol]: { args: [], returns: FFIType.ptr },
-    });
-    const errnoAt = libc.symbols[errnoSymbol] as () => Pointer | null;
-    flockFn = (fd, operation) => {
-      if (libc.symbols.flock(fd, operation) === 0) return "locked";
-      const at = errnoAt();
-      return at !== null && read.i32(at, 0) === EWOULDBLOCK ? "contended" : "failed";
-    };
-  } catch {
-    // musl, a missing libc, or a runtime without bun:ffi: no lock evidence.
-  }
-  return flockFn;
-}
 
 /** Open descriptors, one per state directory, kept open while this process owns that directory's records. */
 const held = new Map<string, number>();
@@ -71,12 +38,11 @@ const held = new Map<string, number>();
 export function holdOwnerLock(stateDir: string): boolean {
   const path = join(stateDir, LOCK_FILE);
   if (held.has(path)) return true;
-  const flock = loadFlock();
-  if (!flock) return false;
+  if (!fileFlockAvailable()) return false;
   recordOwnedConfigPath(stateDir, path);
   let fd: number;
   try { fd = openSync(path, "a", 0o600); } catch { return false; }
-  if (flock(fd, LOCK_EX | LOCK_NB) !== "locked") {
+  if (tryFileFlock(fd, "exclusive") !== "locked") {
     closeSync(fd);
     return false;
   }
@@ -100,13 +66,12 @@ export function releaseOwnerLock(stateDir: string): void {
  * nothing, because a live owner can still hold the lock on a file someone unlinked.
  */
 export function ownerLockState(stateDir: string): "held" | "free" | "unproved" {
-  const flock = loadFlock();
-  if (!flock) return "unproved";
+  if (!fileFlockAvailable()) return "unproved";
   let fd: number;
   // Read-write: NFS emulates flock with byte-range locks, and an exclusive one needs write access.
   try { fd = openSync(join(stateDir, LOCK_FILE), "r+"); } catch { return "unproved"; }
-  let result: ReturnType<Flock>;
-  try { result = flock(fd, LOCK_EX | LOCK_NB); } finally { closeSync(fd); }
+  let result: FlockResult;
+  try { result = tryFileFlock(fd, "exclusive"); } finally { closeSync(fd); }
   // Only contention is evidence of a live holder; any other failure proves nothing either way.
   if (result === "contended") return "held";
   return result === "locked" && lockDomainIsKernel(stateDir) ? "free" : "unproved";

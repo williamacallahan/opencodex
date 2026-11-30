@@ -10,7 +10,7 @@ import { closeSync, constants, fstatSync, fsyncSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { catalogTotalsFileName, identityOf, syncDirectory, type FileIdentity } from "./archive-binding";
 import { ArchiveCatalogError, openArchiveCatalog, recoverArchiveBinding, type ArchiveCatalog, type BoundArchiveBinding } from "./archive-catalog";
-import { withVerifiedArchiveObject } from "./archive-catalog-read";
+import { ArchiveCatalogViewError, withVerifiedArchiveObject } from "./archive-catalog-read";
 import { CATALOG_TOTALS_MAX_BYTES } from "./archive-catalog-totals";
 import { ArchiveTrimError, type PublishedSegment } from "./archive-catalog-trim";
 import type { LeaseAuthority } from "./archive-lease";
@@ -68,6 +68,10 @@ async function build(
   let totals;
   try {
     totals = await withVerifiedArchiveObject(binding, raw, fd => buildArchiveTotals(prefixPathOf(binding, segmentId), { borrowedFd: fd, catalog: true, signal: abort.signal }));
+  } catch (error) {
+    // Expiry holds the segment: nothing was built, and the next request asks again.
+    if (error instanceof ArchiveCatalogViewError && error.kind === "changed") return { kind: "pending" };
+    throw error;
   } finally {
     clearInterval(watch);
   }

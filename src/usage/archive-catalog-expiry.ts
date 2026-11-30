@@ -21,8 +21,8 @@ export type PendingArchiveDeletion = Readonly<{ raw: PublishedSegment & { revisi
 export interface CatalogExpiryOperations {
   /** The retired segment whose objects are not confirmed removed, if any. Also on a read-only catalog. */
   pendingArchiveDeletion(): PendingArchiveDeletion | undefined;
-  /** The earliest expiry key among segments `archiveExpiryCandidate` would return, so one that cannot be retired never holds back a later one. */
-  nextArchiveExpiry(): { segmentId: string; expiresAfterMs: number } | undefined;
+  /** The earliest expiry key among segments `archiveExpiryCandidate` would return, so one that cannot be retired never holds back a later one. With `after`, only keys past that key and id, so a caller scans in order without starting over. */
+  nextArchiveExpiry(after?: { segmentId: string; expiresAfterMs: number }): { segmentId: string; expiresAfterMs: number } | undefined;
   /** The segment's records as a retirement would take them: undefined without a key or a recorded revision, and while its totals are `reserved` or `created`. */
   archiveExpiryCandidate(segmentId: string): PendingArchiveDeletion | undefined;
   /** Strictly later than the segment's expiry key, with the candidate still exactly what the catalog holds; one transaction, no file I/O, refused while a slot is pending. */
@@ -99,11 +99,11 @@ export function catalogExpiryOperations(db: Database, read: <T>(fn: () => T) => 
       return { raw, totals };
     }),
 
-    nextArchiveExpiry: () => read(() => {
-      // Walks the key index in order and stops at the first segment that is retirable now: one predicate, `candidateOf`.
-      for (const row of db.query<{ id: string; expires_after_ms: number }, []>(
-        "SELECT id, expires_after_ms FROM segments WHERE expires_after_ms IS NOT NULL ORDER BY expires_after_ms, id",
-      ).all()) if (candidateOf(row.id)) return { segmentId: row.id, expiresAfterMs: row.expires_after_ms };
+    nextArchiveExpiry: after => read(() => {
+      // Walks the key index in order and stops at the first segment retirable now (one predicate, `candidateOf`), visiting at most 64 rows per call.
+      for (const row of db.query<{ id: string; expires_after_ms: number }, Array<string | number>>(
+        `SELECT id, expires_after_ms FROM segments WHERE expires_after_ms IS NOT NULL ${after ? "AND (expires_after_ms, id) > (?, ?)" : ""} ORDER BY expires_after_ms, id LIMIT 64`,
+      ).iterate(...(after ? [after.expiresAfterMs, after.segmentId] : []))) if (candidateOf(row.id)) return { segmentId: row.id, expiresAfterMs: row.expires_after_ms };
       return undefined;
     }),
 

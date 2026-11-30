@@ -10,6 +10,7 @@
  * ledger therefore grows past `usageLedgerMaxBytes`, and `usageLedgerRetentionStatus` says so.
  */
 import type { CatalogTotalsOutcome } from "./ledger-retention-catalog-totals";
+import type { ArchiveExpiryOutcome } from "./ledger-retention-expiry";
 import type * as Run from "./ledger-retention-run";
 import { currentUsageLogRevision } from "./log";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "./retention-contract";
@@ -78,6 +79,15 @@ export function runLedgerTrimResolution(input: { home: string }, test?: Run.Ledg
 /** Build one published segment's totals object on the worker; `pending` unless this process holds the home's lease and nothing else is running. */
 export function runCatalogTotals(input: { home: string; segmentId: string }, test?: Run.LedgerTrimTestOptions): Promise<CatalogTotalsOutcome> {
   return invoke<CatalogTotalsOutcome>({ kind: "pending" }, loaded => loaded.runCatalogTotals(input, test));
+}
+
+/**
+ * Retire and remove archive segments whose expiry has passed, on the worker, under the home's lease. Nothing calls this on a
+ * schedule. The run reads the wall clock itself once it holds the binding and the lease, never lets its cutoff run ahead of the
+ * time it has itself observed passing, and never moves it backwards. Returns `busy` while a trim, a totals build or another pass runs.
+ */
+export function runArchiveExpiry(input: { home: string }, test?: Run.LedgerTrimTestOptions): Promise<ArchiveExpiryOutcome> {
+  return invoke<ArchiveExpiryOutcome>({ kind: "deferred", removed: 0, reason: "cancelled" }, loaded => loaded.runArchiveExpiry(input, test));
 }
 
 /** Resolves once every invocation, including one still loading, has finished and its lease reference is released. */

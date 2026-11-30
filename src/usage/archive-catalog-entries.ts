@@ -108,6 +108,8 @@ function rememberFailure(segmentId: string, failure: ArchiveBuildFailure): void 
 
 /** A verification or read that threw, as the failure a reader reports: a filesystem code, else a changed object. */
 export function failureOf(error: unknown): ArchiveBuildFailure {
+  // An object another process holds is a retry, never a remembered failure.
+  if (error instanceof ArchiveCatalogViewError) throw error;
   const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
   return typeof code === "string" ? { reason: "io-error", code } : { reason: "segment-changed" };
 }
