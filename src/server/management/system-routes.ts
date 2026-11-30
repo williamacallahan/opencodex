@@ -48,6 +48,7 @@ import type {
 import type { ManagementContext } from "./context";
 import { acceptSystemRestart } from "./system-restart";
 import { readOptionalManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
+import { handleCpuProfileRequest } from "./cpu-profile-route";
 
 const ENDPOINT_SAMPLE_LIMIT = 60;
 // The spill report reads the snapshot and walks the spill directory synchronously,
@@ -163,6 +164,9 @@ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Respon
    */
   if (url.pathname === "/api/system/windows-replace-retries" && req.method === "GET") {
     return jsonResponse({ counters: readWindowsReplaceRetryCounters() });
+  }
+  if (url.pathname === "/api/system/cpu-profile" && req.method === "POST") {
+    return handleCpuProfileRequest(ctx);
   }
   if (url.pathname === "/api/system/restart" && req.method === "POST") {
     const expectedPid = parseExpectedSystemRestartPid(

@@ -225,6 +225,7 @@ const UNDECLARED_ROUTES_2026_08_28: readonly string[] = [
   "PATCH /api/oauth/accounts/pool",
   "POST /api/codex-auth/accounts",
   "POST /api/model-discovery/acknowledge",
+  "POST /api/system/cpu-profile",
   "POST /api/system/restart",
   "POST /api/windows-tray",
   "PUT /api/codex-auth/failover",

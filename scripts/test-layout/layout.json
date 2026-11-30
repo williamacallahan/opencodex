@@ -964,6 +964,8 @@
     "management-workflow-budget-routes.test.ts": "server",
     "managing-cli.test.ts": "service",
     "memory-watchdog.test.ts": "server",
+    "cpu-profile-aggregate.test.ts": "server",
+    "cpu-profile-route.test.ts": "server",
     "meta-model-api-provider.test.ts": "providers", "meta-muse-wonder.test.ts": "providers",
     "meta-muse-oauth.test.ts": "providers",
     "meta-muse-keychain.test.ts": "providers",
