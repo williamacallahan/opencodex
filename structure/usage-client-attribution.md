@@ -369,6 +369,8 @@ detail without prompt bytes. A latch for the observer's lifetime blinded product
 within 52 to 82 minutes of every hub start.
 
 `src/server/prompt-cache-prefix.ts` owns byte-preserving position identities and unsupported shapes.
+A string message content and its single `type,text` block share one identity, because Claude Code
+sends the block form only while that message carries the cache marker.
 `src/server/prompt-cache-reuse.ts` owns dispatch-time history, bounded pending memory, expiry and
 measured anchors. Each prefix indexes the retained records directly, in account and insertion order;
 classifying a send does not look each historical version up again by ID. Exact credentials share their observed cache namespace; different credentials

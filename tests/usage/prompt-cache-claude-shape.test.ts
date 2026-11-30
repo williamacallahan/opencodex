@@ -253,6 +253,25 @@ describe("Claude Code cache request shapes", () => {
     expect((await followUp({}))).toMatchObject({ reuse_expectation: "unknown", reuse_reason: "unmeasured_anchor" });
   });
 
+  test("a message marked as a text block and resent as a string still reuses", async () => {
+    const ledger = new PromptCacheReuseLedger();
+    const first = { model: fixture.model, max_tokens: 16, messages: [{ role: "user", content: [{ type: "text", text: "question one", cache_control: marker }] }] };
+    const next = { model: fixture.model, max_tokens: 16, messages: [{ role: "user", content: "question one" },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      { role: "user", content: [{ type: "text", text: "question two", cache_control: marker }] }] };
+    const run = async (sendId: string, request: object, read: number, write: number) => {
+      const send = ledger.observeSend({ sendId, destination: "direct", model: fixture.model, account: "synthetic-seat", conversation: "synthetic-thread", bodyBytes: wire(request).length });
+      ledger.confirmPrefill(send, event(read, write));
+      ledger.resolvePrefix(send, await walkPromptCachePrefix(wire(request)));
+      ledger.reconcileUsage(send, { read, write });
+      return send;
+    };
+    try {
+      ledger.releaseSend(await run("first", first, 0, 2000));
+      expect(ledger.classify(await run("next", next, 2000, 300))).toMatchObject({ reuse_expectation: "reuse", reuse_reason: "same_account_anchor", expected_cached_tokens: 2000, lost_cached_tokens: 0 });
+    } finally { ledger.close(); }
+  });
+
   test("the keep-all edit is part of the prefix identity", async () => {
     const withEdit = (await supported({ ...fixture, context_management: keepAll }));
     expect(withEdit.positions.at(-1)?.digest).not.toBe((await supported(fixture)).positions.at(-1)?.digest);
