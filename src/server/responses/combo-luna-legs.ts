@@ -98,9 +98,26 @@ export function prepareLunaReplay(body: unknown, expanded: boolean, headers: Hea
     ? { kind: "portable", body: scrubbed, ownerBody: full } : { kind: "bound", reason: "encrypted-reasoning" };
 }
 
+/** Every tool call has exactly one result of its own type, and no result lacks an earlier call. */
+export function hasCompleteToolPairs(input: unknown[]): boolean {
+  const calls = new Map<string, string>();
+  for (const item of input) {
+    if (!isPlainObject(item)) continue;
+    if (item.type === "function_call" || item.type === "custom_tool_call") {
+      if (typeof item.call_id !== "string" || !item.call_id.trim() || calls.has(item.call_id) || typeof item.name !== "string"
+        || !item.name.trim() || typeof (item.type === "function_call" ? item.arguments : item.input) !== "string") return false;
+      calls.set(item.call_id, `${item.type}_output`);
+    } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+      if (typeof item.call_id !== "string" || calls.get(item.call_id) !== item.type) return false;
+      calls.set(item.call_id, "completed");
+    }
+  }
+  return [...calls.values()].every(state => state === "completed");
+}
+
 export function portSpentLunaReasoning(body: unknown, expanded: boolean, headers: Headers): unknown | undefined {
   const full = stripPreviousResponseId(body, expanded);
-  if (!isPlainObject(full) || full.store === true || !Array.isArray(full.input)) return undefined;
+  if (!isPlainObject(full) || full.store === true || !Array.isArray(full.input) || !hasCompleteToolPairs(full.input)) return undefined;
   const boundary = closedReasoningPrefix(full.input);
   const input: unknown[] = [];
   for (const [index, item] of full.input.entries()) {
@@ -128,18 +145,13 @@ export function portUnavailableLunaTurn(body: unknown, headers: Headers): unknow
     && ((part.type === "input_text" || part.type === "output_text") && typeof part.text === "string"
       || part.type === "refusal" && typeof part.refusal === "string"
       || part.type === "input_image" && typeof part.image_url === "string" && part.image_url.startsWith("data:image/")));
-  const calls = new Map<string, string>();
+  if (!hasCompleteToolPairs(body.input)) return;
   let hasUserInput = false;
   for (const item of body.input) {
     if (!isPlainObject(item)) return;
-    if (item.type === "function_call" || item.type === "custom_tool_call") {
-      if (typeof item.call_id !== "string" || !item.call_id.trim() || calls.has(item.call_id) || typeof item.name !== "string"
-        || !item.name.trim() || typeof (item.type === "function_call" ? item.arguments : item.input) !== "string") return;
-      calls.set(item.call_id, `${item.type}_output`);
-    } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
-      if (typeof item.call_id !== "string" || calls.get(item.call_id) !== item.type
-        || (typeof item.output !== "string" && !inlineParts(item.output))) return;
-      calls.set(item.call_id, "completed");
+    if (item.type === "function_call" || item.type === "custom_tool_call") continue;
+    if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+      if (typeof item.output !== "string" && !inlineParts(item.output)) return;
     } else if (item.type === undefined || item.type === "message") {
       if (typeof item.content !== "string" && !inlineParts(item.content)) return;
       if (item.role === "user" && (typeof item.content === "string" ? item.content.trim()
@@ -147,7 +159,7 @@ export function portUnavailableLunaTurn(body: unknown, headers: Headers): unknow
           && typeof part.text === "string" && part.text.trim()))) hasUserInput = true;
     } else if (item.type !== "reasoning") return;
   }
-  if (!hasUserInput || [...calls.values()].some(state => state !== "completed")) return;
+  if (!hasUserInput) return;
   const clientMetadata = isPlainObject(body.client_metadata) ? { ...body.client_metadata } : undefined;
   if (clientMetadata) delete clientMetadata[CODEX_TURN_STATE_HEADER];
   const freshHeaders = new Headers(headers);
