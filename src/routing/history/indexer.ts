@@ -54,7 +54,7 @@ import {
 import { buildFilePath, removeAbandonedBuilds, removeBuildFiles } from "./build-file";
 import { RebuildWorkerJob } from "./rebuild-job";
 import { RequestHistoryIntegrityMonitor, type RequestHistoryIntegrityOptions } from "./integrity";
-import { isHistoryIndexCorruption } from "./sqlite-errors";
+import { isHistoryIndexContended, isHistoryIndexCorruption } from "./sqlite-errors";
 import {
   HistoryLedgerMismatchError,
   hydrateHistoryRows,
@@ -373,7 +373,7 @@ function storedSchemaVersion(dbHandle: Database): string | null {
   return hasMeta ? metaValue(dbHandle, HISTORY_META_KEYS.schemaVersion) : null;
 }
 
-function ensureSchemaAndIdentity(dbHandle: Database): "ready" | "rebuilt" {
+function ensureSchemaAndIdentity(dbHandle: Database, revision: UsageLogRevision | null): "ready" | "rebuilt" {
   try {
     if (corruptHandle === dbHandle) {
       destroyAndRecreate(dbPath, "integrity check failed; index rebuilt");
@@ -384,7 +384,6 @@ function ensureSchemaAndIdentity(dbHandle: Database): "ready" | "rebuilt" {
       destroyAndRecreate(dbPath, `schema version ${storedVersion ?? "missing"} -> ${HISTORY_SCHEMA_VERSION}`);
       return "rebuilt";
     }
-    const revision = sourceIdentity();
     if (!sourceIdentityMatches(dbHandle, revision)) {
       destroyAndRecreate(dbPath, "source identity changed; index rebuilt");
       return "rebuilt";
@@ -558,8 +557,8 @@ function pauseAfterReaderPass(passMs: number): Promise<void> {
 function refreshOnceLockedSync(caller: RefreshCaller, passBytes: number, limitOffset = Number.POSITIVE_INFINITY): RequestHistoryIndexMeta {
   if (workerRebuild) throw new RebuildHandedOff(workerRebuild);
   openIndexDb();
-  const state = ensureSchemaAndIdentity(db!);
   const revision = sourceIdentity();
+  const state = ensureSchemaAndIdentity(db!, revision);
   if (state === "rebuilt") {
     rebuildFromLedger("rebuilt after identity/schema mismatch", caller);
     return metaFor(db!);
@@ -589,6 +588,7 @@ function refreshOnceLockedSync(caller: RefreshCaller, passBytes: number, limitOf
     // A clean tail ingest proves the index is healthy: clear any earlier rebuild marker inside the
     // same SQLite transaction so status readers can distinguish rebuilds from tails.
     ingestSourceTail(handle, revision.path, baseline, {
+      expected: revision,
       endOffset: Math.min(tailNextOffset + passBytes, limitOffset),
       clearLastErrorOnInsert: true,
     });
@@ -600,11 +600,9 @@ function refreshLockedSync(caller: RefreshCaller, passBytes: number, limitOffset
   try {
     return refreshOnceLockedSync(caller, passBytes, limitOffset);
   } catch (error) {
-    // Metadata reads and incremental writes can encounter damage even between
-    // scheduled checks. Operational failures (busy, locked, I/O, full) propagate.
-    // A pass that found the ledger or the index changed under it wrote nothing; the next refresh
-    // starts from the changed state, so the caller sees the same retryable answer as a rebuild.
+    // Retry a stale pass or a competing writer without treating the index as corrupt.
     if (error instanceof RequestHistoryIndexStaleError) throw new RequestHistoryIndexBusyError(error.message);
+    if (isHistoryIndexContended(error)) throw new RequestHistoryIndexBusyError("request-history index has a competing writer");
     if (!isHistoryIndexCorruption(error)) throw error;
     if (db) {
       corruptHandle = db;
@@ -899,12 +897,16 @@ export async function queryRequestHistory(
 }
 
 export async function requestHistoryRowById(requestId: string): Promise<PersistedUsageEntry | null> {
-  return withHydratedHistoryRead(
+  const pending = openPromise;
+  const observedSize = pending ? Number(sourceIdentity()?.size ?? 0) : 0;
+  const read = () => withHydratedHistoryRead(
     handle => handle.query(
       "SELECT byte_offset AS byteOffset, byte_length AS byteLength, request_id AS requestId, timestamp FROM requests WHERE request_id = ?",
     ).get(requestId) as HistoryRowLocator | null,
     async ({ selected }, hydrate) => (selected ? (await hydrate([selected]))[0] ?? null : null),
   );
+  const row = await read();
+  return row === null && pending && (await pending).indexedOffset < observedSize ? read() : row;
 }
 
 export async function requestHistoryIndexStatus(): Promise<RequestHistoryIndexMeta> {

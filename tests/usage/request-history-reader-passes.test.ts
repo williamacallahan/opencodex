@@ -3,6 +3,7 @@
  * thread between them. One unbounded pass once indexed three days of ledger and froze every request
  * for five minutes, and a fixed integrity-check limit kept a large index unreadable.
  */
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -115,16 +116,29 @@ describe("request-history reader catch-up", () => {
     appendFileSync(usageLogPath(), backlog);
     const sizeAtStart = statSync(usageLogPath()).size;
 
-    // The first pass runs before this callback; the append lands during the pause after it.
-    setTimeout(() => appendFileSync(usageLogPath(), ledgerLine("late-1", 900_001) + ledgerLine("late-2", 900_002)), 0);
-    const first = await openRequestHistoryIndex();
-    expect(first.indexedOffset).toBe(sizeAtStart);
-    expect(statSync(usageLogPath()).size).toBeGreaterThan(sizeAtStart);
-    expect(requestHistoryDb().query("SELECT 1 FROM requests WHERE request_id = 'late-1'").get()).toBeNull();
+    const first = openRequestHistoryIndex();
+    // The first pass runs before this timer. The detail call starts after its row exists, but
+    // while the older flight is still catching up to the smaller snapshot.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    appendFileSync(usageLogPath(), ledgerLine("late-1", 900_001) + ledgerLine("late-2", 900_002));
+    const detail = requestHistoryRowById("late-2");
+    expect((await first).indexedOffset).toBe(sizeAtStart);
+    expect((await detail)?.timestamp).toBe(900_002);
+    expect((await openRequestHistoryIndex()).indexedOffset).toBe(statSync(usageLogPath()).size);
+  });
 
-    const second = await openRequestHistoryIndex();
-    expect(second.indexedOffset).toBe(statSync(usageLogPath()).size);
-    expect((await requestHistoryRowById("late-2"))?.timestamp).toBe(900_002);
+  test("a competing index writer makes catch-up retryable without losing the new row", async () => {
+    writeFileSync(usageLogPath(), ledgerLine("first", 1));
+    const { dbPath } = await openRequestHistoryIndex();
+    appendFileSync(usageLogPath(), ledgerLine("second", 2));
+    const writer = new Database(dbPath);
+    try {
+      writer.run("BEGIN IMMEDIATE");
+      await expect(requestHistoryRowById("second")).rejects.toMatchObject({ code: "request_history_index_busy" });
+    } finally {
+      writer.close();
+    }
+    expect((await requestHistoryRowById("second"))?.timestamp).toBe(2);
   });
 
   test("a ledger truncated below an offset inside a skipped line is rebuilt from the truncated file", async () => {
