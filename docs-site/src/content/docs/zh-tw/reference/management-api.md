@@ -168,6 +168,7 @@ Aside 設定檔的變更在這種情況下仍會儲存一件事：確認之後�
 | `POST /api/startup-action` | 安裝或修復服務或 Codex shim | 400 無效動作；500 動作失敗 |
 | `GET, POST /api/windows-tray` | 讀取 Windows tray 狀態或安裝／啟動／停止／解除安裝它 | 400 不支援平台／動作；500 操作失敗 |
 | `GET /api/diagnostics/project-config` | 讀取快取的專案設定警告 | — |
+| `GET /api/diagnostics/prompt-cache` | 讀取近期的提示快取遺失 | — |
 | `POST /api/sync` | 將目前模型目錄同步到 Codex | 500 同步失敗 |
 | `GET /api/update/check` | 非同步檢查 `latest` 或 `preview` 套件頻道，成功時更新快取 | 400 無效 tag |
 | `POST /api/update/run` | 非同步檢查新版套件，再啟動更新工作，並可選擇重新啟動 | 400 無效 body；工作專屬衝突／錯誤狀態 |

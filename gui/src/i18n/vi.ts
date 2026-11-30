@@ -1,3 +1,4 @@
+import { promptCacheBreakCopy } from "./prompt-cache-break-copy";
 import { desktopCompatibilityCopy } from "./desktop-compatibility-copy";
 import { shellV2Copy } from "./shell-v2-copy";
 import { codexCliUpdateCopy } from "./codex-cli-update-copy";
@@ -19,6 +20,7 @@ import type { TKey } from "./en";
  * Technical terms and model identifiers intentionally remain English.
  */
 export const vi: Record<TKey, string> = {
+  ...promptCacheBreakCopy['vi'],
   "tokens.sent": "Đã gửi", "tokens.received": "Đã nhận", "tokens.cacheRead": "Đọc bộ nhớ đệm", "tokens.cacheWrite": "Ghi bộ nhớ đệm",
   "tokens.ofSent": "{percent} số đã gửi", "tokens.cacheWriteNotReported": "Ghi bộ nhớ đệm: không được báo cáo",
   "tokens.cacheIncludedNote": "Số token bộ nhớ đệm đã được tính trong số token gửi đi.", "tokens.breakdownAria": "Đã gửi {sent}, đã nhận {received}, đọc bộ nhớ đệm {read} ({readShare}), ghi bộ nhớ đệm {write} ({writeShare})",

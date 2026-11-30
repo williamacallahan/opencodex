@@ -193,6 +193,7 @@ Voir [Couches de prompt Codex](/fr/guides/codex-prompt/) pour le modèle de couc
 | `POST /api/startup-action` | Installer ou réparer le service ou le lanceur intermédiaire Codex | 400 action invalide ; 500 échec de l'action |
 | `GET, POST /api/windows-tray` | Lire l'état de l'icône de notification Windows, ou l'installer, la démarrer, l'arrêter ou la désinstaller | 400 plateforme ou action non prise en charge ; 500 échec de l'opération |
 | `GET /api/diagnostics/project-config` | Lire les avertissements de configuration du projet mis en cache | — |
+| `GET /api/diagnostics/prompt-cache` | Lire les pertes récentes du cache de prompt | — |
 | `POST /api/sync` | Synchroniser le catalogue de modèles actuel dans Codex | 500 échec de synchronisation |
 | `GET /api/update/check` | Vérifier de façon asynchrone le canal `latest` ou `preview` et actualiser le cache du paquet en cas de succès | 400 balise invalide |
 | `POST /api/update/run` | Vérifier de façon asynchrone la dernière version du paquet, puis démarrer une tâche de mise à jour, suivie éventuellement d’un redémarrage | 400 corps invalide ; état de conflit ou d'erreur propre à la tâche |

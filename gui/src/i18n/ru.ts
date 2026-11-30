@@ -1,3 +1,4 @@
+import { promptCacheBreakCopy } from "./prompt-cache-break-copy";
 import { desktopCompatibilityCopy } from "./desktop-compatibility-copy";
 import { shellV2Copy } from "./shell-v2-copy";
 import { codexCliUpdateCopy } from "./codex-cli-update-copy";
@@ -17,6 +18,7 @@ import type { TKey } from "./en";
  * Russian i18n catalog; must match the `TKey` set (compile-checked).
  */
 export const ru: Record<TKey, string> = {
+  ...promptCacheBreakCopy['ru'],
   "tokens.sent": "Отправлено", "tokens.received": "Получено", "tokens.cacheRead": "Чтение кэша", "tokens.cacheWrite": "Запись кэша",
   "tokens.ofSent": "{percent} отправленных", "tokens.cacheWriteNotReported": "Запись кэша: нет данных",
   "tokens.cacheIncludedNote": "Токены кэша включены в отправленные токены.", "tokens.breakdownAria": "Отправлено {sent}, получено {received}, чтение кэша {read} ({readShare}), запись кэша {write} ({writeShare})",

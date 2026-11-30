@@ -192,6 +192,7 @@ GUI-сессия в стиле loopback не выпускается.
 | `POST /api/startup-action` | Установить или починить службу или Codex shim | 400 invalid action; 500 action failure |
 | `GET, POST /api/windows-tray` | Прочитать состояние Windows tray или установить/запустить/остановить/удалить её | 400 unsupported platform/action; 500 operation failure |
 | `GET /api/diagnostics/project-config` | Прочитать кэшированные предупреждения project config | — |
+| `GET /api/diagnostics/prompt-cache` | Прочитать недавние потери кэша промпта | — |
 | `POST /api/sync` | Синхронизировать текущий каталог моделей в Codex | 500 failed sync |
 | `GET /api/update/check` | Асинхронно проверить канал пакета `latest` или `preview` и при успехе обновить кеш | 400 invalid tag |
 | `POST /api/update/run` | Асинхронно проверить новую версию пакета, затем запустить задание обновления с возможным перезапуском | 400 invalid body; job-specific conflict/error status |

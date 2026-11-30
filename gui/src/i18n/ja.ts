@@ -1,3 +1,4 @@
+import { promptCacheBreakCopy } from "./prompt-cache-break-copy";
 import { desktopCompatibilityCopy } from "./desktop-compatibility-copy";
 import { shellV2Copy } from "./shell-v2-copy";
 import { codexCliUpdateCopy } from "./codex-cli-update-copy";
@@ -17,6 +18,7 @@ import type { TKey } from "./en";
  * Japanese i18n catalog; must match the `TKey` set (compile-checked).
  */
 export const ja: Record<TKey, string> = {
+  ...promptCacheBreakCopy['ja'],
   "tokens.sent": "送信", "tokens.received": "受信", "tokens.cacheRead": "キャッシュ読み取り", "tokens.cacheWrite": "キャッシュ書き込み",
   "tokens.ofSent": "送信の{percent}", "tokens.cacheWriteNotReported": "キャッシュ書き込み：未報告",
   "tokens.cacheIncludedNote": "キャッシュ数は送信トークンに含まれます。", "tokens.breakdownAria": "送信 {sent}、受信 {received}、キャッシュ読み取り {read}（{readShare}）、キャッシュ書き込み {write}（{writeShare}）",

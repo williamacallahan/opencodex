@@ -179,6 +179,7 @@ Aside 프로필 변경은 이때도 한 가지를 저장합니다. 확인을 보
 | `POST /api/startup-action` | 서비스 또는 Codex shim을 설치하거나 복구합니다 | 400 잘못된 작업; 500 작업 실패 |
 | `GET, POST /api/windows-tray` | Windows tray 상태를 읽거나 설치, 시작, 중지, 제거합니다 | 400 지원되지 않는 플랫폼/작업; 500 작업 실패 |
 | `GET /api/diagnostics/project-config` | 캐시된 프로젝트 구성 경고를 읽습니다 | — |
+| `GET /api/diagnostics/prompt-cache` | 최근 프롬프트 캐시 손실 읽기 | — |
 | `POST /api/sync` | 현재 model catalog를 Codex에 동기화합니다 | 500 동기화 실패 |
 | `GET /api/update/check` | `latest` 또는 `preview` 패키지 채널을 비동기로 확인하고 성공하면 캐시를 갱신합니다 | 400 잘못된 태그 |
 | `POST /api/update/run` | 새 패키지 버전을 비동기로 확인한 뒤 업데이트 작업을 시작하고 선택적으로 재시작합니다 | 400 잘못된 본문; 작업별 충돌/오류 상태 |
