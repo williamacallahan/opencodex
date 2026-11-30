@@ -3,7 +3,9 @@
  * gate every /api/* request passes before dispatch, so the refusal cases run `requireManagementAuth`
  * against this route and against GET /api/system/memory and compare.
  */
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { resetOptionalShutdownHooksForTests, runDrainStartHooks } from "../../src/lib/optional-shutdown-hooks";
+import type { ManagementPrincipal } from "../../src/server/management-auth";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { requireManagementAuth, type ManagementAuthState } from "../../src/server/management-auth";
 import {
@@ -35,14 +37,14 @@ interface ProfileBody {
   topStacks: Array<{ frames: string[]; samples: number }>;
 }
 
-function post(body: unknown, signal?: AbortSignal): Promise<Response | null> {
+function post(body: unknown, signal?: AbortSignal, principal: ManagementPrincipal = "admin-token"): Promise<Response | null> {
   const request = new ManagementRequest(URL_TEXT, {
     method: "POST",
     body: typeof body === "string" ? body : JSON.stringify(body),
     headers: { "Content-Type": "application/json" },
     signal,
   });
-  return handleManagementAPI(request, new URL(URL_TEXT), config);
+  return handleManagementAPI(request, new URL(URL_TEXT), config, {}, principal);
 }
 
 let sink = 0;
@@ -51,6 +53,8 @@ function spinForCpuProfileTest(): void {
   for (let index = 0; index < 3_000_000; index++) accumulator = (accumulator * 31 + index) | 0;
   sink = accumulator;
 }
+
+afterEach(() => resetOptionalShutdownHooksForTests());
 
 describe("POST /api/system/cpu-profile", () => {
   test("names the function that was busy during the capture, with repository-relative sources", async () => {
@@ -74,7 +78,7 @@ describe("POST /api/system/cpu-profile", () => {
   test("rejects bad input with 400 and starts nothing", async () => {
     const bodies: unknown[] = [
       { seconds: 0 }, { seconds: 31 }, { seconds: 1.5 }, { seconds: "5" },
-      { intervalMicros: 499 }, { intervalMicros: 10_001 }, { intervalMicros: 2000.5 },
+      { intervalMicros: 999 }, { intervalMicros: 10_001 }, { intervalMicros: 2000.5 },
       { seconds: 1, extra: true }, [1], "{not json", "null",
     ];
     for (const body of bodies) {
@@ -95,14 +99,49 @@ describe("POST /api/system/cpu-profile", () => {
     expect(third?.status).toBe(200);
   });
 
-  test("a client that disconnects ends the capture and releases the lock", async () => {
-    const controller = new AbortController();
-    const aborted = post({ seconds: 30 }, controller.signal);
-    await Bun.sleep(150);
-    controller.abort();
-    expect((await aborted)?.status).toBe(200);
+  test("refuses a capture over the sample budget and names the budget", async () => {
+    for (const body of [{ seconds: 30 }, { seconds: 30, intervalMicros: 1000 }, { seconds: 11, intervalMicros: 1000 }]) {
+      const response = await post(body);
+      expect(response?.status, JSON.stringify(body)).toBe(400);
+      expect(((await response!.json()) as { error: string }).error).toContain("10000 samples");
+    }
+  });
+
+  test("an unknown field is refused without echoing its name", async () => {
+    const response = await post({ leakyFieldName: 1 });
+    expect(response?.status).toBe(400);
+    expect(await response!.text()).not.toContain("leakyFieldName");
+  });
+
+  test("a dashboard session is refused and the admin token is admitted", async () => {
+    const refused = await post({ seconds: 1 }, undefined, "gui-session");
+    expect(refused?.status).toBe(403);
+    expect(await refused!.json()).toEqual({ error: "Admin token required" });
     expect((await post({ seconds: 1 }))?.status).toBe(200);
   });
+
+  test("a client that disconnects frees the lock before the original deadline", async () => {
+    const controller = new AbortController();
+    const aborted = post({ seconds: 10 }, controller.signal);
+    await Bun.sleep(150);
+    controller.abort();
+    expect((await aborted)?.status).toBe(499);
+    const next = await post({ seconds: 1 });
+    expect(next?.status).toBe(200);
+  }, 5000);
+
+  test("a capture is refused once the hub is draining", async () => {
+    runDrainStartHooks();
+    const response = await post({ seconds: 1 });
+    expect(response?.status).toBe(503);
+  });
+
+  test("a drain that begins mid-capture ends it with 503 instead of a report", async () => {
+    const capture = post({ seconds: 10 });
+    await Bun.sleep(150);
+    runDrainStartHooks();
+    expect((await capture)?.status).toBe(503);
+  }, 5000);
 });
 
 describe("authentication", () => {

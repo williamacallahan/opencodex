@@ -1,10 +1,12 @@
 /**
  * Folds the raw samples of JavaScriptCore's sampling profiler into three small ranked lists.
  *
- * Pure on purpose: the route cannot be exercised without running the profiler, but this can.
- * Only function names, this repository's relative source paths, built-in specifiers and line
- * numbers leave it. Absolute paths never do: a path under the repository root is made relative,
- * and any other absolute path (a global install, a home directory) is reduced to its file name.
+ * Hand-made stacks exercise it without the profiler. It yields to the event loop while folding,
+ * because the route runs it on the thread that serves inference.
+ * Only bounded plain-ASCII function names, this repository's relative source paths, built-in
+ * specifiers and line numbers leave it. Absolute paths never do: a path under the repository root
+ * is made relative, any other absolute path is reduced to its file name, and a source of an
+ * unrecognized form is "(unknown)".
  */
 import type { SamplingProfileStackTraces } from "bun:jsc";
 
@@ -15,7 +17,16 @@ export const CPU_PROFILE_BODY_MAX_BYTES = 256 * 1024;
 
 const NATIVE_SOURCE_ID = 4294967295;
 const UNKNOWN_LINE = 4294967295;
-const NAME_MAX_CHARS = 200;
+const FUNCTION_NAME_MAX_CHARS = 120;
+const PATH_MAX_CHARS = 200;
+/** Samples folded between two event-loop turns, so serving work interleaves with the fold. */
+export const CPU_PROFILE_FOLD_SLICE = 250;
+/** Distinct keys each ranking may hold; later new keys are counted in `droppedSamples`. */
+export const CPU_PROFILE_KEY_LIMIT = 5000;
+const SOURCE_UNKNOWN = "(unknown)";
+/** `node:events`, `bun:jsc`, `internal:...`, `builtin://...`: how JavaScriptCore names its own modules. */
+const BUILTIN_SOURCE = /^(?:(?:node|bun|internal):[\x21-\x7e]{1,100}|builtin:\/\/[\x21-\x7e]{1,100})$/;
+const MAX_SERIALIZATIONS = 8;
 
 type Frame = SamplingProfileStackTraces["traces"][number]["frames"][number];
 
@@ -43,6 +54,8 @@ export interface CpuProfileAggregate {
   topSelf: CpuProfileFunctionEntry[];
   topInclusive: CpuProfileFunctionEntry[];
   topStacks: CpuProfileStackEntry[];
+  /** Samples a full ranking had no room to record; absent when every sample was counted. */
+  droppedSamples?: number;
 }
 
 interface ResolvedFrame {
@@ -51,25 +64,30 @@ interface ResolvedFrame {
   line: number | undefined;
 }
 
-const clip = (text: string): string => (text.length > NAME_MAX_CHARS ? `${text.slice(0, NAME_MAX_CHARS)}...` : text);
+/** Bounds the size and keeps the output plain: only printable ASCII leaves. */
+const plain = (text: string, max: number): string => text.slice(0, max).replace(/[^\x20-\x7e]/g, "?");
 
-function relativeSource(raw: string, repoRoot: string): string {
+/**
+ * Allow-list rendering: a path under the repository root becomes relative, a built-in specifier
+ * passes, every other absolute path is reduced to its file name, and anything else is unknown.
+ * A null root (compiled sidecar, where no checkout exists) makes every absolute path external.
+ */
+function renderSource(raw: string, repoRoot: string | null): string {
+  if (BUILTIN_SOURCE.test(raw)) return raw;
   let location = raw;
-  if (location.startsWith("file://")) {
-    try { location = decodeURIComponent(new URL(location).pathname); } catch { /* keep the raw text */ }
+  if (/^file:\/\//i.test(raw)) {
+    try { location = decodeURIComponent(new URL(raw).pathname); } catch { return SOURCE_UNKNOWN; }
   }
   location = location.replaceAll("\\", "/");
-  const root = repoRoot.replaceAll("\\", "/").replace(/\/+$/, "");
-  const absolute = location.startsWith("/") || /^[A-Za-z]:\//.test(location);
-  if (!absolute) return clip(location);
-  if (location.startsWith(`${root}/`)) return clip(location.slice(root.length + 1));
-  return clip(`(external)/${location.slice(location.lastIndexOf("/") + 1)}`);
+  if (!location.startsWith("/") && !/^[A-Za-z]:\//.test(location)) return SOURCE_UNKNOWN;
+  if (repoRoot !== null && location.startsWith(`${repoRoot}/`)) return plain(location.slice(repoRoot.length + 1), PATH_MAX_CHARS);
+  return `(external)/${plain(location.slice(location.lastIndexOf("/") + 1), FUNCTION_NAME_MAX_CHARS)}`;
 }
 
-function resolveFrame(frame: CpuProfileStackTraces["traces"][number]["frames"][number], urls: Map<number, string>, repoRoot: string): ResolvedFrame {
-  const name = frame.name ? clip(frame.name) : "(anonymous)";
+function resolveFrame(frame: CpuProfileStackTraces["traces"][number]["frames"][number], urls: Map<number, string>, repoRoot: string | null): ResolvedFrame {
+  const name = frame.name ? plain(frame.name, FUNCTION_NAME_MAX_CHARS) : "(anonymous)";
   const raw = frame.sourceURL || urls.get(frame.sourceID);
-  const source = frame.sourceID === NATIVE_SOURCE_ID ? "(native)" : raw ? relativeSource(raw, repoRoot) : "(unknown)";
+  const source = frame.sourceID === NATIVE_SOURCE_ID ? "(native)" : raw ? renderSource(raw, repoRoot) : SOURCE_UNKNOWN;
   const line = Number.isInteger(frame.line) && frame.line > 0 && frame.line !== UNKNOWN_LINE ? frame.line : undefined;
   return { name, source, line };
 }
@@ -86,35 +104,52 @@ function ranked<T>(counts: Map<string, { value: T; samples: number }>, limit: nu
     .map(([, entry]) => entry);
 }
 
-function bump<T>(counts: Map<string, { value: T; samples: number }>, key: string, value: T): void {
+/** Counts one sample under `key`; false when the ranking is full and the key is new. */
+function bump<T>(counts: Map<string, { value: T; samples: number }>, key: string, value: T): boolean {
   const entry = counts.get(key);
   if (entry) entry.samples += 1;
+  else if (counts.size >= CPU_PROFILE_KEY_LIMIT) return false;
   else counts.set(key, { value, samples: 1 });
+  return true;
 }
 
-export function aggregateCpuProfile(stackTraces: CpuProfileStackTraces, repoRoot: string): CpuProfileAggregate {
+interface FoldState {
+  self: Map<string, { value: ResolvedFrame; samples: number }>;
+  inclusive: Map<string, { value: ResolvedFrame; samples: number }>;
+  stacks: Map<string, { value: string[]; samples: number }>;
+  dropped: number;
+}
+
+function foldTrace(state: FoldState, frameList: CpuProfileStackTraces["traces"][number]["frames"], urls: Map<number, string>, repoRoot: string | null): void {
+  if (frameList.length === 0) return;
+  const frames = frameList.map(frame => resolveFrame(frame, urls, repoRoot));
+  const innermost = frames[0]!;
+  let counted = bump(state.self, `${innermost.name}\0${innermost.source}\0${innermost.line ?? ""}`, innermost);
+  const seen = new Set<string>();
+  for (const frame of frames) {
+    const key = `${frame.name}\0${frame.source}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    counted = bump(state.inclusive, key, { ...frame, line: undefined }) && counted;
+  }
+  const rendered = frames.slice(0, CPU_PROFILE_STACK_DEPTH).map(render);
+  counted = bump(state.stacks, rendered.join("\n"), rendered) && counted;
+  if (!counted) state.dropped += 1;
+}
+
+// A macrotask, not a microtask: queued requests and timers get the thread between slices.
+const nextTurn = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+/** Folds the samples in slices, yielding to the event loop between them. */
+export async function aggregateCpuProfile(stackTraces: CpuProfileStackTraces, repoRoot: string | null): Promise<CpuProfileAggregate> {
   const urls = new Map<number, string>();
   for (const source of stackTraces.sources) if (source.url) urls.set(source.sourceID, source.url);
 
-  const self = new Map<string, { value: ResolvedFrame; samples: number }>();
-  const inclusive = new Map<string, { value: ResolvedFrame; samples: number }>();
-  const stacks = new Map<string, { value: string[]; samples: number }>();
+  const state: FoldState = { self: new Map(), inclusive: new Map(), stacks: new Map(), dropped: 0 };
   const total = stackTraces.traces.length;
-
-  for (const trace of stackTraces.traces) {
-    if (trace.frames.length === 0) continue;
-    const frames = trace.frames.map(frame => resolveFrame(frame, urls, repoRoot));
-    const innermost = frames[0]!;
-    bump(self, `${innermost.name}\0${innermost.source}\0${innermost.line ?? ""}`, innermost);
-    const seen = new Set<string>();
-    for (const frame of frames) {
-      const key = `${frame.name}\0${frame.source}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      bump(inclusive, key, { ...frame, line: undefined });
-    }
-    const rendered = frames.slice(0, CPU_PROFILE_STACK_DEPTH).map(render);
-    bump(stacks, rendered.join("\n"), rendered);
+  for (let index = 0; index < total; index++) {
+    foldTrace(state, stackTraces.traces[index]!.frames, urls, repoRoot);
+    if ((index + 1) % CPU_PROFILE_FOLD_SLICE === 0) await nextTurn();
   }
 
   const share = (samples: number): number => (total === 0 ? 0 : Math.round((samples / total) * 10_000) / 10_000);
@@ -128,19 +163,18 @@ export function aggregateCpuProfile(stackTraces: CpuProfileStackTraces, repoRoot
 
   return {
     samples: total,
-    topSelf: ranked(self, CPU_PROFILE_LIST_LIMIT).map(toEntry),
-    topInclusive: ranked(inclusive, CPU_PROFILE_LIST_LIMIT).map(toEntry),
-    topStacks: ranked(stacks, CPU_PROFILE_LIST_LIMIT).map(({ value, samples }) => ({ frames: value, samples, share: share(samples) })),
+    ...(state.dropped > 0 ? { droppedSamples: state.dropped } : {}),
+    topSelf: ranked(state.self, CPU_PROFILE_LIST_LIMIT).map(toEntry),
+    topInclusive: ranked(state.inclusive, CPU_PROFILE_LIST_LIMIT).map(toEntry),
+    topStacks: ranked(state.stacks, CPU_PROFILE_LIST_LIMIT).map(({ value, samples }) => ({ frames: value, samples, share: share(samples) })),
   };
 }
 
-/** Drops the lowest-ranked entries, longest list first, until the serialized body fits. */
+/** Halves the three lists together, at most seven times, until the serialized body fits. */
 export function fitCpuProfileBody<T extends Pick<CpuProfileAggregate, "topSelf" | "topInclusive" | "topStacks">>(body: T): T {
-  const encoder = new TextEncoder();
-  while (encoder.encode(JSON.stringify(body)).length > CPU_PROFILE_BODY_MAX_BYTES) {
-    const lists = [body.topStacks, body.topInclusive, body.topSelf].filter(list => list.length > 0);
-    if (lists.length === 0) break;
-    lists.sort((a, b) => b.length - a.length)[0]!.pop();
+  for (let serialization = 1; serialization <= MAX_SERIALIZATIONS; serialization++) {
+    if (Buffer.byteLength(JSON.stringify(body)) <= CPU_PROFILE_BODY_MAX_BYTES) break;
+    for (const list of [body.topStacks, body.topInclusive, body.topSelf]) list.length >>= 1;
   }
   return body;
 }
