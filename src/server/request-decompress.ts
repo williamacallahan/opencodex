@@ -1,8 +1,15 @@
 import { Buffer } from "node:buffer";
-import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync, zstdDecompressSync } from "node:zlib";
+import { brotliDecompress, gunzip, inflateRaw, inflate, zstdDecompress } from "node:zlib";
+import { promisify } from "node:util";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import { updateInboundBodyReservation } from "./inbound-body-budget";
 import { serializedJsonByteLength } from "./json-serialized-bytes";
+
+const decompressBrotli = promisify(brotliDecompress);
+const decompressGzip = promisify(gunzip);
+const decompressDeflate = promisify(inflate);
+const decompressRawDeflate = promisify(inflateRaw);
+const decompressZstd = promisify(zstdDecompress);
 
 /**
  * Request-body decompression for the /v1/responses data plane.
@@ -247,23 +254,23 @@ async function readRequestBodyBytesCapped(
   }
 }
 
-function inflateDeflateBody(compressed: Uint8Array<ArrayBuffer>, opts: { maxOutputLength: number }): Uint8Array {
+async function inflateDeflateBody(compressed: Uint8Array<ArrayBuffer>, opts: { maxOutputLength: number }): Promise<Uint8Array> {
   // HTTP "deflate" appears both zlib-wrapped and raw in the wild (Bun.deflateSync emits raw,
   // which the previous Bun.inflateSync accepted). Try zlib-wrapped first, fall back to raw —
   // but never swallow the size-cap abort.
   try {
-    return inflateSync(compressed, opts);
+    return await decompressDeflate(compressed, opts);
   } catch (err) {
     if ((err as NodeJS.ErrnoException | null)?.code === "ERR_BUFFER_TOO_LARGE") throw err;
-    return inflateRawSync(compressed, opts);
+    return decompressRawDeflate(compressed, opts);
   }
 }
 
-export function decodeRequestBody(
+export async function decodeRequestBody(
   raw: Uint8Array,
   contentEncoding: string | null,
   maxBytes: number = MAX_DECOMPRESSED_BODY_BYTES,
-): Uint8Array {
+): Promise<Uint8Array> {
   const encoding = (contentEncoding ?? "").trim().toLowerCase();
   if (encoding === "" || encoding === "identity") return assertBodySizeWithinLimit(raw, maxBytes);
   const compressed = raw as Uint8Array<ArrayBuffer>;
@@ -273,10 +280,10 @@ export function decodeRequestBody(
   const opts = { maxOutputLength: maxBytes };
   let decoded: Uint8Array;
   try {
-    if (encoding === "zstd") decoded = zstdDecompressSync(compressed, opts);
-    else if (encoding === "gzip" || encoding === "x-gzip") decoded = gunzipSync(compressed, opts);
-    else if (encoding === "deflate") decoded = inflateDeflateBody(compressed, opts);
-    else if (encoding === "br") decoded = brotliDecompressSync(compressed, opts);
+    if (encoding === "zstd") decoded = await decompressZstd(compressed, opts);
+    else if (encoding === "gzip" || encoding === "x-gzip") decoded = await decompressGzip(compressed, opts);
+    else if (encoding === "deflate") decoded = await inflateDeflateBody(compressed, opts);
+    else if (encoding === "br") decoded = await decompressBrotli(compressed, opts);
     // Multi-codings ("zstd, gzip") and unknown tokens are rejected rather than guessed.
     else throw new UnsupportedContentEncodingError(encoding);
   } catch (err) {
@@ -358,34 +365,51 @@ export async function readBoundedJsonRequestBody(
   const releaseReservation = budget && declaredLength !== null && declaredLength > 0
     ? budget.observeAcceptedRequestCopy(declaredLength)
     : undefined;
-  let raw: Uint8Array;
+  let raw: Uint8Array | undefined;
   try {
     raw = await readRequestBodyBytesCapped(req.body, maxBytes, options?.signal ?? req.signal);
   } finally {
     releaseReservation?.();
   }
   assertBodySizeWithinLimit(raw, maxBytes, "observed_wire_lower_bound");
-  const releaseRaw = budget?.observeAcceptedRequestCopy(raw.byteLength);
+  const rawBytes = raw.byteLength;
+  let releaseRaw = budget?.observeAcceptedRequestCopy(rawBytes);
   let releaseDecoded: (() => void) | undefined;
   let releaseText: (() => void) | undefined;
+  let decoded: Uint8Array | undefined;
+  let text: string | undefined;
   try {
-    const decoded = decodeRequestBody(raw, encoding, maxBytes);
-    releaseDecoded = decoded === raw ? undefined : budget?.observeAcceptedRequestCopy(decoded.byteLength);
-    const text = new TextDecoder().decode(decoded);
+    decoded = await decodeRequestBody(raw, encoding, maxBytes);
+    const decodedBytes = decoded.byteLength;
+    releaseDecoded = decoded === raw ? undefined : budget?.observeAcceptedRequestCopy(decodedBytes);
+    if (decoded !== raw && !options?.retainWire) {
+      releaseRaw?.(); releaseRaw = undefined;
+      raw = undefined;
+    }
+    text = new TextDecoder().decode(decoded);
     // Count UTF-8 without allocating another request-sized byte array for diagnostics.
     releaseText = budget?.observeAcceptedRequestCopy(Buffer.byteLength(text, "utf8"));
+    // Each copy is dropped as soon as the next exists, so a body is never held three times over.
+    releaseDecoded?.(); releaseDecoded = undefined;
+    decoded = undefined;
+    if (!options?.retainWire && raw !== undefined) {
+      releaseRaw?.(); releaseRaw = undefined;
+      raw = undefined;
+    }
     if (options && "emptyBodyFallback" in options && text.trim() === "") {
-      updateInboundBodyReservation(req, Math.max(raw.byteLength, decoded.byteLength));
+      updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
       return options.emptyBodyFallback;
     }
     const parsed = JSON.parse(text);
     if (options?.rejectDuplicateTopLevelKeys) assertNoDuplicateTopLevelKey(text);
+    releaseText?.(); releaseText = undefined;
+    text = undefined;
     // Keep the serialized-size contract: normalization can expand numeric literals. The
     // measurement walks iteratively, so a deeply nested valid body cannot overflow the stack.
     const parsedBytes = serializedJsonByteLength(parsed);
     budget?.observeAcceptedRequestCopy(parsedBytes);
-    updateInboundBodyReservation(req, Math.max(raw.byteLength, decoded.byteLength, parsedBytes));
-    options?.retainWire?.(raw);
+    updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes, parsedBytes));
+    if (options?.retainWire && raw !== undefined) options.retainWire(raw);
     return parsed;
   } finally {
     releaseText?.();

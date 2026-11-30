@@ -27,7 +27,7 @@ export interface BoundedBodyOptions {
 	 * The decoder must enforce maxBytes during inflation, not after allocating the output.
 	 * Both the compressed input and decoded output use this reader's byte ceiling.
 	 */
-	decodeBody?: (bytes: Uint8Array, contentEncoding: string | null, maxBytes: number) => Uint8Array;
+	decodeBody?: (bytes: Uint8Array, contentEncoding: string | null, maxBytes: number) => Uint8Array | Promise<Uint8Array>;
 	/** Total wall-clock deadline. Exposed for focused tests. */
 	totalTimeoutMs?: number;
 	/** Deadline between non-empty raw chunks. Exposed for focused tests. */
@@ -368,7 +368,7 @@ export async function readBoundedResponseBody(
 			if (done) {
 				const raw = retained.subarray(0, retainedBytes);
 				const bytes = options.decodeBody
-					? options.decodeBody(raw, response.headers.get("content-encoding"), maxBytes) : raw;
+					? await options.decodeBody(raw, response.headers.get("content-encoding"), maxBytes) : raw;
 				if (options.reportUtf8Validity) {
 					// A fatal decode that returned already proved the bytes valid; still
 					// honour the reporting contract instead of dropping utf8Valid.

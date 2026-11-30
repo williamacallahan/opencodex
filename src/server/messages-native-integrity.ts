@@ -206,7 +206,7 @@ export async function publicStrictMessagesResponse(response: Response, mask: Cre
         const read = await readBoundedResponseBytes(response, { maxBytes: BOUNDED_BODY_MAX_BYTES,
           signal: AbortSignal.any([signal, AbortSignal.timeout(BOUNDED_BODY_TIMEOUT_MS)]) });
         if (read.oversized) throw new RangeError("Encoded refusal exceeds inspection limit");
-        const decoded = decodeRequestBody(read.bytes, coding, BOUNDED_BODY_MAX_BYTES);
+        const decoded = await decodeRequestBody(read.bytes, coding, BOUNDED_BODY_MAX_BYTES);
         const text = new TextDecoder().decode(decoded);
         const safe = mask(text);
         body = safe === text ? read.bytes : safe;

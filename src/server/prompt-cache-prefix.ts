@@ -156,11 +156,11 @@ export function isCachePositionReachable(index: number, breakpoints: readonly Ca
  * Input is the untouched entity copy; decompression is bounded independently of wire size.
  * Raw representation differences deliberately remain conservative mismatches.
  */
-export function walkPromptCachePrefix(input: Uint8Array, contentEncoding: string | null = null): PrefixWalk {
+export async function walkPromptCachePrefix(input: Uint8Array, contentEncoding: string | null = null): Promise<PrefixWalk> {
   const maxBytes = 32 * 1024 * 1024;
   if (input.byteLength > maxBytes) return { status: "unsupported", reason: "body_limit" };
   let decoded: Uint8Array;
-  try { decoded = decodeRequestBody(input, contentEncoding, maxBytes); }
+  try { decoded = await decodeRequestBody(input, contentEncoding, maxBytes); }
   catch (error) {
     return { status: "unsupported", reason: error instanceof DecompressedBodyTooLargeError ? "body_limit" : "content_encoding" };
   }
