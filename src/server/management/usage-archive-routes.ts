@@ -10,6 +10,7 @@
  * does, which `attribution` names in each answer.
  */
 import { getConfigDir } from "../../config/paths";
+import { ArchiveCatalogViewError } from "../../usage/archive-catalog-read";
 import { REQUEST_HISTORY_MAX_PAGE_SIZE, RequestHistoryIndexBusyError } from "../../routing/history/indexer";
 import { answerArchiveTotals, type ArchiveFilter, type ArchiveTotalsAnswer } from "../../usage/archive-answer";
 import { foldCatalogListing, legacyPinsCurrent, loadCatalogWindowStates, type LegacyPin } from "../../usage/archive-catalog-pass";
@@ -92,6 +93,11 @@ export function parseArchiveFilter(params: URLSearchParams): ArchiveFilter & { w
   return filter;
 }
 
+/** A catalog that cannot be read at all (a damaged record, a refused store) is no retry: it answers 500 with a code that names no path or identity. */
+const catalogUnavailable = (error: unknown): boolean => error instanceof ArchiveCatalogViewError && error.kind === "unavailable";
+const catalogUnavailableResponse = (ctx: ManagementContext): Response =>
+  jsonResponse({ error: { code: "archive_catalog_unavailable", message: "the usage archive catalog cannot be read" } }, 500, ctx.req, ctx.config);
+
 const breakdownName = (dimension: ArchiveDimension): string => `by${dimension[0]!.toUpperCase()}${dimension.slice(1)}`;
 /** Total: an instant outside what a `Date` can hold is reported as unknown rather than thrown. */
 const isoOrNull = (at: number | null): string | null => at !== null && Math.abs(at) <= MAX_DATE_MS ? new Date(at).toISOString() : null;
@@ -118,6 +124,7 @@ async function archiveTotalsResponse(ctx: ManagementContext): Promise<Response> 
   try {
     listing = await readArchiveListing();
   } catch (error) {
+    if (catalogUnavailable(error)) return catalogUnavailableResponse(ctx);
     // The listing found the ledger replaced under it, or a trim pending in the catalog: the same retryable answer as a crossed totals answer.
     if (error instanceof UsageLedgerRebuildRequiredError || catalogReadRetryable(error)) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
     throw error;
@@ -245,6 +252,7 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
     try {
       listing = await readArchiveListing(undefined, deadline);
     } catch (error) {
+      if (catalogUnavailable(error)) return "unavailable";
       if (error instanceof UsageLedgerRebuildRequiredError || catalogReadRetryable(error)) return null;
       if (!deadline.aborted) throw error;
       // The listing ran out of time: nothing was read, which the reader reports as the deadline.
@@ -265,13 +273,15 @@ async function archiveRowsResponse(ctx: ManagementContext): Promise<Response> {
     if (!catalogViewCurrent(listing)) return null;
     return { listing, ambiguous, missing, result, withheld: deadline.aborted ? 0 : withheld.length };
   }, abandoned);
+  const value = queued.kind === "read" ? queued.value : null;
+  if (value === "unavailable") return catalogUnavailableResponse(ctx);
   // A read that crossed a cutover takes the same retryable answer as a busy queue, never a mixed head and minimum.
-  if (queued.kind === "busy" || queued.value === null || currentLedgerPublication(getConfigDir) !== publication) {
+  if (queued.kind === "busy" || value === null || currentLedgerPublication(getConfigDir) !== publication) {
     const response = jsonResponse({ error: { code: "archive_rows_busy", message: "another archive row read is running; retry shortly" } }, 503, ctx.req, ctx.config);
     response.headers.set("Retry-After", "1");
     return response;
   }
-  const { listing, ambiguous, missing, result, withheld } = queued.value;
+  const { listing, ambiguous, missing, result, withheld } = value;
   catchUpLiveLedgerMinimum(listing, withheld, abandoned);
   const projectDiagnostics = upstreamDiagnosticLogProjection();
   const pending = result.pending.filter(state => !state.failure);

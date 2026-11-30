@@ -348,8 +348,8 @@ timing method unknown)** and a visible explanation of the timing method when a r
 | `GET /api/usage/source-facets` | Count recent app and device choices for an authorized dashboard session | 400 for invalid filters; 403 without the required session; 503 with `Retry-After` while the counts are still being read or the usage index or inventory is unavailable; a picker reopened within 15 seconds reuses the last counts |
 | `GET /api/usage?jev=1` | Project persisted JEV decisions and their physical target sends. Optional `comboId` selects one Combo; `range` accepts `7d`, `30d`, or `all` (default `30d`). | 400 invalid `comboId`; 500 `{ "error": "read_failed" }` if the ledger cannot be read |
 | `GET /api/usage/timeline` | Bucketed usage by model/account; accepts `hours`, `bucketMinutes`, `metric`, `aggregation`, `grouping`, comma-separated `models` and repeated `hiddenProvider` filters | 400 invalid query or limits |
-| `GET /api/usage/archive` | Usage totals for a window of the 31-day usage archive, from precomputed hourly totals; see [Archived usage](#archived-usage) | 400 `invalid_window` or `invalid_parameter` |
-| `GET /api/usage/archive/rows` | Archived request rows of a window of at most six hours, in the request-history row shape; see [Archived usage](#archived-usage) | 400 `invalid_window`, `invalid_limit`, or `invalid_parameter`; 503 `archive_rows_busy` while another row read runs |
+| `GET /api/usage/archive` | Usage totals for a window of the 31-day usage archive, from precomputed hourly totals; see [Archived usage](#archived-usage) | 400 `invalid_window` or `invalid_parameter`; 500 `archive_catalog_unavailable` when the archive catalog of a trimmed home cannot be read (no `Retry-After`); 503 with `Retry-After` while a trim is pending or the archive changed during the read |
+| `GET /api/usage/archive/rows` | Archived request rows of a window of at most six hours, in the request-history row shape; see [Archived usage](#archived-usage) | 400 `invalid_window`, `invalid_limit`, or `invalid_parameter`; 500 `archive_catalog_unavailable` as above; 503 `archive_rows_busy` while another row read runs or the archive changed |
 | `GET /api/metrics` | Return process-local Prometheus text metrics for requests and cached Kiro quota. Kiro accounts use bounded opaque digest labels; raw account and credential identifiers are never exported. | 404 when `metricsExport.enabled` was not true at startup; ordinary management authentication is required and data-plane credentials grant no access |
 | `GET /api/storage` | Scan Codex storage usage by bucket | Returns an `error: "scan_failed"` payload on scan failure |
 | `POST /api/storage/cleanup/preview` | Preview archived-session cleanup and return a binding digest | 400 `invalid_json` or `invalid_percent` |
@@ -700,9 +700,13 @@ The answer comes only from precomputed hourly totals, never from the rows themse
   for a later request. A prefix whose stored file no longer matches the catalog, or whose totals
   object is unreadable or over 4 MiB, is listed under `coverage.failed`, never counted as zero and
   never reported as pending. An archive copy that may repeat a trimmed prefix's rows is listed in
-  `coverage.ambiguousSegments` and not counted. A trim that is still in progress, an archive file
-  that changed while the request read it, or a hub already computing two archive totals answers 503
-  with `Retry-After`; repeat the request.
+  `coverage.ambiguousSegments` and not counted. A prefix whose raw file is gone is listed under
+  `coverage.failed` even before its totals exist. A build that failed is retried by a later request
+  or the startup pass after one minute, then two, up to fifteen, and stays under `coverage.failed`
+  meanwhile. A trim that is still in progress, an archive file that changed while the request read
+  it, or a hub already computing two archive totals answers 503 with `Retry-After`; repeat the
+  request. A catalog that cannot be read at all (damaged or refused) answers 500
+  `archive_catalog_unavailable` without `Retry-After`; repeating does not help.
 - `coverage.failed` lists archive files in the window whose totals build failed or was refused since
   the proxy started, each as `{ segment, reason }` with `reason` `publishing-suspended` (no totals
   file is written into `usage-archive` while trimming is suspended), `segment-changed`, `io-error`
