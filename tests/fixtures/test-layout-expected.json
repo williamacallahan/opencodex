@@ -549,7 +549,7 @@
   "claude-subagent-wire-key.test.ts": "claude-integration",
   "claude-native-affinity.test.ts": "claude-integration", "claude-native-passthrough.test.ts": "claude-integration",
   "messages-shared-sse.test.ts": "claude-integration",
-  "claude-native-rate-limit-headers.test.ts": "claude-integration", "claude-outbound.test.ts": "claude-integration",
+  "claude-native-rate-limit-headers.test.ts": "claude-integration", "claude-outbound-incremental-framing.test.ts": "claude-integration", "claude-outbound.test.ts": "claude-integration",
   "claude-context-accounting.test.ts": "claude-integration",
   "claude-long-context-eligibility.test.ts": "claude-integration",
   "claude-prompt-too-long.test.ts": "claude-integration", "claude-uncoded-context-overflow.test.ts": "claude-integration",
