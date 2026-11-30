@@ -48,13 +48,15 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     if (!authoritative && !windows.some(window => window.scope === "model")) return;
     bump(id);
     const observations = spentFamilies ??= new Map();
+    // Read before an authoritative reading replaces the account's rows, so a still-spent window is not announced again.
+    const alreadySpent = new Set([...observations.keys()].filter(key => key.startsWith(`${id}\0`)));
     if (authoritative) for (const key of observations.keys()) if (key.startsWith(`${id}\0`)) observations.delete(key);
     for (const window of windows) {
       if (window.scope !== "model") continue;
       const key = keyFor(id, window.label);
       if (!window.rejected) { observations.delete(key); continue; }
       // Once per spent window: this hold moves a session's requests for that family and has no other record.
-      if (!observations.has(key)) console.warn(`[${instance}-pool] ${window.label} usage limit on ${fallbackCodexAccountLogLabel(id)};`
+      if (!alreadySpent.has(key)) console.warn(`[${instance}-pool] ${window.label} usage limit on ${fallbackCodexAccountLogLabel(id)};`
         + ` requests for ${window.label} models go to another account until it resets`);
       observations.set(key, { generation: credentialGeneration(credential), seenAt: now, resetAt: window.resetAt, busy: false });
     }
