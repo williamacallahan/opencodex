@@ -1696,6 +1696,34 @@ describe("selection order across rotation strategies", () => {
     expect(resolveCodexAccountForThread(threadId, config, healthy)).toBe("b");
   });
 
+  test("a thread settling on its detour account leaves a newer operator selection in place", () => {
+    const config = makeThreeAccountConfig({
+      accountPoolStrategy: "quota",
+      autoSwitchThreshold: 80,
+      activeCodexAccountId: "a",
+      upstreamFailoverThreshold: 3,
+    });
+    const threadId = "detour-then-selection-thread";
+    updateAccountQuota("a", 10);
+    updateAccountQuota("b", 20);
+    updateAccountQuota("c", 30);
+    const start = Date.now();
+    expect(resolveCodexAccountForThread(threadId, config, start)).toBe("a");
+    for (let failure = 0; failure < 3; failure++) recordCodexUpstreamOutcome(config, "a", 503, { now: start });
+    expect(resolveCodexAccountForThread(threadId, config, start)).toBe("b");
+
+    config.activeCodexAccountId = "c";
+    resetCodexRoutingForManualSelection("c");
+
+    // "a" is still failing when the hold runs out, so the thread stays on "b". That is the thread's
+    // own history: the account the operator picked meanwhile stays the one new threads start on.
+    const late = start + 11 * 60_000;
+    for (let failure = 0; failure < 3; failure++) recordCodexUpstreamOutcome(config, "a", 503, { now: late });
+    expect(resolveCodexAccountForThread(threadId, config, late)).toBe("b");
+    expect(config.activeCodexAccountId).toBe("c");
+    expect(resolveCodexAccountForThread("new-thread", config, late)).toBe("c");
+  });
+
     test("the pool moves, then a manual pick wins the next unbound dispatch", () => {
       const config = makeThreeAccountConfig({
         accountPoolStrategy: "round-robin",
