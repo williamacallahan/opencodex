@@ -115,11 +115,14 @@ export function openLedgerSuccessor(
 }
 
 /** The coordinator's own open: the leased directory is checked on both sides of it. */
-export function openVerifiedLedger(path: string, home: LedgerHome, create: boolean, onOpened: () => void): LedgerHandle {
+export function openVerifiedLedger(path: string, home: LedgerHome, create: boolean, onOpened: () => void, proved?: { ino: string; birthNs: string } | null): LedgerHandle {
   verifyHome(home);
   const opened = openLedgerSuccessor(path, { create, onOpened });
   try {
     verifyHome(home);
+    // A resolution proved which file the path names; a different one now is refused before any byte goes to it.
+    const stat = fstatSync(opened.fd, { bigint: true });
+    if (proved && (stat.ino.toString() !== proved.ino || stat.birthtimeNs.toString() !== proved.birthNs)) throw ledgerError("ELEDGER_IDENTITY");
   } catch (error) {
     closeLedgerFd(opened.fd);
     throw error;

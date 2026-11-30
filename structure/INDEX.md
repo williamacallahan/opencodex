@@ -607,12 +607,14 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/filter-index-reader.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/usage/filter-index-schema.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/usage/ledger-append-accounting.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
+| `src/usage/ledger-append-apply.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-append-io.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-journal-file.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-journal.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-replay.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-publication.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/ledger-replay-grant.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-catalog-totals.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-channel.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-engine.ts` | [`usage-archive.md`](usage-archive.md) |
@@ -622,6 +624,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/ledger-retention-protocol.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-resolve.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-run.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/ledger-retention-startup.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention-worker.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-retention.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-scanner.ts` | [`usage-archive.md`](usage-archive.md) |

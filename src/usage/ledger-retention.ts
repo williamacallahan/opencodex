@@ -11,11 +11,13 @@
  */
 import type { CatalogTotalsOutcome } from "./ledger-retention-catalog-totals";
 import type { ArchiveExpiryOutcome } from "./ledger-retention-expiry";
+import type { LedgerStartupOutcome } from "./ledger-retention-startup";
 import type * as Run from "./ledger-retention-run";
 import { currentUsageLogRevision } from "./log";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "./retention-contract";
 
-export type { LedgerTrimDeferReason, LedgerTrimOutcome, LedgerTrimTestOptions } from "./ledger-retention-run";
+export type { LedgerTrimDeferReason, LedgerTrimOutcome, LedgerTrimTestOptions, ProvedLedgerResolution } from "./ledger-retention-run";
+export type { LedgerStartupOutcome, LedgerStorageSample } from "./ledger-retention-startup";
 
 export type UsageLedgerRetentionResult =
   | { kind: "disabled" }
@@ -74,6 +76,14 @@ export function runLedgerTrim(input: { home: string; maxBytes: number }, test?: 
 /** Settle a trim a crashed process left behind; the worker hashes and decides, and a fence this process holds is resumed when the live file is proved. */
 export function runLedgerTrimResolution(input: { home: string }, test?: Run.LedgerTrimTestOptions): Promise<Run.LedgerResolutionOutcome> {
   return invoke<Run.LedgerResolutionOutcome>({ kind: "refused", refusal: "cancelled" }, loaded => loaded.runLedgerTrimResolution(input, test));
+}
+
+/**
+ * Startup for a home on the worker: an existing binding is always resolved and its held rows applied; a home with none is bound
+ * only when `allowBind`, and otherwise left untouched (`unbound`). A `bound` outcome carries the grant for `activateFencedLedgerAppends(outcome.binding)`.
+ */
+export function runLedgerStartup(input: { home: string; allowBind: boolean }, test?: Run.LedgerTrimTestOptions): Promise<LedgerStartupOutcome> {
+  return invoke<LedgerStartupOutcome>({ kind: "refused", reason: "cancelled" }, loaded => loaded.runLedgerStartup(input, test));
 }
 
 /** Build one published segment's totals object on the worker; `pending` unless this process holds the home's lease and nothing else is running. */

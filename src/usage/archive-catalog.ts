@@ -16,7 +16,7 @@ import { mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { assertPrivateSqliteEntryOrMissing, UnsafeSqlitePathError } from "../lib/private-sqlite-path";
 import { assertStorageOwned, spendLedgerStoragePath, type SpendLedgerStorage } from "../lib/spend-ledger-owner";
-import { canonicalHome, servingThreadLease, type LeaseAuthority } from "./archive-lease";
+import { canonicalHome, homeIsLeased, servingThreadLease, type LeaseAuthority } from "./archive-lease";
 import {
   ARCHIVE_CATALOG_FILENAME, ARCHIVE_CREATION_STEPS, ARCHIVE_MARKER_FILENAME, ARCHIVE_SCHEMA_VERSION, ARCHIVE_STORE_DIRNAME,
   ArchiveRefusalError, assertArchiveStorageQualified, assertOwnDirectory, assertOwnFile, assertRollbackJournalHeader,
@@ -56,7 +56,6 @@ export type ArchiveBindingState =
   /** `step` is set only for `creation-interrupted`; `detail` names the obstructing entry or says what the operator does when there is one thing to do. */
   | { readonly state: "refused"; readonly reason: ArchiveRefusalReason; readonly step?: ArchiveCreationStep; readonly detail?: string };
 
-/** Shown with a catalog file no record proves this code created. */
 const UNRECORDED_CATALOG_DETAIL = "The store directory is this hub's own (its identity is recorded), but the catalog.sqlite in it is not provably its own: remove that one file by hand to let creation continue.";
 
 export interface Layout {
@@ -107,7 +106,7 @@ function layoutFor(canonical: string): Layout {
   };
 }
 
-/** A segment- or totals-shaped entry is tolerated only as a regular single-link file the catalog accounts for, anything else is foreign, and one unlinked since the listing is skipped. */
+/** A segment- or totals-shaped entry is tolerated only as a regular single-link file the catalog accounts for; one unlinked since the listing is skipped. */
 export function assertSegmentEntriesAccounted(layout: Layout, entries: readonly string[]): void {
   const shaped = entries.filter(isStoreObjectName);
   if (shaped.length === 0) return;
@@ -243,10 +242,10 @@ export function inspectArchiveBinding(home: string, scope: "full" | "marker" | "
   }
 }
 
-function assertLease(lease: UsageOwnerTicket, layout: Layout): void {
+function assertLease(lease: UsageOwnerTicket | LeaseAuthority, layout: Layout): void {
   try {
-    assertStorageOwned(lease);
-    if (spendLedgerStoragePath(lease) !== layout.markerPath) throw refusal("not-owner");
+    if (!("held" in lease ? lease.held() && lease.home === layout.home && canonicalHome(layout.home) === lease.home && homeIsLeased(lease)
+      : (assertStorageOwned(lease), spendLedgerStoragePath(lease) === layout.markerPath))) throw refusal("not-owner");
   } catch (error) {
     if (error instanceof ArchiveRefusalError) throw error;
     throw refusal("not-owner");
@@ -283,8 +282,8 @@ function repeatSyncs(layout: Layout, marker: BindingMarker): void {
   if (lstatOrAbsent(layout.catalogPath)) syncFile(layout.catalogPath);
 }
 
-function advance(home: string, lease: UsageOwnerTicket, stopAfter: ArchiveCreationStep): ArchiveBindingState {
-  const examined = examineRecovering(home, layout => assertLease(lease, layout));
+function advance(home: string, lease: UsageOwnerTicket | LeaseAuthority, stopAfter: ArchiveCreationStep): ArchiveBindingState {
+  const examined = examineRecovering(home, layout => assertLease(lease, layout), undefined, "held" in lease ? lease : undefined);
   const { binding, layout, homeStat, archiveStat, strayMarkerTemp } = examined;
   if (!layout || !homeStat) throw refusal("archive-missing");
   assertLease(lease, layout);
@@ -393,7 +392,7 @@ function initializeCatalog(layout: Layout, marker: BindingMarker): void {
  * boundary through this; `bindArchiveStore` is the whole sequence. Nothing is written unless the
  * platform and both mounts qualify and `lease` is the live spend-ledger ticket for this home.
  */
-export function advanceArchiveCreation(home: string, lease: UsageOwnerTicket, stopAfter: ArchiveCreationStep): ArchiveBindingState {
+export function advanceArchiveCreation(home: string, lease: UsageOwnerTicket | LeaseAuthority, stopAfter: ArchiveCreationStep): ArchiveBindingState {
   try {
     return advance(home, lease, stopAfter);
   } catch (error) {
@@ -402,7 +401,7 @@ export function advanceArchiveCreation(home: string, lease: UsageOwnerTicket, st
 }
 
 /** Create the binding, or finish an interrupted one, or confirm the existing one; resumed steps repeat their syncs first. */
-export function bindArchiveStore(home: string, lease: UsageOwnerTicket): ArchiveBindingState {
+export function bindArchiveStore(home: string, lease: UsageOwnerTicket | LeaseAuthority): ArchiveBindingState {
   return advanceArchiveCreation(home, lease, "bound");
 }
 

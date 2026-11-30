@@ -3,5 +3,5 @@ import { LIVENESS_HELD, type LeaseAuthority, type WorkerLeaseTicket } from "./ar
 
 export function workerLease(ticket: WorkerLeaseTicket): LeaseAuthority {
   const cell = new Int32Array(ticket.liveness);
-  return { home: ticket.home, generation: ticket.generation, held: () => Atomics.load(cell, 0) === LIVENESS_HELD };
+  return { home: ticket.home, generation: ticket.generation, ...(ticket.homeIdentity ? { homeIdentity: ticket.homeIdentity } : {}), held: () => Atomics.load(cell, 0) === LIVENESS_HELD };
 }

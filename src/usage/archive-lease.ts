@@ -9,7 +9,7 @@
  * yes after a release. The worker-side constructor is in `archive-worker-lease.ts`, which only the worker and
  * its tests import.
  */
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { assertSpendLedgerOwnerGeneration, currentSpendLedgerOwnerGeneration } from "../lib/spend-ledger-owner";
 
@@ -17,7 +17,20 @@ export interface LeaseAuthority {
   /** The canonical config home the authority was issued for; the catalog refuses a binding for another. */
   readonly home: string;
   readonly generation: number;
+  /** The home directory's device and inode when the lease was taken; a directory now at that path with another is not the leased one. */
+  readonly homeIdentity?: { readonly dev: bigint; readonly ino: bigint };
   held(): boolean;
+}
+
+/** Whether the directory at the authority's home is still the one that was leased (true when the authority carries no identity). */
+export function homeIsLeased(lease: LeaseAuthority): boolean {
+  if (!lease.homeIdentity) return true;
+  try {
+    const stat = statSync(lease.home, { bigint: true });
+    return stat.dev === lease.homeIdentity.dev && stat.ino === lease.homeIdentity.ino;
+  } catch {
+    return false;
+  }
 }
 
 /** What the serving thread sends a worker with each command. */
@@ -28,6 +41,7 @@ export interface WorkerLeaseTicket {
   readonly generation: number;
   readonly bootNonce: string;
   readonly liveness: SharedArrayBuffer;
+  readonly homeIdentity?: { readonly dev: bigint; readonly ino: bigint };
 }
 
 const HELD = 1;
