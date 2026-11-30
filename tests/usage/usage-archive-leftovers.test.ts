@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -10,6 +10,9 @@ import { enforceUsageLedgerSizeLimit } from "../../src/usage/ledger-retention";
 import { usageLedgerRetentionStatus } from "../../src/server/usage-ledger-retention";
 import { MIN_USAGE_LEDGER_MAX_BYTES } from "../../src/usage/retention-contract";
 import { usageLogPath } from "../../src/usage/log";
+import { handleManagementAPI } from "../../src/server/management-api";
+import type { OcxConfig } from "../../src/types";
+import { ManagementRequest } from "../helpers/management-auth";
 
 let home: string;
 let previousHome: string | undefined;
@@ -105,5 +108,70 @@ describe("the legacy usage archive is never written or deleted while its trim is
     expect(usageLedgerRetentionStatus(MIN_USAGE_LEDGER_MAX_BYTES)).toMatchObject({
       maxBytes: MIN_USAGE_LEDGER_MAX_BYTES, currentBytes: ledger.byteLength, enforcement: "suspended",
     });
+  });
+
+  test("an unbound home answers status and both archive routes as before and gains no marker or store directory", async () => {
+    const ledger = writeLedger();
+    const ino = ledgerIno();
+    const head = ledger.subarray(0, rowEnd(ledger, 0));
+    const segment = `2026-11-01T08-30-00.000Z_${ino}-${head.byteLength}.jsonl`;
+    archived(segment, head, 40 * 24 * 60 * 60_000);
+    // What the home must hold afterwards, from bytes captured before anything under test ran.
+    const expectedHome = new Map<string, string>([
+      ["usage.jsonl", ledger.toString("base64")],
+      ["usage-archive/", "dir"],
+      [`usage-archive/${segment}`, head.toString("base64")],
+    ]);
+    const config: OcxConfig = { port: 0, hostname: "127.0.0.1", defaultProvider: "test", providers: {} };
+    const window = `since=${encodeURIComponent("2026-10-31T00:00:00.000Z")}&until=${encodeURIComponent("2026-11-03T00:00:00.000Z")}`;
+    const get = async (path: string): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const req = new ManagementRequest(`http://localhost${path}`, { method: "GET" });
+      const response = await handleManagementAPI(req, new URL(req.url), config, {});
+      return { status: response.status, body: await response.json() as Record<string, unknown> };
+    };
+
+    const answers = async () => ({
+      status: usageLedgerRetentionStatus(MIN_USAGE_LEDGER_MAX_BYTES),
+      totals: await get(`/api/usage/archive?${window}`),
+      rows: await get(`/api/usage/archive/rows?since=${encodeURIComponent("2026-11-01T08:00:00.000Z")}&until=${encodeURIComponent("2026-11-01T12:00:00.000Z")}`),
+    });
+
+    const before = await answers();
+    // The module is loaded and asked about this home only now, after the first answers were taken.
+    const { inspectArchiveBinding } = await import("../../src/usage/archive-catalog");
+    expect(inspectArchiveBinding(home)).toEqual({ state: "unbound" });
+    const after = await answers();
+
+    expect(Object.keys(before.status).sort()).toEqual(["appendFailures", "currentBytes", "disk", "enforcement", "maxBytes"]);
+    expect(before.status).toMatchObject({
+      maxBytes: MIN_USAGE_LEDGER_MAX_BYTES, currentBytes: ledger.byteLength, enforcement: "suspended", appendFailures: { count: 0 },
+    });
+    expect([before.totals.status, before.rows.status]).toEqual([200, 200]);
+    expect(Object.keys(before.totals.body).sort()).toEqual([
+      "attribution", "byAccount", "byClientAddress", "byClientHost", "byHarness", "byHour", "byModel", "byProvider",
+      "byWorkloadLauncher", "byWorkloadSource", "complete", "coverage", "since", "summary", "until",
+    ]);
+    expect(Object.keys(before.rows.body).sort()).toEqual(["attribution", "coverage", "endedBy", "entries", "incomplete", "since", "truncated", "until"]);
+    // Values known without running the routes: the legacy copy of the live ledger's head is ambiguous, so no exact total.
+    expect(before.totals.body).toMatchObject({ coverage: { segments: 0, ambiguousSegments: [segment], duplicateSegments: 1 } });
+    expect(before.rows.body).toMatchObject({
+      since: "2026-11-01T08:00:00.000Z", until: "2026-11-01T12:00:00.000Z", entries: [], incomplete: true,
+      coverage: { segments: [], ambiguousSegments: [segment], duplicateSegments: 1 },
+    });
+    // Whole bodies, values included: loading and inspecting the module changes none of them.
+    const stable = (status: typeof before.status) => ({ ...status, disk: { ...status.disk, sampledAt: null } });
+    expect(stable(after.status)).toEqual(stable(before.status));
+    expect(after.totals).toEqual(before.totals);
+    expect(after.rows).toEqual(before.rows);
+    expect(existsSync(join(home, "usage-store.json"))).toBe(false);
+    expect(existsSync(join(archiveDirectory(), ".opencodex-usage-store"))).toBe(false);
+    // Routes may create their own derived state elsewhere in the home; the legacy archive and ledger are the contract here.
+    const legacyAfter = new Map([...snapshot(home)].filter(([name]) => name === "usage.jsonl" || name.startsWith("usage-archive")));
+    expect(legacyAfter.size).toBe(expectedHome.size);
+    for (const [name, content] of expectedHome) {
+      expect(name in Object.fromEntries(legacyAfter)).toBe(true);
+      if (content !== "dir") expect(legacyAfter.get(name)).toBe(content);
+      else expect(legacyAfter.get(name)?.startsWith("dir")).toBe(true);
+    }
   });
 });
