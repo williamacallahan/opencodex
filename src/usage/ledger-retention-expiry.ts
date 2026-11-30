@@ -12,13 +12,13 @@ import { ArchiveCatalogError, openArchiveCatalog, recoverArchiveBinding, type Ar
 import type { PendingArchiveDeletion } from "./archive-catalog-expiry";
 import { openArchiveObjectForExpiry } from "./archive-catalog-read";
 import { ArchiveTrimError } from "./archive-catalog-trim";
-import type { LeaseAuthority } from "./archive-lease";
+import { LIVENESS_HELD, type LeaseAuthority } from "./archive-lease";
 import { workerLease } from "./archive-worker-lease";
 import { removeIfOwned } from "./ledger-retention-objects";
 import type { RetentionRequest } from "./ledger-retention-protocol";
 
 export type ArchiveExpiryDeferral =
-  | "lease-not-held" | "busy" | "reader-held" | "catalog-refused" | "object-unverified" | "clock-untrusted" | "io-error" | "worker-failed" | "cancelled";
+  | "lease-not-held" | "busy" | "reader-held" | "catalog-refused" | "object-unverified" | "clock-untrusted" | "io-error" | "worker-failed" | "attempt-timeout" | "cancelled";
 
 export type ArchiveExpiryOutcome =
   /**
@@ -35,7 +35,7 @@ export const ARCHIVE_EXPIRY_PASS_LIMIT = 4;
 export const ARCHIVE_EXPIRY_EXAMINE_LIMIT = 16;
 
 /** Where a crash test kills the process: after each durable step of one deletion. */
-export type ExpiryCheckpoint = "retired" | "totals-unlinked" | "raw-unlinked" | "directory-synced" | "slot-cleared";
+export type ExpiryCheckpoint = "retired" | "totals-unlinked" | "raw-unlinked" | "directory-synced" | "slot-cleared" | "verified";
 
 interface LockedObject { readonly fd: number; readonly path: string; readonly object: "raw" | "totals" }
 
@@ -81,9 +81,13 @@ function unlinkObjects(
 }
 
 export function expireArchive(
-  input: { binding: BoundArchiveBinding; catalog: ArchiveCatalog; lease: LeaseAuthority; nowMs: number; checkpoint?: (step: ExpiryCheckpoint) => void },
+  input: {
+    binding: BoundArchiveBinding; catalog: ArchiveCatalog; lease: LeaseAuthority; nowMs: number; checkpoint?: (step: ExpiryCheckpoint) => void;
+    /** Asked before each new retirement, never before a deletion already recorded, which always completes. */
+    mayRetire?: () => boolean;
+  },
 ): ArchiveExpiryOutcome {
-  const { binding, catalog, lease, nowMs, checkpoint } = input;
+  const { binding, catalog, lease, nowMs, checkpoint, mayRetire } = input;
   let removed = 0;
   let examined = 0;
   let cursor: { segmentId: string; expiresAfterMs: number } | undefined;
@@ -105,6 +109,7 @@ export function expireArchive(
     let locked: LockedObject[];
     let retired = false;
     if (!deletion) {
+      if (mayRetire && !mayRetire()) return deferred(removed, "cancelled");
       const next = catalog.nextArchiveExpiry(cursor);
       if (!next || next.expiresAfterMs >= nowMs || removed >= ARCHIVE_EXPIRY_PASS_LIMIT || examined >= ARCHIVE_EXPIRY_EXAMINE_LIMIT) return finish(next);
       examined += 1;
@@ -115,6 +120,12 @@ export function expireArchive(
         // A segment that cannot be taken now does not hold back the ones after it.
         obstruction ??= { reason: "reason" in taken ? taken.reason : "catalog-refused", expiresAfterMs: next.expiresAfterMs };
         continue;
+      }
+      // The write boundary: a permission withdrawn while the objects were being verified still stops this retirement.
+      checkpoint?.("verified");
+      if (mayRetire && !mayRetire()) {
+        release(taken.locked);
+        return deferred(removed, "cancelled");
       }
       try {
         catalog.retireExpiredSegment(candidate, nowMs);
@@ -172,7 +183,11 @@ export function expireArchiveCommand(command: Extract<RetentionRequest, { type: 
     throw error;
   }
   try {
-    return expireArchive({ binding, catalog, lease, nowMs: command.nowMs, ...(checkpoint ? { checkpoint } : {}) });
+    const permission = command.permission === undefined ? undefined : new Int32Array(command.permission);
+    return expireArchive({
+      binding, catalog, lease, nowMs: command.nowMs, ...(checkpoint ? { checkpoint } : {}),
+      ...(permission ? { mayRetire: () => Atomics.load(permission, 0) === LIVENESS_HELD } : {}),
+    });
   } catch (error) {
     return deferred(0, deferralOf(error, lease));
   } finally {

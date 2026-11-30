@@ -16,19 +16,17 @@ import {
   ArchiveTrimError, type CutoverReady, type LiveIdentity, type PendingTrim, type PublishedCutover, type SealedPrefix,
 } from "./archive-catalog-trim";
 import type { LeaseAuthority } from "./archive-lease";
-import { USAGE_LEDGER_TRIM_ATTEMPT_MS, usageLedgerTrimPreparationHeadroom } from "./retention-contract";
+import { FENCED_DELTA_LIMIT_BYTES, USAGE_LEDGER_TRIM_ATTEMPT_MS, usageLedgerTrimPreparationHeadroom } from "./retention-contract";
 import { USAGE_LEDGER_MAX_LINE_BYTES } from "./ledger-scanner";
 import {
   LF, OwnedFd, RowTimeBounds, copyRange, firstBoundaryAtOrAfter, hashRange, lastBoundaryBefore, newCopyTarget, openExclusive,
   openReadOnly, readFully, revisionOf, sizeOf, writeFully, type CopyTarget,
 } from "./ledger-retention-files";
 import {
-  abortAndClean, lstatOrUndefined, liveIdentityOf, livePathOf, observeLive, onHomeMount, prefixIsRecorded, prefixPathOf, sameLiveIdentity, successorPathOf,
+  abortAndClean, lstatOrUndefined, recordCreated, liveIdentityOf, livePathOf, observeLive, onHomeMount, prefixIsRecorded, prefixPathOf, sameLiveIdentity, successorPathOf,
   type AbortOutcome, type CleanupContext,
 } from "./ledger-retention-objects";
 
-/** Largest delta the fenced section may copy, and the slack the target leaves for it. */
-export const FENCED_DELTA_LIMIT_BYTES = 262_144;
 /** Free space beyond the successor and the delta that the live volume must keep for appends. */
 const APPEND_RESERVE_BYTES = 64 * 1024 * 1024;
 const RETENTION_TARGET_RATIO = 0.9;
@@ -228,7 +226,7 @@ async function stagePrefix(attempt: Attempt): Promise<void> {
   const file = new OwnedFd(openExclusive(prefixPathOf(binding, operation.prefixObjectId)));
   try {
     attempt.prefixFile = identityOf(fstatSync(file.fd, { bigint: true }));
-    catalog.recordOwnedTrimObject(operation.opId, { objectId: operation.prefixObjectId, ...attempt.prefixFile });
+    recordCreated(prefixPathOf(binding, operation.prefixObjectId), file.fd, binding.storeDir, () => catalog.recordOwnedTrimObject(operation.opId, { objectId: operation.prefixObjectId, ...attempt.prefixFile! }));
     checkpoint?.("prefix-recorded");
     const target = newCopyTarget(file.fd);
     const times = new RowTimeBounds();
@@ -254,7 +252,7 @@ async function stageSuccessor(attempt: Attempt): Promise<void> {
   const file = new OwnedFd(openExclusive(successorPathOf(binding, operation.successorObjectId), true));
   const target = newCopyTarget(file.fd);
   attempt.successor = { file, target };
-  catalog.recordOwnedTrimObject(operation.opId, { objectId: operation.successorObjectId, ...identityOf(fstatSync(file.fd, { bigint: true })) });
+  recordCreated(successorPathOf(binding, operation.successorObjectId), file.fd, binding.home, () => catalog.recordOwnedTrimObject(operation.opId, { objectId: operation.successorObjectId, ...identityOf(fstatSync(file.fd, { bigint: true })) }));
   checkpoint?.("successor-recorded");
   const size = sizeOf(source.file.fd);
   if (size - source.cut > limit) throw new Deferred("successor-too-large");

@@ -214,7 +214,7 @@ increment commits (the write uses busy timeout 0 and retries with backoff), the 
 also declines the generation itself.
 
 Rewriting the live `usage.jsonl` in place is unsupported. Nothing in the product does it: one
-appender writes the ledger, and the trim that could shorten it is suspended. Truncation and
+appender writes the ledger, and the scheduled trim replaces it only through a published cutover. Truncation and
 replacement by a different file are detected from the file's identity and size wherever they are
 read. An in-place rewrite that keeps the same file and the index's boundary digest is detected only
 on a best-effort basis, and only by a process that saw the larger file first: an increment that
@@ -426,10 +426,10 @@ the previous one `fill/prefix_changed`; none of those carries expected or lost t
 arrived before the remembered turn finished is not judged and never replaces a later arrival. A
 read counter that is negative or larger than the prompt is not scored. The estimate reads token
 counts, not prefix bytes: it under-counts loss after the horizon and after a compaction that kept a
-warm opening, cannot say which bytes changed, and identifies a transcript only by the request
-shape's agent id: a turn with no shape keeps no history, so parallel transcripts sharing one
-caller-supplied session id are never compared with each other, though a real loss on such a lane is
-not reported. A request
+warm opening, cannot say which bytes changed, and identifies a transcript by the request shape's
+agent id or, on the Antigravity pass-through, the cascade id its body labels name: a turn with
+neither keeps no history, so parallel transcripts sharing one caller-supplied session id are never
+compared with each other, though a real loss on such a lane is not reported. A request
 answered on a retry is judged by the answering attempt's own usage status. A lane whose logged model
 is not a model sets `cacheHistoryModel` on its log context: the Antigravity pass-through starts it at
 null, which leaves the turn unjudged, and sets it from the response's `modelVersion`, which is what

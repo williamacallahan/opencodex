@@ -1146,7 +1146,7 @@ describe("manual compaction settings", () => {
 });
 
 describe("usageLedgerMaxBytes settings", () => {
-  test("saves, reports the limit suspended over an oversized ledger without trimming it, reloads, and clears via null", async () => {
+  test("on an unbound home saves the limit, reports it deferred until the next start without trimming or binding, reloads, and clears via null", async () => {
     const { MIN_USAGE_LEDGER_MAX_BYTES } = await import("../../src/usage/retention-contract");
     const { setUsageLedgerRetention } = await import("../../src/server/usage-ledger-retention");
     const { usageLogPath } = await import("../../src/usage/log");
@@ -1169,15 +1169,16 @@ describe("usageLedgerMaxBytes settings", () => {
       expect(put?.status).toBe(200);
       const saved = await put!.json() as {
         usageLedgerMaxBytes?: number | null;
-        usageLedgerRetention?: { maxBytes?: number; currentBytes: number; enforcement?: "suspended" };
+        usageLedgerRetention?: { maxBytes?: number; currentBytes: number; enforcement?: string; reason?: string };
       };
       expect(saved.usageLedgerMaxBytes).toBe(MIN_USAGE_LEDGER_MAX_BYTES);
       expect(saved.usageLedgerRetention).toMatchObject({
-        maxBytes: MIN_USAGE_LEDGER_MAX_BYTES, currentBytes: oversizedRow.length * 100, enforcement: "suspended",
+        maxBytes: MIN_USAGE_LEDGER_MAX_BYTES, currentBytes: oversizedRow.length * 100, enforcement: "deferred", reason: "restart-required",
       });
       expect(loadConfig().usageLedgerMaxBytes).toBe(MIN_USAGE_LEDGER_MAX_BYTES);
-      // The trim is suspended until the archive can publish trimmed rows safely: the ledger stays whole.
+      // The first bind happens only at the next start, so the ledger stays whole and no marker exists.
       expect(readFileSync(usageLogPath(), "utf8")).toBe(oversizedRow.repeat(100));
+      expect(existsSync(join(TEST_DIR, "usage-store.json"))).toBe(false);
 
       const cleared = await putSettings(config, { usageLedgerMaxBytes: null });
       expect(cleared?.status).toBe(200);
@@ -1211,7 +1212,8 @@ describe("usageLedgerMaxBytes settings", () => {
   test("degrades gracefully when usage.jsonl cannot be opened and syncs externally reconciled usageLedgerMaxBytes", async () => {
     const { armClaudeCodeBaseline } = await import("../../src/config");
     const { MIN_USAGE_LEDGER_MAX_BYTES } = await import("../../src/usage/retention-contract");
-    const { configuredUsageLedgerMaxBytes, setUsageLedgerRetention } = await import("../../src/server/usage-ledger-retention");
+    const { setUsageLedgerRetention } = await import("../../src/server/usage-ledger-retention");
+    const { configuredUsageLedgerMaxBytes } = await import("../../src/server/usage-ledger-scheduler");
     const { usageLogPath } = await import("../../src/usage/log");
     setUsageLedgerRetention(undefined);
     try {

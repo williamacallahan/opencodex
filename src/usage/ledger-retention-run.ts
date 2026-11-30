@@ -226,9 +226,11 @@ class CleanupDefectError extends Error {
   }
 }
 
-const deferredFrom = (deferral: { reason: TrimDeferReason; cleanup: string }): LedgerTrimOutcome => ({
-  kind: "deferred", reason: deferral.reason, ...(deferral.cleanup === "confirmed" || deferral.cleanup === "outstanding" ? { cleanup: deferral.cleanup } : {}),
-});
+/** An abort the worker could not record leaves an operation that may be pending, which no deferral may hide. */
+const deferredFrom = (deferral: { reason: TrimDeferReason; cleanup: string }): LedgerTrimOutcome =>
+  deferral.cleanup === "pending"
+    ? { kind: "trim-unresolved", detail: `the trim was deferred (${deferral.reason}) and its abort was not confirmed` }
+    : { kind: "deferred", reason: deferral.reason, ...(deferral.cleanup === "confirmed" || deferral.cleanup === "outstanding" ? { cleanup: deferral.cleanup } : {}) };
 
 async function cutOver(
   session: Session, context: { path: string; configuredHome: string; opId: string; source: LiveIdentity; started: number; deadline: number; finalizeMs: number },
@@ -446,22 +448,37 @@ function passCutoff(clock: ExpiryClock): number | undefined {
 const expiryReasonOf = (reason: LedgerTrimDeferReason): ArchiveExpiryDeferral =>
   reason === "lease-not-held" || reason === "worker-failed" || reason === "cancelled" ? reason : reason === "not-bound" ? "catalog-refused" : "busy";
 
+const expiryPermissions = new Set<{ release(): void }>();
+
+/** Stop the running expiry pass from retiring another segment; a deletion it already recorded still completes. */
+export function withdrawArchiveExpiry(): void {
+  for (const permission of expiryPermissions) permission.release();
+}
+
 /**
  * One pass of archive expiry on the worker; shares the trim's admission, so it never overlaps a trim or a totals build (`busy`).
  * The time comes from this process, read only once the binding, the lease and the worker slot are held.
  */
-export function runArchiveExpiry(input: { home: string }, test?: LedgerTrimTestOptions): Promise<ArchiveExpiryOutcome> {
+export function runArchiveExpiry(input: { home: string; permitted?: () => boolean }, test?: LedgerTrimTestOptions): Promise<ArchiveExpiryOutcome> {
   const failed: ArchiveExpiryOutcome = { kind: "deferred", removed: 0, reason: "worker-failed" };
   const clock = test?.clock ?? systemClock;
   return exclusive(() => withSession<ArchiveExpiryOutcome>(input.home, "marker", test, reason => ({ kind: "deferred", removed: 0, reason: expiryReasonOf(reason) }), async session => {
     const nowMs = passCutoff(clock);
     if (nowMs === undefined) return { kind: "deferred", removed: 0, reason: "clock-untrusted" };
+    // The pass's own permission, so withdrawing it never ends the lease the way a shutdown does; checked once more here, where
+    // a withdrawal that arrived while the worker was being built would otherwise be missed.
+    const permission = createLivenessCell();
+    expiryPermissions.add(permission);
+    if (input.permitted && !input.permitted()) permission.release();
     try {
-      const reply = await session.channel.request({ type: "expire-archive", ticket: ticketFor(session), nowMs }, test?.attemptMs ?? 5 * 60_000);
+      const reply = await session.channel.request({ type: "expire-archive", ticket: ticketFor(session), nowMs, permission: permission.buffer }, test?.attemptMs ?? 5 * 60_000);
       return reply.type === "archive-expired" ? reply.outcome : failed;
     } catch (error) {
       session.cell.release();
-      return error instanceof WorkerTimeoutError ? { kind: "deferred", removed: 0, reason: "cancelled" } : failed;
+      // A timeout is not an operator's cancellation: the schedule goes on.
+      return error instanceof WorkerTimeoutError ? { kind: "deferred", removed: 0, reason: "attempt-timeout" } : failed;
+    } finally {
+      expiryPermissions.delete(permission);
     }
   }), { kind: "deferred", removed: 0, reason: "busy" });
 }

@@ -153,6 +153,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     && Number.isSafeInteger(read) && read >= 0 && read <= prompt
     ? estimatePromptCacheContinuity({
       conversation: keyHash, provider: family, account: accountLabel ?? input.provider, model: historyModel,
+      ...(logCtx?.harnessAgentId ? { harnessAgentId: logCtx.harnessAgentId } : {}),
       promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
       startedAt: input.startedAt ?? finishedAt, finishedAt,
       ...(shape ? { shape } : {}),

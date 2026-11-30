@@ -20,8 +20,8 @@ services:
     volumes:
       - ocx-state:/home/bun/.opencodex
       - codex-state:/home/bun/.codex
-      # Usage rows earlier releases trimmed by usageLedgerMaxBytes. Trimming is suspended: nothing
-      # is written, pruned or deleted here now.
+      # Usage rows trimmed out of usage.jsonl when usageLedgerMaxBytes is set, with the catalog that
+      # records them. The hub deletes a segment 31 days after it is sealed and nothing else here.
       - ocx-usage-archive:/home/bun/.opencodex/usage-archive
     tmpfs:
       - /tmp:size=64m,mode=1777

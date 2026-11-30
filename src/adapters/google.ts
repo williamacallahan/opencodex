@@ -682,9 +682,7 @@ export function usageFromGemini(usage: Record<string, number> | undefined): OcxU
   return {
     inputTokens: usage.promptTokenCount ?? 0,
     outputTokens: usage.candidatesTokenCount ?? 0,
-    // Proto3 JSON omits a default-valued counter, so Google's absent cachedContentTokenCount means
-    // a measured zero, not an unreported one; recording it as missing hid every cache miss (#1550).
-    cachedInputTokens: usage.cachedContentTokenCount ?? 0,
+    ...(usage.cachedContentTokenCount !== undefined ? { cachedInputTokens: usage.cachedContentTokenCount } : {}),
     ...(usage.thoughtsTokenCount !== undefined ? { reasoningOutputTokens: usage.thoughtsTokenCount } : {}),
   };
 }

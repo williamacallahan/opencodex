@@ -117,8 +117,8 @@ export function assertSegmentEntriesAccounted(layout: Layout, entries: readonly 
   }
 }
 
-/** `passive` is a full inspection that leaves the store's raw entries unexamined: a reader that must not stat objects a worker is replacing. */
-function examine(home: string, scope: "full" | "marker" | "passive" = "full"): Examined {
+/** `passive` leaves the raw entries unexamined (a reader must not stat objects a worker is replacing); `reader` is `full` without a raw descriptor on the catalog (serving thread). */
+function examine(home: string, scope: "full" | "marker" | "passive" | "reader" = "full"): Examined {
   const configured = lstatOrAbsent(home);
   if (!configured) return { binding: { state: "unbound" } };
   // A reader's question is only whether a bound store exists: without the literal marker no ownership or link rule applies, so a linked home or archive keeps its legacy reads.
@@ -215,8 +215,8 @@ function examine(home: string, scope: "full" | "marker" | "passive" = "full"): E
   if (!catalogStat) throw refusal("store-missing");
   if (recordedCatalog === null) throw refusal("binding-invalid");
   if (!sameIdentity(recordedCatalog, identityOf(catalogStat))) throw refusal("store-replaced");
-  const content = readCatalogContent(layout.catalogPath, marker, interrupted ? "creating" : "bound");
-  if (!interrupted && scope === "full") assertSegmentEntriesAccounted(layout, entries);
+  const content = readCatalogContent(layout.catalogPath, marker, interrupted ? "creating" : "bound", scope === "reader" || scope === "passive");
+  if (!interrupted && (scope === "full" || scope === "reader")) assertSegmentEntriesAccounted(layout, entries);
   if (interrupted) {
     return { binding: { state: "creating", storeId: marker.storeId, next: content === "empty" ? "initialize-catalog" : "mark-bound" }, ...context };
   }
@@ -234,7 +234,7 @@ function examine(home: string, scope: "full" | "marker" | "passive" = "full"): E
  * What this home holds, read-only on every platform. `unbound` means no marker and no store directory
  * exist; anything else that is not a verified binding or a resumable creation is `refused`.
  */
-export function inspectArchiveBinding(home: string, scope: "full" | "marker" | "passive" = "full"): ArchiveBindingState {
+export function inspectArchiveBinding(home: string, scope: "full" | "marker" | "passive" | "reader" = "full"): ArchiveBindingState {
   try {
     return examine(home, scope).binding;
   } catch (error) {
@@ -467,7 +467,7 @@ export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-onl
   let db: Database | undefined;
   try {
     assertCatalogSidecars(current.catalogPath);
-    assertRollbackJournalHeader(current.catalogPath);
+    if (scope !== "passive") assertRollbackJournalHeader(current.catalogPath);
     const before = lstatOrAbsent(current.catalogPath);
     if (!before) throw new ArchiveCatalogError("store-missing");
     // The read-write open can roll a journal back, so the authority is asked again right before it.

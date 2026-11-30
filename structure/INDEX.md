@@ -527,7 +527,9 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/safe-response-headers.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/search.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/sse-payload-rewrite.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
+| `src/server/usage-archive-totals-schedule.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/server/usage-ledger-retention.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/server/usage-ledger-scheduler.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/server/vibe-passthrough-keys.ts` | [`transports/vibe-passthrough.md`](transports/vibe-passthrough.md) |
 | `src/server/vibe-passthrough.ts` | [`transports/vibe-passthrough.md`](transports/vibe-passthrough.md) |
 | `src/server/ws-bridge.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
@@ -586,6 +588,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/archive-binding.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-entries.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-expiry.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/archive-catalog-lock-retry.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-pass.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-read.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-schema.ts` | [`usage-archive.md`](usage-archive.md) |
