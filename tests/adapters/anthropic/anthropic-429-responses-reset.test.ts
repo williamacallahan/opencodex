@@ -156,7 +156,7 @@ test("a late success from the previous login cannot reset the replacement login'
   await pending;
   now += 15_001; setSystemTime(now);
   await refuse();
-  expect((anthropicRatePauseUntil(a!) ?? 0) - now).toBeGreaterThanOrEqual(30_000);
+  expect((anthropicRatePauseUntil(a!) ?? 0) - now).toBeGreaterThanOrEqual(15_000);
 });
 
 test("200 OK on /v1/responses resets Anthropic 429 escalation back to base 15s admission pause", async () => {

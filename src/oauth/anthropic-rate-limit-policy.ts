@@ -54,7 +54,7 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
   function recordAnthropicRateRefusal(
     accountId: string,
     now: number,
-    options?: { minPauseMs?: number; clearDetourGrace?: boolean },
+    options?: { minPauseMs?: number },
   ): { strikes: number; pauseUntil: number | undefined } | undefined {
     const credential = getAccountCredential(instance, accountId);
     if (!credential) return undefined;
@@ -73,7 +73,7 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
       pauseUntil = now + pauseMs;
       pauseAnthropicRateAdmission(accountId, pauseUntil);
     }
-    if (options?.clearDetourGrace || count >= 2) recent?.delete(accountId);
+    if (count >= 2) recent?.delete(accountId);
     return { strikes: count, pauseUntil };
   }
   function noteAnthropicRateSuccess(accountId: string): void {

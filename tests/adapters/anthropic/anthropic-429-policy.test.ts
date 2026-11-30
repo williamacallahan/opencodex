@@ -193,6 +193,25 @@ test("a strict headerless refusal with no eligible sibling leaves admission open
   expect(anthropicRatePauseUntil(a!)).toBeUndefined();
 });
 
+test("one strict headerless refusal leaves other sessions on the account; a repeat releases them", async () => {
+  const [a, b] = await seed(2);
+  const config = configFor(() => answer(false));
+  config.anthropicAccountPool = { enabled: true };
+  bindAnthropicSessionAffinity("bystander-session", a!);
+  const cred = getAccountCredential("anthropic", a!)!;
+  const refuse = async () => {
+    const response = refused();
+    bindAnthropicRefusalCredential(response, { provider: "anthropic", accountId: a!, accessToken: cred.access, generation: credentialGeneration(cred) });
+    await rotateAnthropicAccountOnResponse(response, { config, accountId: a!, canRetry: false });
+  };
+  await refuse();
+  expect(anthropicRatePauseUntil(a!)).toBeUndefined();
+  expect(resolveAnthropicAccountForSession("bystander-session", config).accountId).toBe(a!);
+  await refuse();
+  expect(anthropicRatePauseUntil(a!)).toBeDefined();
+  expect(resolveAnthropicAccountForSession("bystander-session", config).accountId).toBe(b!);
+});
+
 test("Retry-After validates dates, fractions and invalid deadlines", () => {
   const now = Date.UTC(2026, 9, 2);
   expect(anthropicRetryAfterMs("0.25", now)).toBe(250);
