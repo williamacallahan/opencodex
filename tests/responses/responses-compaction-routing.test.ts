@@ -172,7 +172,7 @@ describe("Codex auth-context error parity (#2392)", () => {
     },
     {
       label: "pool authentication failure",
-      createError: () => new authContextModule.CodexPoolAuthenticationError("Pool credential is unavailable"),
+      createError: () => new authContextModule.CodexPoolAuthenticationError("Pool credential is unavailable", { refusal: "selected-account-unavailable" }),
       status: 401,
       regularLog: false,
     },

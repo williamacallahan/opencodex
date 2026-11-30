@@ -206,7 +206,7 @@ export async function resolveFirstUsableOpenAiSidecar(
         // Exact selection is fail-closed. A generation/runtime-state race must not fall through
         // to the caller-bearer error or let a later candidate select another account.
         releaseCodexAuthContextProbeLease(authContext);
-        throw new CodexPoolAuthenticationError("Selected Codex account is unavailable");
+        throw new CodexPoolAuthenticationError("Selected Codex account is unavailable", { refusal: "selected-account-unavailable" });
       }
       const windowMeta = codexFailureWindowOutcomeMeta(authContext);
       return {

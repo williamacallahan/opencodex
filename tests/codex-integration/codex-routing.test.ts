@@ -1790,8 +1790,7 @@ describe("codex routing", () => {
     expect(isCodexAccountInCooldown("b", now + 4)).toBe(true);
     expect(getCodexUpstreamHealth("b")?.consecutiveFailures).toBe(0);
     expect(clearCodexAccountCooldown("b", now + 4)).toBe(true);
-    expect(resolveCodexAccountForThread("manual-thread", config, now + 4)).toBe("a");
-    expect(resolveCodexAccountForThread("unbound-thread", config, now + 4)).toBe("b");
+    expect(["manual-thread", "unbound-thread"].map(thread => resolveCodexAccountForThread(thread, config, now + 4))).toEqual(["a", "b"]);
   });
 
   test("failover threshold API validates and mutates runtime config", async () => {

@@ -46,7 +46,7 @@ describe("Codex model availability HTTP errors", () => {
 
   test("ordinary pool credential failures retain authentication semantics", async () => {
     const response = mapCodexAuthContextErrorToResponse(
-      new CodexPoolAuthenticationError(),
+      new CodexPoolAuthenticationError(undefined, { refusal: "pool-no-usable-credential" }),
       { now: Date.now() },
     );
     expect(response?.status).toBe(401);

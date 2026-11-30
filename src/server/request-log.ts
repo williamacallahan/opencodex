@@ -8,6 +8,7 @@ import { KEY_ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log-account-rotation";
 export { sealRequestAttemptIdentity };
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
+import { attemptLocalRefusalOf } from "../codex/local-refusal";
 import { captureUpstreamTerminalDiagnostics, warnUpstreamFailures, upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics, type UpstreamErrorPayload } from "./request-log-terminal-status";
 export { noteUpstreamRequestId } from "./request-log-terminal-status";
 import { readBoundedResponseBody } from "../lib/bounded-body";
@@ -1494,7 +1495,7 @@ function writeFinalRequestLog(
   warnUpstreamFailures({
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
-    attempts, diagnostics: logCtx,
+    attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
   });
   const isCombo = logCtx.comboId !== undefined && (attempts?.length ?? 0) > 0;

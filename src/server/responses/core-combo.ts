@@ -13,6 +13,7 @@ import { isMetaAiResponsesDestination } from "../../responses/muse-tool-name-ali
 import { chatCanPreserveMandatoryToolChoice, hasMandatoryToolChoice } from "./combo-required-tool-contract";
 import { isPolicyCandidateRefusal, isMandatoryToolChoiceRefusal } from "./policy-request-scope";
 import { isCodexAccountCooldownResponse, isIssuerCapacityRefusal, isLunaStoreMismatchResponse, isUnavailableTurnOwner } from "../../codex/account-cooldown-response";
+import { isUnsentLocalAuthRefusal } from "../../codex/local-refusal";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { parseSyntheticRowId } from "../fast-row";
 import { resolveOpenAiVirtualModel } from "../../providers/openai-virtual-models";
@@ -114,7 +115,7 @@ import {
   createChildPassthroughCallbackGate,
   consumeComboFailure,
   isLateAttributionRefusal,
-  warnComboTargetFailure,
+  warnComboTargetFailure, recordLocalRefusalFailure,
 } from "./core-combo-failure";
 import {
   linkRequestSessionLane,
@@ -1813,6 +1814,7 @@ export async function executeComboResponses(
     }
     const failureNow = Date.now();
     const attemptedTargets: string[] = pick.attempted;
+    recordLocalRefusalFailure(childLog, attempt, failure.response);
     const classifiedScope = comboFailureCooldownScope(failure.response.status, failure.classificationText, {
       code: failure.upstreamCode,
       malformedResponseFormat: failure.malformedResponseFormat,
@@ -1828,7 +1830,7 @@ export async function executeComboResponses(
     const pooledRelay = hasUpstreamSeatPool(targetRoute, childLog.providerAdapter);
     const relayCooldown = pooledRelay
       ? relayFailureCooldownMs(failure.response.status, failure.relayRetryAfterHeader, combo.cooldownMs, failureNow) : undefined;
-    const failureCooldownScope = reserveCapacityRefused || scopedDenial || isPolicyCandidateRefusal(failure.response) ? "none"
+    const failureCooldownScope = reserveCapacityRefused || scopedDenial || isPolicyCandidateRefusal(failure.response) || isUnsentLocalAuthRefusal(failure.response, attempt.sendCount) ? "none"
       : relayCooldown !== undefined && classifiedScope === "provider" ? "target" : classifiedScope;
     const failedTargetKey = targetKey(pick.target);
     let failedTargetCooled = false;

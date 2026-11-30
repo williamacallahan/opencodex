@@ -39,6 +39,7 @@ import { formatErrorResponse } from "../../bridge";
 import { clientCancelledResponse } from "./core-errors";
 import { formatCodexProviderForLog, handOffThreadAffinityGeneration } from "../../codex/routing";
 import { mapCodexAuthContextErrorToResponse, nativeMainRefreshFailureResponse } from "./codex-auth-error";
+import { markCodexLocalRefusal } from "../../codex/local-refusal";
 import {
   isTerminalCodexPoolRefreshFailure,
   forceRefreshCodexPoolToken,
@@ -365,7 +366,7 @@ export async function resolveResponsesCodexAuth(
       releaseCodexAuthContextProbeLease(authCtx);
       return {
         ok: false,
-        response: markProxyError(formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication")),
+        response: markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication")), "needs-reauthentication"),
       };
     }
     if (owner) {
@@ -528,7 +529,7 @@ export async function refreshPoolForwardAuth(args: {
         ok: false,
         quarantine: true,
         quarantineGeneration: refreshed.generation,
-        response: markProxyError(formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication")),
+        response: markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication")), "needs-reauthentication"),
       };
     }
     // Only a CAS this request performed itself proves the new credential descends from
@@ -569,7 +570,7 @@ export async function refreshPoolForwardAuth(args: {
       return {
         ok: false,
         quarantine: true,
-        response: markProxyError(formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication")),
+        response: markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication")), "needs-reauthentication"),
       };
     }
     if (options.abortSignal?.aborted || req.signal.aborted) {
@@ -619,7 +620,7 @@ export async function refreshNativeMainForwardAuth(args: {
       ...(options.nativeMainRefreshDependencies ?? {}),
     });
     if (!refreshed) {
-      return { ok: false, response: markProxyError(formatErrorResponse(401, "authentication_error", "Codex main account needs reauthentication")) };
+      return { ok: false, response: markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", "Codex main account needs reauthentication")), "main-sign-in-required") };
     }
     const refreshedAuthCtx: CodexAuthContext = {
       ...authCtx,
