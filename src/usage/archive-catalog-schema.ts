@@ -4,36 +4,48 @@
  * rollback of a hot journal. The creation sequence and the binding live in `archive-catalog.ts`.
  */
 import { Database } from "bun:sqlite";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, fstatSync, openSync } from "node:fs";
 import { assertPrivateSqliteSidecars, UnsafeSqlitePathError } from "../lib/private-sqlite-path";
+import { assertSpendLedgerOwnerHeld } from "../lib/spend-ledger-owner";
 import {
-  ArchiveRefusalError, assertOwnFile, assertRollbackJournalHeader, canonicalIdentities, identityOf, lstatOrAbsent, sameIdentity,
+  ArchiveRefusalError, assertOwnFile, assertRollbackJournalHeader, canonicalIdentities, hasWalHeader, identityOf, lstatOrAbsent, sameIdentity,
   type BindingIdentities, type BindingMarker, type FileIdentity,
 } from "./archive-binding";
 
-/** The tables the catalog holds. The expected structure is read back from these, so it has one owner. */
+/**
+ * The tables the catalog holds. The expected structure is read back from these, so it has one owner.
+ * `live` is the current ledger identity and its epoch. `segments` holds only published prefixes, one
+ * per finished trim. `trim_operation` is the singleton state machine of the latest trim, and
+ * `trim_object` keeps every object id any trim ever reserved, so an id is never reused, and
+ * `trim_receipt` keeps one immutable publication receipt per published operation, holding everything the publication returns, so it does not depend on a visible segment row.
+ */
 export const CATALOG_DDL: readonly string[] = [
   "CREATE TABLE store (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), store_id TEXT NOT NULL, schema_version INTEGER NOT NULL, identity TEXT NOT NULL) STRICT",
-  "CREATE TABLE segments (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL CHECK (bytes >= 0), state TEXT NOT NULL) STRICT",
+  "CREATE TABLE live (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), epoch INTEGER NOT NULL CHECK (epoch >= 0), identity TEXT) STRICT",
+  "CREATE TABLE segments (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL CHECK (bytes >= 0), sha256 TEXT NOT NULL, ino TEXT NOT NULL, birth_ns TEXT NOT NULL, first_row_ms INTEGER, last_row_ms INTEGER, op_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL UNIQUE CHECK (epoch >= 1), CHECK ((first_row_ms IS NULL) = (last_row_ms IS NULL))) STRICT",
   "CREATE TABLE totals (segment_id TEXT PRIMARY KEY REFERENCES segments (id), bytes INTEGER NOT NULL CHECK (bytes >= 0)) STRICT",
-  "CREATE TABLE trim_operation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), id TEXT NOT NULL, phase TEXT NOT NULL) STRICT",
+  "CREATE TABLE trim_operation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), op_id TEXT NOT NULL, phase TEXT NOT NULL CHECK (phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY', 'PUBLISHED', 'ABORTED')), plan TEXT NOT NULL, sealed TEXT, ready TEXT, abort_reason TEXT, cleanup_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_confirmed IN (0, 1))) STRICT",
+  "CREATE TABLE trim_receipt (op_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL UNIQUE CHECK (epoch >= 1), successor TEXT NOT NULL, segment TEXT NOT NULL) STRICT",
+  "CREATE TABLE trim_object (object_id TEXT PRIMARY KEY, op_id TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('prefix', 'successor')), ino TEXT, birth_ns TEXT, CHECK ((ino IS NULL) = (birth_ns IS NULL))) STRICT",
   "CREATE TABLE pending_deletion (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), segment_id TEXT NOT NULL) STRICT",
 ];
 
 /**
- * The catalog's structure as SQLite reports it, compared by value rather than by CREATE text: every
- * object in `sqlite_master` (type, name, owning table; exact strings, no pattern matching, so an
- * object named `sqlite` plus any character is seen), and for each table its strictness and every
- * column `table_xinfo` lists, which includes generated and hidden columns.
+ * The catalog's structure as SQLite reports it: every object in `sqlite_master` (type, name, owning
+ * table; exact strings, no pattern matching, so an object named `sqlite` plus any character is seen)
+ * with its SQL text under whitespace normalization, and for each table its strictness, every column
+ * `table_xinfo` lists (generated and hidden included) and its foreign keys. The SQL text is what shows
+ * a dropped CHECK, which no column listing carries.
  */
 function describeStructure(db: Database): string {
-  const inventory = db.query<{ type: string; name: string; tbl_name: string }, []>(
-    "SELECT type, name, tbl_name FROM sqlite_master ORDER BY type, name, tbl_name",
-  ).all();
+  const inventory = db.query<{ type: string; name: string; tbl_name: string; sql: string | null }, []>(
+    "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name",
+  ).all().map(object => ({ ...object, sql: object.sql === null ? null : object.sql.replace(/\s+/g, " ").trim() }));
   const tables = inventory.filter(object => object.type === "table").map(object => ({
     name: object.name,
     strict: db.query<{ strict: number }, [string]>("SELECT strict FROM pragma_table_list WHERE schema = 'main' AND name = ?").all(object.name),
     columns: db.query<Record<string, string | number | null>, [string]>("SELECT * FROM pragma_table_xinfo(?) ORDER BY cid").all(object.name),
+    foreignKeys: db.query<Record<string, string | number | null>, [string]>("SELECT * FROM pragma_foreign_key_list(?) ORDER BY id, seq").all(object.name),
   }));
   return JSON.stringify({ inventory, tables });
 }
@@ -47,6 +59,11 @@ const expectedStructure = (() => {
 })();
 
 export const structureMatches = (db: Database): boolean => describeStructure(db) === expectedStructure;
+
+/** SQLITE_BUSY: another connection holds a lock; the same call can succeed later. */
+export function isBusyError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && "code" in error && error.code === "SQLITE_BUSY";
+}
 
 /** SQLite's answer when a read-only connection meets a journal that must be rolled back first. */
 export function isHotJournalError(error: unknown): boolean {
@@ -73,9 +90,17 @@ export function assertCatalogSidecars(catalogPath: string): void {
   for (const suffix of ["-wal", "-shm"]) if (lstatOrAbsent(`${catalogPath}${suffix}`)) throw new ArchiveRefusalError("unsafe-path");
 }
 
-/** Create the empty catalog file; O_EXCL fails on any entry at the name, a link included. */
-export function createCatalogFile(catalogPath: string): void {
-  closeSync(openSync(catalogPath, "wx", 0o600));
+/**
+ * Create the empty catalog file; O_EXCL fails on any entry at the name, a link included. The identity
+ * returned is the created file's own, read from the descriptor that created it before it is closed.
+ */
+export function createCatalogFile(catalogPath: string): FileIdentity {
+  const fd = openSync(catalogPath, "wx", 0o600);
+  try {
+    return identityOf(fstatSync(fd, { bigint: true }));
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -101,7 +126,10 @@ export function readCatalogContent(catalogPath: string, marker: BindingMarker, p
   } catch (error) {
     // A transaction that spilled before a crash can leave page 1 unwritten; the rollback restores it and the
     // inspection that follows the rollback judges the header again.
-    if (error instanceof ArchiveRefusalError && error.reason === "binding-invalid" && lstatOrAbsent(`${catalogPath}-journal`)) {
+    // An empty journal rolls nothing back, so the header refusal stands.
+    // A write-ahead-log header is never handed to a rollback, whatever sits beside it.
+    const journal = lstatOrAbsent(`${catalogPath}-journal`);
+    if (error instanceof ArchiveRefusalError && error.reason === "binding-invalid" && journal && journal.size > 0n && !hasWalHeader(catalogPath)) {
       throw new ArchiveRefusalError("rollback-required");
     }
     throw error;
@@ -119,6 +147,7 @@ export function readCatalogContent(catalogPath: string, marker: BindingMarker, p
   } catch (error) {
     if (error instanceof ArchiveRefusalError) throw error;
     if (isHotJournalError(error)) throw new ArchiveRefusalError("rollback-required");
+    if (isBusyError(error)) throw new ArchiveRefusalError("catalog-busy");
     throw unreadable();
   } finally {
     db?.close();
@@ -127,22 +156,44 @@ export function readCatalogContent(catalogPath: string, marker: BindingMarker, p
 
 /** Write the tables and the `store` row into the empty file the marker records. */
 export function writeCatalogSchema(db: Database, marker: BindingMarker): void {
-  db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL");
+  db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = EXTRA");
   if (db.query<{ n: number }, []>("SELECT count(*) AS n FROM sqlite_master").get()!.n !== 0) throw new ArchiveRefusalError("binding-invalid");
   db.exec("BEGIN");
   for (const statement of CATALOG_DDL) db.exec(statement);
   db.query("INSERT INTO store (singleton, store_id, schema_version, identity) VALUES (1, ?, ?, ?)")
     .run(marker.storeId, marker.schemaVersion, canonicalIdentities(marker.identities));
+  const live = marker.identities.live;
+  db.query("INSERT INTO live (singleton, epoch, identity) VALUES (1, 0, ?)")
+    .run(live ? JSON.stringify({ ino: live.ino, birthNs: live.birthNs, mount: marker.identities.home.mount }) : null);
   db.exec("COMMIT");
 }
 
+/** What a rollback needs from a verified binding: the home, the catalog path, and the catalog identity the marker records. */
+export interface HotJournalTarget {
+  readonly home: string;
+  readonly catalogPath: string;
+  readonly identities: { readonly catalog: FileIdentity | null };
+}
+
 /**
- * Open the catalog read-write so SQLite rolls its own hot journal back, then close it. The file must be
- * the recorded one and the only sidecars a private rollback journal; the caller verifies everything
- * again afterwards.
+ * Open the catalog read-write so SQLite rolls its own hot journal back, then close it. This takes the
+ * owner lease check itself, and the path and recorded identity come from one verified binding, never from
+ * separate arguments. The catalog and its journal must each be a regular file owned by this user with one
+ * link and no group or other permission bits, checked before anything is written; the caller verifies
+ * everything again afterwards. A rollback SQLite cannot complete is `rollback-failed`.
  */
-export function rollBackHotJournal(catalogPath: string, recorded: FileIdentity): void {
+export function rollBackHotJournal(binding: HotJournalTarget): void {
+  const { home, catalogPath } = binding;
+  const recorded = binding.identities.catalog;
+  try {
+    assertSpendLedgerOwnerHeld(home);
+  } catch {
+    throw new ArchiveRefusalError("not-owner");
+  }
+  if (!recorded) throw new ArchiveRefusalError("binding-invalid");
   assertCatalogSidecars(catalogPath);
+  const journal = lstatOrAbsent(`${catalogPath}-journal`);
+  if (journal) assertOwnFile(journal);
   const before = lstatOrAbsent(catalogPath);
   if (!before) throw new ArchiveRefusalError("store-missing");
   assertOwnFile(before);
@@ -151,8 +202,8 @@ export function rollBackHotJournal(catalogPath: string, recorded: FileIdentity):
   try {
     db = new Database(catalogPath, { readwrite: true });
     db.query("SELECT count(*) AS n FROM sqlite_master").get();
-  } catch {
-    throw new ArchiveRefusalError("binding-invalid");
+  } catch (error) {
+    throw new ArchiveRefusalError(isBusyError(error) ? "catalog-busy" : "rollback-failed");
   } finally {
     db?.close();
   }

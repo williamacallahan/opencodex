@@ -16,17 +16,18 @@ import { mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { assertPrivateSqliteEntryOrMissing, UnsafeSqlitePathError } from "../lib/private-sqlite-path";
 import {
-  assertSpendLedgerOwnerHeld, assertStorageOwned, spendLedgerStoragePath, type SpendLedgerStorage,
+  assertSpendLedgerOwnerHeld, assertStorageOwned, currentSpendLedgerOwnerGeneration, spendLedgerStoragePath, type SpendLedgerStorage,
 } from "../lib/spend-ledger-owner";
 import {
   ARCHIVE_CATALOG_FILENAME, ARCHIVE_CREATION_STEPS, ARCHIVE_MARKER_FILENAME, ARCHIVE_SCHEMA_VERSION, ARCHIVE_STORE_DIRNAME,
   ArchiveRefusalError, assertArchiveStorageQualified, assertOwnDirectory, assertOwnFile, assertRollbackJournalHeader,
   directoryIdentityOf, identityOf, lstatOrAbsent, markerTempName, newStoreId, parseMarker, publishMarkerExclusive,
   readMarkerFile, replaceMarker, sameDirectoryIdentity, sameIdentity, syncDirectory, syncFile,
-  type ArchiveCreationStep, type ArchiveRefusalReason, type BindingIdentities, type BindingMarker,
+  type ArchiveCreationStep, type ArchiveRefusalReason, type BindingIdentities, type BindingMarker, type FileIdentity,
 } from "./archive-binding";
+import { trimOperations, type TrimOperations } from "./archive-catalog-trim";
 import {
-  assertCatalogSidecars, assertStoreRow, createCatalogFile, isHotJournalError, readCatalogContent, rollBackHotJournal,
+  assertCatalogSidecars, assertStoreRow, createCatalogFile, isBusyError, isHotJournalError, readCatalogContent, rollBackHotJournal,
   writeCatalogSchema,
 } from "./archive-catalog-schema";
 import { usageArchiveDirectory } from "./archive-segments";
@@ -53,7 +54,7 @@ export type ArchiveBindingState =
   /** An interrupted creation whose marker proves what exists; `next` is the step a bind performs. */
   | { readonly state: "creating"; readonly storeId: string; readonly next: "create-store" | "create-catalog" | "initialize-catalog" | "mark-bound" }
   | BoundArchiveBinding
-  /** `step` is set only for `creation-interrupted`; `detail` says what the operator does when there is one thing to do. */
+  /** `step` is set only for `creation-interrupted`; `detail` names the obstructing entry or says what the operator does when there is one thing to do. */
   | { readonly state: "refused"; readonly reason: ArchiveRefusalReason; readonly step?: ArchiveCreationStep; readonly detail?: string };
 
 /** Shown with a catalog file no record proves this code created. */
@@ -79,6 +80,8 @@ interface Examined {
 
 const refusal = (reason: ArchiveRefusalReason, step?: ArchiveCreationStep, detail?: string): ArchiveRefusalError =>
   new ArchiveRefusalError(reason, step, detail);
+/** The obstructing entry as the detail: its bare name (the store directory's own name, or an entry's name inside it), never a path. */
+const obstruction = (name: string): string => name;
 const systemCode = (error: unknown): unknown => (error !== null && typeof error === "object" && "code" in error ? error.code : undefined);
 
 /** A returned refusal for a refusal or an operating-system failure; anything else is a defect and propagates. */
@@ -121,11 +124,12 @@ function examine(home: string): Examined {
   const storeStat = archiveStat ? lstatOrAbsent(layout.storeDir) : undefined;
   if (!markerStat) {
     // A store directory nothing recorded is not ours, even when it is empty.
-    if (storeStat) throw refusal("foreign-store");
+    if (storeStat) throw refusal("foreign-store", undefined, obstruction(ARCHIVE_STORE_DIRNAME));
     return { binding: { state: "unbound" }, layout, homeStat, archiveStat };
   }
   const marker = parseMarker(readMarkerFile(layout.markerPath, markerStat));
-  if (!marker || marker.schemaVersion !== ARCHIVE_SCHEMA_VERSION) throw refusal("binding-invalid");
+  if (!marker) throw refusal("binding-invalid");
+  if (marker.schemaVersion !== ARCHIVE_SCHEMA_VERSION) throw refusal("schema-unsupported");
   let strayMarkerTemp: string | undefined;
   if (markerStat.nlink !== 1n) {
     // The only second link this code leaves is the first marker's temp, between its link and its unlink.
@@ -146,7 +150,7 @@ function examine(home: string): Examined {
   if (recordedStore === null) {
     if (marker.state === "bound" || recordedCatalog !== null) throw refusal("binding-invalid");
     // The directory may exist without proof that this sequence made it: keep it and refuse.
-    if (storeStat) throw refusal("creation-interrupted", "store-created");
+    if (storeStat) throw refusal("creation-interrupted", "store-created", obstruction(ARCHIVE_STORE_DIRNAME));
     return { binding: { state: "creating", storeId: marker.storeId, next: "create-store" }, ...context };
   }
   if (!storeStat) throw refusal("store-missing");
@@ -155,13 +159,17 @@ function examine(home: string): Examined {
   const entries = readdirSync(layout.storeDir);
   const stuckStep: ArchiveCreationStep = recordedCatalog === null ? "catalog-created" : "catalog-initialized";
   const sidecars = ["-journal", "-wal", "-shm"].map(suffix => `${ARCHIVE_CATALOG_FILENAME}${suffix}`);
-  if (entries.some(name => name !== ARCHIVE_CATALOG_FILENAME && !sidecars.includes(name))) {
-    throw interrupted ? refusal("creation-interrupted", stuckStep) : refusal("foreign-store");
+  const stray = entries.find(name => name !== ARCHIVE_CATALOG_FILENAME && !sidecars.includes(name));
+  if (stray !== undefined) {
+    throw interrupted ? refusal("creation-interrupted", stuckStep, obstruction(stray)) : refusal("foreign-store", undefined, obstruction(stray));
   }
   // Before any open: a WAL or shared-memory file means the database is not in the mode this store writes.
   if (entries.some(name => name.endsWith("-wal") || name.endsWith("-shm"))) throw refusal("unsafe-path");
   if (!entries.includes(ARCHIVE_CATALOG_FILENAME)) {
-    if (entries.length > 0) throw interrupted ? refusal("creation-interrupted", stuckStep) : refusal("foreign-store");
+    const [first] = entries;
+    if (first !== undefined) {
+      throw interrupted ? refusal("creation-interrupted", stuckStep, obstruction(first)) : refusal("foreign-store", undefined, obstruction(first));
+    }
     if (!interrupted || recordedCatalog !== null) throw refusal("store-missing");
     return { binding: { state: "creating", storeId: marker.storeId, next: "create-catalog" }, ...context };
   }
@@ -220,7 +228,7 @@ function assertLease(lease: UsageOwnerTicket, layout: Layout): void {
  * Examine, and when only a hot rollback journal stands in the way, let the lease holder roll it back
  * and examine again from the start (header, structure, `store` row and identities).
  */
-function examineRecovering(home: string, authorize: (layout: Layout) => void): Examined {
+function examineRecovering(home: string, authorize: (layout: Layout) => void, expectedStoreId?: string): Examined {
   try {
     return examine(home);
   } catch (error) {
@@ -231,7 +239,9 @@ function examineRecovering(home: string, authorize: (layout: Layout) => void): E
   const markerStat = lstatOrAbsent(layout.markerPath);
   const marker = markerStat ? parseMarker(readMarkerFile(layout.markerPath, markerStat)) : undefined;
   if (!marker?.identities.catalog) throw refusal("rollback-required");
-  rollBackHotJournal(layout.catalogPath, marker.identities.catalog);
+  // Before any read-write open: the store on disk must be the one the caller's binding names.
+  if (expectedStoreId !== undefined && marker.storeId !== expectedStoreId) throw refusal("store-replaced");
+  rollBackHotJournal({ home: layout.home, catalogPath: layout.catalogPath, identities: marker.identities });
   return examine(home);
 }
 
@@ -258,6 +268,8 @@ function advance(home: string, lease: UsageOwnerTicket, stopAfter: ArchiveCreati
   const stop = ARCHIVE_CREATION_STEPS.indexOf(stopAfter);
   let marker: BindingMarker;
   let completed: number;
+  // Only the call that created the catalog file has its descriptor's identity; a resumed call refuses an unrecorded file instead.
+  let createdCatalog: FileIdentity | undefined;
   if (binding.state === "unbound") {
     const live = lstatOrAbsent(usageLogPath(layout.home));
     if (live && (!live.isFile() || live.isSymbolicLink())) throw refusal("unsafe-path");
@@ -281,7 +293,7 @@ function advance(home: string, lease: UsageOwnerTicket, stopAfter: ArchiveCreati
       // Nonrecursive: an existing entry is never ownership.
       mkdirSync(layout.storeDir, { mode: 0o700 });
     } catch (error) {
-      if (systemCode(error) === "EEXIST") throw refusal("foreign-store");
+      if (systemCode(error) === "EEXIST") throw refusal("foreign-store", undefined, obstruction(ARCHIVE_STORE_DIRNAME));
       throw error;
     }
     syncDirectory(layout.archiveDir);
@@ -300,18 +312,17 @@ function advance(home: string, lease: UsageOwnerTicket, stopAfter: ArchiveCreati
     assertLease(lease, layout);
     const store = lstatOrAbsent(layout.storeDir);
     if (!store || !sameIdentity(marker.identities.store, identityOf(store))) throw refusal("store-replaced");
-    if (readdirSync(layout.storeDir).length > 0) throw refusal("creation-interrupted", "catalog-created");
-    createCatalogFile(layout.catalogPath);
+    const [present] = readdirSync(layout.storeDir);
+    if (present !== undefined) throw refusal("creation-interrupted", "catalog-created", obstruction(present));
+    createdCatalog = createCatalogFile(layout.catalogPath);
     syncFile(layout.catalogPath);
     syncDirectory(layout.storeDir);
     completed = 4;
   }
   if (completed < 5 && stop >= 4) {
     assertLease(lease, layout);
-    const catalog = lstatOrAbsent(layout.catalogPath);
-    if (!catalog) throw refusal("store-missing");
-    assertOwnFile(catalog);
-    marker = { ...marker, identities: { ...marker.identities, catalog: identityOf(catalog) } };
+    if (!createdCatalog) throw refusal("binding-invalid");
+    marker = { ...marker, identities: { ...marker.identities, catalog: createdCatalog } };
     replaceMarker(layout.home, marker);
     completed = 5;
   }
@@ -374,12 +385,11 @@ export class ArchiveCatalogError extends Error {
   }
 }
 
-export interface ArchiveCatalog {
+export interface ArchiveCatalog extends TrimOperations {
   readonly storeId: string;
   readonly schemaVersion: number;
   readonly mode: "read-only" | "owner";
-  /** The open connection; the handle is not for callers to write through. */
-  readonly database: Database;
+  /** Shuts the connection; every later call on this object throws `catalog-closed`. */
   close(): void;
 }
 
@@ -395,7 +405,7 @@ export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-onl
   if (mode === "owner") {
     try { assertSpendLedgerOwnerHeld(binding.home); } catch { throw new ArchiveCatalogError("not-owner"); }
     try {
-      current = examineRecovering(binding.home, () => undefined).binding;
+      current = examineRecovering(binding.home, () => undefined, binding.storeId).binding;
     } catch (error) {
       const refused = refusedFrom(error);
       throw new ArchiveCatalogError(refused.state === "refused" ? refused.reason : "binding-invalid");
@@ -405,6 +415,8 @@ export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-onl
   }
   if (current.state === "refused") throw new ArchiveCatalogError(current.reason);
   if (current.state !== "bound" || current.storeId !== binding.storeId) throw new ArchiveCatalogError("binding-invalid");
+  // The catalog is bound to the lease generation it was opened under; the guard in the trim module checks it on every write.
+  const generation = currentSpendLedgerOwnerGeneration();
   let db: Database | undefined;
   try {
     assertCatalogSidecars(current.catalogPath);
@@ -418,15 +430,17 @@ export function openArchiveCatalog(binding: BoundArchiveBinding, mode: "read-onl
       throw new ArchiveCatalogError("store-replaced");
     }
     assertStoreRow(db, current.storeId, current.schemaVersion, current.identities);
-    if (mode === "owner") db.exec("PRAGMA synchronous = FULL");
+    // EXTRA, not FULL: in rollback-journal mode only EXTRA syncs the directory after the journal is deleted, so a power loss cannot bring a committed phase back.
+    if (mode === "owner") db.exec("PRAGMA synchronous = EXTRA");
   } catch (error) {
     db?.close();
     if (error instanceof ArchiveCatalogError) throw error;
     if (error instanceof ArchiveRefusalError) throw new ArchiveCatalogError(error.reason);
     if (error instanceof UnsafeSqlitePathError) throw new ArchiveCatalogError("unsafe-path");
     if (isHotJournalError(error)) throw new ArchiveCatalogError("rollback-required");
+    if (isBusyError(error)) throw new ArchiveCatalogError("catalog-busy");
     throw new ArchiveCatalogError("binding-invalid");
   }
-  const opened = db;
-  return { storeId: current.storeId, schemaVersion: current.schemaVersion, mode, database: opened, close: () => opened.close() };
+  const session = trimOperations(db, mode, current.home, current.identities.home.mount, mode === "owner" ? generation : null);
+  return { storeId: current.storeId, schemaVersion: current.schemaVersion, mode, close: session.close, ...session.operations };
 }

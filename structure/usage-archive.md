@@ -25,9 +25,11 @@ its target, and the ledger are unchanged.
 ## Catalog and home binding
 
 `src/usage/archive-catalog.ts` (binding, creation, open), `src/usage/archive-catalog-schema.ts` (table
-definitions and structural checks) and `src/usage/archive-binding.ts` (marker format, filesystem checks,
-mount lookup) hold the durable record of which archive objects are the hub's own. No production code calls
-them. A home with no `usage-store.json` and no `usage-archive/.opencodex-usage-store` is `unbound` and
+definitions and structural checks), `src/usage/archive-catalog-trim.ts` (the state machine of one trim) and
+`src/usage/archive-binding.ts` (marker format, filesystem checks, mount lookup) hold the durable record of
+which archive objects are the hub's own. No production code calls any of them: no start binds a home,
+rolls a hot journal back or resolves a trim operation, because nothing opens the catalog, and the trim
+below stays suspended until a caller exists. A home with no `usage-store.json` and no `usage-archive/.opencodex-usage-store` is `unbound` and
 behaves exactly as the suspended trim above describes; `tests/usage/usage-archive-leftovers.test.ts`
 compares the status and both archive route bodies, values included, from before and after the module is
 loaded and asked about the home, against bytes and values captured independently, and checks that no marker
@@ -55,20 +57,24 @@ deleted:
 | `unsupported-platform`, `unqualified-storage` | creation only: not Linux, or a mount that is not ext4, xfs, btrfs, zfs or f2fs, has no mount line, a zero birth time or a failing directory sync |
 | `not-owner`, `archive-missing` | creation and owner open only: the caller lacks the spend-ledger lease, or the archive directory does not exist |
 | `unsafe-path` | a link, a non-directory, a wrong owner, loose permissions, a marker or catalog with a link count other than one, a `-wal` or `-shm` sidecar, an unsafe `-journal`, or an unreadable parent |
-| `foreign-store` | a store directory with no marker (even empty), or an entry in a bound store that is not the catalog or a SQLite sidecar |
+| `foreign-store` | a store directory with no marker (even empty), or an entry in a bound store that is not the catalog or a SQLite sidecar; the refusal's `detail` is that entry's bare name |
 | `store-missing` | the marker records an archive, store directory or catalog that is gone |
 | `store-relocated` | the home or archive directory has another inode, birth time, mount root, source or filesystem type than recorded, or the mount table cannot describe it |
 | `store-replaced` | the store directory or catalog file has another inode or birth time than recorded, even with identical bytes |
+| `catalog-busy` | another connection holds a lock on the catalog while it is inspected or opened; the same call succeeds once the lock is released |
+| `rollback-failed` | the lease holder's rollback of a hot journal did not complete; the code deletes no file, and a later lease-holding open examines whatever SQLite left |
+| `schema-unsupported` | the marker records a schema version other than the one this code reads (2); a catalog is never migrated in place, because no production home has one |
 | `rollback-required` | SQLite reports `SQLITE_READONLY_ROLLBACK`: a crash left a hot rollback journal that a read-only connection cannot read past |
-| `creation-interrupted` | a `creating` marker that cannot be proved resumable; the refusal names the step (`marker-creating`, `store-created`, `catalog-created`, `catalog-initialized`) and, for `catalog-created`, says what to remove |
-| `binding-invalid` | a malformed marker or catalog, a store id, schema or identity that differs between the records, a catalog whose objects (every `sqlite_master` row by type, name and owning table) or tables (strictness and every `table_xinfo` column, generated and hidden included) differ from the definitions, or whose header is not a rollback-journal database (read and write format versions 1) |
+| `creation-interrupted` | a `creating` marker that cannot be proved resumable; the refusal names the step (`marker-creating`, `store-created`, `catalog-created`, `catalog-initialized`) and, for `catalog-created`, says what to remove; for an unrecorded store directory or a stray entry the `detail` is that entry's bare name |
+| `binding-invalid` | a malformed marker or catalog, a store id, schema or identity that differs between the records, a catalog whose objects (every `sqlite_master` row by type, name and owning table) or tables (strictness and every `table_xinfo` column, generated and hidden included) differ from the definitions, or whose header is not a rollback-journal database (read and write format versions 1), or whose object SQL text (whitespace-normalized) or foreign keys differ, so a dropped CHECK or foreign key is caught |
 
 **Creation.** `bindArchiveStore` (which needs the spend-ledger lease) runs seven durable steps, each synced
 before the next: `marker-creating` (an exclusive `creating` marker: a temp file named from the store id, a
 hard link to `usage-store.json`, the temp unlinked, the home synced); `store-created` (a nonrecursive `mkdir`
 of the store directory, the archive synced); `store-recorded` (the directory's identity in the marker);
 `catalog-created` (an empty `catalog.sqlite` created with `O_EXCL`, mode 0600, synced with the store
-directory); `catalog-recorded` (the file's inode and birth time in the marker, still `creating`);
+directory); `catalog-recorded` (the inode and birth time read from the descriptor that created the file, in
+the marker, still `creating`);
 `catalog-initialized` (schema and `store` row written into that file, its identity checked equal to the
 record before and after, synced); `bound` (the marker replaced with `bound`). A fresh call resumes from the
 marker's record and repeats the earlier steps' directory and file syncs first. It finishes a marker whose
@@ -83,23 +89,80 @@ other link-count or entry state are refused and left as they are.
 refuses a `-wal` or `-shm` file or a header that is not a rollback-journal database before SQLite opens the
 file, checks the file's identity before and after the open, and reads the `store` row after it. `read-only`
 opens `readonly`, never rolls back, and throws `rollback-required` for a hot journal. `owner` mode and
-`bindArchiveStore` need the lease: for `rollback-required` they check that the file is the recorded one and
-that its only sidecar is a private regular `-journal`, open it read-write so SQLite rolls back, close it,
-and run the whole inspection again (header, structure, `store` row, identities) before they go on. The
-catalog holds the store identity and the empty tables `segments`, `totals`, `trim_operation` and
-`pending_deletion`.
+`bindArchiveStore` need the lease. For `rollback-required` they call `rollBackHotJournal`, which takes
+one verified binding (the catalog path and recorded identity come from it), checks the lease itself, and
+requires the catalog and its `-journal` each to be a regular file owned by this user with one link and no
+group or other permission bits, before anything is written. It then opens the catalog read-write so SQLite
+rolls back, closes it, and the whole inspection runs again (header, structure, `store` row, identities). A
+rollback SQLite cannot complete is `rollback-failed`; the code deletes no file in either case. A bad header
+beside a zero-byte journal is the header refusal (`binding-invalid`), since an empty journal rolls nothing
+back. The owner connection runs `synchronous = EXTRA` in rollback-journal mode: with `FULL` the unlink of
+the journal after a commit can be lost on power failure, which would reopen the catalog one phase behind
+the ledger. The connection is private to the catalog object. An owner object is bound to the spend-ledger
+lease generation it was opened under and refuses every write once that is not the current generation; a
+fresh owner opened under a later generation can still advance an older operation. Owner open compares the
+marker's store id with the binding's before any read-write open or rollback, and refuses `store-replaced`
+when they differ. A write or read that meets another connection's lock is the typed `busy` (open and
+inspection report `catalog-busy`), and both succeed once the lock is released. An unexpected SQLite failure
+closes the connection, and after `close` every call is `catalog-closed`. A write-ahead-log header is
+refused before any rollback is considered. The
+catalog holds the store identity, the `live` row (the ledger's identity and a publication epoch),
+`segments` (published prefixes), `trim_operation`, `trim_object`, `trim_receipt`, and the empty `totals`
+and `pending_deletion`.
+
+**Trim operation, callable now.** `beginTrim`, `recordOwnedTrimObject`, `sealPrefix`, `recordCutoverReady`,
+`finishTrim`, `abortTrim` and `confirmTrimCleanup` on an owner catalog move one operation, held in the
+singleton `trim_operation` row, through the phases below. Each call is one transaction, refused with an
+`ArchiveTrimError` naming the expected and the actual phase unless the operation is in the phase that
+precedes it and the operation id matches. `pendingTrim`, `lastTrim`, `publishedSegments` and `liveState` also
+work on a read-only catalog, which never writes: it exposes the pending operation, while its readers of
+segments and live identity see nothing of that operation before publication. The operation id and the two
+object ids (the prefix P and the successor S) are random, fixed at `beginTrim`, and kept in `trim_object`
+for good, so no later operation reuses them. Birth times in every identity are positive canonical decimal
+strings (on the deployed hub, Linux on btrfs under Bun 1.4.4 in the container, `birthtimeNs` of the ledger is a
+real creation time distinct from its change time; a platform without a creation time is refused by the
+binding's storage qualification, but one that silently reports the change time instead passes a positive-number
+check, and nothing detects it), an object may not have the identity of the ledger or of the other object, and the successor may
+not be the source. Once the live epoch is 1 or more, `beginTrim` requires the plan's source to equal the
+committed live identity; at epoch 0 the marker's identity may predate the caller's ledger, so the caller's
+descriptor proof stands. The catalog records identities the caller proved; it never opens, creates or
+deletes a file. `finishTrim` makes S the live identity, raises the epoch by one, makes P a visible segment
+and writes an immutable receipt holding the whole publication, in one transaction. A repeated `finishTrim`
+for that operation is answered from the receipt alone (so it survives a missing segment row) and returns its
+own publication (its epoch and segment, not the current state) and writes nothing, even after later
+operations began; another successor is `successor-mismatch`. `abortTrim` works from any phase before
+`PUBLISHED`; at `CUTOVER_READY` it needs the caller's observation of the live ledger under the append fence
+to equal the recorded source (identity, final length, revision), is `cutover-happened` when it shows the
+successor's identity and length, and is otherwise `cutover-unresolved`. After an abort, `beginTrim` is refused
+(`cleanup-outstanding`) until `confirmTrimCleanup`, so the aborted operation's object records stay
+readable through `lastTrim` until the caller has dealt with them.
+
+**Not built yet.** No startup path opens the catalog, so nothing performs the next-start actions below. The
+table is the contract a later startup path must meet.
+
+| Phase | Durable state | What the next start that holds the lease must do |
+|---|---|---|
+| `PREPARING` | source identity, captured length and revision, cut offset, `maxBytes`, lease generation, boot nonce; P's and S's opened identities once recorded, before any byte is written to them | The old ledger is authoritative and candidates are invisible. Resolve the same operation: remove only objects whose recorded identity matches the file on disk, sync their parents, abort, confirm cleanup, and keep unexplained entries |
+| `PREFIX_SEALED` | P's length, SHA-256 and first and last raw row times (or explicitly unknown) | P is invisible while the old ledger holds it. Abort and clean up proved staged objects as above |
+| `CUTOVER_READY` | exact source identity and final captured end of file, S's identity, length and SHA-256, P again | Observe the live path under the fence. Still the recorded source: abort with that observation and retry from a fresh capture. Exactly S (length and hash verified): `finishTrim`. Anything else: refuse, no append and no claim of exact coverage |
+| `PUBLISHED` | segment, live identity and receipt committed, epoch raised | Nothing to resolve: install the publication once and continue from S |
+| `ABORTED` | the reason and every object record | Remove only recorded objects whose identity still matches, then `confirmTrimCleanup` |
+
+`tests/usage/usage-archive-catalog-trim.test.ts` drives every phase, including a child process killed
+after each one.
 
 **What an operator sees and does.** There is no rebind, repair or adopt command; the hub never deletes or
 replaces an object it cannot prove is its own, so every refusal below is resolved by hand, and the legacy
-archive files are untouched by all of them.
+archive files are untouched by all of them. These describe what a bound home would show; no production code
+binds one today.
 
 - `store-relocated` or `store-replaced`: the directory or file is not the one the marker recorded, for
   instance after a restore, a different volume or a re-created directory. Put the recorded volume or file
   back. If the change is intended, remove `usage-store.json` and the `usage-archive/.opencodex-usage-store`
   directory by hand; the next bind then creates a new, empty store.
-- `rollback-required`: a crash left a hot journal (`catalog.sqlite-journal`). Start the hub; its lease-holding
-  open rolls the journal back. Do not delete the journal by hand: that discards the rollback and corrupts the
-  catalog.
+- `rollback-required`: a crash left a hot journal (`catalog.sqlite-journal`). Nothing in the hub rolls it back
+  yet; only a lease-holding `openArchiveCatalog` or `bindArchiveStore` does. Do not delete the journal by hand:
+  that discards the rollback and corrupts the catalog.
 - `creation-interrupted` at `catalog-created`: the store directory is the hub's own (its identity is
   recorded), but the `catalog.sqlite` in it is not provably its own. Remove that one file by hand and
   creation continues.
@@ -109,12 +172,17 @@ archive files are untouched by all of them.
 
 ## Known gaps
 
-- Uninstall removes the paths its ownership manifest records, and removing a recorded directory removes
-  everything under it. Nothing in this code records `usage-store.json` or the store in that manifest, so
-  uninstall leaves the marker in place, and it removes a store directory only through a `usage-archive` entry
-  that an older build's manifest recorded. Preserving this history on uninstall is not yet implemented.
-- Reads use only the legacy listing, which ignores the store directory. The catalog holds no segments and
-  no reader lists it, so the listing tells an absent segment from an ambiguous or missing one and declines
+- Uninstall preserves usage history on a home that has a binding marker (`usage-store.json`, decided by an
+  `lstat` of that literal name; a corrupt or unreadable marker still counts). The preserved set is one unit:
+  `usage.jsonl`, `usage-archive` and everything under it, and every top-level entry named `usage.jsonl.*`,
+  `usage-replay*` or `usage-store*` (the marker, its temp files, and the replay and pending-trim names later
+  changes will create). It holds even when an older manifest records those paths. Everything else the manifest
+  owns is still removed, and the preserved entries are reported as residual paths of a partial result; a
+  repeat uninstall reports them again. A home without a marker is unchanged: uninstall still removes
+  `usage.jsonl` and any recorded `usage-archive` until trimming is enabled and the preservation becomes
+  unconditional. Uninstall never opens the catalog to decide this.
+- Reads use only the legacy listing, which ignores the store directory. The catalog's segments are
+  published by no production code and no reader lists them, so the listing tells an absent segment from an ambiguous or missing one and declines
   exactness when it cannot.
 - Archive segments and their totals files never change once written, and nothing writes the archive
   today (the trim is suspended and every totals build is refused; the binding code is uncalled). Replacing or modifying archive
