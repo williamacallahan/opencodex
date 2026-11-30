@@ -16,7 +16,7 @@ import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIs
   type AnthropicPhysicalSendOwnership } from "./anthropic-send-ownership";
 
 const responseCredentials = new WeakMap<Response, AnthropicPhysicalSendOwnership & { providerAccountUuid?: string; checkProviderUuid: boolean }>();
-type RetryState = { firstAccountId: string; sameAccount: boolean; detour: boolean; sessionMoves?: boolean };
+type RetryState = { firstAccountId: string; sameAccount: boolean; detour: boolean };
 const retryStatesByInstance = new Map<AnthropicInstanceId, WeakMap<object, RetryState>>();
 const strikeCountedRequests = new WeakMap<object, Set<string>>();
 const verdicts = new WeakMap<Response, Promise<boolean>>();
@@ -208,15 +208,23 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       if (!countStrike && parsedDelay !== undefined) pauseAnthropicRateAdmission(sent.accountId, now + parsedDelay);
       const repeated = (strike?.strikes ?? 1) >= 2;
       // A session leaves its account only on its own evidence: its second refused request here
-      // inside the detour grace window. One request counts once, like the account's strike.
-      const sessionMoves = countStrike && !!alternate && !!options.sessionKey
-        && ratePolicy.recordAnthropicSessionRefusal(sent.accountId, options.sessionKey, now) >= 2;
+      // inside the detour grace window. One request counts once, like the account's strike, and a
+      // later send of that request reads the same tally, so the move survives a same-account retry
+      // and a send that had no sibling or no resend left.
+      const sessionKey = options.sessionKey;
+      const sessionMoves = !!sessionKey
+        && ratePolicy.recordAnthropicSessionRefusal(sent.accountId, sessionKey, now, countStrike) >= 2;
+      // Only a session bound here (or bound nowhere) moves: one passing through on a detour keeps its own account.
+      const moveSession = (to: string): boolean => {
+        if (!sessionKey || !routing.moveAnthropicSessionAffinity(sessionKey, sent.accountId, to, Date.now())) return false;
+        ratePolicy.forgetAnthropicSessionRefusals(sent.accountId, sessionKey);
+        return true;
+      };
       if (!options.canRetry) {
         const route = decision ? `route:#${decision.position} ` : "";
-        if (sessionMoves) {
-          routing.bindAnthropicSessionAffinity(options.sessionKey, alternate!, now);
+        if (sessionMoves && alternate && moveSession(alternate)) {
           console.warn(`[${instance}-pool] ${route}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)} twice for one session;`
-            + ` moving that session to ${formatAnthropicAccountOrdinal(alternate!)}`);
+            + ` moving that session to ${formatAnthropicAccountOrdinal(alternate)}`);
         }
         if (strike?.pauseUntil) console.warn(
           `[${instance}-pool] ${route}${repeated ? "repeated " : ""}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)};`
@@ -232,8 +240,6 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       if (!state) { state = { firstAccountId: sent.accountId, sameAccount: false, detour: false }; retryStates.set(options.requestKey, state); }
       // A concurrent committed selection may have moved the same-account proposal.
       if (state.firstAccountId !== sent.accountId) state.detour = true;
-      // The verdict is reached on this request's first refusal; its detour may follow a same-account retry.
-      if (sessionMoves) state.sessionMoves = true;
       const wait = Math.max(delay, (anthropicRatePauseUntil(sent.accountId) ?? now) - now);
       if (!state.sameAccount && wait <= ANTHROPIC_MAX_INLINE_THROTTLE_MS && !current.paused) {
         state.sameAccount = true;
@@ -249,11 +255,11 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         return sent.accountId;
       }
       // A session on its own second refused request leaves even when other sessions' successes reset the account's strikes.
-      if ((kind === "transient-rate" || repeated || state.sessionMoves) && !state.detour) {
+      if ((kind === "transient-rate" || repeated || sessionMoves) && !state.detour) {
         state.detour = true;
         const detour = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), (options.currentDecision ? options.currentDecision() : options.decision ?? null), options.model, options.excludedAccountIds);
         // The session's own second refusal moves it; any other detour keeps its binding for the next turn.
-        if (detour && state.sessionMoves && options.sessionKey) routing.bindAnthropicSessionAffinity(options.sessionKey, detour, Date.now());
+        if (detour && sessionMoves) moveSession(detour);
         if (detour && repeated) {
           console.warn(
             `[${instance}-pool] ${decision ? `route:#${decision.position} ` : ""}repeated 429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)};`
@@ -262,6 +268,8 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         }
         return detour;
       }
+      // This request has no resend left; the session it belongs to still starts its next turn on a sibling.
+      if (sessionMoves && alternate) moveSession(alternate);
       return null;
     }
     if (options.allow429Recovery === false) {

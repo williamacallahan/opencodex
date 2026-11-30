@@ -240,6 +240,69 @@ test("a strict session refused twice moves alone while the account keeps serving
   expect(resolveAnthropicAccountForSession("refused-session", config).accountId).toBe(b!);
 });
 
+test("two refusals on a detour account leave the session bound to its own account", async () => {
+  const [a, b] = await seed(3);
+  const config = configFor(() => answer(false));
+  config.anthropicAccountPool = { enabled: true };
+  bindAnthropicSessionAffinity("passing-through", a!);
+  // A is paused, which is why the session is on B for now and why the only sibling left is C.
+  const pausedUntil = Date.now() + 60_000;
+  anthropicRatePolicyFor("anthropic").pauseAnthropicRateAdmission(a!, pausedUntil);
+  const cred = getAccountCredential("anthropic", b!)!;
+  for (let turn = 0; turn < 2; turn++) {
+    const response = refused();
+    bindAnthropicRefusalCredential(response, { provider: "anthropic", accountId: b!, accessToken: cred.access, generation: credentialGeneration(cred) });
+    await rotateAnthropicAccountOnResponse(response, { config, accountId: b!, canRetry: false, sessionKey: "passing-through" });
+  }
+  // B refused it twice, but its prompt cache is on A and A never refused it.
+  expect(resolveAnthropicAccountForSession("passing-through", config, pausedUntil + 1).accountId).toBe(a!);
+});
+
+test("a move earned on a send that retries the same account is applied when that request runs out of sends", async () => {
+  const [a, b] = await seed(2);
+  const config = configFor(() => answer(false));
+  config.anthropicAccountPool = { enabled: true };
+  bindAnthropicSessionAffinity("last-send-session", a!);
+  const cred = getAccountCredential("anthropic", a!)!;
+  const refuse = (requestKey: object, canRetry: boolean) => {
+    const response = refused();
+    bindAnthropicRefusalCredential(response, { provider: "anthropic", accountId: a!, accessToken: cred.access, generation: credentialGeneration(cred) });
+    return rotateAnthropicAccountOnResponse(response, { config, accountId: a!, canRetry, requestKey, sessionKey: "last-send-session" });
+  };
+  const turn1 = {};
+  expect(await refuse(turn1, true)).toBe(a!); // one same-account retry
+  expect(await refuse(turn1, false)).toBeNull();
+  // Another session's success resets the account's strikes, so only this session's own tally can move it.
+  anthropicRatePolicyFor("anthropic").noteAnthropicRateSuccess(a!);
+  const turn2 = {};
+  expect(await refuse(turn2, true)).toBe(a!);
+  expect(resolveAnthropicAccountForSession("last-send-session", config).accountId).toBe(a!);
+  expect(await refuse(turn2, false)).toBeNull();
+  expect(resolveAnthropicAccountForSession("last-send-session", config).accountId).toBe(b!);
+});
+
+test("a detour commit that lands after a repeat's pause has expired leaves the session bound", async () => {
+  const { captureOAuthAccountSelection } = await import("../../../src/oauth/store");
+  const { promoteAnthropicActiveAccount } = await import("../../../src/oauth/anthropic-routing");
+  const [a, b] = await seed(2);
+  const config = configFor(() => answer(false));
+  config.anthropicAccountPool = { enabled: true };
+  bindAnthropicSessionAffinity("late-commit-session", a!);
+  const cred = getAccountCredential("anthropic", a!)!;
+  for (let request = 0; request < 2; request++) {
+    const response = refused();
+    bindAnthropicRefusalCredential(response, { provider: "anthropic", accountId: a!, accessToken: cred.access, generation: credentialGeneration(cred) });
+    await rotateAnthropicAccountOnResponse(response, { config, accountId: a!, canRetry: false });
+  }
+  const pausedUntil = anthropicRatePauseUntil(a!)!;
+  // The sibling's credential arrives after the 15 s pause is over; the commit must still see a detour.
+  const clock = spyOn(Date, "now").mockImplementation(() => pausedUntil + 1_000);
+  try {
+    await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), { config, sessionKey: "late-commit-session" });
+    expect(resolveAnthropicAccountForSession("late-commit-session", config).accountId).toBe(a!);
+  } finally { clock.mockRestore(); }
+});
+
 test("one request's refusals count as one strike even when its send budget is spent", async () => {
   const [a] = await seed(2);
   const config = configFor(() => answer(false));
