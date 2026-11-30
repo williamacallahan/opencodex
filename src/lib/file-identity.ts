@@ -38,6 +38,11 @@ export const COARSE_FILE_REVISION_SETTLE_MS = 2_000;
 
 const NS_PER_SECOND = 1_000_000_000n;
 
+/** A write moves mtime, but a restored or copied-over mtime leaves only ctime recent, so age counts from the later of the two. */
+function lastChangeNs(revision: FileRevision): bigint {
+  return revision.mtimeNs > revision.ctimeNs ? revision.mtimeNs : revision.ctimeNs;
+}
+
 function settleMsFor(revision: FileRevision): number {
   return revision.mtimeNs % NS_PER_SECOND === 0n && revision.ctimeNs % NS_PER_SECOND === 0n
     ? COARSE_FILE_REVISION_SETTLE_MS
@@ -82,15 +87,15 @@ export class FileRevisionMemo<T> {
   /**
    * Keep `value` for `path`. `readFrom` is the revision taken before the bytes were read: a file
    * replaced between that read and now must not lend its revision to the older content. A file
-   * modified within {@link FILE_REVISION_SETTLE_MS} (or {@link COARSE_FILE_REVISION_SETTLE_MS} when
-   * its timestamps are whole seconds) is not kept at all: a second write inside the timestamp
+   * changed (mtime or ctime, whichever is later) within {@link FILE_REVISION_SETTLE_MS} (or
+   * {@link COARSE_FILE_REVISION_SETTLE_MS} when its timestamps are whole seconds) is not kept at all: a second write inside the timestamp
    * granularity could leave its revision unchanged, and a value kept now would be served once that
    * window passed.
    */
   remember(path: string, value: T, readFrom: FileRevision | null): void {
     const after = this.revisionOf(path);
     this.entry = after && readFrom && sameFileRevision(readFrom, after)
-      && Date.now() - statTimeMs(after.mtimeNs) >= settleMsFor(after)
+      && Date.now() - statTimeMs(lastChangeNs(after)) >= settleMsFor(after)
       ? { path, revision: after, value }
       : null;
   }

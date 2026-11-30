@@ -198,22 +198,29 @@ describe("the revision memo keeps only a settled revision", () => {
 });
 
 describe("a revision with whole-second timestamps settles slower", () => {
-  // Real filesystems with fine ctime cannot be made to report a whole-second ctime, so the stat is
-  // given one; the mtime is set through the filesystem.
+  // Real filesystems with fine ctime cannot be made to report a whole-second ctime, and a real ctime
+  // is always the moment of the last utimes call, so the stat is given a whole-second ctime: the
+  // mtime's second when the file was last changed then, or the current second when it was just touched.
   class WholeSecondMemo extends FileRevisionMemo<string> {
+    constructor(private readonly ctimeFollowsMtime: boolean) {
+      super({ privateFile: false });
+    }
+
     override revisionOf(path: string): (FileRevision & { mode: bigint }) | null {
       const revision = super.revisionOf(path);
-      return revision && { ...revision, ctimeNs: revision.ctimeNs - (revision.ctimeNs % 1_000_000_000n) };
+      if (!revision) return null;
+      const source = this.ctimeFollowsMtime ? revision.mtimeNs : revision.ctimeNs;
+      return { ...revision, ctimeNs: source - (source % 1_000_000_000n) };
     }
   }
 
-  function keptAfter(ageMs: number): string | undefined {
+  function keptAfter(ageMs: number, ctimeFollowsMtime = true): string | undefined {
     const path = join(home, "coarse.json");
     writeFileSync(path, "{}");
     // Whole seconds, at least `ageMs` old.
     const mtimeSeconds = Math.floor((Date.now() - ageMs) / 1000);
     utimesSync(path, mtimeSeconds, mtimeSeconds);
-    const memo = new WholeSecondMemo({ privateFile: false });
+    const memo = new WholeSecondMemo(ctimeFollowsMtime);
     memo.remember(path, "parsed", memo.revisionOf(path));
     return memo.recall(path);
   }
@@ -227,13 +234,32 @@ describe("a revision with whole-second timestamps settles slower", () => {
     expect(keptAfter(3_000)).toBe("parsed");
   });
 
-  test("a fine-grained revision is kept after the short window", () => {
+  test("an old mtime with a status change this second is not kept", () => {
+    expect(keptAfter(10_000, false)).toBeUndefined();
+  });
+
+  test("a fine-grained revision is kept after the short window", async () => {
     const path = join(home, "fine.json");
     writeFileSync(path, "{}");
     const mtimeMs = Date.now() - 1_000;
     utimesSync(path, mtimeMs / 1000 + 0.123, mtimeMs / 1000 + 0.123);
+    // The utimes call just moved the real ctime, which the short window also counts from.
+    await settle();
     const memo = new FileRevisionMemo<string>({ privateFile: false });
     memo.remember(path, "parsed", memo.revisionOf(path));
     expect(memo.recall(path)).toBe("parsed");
+  });
+});
+
+describe("a revision whose mtime is old but whose ctime is recent", () => {
+  test("is not kept by the fine-grained rule", () => {
+    const path = join(home, "restored.json");
+    writeFileSync(path, "{}");
+    // Setting the mtime back moves the real ctime to now, as restoring a file's timestamps does.
+    const mtimeSeconds = (Date.now() - 60_000) / 1000 + 0.123;
+    utimesSync(path, mtimeSeconds, mtimeSeconds);
+    const memo = new FileRevisionMemo<string>({ privateFile: false });
+    memo.remember(path, "parsed", memo.revisionOf(path));
+    expect(memo.recall(path)).toBeUndefined();
   });
 });
