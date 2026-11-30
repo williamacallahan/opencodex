@@ -139,14 +139,14 @@ describe("the trim operation", () => {
     const oldLive = liveIdentityOf(ledgerPath());
     const owner = openArchiveCatalog(binding, "owner");
     try {
-      expect(owner.liveState()).toEqual({ epoch: 0, identity: oldLive });
+      expect(owner.liveState()).toEqual({ epoch: 0, identity: oldLive, trimmedPrefixBytes: 0 });
       const pending = owner.beginTrim(planFor());
       expect(pending).toMatchObject({ phase: "PREPARING", prefixObject: null, successorObject: null, sealed: null, ready: null });
       expect(pending.prefixObjectId).not.toBe(pending.successorObjectId);
 
       const unpublished = (): void => withReader(binding, reader => {
         expect(reader.publishedSegments()).toEqual([]);
-        expect(reader.liveState()).toEqual({ epoch: 0, identity: oldLive });
+        expect(reader.liveState()).toEqual({ epoch: 0, identity: oldLive, trimmedPrefixBytes: 0 });
       });
       owner.recordOwnedTrimObject(pending.opId, { objectId: pending.prefixObjectId, ...PREFIX_FILE });
       unpublished();
@@ -162,10 +162,10 @@ describe("the trim operation", () => {
         segmentId: pending.prefixObjectId, opId: pending.opId, identity: PREFIX_FILE, bytes: 60, sha256: "a".repeat(64),
         rows: sealedFor(pending).rows, epoch: 1, revision: PREFIX_REVISION,
       };
-      expect(published).toEqual({ opId: pending.opId, epoch: 1, live: SUCCESSOR_LIVE, segment });
+      expect(published).toEqual({ opId: pending.opId, epoch: 1, live: SUCCESSOR_LIVE, segment, trimmedPrefixBytes: 60 });
       withReader(binding, reader => {
         expect(reader.publishedSegments()).toEqual([segment]);
-        expect(reader.liveState()).toEqual({ epoch: 1, identity: SUCCESSOR_LIVE });
+        expect(reader.liveState()).toEqual({ epoch: 1, identity: SUCCESSOR_LIVE, trimmedPrefixBytes: 60 });
         expect(reader.pendingTrim()).toBeUndefined();
         expect(reader.lastTrim()).toMatchObject({ phase: "PUBLISHED", opId: pending.opId });
       });
@@ -337,6 +337,23 @@ describe("the trim operation", () => {
       raw.close();
       expect(owner.publishedSegments()).toEqual([]);
       expect(owner.finishTrim(pending.opId, SUCCESSOR_LIVE)).toEqual(original);
+    });
+  });
+
+  test("each receipt records source, archived and successor bytes, and the cut total grows with every publication", () => {
+    withOwner(bound(), owner => {
+      const first = runSteps(owner, "finish");
+      expect(owner.finishTrim(first.opId, successorAt(0)).trimmedPrefixBytes).toBe(60);
+      runSteps(owner, "finish");
+      expect(owner.liveState()).toMatchObject({ epoch: 2, trimmedPrefixBytes: 120 });
+      const raw = new Database(catalogPath(), { readonly: true });
+      try {
+        expect(raw.query("SELECT epoch, trimmed_prefix_bytes, source_bytes, archived_bytes, successor_bytes FROM trim_receipt ORDER BY epoch").all()).toEqual([
+          { epoch: 1, trimmed_prefix_bytes: 60, source_bytes: 120, archived_bytes: 60, successor_bytes: 60 },
+          { epoch: 2, trimmed_prefix_bytes: 120, source_bytes: 120, archived_bytes: 60, successor_bytes: 60 },
+        ]);
+      } finally { raw.close(); }
+      expect(owner.finishTrim(first.opId, successorAt(0)).trimmedPrefixBytes).toBe(60);
     });
   });
 
@@ -589,7 +606,7 @@ describe("a process killed after each durable phase", () => {
       if (phase === "PUBLISHED") {
         expect(owner.pendingTrim()).toBeUndefined();
         expect(owner.publishedSegments()).toHaveLength(1);
-        expect(owner.liveState()).toEqual({ epoch: 1, identity: SUCCESSOR_LIVE });
+        expect(owner.liveState()).toEqual({ epoch: 1, identity: SUCCESSOR_LIVE, trimmedPrefixBytes: 60 });
         return;
       }
       expect(owner.pendingTrim()?.opId).toBe(opId);

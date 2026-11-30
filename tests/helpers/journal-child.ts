@@ -26,7 +26,7 @@ const ledger = c.home + "/usage.jsonl";
 const bound = catalogs.inspectArchiveBinding(c.home);
 const proved = () => {
   const stat = fs.statSync(ledger, { bigint: true });
-  return { kind: "nothing-pending", epoch: 0, live: { ino: stat.ino.toString(), birthNs: stat.birthtimeNs.toString(), mount: c.homeMount } };
+  return { kind: "nothing-pending", epoch: 0, live: { ino: stat.ino.toString(), birthNs: stat.birthtimeNs.toString(), mount: c.homeMount }, trimmedPrefixBytes: 0 };
 };
 const kill = () => process.kill(process.pid, "SIGKILL");
 /** Kills the process at the nth time the journal reaches a named step. */

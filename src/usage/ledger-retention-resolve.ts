@@ -10,7 +10,7 @@
 import { fstatSync } from "node:fs";
 import { identityOf, syncDirectory } from "./archive-binding";
 import { ArchiveCatalogError, openArchiveCatalog, type ArchiveCatalog, type BoundArchiveBinding } from "./archive-catalog";
-import { ArchiveTrimError, type LiveIdentity, type PendingTrim, type PublishedCutover } from "./archive-catalog-trim";
+import { ArchiveTrimError, type LiveIdentity, type LiveState, type PendingTrim, type PublishedCutover } from "./archive-catalog-trim";
 import type { LeaseAuthority } from "./archive-lease";
 import { OwnedFd, hashRange, openReadOnly } from "./ledger-retention-files";
 import {
@@ -20,10 +20,12 @@ import {
 
 export type ResolveOutcome =
   /** `live` is the identity the ledger path was proved to name, when a trim ever ran; appends may resume on it. */
-  | { readonly kind: "nothing-pending"; readonly epoch: number; readonly live: LiveIdentity | null }
+  | { readonly kind: "nothing-pending"; readonly epoch: number; readonly live: LiveIdentity | null; readonly trimmedPrefixBytes: number }
   /** The operation was aborted before any cutover; `cleanup` says whether its objects are all gone. */
   | {
     readonly kind: "aborted"; readonly cleanup: "confirmed" | "outstanding"; readonly live: LiveIdentity;
+    /** The committed epoch and cumulative cut, which an abort leaves as they were: a restart installs them like `nothing-pending`. */
+    readonly epoch: number; readonly trimmedPrefixBytes: number;
     /** A cleanup exception that was not an expected I/O failure; the caller raises it after settling the appender. */
     readonly defect?: { readonly name: string; readonly message: string; readonly stack?: string };
   }
@@ -31,10 +33,10 @@ export type ResolveOutcome =
   | { readonly kind: "cutover-uncertain"; readonly detail: string }
   | { readonly kind: "refused"; readonly refusal: string };
 
-const cleanupOf = (outcome: AbortOutcome, live: LiveIdentity): ResolveOutcome =>
+const cleanupOf = (outcome: AbortOutcome, live: LiveIdentity, { epoch, trimmedPrefixBytes }: LiveState): ResolveOutcome =>
   outcome.kind === "abort-refused" ? { kind: "refused", refusal: outcome.refusal }
     : {
-      kind: "aborted", cleanup: outcome.kind === "cleaned" ? "confirmed" : "outstanding", live,
+      kind: "aborted", cleanup: outcome.kind === "cleaned" ? "confirmed" : "outstanding", live, epoch, trimmedPrefixBytes,
       ...(outcome.kind === "cleanup-outstanding" && outcome.defect ? { defect: outcome.defect } : {}),
     };
 
@@ -86,7 +88,7 @@ async function resolveCutoverReady(
     if (observed.bytes !== ready.source.finalBytes || observed.revision !== ready.source.revision) {
       return { kind: "cutover-uncertain", detail: "the ledger is the recorded source but it changed after the cutover was recorded" };
     }
-    return cleanupOf(abortAndClean(catalog, binding, operation.opId, "cutover never happened; the ledger is the recorded source", cleanup, observed), observed.identity);
+    return cleanupOf(abortAndClean(catalog, binding, operation.opId, "cutover never happened; the ledger is the recorded source", cleanup, observed), observed.identity, catalog.liveState());
   }
   if (!sameLiveIdentity(observed.identity, ready.successor.identity) || observed.bytes !== ready.successor.bytes) {
     return { kind: "cutover-uncertain", detail: "the ledger path names neither the recorded source nor the recorded successor" };
@@ -128,20 +130,23 @@ export async function resolvePendingTrim(binding: BoundArchiveBinding, lease: Le
   const cleanup: CleanupContext = { lease };
   try {
     const last = catalog.lastTrim();
-    if (!last) return { kind: "nothing-pending", epoch: catalog.liveState().epoch, live: null };
+    if (!last) return { kind: "nothing-pending", epoch: catalog.liveState().epoch, live: null, trimmedPrefixBytes: 0 };
     if (last.phase === "PUBLISHED") {
-      const { epoch, identity } = catalog.liveState();
-      return identity && livePathNames(binding, identity) ? { kind: "nothing-pending", epoch, live: identity } : notTheLedger();
+      const { epoch, identity, trimmedPrefixBytes } = catalog.liveState();
+      return identity && livePathNames(binding, identity) ? { kind: "nothing-pending", epoch, live: identity, trimmedPrefixBytes } : notTheLedger();
     }
     if (last.phase === "CUTOVER_READY") return await resolveCutoverReady(catalog, binding, last, cleanup);
     // Before the cutover the ledger may have grown (appends were allowed) but must still be the planned file.
     const source = last.plan.source;
     if (!livePathNames(binding, source)) return notTheLedger();
     if (last.phase === "ABORTED") {
-      if (last.cleanupConfirmed) return { kind: "nothing-pending", epoch: catalog.liveState().epoch, live: source };
-      return cleanupOf(cleanAborted(catalog, binding, last.opId, cleanup), source);
+      if (last.cleanupConfirmed) {
+        const { epoch, trimmedPrefixBytes } = catalog.liveState();
+        return { kind: "nothing-pending", epoch, live: source, trimmedPrefixBytes };
+      }
+      return cleanupOf(cleanAborted(catalog, binding, last.opId, cleanup), source, catalog.liveState());
     }
-    return cleanupOf(abortAndClean(catalog, binding, last.opId, `a restart found the operation in ${last.phase}`, cleanup), source);
+    return cleanupOf(abortAndClean(catalog, binding, last.opId, `a restart found the operation in ${last.phase}`, cleanup), source, catalog.liveState());
   } catch (error) {
     if (error instanceof ArchiveTrimError) return { kind: "refused", refusal: error.kind };
     throw error;

@@ -328,10 +328,11 @@ export function runLedgerTrimResolution(input: { home: string }, test?: LedgerTr
     const live = provedLive(outcome);
     const fence = keptFence() ?? heldLedgerAppends().fence;
     let result: LedgerResolutionOutcome = outcome;
-    // `nothing-pending` with a positive epoch covers an acknowledgement lost after the catalog commit: the resolution
-    // has already verified the published identity.
+    // `nothing-pending` with a positive epoch covers an acknowledgement lost after the catalog commit, and an `aborted`
+    // one a restart that rolled back a later trim: both carry the cut the committed epoch proved.
     const publication = outcome.kind === "finished" ? outcome.publication
-      : outcome.kind === "nothing-pending" && outcome.live && outcome.epoch > 0 ? { epoch: outcome.epoch, live: outcome.live } : undefined;
+      : (outcome.kind === "nothing-pending" || outcome.kind === "aborted") && outcome.live && outcome.epoch > 0
+        ? { epoch: outcome.epoch, live: outcome.live, trimmedPrefixBytes: outcome.trimmedPrefixBytes } : undefined;
     const change: LedgerCutover | undefined = publication ? { home: session.home, configuredHome: input.home, publication } : undefined;
     if (fence && live) {
       if (await reopenAndResume(fence, usageLogPath(session.home), live, change)) heldFence = null;

@@ -198,12 +198,12 @@ export class HeldLedgerJournal {
 
   /**
    * Apply at most one slice of the batch awaiting application, sealing the intake as a new batch
-   * when none is. `onLanded` runs after each row's LF with the row's index in its batch and returns
-   * false to stop. Any throw leaves both files in place and the next call starts from the ledger's
+   * when none is. `onLanded` runs after each row's LF with the row's index in its batch and the byte
+   * offset in the ledger just past it (the anchored EOF plus the row's end), and returns false to stop. Any throw leaves both files in place and the next call starts from the ledger's
    * bytes; a throw from a row's own write carries that row's index as `rowIndex`, every other
    * (rename, anchor, identity, unlink) does not.
    */
-  drainSlice(handle: LedgerHandle, budget: { rows: number; bytes: number }, onLanded?: (index: number) => boolean): JournalSliceResult {
+  drainSlice(handle: LedgerHandle, budget: { rows: number; bytes: number }, onLanded?: (index: number, endOffset: number) => boolean): JournalSliceResult {
     try {
       verifyHome(this.home);
       let batch = this.batch;
@@ -213,6 +213,8 @@ export class HeldLedgerJournal {
       }
       this.checkBatchName(batch);
       this.prepare(handle, batch);
+      const origin = batch.anchor?.eof;
+      if (origin === undefined) throw ledgerError("EJOURNAL_ANCHOR");
       let rows = 0;
       let bytes = 0;
       while (batch.next < batch.ends.length) {
@@ -231,7 +233,7 @@ export class HeldLedgerJournal {
         batch.next = index + 1;
         this.batchLanded = batch.next;
         checkpoint?.("row-written");
-        if (onLanded && !onLanded(index)) return "partial";
+        if (onLanded && !onLanded(index, origin + end)) return "partial";
       }
       this.checkBatchName(batch);
       unlinkSync(this.applyingPath);

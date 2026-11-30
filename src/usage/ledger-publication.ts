@@ -12,7 +12,8 @@
 import { resolve } from "node:path";
 import type { PublishedCutover } from "./archive-catalog-trim";
 
-export type LedgerPublication = Readonly<Pick<PublishedCutover, "epoch" | "live">>;
+/** `trimmedPrefixBytes` is absent only from legacy and test callers; a missing value reads as no cut. */
+export type LedgerPublication = Readonly<Pick<PublishedCutover, "epoch" | "live"> & Partial<Pick<PublishedCutover, "trimmedPrefixBytes">>>;
 
 export interface LedgerCutover {
   /** The canonical home the trim ran on. */
@@ -55,5 +56,11 @@ export function publishLedgerCutover(change: LedgerCutover): void {
   registerLedgerHomeSpelling(change.configuredHome, home);
   const current = installed.get(home);
   if (current && current.epoch >= change.publication.epoch) return;
-  installed.set(home, Object.freeze({ epoch: change.publication.epoch, live: change.publication.live }));
+  installed.set(home, Object.freeze({ epoch: change.publication.epoch, live: change.publication.live, trimmedPrefixBytes: change.publication.trimmedPrefixBytes }));
+}
+
+/** Test seam: forget every installed token and spelling, as a process that has not yet resolved its home. */
+export function resetLedgerPublicationsForTests(): void {
+  installed.clear();
+  spellings.clear();
 }
