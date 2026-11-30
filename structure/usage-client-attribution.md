@@ -141,7 +141,11 @@ as this projection). No refresh forces a checkpoint. SQLite checkpoints automati
 frames, and the 4 MiB `journal_size_limit` is the size the WAL file is truncated back to when a
 checkpoint lets the log restart, not a cap: a reader holding a read transaction keeps the log from
 restarting, so the WAL grows past the limit until that reader releases, while new readers see every
-commit throughout. The one explicit checkpoint is a `PASSIVE` one at the end of a reclaim run that
+commit throughout. A writer connection runs `synchronous = NORMAL`, so a commit does not sync the
+WAL on the serving thread; the index is a projection of the append-only ledger and stores the ledger
+offset it covers in the same database, so a power loss drops the last commits together and the next
+refresh replays them. What still syncs under NORMAL is a checkpoint, which runs inside the commit
+that crosses the 1000-frame threshold, and the last close. The one explicit checkpoint is a `PASSIVE` one at the end of a reclaim run that
 returned pages with `incremental_vacuum`, so the main file shrinks on disk. Creation registers the
 sidecar names up front; an existing projection whose names were never recorded (a 0-byte file left
 by a crash before the first open) registers them on the first open after they exist. SQLite's
@@ -194,7 +198,9 @@ that observes a destructive change (`src/usage/revision-observation.ts`) increme
 `source_invalidations` in the index of that ledger's own home; a full ingest records the count it
 started under as the generation's `validated_invalidations` inside its publish transaction, which
 is refused, and the staging retired for a retry, if the count moved or the live file changed
-identity. A generation is valid while the two counts are equal: any process adopts it, and only an
+identity. Two writes switch the connection to `synchronous = FULL` outside any transaction and
+restore NORMAL on every path: the `source_invalidations` increment and a full ingest's publish, so
+that after a reboot a ledger that shrank and regrew cannot look valid to another process. A generation is valid while the two counts are equal: any process adopts it, and only an
 invalid one is replaced. An invalid generation is never extended or served: the active refresh
 ingests in full, the active reader and every candidate or projected-row page re-check the counts in
 their own read transaction (a page of an invalidated generation throws rather than return partial

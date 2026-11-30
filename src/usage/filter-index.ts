@@ -452,6 +452,10 @@ function openIndexForWrite(dir: string, path: string, busyTimeoutMs = SQLITE_BUS
       hardenSecretPath(path, { required: false });
     }
     db.exec("PRAGMA journal_mode = WAL");
+    // The index is a projection of the append-only ledger and records the offset it covers in the same
+    // database, so a power loss that drops the last commits drops them together and the ingest replays
+    // them. FULL would sync the WAL on every commit, on the serving thread.
+    db.exec("PRAGMA synchronous = NORMAL");
     registerKeptSidecars(dir, path);
     ensureSchema(db, classification);
     return db;
@@ -862,6 +866,19 @@ interface PublishFence {
 }
 
 /**
+ * Run `write` with the WAL synced at commit. The level cannot change inside a transaction, so the
+ * caller wraps the whole transaction or autocommit statement, and NORMAL returns on every path.
+ */
+function withDurableCommit<T>(db: Database, write: () => T): T {
+  db.exec("PRAGMA synchronous = FULL");
+  try {
+    return write();
+  } finally {
+    db.exec("PRAGMA synchronous = NORMAL");
+  }
+}
+
+/**
  * Publish one consistent meta snapshot, fenced on the watermark the writer started from.
  *
  * The fence covers the generation and its cursor: a stale append that started at an older offset
@@ -871,6 +888,19 @@ interface PublishFence {
  * inside the fence, and never while they may still be the rows another writer is ingesting.
  */
 function publish(
+  db: Database,
+  fence: PublishFence,
+  next: IndexMeta,
+  target: GenerationKey,
+): boolean {
+  // A replacement generation must survive a reboot before another process trusts a ledger that shrank and
+  // regrew; an append only extends rows the ledger can replay.
+  return fence.invalidations !== undefined
+    ? withDurableCommit(db, () => publishFenced(db, fence, next, target))
+    : publishFenced(db, fence, next, target);
+}
+
+function publishFenced(
   db: Database,
   fence: PublishFence,
   next: IndexMeta,
@@ -950,8 +980,9 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
   try {
     const db = openIndexForWrite(dir, path, 0);
     try {
-      db.query(`INSERT INTO ${META_TABLE} (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`)
-        .run(META_KEYS.sourceInvalidations);
+      // Durable on return: after a reboot, a ledger that shrank and regrew could otherwise look valid.
+      withDurableCommit(db, () => db.query(`INSERT INTO ${META_TABLE} (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`)
+        .run(META_KEYS.sourceInvalidations));
     } finally { db.close(); }
     if (pendingInvalidations.get(path)?.ticket === ticket) pendingInvalidations.delete(path);
   } catch (error) {

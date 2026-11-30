@@ -277,8 +277,11 @@ export function sourceIdentityMatches(dbHandle: Database, revision: UsageLogRevi
     && storedBirthtimeMs === Number(revision.birthtimeMs);
 }
 
-/** Remove the index file and its WAL side files. */
-function removeIndexFiles(path: string): void {
+/**
+ * Remove the index file and its WAL side files. With `mustRemove`, a database file that survives the
+ * retries throws the busy error: the caller would otherwise initialize over the old populated file.
+ */
+function removeIndexFiles(path: string, options: { mustRemove: boolean }): void {
   // Windows: a partially-opened handle from a failed `new Database` can hold
   // the file briefly after the throw. Retry the unlink before recreating.
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -288,8 +291,12 @@ function removeIndexFiles(path: string): void {
       }
       if (existsSync(path)) unlinkSync(path);
       return;
-    } catch {
-      if (attempt === 4) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if (attempt === 4) {
+        if (!options.mustRemove) return;
+        throw new RequestHistoryIndexBusyError(`request-history index file could not be removed: ${error instanceof Error ? error.message : String(error)}`);
+      }
       Bun.sleepSync(50);
     }
   }
@@ -301,9 +308,10 @@ function destroyAndRecreate(path: string, reason: string): Database {
     try { db.close(); } catch { /* already closed */ }
     db = null;
   }
-  removeIndexFiles(path);
+  removeIndexFiles(path, { mustRemove: true });
   const fresh = new Database(path, { create: true });
   fresh.exec("PRAGMA journal_mode = WAL");
+  fresh.exec("PRAGMA synchronous = NORMAL");
   fresh.exec("PRAGMA busy_timeout = 5000");
   resetAndCreateSchema(fresh);
   setMeta(fresh, HISTORY_META_KEYS.lastError, reason);
@@ -318,12 +326,15 @@ function openIndexDb(): Database {
   const path = indexDbPath();
   if (db) return db;
   const legacyPath = legacyHistoryIndexPath(getConfigDir());
-  removeIndexFiles(legacyPath);
+  removeIndexFiles(legacyPath, { mustRemove: false });
   removeAbandonedBuilds(legacyPath);
   let handle: Database | undefined;
   try {
     handle = new Database(path, { create: true });
     handle.exec("PRAGMA journal_mode = WAL");
+    // The index is rebuilt from the ledger, so a power loss that drops its last commits costs a replay,
+    // not data; FULL would sync the WAL on every commit on the serving thread.
+    handle.exec("PRAGMA synchronous = NORMAL");
     handle.exec("PRAGMA busy_timeout = 5000");
     // An index from another schema version is discarded by the first refresh. Applying this
     // version's DDL to it first would build new indexes over the old file on the event loop.
@@ -481,7 +492,7 @@ function installBuild(buildPath: string, indexPath: string): void {
     try { db.close(); } catch { /* already closed */ }
     db = null;
   }
-  removeIndexFiles(indexPath);
+  removeIndexFiles(indexPath, { mustRemove: false });
   renameSync(buildPath, indexPath);
   corruptHandle = null;
   validatedBuildPath = indexPath;
