@@ -344,7 +344,7 @@ function rebuildOrPending(options: UsageAggregateOptions): Promise<UsageAggregat
     // Built first, then offered: an optional call skips evaluating its arguments when absent.
     const built = await rebuildAggregate({ ...options, cold: "await" });
     if (ledgerPublication() === publication) options.onBuilt?.(built);
-  });
+  }, ledgerPublication);
 }
 
 async function refreshAggregate(options: UsageAggregateOptions): Promise<UsageAggregateResult> {
@@ -521,7 +521,7 @@ function startFilteredBuild(key: string, build: () => Promise<unknown>): "starte
   if (reservation === "full") return "full";
   let state: "started" | "running" | "busy";
   try {
-    state = startUsageColdRebuild(`filtered:${key}`, build);
+    state = startUsageColdRebuild(`filtered:${key}`, build, ledgerPublication);
   } catch (error) {
     if (reservation === "created") deliverySlots.delete(key);
     throw error;
@@ -788,7 +788,7 @@ function admitFilteredBuild(
   onBuilt?: UsageAggregateOptions["onBuilt"],
 ): never {
   // A remembered failure of this key's last build is reported as that failure, as before.
-  const failure = usageColdRebuildFailure(`filtered:${key}`);
+  const failure = usageColdRebuildFailure(`filtered:${key}`, ledgerPublication());
   if (failure !== undefined) throw failure;
   // Every slot holding an undelivered answer is busy, without starting a scan whose result has no room.
   const state = startFilteredBuild(key, () => buildFilteredInBackground(key, filter, window, onBuilt));
