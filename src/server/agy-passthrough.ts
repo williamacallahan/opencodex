@@ -22,7 +22,7 @@ import { logUnlabelledGenerateShape, type JsonScanners } from "./agy-unlabelled-
 import { observeAgyUsage } from "./agy-passthrough-usage";
 import { withBodyHarnessSession, withHubWorkloadOperation } from "./request-attribution";
 import { readBoundedRequestBytes } from "./index/bounded-request";
-import { isDraining, tryAdmitTurn } from "./lifecycle";
+import { inferenceRefused, isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
 import { beginInferenceAttempt } from "./inference/attempt";
@@ -66,6 +66,17 @@ import { captureConfigGeneration } from "../lib/state-store-sweeper";
 import type { OcxConfig, OcxProviderConfig } from "../types";
 
 const MAX_AGY_REQUEST_BYTES = 32 * 1024 * 1024;
+/**
+ * How long an admitted `/agy` request may spend uploading its body. A turn is taken before the
+ * read so a hub drain waits for an upload already in flight; this deadline bounds that wait well
+ * inside the hub's 240 s shutdown deadline, after which the drain aborts held turns itself.
+ */
+const AGY_UPLOAD_DEADLINE_MS = 120_000;
+let agyUploadDeadlineMs = AGY_UPLOAD_DEADLINE_MS;
+/** Test-only: shrink the upload deadline so a stalled-upload case does not wait two minutes. */
+export function setAgyUploadDeadlineMsForTests(value: number | undefined): void {
+  agyUploadDeadlineMs = value ?? AGY_UPLOAD_DEADLINE_MS;
+}
 /** Bound on a relayed answer copied for reading; a larger one is not read (agy still gets it whole). */
 const MAX_OBSERVED_ANSWER_BYTES = 4 * 1024 * 1024;
 const MAX_AGY_503_SENDS = 2;
@@ -119,8 +130,8 @@ export interface AgyPassthroughContext {
 
 const GOOGLE_STATUS: Record<number, string> = {
   400: "FAILED_PRECONDITION", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND",
-  405: "METHOD_NOT_ALLOWED", 413: "INVALID_ARGUMENT", 415: "INVALID_ARGUMENT", 429: "RESOURCE_EXHAUSTED",
-  499: "CANCELLED", 503: "UNAVAILABLE",
+  405: "METHOD_NOT_ALLOWED", 408: "DEADLINE_EXCEEDED", 413: "INVALID_ARGUMENT", 415: "INVALID_ARGUMENT",
+  429: "RESOURCE_EXHAUSTED", 499: "CANCELLED", 503: "UNAVAILABLE",
 };
 
 /** A refusal in Google's own error shape, so agy shows the message; it never reaches Google. */
@@ -128,6 +139,15 @@ function refuse(status: number, message: string, headers: Record<string, string>
   return new Response(JSON.stringify({ error: { code: status, message: `opencodex: ${message}`, status: GOOGLE_STATUS[status] } }), {
     status, headers: { "content-type": "application/json; charset=UTF-8", ...headers },
   });
+}
+
+/**
+ * One line per refusal this lane decides before sending Google anything, so an episode can be
+ * attributed from the record instead of from a response body's byte count. It carries no request
+ * path (an `/agy/` path holds the hub key), no body, and no account.
+ */
+function logLocalRefusal(requestId: string, status: number, reason: string, arrivedAt: number): void {
+  console.warn(`[agy-passthrough] local refusal ${JSON.stringify({ request: requestId, status, reason, elapsedMs: Date.now() - arrivedAt })}`);
 }
 
 function choiceRefusal(choice: Exclude<AgyAccountChoice, { kind: "account" }>): Response {
@@ -688,41 +708,82 @@ function callerKey(admission: DataPlaneAdmission, authorization: string): string
 
 export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughContext): Promise<Response> {
   const { config } = ctx;
+  const requestId = nextRequestLogId();
+  const arrivedAt = Date.now();
+  const refuseLocal = (status: number, message: string, reason: string, headers: Record<string, string> = {}): Response => {
+    logLocalRefusal(requestId, status, reason, arrivedAt);
+    return refuse(status, message, headers);
+  };
   const url = new URL(req.url);
   const parts = splitAgyPath(url.pathname);
-  if (!parts || !CLOUD_CODE_METHOD.test(parts.method)) return refuse(404, "unknown Antigravity pass-through path");
-  if (ctx.draining) return refuse(503, "hub is restarting");
+  if (!parts || !CLOUD_CODE_METHOD.test(parts.method)) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
+  if (ctx.draining) return refuseLocal(503, "hub is restarting", "draining");
   const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(parts.key, config, "dedicated"));
-  if (!admission) return refuse(401, "opencodex API key required in CLOUD_CODE_URL (/agy/<key>)");
+  if (!admission) return refuseLocal(401, "opencodex API key required in CLOUD_CODE_URL (/agy/<key>)", "key-required");
   const keyEntry = admission.kind === "configured" ? config.apiKeys?.find(entry => entry.id === admission.keyId) : undefined;
   if (keyEntry?.allowedProviders?.length && !keyEntry.allowedProviders.includes(ANTIGRAVITY_OAUTH_STORE_KEY)) {
-    return refuse(403, "this opencodex key may not use the Antigravity pool");
+    return refuseLocal(403, "this opencodex key may not use the Antigravity pool", "key-providers");
   }
   const authorization = req.headers.get("authorization") ?? "";
   if (!AGY_USER_AGENT.test(req.headers.get("user-agent") ?? "") || !/^Bearer \S+$/.test(authorization)
     || req.headers.has("origin") || [...req.headers.keys()].some(name => name.startsWith("sec-fetch-"))) {
-    return refuse(403, "the Antigravity pool serves only the agy harness");
+    return refuseLocal(403, "the Antigravity pool serves only the agy harness", "harness-user-agent");
   }
-  if (!nativeHarnessOnly()) return refuse(503, "the agy pass-through requires nativeHarnessOnly on this hub");
-  if (req.method !== "POST") return refuse(405, "Cloud Code calls are POST");
+  if (!nativeHarnessOnly()) return refuseLocal(503, "the agy pass-through requires nativeHarnessOnly on this hub", "harness-switch");
+  if (req.method !== "POST") return refuseLocal(405, "Cloud Code calls are POST", "method");
 
   disableResponsesRequestTimeout(req, ctx.server);
-  const bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES);
-  if (bytes === null) return refuse(413, "request body exceeds the pass-through limit");
+  // The turn is taken before the body read, so a request that is already uploading when a hub drain
+  // starts is an active turn the drain waits for, instead of a 503 refused at the end of its upload.
+  // The upload deadline bounds that occupancy inside the shutdown deadline, and every exit before the
+  // upstream stream starts releases the turn; `settle` releases it once an admitted stream ends.
+  const lease = tryAdmitTurn(undefined, req.signal);
+  if (!lease) {
+    const reason = isDraining() ? "draining" : inferenceRefused() ? "ledger-not-ready" : "turn-capacity";
+    return refuseLocal(503, "hub is at its active-turn limit or restarting", reason);
+  }
+  const abandonLocal = (response: Response, reason: string): Response => {
+    lease.release();
+    logLocalRefusal(requestId, response.status, reason, arrivedAt);
+    return response;
+  };
+  const abandon = (status: number, message: string, reason: string, headers: Record<string, string> = {}): Response =>
+    abandonLocal(refuse(status, message, headers), reason);
+  const uploadAbort = new AbortController();
+  let uploadExpired = false;
+  const abortUploadOnClientAbort = () => uploadAbort.abort(req.signal.reason);
+  if (req.signal.aborted) abortUploadOnClientAbort();
+  else req.signal.addEventListener("abort", abortUploadOnClientAbort, { once: true });
+  const uploadDeadline = setTimeout(() => {
+    uploadExpired = true;
+    uploadAbort.abort(new Error("agy upload deadline"));
+  }, agyUploadDeadlineMs);
+  let bytes: Uint8Array<ArrayBuffer> | null;
+  try {
+    bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES, uploadAbort.signal);
+  } finally {
+    clearTimeout(uploadDeadline);
+    req.signal.removeEventListener("abort", abortUploadOnClientAbort);
+  }
+  if (bytes === null) {
+    if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+    if (uploadExpired) return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
+    return abandon(413, "request body exceeds the pass-through limit", "body-too-large");
+  }
   const caller = callerKey(admission, authorization);
   const body = await agyBodyView(bytes, req.headers.get("content-encoding"), parts.method);
-  if (body === null) return refuse(415, "unsupported request content-encoding");
+  if (body === null) return abandon(415, "unsupported request content-encoding", "content-encoding");
   const project = body.project;
   // A recheck run reads quota only: a turn on a held account would spend what the check exists to protect.
   if (parts.recheckRun !== undefined && !RECHECK_METHOD.test(parts.method)) {
-    return refuse(403, "a recheck run sends only agy's start-up and quota calls");
+    return abandon(403, "a recheck run sends only agy's start-up and quota calls", "recheck-method");
   }
-  if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return refuse(400, "a generation call must name its Cloud Code project");
+  if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
 
   const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
     project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist",
   });
-  if (choice.kind !== "account") return choiceRefusal(choice);
+  if (choice.kind !== "account") return abandonLocal(choiceRefusal(choice), choice.kind);
   // Captured with the account choice: a roster change or another sign-in in the slot fences the quota write.
   const quotaWriterGeneration = captureConfigGeneration();
   const quotaLogin = agyLogin(choice.accountId);
@@ -730,11 +791,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   try {
     snapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, choice.accountId, { requireUsableAccount: true });
   } catch {
-    return refuse(503, "could not refresh the chosen pooled Antigravity account; retry");
+    return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
   }
-  // An active turn, so a hub drain waits for this stream before the process swaps.
-  const lease = tryAdmitTurn(undefined, req.signal);
-  if (!lease) return refuse(503, "hub is at its active-turn limit or restarting");
 
   const headers = messagesEndToEndHeaders(req.headers, true);
   for (const name of [...headers.keys()]) {
@@ -743,7 +801,6 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   headers.set("authorization", `Bearer ${snapshot.accessToken}`);
 
   const start = Date.now();
-  const requestId = nextRequestLogId(start);
   const logCtx: RequestLogContext = {
     model: parts.method.slice("/v1internal:".length),
     provider: ANTIGRAVITY_OAUTH_STORE_KEY,

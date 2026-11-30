@@ -10,7 +10,13 @@ prefix on the public listener only, through one dynamic-import line in
 - **Admission.** The path segment after `/agy/` is the data-plane key, resolved by
   `resolveDataPlaneAdmissionSecret`; the CLI cannot add a header. A key whose `allowedProviders` omits
   `google-antigravity` is refused. The inbound `User-Agent` must start with `antigravity/`. Only
-  `POST /v1internal:<method>` paths exist; anything else is a local 404.
+  `POST /v1internal:<method>` paths exist; anything else is a local 404. The active-turn lease is taken
+  after those checks and before the request body is read, so a request already uploading when a hub drain
+  starts is a turn the drain waits for instead of a 503 refused at the end of its upload. An upload that
+  has not finished within 120 seconds is refused with 408 and its turn is released, well inside the hub's
+  240-second shutdown deadline. Every refusal the lane decides before sending logs one
+  `[agy-passthrough] local refusal` line carrying the request id, status, a reason slug and elapsed
+  milliseconds; it never carries the path (which holds the hub key), the body or the account.
 - **What changes.** The bearer becomes a pooled account's access token. The `/agy/<key>` prefix,
   hop-by-hop fields, Host, cookies, `x-opencodex-*` and the ingress forwarding headers
   (`messagesEndToEndHeaders(…, true)`) are removed. Everything else agy sent, its own `User-Agent`
@@ -214,7 +220,9 @@ send failures return HTTP 503 while client-cancelled ones return HTTP 499. Coole
 owners rotate onto another healthy owner of the same project in `src/server/agy-passthrough-accounts.ts`.
 The response streams back through a wrapper that writes the request
 log and releases the active-turn lease when the body ends or the client cancels, so a hub drain waits
-for open streams. A 401 from Google forces a token refresh for the next request.
+for open streams; the lease it releases is the one taken at admission, and every refusal between
+admission and the send releases that same turn itself. A 401 from Google forces a token refresh for the
+next request.
 
 Coverage: `tests/server/agy-passthrough.test.ts` drives the real public listener against a loopback
 Cloud Code capture with synthetic accounts: byte, path, query and header preservation; caller

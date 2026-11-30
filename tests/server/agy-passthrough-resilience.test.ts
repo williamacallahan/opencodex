@@ -11,7 +11,13 @@ import { clearGenericFailoverHealth, rotateGenericOAuthAccountOn429 } from "../.
 import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
-import { extractTopLevelJsonStringField, handleAgyPassthrough } from "../../src/server/agy-passthrough";
+import { extractTopLevelJsonStringField, handleAgyPassthrough, setAgyUploadDeadlineMsForTests } from "../../src/server/agy-passthrough";
+import {
+  beginShutdownDrain,
+  getActiveTurnCount,
+  isDraining,
+  resetLifecycleDrainStateForTests,
+} from "../../src/server/lifecycle";
 import { chooseAgyAccount, resetAgyAccountState } from "../../src/server/agy-passthrough-accounts";
 import {
   AgyUpstreamSendError,
@@ -42,6 +48,12 @@ function parseUpstreamFailureWarn(call: unknown[]): UpstreamFailureLogFields | u
   const marker = "[agy-passthrough] upstream failure ";
   if (!line.startsWith(marker)) return undefined;
   return JSON.parse(line.slice(marker.length)) as UpstreamFailureLogFields;
+}
+
+/** Poll the process-wide turn counter until it reads `count`, so a drain starts while an upload is open. */
+async function waitForActiveTurns(count: number, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (getActiveTurnCount() !== count && Date.now() < deadline) await Bun.sleep(5);
 }
 import { readBoundedRequestBytes } from "../../src/server/index/bounded-request";
 import { clearAccountQuotaCache } from "../../src/providers/quota";
@@ -84,6 +96,8 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
   });
 
   afterEach(() => {
+    resetLifecycleDrainStateForTests();
+    setAgyUploadDeadlineMsForTests(undefined);
     setAgyIdleSocketTimeoutMsForTests(undefined);
     bindNativeHarnessConfig(null);
     clearGenericFailoverHealth();
@@ -728,6 +742,148 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     } finally {
       warnSpy.mockRestore();
       clearRequestLogsForTests();
+      await upstream.stop(true);
+    }
+  });
+
+  test("an /agy upload admitted before a drain finishes on the old hub instead of being refused", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}` },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+
+    let push: ((chunk: Uint8Array) => void) | undefined;
+    let finish: (() => void) | undefined;
+    const pendingBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        push = chunk => controller.enqueue(chunk);
+        finish = () => controller.close();
+      },
+    });
+    const req = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      method: "POST",
+      headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+      body: pendingBody,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+    let settled = false;
+    const pending = handleAgyPassthrough(req, { config, draining: false }).finally(() => { settled = true; });
+    try {
+      // The turn is taken before the body read, so it is active while this upload is still open.
+      push!(new TextEncoder().encode('{"project":"proj-shared",'));
+      await waitForActiveTurns(1);
+      expect(getActiveTurnCount()).toBe(1);
+      beginShutdownDrain();
+      expect(isDraining()).toBe(true);
+      push!(new TextEncoder().encode('"request":{}}'));
+      finish!();
+      const res = await pending;
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe('{"candidates":[]}');
+      expect(getActiveTurnCount()).toBe(0);
+    } finally {
+      if (!settled) {
+        finish?.();
+        await pending.catch(() => undefined);
+      }
+      await upstream.stop(true);
+    }
+  });
+
+  test("an /agy request that arrives during a drain is refused before its body is read", async () => {
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: { "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: "http://127.0.0.1:1" } },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    beginShutdownDrain();
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const req = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        body: '{"project":"proj-shared"}',
+      });
+      const res = await handleAgyPassthrough(req, { config, draining: false });
+      expect(res.status).toBe(503);
+      expect(getActiveTurnCount()).toBe(0);
+
+      const marker = "[agy-passthrough] local refusal ";
+      const line = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.startsWith(marker));
+      expect(line).toBeDefined();
+      const detail = JSON.parse(line!.slice(marker.length)) as { request?: unknown; status?: unknown; reason?: unknown; elapsedMs?: unknown };
+      expect(detail.status).toBe(503);
+      expect(detail.reason).toBe("draining");
+      expect(String(detail.request).startsWith("ocx-")).toBe(true);
+      expect(typeof detail.elapsedMs).toBe("number");
+      expect(line).not.toContain(hubKey);
+      expect(line).not.toContain("synthetic-client-secret");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("a stalled /agy upload hits the upload deadline, returns 408, and releases its turn", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}` },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    setAgyUploadDeadlineMsForTests(40);
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // This stream never sends a byte and never closes: only the deadline ends the read.
+      const stalled = new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => {}) });
+      const req = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        body: stalled,
+        duplex: "half",
+      } as RequestInit & { duplex: "half" });
+      const res = await handleAgyPassthrough(req, { config, draining: false });
+      expect(res.status).toBe(408);
+      expect(getActiveTurnCount()).toBe(0);
+      const line = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.includes("[agy-passthrough] local refusal "));
+      expect(line).toContain('"reason":"upload-timeout"');
+
+      // The turn capacity is reusable right after the deadline refusal.
+      const ok = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        body: '{"project":"proj-shared"}',
+      });
+      const okRes = await handleAgyPassthrough(ok, { config, draining: false });
+      expect(okRes.status).toBe(200);
+      expect(await okRes.text()).toBe('{"candidates":[]}');
+    } finally {
+      warnSpy.mockRestore();
       await upstream.stop(true);
     }
   });
