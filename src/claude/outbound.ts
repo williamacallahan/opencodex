@@ -222,15 +222,73 @@ export function sseFrame(name: string, data: Rec): string {
   return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-function appendedUtf8Bytes(previous: string, previousBytes: number, fragment: string): number {
-  let nextBytes = previousBytes + Buffer.byteLength(fragment);
-  const previousLast = previous.charCodeAt(previous.length - 1);
-  const fragmentFirst = fragment.charCodeAt(0);
-  if (previousLast >= 0xd800 && previousLast <= 0xdbff
-    && fragmentFirst >= 0xdc00 && fragmentFirst <= 0xdfff) {
-    nextBytes -= 2;
+const live = { kind: "live_transient" } as const;
+const collector = { kind: "retained_collectors" } as const;
+const pairSavings = Buffer.byteLength("\ud800") + Buffer.byteLength("\udc00") - Buffer.byteLength("𐀀");
+function boundarySavings(last: number | undefined, fragment: string): number {
+  const first = fragment.charCodeAt(0);
+  return last !== undefined && last >= 0xd800 && last <= 0xdbff && first >= 0xdc00 && first <= 0xdfff ? pairSavings : 0;
+}
+
+// Decoded UTF-8 never splits a scalar. Count the span before admitting its slice.
+function spanBytes(text: string, start: number, end: number): number {
+  let bytes = 0;
+  for (let i = start; i < end; i++) {
+    const cp = text.codePointAt(i)!;
+    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp <= 0xffff ? 3 : 4;
+    if (cp > 0xffff) i++;
   }
-  return nextBytes;
+  return bytes;
+}
+
+// The Responses converter owns raw frames during dispatch; the Messages fold transfers
+// its buffer charge to the residual before dispatch. Neither dispatches an EOF tail.
+function frameBuffer(budget: TranslatorBudget, wire: "responses" | "messages", dispatch: (frame: string) => void) {
+  let carry = "", bytes = 0, endsInLf = false, heldCr = false;
+  return {
+    push(fragment: string, eof = false) {
+      const oldCr = Number(heldCr);
+      if (wire === "messages") {
+        if (heldCr) fragment = "\r" + fragment;
+        heldCr = !eof && fragment.endsWith("\r");
+        if (heldCr) fragment = fragment.slice(0, -1);
+        fragment = fragment.replace(/\r\n?/g, "\n");
+      }
+      const nextBytes = bytes - oldCr + Buffer.byteLength(fragment) + Number(heldCr);
+      const next = budget.reserveTransient(nextBytes, live);
+      let base = carry.length;
+      try { carry += fragment; next.commitRetained(); } finally { next.release(); }
+      budget.releaseRetained(bytes, live);
+      bytes = nextBytes;
+      if (!fragment) return;
+      // Search the fragment, not the rope: even indexing its last character can flatten it.
+      let split = endsInLf && fragment.startsWith("\n");
+      let sep = split ? -1 : fragment.indexOf("\n\n");
+      let start = 0;
+      while (split || sep !== -1) {
+        const end = base + sep;
+        const size = spanBytes(carry, start, end);
+        const raw = wire === "responses" ? budget.reserveTransient(size, live) : undefined;
+        try {
+          const residual = budget.reserveTransient(bytes - size - 2, live);
+          let frame: string;
+          try { frame = carry.slice(start, end); residual.commitRetained(); } finally { residual.release(); }
+          carry = fragment;
+          base = 0;
+          start = sep + 2;
+          budget.releaseRetained(bytes, live);
+          bytes -= size + 2;
+          dispatch(frame);
+        } finally { raw?.release(); }
+        split = false;
+        sep = fragment.indexOf("\n\n", sep + 2);
+      }
+      if (start) carry = carry.slice(start);
+      endsInLf = carry.length > 0 && fragment.endsWith("\n");
+    },
+    finish() { if (heldCr) this.push("", true); },
+    clear() { budget.releaseRetained(bytes, live); bytes = 0; carry = ""; },
+  };
 }
 
 /**
@@ -414,6 +472,7 @@ interface OpenBlock {
   reasoningPartKey?: string;
   /** Fixed-size item identity; missing IDs only match other missing IDs. */
   reasoningItemKey?: string;
+  lastBufferedUnit?: number;
   thinkingBuf?: string;
   thinkingBufBytes?: number;
   reasoningSig?: string;
@@ -446,10 +505,9 @@ export function responsesSseToAnthropicSse(
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
   const pingIntervalMs = opts?.pingIntervalMs ?? 20_000;
-  const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let buffer = "";
-  let bufferBytes = 0;
+  const decoder = new TextDecoder();
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
   let started = false;
   let terminated = false;
   // Starting termination can still throw while closing a block or emitting its
@@ -462,18 +520,6 @@ export function responsesSseToAnthropicSse(
   let webSearchRequests = 0;
   let earlyAnthropicUsage: Rec | undefined;
   let pingTimer: ReturnType<typeof setInterval> | undefined;
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  const utf8SliceBytes = (value: string, start: number, end: number): number => {
-    let bytes = 0;
-    for (let index = start; index < end; index++) {
-      const codePoint = value.codePointAt(index)!;
-      if (codePoint <= 0x7f) bytes += 1;
-      else if (codePoint <= 0x7ff) bytes += 2;
-      else if (codePoint <= 0xffff) bytes += 3;
-      else { bytes += 4; index += 1; }
-    }
-    return bytes;
-  };
   const queuedLiveFrameBytes: number[] = [];
   const releaseDeliveredFrame = () => {
     const bytes = queuedLiveFrameBytes.shift();
@@ -695,7 +741,8 @@ export function responsesSseToAnthropicSse(
             const appended = `${needsPartSeparator ? "\n\n" : ""}${data.delta}`;
             const previous = active.thinkingBuf ?? "";
             const previousBytes = active.thinkingBufBytes ?? 0;
-            const nextBytes = appendedUtf8Bytes(previous, previousBytes, appended);
+            const nextBytes = previousBytes + Buffer.byteLength(appended) - boundarySavings(active.lastBufferedUnit, appended);
+            active.lastBufferedUnit = appended.charCodeAt(appended.length - 1);
             const scope = { kind: "reasoning" } as const;
             const reservation = translatorBudget.reserveTransient(nextBytes, scope);
             try {
@@ -750,7 +797,8 @@ export function responsesSseToAnthropicSse(
             if (open.bufferWebSearchArgs) {
               const previous = open.argsBuf ?? "";
               const previousBytes = open.argsBufBytes ?? 0;
-              const nextBytes = appendedUtf8Bytes(previous, previousBytes, data.delta);
+              const nextBytes = previousBytes + Buffer.byteLength(data.delta) - boundarySavings(open.lastBufferedUnit, data.delta);
+              open.lastBufferedUnit = data.delta.charCodeAt(data.delta.length - 1);
               const scope = {
                 kind: "tool_args",
                 ...(open.callId ? { callId: open.callId } : {}),
@@ -926,119 +974,48 @@ export function responsesSseToAnthropicSse(
         }
       };
 
+      const frames = frameBuffer(translatorBudget, "responses", frame => {
+        let name = "", payload = "", bytes = 0;
+        try {
+          for (let start = 0; start < frame.length;) {
+            const lf = frame.indexOf("\n", start);
+            const end = lf === -1 ? frame.length : lf;
+            const event = sseFieldOffset(frame, start, end, "event");
+            const data = sseFieldOffset(frame, start, end, "data");
+            if (event !== -1) name = frame.slice(event, end).trim();
+            else if (data !== -1) {
+              const size = spanBytes(frame, data, end);
+              const piece = translatorBudget.reserveTransient(size, live);
+              try {
+                const fragment = frame.slice(data, end);
+                const next = translatorBudget.reserveTransient(bytes + size, live);
+                try { payload += fragment; next.commitRetained(); } finally { next.release(); }
+                translatorBudget.releaseRetained(bytes, live);
+                bytes += size;
+              } finally { piece.release(); }
+            }
+            start = end + 1;
+          }
+          let data: unknown;
+          try { data = JSON.parse(payload); } catch { return; }
+          if (isRec(data) && !terminated) {
+            name ||= typeof data.type === "string" ? data.type : "";
+            if (name) handleFrame(name, data);
+          }
+        } finally { translatorBudget.releaseRetained(bytes, live); }
+      });
       reader = upstream.getReader();
       void (async () => {
         let readingUpstream = false;
         try {
           for (;;) {
             readingUpstream = true;
-            const { done, value } = await reader.read();
+            const { value, done } = await reader.read();
             readingUpstream = false;
             if (done) break;
-            const decodedReservation = translatorBudget.reserveTransient(value.byteLength, { kind: "live_transient" });
-            let decodedCommitted = false;
-            try {
-              const fragment = decoder.decode(value, { stream: true });
-              decodedReservation.commitRetained();
-              decodedCommitted = true;
-              const nextBufferBytes = appendedUtf8Bytes(buffer, bufferBytes, fragment);
-              const appendReservation = translatorBudget.reserveTransient(nextBufferBytes, { kind: "live_transient" });
-              try {
-                buffer += fragment;
-                appendReservation.commitRetained();
-                translatorBudget.releaseRetained(bufferBytes, { kind: "live_transient" });
-                bufferBytes = nextBufferBytes;
-              } catch (error) {
-                appendReservation.release();
-                throw error;
-              }
-              let sep: number;
-              while ((sep = buffer.indexOf("\n\n")) !== -1) {
-                const rawFrameBytes = utf8SliceBytes(buffer, 0, sep);
-                const residualBytes = bufferBytes - rawFrameBytes - 2;
-                const rawReservation = translatorBudget.reserveTransient(rawFrameBytes, { kind: "live_transient" });
-                let residualReservation: ReturnType<TranslatorBudget["reserveTransient"]> | undefined;
-                try {
-                  residualReservation = translatorBudget.reserveTransient(residualBytes, { kind: "live_transient" });
-                  const rawFrame = buffer.slice(0, sep);
-                  const residual = buffer.slice(sep + 2);
-                  rawReservation.commitRetained();
-                  residualReservation.commitRetained();
-                  residualReservation = undefined;
-                  buffer = residual;
-                  translatorBudget.releaseRetained(bufferBytes, { kind: "live_transient" });
-                  bufferBytes = residualBytes;
-                  try {
-                    let eventName = "";
-                    let dataLine = "";
-                    let dataLineBytes = 0;
-                    try {
-                      let lineStart = 0;
-                      while (lineStart <= rawFrame.length) {
-                        const newline = rawFrame.indexOf("\n", lineStart);
-                        const lineEnd = newline === -1 ? rawFrame.length : newline;
-                        // The space after the colon is optional in text/event-stream (#1170);
-                        // compute the value offset the same way sseFieldValue does, without
-                        // slicing the line first — the byte accounting below is keyed to
-                        // offsets into rawFrame.
-                        const eventOffset = sseFieldOffset(rawFrame, lineStart, lineEnd, "event");
-                        const dataOffset = sseFieldOffset(rawFrame, lineStart, lineEnd, "data");
-                        if (eventOffset !== -1) {
-                          eventName = rawFrame.slice(eventOffset, lineEnd).trim();
-                        } else if (dataOffset !== -1) {
-                          const fragmentStart = dataOffset;
-                          const fragmentBytes = utf8SliceBytes(rawFrame, fragmentStart, lineEnd);
-                          const fragmentReservation = translatorBudget.reserveTransient(fragmentBytes, { kind: "live_transient" });
-                          let fragmentCommitted = false;
-                          try {
-                            const fragment = rawFrame.slice(fragmentStart, lineEnd);
-                            fragmentReservation.commitRetained();
-                            fragmentCommitted = true;
-                            const nextDataLineBytes = appendedUtf8Bytes(dataLine, dataLineBytes, fragment);
-                            const dataReservation = translatorBudget.reserveTransient(nextDataLineBytes, { kind: "live_transient" });
-                            try {
-                              dataLine += fragment;
-                              dataReservation.commitRetained();
-                              translatorBudget.releaseRetained(dataLineBytes, { kind: "live_transient" });
-                              dataLineBytes = nextDataLineBytes;
-                            } catch (error) {
-                              dataReservation.release();
-                              throw error;
-                            }
-                          } finally {
-                            if (fragmentCommitted) {
-                              translatorBudget.releaseRetained(fragmentBytes, { kind: "live_transient" });
-                            } else fragmentReservation.release();
-                          }
-                        }
-                        if (newline === -1) break;
-                        lineStart = newline + 1;
-                      }
-                      if (!dataLine) continue;
-                      let data: unknown;
-                      try { data = JSON.parse(dataLine); } catch { continue; }
-                      if (!isRec(data)) continue;
-                      // Responses-compatible gateways may omit the optional SSE event field
-                      // while retaining the event name in the JSON payload's required type.
-                      const resolvedEventName = eventName || (typeof data.type === "string" ? data.type : "");
-                      if (!resolvedEventName || terminated) continue;
-                      handleFrame(resolvedEventName, data);
-                    } finally {
-                      translatorBudget.releaseRetained(dataLineBytes, { kind: "live_transient" });
-                    }
-                  } finally {
-                    translatorBudget.releaseRetained(rawFrameBytes, { kind: "live_transient" });
-                  }
-                } catch (error) {
-                  rawReservation.release();
-                  residualReservation?.release();
-                  throw error;
-                }
-              }
-            } finally {
-              if (decodedCommitted) translatorBudget.releaseRetained(value.byteLength, { kind: "live_transient" });
-              else decodedReservation.release();
-            }
+            const decoded = translatorBudget.reserveTransient(value.byteLength, live);
+            try { frames.push(decoder.decode(value, { stream: true })); }
+            finally { decoded.release(); }
           }
           // EOF without a terminal frame is a TRUNCATION, not success (devlog 100:
           // gateways that close such streams politely hand Claude Code an empty/partial
@@ -1046,15 +1023,16 @@ export function responsesSseToAnthropicSse(
           // with a mid-stream Anthropic error event so the client can retry.
           if (!cancelled) fail(502, "upstream stream ended before a terminal frame (truncated response)", true, undefined, true);
         } catch (err) {
+          if (cancelled) return;
           if (isTranslatorBudgetExceededError(err)) {
             try { await reader.cancel(err); } catch { /* already closed */ }
             fail(413, "upstream translation buffer exceeded the safe limit", false, "translation_buffer_limit", true);
           } else fail(500, err instanceof Error ? err.message : String(err), false, undefined, false, readingUpstream ? "transport_failed" : undefined);
         } finally {
           releaseThinkingBuffer(open);
-          translatorBudget.releaseRetained(bufferBytes, { kind: "live_transient" });
-          if (pingTimer !== undefined) clearInterval(pingTimer);
+          frames.clear();
           reader.releaseLock();
+          if (pingTimer !== undefined) clearInterval(pingTimer);
           if (!cancelled) controller.close();
         }
       })();
@@ -1068,7 +1046,7 @@ export function responsesSseToAnthropicSse(
       releaseThinkingBuffer(open);
       if (open?.callId) translatorBudget.closeCall(open.callId);
       if (pingTimer !== undefined) clearInterval(pingTimer);
-      return reader?.cancel(reason);
+      return reader.cancel(reason);
     },
   });
 }
@@ -1198,32 +1176,55 @@ export async function collectAnthropicMessage(
   translatorBudget: TranslatorBudget,
   failureVerdictSink?: MessagesFailureVerdictSink,
 ): Promise<Rec> {
-  const decoder = new TextDecoder();
-  const reader = stream.getReader();
-  let buffer = "";
   const content: Rec[] = [];
   let openBlock: Rec | null = null;
-  let toolJson = "";
+  type Field = "text" | "thinking" | "toolJson";
+  type Parts = { chunks: string[]; joinedBytes: number; savings: number };
+  let fields: Partial<Record<Field, Parts>> = {};
   let stopReason: string | null = "end_turn";
   let usage: Rec = anthropicUsage(undefined);
   let error: Rec | null = null;
-  const replaceRetained = (previous: string, next: string, kind: "live_transient" | "retained_collectors") => {
-    const reservation = translatorBudget.reserveTransient(Buffer.byteLength(next), { kind });
-    reservation.commitRetained();
-    translatorBudget.releaseRetained(Buffer.byteLength(previous), { kind });
-    return next;
+  const append = (field: Field, delta: string) => {
+    let parts = fields[field];
+    if (!parts) {
+      const initial = field !== "toolJson" && openBlock?.[field];
+      const seed = typeof initial === "string" ? initial : "";
+      fields[field] = parts = { chunks: seed ? [seed] : [], joinedBytes: Buffer.byteLength(seed), savings: 0 };
+    }
+    if (!delta) return;
+    const bytes = Buffer.byteLength(delta);
+    translatorBudget.chargeRetained(bytes, collector);
+    const last = parts.chunks.at(-1);
+    const savings = boundarySavings(last?.charCodeAt(last.length - 1), delta);
+    parts.savings += savings;
+    parts.joinedBytes += bytes - savings;
+    parts.chunks.push(delta);
   };
-
+  const join = (parts: Parts): string => {
+    if (parts.chunks.length < 2) return parts.chunks[0] ?? "";
+    const overlap = translatorBudget.reserveTransient(parts.joinedBytes, collector);
+    try {
+      const joined = parts.chunks.join("");
+      parts.chunks.length = 0;
+      // Transfer ownership to the joined field. The original seed wasn't a delta charge:
+      // refund its share of the new copy along with the separately encoded delta parts.
+      overlap.commitRetained();
+      translatorBudget.releaseRetained(parts.joinedBytes + parts.savings, collector);
+      return joined;
+    } finally { overlap.release(); }
+  };
   const closeBlock = () => {
     if (!openBlock) return;
-    // server_tool_use streams its query via input_json_delta exactly like tool_use (audit F3).
+    if (fields.text) openBlock.text = join(fields.text);
+    if (fields.thinking) openBlock.thinking = join(fields.thinking);
+    const toolJson = fields.toolJson ? join(fields.toolJson) : "";
     if (openBlock.type === "tool_use" || openBlock.type === "server_tool_use") {
       try { openBlock.input = toolJson.length > 0 ? JSON.parse(toolJson) : {}; } catch { openBlock.input = {}; }
     }
     translatorBudget.chargeRetained(Buffer.byteLength(JSON.stringify(openBlock)), { kind: "retained_collectors" });
     content.push(openBlock);
     openBlock = null;
-    toolJson = "";
+    fields = {};
   };
 
   const handle = (name: string, data: Rec) => {
@@ -1236,15 +1237,13 @@ export async function collectAnthropicMessage(
         const delta = isRec(data.delta) ? data.delta : {};
         if (!openBlock) break;
         if (delta.type === "text_delta" && typeof delta.text === "string") {
-          const previous = typeof openBlock.text === "string" ? openBlock.text : "";
-          openBlock.text = replaceRetained(previous, previous + delta.text, "retained_collectors");
+          append("text", delta.text);
         } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
-          const previous = typeof openBlock.thinking === "string" ? openBlock.thinking : "";
-          openBlock.thinking = replaceRetained(previous, previous + delta.thinking, "retained_collectors");
+          append("thinking", delta.thinking);
         } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
           openBlock.signature = delta.signature;
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
-          toolJson = replaceRetained(toolJson, toolJson + delta.partial_json, "retained_collectors");
+          append("toolJson", delta.partial_json);
         }
         break;
       }
@@ -1266,53 +1265,32 @@ export async function collectAnthropicMessage(
     }
   };
 
-  const drainFrames = () => {
-    let sep: number;
-    while ((sep = buffer.indexOf("\n\n")) !== -1) {
-        const rawFrame = buffer.slice(0, sep);
-        buffer = replaceRetained(buffer, buffer.slice(sep + 2), "live_transient");
-        // Event name and data as SSE dispatches them: the last event field, untrimmed, and the
-        // data fields joined by newlines.
-        let eventName = "";
-        const dataLines: string[] = [];
-        for (const line of rawFrame.split("\n")) {
-          const eventValue = sseFieldValue(line, "event");
-          if (eventValue !== null) { eventName = eventValue; continue; }
-          const dataValue = sseFieldValue(line, "data");
-          if (dataValue !== null) dataLines.push(dataValue);
-        }
-        const dataLine = dataLines.join("\n");
-        if (eventName === "error" && failureVerdictSink) failureVerdictSink.collectedErrorEvent = true;
-        if (!dataLine) continue;
-        let data: unknown;
-        try { data = JSON.parse(dataLine); } catch { continue; }
-        if (!isRec(data)) continue;
-        // A data-only frame is named by its payload type, the same rule the stream tap applies.
-        const name = eventName || (typeof data.type === "string" ? data.type : "");
-        if (name) handle(name, data);
+  const frames = frameBuffer(translatorBudget, "messages", frame => {
+    let name = "";
+    const lines: string[] = [];
+    for (const line of frame.split("\n")) {
+      const event = sseFieldValue(line, "event");
+      if (event !== null) name = event;
+      else {
+        const data = sseFieldValue(line, "data");
+        if (data !== null) lines.push(data);
+      }
     }
-  };
-
+    if (name === "error" && failureVerdictSink) failureVerdictSink.collectedErrorEvent = true;
+    if (!lines.length) return;
+    let data: unknown;
+    try { data = JSON.parse(lines.join("\n")); } catch { return; }
+    if (isRec(data)) handle(name || (typeof data.type === "string" ? data.type : ""), data);
+  });
+  const reader = stream.getReader(), decoder = new TextDecoder();
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      // Frame on LF only after normalizing CRLF/CR line endings, holding a trailing CR until the
-      // next chunk shows whether its LF follows, so a CRLF stream folds like an LF one.
-      const incoming = buffer + decoder.decode(value, { stream: true });
-      const heldCr = incoming.endsWith("\r");
-      const normalized = (heldCr ? incoming.slice(0, -1) : incoming).replace(/\r\n?/g, "\n") + (heldCr ? "\r" : "");
-      buffer = replaceRetained(buffer, normalized, "live_transient");
-      drainFrames();
+      frames.push(decoder.decode(value, { stream: true }));
     }
-    // At EOF a held CR is a line ending: it can complete the final frame.
-    if (buffer.endsWith("\r")) {
-      buffer = replaceRetained(buffer, buffer.slice(0, -1) + "\n", "live_transient");
-      drainFrames();
-    }
-  } finally {
-    reader.releaseLock();
-  }
+    frames.finish();
+  } finally { frames.clear(); reader.releaseLock(); }
   // Error is authoritative. In particular, do not allocate another copy of an
   // unfinished thinking block after the translator reported closure overflow.
   if (error) return error;
