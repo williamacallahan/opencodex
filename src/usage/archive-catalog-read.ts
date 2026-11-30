@@ -167,6 +167,8 @@ function refresh(home: string): ArchiveCatalogView | undefined {
     } catch (error) {
       // A hot journal on the read connection is the worker's unfinished commit; the connection is reopened on the retry.
       if (error instanceof ArchiveCatalogViewError && error.kind === "changed") drop(binding.home);
+      // A committed record that does not decode is damage, not contention: the connection is dropped and the next read starts over.
+      if (error instanceof ArchiveTrimError && error.kind === "corrupt-record") { drop(binding.home); throw unavailable("binding-invalid"); }
       throw error;
     }
   }

@@ -6,7 +6,7 @@
  * and only a synced, complete file is attached. A later build removes an object it recorded but never
  * attached by that identity and starts over; a file at the name that no record explains is refused, never adopted.
  */
-import { fstatSync, fsyncSync, unlinkSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { catalogTotalsFileName, identityOf, syncDirectory, type FileIdentity } from "./archive-binding";
 import { ArchiveCatalogError, openArchiveCatalog, recoverArchiveBinding, type ArchiveCatalog, type BoundArchiveBinding } from "./archive-catalog";
@@ -27,6 +27,26 @@ export type CatalogTotalsOutcome =
 type Checkpoint = (phase: "reserved" | "created" | "synced" | "attached") => void;
 const failed = (failure: ArchiveBuildFailure): CatalogTotalsOutcome => ({ kind: "failed", failure });
 const SCAN_WATCH_MS = 200;
+
+/**
+ * The build's object: created exclusively, or, when a build killed between create and record left an empty file under
+ * this `reserved` record, that file opened through its own descriptor (no create, no truncate, no link followed) and
+ * adopted only if it is a regular, single-link, zero-length file on the store's device. Nothing is unlinked here;
+ * anything else is refused and left as it is.
+ */
+function openOwnObject(path: string, storeDir: string): number {
+  try {
+    return openExclusive(path);
+  } catch (error) {
+    if (!(error !== null && typeof error === "object" && "code" in error && error.code === "EEXIST")) throw error;
+    let fd: number;
+    try { fd = openSync(path, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { throw error; }
+    const stat = fstatSync(fd, { bigint: true });
+    if (stat.isFile() && stat.nlink === 1n && stat.size === 0n && stat.dev === lstatOrUndefined(storeDir)?.dev) return fd;
+    closeSync(fd);
+    throw error;
+  }
+}
 
 async function build(
   catalog: ArchiveCatalog, binding: BoundArchiveBinding, lease: LeaseAuthority, raw: PublishedSegment, checkpoint?: Checkpoint,
@@ -57,13 +77,7 @@ async function build(
   if (bytes.length > CATALOG_TOTALS_MAX_BYTES) return failed({ reason: "build-error" });
   // A cancelled build creates nothing: the catalog would refuse to record the file.
   if (!lease.held()) return { kind: "pending" };
-  // A build killed between create and record leaves an empty file under a `reserved` record; a zero-length file holds no data, so removing it loses nothing. Any other occupant is refused below.
-  const occupant = lstatOrUndefined(path);
-  if (occupant?.isFile() && occupant.size === 0n && occupant.nlink === 1n) {
-    unlinkSync(path);
-    syncDirectory(binding.storeDir);
-  }
-  const file = new OwnedFd(openExclusive(path));
+  const file = new OwnedFd(openOwnObject(path, binding.storeDir));
   let attached = false;
   let created: FileIdentity | undefined;
   try {
@@ -74,6 +88,7 @@ async function build(
     } catch (error) {
       // The file is this call's own, so it goes by identity even when the cancellation that refused the record also revoked the lease cell.
       removeIfOwned(path, { objectId: segmentId, ...identity }, { lease }, () => true);
+      syncDirectory(binding.storeDir);
       throw error;
     }
     checkpoint?.("created");

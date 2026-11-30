@@ -138,8 +138,10 @@ async function archiveTotalsResponse(ctx: ManagementContext): Promise<Response> 
   const missing = await missingWindowSegments(listing, since, until);
   // The listing's live head and minimum, and the segments counted against them, describe one ledger: an answer
   // that crossed a cutover would pair a retired head with the successor's minimum.
-  // Last, after every other await: the legacy files the figures came from are still the revisions they were read at.
-  if (currentLedgerPublication(getConfigDir) !== publication || !catalogViewCurrent(listing) || !await legacyPinsCurrent(pins)) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
+  // Every asynchronous check first; then the two synchronous ones with no await before the response is built, so a
+  // trim that publishes during the legacy stats is seen.
+  const legacyCurrent = await legacyPinsCurrent(pins);
+  if (!legacyCurrent || currentLedgerPublication(getConfigDir) !== publication || !catalogViewCurrent(listing)) throw new RequestHistoryIndexBusyError("usage ledger changed while the archive was read; retry shortly");
   const complete = answer.pendingSegments.length === 0 && answer.failedSegments.length === 0 && answer.inexactSegments.length === 0
     && ambiguous.length === 0 && missing.length === 0;
   const capped = answer.foldedRows > 0 || answer.overlapRowsDropped > 0 || ARCHIVE_DIMENSIONS.some(dimension => answer.overflowRows[dimension] > 0);

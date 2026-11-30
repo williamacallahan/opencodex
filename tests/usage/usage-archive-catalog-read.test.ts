@@ -154,6 +154,26 @@ describe("a catalog another connection holds locked", () => {
   });
 });
 
+describe("a committed record that does not decode", () => {
+  test("is unavailable, and a read after the record is repaired succeeds on a fresh connection", () => {
+    const owner = fixture.ownerCatalog(fixture.bound());
+    const segment = publish(owner);
+    owner.reserveTotals(segment);
+    expect(readArchiveCatalogView(fixture.home)!.totals).toHaveLength(1);
+
+    const raw = new Database(fixture.catalogPath, { readwrite: true });
+    try {
+      raw.query("UPDATE totals SET phase = 'attached', ino = '1', birth_ns = '2', bytes = NULL, revision = NULL").run();
+    } catch { raw.exec("PRAGMA ignore_check_constraints = ON"); raw.query("UPDATE totals SET phase = 'attached', ino = '1', birth_ns = '2', bytes = NULL, revision = NULL").run(); }
+    expect(() => readArchiveCatalogView(fixture.home)).toThrow(expect.objectContaining({ kind: "unavailable" }));
+    raw.exec("PRAGMA ignore_check_constraints = ON");
+    raw.query("UPDATE totals SET phase = 'reserved', ino = NULL, birth_ns = NULL").run();
+    raw.close();
+
+    expect(readArchiveCatalogView(fixture.home)!.totals).toEqual([{ segmentId: segment.segmentId, phase: "reserved" }]);
+  });
+});
+
 describe("the totals record of a published segment", () => {
   const attached = (segment: PublishedSegment, identity: { ino: string; birthNs: string }, bytes = 200): AttachedTotals =>
     ({ segmentId: segment.segmentId, phase: "attached", identity, bytes, revision: `${bytes}:1:2` });

@@ -143,10 +143,12 @@ describe("a totals build killed at each durable boundary", () => {
     expect(await build()).toEqual({ kind: "attached" });
   });
 
-  test("an empty file under a reserved record is removed and the build attaches; a non-empty file or a link there is refused and untouched", async () => {
+  test("an empty file under a reserved record is adopted, never unlinked, and the build attaches; a non-empty file or a link there is refused and untouched", async () => {
     killedAt("reserved");
     writeFileSync(totalsPath(), "");
+    const emptyIno = String(statSync(totalsPath(), { bigint: true }).ino);
     expect(await build()).toEqual({ kind: "attached" });
+    expect(records()).toMatchObject([{ phase: "attached", identity: { ino: emptyIno } }]);
 
     // A second segment, for the refused occupants.
     const other = publishSegment(fixture, fixture.ownerCatalog(binding), { content: SEGMENT_TEXT });
