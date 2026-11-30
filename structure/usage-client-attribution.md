@@ -429,7 +429,8 @@ not reported. A request
 answered on a retry is judged by the answering attempt's own usage status. A lane whose logged model
 is not a model sets `cacheHistoryModel` on its log context: the Antigravity pass-through starts it at
 null, which leaves the turn unjudged, and sets it from the response's `modelVersion`, which is what
-keeps its turns judged without a request shape. Before the estimate
+keeps its turns judged without a request shape and is also the served model the cache line reports.
+Before the estimate
 existed no alert evaluated an OpenAI turn: all 16,540 turns of the two OpenAI routes logged
 `unknown` over 12 hours on 2026-11-30 while 62 of them re-read 22 million tokens the turn before
 had cached (`tests/usage/prompt-cache-continuity.test.ts`).
