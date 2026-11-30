@@ -585,6 +585,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/archive-answer.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-binding.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-entries.ts` | [`usage-archive.md`](usage-archive.md) |
+| `src/usage/archive-catalog-expiry.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-pass.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-read.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-schema.ts` | [`usage-archive.md`](usage-archive.md) |

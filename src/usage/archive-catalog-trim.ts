@@ -10,11 +10,12 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { LeaseAuthority } from "./archive-lease";
 import { isCanonicalObjectId, sameIdentity, type FileIdentity, type MountRecord } from "./archive-binding";
+import { archiveExpiryKey, catalogExpiryOperations, type CatalogExpiryOperations } from "./archive-catalog-expiry";
 import { isBusyError } from "./archive-catalog-schema";
 import { catalogTotalsOperations, readPublishedSegments, type CatalogTotalsOperations } from "./archive-catalog-totals";
 
 export type TrimPhase = "PREPARING" | "PREFIX_SEALED" | "CUTOVER_READY" | "PUBLISHED" | "ABORTED";
-const UNRESOLVED: readonly TrimPhase[] = ["PREPARING", "PREFIX_SEALED", "CUTOVER_READY"];
+export const UNRESOLVED: readonly TrimPhase[] = ["PREPARING", "PREFIX_SEALED", "CUTOVER_READY"];
 
 export type ArchiveTrimErrorKind =
   | "read-only" | "stale-lease" | "operation-unresolved" | "no-operation" | "wrong-operation" | "wrong-phase"
@@ -23,7 +24,9 @@ export type ArchiveTrimErrorKind =
   /** `abortTrim` at `CUTOVER_READY` without an observation equal to the recorded source / with one showing the successor (call `finishTrim`). */
   | "cutover-unresolved" | "cutover-happened"
   /** An aborted operation's objects were not confirmed cleaned up / the plan's source is not the committed live identity. */
-  | "cleanup-outstanding" | "source-not-live";
+  | "cleanup-outstanding" | "source-not-live"
+  /** Retirement while a retired segment's objects are not confirmed removed / before the segment's expiry key, or without a provable one. */
+  | "deletion-pending" | "not-expired";
 
 /** A refused trim call. `expected` and `actual` are set for `wrong-phase`. */
 export class ArchiveTrimError extends Error {
@@ -84,7 +87,8 @@ export interface PendingTrim {
   readonly successorObjectId: string;
   readonly prefixObject: OwnedObject | null;
   readonly successorObject: OwnedObject | null;
-  readonly sealed: SealedPrefix | null;
+  /** The sealed prefix and the catalog's own clock reading at the seal, which starts the segment's retention. */
+  readonly sealed: (SealedPrefix & { readonly sealedAtMs: number }) | null;
   readonly ready: CutoverReady | null;
   readonly abortReason: string | null;
   /** True once `confirmTrimCleanup` recorded that an aborted operation's objects were removed or accounted for. */
@@ -121,7 +125,7 @@ export interface LiveState {
   readonly identity: LiveIdentity | null;
 }
 
-export interface TrimOperations extends CatalogTotalsOperations {
+export interface TrimOperations extends CatalogTotalsOperations, CatalogExpiryOperations {
   /** Owner mode only; `operation-unresolved` while an operation is before `PUBLISHED`. */
   beginTrim(plan: TrimPlan): PendingTrim;
   /** The prefix object in `PREPARING`, the successor in `PREPARING` or `PREFIX_SEALED`; an identical repeat is a no-op. */
@@ -149,19 +153,20 @@ export interface TrimOperations extends CatalogTotalsOperations {
   liveState(): LiveState;
 }
 
-const digits = z.string().regex(/^\d+$/);
-const birthTime = z.string().regex(/^[1-9]\d*$/);
-const count = z.number().int().safe().nonnegative();
-const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+export const digits = z.string().regex(/^\d+$/);
+export const birthTime = z.string().regex(/^[1-9]\d*$/);
+export const count = z.number().int().safe().nonnegative();
+export const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const liveIdentitySchema = z.object({
   ino: digits, birthNs: birthTime,
   mount: z.object({ root: z.string().min(1), source: z.string().min(1), fsType: z.string().min(1) }),
 });
-const rowTimesSchema = z.discriminatedUnion("known", [
+export const rowTimesSchema = z.discriminatedUnion("known", [
   z.object({ known: z.literal(true), firstMs: z.number().int().safe(), lastMs: z.number().int().safe() }),
   z.object({ known: z.literal(false) }),
 ]);
 const sealedSchema = z.object({ objectId: z.string().min(1), bytes: count, sha256, rows: rowTimesSchema });
+const storedSealedSchema = sealedSchema.extend({ sealedAtMs: z.number().int().safe() });
 const planSchema = z.object({
   source: liveIdentitySchema, capturedBytes: count, capturedRevision: z.string().min(1), cutOffset: count,
   maxBytes: count.positive(), leaseGeneration: count, bootNonce: z.string().min(1),
@@ -191,7 +196,8 @@ const sameMount = (left: MountRecord, right: MountRecord): boolean =>
   left.root === right.root && left.source === right.source && left.fsType === right.fsType;
 const sameLive = (left: LiveIdentity, right: LiveIdentity): boolean =>
   left.ino === right.ino && left.birthNs === right.birthNs && sameMount(left.mount, right.mount);
-const sameSealed = (left: SealedPrefix, right: SealedPrefix): boolean => JSON.stringify(left) === JSON.stringify(right);
+// The seal time is the catalog's own, so the caller's copy of the prefix never carries it.
+const sameSealed = (left: SealedPrefix, right: SealedPrefix): boolean => JSON.stringify({ ...left, sealedAtMs: undefined }) === JSON.stringify({ ...right, sealedAtMs: undefined });
 
 function parseInput<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   const parsed = schema.safeParse(value);
@@ -199,7 +205,7 @@ function parseInput<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   return parsed.data;
 }
 
-function parseStored<T>(schema: z.ZodType<T>, text: string, what: string): T {
+export function parseStored<T>(schema: z.ZodType<T>, text: string, what: string): T {
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw refuse("corrupt-record", `stored ${what} is not JSON`); }
   const parsed = schema.safeParse(value);
@@ -263,7 +269,7 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
       if (!isCanonicalObjectId(prefix.object_id) || !isCanonicalObjectId(successor.object_id)) throw refuse("corrupt-record", "a stored object id is not a canonical id");
       const owned = (object: JoinedRow & { object_id: string }): OwnedObject | null => (object.ino === null || object.birth_ns === null
         ? null : { objectId: object.object_id, ino: object.ino, birthNs: object.birth_ns });
-      const sealed = row.sealed === null ? null : parseStored(sealedSchema, row.sealed, "sealed prefix");
+      const sealed = row.sealed === null ? null : parseStored(storedSealedSchema, row.sealed, "sealed prefix");
       const ready = row.ready === null ? null : parseStored(readySchema, row.ready, "cutover record");
       // Ids nested in stored records must be the ones reserved for this operation: they decide which files later steps touch.
       if ((sealed && sealed.objectId !== prefix.object_id) || (ready && (ready.prefix.objectId !== prefix.object_id || ready.successor.objectId !== successor.object_id))) {
@@ -305,8 +311,10 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
     };
   }
 
+  const write = <T>(body: () => T): T => { guard(); return transact(body); };
   const operations: TrimOperations = {
-    ...catalogTotalsOperations(db, reading, body => { guard(); return transact(body); }),
+    ...catalogTotalsOperations(db, reading, write),
+    ...catalogExpiryOperations(db, reading, write),
     beginTrim(candidate) {
       guard();
       const plan = parseInput(planSchema, candidate, "the trim plan");
@@ -374,7 +382,7 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
         if (segment.objectId !== operation.prefixObjectId) throw refuse("unknown-object", "the sealed object is not this operation's prefix");
         if (!operation.prefixObject) throw refuse("object-not-recorded", "the prefix object's identity was not recorded before sealing");
         if (segment.bytes !== operation.plan.cutOffset) throw refuse("invalid-input", "the prefix length is not the planned cut offset");
-        setPhase(opId, "PREFIX_SEALED", "sealed", segment);
+        setPhase(opId, "PREFIX_SEALED", "sealed", { ...segment, sealedAtMs: Date.now() });
       });
     },
 
@@ -413,23 +421,23 @@ export function trimOperations(db: Database, mode: "read-only" | "owner", homeMo
           return published;
         }
         const operation = operationIn(opId, ["CUTOVER_READY"], "finishTrim");
-        const { ready, prefixObject } = operation;
+        const { ready, prefixObject, sealed } = operation;
         if (!ready || !sameLive(ready.successor.identity, successor)) {
           throw refuse("successor-mismatch", "the successor is not the one the cutover record names");
         }
-        if (!prefixObject) throw refuse("corrupt-record", "a cutover-ready operation has no prefix object");
+        if (!prefixObject || !sealed) throw refuse("corrupt-record", "a cutover-ready operation has no prefix object or seal");
         const live = db.query<{ epoch: number }, []>("SELECT epoch FROM live").get();
         if (!live) throw refuse("corrupt-record", "the live row is missing");
         const epoch = live.epoch + 1;
         const identity = JSON.stringify(ready.successor.identity);
         db.query("UPDATE live SET epoch = ?, identity = ? WHERE singleton = 1").run(epoch, identity);
         db.query(
-          `INSERT INTO segments (id, bytes, sha256, ino, birth_ns, first_row_ms, last_row_ms, op_id, epoch)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO segments (id, bytes, sha256, ino, birth_ns, first_row_ms, last_row_ms, op_id, epoch, expires_after_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           prefixObject.objectId, ready.prefix.bytes, ready.prefix.sha256, prefixObject.ino, prefixObject.birthNs,
           ready.prefix.rows.known ? ready.prefix.rows.firstMs : null, ready.prefix.rows.known ? ready.prefix.rows.lastMs : null,
-          opId, epoch,
+          opId, epoch, archiveExpiryKey(sealed.sealedAtMs, ready.prefix.rows),
         );
         const segment: PublishedSegment = {
           segmentId: prefixObject.objectId, opId, identity: { ino: prefixObject.ino, birthNs: prefixObject.birthNs },

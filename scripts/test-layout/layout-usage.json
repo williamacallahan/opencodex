@@ -59,5 +59,6 @@
   "usage-archive-catalog-read.test.ts": "usage",
   "usage-catalog-totals-crash.test.ts": "usage",
   "usage-catalog-totals-http.test.ts": "usage",
+  "usage-archive-catalog-expiry.test.ts": "usage",
   "request-history-removal-cooldown.test.ts": "usage"
 }

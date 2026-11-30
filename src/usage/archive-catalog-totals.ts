@@ -44,11 +44,11 @@ const refuse = (kind: ArchiveTrimErrorKind, message: string): ArchiveTrimError =
 const receiptRevision = z.object({ prefixRevision: z.string().min(1).optional() });
 
 /** The segments in publication order, each with the revision its receipt recorded for the hashed prefix; none when the receipt has none. */
-export function readPublishedSegments(db: Database): PublishedSegment[] {
-  return db.query<SegmentRow, []>(
+export function readPublishedSegments(db: Database, segmentId?: string): PublishedSegment[] {
+  return db.query<SegmentRow, string[]>(
     `SELECT s.id, s.bytes, s.sha256, s.ino, s.birth_ns, s.first_row_ms, s.last_row_ms, s.op_id, s.epoch, r.segment AS receipt
-     FROM segments s LEFT JOIN trim_receipt r ON r.op_id = s.op_id ORDER BY s.epoch`,
-  ).all().map(row => {
+     FROM segments s LEFT JOIN trim_receipt r ON r.op_id = s.op_id ${segmentId === undefined ? "" : "WHERE s.id = ?"} ORDER BY s.epoch`,
+  ).all(...(segmentId === undefined ? [] : [segmentId])).map(row => {
     if (!isCanonicalObjectId(row.id)) throw refuse("corrupt-record", "a stored segment id is not a canonical id");
     let revision: string | undefined;
     if (row.receipt !== null) {
@@ -76,6 +76,12 @@ function recordOf(row: TotalsRow): CatalogTotalsRecord {
   if (row.phase === "created") return { segmentId: row.segment_id, phase: "created", identity };
   if (row.bytes === null || row.revision === null) throw refuse("corrupt-record", "an attached totals object has no length or revision");
   return { segmentId: row.segment_id, phase: "attached", identity, bytes: row.bytes, revision: row.revision };
+}
+
+/** One segment's totals record as stored, whatever its phase. */
+export function readTotalsRecord(db: Database, segmentId: string): CatalogTotalsRecord | undefined {
+  const row = db.query<TotalsRow, [string]>("SELECT segment_id, phase, ino, birth_ns, bytes, revision FROM totals WHERE segment_id = ?").get(segmentId);
+  return row ? recordOf(row) : undefined;
 }
 
 export function catalogTotalsOperations(
