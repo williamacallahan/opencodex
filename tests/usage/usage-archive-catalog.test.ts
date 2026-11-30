@@ -15,6 +15,7 @@ import {
   advanceArchiveCreation, ArchiveCatalogError, bindArchiveStore, inspectArchiveBinding, openArchiveCatalog,
   type ArchiveBindingState, type BoundArchiveBinding, type UsageOwnerTicket,
 } from "../../src/usage/archive-catalog";
+import { CATALOG_DDL } from "../../src/usage/archive-catalog-schema";
 import { readArchiveListing } from "../../src/usage/archive-query";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -77,8 +78,9 @@ function snapshot(root: string): Record<string, string> {
   return entries;
 }
 
-const refused = (reason: ArchiveRefusalReason, step?: ArchiveCreationStep): ArchiveBindingState =>
-  (step ? { state: "refused", reason, step } : { state: "refused", reason });
+const refused = (reason: ArchiveRefusalReason, step?: ArchiveCreationStep, detail?: string): ArchiveBindingState =>
+  ({ state: "refused", reason, ...(step ? { step } : {}), ...(detail ? { detail } : {}) });
+const STORE_NAME = ".opencodex-usage-store";
 
 function bound(state: ArchiveBindingState): BoundArchiveBinding {
   if (state.state !== "bound") throw new Error(`expected a bound binding, got ${JSON.stringify(state)}`);
@@ -109,7 +111,7 @@ describe("binding a home to an archive store", () => {
     expect(marker.state).toBe("bound");
     expect(marker.storeId).toBe(binding.storeId);
     expect(catalogRows()).toEqual({
-      tables: ["pending_deletion", "segments", "store", "totals", "trim_operation"], storeId: binding.storeId, schemaVersion: 1,
+      tables: ["live", "pending_deletion", "segments", "store", "totals", "trim_object", "trim_operation", "trim_receipt"], storeId: binding.storeId, schemaVersion: 2,
     });
     expect(readdirSync(storeDirectory())).toEqual(["catalog.sqlite"]);
     expect(readdirSync(home).filter(name => name.startsWith("usage-store"))).toEqual(["usage-store.json"]);
@@ -134,8 +136,8 @@ describe("binding a home to an archive store", () => {
   test("an empty directory at the store name and a redirected parent are refused and untouched", () => {
     mkdirSync(storeDirectory());
     const withForeignDirectory = snapshot(home);
-    expect(inspectArchiveBinding(home)).toEqual(refused("foreign-store"));
-    expect(bindArchiveStore(home, ticket())).toEqual(refused("foreign-store"));
+    expect(inspectArchiveBinding(home)).toEqual(refused("foreign-store", undefined, STORE_NAME));
+    expect(bindArchiveStore(home, ticket())).toEqual(refused("foreign-store", undefined, STORE_NAME));
     expect(snapshot(home)).toEqual(withForeignDirectory);
     expect(existsSync(markerPath())).toBe(false);
     removeTreeWithRetry(storeDirectory());
@@ -157,7 +159,7 @@ describe("binding a home to an archive store", () => {
     const elsewhere = mkdtempSync(join(tmpdir(), "ocx-archive-redirect-"));
     try {
       symlinkSync(elsewhere, storeDirectory());
-      expect(bindArchiveStore(home, ticket())).toEqual(refused("foreign-store"));
+      expect(bindArchiveStore(home, ticket())).toEqual(refused("foreign-store", undefined, STORE_NAME));
       expect(readdirSync(elsewhere)).toEqual([]);
       expect(existsSync(markerPath())).toBe(false);
     } finally { removeTreeWithRetry(elsewhere); }
@@ -238,13 +240,13 @@ describe("interrupted creation", () => {
   });
 
   test("a store directory whose identity was never recorded is refused and preserved, not adopted", () => {
-    expect(advanceArchiveCreation(home, ticket(), "store-created")).toEqual(refused("creation-interrupted", "store-created"));
+    expect(advanceArchiveCreation(home, ticket(), "store-created")).toEqual(refused("creation-interrupted", "store-created", STORE_NAME));
     const before = snapshot(home);
     expect(readMarker().identities.store).toBeNull();
     expect(readdirSync(storeDirectory())).toEqual([]);
 
-    expect(bindArchiveStore(home, ticket())).toEqual(refused("creation-interrupted", "store-created"));
-    expect(inspectArchiveBinding(home)).toEqual(refused("creation-interrupted", "store-created"));
+    expect(bindArchiveStore(home, ticket())).toEqual(refused("creation-interrupted", "store-created", STORE_NAME));
+    expect(inspectArchiveBinding(home)).toEqual(refused("creation-interrupted", "store-created", STORE_NAME));
     expect(snapshot(home)).toEqual(before);
   });
 
@@ -425,7 +427,7 @@ describe("interrupted creation", () => {
     writeFileSync(join(storeDirectory(), "operator.txt"), "x");
     const before = snapshot(home);
 
-    expect(bindArchiveStore(home, ticket())).toEqual(refused("creation-interrupted", "catalog-created"));
+    expect(bindArchiveStore(home, ticket())).toEqual(refused("creation-interrupted", "catalog-created", "operator.txt"));
     expect(snapshot(home)).toEqual(before);
   });
 
@@ -452,7 +454,7 @@ describe("interrupted creation", () => {
     } finally { removeTreeWithRetry(scratch); }
   }
   const spillRows = (db: Database): void => {
-    const insert = db.query("INSERT INTO segments (id, bytes, state) VALUES (?, 1, ?)");
+    const insert = db.query("INSERT INTO trim_object (object_id, op_id, role) VALUES (?, ?, 'prefix')");
     for (let index = 0; index < 5000; index += 1) insert.run(`uncommitted-${index}`, "x".repeat(2000));
   };
 
@@ -469,15 +471,16 @@ describe("interrupted creation", () => {
 
   test("an owner open rolls a hot journal back, leaving the committed content and no journal", () => {
     const binding = bound(bindArchiveStore(home, ticket()));
-    const owner = openArchiveCatalog(binding, "owner");
-    owner.database.exec("INSERT INTO segments (id, bytes, state) VALUES ('committed', 7, 'sealed')");
-    owner.close();
+    const raw = new Database(catalogPath());
+    raw.exec("INSERT INTO trim_object (object_id, op_id, role) VALUES ('committed', 'op', 'prefix')");
+    raw.close();
     plantHotJournal(spillRows);
 
-    const reopened = openArchiveCatalog(binding, "owner");
+    openArchiveCatalog(binding, "owner").close();
+    const reread = new Database(catalogPath(), { readonly: true });
     try {
-      expect(reopened.database.query("SELECT id, bytes FROM segments").all()).toEqual([{ id: "committed", bytes: 7 }]);
-    } finally { reopened.close(); }
+      expect(reread.query("SELECT object_id, op_id FROM trim_object").all()).toEqual([{ object_id: "committed", op_id: "op" }]);
+    } finally { reread.close(); }
     expect(readdirSync(storeDirectory())).toEqual(["catalog.sqlite"]);
     expect(catalogRows().storeId).toBe(binding.storeId);
     expect(inspectArchiveBinding(home)).toEqual(binding);
@@ -523,11 +526,11 @@ describe("a binding that is wrong is never treated as unbound", () => {
     ["a marker with an unknown field", () => writeFileSync(markerPath(), JSON.stringify({ ...readMarker(), extra: 1 }), { mode: 0o600 }), "binding-invalid"],
     ["a marker naming another store id", () => writeFileSync(markerPath(), JSON.stringify({ ...readMarker(), storeId: "11111111-1111-4111-8111-111111111111" }), { mode: 0o600 }), "binding-invalid"],
     ["a marker readable by others", () => chmodSync(markerPath(), 0o644), "unsafe-path"],
-    ["a missing marker beside a store", () => removeTreeWithRetry(markerPath()), "foreign-store"],
+    ["a missing marker beside a store", () => removeTreeWithRetry(markerPath()), "foreign-store", STORE_NAME],
     ["a missing store directory", () => removeTreeWithRetry(storeDirectory()), "store-missing"],
     ["a missing catalog", () => removeTreeWithRetry(catalogPath()), "store-missing"],
-    ["a foreign entry in the store", () => writeFileSync(join(storeDirectory(), "operator.txt"), "x"), "foreign-store"],
-    ["a link planted as a SQLite sidecar", () => symlinkSync(markerPath(), `${catalogPath()}-wal`), "unsafe-path"],
+    ["a foreign entry in the store", () => writeFileSync(join(storeDirectory(), "operator.txt"), "x"), "foreign-store", "operator.txt"],
+    ["a link planted as the SQLite rollback journal", () => symlinkSync(markerPath(), `${catalogPath()}-journal`), "unsafe-path"],
     ["a store directory open to others", () => chmodSync(storeDirectory(), 0o755), "unsafe-path"],
     ["a catalog of another store", () => {
       const db = new Database(catalogPath());
@@ -562,7 +565,7 @@ describe("a binding that is wrong is never treated as unbound", () => {
     }, "binding-invalid"],
     ["an index named sqlite followed by a letter", () => {
       const db = new Database(catalogPath());
-      db.exec("CREATE INDEX sqliteIdx ON segments (state)");
+      db.exec("CREATE INDEX sqliteIdx ON segments (sha256)");
       db.close();
     }, "binding-invalid"],
     ["a view named sqlite followed by a digit", () => {
@@ -580,13 +583,14 @@ describe("a binding that is wrong is never treated as unbound", () => {
       db.exec("CREATE TABLE extra (a TEXT)");
       db.close();
     }, "binding-invalid"],
-  ] as const)("%s", (_name, damage, reason) => {
+  ] as const)("%s", (_name, damage, reason, ...rest: unknown[]) => {
+    const detail = typeof rest[0] === "string" ? rest[0] : undefined;
     bound(bindArchiveStore(home, ticket()));
     damage();
     const before = snapshot(home);
 
-    expect(inspectArchiveBinding(home)).toEqual(refused(reason));
-    expect(bindArchiveStore(home, ticket())).toEqual(refused(reason));
+    expect(inspectArchiveBinding(home)).toEqual(refused(reason, undefined, detail));
+    expect(bindArchiveStore(home, ticket())).toEqual(refused(reason, undefined, detail));
     expect(snapshot(home)).toEqual(before);
   });
 
@@ -635,28 +639,26 @@ describe("a binding that is wrong is never treated as unbound", () => {
     expect(inspectArchiveBinding(home)).toEqual(refused("store-relocated"));
   });
 
-  /** Rebuild every table of the catalog in place (same inode) from `ddl`, keeping the store row. */
-  function rebuildCatalog(ddl: string[]): void {
+  /** Rebuild every table of the catalog in place (same inode) from `ddl`, keeping the store and live rows. */
+  function rebuildCatalog(ddl: readonly string[]): void {
     const db = new Database(catalogPath());
     const row = db.query<{ store_id: string; schema_version: number; identity: string }, []>("SELECT store_id, schema_version, identity FROM store").get()!;
-    for (const table of ["totals", "segments", "trim_operation", "pending_deletion", "store"]) db.exec(`DROP TABLE ${table}`);
+    const live = db.query<{ epoch: number; identity: string | null }, []>("SELECT epoch, identity FROM live").get()!;
+    for (const { name } of db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all()) db.exec(`DROP TABLE ${name}`);
     for (const statement of ddl) db.exec(statement);
     db.query("INSERT INTO store (singleton, store_id, schema_version, identity) VALUES (1, ?, ?, ?)").run(row.store_id, row.schema_version, row.identity);
+    db.query("INSERT INTO live (singleton, epoch, identity) VALUES (1, ?, ?)").run(live.epoch, live.identity);
     db.close();
   }
-  const reformatted = (segmentsBytesType: string): string[] => [
-    "create table store (\n  singleton integer primary key check (singleton = 1),\n  store_id text not null,\n  schema_version integer not null,\n  identity text not null\n) strict",
-    `create table segments(id text primary key,bytes ${segmentsBytesType} not null check(bytes>=0),state text not null)strict`,
-    "CREATE TABLE totals (segment_id TEXT PRIMARY KEY REFERENCES segments (id), bytes INTEGER NOT NULL CHECK (bytes >= 0)) STRICT",
-    "CREATE TABLE trim_operation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), id TEXT NOT NULL, phase TEXT NOT NULL) STRICT",
-    "CREATE TABLE pending_deletion (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), segment_id TEXT NOT NULL) STRICT",
-  ];
+  /** The catalog's own DDL with every space turned into a line break and indentation, and `from` replaced by `to`. */
+  const reformatted = (from?: string, to?: string): string[] =>
+    CATALOG_DDL.map(statement => (from && to ? statement.replace(from, to) : statement).replace(/ /g, "\n  "));
 
   test("a catalog whose SQL text is reformatted but whose structure is the same is accepted", () => {
     const binding = bound(bindArchiveStore(home, ticket()));
-    rebuildCatalog(reformatted("integer"));
+    rebuildCatalog(reformatted());
     const reread = new Database(catalogPath(), { readonly: true });
-    expect(reread.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'segments'").get()!.sql).toContain("segments(id text primary key,bytes integer");
+    expect(reread.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'segments'").get()!.sql).toContain("segments\n  (id\n  TEXT");
     reread.close();
 
     expect(inspectArchiveBinding(home)).toEqual(binding);
@@ -664,7 +666,7 @@ describe("a binding that is wrong is never treated as unbound", () => {
 
   test("a catalog whose column type differs is refused", () => {
     bound(bindArchiveStore(home, ticket()));
-    rebuildCatalog(reformatted("text"));
+    rebuildCatalog(reformatted("bytes INTEGER NOT NULL CHECK (bytes >= 0), sha256", "bytes TEXT NOT NULL CHECK (bytes >= 0), sha256"));
     expect(inspectArchiveBinding(home)).toEqual(refused("binding-invalid"));
   });
 });
@@ -674,15 +676,15 @@ describe("opening the catalog", () => {
     const binding = bound(bindArchiveStore(home, ticket()));
     const reader = openArchiveCatalog(binding, "read-only");
     try {
-      expect(reader).toMatchObject({ storeId: binding.storeId, schemaVersion: 1, mode: "read-only" });
-      expect(() => reader.database.exec("INSERT INTO segments (id, bytes, state) VALUES ('s', 1, 'sealed')")).toThrow();
-      expect(reader.database.query("SELECT count(*) AS n FROM segments").get()).toEqual({ n: 0 });
+      expect(reader).toMatchObject({ storeId: binding.storeId, schemaVersion: 2, mode: "read-only" });
+      expect(reader.pendingTrim()).toBeUndefined();
+      expect(reader.liveState()).toMatchObject({ epoch: 0 });
     } finally { reader.close(); }
     expect(readdirSync(storeDirectory())).toEqual(["catalog.sqlite"]);
 
     const owner = openArchiveCatalog(binding, "owner");
     try {
-      owner.database.exec("INSERT INTO segments (id, bytes, state) VALUES ('s', 1, 'sealed')");
+      expect(owner.mode).toBe("owner");
     } finally { owner.close(); }
     expect(catalogRows().storeId).toBe(binding.storeId);
     expect(inspectArchiveBinding(home)).toEqual(binding);
