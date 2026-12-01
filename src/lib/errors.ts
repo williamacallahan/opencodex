@@ -388,7 +388,10 @@ function isLocalAclHardeningMessage(text: string): boolean {
   );
 }
 
-function isAuthenticationMessage(text: string): boolean {
+// The bare word "authentication" does not count on a 5xx: the LLM gateway's front queue answers 503
+// "Caller authentication temporarily unavailable" when it cannot reach the gateway, which is a
+// dependency outage, not a rejected credential. Specific credential phrases match at every status.
+function isAuthenticationMessage(text: string, status = 0): boolean {
   const accessDeniedWithCredentialCue = (
     text.includes("access denied") ||
     text.includes("accessdeniedexception")
@@ -401,7 +404,7 @@ function isAuthenticationMessage(text: string): boolean {
   );
   return (
     text.includes("authentication failed") ||
-    text.includes("authentication") ||
+    (status < 500 && text.includes("authentication")) ||
     text.includes("invalid_api_key") ||
     text.includes("invalid api key") ||
     text.includes("invalid token") ||
@@ -597,7 +600,7 @@ export function classifyError(status: number, type: string, message: string, cyb
   if (
     status === 401 ||
     type === "authentication_error" ||
-    isAuthenticationMessage(text)
+    isAuthenticationMessage(text, status)
   ) {
     return { message, type: "authentication_error", code: "invalid_api_key" };
   }
