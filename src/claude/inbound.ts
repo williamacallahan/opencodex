@@ -303,6 +303,17 @@ function userMessageToItems(content: unknown, input: Rec[], elide: SkillElisionC
   pushUserMessage(input, pending);
 }
 
+/**
+ * Deterministic id for a replayed reasoning item that carries no provider-issued id. A random id
+ * made the translated body differ on every request, so an append-only conversation never held a
+ * cacheable prefix and the provider's prompt cache served only the stable opening every turn.
+ * Hashing the block and its position (stable while the history only grows) keeps identical
+ * history byte-identical across turns.
+ */
+function deterministicReasoningId(seed: string, position: number): string {
+  return `rs_${createHash("sha256").update(`${seed}\0${position}`).digest("hex").slice(0, 32)}`;
+}
+
 function assistantMessageToItems(content: unknown, input: Rec[], budget: TranslatorBudget, nativeReasoningReplay: Map<string, string>, replayPlan: ReadonlyMap<object, NativeReasoningReplayDecision>): void {
   if (typeof content === "string") {
     if (content.length > 0) input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: content }] });
@@ -337,7 +348,7 @@ function assistantMessageToItems(content: unknown, input: Rec[], budget: Transla
         const decision = replayPlan.get(raw);
         if (decision === "omit") break;
         if (decision === "visible") {
-          if (thinking.length > 0) input.push({ type: "reasoning", id: `rs_${crypto.randomUUID().replace(/-/g, "")}`, summary: [{ type: "summary_text", text: thinking }] });
+          if (thinking.length > 0) input.push({ type: "reasoning", id: deterministicReasoningId(`visible\0${thinking}`, input.length), summary: [{ type: "summary_text", text: thinking }] });
           break;
         }
         if (signature.startsWith(OCX_REASONING_PREFIX)) {
@@ -351,7 +362,7 @@ function assistantMessageToItems(content: unknown, input: Rec[], budget: Transla
             budget.chargeRetained(2 * nat.enc.length, { kind: "reasoning" });
             input.push({
               type: "reasoning",
-              id: nat.id ?? `rs_${crypto.randomUUID().replace(/-/g, "")}`,
+              id: nat.id ?? deterministicReasoningId(`replay\0${nat.enc}`, input.length),
               summary: thinking.length > 0 ? [{ type: "summary_text", text: thinking }] : [],
               encrypted_content: nat.enc,
             });
@@ -361,7 +372,7 @@ function assistantMessageToItems(content: unknown, input: Rec[], budget: Transla
         const encrypted = signature.length === 0 ? undefined : signature.startsWith(OCX_REASONING_PREFIX) ? signature : encodeReasoningEnvelope({ sig: signature }, budget, { recordSize: true });
         if (encrypted) budget.chargeRetained(2 * encrypted.length, { kind: "reasoning" });
         if (thinking.length === 0 && !encrypted) break;
-        input.push({ type: "reasoning", id: `rs_${crypto.randomUUID().replace(/-/g, "")}`, summary: thinking.length > 0 ? [{ type: "summary_text", text: thinking }] : [], ...(encrypted ? { encrypted_content: encrypted } : {}) });
+        input.push({ type: "reasoning", id: deterministicReasoningId(`fallback\0${thinking}\0${signature}`, input.length), summary: thinking.length > 0 ? [{ type: "summary_text", text: thinking }] : [], ...(encrypted ? { encrypted_content: encrypted } : {}) });
         break;
       }
       case "redacted_thinking": {
@@ -370,7 +381,7 @@ function assistantMessageToItems(content: unknown, input: Rec[], budget: Transla
         if (data.length > 0) {
           const encrypted = encodeReasoningEnvelope({ red: [data] }, budget, { recordSize: true });
           budget.chargeRetained(2 * encrypted.length, { kind: "reasoning" });
-          input.push({ type: "reasoning", id: `rs_${crypto.randomUUID().replace(/-/g, "")}`, summary: [], encrypted_content: encrypted });
+          input.push({ type: "reasoning", id: deterministicReasoningId(`redacted\0${data}`, input.length), summary: [], encrypted_content: encrypted });
         }
         break;
       }

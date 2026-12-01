@@ -240,4 +240,30 @@ describe("Claude route carries a provider's own encrypted reasoning", () => {
     expect(kept.length).toBeGreaterThanOrEqual(1);
     expect(blocks.slice(dropped.length).every(block => plan.get(block) === "replay")).toBe(true);
   });
+
+  test("an identical request translates to a byte-identical body, so its prefix stays cacheable", () => {
+    const body = replay(MODEL, "Plan.", "plain-anthropic-signature");
+    expect(JSON.stringify(anthropicToResponsesBody(body))).toBe(JSON.stringify(anthropicToResponsesBody(body)));
+  });
+
+  test("an append-only turn keeps earlier replayed reasoning ids, so the provider prefix cache holds", () => {
+    const turn = (i: number) => [
+      { role: "user", content: `question ${i}` },
+      { role: "assistant", content: [
+        { type: "thinking", thinking: `reasoning ${i}`, signature: `plain-signature-${i}` },
+        { type: "text", text: `answer ${i}` },
+      ] },
+    ];
+    const reasoningIds = (turns: number) => {
+      const body = anthropicToResponsesBody({
+        model: MODEL, max_tokens: 1024, thinking: { type: "adaptive" },
+        messages: [...turn(0), ...turn(1), ...(turns > 2 ? turn(2) : []), { role: "user", content: "continue" }],
+      });
+      return (body.input as Record<string, unknown>[]).filter(item => item.type === "reasoning").map(item => item.id);
+    };
+    const two = reasoningIds(2);
+    const three = reasoningIds(3);
+    expect(two.length).toBeGreaterThan(0);
+    expect(three.slice(0, two.length)).toEqual(two);
+  });
 });
