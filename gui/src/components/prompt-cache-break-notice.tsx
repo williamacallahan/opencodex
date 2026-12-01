@@ -8,10 +8,12 @@ import type { PromptCacheBreakCause } from "../i18n/prompt-cache-break-copy";
 
 type ProviderBreaks = { provider: string; turns: number; lostTokens: number; causes: Partial<Record<PromptCacheBreakCause, number>> };
 
-export function PromptCacheBreakNotice({ apiBase }: { apiBase: string }) {
+export function PromptCacheBreakNotice({ apiBase, targetKey }: { apiBase: string; targetKey: string }) {
   const { t, locale } = useI18n();
   const [providers, setProviders] = useState<ProviderBreaks[]>([]);
   useEffect(() => {
+    // Another hub on the same relay URL must not inherit this hub's rows or its latched refusal.
+    setProviders([]);
     let cancelled = false;
     let inFlight = false;
     let refused = false;
@@ -39,7 +41,7 @@ export function PromptCacheBreakNotice({ apiBase }: { apiBase: string }) {
     void poll();
     const stop = startVisibilityPoll(() => void poll(), 30_000);
     return () => { cancelled = true; active?.controller.abort(); active?.clear(); stop(); };
-  }, [apiBase]);
+  }, [apiBase, targetKey]);
 
   if (!providers.length) return null;
   return <div className="notice notice-err maintenance-notice" role="alert">

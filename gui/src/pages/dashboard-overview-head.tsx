@@ -19,6 +19,7 @@ type Dash = ReturnType<typeof useDashboardData>;
  */
 export function DashboardOverviewHead({
   apiBase = "",
+  targetKey,
   locale,
   health,
   providers,
@@ -27,7 +28,7 @@ export function DashboardOverviewHead({
   healthLoading,
   startupHealth,
   projectConfigWarnings,
-}: Pick<Dash, "locale" | "health" | "providers" | "usage30d" | "usageLoading" | "healthLoading" | "startupHealth" | "projectConfigWarnings"> & { apiBase?: string }) {
+}: Pick<Dash, "locale" | "health" | "providers" | "usage30d" | "usageLoading" | "healthLoading" | "startupHealth" | "projectConfigWarnings"> & { apiBase?: string; targetKey?: string }) {
   const t = useT();
   const online = health?.status === "ok";
   const hasUsage = !!usage30d && usage30d.summary.requests > 0;
@@ -87,7 +88,7 @@ export function DashboardOverviewHead({
       </div>
 
       <UsageIncompleteNotice data={usage30d} />
-      <PromptCacheBreakNotice apiBase={apiBase} />
+      <PromptCacheBreakNotice apiBase={apiBase} targetKey={targetKey ?? apiBase} />
       {projectConfigWarnings.length > 0 && (
         <div className="notice notice-err maintenance-notice" role="alert">
           <IconAlert />
