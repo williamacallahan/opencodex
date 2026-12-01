@@ -562,6 +562,7 @@ describe("usage ledger trim scheduler", () => {
     await until(async () => both.filter(path => !existsSync(path)).length === 1, "the recorded deletion to finish while paused", 60_000);
     await settleLedgerTrim();
     expect(both.filter(path => !existsSync(path))).toHaveLength(1);
+    expect(fixture.durable(fixture.bound(), catalog => catalog.pendingArchiveDeletion())).toBeUndefined();
     expect(usageLedgerRetentionStatus().enforcement).toBe("paused");
   }, 120_000);
 

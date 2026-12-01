@@ -64,14 +64,15 @@ export const hasCatalogSegments = (listing: Pick<ArchiveListing, "catalog">): bo
 /**
  * Attempt at most `limit` eligible missing totals, newest first, and resolve with how many of the entries are still unbuilt and
  * will be tried again without a read asking: those not attempted, those waiting out a failure's delay, and those just failed.
- * A segment whose delay has reached its cap is no longer counted, so a build that can never succeed does not keep the pass running;
- * a read still asks for it. The count is taken after the batch settles, because a batch that joined a running build is filtered again.
+ * A segment whose delay has reached its cap is neither counted nor attempted here, so a build that can never succeed does not keep
+ * the pass running or take a turn from a segment that can be built; a read still asks for it. The count is taken after the batch
+ * settles, because a batch that joined a running build is filtered again.
  */
 export function queueCatalogBatch(entries: readonly ArchiveSegmentEntry[], limit: number, test?: LedgerTrimTestOptions): Promise<number> {
+  const capped = (segmentId: string): boolean => (failures.get(segmentId)?.retryAfterMs ?? 0) >= RETRY_CAP_MS;
   const missing = entries.flatMap(entry => entry.catalog !== undefined && entry.catalog.totals === undefined ? [{ entry, segmentId: entry.catalog.raw.segmentId }] : []);
-  const batch = missing.map(({ entry }) => entry).filter(needsCatalogTotals).reverse().slice(0, limit);
-  return queueCatalogTotals(batch, test).then(() => missing.filter(({ segmentId }) =>
-    !attachedHere.has(segmentId) && (failures.get(segmentId)?.retryAfterMs ?? 0) < RETRY_CAP_MS).length);
+  const batch = missing.filter(({ entry, segmentId }) => !capped(segmentId) && needsCatalogTotals(entry)).map(({ entry }) => entry).reverse().slice(0, limit);
+  return queueCatalogTotals(batch, test).then(() => missing.filter(({ segmentId }) => !attachedHere.has(segmentId) && !capped(segmentId)).length);
 }
 
 /** Every row time lies in this span, or is unknown (`null`): the trim recorded none for a segment with an unreadable row. */

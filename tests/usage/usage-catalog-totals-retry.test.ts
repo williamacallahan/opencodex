@@ -45,3 +45,24 @@ test("a segment whose totals build keeps failing stops being counted once its re
   // Once it stops being counted it stays so: no later failure starts the pass again.
   expect(counts.slice(counts.indexOf(0))).toEqual(counts.slice(counts.indexOf(0)).map(() => 0));
 });
+
+test("segments that keep failing do not take the pass's turns from an older segment that can be built", async () => {
+  let now = 1_000_000;
+  setCatalogBuildClockForTests(() => now);
+  const binding = fixture.bound();
+  const owner = fixture.ownerCatalog(binding);
+  const healthy = publishSegment(fixture, owner, { content: row("old") });
+  const failing = [publishSegment(fixture, owner, { content: row("new1") }), publishSegment(fixture, owner, { content: row("new2") })];
+  const broken = (): Worker => { throw new Error("no worker"); };
+  const only = async (ids: readonly string[]) => (await readArchiveListing(fixture.home)).segments.filter(entry => ids.includes(entry.catalog?.raw.segmentId ?? ""));
+  // The two newer segments fail until their delay is at its cap; the older one has not been tried.
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    await queueCatalogBatch(await only(failing.map(raw => raw.segmentId)), 4, { spawn: broken });
+    now += 15 * 60_000;
+  }
+
+  // A pass with room for two: both go to the older segment's side of the list, not to the capped ones.
+  expect(await queueCatalogBatch((await readArchiveListing(fixture.home)).segments, 2, { spawn: testWorker })).toBe(0);
+  expect((await only([healthy.segmentId]))[0]?.catalog?.totals).toBeDefined();
+  expect((await only(failing.map(raw => raw.segmentId))).every(entry => entry.catalog?.totals === undefined)).toBe(true);
+});
