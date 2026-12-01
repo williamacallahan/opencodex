@@ -817,12 +817,14 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     [commitSearch, commitFailed, "none", "hosted_web_search_declaration", "failed"],
     [commitReasoning, commitIncomplete, "reasoning", "empty_reasoning_item", "incomplete"],
   ] as const)("WS opener warning identifies the committed prefix and original terminal %#", async (opener, terminal, item, reason, outcome) => {
-    FakeWebSocket.plan = [{ frames: [commitCreated, opener, terminal] }];
+    const reorderedQuota = { rate_limits: { limit_reached: false, allowed: true }, type: "codex.rate_limits" };
+    FakeWebSocket.plan = [{ frames: [commitCreated, reorderedQuota, opener, terminal] }];
     const { response, body, logCtx } = await send();
     const bareTail = terminal.type === "error" ? new TextDecoder().decode(upstreamErrorTailFrame(
       new TextEncoder(), terminal.error.message, undefined, undefined, terminal.error.type, terminal.error.code,
     )) : "";
-    expect(body).toBe(fixtureSse(commitCreated) + fixtureSse(opener) + fixtureSse(terminal) + bareTail + "data: [DONE]\n\n");
+    const relayedQuota = { type: "codex.rate_limits", rate_limits: { allowed: true, limit_reached: false } };
+    expect(body).toBe(fixtureSse(commitCreated) + fixtureSse(relayedQuota) + fixtureSse(opener) + fixtureSse(terminal) + bareTail + "data: [DONE]\n\n");
     expect(response.status).toBe(200);
     expect(FakeWebSocket.instances.flatMap(ws => ws.sent)).toHaveLength(1);
     expect(fallbackSends).toBe(0);
@@ -844,6 +846,9 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     ["filtered event", [{ type: "fixture.future_event" }, commitReasoning, commitError], false],
     ["opaque frame", ["not JSON", commitReasoning, commitError], false],
     ["ambiguous terminal", [commitReasoning, { ...commitFailed, type: "response.done", response: { ...commitFailed.response, status: "future" } }], false],
+    ["non-string snapshot format", [commitReasoning, { ...commitFailed, response: { ...commitFailed.response,
+      text: { format: { type: ["text"] } } } }], false],
+    ["filtered quota metadata", [{ type: "codex.rate_limits", future_field: true }, commitReasoning, commitError], false],
     ["transport termination", [commitReasoning], true],
   ] as const)("WS opener warning omits %s", async (_case, frames, closeAfter) => {
     FakeWebSocket.plan = [{ frames: [commitCreated, ...frames] }];

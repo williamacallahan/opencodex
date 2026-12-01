@@ -225,7 +225,7 @@ export class CodexWsMetadata {
   }
 
   /** Returns a sanitized control frame, or null for an ordinary Responses event. */
-  consume(event: Record<string, unknown>, bytes: number): string | null {
+  consume(event: Record<string, unknown>, bytes: number, observePreserved?: (preserved: boolean) => void): string | null {
     if (this.ended) return null;
     if (event.type !== "codex.rate_limits" && event.type !== "codex.response.metadata") return null;
     if (bytes > CODEX_WS_METADATA_MAX_BYTES) throw new Error("codex websocket metadata frame exceeds the size limit");
@@ -245,9 +245,14 @@ export class CodexWsMetadata {
     if (["primary", "secondary", "tertiary"].some(window => updates.has(`x-codex-${window}-used-percent`))) {
       this.publishQuota(updates);
     }
-    return event.type === "codex.response.metadata"
-      ? JSON.stringify({ type: event.type, headers: safeResponseHeaders(updates, this.context) })
-      : JSON.stringify(rateLimitsFrame(event));
+    const frame = event.type === "codex.response.metadata"
+      ? { type: event.type, headers: safeResponseHeaders(updates, this.context) }
+      : rateLimitsFrame(event);
+    if (observePreserved) {
+      // Key order is not evidence of filtered data. Observation cannot fail the exchange.
+      try { observePreserved(Bun.deepEquals(event, frame, true)); } catch { /* observation stays unproved */ }
+    }
+    return JSON.stringify(frame);
   }
 
   finish(): void {

@@ -624,9 +624,11 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       const { type } = normalized;
       let relayText = normalized.text;
       let controlFrame = false;
+      let controlPreserved = false;
       if (metadata) {
         try {
-          const sanitized = metadata.consume(normalized.payload, rawEncodedText.byteLength);
+          const sanitized = metadata.consume(normalized.payload, rawEncodedText.byteLength,
+            comboEvidence && upstreamFrames <= MAX_COMBO_WS_OBSERVED_FRAMES ? preserved => { controlPreserved = preserved; } : undefined);
           if (sanitized !== null) {
             relayText = sanitized;
             controlFrame = true;
@@ -780,7 +782,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       comboEvidence?.observe(normalized.payload, controlFrame,
         refusalEligible && refusalStatus === undefined && !hardStop && !normalized.ambiguousTerminal
         && upstreamFrames <= MAX_COMBO_WS_OBSERVED_FRAMES && upstreamFrames === relayedEvents + controlFrames
-        && (!controlFrame || relayText === normalized.text));
+        && (!controlFrame || controlPreserved));
       if (responseEvidence) {
         if (terminalQuota) responseEvidence.terminalQuota = terminalQuota;
         if (normalized.ambiguousTerminal) responseEvidence.ambiguousTerminal = true;

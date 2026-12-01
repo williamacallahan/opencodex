@@ -106,7 +106,7 @@ export function snapshotMetadataIsSafe(snapshot: Record<string, unknown>, allowW
   if (typeof snapshot.tool_choice === "string" && !["none", "auto", "required"].includes(snapshot.tool_choice)) return false;
   if (snapshot.tool_choice != null && typeof snapshot.tool_choice !== "string") {
     if (!recordWithOnly(snapshot.tool_choice, ["type", "name", "namespace", "function"])
-      || !["function", "custom", "tool_search"].includes(String(snapshot.tool_choice.type))
+      || typeof snapshot.tool_choice.type !== "string" || !["function", "custom", "tool_search"].includes(snapshot.tool_choice.type)
       || (snapshot.tool_choice.name != null && typeof snapshot.tool_choice.name !== "string")
       || (snapshot.tool_choice.namespace != null && typeof snapshot.tool_choice.namespace !== "string")) return false;
     const selected = snapshot.tool_choice.function;
@@ -128,7 +128,7 @@ export function snapshotMetadataIsSafe(snapshot: Record<string, unknown>, allowW
       || (snapshot.text.verbosity != null && typeof snapshot.text.verbosity !== "string")) return false;
     const format = snapshot.text.format;
     if (format != null && (!recordWithOnly(format, ["type", "name", "description", "schema", "strict"])
-      || !["text", "json_object", "json_schema"].includes(String(format.type))
+      || typeof format.type !== "string" || !["text", "json_object", "json_schema"].includes(format.type)
       || (format.name != null && typeof format.name !== "string")
       || (format.description != null && typeof format.description !== "string")
       || (format.schema != null && !isRecord(format.schema))
@@ -253,6 +253,11 @@ export class NativeComboWsEvidence {
 
   observe(frame: Record<string, unknown>, unchangedControl: boolean, completePrefix: boolean): void {
     if (this.prefix.kind === "excluded" || this.prefix.kind === "terminal") return;
+    try { this.inspect(frame, unchangedControl, completePrefix); }
+    catch { this.prefix = { kind: "excluded" }; } // Diagnostics must not interrupt WebSocket settlement.
+  }
+
+  private inspect(frame: Record<string, unknown>, unchangedControl: boolean, completePrefix: boolean): void {
     if (completePrefix && (frame.sequence_number === undefined || (typeof frame.sequence_number === "number"
       && Number.isSafeInteger(frame.sequence_number) && frame.sequence_number >= 0))) {
       if (unchangedControl) return;
