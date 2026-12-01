@@ -48,6 +48,7 @@ function hubState(overrides: Partial<HubStateDTO> = {}): HubStateDTO {
     oauth: [{ provider: "xai", loggedIn: true }],
     subagentModels: ["xai/grok-4.6"],
     truncated: false,
+    scoped: false,
     claudeCode: { enabled: true },
     ...overrides,
   };
@@ -137,6 +138,11 @@ describe("fetchHubState", () => {
     const { truncated: _dropped, ...withoutFlag } = hubState();
     const older = await fetchHubState(OWNER.serverUrl, "ocx_data_x", { fetchImpl: jsonFetch(withoutFlag) });
     expect(older.truncated).toBe(false);
+    // `scoped` follows the same rule: an older hub that omits it never filtered.
+    const { scoped: _scoped, ...withoutScoped } = hubState();
+    expect(parseHubStateBody(withoutScoped)!.scoped).toBe(false);
+    expect(parseHubStateBody(hubState({ scoped: true }))!.scoped).toBe(true);
+    expect(parseHubStateBody({ ...hubState(), scoped: "yes" })).toBeNull();
     // A present non-boolean is still refused, like every other field in this contract.
     expect(parseHubStateBody({ ...hubState(), truncated: "yes" })).toBeNull();
   });

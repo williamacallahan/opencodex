@@ -381,13 +381,6 @@ export function scopeNamesProvider(scope: AdmissionModelScope | undefined, provi
   return scope.models.some(model => model.startsWith(prefix));
 }
 
-/** Whether this scope names any provider at all, so a caller can refuse before reading provider state. */
-export function scopeNamesAnyProvider(scope: AdmissionModelScope | undefined): boolean {
-  if (!scope) return true;
-  return (scope.allOf?.every(scopeNamesAnyProvider) ?? true)
-    && (scope.providers.length > 0 || scope.models.length === 0 || scope.models.some(model => model.includes("/")));
-}
-
 /**
  * What the admitted key may see in every model-list format: a row is listed exactly when its
  * DECLARED provider and model id are in the key's scope, as the OpenAI list has always done. This is

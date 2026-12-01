@@ -86,6 +86,11 @@ export interface HubStateDTO {
    * the same class of confident-and-wrong report #4236 is about.
    */
   truncated: boolean;
+  /**
+   * A key scope removed providers, logins or roster rows from the lists above, so they are what
+   * this key may see rather than everything the hub has. Absent from an older hub, read as false.
+   */
+  scoped: boolean;
   claudeCode: { enabled: boolean };
 }
 
@@ -127,6 +132,9 @@ export function parseHubStateBody(value: unknown): HubStateDTO | null {
   // present non-boolean is still refused, like every other field here.
   if (raw.truncated !== undefined && typeof raw.truncated !== "boolean") return null;
   const truncated = raw.truncated === true;
+  // Same rule for `scoped`: an older hub never filtered, so absent reads as false.
+  if (raw.scoped !== undefined && typeof raw.scoped !== "boolean") return null;
+  const scoped = raw.scoped === true;
 
   const providers: HubStateProvider[] = [];
   for (const row of raw.providers) {
@@ -177,6 +185,7 @@ export function parseHubStateBody(value: unknown): HubStateDTO | null {
     oauth,
     subagentModels,
     truncated,
+    scoped,
     claudeCode: { enabled },
   };
 }

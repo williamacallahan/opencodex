@@ -106,6 +106,8 @@ export type CliRemoteHubStatus = {
   subagentModels: string[];
   /** The hub hit one of its own caps, so the lists above are a prefix and the report says so. */
   truncated: boolean;
+  /** A key scope filtered the hub's lists, so they are only what this key may see. */
+  scoped: boolean;
   /** The hub's own Claude Code toggle; a client cannot infer it from local config. */
   claudeCodeEnabled: boolean | null;
   /**
@@ -488,6 +490,7 @@ export function disconnectedRemoteHubStatus(): CliRemoteHubStatus {
     oauth: [],
     subagentModels: [],
     truncated: false,
+    scoped: false,
     claudeCodeEnabled: null,
   };
 }
@@ -601,6 +604,7 @@ export async function collectRemoteHubStatus(
     oauth: resolved.state?.oauth ?? [],
     subagentModels: resolved.state?.subagentModels ?? [],
     truncated: resolved.state?.truncated === true,
+    scoped: resolved.state?.scoped === true,
     claudeCodeEnabled: resolved.state ? resolved.state.claudeCode.enabled : null,
     ...(link ? { link } : {}),
   };
@@ -653,12 +657,13 @@ export function remoteHubStatusLines(remoteHub: CliRemoteHubStatus, transport?: 
   const isLink = Boolean(remoteHub.link) || transport === "link";
   const peer = remoteHub.link?.homePhrase ?? `${isLink ? "Home" : "hub"} ${remoteHub.origin ?? (isLink ? "Home" : "hub")}`;
   const subject = isLink ? "the Home" : "the hub";
+  const visible = remoteHub.scoped ? " visible to this key" : "";
   const lines = [
-    `OAuth logins (${peer}):`,
+    `OAuth logins (${peer}${visible}):`,
     ...(remoteHub.oauth.length === 0
       ? [`  (${subject} reported no OAuth providers)`]
       : remoteHub.oauth.map(entry => `  ${entry.provider.padEnd(10)} ${entry.loggedIn ? "✓ logged in" : "✗ not logged in"}`)),
-    `Providers (${peer}):`,
+    `Providers (${peer}${visible}):`,
     ...(remoteHub.providers.length === 0
       ? [`  (${subject} reported no providers)`]
       : remoteHub.providers.map(provider => {
@@ -667,7 +672,7 @@ export function remoteHubStatusLines(remoteHub: CliRemoteHubStatus, transport?: 
         const credential = provider.hasCredential ? "credential stored" : `no API key (authMode ${provider.authMode ?? "key"})`;
         return `  ${provider.name.padEnd(10)} ${provider.adapter} — ${credential}${provider.disabled ? ", disabled" : ""}`;
       })),
-    `Delegable models (${peer}): ${remoteHub.subagentModels.length === 0 ? "none" : remoteHub.subagentModels.join(", ")}`,
+    `Delegable models (${peer}${visible}): ${remoteHub.subagentModels.length === 0 ? "none" : remoteHub.subagentModels.join(", ")}`,
   ];
   if (remoteHub.hubVersion) lines.push(`${remoteHub.link ? "Home" : "Hub"} version: ${remoteHub.hubVersion}`);
   // The hub told us its own lists are a prefix. Saying nothing here would make this report claim

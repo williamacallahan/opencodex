@@ -67,8 +67,8 @@ export function buildHubState(
   // one thing this route told a data-key holder that no other data-plane route does — and a
   // client has no use for it either: it cannot be routed to, so absence IS the truthful report,
   // and `authMode` already explains a present-but-credential-less row without it.
-  const enabledProviders = Object.entries(config.providers ?? {})
-    .filter(([name, provider]) => provider.disabled !== true && (!scope || scope.provider(name)));
+  const enabledAll = Object.entries(config.providers ?? {}).filter(([, provider]) => provider.disabled !== true);
+  const enabledProviders = enabledAll.filter(([name]) => !scope || scope.provider(name));
   const providers: HubStateProvider[] = enabledProviders
     .slice(0, MAX_HUB_STATE_PROVIDERS)
     .map(([name, provider]) => ({
@@ -88,6 +88,11 @@ export function buildHubState(
     .slice(0, MAX_HUB_STATE_OAUTH_PROVIDERS)
     .map(entry => ({ provider: entry.provider, loggedIn: entry.loggedIn === true }));
   const rosterBeforeCap = uncappedSubagentRoster(config, scope).length;
+  // Said out loud, like `truncated`: a scoped key's lists are what it may see, not the hub's.
+  const scoped = scope !== undefined
+    && (enabledProviders.length < enabledAll.length
+      || logins.length < allLogins.length
+      || rosterBeforeCap < uncappedSubagentRoster(config).length);
   // Said out loud rather than silently: the caps are a prefix, and a client presenting a prefix
   // as the whole list is the same confident-and-wrong report this route exists to prevent.
   const truncated = enabledProviders.length > MAX_HUB_STATE_PROVIDERS
@@ -102,6 +107,7 @@ export function buildHubState(
     oauth,
     subagentModels: hubSubagentRoster(config, scope),
     truncated,
+    scoped,
     // Same predicate the launch path uses: absence means enabled.
     claudeCode: { enabled: config.claudeCode?.enabled !== false },
   };

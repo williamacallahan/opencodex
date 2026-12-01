@@ -17,7 +17,6 @@ import {
   MODEL_NOT_ALLOWED_FOR_KEY,
   resolveAdmissionModelScope,
   routeAllowedByScope,
-  scopeNamesAnyProvider,
   scopeNamesProvider,
 } from "../../src/server/admission-model-scope";
 import { buildCatalogEntriesFromObservedState } from "../../src/codex/catalog/build-entries";
@@ -580,15 +579,17 @@ describe("per-key model and provider scope", () => {
       const state = async (key: string) => {
         const response = await fetch(new URL("/v1/hub-state", server.url), { headers: { authorization: `Bearer ${key}` } });
         expect(response.status).toBe(200);
-        return (await response.json()) as { providers: Array<{ name: string }>; subagentModels: string[] };
+        return (await response.json()) as { providers: Array<{ name: string }>; subagentModels: string[]; scoped: boolean };
       };
       const scoped = await state(betaKey);
       expect(scoped.providers.map(provider => provider.name)).toEqual(["beta-host"]);
       expect(scoped.subagentModels).toEqual(["beta-host/small"]);
+      expect(scoped.scoped).toBe(true);
       expect(JSON.stringify(scoped)).not.toContain("alpha-host");
       const open = await state(OTHER_KEY);
       expect(open.providers.map(provider => provider.name).sort()).toEqual(["alpha-host", "beta-host"]);
       expect(open.subagentModels).toEqual(["alpha-host/large", "beta-host/small"]);
+      expect(open.scoped).toBe(false);
     });
   }, { timeout: SERVER_BUDGET_MS });
 
@@ -603,10 +604,32 @@ describe("per-key model and provider scope", () => {
     }, async server => {
       const response = await fetch(new URL("/v1/hub-state", server.url), { headers: { authorization: `Bearer ${bareKey}` } });
       expect(response.status).toBe(200);
-      const state = (await response.json()) as { providers: unknown[]; oauth: unknown[]; subagentModels: string[] };
+      const state = (await response.json()) as { providers: unknown[]; oauth: unknown[]; subagentModels: string[]; scoped: boolean };
+      expect(state.scoped).toBe(true);
       expect(state.providers).toEqual([]);
       expect(state.oauth).toEqual([]);
       expect(state.subagentModels).toEqual(["alpha-host/small"]);
+    });
+  }, { timeout: SERVER_BUDGET_MS });
+
+  test("GET /v1/hub-state judges a self-namespaced model id whole", async () => {
+    const selfKey = "ocx_data_" + "k".repeat(40);
+    await withListServer({
+      providers: {
+        ...ALPHA_BETA_PROVIDERS,
+        orcarouter: { adapter: "openai-chat", baseUrl: "https://orca.test/v1", liveModels: false, models: ["orcarouter/auto", "other"] },
+      },
+      runtimeRole: "hub",
+      subagentModels: ["orcarouter/auto", "orcarouter/other"],
+      subagentModelsVersion: SUBAGENT_MODELS_VERSION,
+      apiKeys: [{ id: "self", name: "self", key: selfKey, createdAt: AT, allowedModels: ["orcarouter/orcarouter/auto"] }],
+    }, async server => {
+      const response = await fetch(new URL("/v1/hub-state", server.url), { headers: { authorization: `Bearer ${selfKey}` } });
+      expect(response.status).toBe(200);
+      const state = (await response.json()) as { subagentModels: string[] };
+      // `orcarouter/auto` routes whole (router: known.includes(modelId)), so it is the destination
+      // `orcarouter/orcarouter/auto` grants; decoding it to bare `auto` would have hidden it.
+      expect(state.subagentModels).toEqual(["orcarouter/auto"]);
     });
   }, { timeout: SERVER_BUDGET_MS });
 });
@@ -621,8 +644,6 @@ describe("a scope names a provider only by grant or provider-qualified model", (
     expect(scopeNamesProvider(qualified, "beta-host")).toBe(false);
     const bare = admissionModelScopeOf({ allowedModels: ["large"] });
     expect(scopeNamesProvider(bare, "alpha-host")).toBe(false);
-    expect(scopeNamesAnyProvider(bare)).toBe(false);
-    expect(scopeNamesAnyProvider(qualified)).toBe(true);
     expect(scopeNamesProvider(undefined, "alpha-host")).toBe(true);
   });
 
