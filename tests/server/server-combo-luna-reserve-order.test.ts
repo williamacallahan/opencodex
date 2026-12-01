@@ -954,6 +954,23 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
     expect(result.status).toBe(499); expect(calls).toEqual(["native:gpt-6-luna"]);
   });
 
+  test.each([false, true])("native-only owner refusal ports only a portable turn (bound: %s)", async bound => {
+    const cfg = config({}, [{ provider: "openai", model: "gpt-6-luna" }]);
+    await issueOwner(cfg);
+    updateAccountQuota(A, 100, now + 86_400_000);
+    updateAccountQuota(B, 40, now + 86_400_000);
+    recordCodexUpstreamOutcome(cfg, A, 429, { modelId: "gpt-reserve", poolReserve: true, now });
+    native = body => sse(body.model, "ok");
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const result = await post(cfg, bound ? { ...ownerDelta, prompt: { id: "pmpt_fixture" } } : ownerDelta, ownerLane, undefined, { logCtx });
+    expect(result.status).toBe(bound ? 429 : 200);
+    expect(calls).toEqual(bound ? [] : ["native:gpt-6-luna"]);
+    if (!bound) {
+      expect(nativeAccounts).toEqual([`fixture-workspace-${B}`]);
+      expect(logCtx.attempts?.[0]).toMatchObject({ status: 429, sendCount: 0 });
+    }
+  });
+
   test("a paused issuer cannot release its bound turn", async () => {
     const cfg = config(); await issueOwner(cfg);
     cfg.pausedCodexAccountIds = [A];
