@@ -107,10 +107,11 @@ fallback. `tests/server/agy-passthrough.test.ts` and
 - A body naming `project` goes to an account that owns that project: the stored
   `credential.projectId`, or the project Google returned on a `loadCodeAssist` this lane relayed for
   that account. Google can hand several accounts the same project (two pooled sign-ins shared one on
-  2026-11-22), so among owners a bound warm conversation (`body.session`) wins first, then any pending
-  manual selection, then the caller's own account on sessionless calls, and otherwise the least-used
-  owner that is not cooling down (falling back to the first usable owner). An unowned project is a local
-  400; a project whose owners are all paused or reauth-marked is a local 503.
+  2026-11-22), so among owners a bound warm conversation (`body.session`) wins first, then sessionless
+  calls (`agent_monitoring`) on a fresh bound caller, then an idle (30m–24h) bound conversation on its
+  10pp-rebalance check, then any pending manual selection for an unbound placement, and otherwise the
+  least-used owner that is not cooling down (falling back to the first usable owner). An unowned
+  project is a local 400; a project whose owners are all paused or reauth-marked is a local 503.
 - **Per-session persisted affinity (`src/server/agy-session-affinity-store.ts`).** Every request carrying
   a session identifier (`trajectory_id`, `sessionId`, or top-level `trajectoryId` from `agyBodyView`) is
   pinned to its serving account by a SHA-256 session digest in `agy-session-affinity.json` under the
@@ -138,14 +139,17 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   - Learning the project with a request of the hub's own (a background copy of a caller's `loadCodeAssist`, or a try-and-resend of the caller's turn): Antigravity accounts carry only agy's own requests under nativeHarnessOnly.
 
   To use a new account at once, start one agy session from a fresh sign-in.
-- A project-less call (`loadCodeAssist`, `writeTrajectoryAcls`) stays on the account this caller last
-  used, keyed by a SHA-256 of the caller's own bearer, unless that account is cooling down; otherwise it
-  takes the least-used eligible account that owns the caller's current project, else the least-used eligible account. agy calls `loadCodeAssist` at least once per turn, so a
-  cooled account loses new turns at that boundary and the project agy caches then matches.
+- A project-less call with a session (`writeTrajectoryAcls`) uses the session's persisted affinity (staying on
+  its pinned account while usable, even during cooldown) or, if unpinned on `!mayRotate`, falls back to the
+  caller's fresh usable account without consuming manual picks. A sessionless project-less call (`loadCodeAssist`)
+  stays on the caller's account across the 6-hour caller TTL (`CALLER_AFFINITY_TTL_MS`), rebalances at
+  `loadCodeAssist` once >= 10pp gap exists (unless `steered` is still waiting on Turn 1), and otherwise moves
+  off a cooling account to a same-project owner.
 - A learned project is bound to the sign-in it was returned to: another login in the slot voids it,
-  and it is written back to the stored credential only while that sign-in still holds the slot. The caller map is process-local and
-  bounded; a restart, or agy refreshing its own token (about hourly), starts a new caller, whose next
-  `loadCodeAssist` may land on another account.
+  and it is written back to the stored credential only while that sign-in still holds the slot. While
+  `callerAccounts` is process-local (rebuilt by `loadCodeAssist` on restart or hourly bearer refreshes),
+  per-session conversation pins in `agy-session-affinity.json` persist across both restarts and bearer
+  rotations until 24 hours idle or a slot login change.
 - A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/<key>/recheck/<run id>`, scheduled outside the
   hub (`agy-recheck`, which gives each invocation its own id). The path admits only the calls `agy models` was seen
   sending (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `fetchAvailableModels`,

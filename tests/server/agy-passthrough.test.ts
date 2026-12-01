@@ -1285,4 +1285,101 @@ describe("agy pass-through public HTTP lane", () => {
       stopNativePromptCacheObservations();
     }
   });
+
+  test("graceful shutdown flush persists buffered session affinity without explicit flushAgySessionAffinity()", async () => {
+    await launch();
+    const { drainAndShutdown } = await import("../../src/server/lifecycle");
+    const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { agyAffinityPath } = await import("../../src/server/agy-session-affinity-store");
+    const { existsSync } = await import("node:fs");
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    const s1 = "dddd4444-4444-4444-8444-444444444444";
+    setUsage(acctA, 10, now);
+    setUsage(acctB, 70, now);
+
+    const turnBody = JSON.stringify({
+      project: "shared-pin-project",
+      requestId: "req-shutdown-flush",
+      model: "gemini-3.8-flash",
+      request: { contents: [{ role: "user", parts: [{ text: "hello" }] }], labels: { trajectory_id: s1 } },
+    });
+    expect((await post("streamGenerateContent?alt=sse", turnBody, { authorization: "Bearer agy-shutdown-bearer" })).status).toBe(200);
+    expect(existsSync(agyAffinityPath(home))).toBe(false);
+
+    // Graceful server drain awaits registerOptionalAsyncFlushHook without waiting for the 1s debounce timer.
+    expect(await drainAndShutdown(proxy, 5_000)).toBe(true);
+    proxy = undefined;
+    expect(existsSync(agyAffinityPath(home))).toBe(true);
+
+    setUsage(acctA, 90, now + 5_000);
+    setUsage(acctB, 10, now + 5_000);
+    resetAgyAccountState({ preservePersisted: true });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "after-shutdown", mayRotate: false, session: s1 }, now + 60_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+  });
+
+  test("idle pinned sessions (30m-24h), bound callers, and unpinned writeTrajectoryAcls do not steal one-shot active selections", async () => {
+    await launch();
+    const { AGY_CACHE_LIFETIME_MS, chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    const admin = readFileSync(join(home, "admin-api-token"), "utf8").trim();
+    const setActiveViaApi = async (accountId: string) => fetch(new URL("/api/oauth/accounts/active", `http://127.0.0.1:${proxy!.port}`), {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-opencodex-api-key": admin },
+      body: JSON.stringify({ provider: "google-antigravity", accountId }),
+    });
+
+    const allAccounts = getAccountSet("google-antigravity")!.accounts;
+    const markOthersBusy = (at: number) => {
+      for (const rest of allAccounts.slice(2)) setUsage(rest, 90, at);
+    };
+    setUsage(acctA, 10, now);
+    setUsage(acctB, 60, now);
+    markOthersBusy(now);
+    const sIdle = "eeee5555-5555-4555-8555-555555555555";
+    const sLegacy = "ffff6666-6666-4666-8666-666666666666";
+    const sNew = "00007777-7777-4777-8777-777777777777";
+
+    // Bind caller-bound and sIdle onto acctA.
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-bound", mayRotate: true }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-bound", mayRotate: false, session: sIdle }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // Advance past 30m idle (still within 24h TTL and < 10pp advantage on acctB) and select acctB.
+    const tIdle = now + AGY_CACHE_LIFETIME_MS + 1_000;
+    setUsage(acctA, 10, tIdle);
+    setUsage(acctB, 60, tIdle);
+    markOthersBusy(tIdle);
+    expect((await setActiveViaApi(acctB.id)).status).toBe(200);
+
+    // 1. Unpinned writeTrajectoryAcls on fresh caller-bound stays on acctA without stealing acctB.
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-bound", mayRotate: false, session: sLegacy }, tIdle))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    // 2. Idle pinned sIdle (31m) re-evaluates by 10pp margin, stays on acctA, and does not steal acctB.
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-bound", mayRotate: false, session: sIdle }, tIdle + 1_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    // 3. New conversation sNew consumes the one-shot acctB selection, while caller-bound stays on acctA for monitoring & loadCodeAssist.
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-bound", mayRotate: false, session: sNew }, tIdle + 2_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-bound", mayRotate: false }, tIdle + 3_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-bound", mayRotate: true }, tIdle + 4_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // 4. Repeated loadCodeAssist on a steered unbound caller holds the steered pick until its first turn arrives.
+    const tSteer = tIdle + 10_000;
+    setUsage(acctA, 10, tSteer);
+    setUsage(acctB, 60, tSteer);
+    markOthersBusy(tSteer);
+    expect((await setActiveViaApi(acctB.id)).status).toBe(200);
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-steered-twice", mayRotate: true }, tSteer))
+      .toEqual({ kind: "account", accountId: acctB.id });
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-steered-twice", mayRotate: true }, tSteer + 5_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-steered-twice", mayRotate: false, session: "12348888-8888-4888-8888-888888888888" }, tSteer + 6_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+  });
 });

@@ -313,23 +313,27 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     }
     const callerEntry = callerAccounts.get(request.callerKey);
     const callerAccount = callerEntry?.accountId;
-    // Keep sessionless calls (e.g. agent_monitoring) on the caller's existing owner so they do not consume a one-shot manual pick.
-    if (digest === undefined && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount)) {
-      rememberCaller(request.callerKey, callerAccount, now, Boolean(callerEntry?.steered));
+    const callerFresh = callerEntry !== undefined && now - callerEntry.at < CALLER_AFFINITY_TTL_MS;
+    // Keep sessionless calls (e.g. agent_monitoring) on the caller's fresh existing owner so they do not consume a one-shot manual pick.
+    if (digest === undefined && callerFresh && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount)) {
+      rememberCaller(request.callerKey, callerAccount, now, Boolean(callerEntry.steered));
       return { kind: "account", accountId: callerAccount };
+    }
+    // Cache-expired bound sessions (30m–24h) rebalance only by the 10pp rule and never spend manual active-account picks.
+    if (pinned && eligibleOwnerSet.has(pinned.accountId)) {
+      const accountId = rebalancedAccount(pinned.accountId, eligibleOwners.filter(id => id !== pinned.accountId), now, rosterById);
+      sessionAffinity.set(digest!, accountId, accountSet, now);
+      return { kind: "account", accountId };
     }
     const manualId = takeAgyManualSelection(accountSet, eligibleOwners, eligibleSet, isSpent);
     if (manualId !== undefined) {
       if (digest) sessionAffinity.set(digest, manualId, accountSet, now);
-      rememberCaller(request.callerKey, manualId, now, digest === undefined);
+      if (digest === undefined || callerEntry?.steered === true || callerAccount === undefined) {
+        rememberCaller(request.callerKey, manualId, now, digest === undefined);
+      }
       return { kind: "account", accountId: manualId };
     }
-    if (pinned && eligibleOwnerSet.has(pinned.accountId)) {
-      const accountId = rebalancedAccount(pinned.accountId, eligibleOwners.filter(id => id !== pinned.accountId), now, rosterById);
-      if (digest) sessionAffinity.set(digest, accountId, accountSet, now);
-      return { kind: "account", accountId };
-    }
-    const preferCaller = callerEntry?.steered === true && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount);
+    const preferCaller = callerFresh && callerEntry?.steered === true && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount);
     const ownerId = preferCaller ? callerAccount : leastUsed(eligibleOwners, now, rosterById) ?? owners.find(usableRow)?.id;
     if (!ownerId) return { kind: "project-account-unavailable" };
     if (digest) sessionAffinity.set(digest, ownerId, accountSet, now);
@@ -343,29 +347,31 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       sessionAffinity.set(digest, pinned.accountId, accountSet, now);
       return { kind: "account", accountId: pinned.accountId };
     }
-    const manualId = takeAgyManualSelection(accountSet, eligible, eligibleSet, isSpent);
-    if (manualId !== undefined) {
-      sessionAffinity.set(digest, manualId, accountSet, now);
-      rememberCaller(request.callerKey, manualId, now);
-      return { kind: "account", accountId: manualId };
-    }
     if (pinned && eligibleSet.has(pinned.accountId)) {
       const sameProject = sameProjectEligible(pinned.accountId, rosterById, eligible);
       const accountId = rebalancedAccount(pinned.accountId, sameProject, now, rosterById);
       sessionAffinity.set(digest, accountId, accountSet, now);
       return { kind: "account", accountId };
     }
-    const callerAccount = callerAccounts.get(request.callerKey)?.accountId;
-    if (!request.mayRotate && callerAccount && usable(callerAccount)) {
+    const callerEntry = callerAccounts.get(request.callerKey);
+    const callerAccount = callerEntry?.accountId;
+    const callerFresh = callerEntry !== undefined && now - callerEntry.at < CALLER_AFFINITY_TTL_MS;
+    if (!request.mayRotate && callerFresh && callerAccount !== undefined && usable(callerAccount)) {
       sessionAffinity.set(digest, callerAccount, accountSet, now);
       return { kind: "account", accountId: callerAccount };
+    }
+    const manualId = takeAgyManualSelection(accountSet, eligible, eligibleSet, isSpent);
+    if (manualId !== undefined) {
+      sessionAffinity.set(digest, manualId, accountSet, now);
+      if (callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, manualId, now);
+      return { kind: "account", accountId: manualId };
     }
     const accountId = leastUsed(eligible, now, rosterById);
     if (accountId === undefined) {
       return { kind: "pool-exhausted", retryAfterSeconds: genericFailoverRetryAfterSeconds(ANTIGRAVITY_OAUTH_STORE_KEY, now) };
     }
     sessionAffinity.set(digest, accountId, accountSet, now);
-    rememberCaller(request.callerKey, accountId, now);
+    if (callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, accountId, now);
     return { kind: "account", accountId };
   }
 
@@ -377,7 +383,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   const sameProject = sameProjectEligible(previous?.accountId, rosterById, eligible);
   if (previous && now - previous.at < CALLER_AFFINITY_TTL_MS
     && (request.mayRotate ? eligibleSet.has(previous.accountId) : usable(previous.accountId))) {
-    const accountId = request.mayRotate
+    const accountId = request.mayRotate && !previous.steered
       ? rebalancedAccount(previous.accountId, sameProject, now, rosterById)
       : previous.accountId;
     rememberCaller(request.callerKey, accountId, now, Boolean(previous.steered && accountId === previous.accountId));
