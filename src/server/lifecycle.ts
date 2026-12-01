@@ -55,7 +55,13 @@ let sessionLaneAdmitted = 0;
 let sessionLaneRejected = 0;
 const knownTurnControllers = new WeakSet<AbortController>();
 let turnReleaseMisses = 0;
-let shutdownDraining = false;
+/**
+ * One process-lifetime shutdown state, so every predicate below derives from one value instead of
+ * re-reading a latch: `serving` admits inference and reports ready; `draining` refuses it and
+ * reports pending.
+ */
+type ShutdownPhase = "serving" | "draining";
+let shutdownPhase: ShutdownPhase = "serving";
 const temporaryDrainOwners = new Set<symbol>();
 const nativeMainDrainOwners = new Set<symbol>();
 const temporaryDrainWaiters = new Set<() => void>();
@@ -94,7 +100,7 @@ function notifyTemporaryDrainsSettled(): void {
 
 /** Acquire the single owner-scoped global data-plane fence. */
 export function acquireTemporaryDrain(owner: string): AdmissionLease | null {
-  if (shutdownDraining || temporaryDrainCount() > 0) return null;
+  if (shutdownPhase === "draining" || temporaryDrainCount() > 0) return null;
   const token = Symbol(owner);
   temporaryDrainOwners.add(token);
   let active = true;
@@ -110,7 +116,7 @@ export function acquireTemporaryDrain(owner: string): AdmissionLease | null {
 
 /** Fence only turns that select the native Codex `__main__` account. */
 export function acquireNativeMainProfileDrain(owner: string): AdmissionLease | null {
-  if (shutdownDraining || temporaryDrainCount() > 0) return null;
+  if (shutdownPhase === "draining" || temporaryDrainCount() > 0) return null;
   const token = Symbol(owner);
   nativeMainDrainOwners.add(token);
   let active = true;
@@ -126,12 +132,12 @@ export function acquireNativeMainProfileDrain(owner: string): AdmissionLease | n
 
 /** Permanently fence this process for shutdown; scoped lease release cannot clear it. */
 export function beginShutdownDrain(): boolean {
-  if (shutdownDraining) return false;
-  shutdownDraining = true;
+  if (shutdownPhase === "draining") return false;
+  shutdownPhase = "draining";
   return true;
 }
 
-export function isShutdownDraining(): boolean { return shutdownDraining; }
+export function isShutdownDraining(): boolean { return shutdownPhase === "draining"; }
 
 export function waitForTemporaryDrains(): Promise<void> {
   if (temporaryDrainCount() === 0) return Promise.resolve();
@@ -171,7 +177,7 @@ export function resetLifecycleDrainStateForTests(): void {
   nativeMainSelections = 0;
   for (const resolve of temporaryDrainWaiters) resolve();
   temporaryDrainWaiters.clear();
-  shutdownDraining = false;
+  shutdownPhase = "serving";
   serverStopFlights = new WeakMap<ReturnType<typeof Bun.serve>, Promise<void>>();
   serverStartupReleaseFlights = new WeakMap<ReturnType<typeof Bun.serve>, Promise<void>>();
   releaseServerStartupLifecycleImpl = releaseNativeMainStartupLifecycle;
@@ -377,7 +383,7 @@ export function unregisterTurn(ac: AbortController): void {
 }
 /** Marks a 503 sent before the request was read, which a holding gate may safely replay. */
 export const RESTARTING_HEADER = "X-OpenCodex-Restarting";
-export function isDraining(): boolean { return shutdownDraining || temporaryDrainOwners.size > 0; }
+export function isDraining(): boolean { return shutdownPhase === "draining" || temporaryDrainOwners.size > 0; }
 /** A real drain, or a usage ledger that is not proved fit to take rows: the question every inference dispatch asks, as opposed to work that never appends a usage row. */
 export function inferenceRefused(): boolean { return isDraining() || usageLedgerAdmissionStatus() !== "ready" || usageLedgerUnderPressure(); }
 export function getActiveTurnCount(): number { return turnGate.metrics().active; }
@@ -657,7 +663,7 @@ export async function drainAndShutdown(
       }
     } finally {
       await releaseServerStartupLifecycle(s);
-      // shutdownDraining is a process-lifetime latch. A stopped server must
+      // The shutdown phase is a process-lifetime state. A stopped server must
       // never resume admission merely because shutdown cleanup returned.
     }
   }
