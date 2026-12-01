@@ -352,7 +352,23 @@ test("row keys survive a failed reopen, so a later delete still reaches its row 
   expect(adoptStoredThreadRows(key(), Date.now())).toEqual([]);
 });
 
-test("re-binding an unchanged thread or issuer coalesces as a touch instead of an immediate transaction", async () => {
+test("reading all scopes cannot delete a pending bind that replaced a stale identity", async () => {
+  const affinity = await import("../../src/codex/routing/thread-affinity");
+  registerThreadAffinityLiveState();
+  lease = acquireSpendLedgerOwner();
+  seed();
+  const k = key();
+  affinity.bindThreadAffinity(k, "account-a", Date.now());
+  flushCodexAffinityStoreForTests();
+  const replacementFence = seed();
+  affinity.bindThreadAffinity(k, "account-a", Date.now());
+  expect(affinity.getThreadAffinityScopes(k)?.get("legacy")?.identityFence).toBe(replacementFence);
+  lease.release();
+  lease = acquireSpendLedgerOwner();
+  expect(adoptStoredThreadRows(key(), Date.now()).map(row => row.fence)).toEqual([replacementFence]);
+});
+
+test("touches and rebinds are visible to routing before the batch reaches disk", async () => {
   const affinity = await import("../../src/codex/routing/thread-affinity");
   registerThreadAffinityLiveState();
   lease = acquireSpendLedgerOwner();
@@ -375,31 +391,41 @@ test("re-binding an unchanged thread or issuer coalesces as a touch instead of a
     generation: 1,
     chatgptAccountId: "chat-a",
   });
-  await Promise.resolve();
   flushCodexAffinityStoreForTests();
-
-  const originalExec = Database.prototype.exec;
-  let begins = 0;
-  Database.prototype.exec = function (sql: string) {
-    if (sql === "BEGIN IMMEDIATE") begins += 1;
-    return originalExec.call(this, sql);
-  };
+  const disk = new Database(path(), { readonly: true });
   try {
+    const pin = disk.query("SELECT account_id, last_used_at FROM threads");
+    const issuer = disk.query("SELECT account_id, last_used_at FROM issuers");
+    const original = { account_id: "account-a", last_used_at: now - 2_000 };
     affinity.bindThreadAffinity(threadKey, "account-a", now - 1_000, "shared");
     affinity.rememberConversationStateIssuer(threadKey, "account-a", now - 1_000, {
-      generation: 1,
-      chatgptAccountId: "chat-a",
+      generation: 1, chatgptAccountId: "chat-a",
     });
-    await Promise.resolve();
-    expect(begins).toBe(0);
     expect(affinity.getThreadAffinity(threadKey, "shared")?.lastUsedAt).toBe(now - 1_000);
     expect(affinity.peekConversationStateIssuer(threadKey, now - 1_000)).toBe("account-a");
+    await Promise.resolve();
+    expect(pin.all()).toEqual([original]);
+    expect(issuer.all()).toEqual([original]);
+    flushCodexAffinityStoreForTests();
+    const touched = { account_id: "account-a", last_used_at: now - 1_000 };
+    expect(pin.all()).toEqual([touched]);
+    expect(issuer.all()).toEqual([touched]);
 
     affinity.bindThreadAffinity(threadKey, "account-b", now - 500, "shared");
+    affinity.rememberConversationStateIssuer(threadKey, "account-b", now - 500, {
+      generation: 1, chatgptAccountId: "chat-b",
+    });
+    expect(affinity.getThreadAffinity(threadKey, "shared")?.accountId).toBe("account-b");
+    expect(affinity.peekConversationStateIssuer(threadKey, now - 500)).toBe("account-b");
     await Promise.resolve();
-    expect(begins).toBe(1);
+    expect(pin.all()).toEqual([touched]);
+    expect(issuer.all()).toEqual([touched]);
+    flushCodexAffinityStoreForTests();
+    const rebound = { account_id: "account-b", last_used_at: now - 500 };
+    expect(pin.all()).toEqual([rebound]);
+    expect(issuer.all()).toEqual([rebound]);
   } finally {
-    Database.prototype.exec = originalExec;
+    disk.close();
   }
 
   // A bind recorded before the anchor is known must still insert into SQLite once the anchor exists.

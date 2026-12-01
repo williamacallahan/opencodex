@@ -113,10 +113,10 @@ type Scope = {
   persistedThreads: Map<string, string>;
   persistedIssuers: Map<string, string>;
   consulted: Set<string>;
-  timer?: ReturnType<typeof setTimeout>;
+  batch?: { timer: ReturnType<typeof setTimeout>; full: boolean };
   pruneTimer?: ReturnType<typeof setInterval>;
-  scheduled: boolean;
 };
+const BATCH_SIZE = 256;
 const TTL = 24 * 60 * 60_000;
 const BASE_SCOPES = [
   "shared",
@@ -171,7 +171,7 @@ function retire(): void {
   // home needs them to re-derive row keys for pins that are still live in memory.
   // Row keys too: after an anchor is evicted they are the only way a delete can still reach its row.
   if (s.db && !s.poisoned) carried = { home: s.home, anchors: s.anchors, threadKeys: s.threadKeys, issuerKeys: s.issuerKeys };
-  if (s.timer) clearTimeout(s.timer);
+  cancelBatch(s);
   if (s.pruneTimer) clearInterval(s.pruneTimer);
   try {
     s.db?.close();
@@ -429,7 +429,6 @@ function scope(acquiredHome?: string): Scope | undefined {
     persistedThreads: new Map(),
     persistedIssuers: new Map(),
     consulted: new Set(),
-    scheduled: false,
   };
   const prior = carried;
   carried = undefined;
@@ -534,32 +533,31 @@ function poison(s: Scope): void {
   s.issuerKeys.clear();
   s.persistedThreads.clear();
   s.persistedIssuers.clear();
-  if (s.timer) clearTimeout(s.timer);
+  cancelBatch(s);
   warning();
 }
 function enqueue(s: Scope, op: Op): void {
   // Preserve structural ordering; only clearAll supersedes the whole log.
   if (op.kind === "clearAll") s.log = [];
   s.log.push(op);
-  if (s.log.length > 16384) {
-    poison(s);
-    return;
-  }
-  if (!s.scheduled) {
-    s.scheduled = true;
-    queueMicrotask(() => {
-      s.scheduled = false;
-      if (current === s && !isPassiveRead()) flush(s, false);
-    });
-  }
+  if (s.log.length > 16384) poison(s);
+  else scheduleFlush(s);
 }
-function scheduleTouch(s: Scope): void {
-  if (s.timer) return;
-  s.timer = setTimeout(() => {
-    s.timer = undefined;
-    if (current === s && !isPassiveRead()) flush(s, false);
-  }, 1000);
-  s.timer.unref();
+function cancelBatch(s: Scope): void {
+  if (s.batch) clearTimeout(s.batch.timer);
+  s.batch = undefined;
+}
+function scheduleFlush(s: Scope): void {
+  // Routing reads the live maps. Share the first mutation's deadline; do not postpone it on every turn.
+  const full = s.log.length + s.threads.size + s.issuers.size >= BATCH_SIZE;
+  if (s.batch && (!full || s.batch.full)) return;
+  cancelBatch(s);
+  const timer = setTimeout(() => {
+    s.batch = undefined;
+    if (current === s) flush(s, false);
+  }, full ? 0 : 15_000);
+  timer.unref();
+  s.batch = { timer, full };
 }
 function prune(db: Database, now: number, capRows = true): void {
   for (const table of ["threads", "issuers"])
@@ -615,6 +613,7 @@ function applyTouches(s: Scope, db: Database): void {
  */
 function flush(s: Scope, clean: boolean): boolean {
   if (!s.db || s.disabled || s.poisoned || (!clean && isPassiveRead())) return false;
+  cancelBatch(s);
   const db = s.db;
   for (let attempt = 0; attempt < 2; attempt++) try {
     assertStorageOwned(s.token);
@@ -628,7 +627,7 @@ function flush(s: Scope, clean: boolean): boolean {
       if (op.args.length) db.query(op.sql).run(...op.args);
       else db.exec(op.sql);
       // Touches before every chunk prune, so rows this chunk inserted carry their live last-used time.
-      if ((i + 1) % 256 === 0) {
+      if ((i + 1) % BATCH_SIZE === 0) {
         applyTouches(s, db);
         prune(db, Date.now());
       }
@@ -770,17 +769,12 @@ export function adoptStoredThreadRows(
     }[];
     const result: StoredThreadRow[] = [];
     for (const r of rows) {
-      if (
-        s.log.some(
-          (op) =>
-            op.kind === "deleteScope" && op.key === rk && op.scope === r.scope,
-        ) ||
-        s.log.some(
-          (op) => (op.kind === "deleteAccount" && op.args[0] === r.account_id) ||
-            (op.kind === "deleteKeyAccount" && op.key === rk && op.args[1] === r.account_id),
-        )
-      )
-        continue;
+      // Do not adopt or enqueue cleanup of an old row that the live batch has replaced.
+      if (s.log.some(op =>
+        ((op.kind === "bind" || op.kind === "deleteScope") && op.key === rk && op.scope === r.scope) ||
+        (op.kind === "deleteAccount" && op.args[0] === r.account_id) ||
+        (op.kind === "deleteKeyAccount" && op.key === rk && op.args[1] === r.account_id),
+      )) continue;
       if (
         !validScope(r.scope) ||
         !Number.isFinite(r.created_at) ||
@@ -925,7 +919,7 @@ export function recordThreadTouch(key: string, scopeName: string): void {
   const rk = rowKey(s, key, "conversation");
   if (!rk) return;
   s.threads.set(`${rk}\0${scopeName}`, { key, scope: scopeName, rowKey: rk });
-  scheduleTouch(s);
+  scheduleFlush(s);
 }
 export function recordThreadDelete(key: string, scopeName?: string): void {
   if (isRequestOwnedAffinityKey(key)) return;
@@ -1035,7 +1029,7 @@ export function recordIssuerTouch(key: string): void {
   const rk = rowKey(s, key, "issuer");
   if (!rk) return;
   s.issuers.set(rk, { key, rowKey: rk });
-  scheduleTouch(s);
+  scheduleFlush(s);
 }
 export function recordIssuerDelete(key: string): void {
   if (isRequestOwnedAffinityKey(key)) return;
