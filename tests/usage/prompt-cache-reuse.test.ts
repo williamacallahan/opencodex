@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { fallbackCodexAccountLogLabel } from "../../src/codex/account-label";
 import { classifyCredential } from "../../src/routing/identity-domains";
 import { appOwnedBytesSnapshot, configureAppOwnedMemoryBudget, enforceAppOwnedMemoryBudget, DEFAULT_APP_OWNED_MEMORY_BUDGET_BYTES } from "../../src/lib/app-owned-memory";
 import { walkPromptCachePrefix, type PrefixWalk } from "../../src/server/prompt-cache-prefix";
@@ -216,6 +217,28 @@ describe("prompt cache reuse evidence", () => {
     ledger.resolvePrefix(model, (await prompt()));
     outcome(ledger, model, "unknown", "no_observed_predecessor");
     outcome(ledger, send({ account: null }), "unknown", "hidden_account");
+  });
+
+  test("a credential change names the previous serving account, so a move off a released seat can be told apart", async () => {
+    const { ledger, send, fill, ready } = fixture();
+    (await fill((await prompt()), { account: "oauth:anthropic:acct-a:1" }));
+    const moved = send({ account: "oauth:anthropic:acct-b:1" });
+    (await ready(moved, (await prompt()), 0, 0));
+    const result = outcome(ledger, moved, "unknown", "credential_changed");
+    expect(result.account_move_from).toBe(`anthropic-${fallbackCodexAccountLogLabel("acct-a")}`);
+    expect(result.account_move_since).toBe(0);
+  });
+
+  test("a prefix change on another account still names the account move", async () => {
+    const { ledger, send, fill, ready, time } = fixture();
+    const account = (id: string) => `oauth:anthropic:${id}:1`;
+    const domain = (id: string) => classifyCredential({ credentialId: id, provider: "anthropic", workspaceId: "org" }).cacheDomain;
+    (await fill((await prompt()), { account: account("acct-a"), cacheDomain: domain("acct-a"), conversation: "thread" }));
+    time(3600000);
+    const moved = send({ account: account("acct-b"), cacheDomain: domain("acct-b"), conversation: "thread" });
+    (await ready(moved, (await prompt("changed")), 0, 0));
+    const result = outcome(ledger, moved, "unknown", "prefix_changed");
+    expect(result.account_move_from).toBe(`anthropic-${fallbackCodexAccountLogLabel("acct-a")}`);
   });
 
   test.each([
