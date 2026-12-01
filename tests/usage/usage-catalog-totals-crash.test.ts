@@ -219,6 +219,29 @@ describe("a build that must not write", () => {
     expect(records().find(record => record.segmentId === published.segmentId)).toBeUndefined();
     expect(fixture.durable(binding, catalog => catalog.archiveExpiryCandidate(published.segmentId))).toMatchObject({ raw: { segmentId: published.segmentId }, totals: null });
     expect(CATALOG_TOTALS_MAX_BYTES).toBe(4 * 1024 * 1024);
+
+    // A build killed between create and record leaves its file under the reservation; the next build is oversized.
+    const oversizedOver = async (occupant: string) => {
+      const next = publishSegment(fixture, fixture.ownerCatalog(binding), { content: wide, rows: { known: true, firstMs: AT, lastMs: AT + 4_999 } });
+      fixture.closeCatalogs();
+      fixture.ownerCatalog(binding).reserveTotals(next);
+      fixture.closeCatalogs();
+      const name = join(fixture.storeDir, `totals-${next.segmentId}.json`);
+      writeFileSync(name, occupant);
+      const outcome = await runCatalogTotals({ home: fixture.home, segmentId: next.segmentId }, { spawn: testWorker });
+      return { outcome, name, record: records().find(record => record.segmentId === next.segmentId), segmentId: next.segmentId };
+    };
+    // Its own empty file goes with the reservation, so the segment can expire.
+    const emptied = await oversizedOver("");
+    expect(emptied.outcome).toEqual({ kind: "failed", failure: { reason: "build-error" } });
+    expect(existsSync(emptied.name)).toBe(false);
+    expect(emptied.record).toBeUndefined();
+    expect(fixture.durable(binding, catalog => catalog.archiveExpiryCandidate(emptied.segmentId))).toMatchObject({ raw: { segmentId: emptied.segmentId }, totals: null });
+    // Any other occupant is refused and kept, and its reservation stays for the operator to resolve.
+    const foreign = await oversizedOver("operator bytes");
+    expect(foreign.outcome).toEqual({ kind: "failed", failure: { reason: "io-error", code: "EEXIST" } });
+    expect(readFileSync(foreign.name, "utf8")).toBe("operator bytes");
+    expect(foreign.record).toMatchObject({ phase: "reserved" });
   });
 
   test("a cancellation that lands after the scan leaves no file at the reserved name, and the next build attaches", async () => {

@@ -57,12 +57,15 @@ async function build(
   const record = catalog.reserveTotals(raw);
   if (record.phase === "attached") return { kind: "attached" };
   checkpoint?.("reserved");
-  if (record.phase === "created") {
-    // An earlier build died holding this object: only the file with the recorded identity goes, and the directory is synced before the reset.
-    if (removeIfOwned(path, { objectId: segmentId, ...record.identity }, { lease }, () => lease.held()) === "unexplained") return failed({ reason: "io-error", code: "EEXIST" });
+  // Only the file with the recorded identity goes, and the directory is synced before the record returns to `reserved`.
+  const dropRecordedObject = (identity: FileIdentity): boolean => {
+    if (removeIfOwned(path, { objectId: segmentId, ...identity }, { lease }, () => lease.held()) === "unexplained") return false;
     syncDirectory(binding.storeDir);
-    catalog.resetTotalsObject(raw, record.identity);
-  }
+    catalog.resetTotalsObject(raw, identity);
+    return true;
+  };
+  // An earlier build died holding this object.
+  if (record.phase === "created" && !dropRecordedObject(record.identity)) return failed({ reason: "io-error", code: "EEXIST" });
   const abort = new AbortController();
   const watch = setInterval(() => { if (!lease.held()) abort.abort(); }, SCAN_WATCH_MS);
   let totals;
@@ -80,7 +83,21 @@ async function build(
   const bytes = Buffer.from(JSON.stringify(totals));
   if (bytes.length > CATALOG_TOTALS_MAX_BYTES) {
     if (!lease.held()) return { kind: "pending" };
-    if (!lstatOrUndefined(path)) catalog.clearTotalsReservation(raw);
+    if (lstatOrUndefined(path)) {
+      // A build killed between create and record left its empty file at the name. Take it as that build would have
+      // (the same adoption rule, then its identity recorded) and drop it by that identity, so the reservation can
+      // go and the segment can expire. Any other occupant is refused and left, as in a build that fits.
+      const leftover = new OwnedFd(openOwnObject(path, binding.storeDir));
+      let identity: FileIdentity;
+      try {
+        identity = identityOf(fstatSync(leftover.fd, { bigint: true }));
+        catalog.recordTotalsObject(raw, identity);
+      } finally {
+        leftover.close();
+      }
+      if (!dropRecordedObject(identity)) return failed({ reason: "io-error", code: "EEXIST" });
+    }
+    catalog.clearTotalsReservation(raw);
     return failed({ reason: "build-error" });
   }
   // A cancelled build creates nothing: the catalog would refuse to record the file.
