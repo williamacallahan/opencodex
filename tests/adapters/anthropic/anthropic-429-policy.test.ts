@@ -573,7 +573,11 @@ test("a session whose request draws the account's second strike is served by the
   expect(resolveAnthropicAccountForSession("second-strike-session", config, pausedUntil! + 1).accountId).toBe(a!);
 });
 
-test.each([false, true])("over-threshold transient detour replaces a binding only after the cache idle window (idle=%s)", async idle => {
+test.each([
+  { idleMinutes: 0, nextMinutes: 0, stays: true },
+  { idleMinutes: 61, nextMinutes: 0, stays: false },
+  { idleMinutes: 59, nextMinutes: 6, stays: false },
+])("over-threshold detour (idle $idleMinutes min, next turn after $nextMinutes min, stays=$stays)", async ({ idleMinutes, nextMinutes, stays }) => {
   const { setCachedProviderAccountQuotaForTests } = await import("../../../src/providers/quota");
   const { captureOAuthAccountSelection } = await import("../../../src/oauth/store");
   const { promoteAnthropicActiveAccount } = await import("../../../src/oauth/anthropic-routing");
@@ -583,10 +587,10 @@ test.each([false, true])("over-threshold transient detour replaces a binding onl
   setCachedProviderAccountQuotaForTests("anthropic", a!, { weeklyPercent: 95 });
   setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 1, weeklyPercent: 73 });
   const now = Date.now();
-  bindAnthropicSessionAffinity("over-threshold-sticky", a!, now - (idle ? 61 * 60_000 : 0));
+  bindAnthropicSessionAffinity("over-threshold-sticky", a!, now - idleMinutes * 60_000);
   expect(recordAnthropicAccount429(config, a!, "0.01", now)).toBe(false);
   expect(await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), {
     config, sessionKey: "over-threshold-sticky", model: "claude-opus-5-5",
   })).not.toBeNull();
-  expect(resolveAnthropicAccountForSession("over-threshold-sticky", config, now + 50, null, "claude-opus-5-5").accountId).toBe(idle ? b! : a!);
+  expect(resolveAnthropicAccountForSession("over-threshold-sticky", config, now + nextMinutes * 60_000 + 50, null, "claude-opus-5-5").accountId).toBe(stays ? a! : b!);
 });

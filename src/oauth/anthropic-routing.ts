@@ -1434,8 +1434,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
           || !hasKnownUsage(options.config, bound.accountId, options.model) || isActiveUnderFillFirstThreshold(options.config, bound.accountId, options.model))
         && (anthropicRatePauseUntil(bound.accountId) !== undefined || anthropicRatePausedRecently(bound.accountId)
           || anthropicFamilyRejected(bound.accountId, options.model));
-      if (key && bound && (preserveExcludedAffinity || preservePausedAffinity)) sessionAffinity.set(key, { ...bound, lastUsedAt: now }, set);
-      else bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
+      // A turn sent to a different account does not extend the bound account's cache lifetime.
+      if (!preserveExcludedAffinity && !preservePausedAffinity) bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
     }
     if (manualPreference === undefined || (manualPreference?.accountId === expectedSelection.accountId
       && manualPreference.revision === expectedSelection.revision)) manualPreference = null;
