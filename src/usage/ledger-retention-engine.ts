@@ -16,7 +16,7 @@ import {
   ArchiveTrimError, type CutoverReady, type LiveIdentity, type PendingTrim, type PublishedCutover, type SealedPrefix,
 } from "./archive-catalog-trim";
 import type { LeaseAuthority } from "./archive-lease";
-import { FENCED_DELTA_LIMIT_BYTES, USAGE_LEDGER_TRIM_ATTEMPT_MS, usageLedgerTrimPreparationHeadroom } from "./retention-contract";
+import { FENCED_DELTA_LIMIT_BYTES, USAGE_LEDGER_RETENTION_TARGET_RATIO, USAGE_LEDGER_TRIM_ATTEMPT_MS, usageLedgerTrimPreparationHeadroom } from "./retention-contract";
 import { USAGE_LEDGER_MAX_LINE_BYTES } from "./ledger-scanner";
 import {
   LF, OwnedFd, RowTimeBounds, copyRange, firstBoundaryAtOrAfter, hashRange, lastBoundaryBefore, newCopyTarget, openExclusive,
@@ -29,11 +29,13 @@ import {
 
 /** Free space beyond the successor and the delta that the live volume must keep for appends. */
 const APPEND_RESERVE_BYTES = 64 * 1024 * 1024;
-const RETENTION_TARGET_RATIO = 0.9;
 const CATCH_UP_PASSES = 2;
 
 /** The most a successor may hold: what the trim leaves the ledger after its own growth. */
-export const successorLimit = (maxBytes: number): number => Math.floor(maxBytes * RETENTION_TARGET_RATIO);
+export const successorLimit = (maxBytes: number): number => Math.floor(maxBytes * USAGE_LEDGER_RETENTION_TARGET_RATIO);
+/** The most the kept suffix may hold: 90% of the ceiling, or more when `maxPrefixBytes` caps what one cut archives. */
+const retainedLimit = (input: TrimInput, size: number): number => Math.max(successorLimit(input.maxBytes),
+  size - (input.maxPrefixBytes ?? size) + FENCED_DELTA_LIMIT_BYTES + usageLedgerTrimPreparationHeadroom(input.maxBytes));
 
 export type TrimDeferReason =
   | "source-unavailable" | "source-unsuitable" | "ceiling-too-small" | "no-boundary" | "empty-prefix" | "empty-suffix" | "low-space"
@@ -51,6 +53,7 @@ export interface TrimInput {
   readonly catalog: ArchiveCatalog;
   readonly lease: LeaseAuthority;
   readonly maxBytes: number;
+  readonly maxPrefixBytes?: number;
   readonly bootNonce: string;
   /** Free bytes on the filesystem holding `path`; defaults to `statfs`. */
   readonly freeBytes?: (path: string) => number;
@@ -118,11 +121,11 @@ const defaultFree = (path: string): number => {
 };
 
 /** Whether both volumes can hold what the trim adds; one shared filesystem must hold the sum. */
-function hasSpace(input: TrimInput, prefixBytes: number, suffixBytes: number): boolean {
+function hasSpace(input: TrimInput, prefixBytes: number, suffixBytes: number, keep: number): boolean {
   const free = input.freeBytes ?? defaultFree;
   const { binding } = input;
   // The successor may grow to its limit while it is staged, so that, not today's suffix, is what the volume must hold.
-  const liveNeed = Math.max(suffixBytes, successorLimit(input.maxBytes)) + FENCED_DELTA_LIMIT_BYTES + APPEND_RESERVE_BYTES;
+  const liveNeed = Math.max(suffixBytes, keep) + FENCED_DELTA_LIMIT_BYTES + APPEND_RESERVE_BYTES;
   if (binding.identities.home.mount.source === binding.identities.archive.mount.source) return free(binding.home) >= prefixBytes + liveNeed;
   return free(binding.storeDir) >= prefixBytes && free(binding.home) >= liveNeed;
 }
@@ -133,6 +136,8 @@ interface Captured {
   readonly size: number;
   readonly revision: string;
   readonly cut: number;
+  /** The most the kept suffix may hold, fixed at capture so growth during the cut is judged against the same bound. */
+  readonly keep: number;
 }
 
 /** Open and judge the ledger; a `Deferred` carries the reason the caller reports. */
@@ -152,7 +157,7 @@ function capture(input: TrimInput, deadline: number): Captured | { readonly byte
     const size = Number(stat.size);
     if (!stat.isFile() || stat.nlink !== 1n || !named || named.ino !== stat.ino || !onHomeMount(binding, stat)) return new Deferred("source-unsuitable");
     if (size <= input.maxBytes) return { bytes: size };
-    const target = successorLimit(input.maxBytes);
+    const target = retainedLimit(input, size);
     const room = FENCED_DELTA_LIMIT_BYTES + usageLedgerTrimPreparationHeadroom(input.maxBytes);
     if (target <= room) return new Deferred("ceiling-too-small");
     const check = (): void => {
@@ -165,9 +170,9 @@ function capture(input: TrimInput, deadline: number): Captured | { readonly byte
     if (cut <= 0) return new Deferred("empty-prefix");
     if (cut >= size) return new Deferred("empty-suffix");
     if (size - cut > target) return new Deferred("successor-too-large");
-    if (!hasSpace(input, cut, size - cut)) return new Deferred("low-space");
+    if (!hasSpace(input, cut, size - cut, target)) return new Deferred("low-space");
     kept = true;
-    return { file, identity: liveIdentityOf(binding, stat), size, revision: revisionOf(stat), cut };
+    return { file, identity: liveIdentityOf(binding, stat), size, revision: revisionOf(stat), cut, keep: target };
   } catch (error) {
     if (error instanceof Deferred) return error;
     throw error;
@@ -247,7 +252,7 @@ async function stagePrefix(attempt: Attempt): Promise<void> {
 async function stageSuccessor(attempt: Attempt): Promise<void> {
   const { input, operation, source } = attempt;
   const { binding, catalog, checkpoint } = input;
-  const limit = successorLimit(input.maxBytes);
+  const limit = source.keep;
   ensureAlive(attempt);
   const file = new OwnedFd(openExclusive(successorPathOf(binding, operation.successorObjectId), true));
   const target = newCopyTarget(file.fd);
@@ -295,7 +300,7 @@ async function verifyStaged(attempt: Attempt): Promise<void> {
 /** Append the rows that landed meanwhile, whole rows only; what is left must fit the fenced delta and the successor the ceiling. */
 async function catchUp(attempt: Attempt): Promise<void> {
   const { source, successor, input } = attempt;
-  const limit = successorLimit(input.maxBytes);
+  const limit = source.keep;
   const check = (): void => ensureAlive(attempt);
   for (let pass = 0; pass < CATCH_UP_PASSES; pass++) {
     input.checkpoint?.("catch-up");
@@ -442,7 +447,7 @@ function finalizeTrim(attempt: Attempt, detachedFd: number | undefined): Finaliz
     const finalBytes = Number(stat.size);
     if (finalBytes < attempt.stagedEof) throw new Deferred("source-changed");
     if (finalBytes - attempt.stagedEof > FENCED_DELTA_LIMIT_BYTES) throw new Deferred("oversized-final-delta");
-    if (finalBytes - source.cut > successorLimit(input.maxBytes)) throw new Deferred("successor-too-large");
+    if (finalBytes - source.cut > source.keep) throw new Deferred("successor-too-large");
     const last = Buffer.alloc(1);
     if (readFully(old.fd, last, finalBytes - 1, 1) !== 1 || last[0] !== LF) throw new Deferred("unfenced-tail");
     copyDelta(old.fd, attempt.stagedEof, finalBytes, successor);

@@ -9,7 +9,7 @@ import type { ResolveOutcome } from "./ledger-retention-resolve";
 import type { LedgerStartupOutcome } from "./ledger-retention-startup";
 
 export type RetentionRequest =
-  | { readonly type: "prepare"; readonly ticket: WorkerLeaseTicket; readonly maxBytes: number; readonly attemptMs: number }
+  | { readonly type: "prepare"; readonly ticket: WorkerLeaseTicket; readonly maxBytes: number; readonly maxPrefixBytes?: number; readonly attemptMs: number }
   /** Resolve an operation a crashed process left behind; the worker hashes, the serving thread does not. */
   | { readonly type: "resolve"; readonly ticket: WorkerLeaseTicket }
   /** `detachedFd` is the descriptor the append fence detached; the worker borrows it and the coordinator closes it. */

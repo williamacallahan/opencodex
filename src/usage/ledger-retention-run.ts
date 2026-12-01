@@ -194,7 +194,7 @@ async function withSession<T>(
   }
 }
 
-async function runTrim(input: { home: string; maxBytes: number }, test: LedgerTrimTestOptions | undefined): Promise<LedgerTrimOutcome> {
+async function runTrim(input: { home: string; maxBytes: number; maxPrefixBytes?: number }, test: LedgerTrimTestOptions | undefined): Promise<LedgerTrimOutcome> {
   // A journal still draining belongs to the open appender; a cutover must not start until it is applied and removed.
   if (keptFence() || heldLedgerAppends().fence || ledgerJournalPending()) return { kind: "deferred", reason: "appender-frozen" };
   return withSession<LedgerTrimOutcome>(input.home, "marker", test, reason => ({ kind: "deferred", reason }), async session => {
@@ -202,7 +202,7 @@ async function runTrim(input: { home: string; maxBytes: number }, test: LedgerTr
     const started = Date.now();
     let reply: RetentionReply;
     try {
-      reply = await session.channel.request({ type: "prepare", ticket: ticketFor(session), maxBytes: input.maxBytes, attemptMs }, attemptMs);
+      reply = await session.channel.request({ type: "prepare", ticket: ticketFor(session), maxBytes: input.maxBytes, ...(input.maxPrefixBytes === undefined ? {} : { maxPrefixBytes: input.maxPrefixBytes }), attemptMs }, attemptMs);
     } catch (error) {
       session.cell.release();
       return { kind: "deferred", reason: error instanceof WorkerTimeoutError ? "attempt-timeout" : "worker-failed" };
@@ -312,7 +312,7 @@ function exclusive<T>(run: () => Promise<T>, busy: T): Promise<T> {
   return started;
 }
 
-export function runLedgerTrim(input: { home: string; maxBytes: number }, test?: LedgerTrimTestOptions): Promise<LedgerTrimOutcome> {
+export function runLedgerTrim(input: { home: string; maxBytes: number; maxPrefixBytes?: number }, test?: LedgerTrimTestOptions): Promise<LedgerTrimOutcome> {
   return exclusive(() => runTrim(input, test), { kind: "deferred", reason: "trim-in-progress" });
 }
 
@@ -413,9 +413,9 @@ export function runCatalogTotals(input: { home: string; segmentId: string }, tes
     try {
       const reply = await session.channel.request({ type: "build-totals", ticket: ticketFor(session), segmentId: input.segmentId, pricing: userCostSnapshot() }, test?.attemptMs ?? 30 * 60_000);
       return reply.type === "totals-built" ? reply.outcome : failed;
-    } catch (error) {
+    } catch {
       session.cell.release();
-      return error instanceof WorkerTimeoutError ? { kind: "pending" } : failed;
+      return failed;
     }
   }), { kind: "pending" });
 }

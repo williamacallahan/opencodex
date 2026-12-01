@@ -1,4 +1,5 @@
 {
   "responses-combo-bridge-usage.test.ts": "responses",
-  "server-kiro-usage-log-e2e.test.ts": "server"
+  "server-kiro-usage-log-e2e.test.ts": "server",
+  "server-request-body-read-log.test.ts": "server"
 }

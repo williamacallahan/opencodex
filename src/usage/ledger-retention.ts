@@ -45,7 +45,7 @@ function invoke<T>(cancelledOutcome: T, start: (loaded: typeof Run) => Promise<T
  * one short cutover, swap the successor in, resume. Takes its own lease reference and gives it back only
  * after the worker has exited.
  */
-export function runLedgerTrim(input: { home: string; maxBytes: number }, test?: Run.LedgerTrimTestOptions): Promise<Run.LedgerTrimOutcome> {
+export function runLedgerTrim(input: { home: string; maxBytes: number; maxPrefixBytes?: number }, test?: Run.LedgerTrimTestOptions): Promise<Run.LedgerTrimOutcome> {
   return invoke<Run.LedgerTrimOutcome>({ kind: "deferred", reason: "cancelled" }, loaded => loaded.runLedgerTrim(input, test));
 }
 

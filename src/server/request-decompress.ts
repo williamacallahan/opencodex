@@ -401,6 +401,8 @@ export async function readBoundedJsonRequestBody(
     rejectDuplicateTopLevelKeys?: boolean;
     /** The Messages turn's string-size table: the parsed-body measurement records its large strings into it. */
     sizes?: TurnStringSizes;
+    /** Called with the wire byte length once the whole body is read and parsed, for the request log. */
+    onRead?: (wireBytes: number) => void;
   },
 ): Promise<unknown> {
   const encoding = req.headers.get("content-encoding");
@@ -452,6 +454,7 @@ export async function readBoundedJsonRequestBody(
     }
     if (options && "emptyBodyFallback" in options && text.trim() === "") {
       updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
+      options.onRead?.(rawBytes);
       return options.emptyBodyFallback;
     }
     const parsed = JSON.parse(text);
@@ -464,6 +467,7 @@ export async function readBoundedJsonRequestBody(
     budget?.observeAcceptedRequestCopy(parsedBytes);
     updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes, parsedBytes));
     if (options?.retainWire && raw !== undefined) options.retainWire(raw);
+    options?.onRead?.(rawBytes);
     return parsed;
   } finally {
     releaseText?.();
@@ -482,6 +486,7 @@ export function readJsonRequestBody(
   req: Request,
   budget?: TranslatorBudget,
   maxBytes: number = MAX_DECOMPRESSED_BODY_BYTES,
+  onRead?: (wireBytes: number) => void,
 ): Promise<unknown> {
-  return readBoundedJsonRequestBody(req, maxBytes, budget);
+  return readBoundedJsonRequestBody(req, maxBytes, budget, { onRead });
 }

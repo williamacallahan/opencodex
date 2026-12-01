@@ -28,6 +28,8 @@ export interface CatalogTotalsOperations {
   recordTotalsObject(raw: PublishedSegment, identity: FileIdentity): void;
   /** After the caller removed the recorded object by identity: back to `reserved`. */
   resetTotalsObject(raw: PublishedSegment, identity: FileIdentity): void;
+  /** After the caller proves the reserved name absent, remove the unused reservation. */
+  clearTotalsReservation(raw: PublishedSegment): void;
   /** Needs the recorded identity and no pending trim; an identical repeat is a no-op. */
   attachTotals(raw: PublishedSegment, totals: AttachedTotals): void;
 }
@@ -138,6 +140,11 @@ export function catalogTotalsOperations(
       if (row.phase === "reserved") return;
       if (!sameIdentity(identity, recordedIdentity(row))) throw refuse("object-conflict", "another totals object is recorded");
       db.query("UPDATE totals SET phase = 'reserved', ino = NULL, birth_ns = NULL WHERE segment_id = ?").run(raw.segmentId);
+    }),
+
+    clearTotalsReservation: raw => write(() => {
+      rowIn(raw, ["reserved"], "clearTotalsReservation");
+      db.query("DELETE FROM totals WHERE segment_id = ? AND phase = 'reserved'").run(raw.segmentId);
     }),
 
     attachTotals: (raw, totals) => write(() => {

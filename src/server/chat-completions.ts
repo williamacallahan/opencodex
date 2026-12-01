@@ -72,6 +72,7 @@ import {
   cacheDiagnosticsObserving,
   httpStatusForRequestLogTerminal,
   recordFirstOutput,
+  recordRequestBodyRead,
   type RequestLogContext,
 } from "./request-log";
 import { createFinalRequestLog } from "./inference/final-log";
@@ -129,9 +130,9 @@ function routingPolicyRefusalMessage(kind: "unknown" | "unavailable", model: Cli
   return kind === "unknown" ? `Unknown routing policy: ${clientFacingModelText(model)}`
     : `No eligible candidates for policy profile: ${clientFacingModelText(model)}`;
 }
-async function readChatBody(req: Request, budget: TranslatorBudget, maxBytes: number): Promise<unknown> {
+async function readChatBody(req: Request, budget: TranslatorBudget, maxBytes: number, onRead: (wireBytes: number) => void): Promise<unknown> {
   try {
-    return await readJsonRequestBody(req, budget, maxBytes);
+    return await readJsonRequestBody(req, budget, maxBytes, onRead);
   } catch (err) {
     if (isTranslatorBudgetExceededError(err)) throw err;
     throw new ChatCompletionsRequestError(err instanceof DecompressedBodyTooLargeError || err instanceof UnsupportedContentEncodingError ? err.message : "Invalid JSON body");
@@ -212,7 +213,7 @@ async function handleChatCompletionsWithBudget(
   const inheritedAdmissionScope = callerPolicy ? advisorAdmissionPolicy.modelScope : undefined;
   let chatBody: Rec;
   try {
-    const rawBody = await readChatBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
+    const rawBody = await readChatBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), wireBytes => recordRequestBodyRead(logCtx, wireBytes));
     assertChatCompletionsRoutingBody(rawBody);
     // Normalize foreign image shapes BEFORE routing. isNativeChatRouteEligible below
     // decides the pipeline from the image parts it can see, and the native path then

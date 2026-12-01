@@ -75,7 +75,7 @@ exactly, so the index can over-select but never reject a row the accumulator wou
 accumulator re-applies the authoritative filter to every candidate, and whole-ledger invalid and
 oversized diagnostics come from the index rather than from the selected rows.
 
-The candidate index is a disposable SQLite projection (`usage-filter-index-v7.sqlite`, the schema version being part of the name) that records each
+The candidate index is a disposable SQLite projection (`usage-filter-index-v8.sqlite`, the schema version being part of the name) that records each
 complete row's byte offset, the fields above, and one attribution per provider/model the row can
 match. `src/usage/ledger-scanner.ts` supplies both halves: `scanUsageLedgerCooperatively` reports the
 row offset during ingest, and `readUsageLedgerRowsAtOffsets` re-reads only the selected rows under the
@@ -123,7 +123,9 @@ passive read schedules nothing (`structure/usage-archive.md`).
 
 Each candidate page is one keyset statement per branch, and every branch index is ordered
 `(generation_id, <equality prefix>, byte_offset, ...)` so its own `ORDER BY byte_offset LIMIT` is
-served by the index walk. This is why the window filter uses `idx_usage_rows_window` rather than a
+served by the index walk. A window disjoint from the published span needs no candidate branch, and a window that contains neither
+published endpoint first seeks `idx_usage_rows_timestamp` for one published row in the interval, so an empty window
+costs a seek and not a walk of the generation. A non-empty window pages on `idx_usage_rows_window` rather than a
 timestamp-ordered index, why a lone provider or model pages from
 `idx_usage_attr_{provider,model}_offset`, and why the Codex roster is expanded one label per branch
 instead of `client IN (...)`: each of those alternatives would otherwise force SQLite to sort the
@@ -246,7 +248,7 @@ transaction, until the freelist is empty or a step frees nothing, so retired pag
 a refresh that finds free pages schedules the same maintenance. A fresh file sets
 `auto_vacuum = INCREMENTAL` before any table exists.
 
-The schema lives in `src/usage/filter-index-schema.ts` (version 7), and the version is part of the
+The schema lives in `src/usage/filter-index-schema.ts` (version 8), and the version is part of the
 index's filename, so a new version is a new file built by the ordinary fresh-create path. A file at
 this build's name whose stamp is not exactly this version (older, newer, absent while tables exist,
 or unreadable) is refused: it is never repaired, never has its schema or rows written, and is never
@@ -282,11 +284,11 @@ first read, and a classification that meets another writer's lock rethrows the b
 caller's retry; it never reads as a foreign file. A fresh file gets its whole schema in one
 `BEGIN IMMEDIATE` transaction that re-classifies under the lock, so no process can observe the meta
 table without the data tables, and a schema another process committed first is adopted and
-verified. A file stamped with this version that lost a table is repaired in place under the same
-lock, re-checking first so two processes that both saw it stale cannot drop each other's fresh
-tables; the registry's id counter is carried across the repair, and every ingest batch, heartbeat,
-lease end and publish re-checks that its (public token, integer id) pair is still registered, so a
-writer that kept an id a repair reissued aborts instead of writing under another generation.
+verified. Under the write lock the writer rechecks the stamp and the table set, so two processes that both saw it stale cannot
+drop each other's fresh tables. Loss of a data table invalidates the publication and requires a full ledger rebuild;
+surviving rows and live writer leases stay in place and retired rows are reclaimed in bounded batches. Corruption, or
+loss of the registry or lease table, requires a full table reset. Every ingest batch, heartbeat, lease end and publish
+still re-checks that its (public token, integer id) pair is registered before writing.
 
 The projection is created 0600 through the shared private-SQLite path. It and its WAL and
 shared-memory sidecars are registered for uninstall when this module creates them, or, beside an

@@ -78,7 +78,11 @@ async function build(
   if (!totals || totals.bytes !== raw.bytes) return failed({ reason: "segment-changed" });
   // A reader decodes at most this much, so a larger object would be attached and never read: refuse before any file exists.
   const bytes = Buffer.from(JSON.stringify(totals));
-  if (bytes.length > CATALOG_TOTALS_MAX_BYTES) return failed({ reason: "build-error" });
+  if (bytes.length > CATALOG_TOTALS_MAX_BYTES) {
+    if (!lease.held()) return { kind: "pending" };
+    if (!lstatOrUndefined(path)) catalog.clearTotalsReservation(raw);
+    return failed({ reason: "build-error" });
+  }
   // A cancelled build creates nothing: the catalog would refuse to record the file.
   if (!lease.held()) return { kind: "pending" };
   const file = new OwnedFd(openOwnObject(path, binding.storeDir));

@@ -381,6 +381,9 @@ export interface PersistedUsageEntry extends UpstreamErrorDiagnostics, RequestAt
   /** Request-relative generation window (#6309): first output item, last output delta. Written as a pair. */
   genStartMs?: number;
   lastOutputMs?: number;
+  /** Diagnosis only: ms from the request clock to the full body being read, and its wire byte length. */
+  bodyReadMs?: number;
+  bodyBytes?: number;
   usageStatus: UsageStatus;
   usage?: OcxUsage;
   totalTokens?: number;
@@ -1132,6 +1135,8 @@ function normalizeUsageEntry(entry: PersistedUsageEntry, projectDiagnostics = up
       && entry.lastOutputMs >= entry.genStartMs
       ? { genStartMs: entry.genStartMs, lastOutputMs: entry.lastOutputMs }
       : {}),
+    ...(isNonNegativeFiniteNumber(entry.bodyReadMs) && Number.isInteger(entry.bodyReadMs) ? { bodyReadMs: entry.bodyReadMs } : {}),
+    ...(isNonNegativeFiniteNumber(entry.bodyBytes) && Number.isInteger(entry.bodyBytes) ? { bodyBytes: entry.bodyBytes } : {}),
     usageStatus: entry.usageStatus,
     ...(entry.usage ? { usage: normalizeUsageValue(entry.usage) } : {}),
     ...(typeof entry.totalTokens === "number" ? { totalTokens: entry.totalTokens } : {}),

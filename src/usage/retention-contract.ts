@@ -50,13 +50,6 @@ export const usageLedgerTrimPreparationHeadroom = (maxBytes: number): number =>
  */
 export const USAGE_LEDGER_TRIM_PREFIX_CAP_BYTES = 512 * 1024 * 1024;
 
-/** The cut lands on the first row boundary after its target, so a trim can archive one row more than planned; this much of the cap is left for it. */
-export const USAGE_LEDGER_TRIM_BOUNDARY_SLACK_BYTES = 16 * 1024;
-
-/** What a trim of a ledger of `size` bytes to `maxBytes` archives: everything but the kept suffix, which the preparation headroom and the final delta shorten. */
-export const usageLedgerTrimArchivedBytes = (size: number, maxBytes: number): number =>
-  size - Math.floor(maxBytes * USAGE_LEDGER_RETENTION_TARGET_RATIO) + FENCED_DELTA_LIMIT_BYTES + usageLedgerTrimPreparationHeadroom(maxBytes);
-
 /** Startup refusals that mean "busy now": the same call succeeds once the other operation or the previous worker is gone. */
 export const USAGE_LEDGER_TRANSIENT_STARTUP_REASONS = ["catalog-busy", "trim-in-progress", "appender-frozen"] as const;
 

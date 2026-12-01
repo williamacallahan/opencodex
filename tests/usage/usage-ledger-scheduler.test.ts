@@ -150,16 +150,16 @@ describe("usage ledger trim scheduler", () => {
   });
 
   test("a ledger several caps over its limit is cut in more than one segment, none larger than the cap, and ends under the limit", async () => {
-    // The engine also archives its preparation headroom and final delta, so the cap must exceed those.
+    // About twelve caps over the limit: one cut of a tenth of the ledger would exceed the cap, so each cut must be sized by the cap itself.
     const cap = 600 * 1024;
-    const original = ledgerOf(2_000_000);
+    const original = ledgerOf(8_000_000);
     writeFileSync(fixture.ledger, original);
     startOwner(LIMIT, testWorker, { ...FAST, prefixCapBytes: cap });
     await until(() => (usageLedgerRetentionStatus().publicationEpoch ?? 0) >= 2 && idle() && statSync(fixture.ledger).size <= LIMIT, "the cuts");
 
     const segments = await segmentBytes();
-    expect(segments.length).toBeGreaterThan(1);
-    for (const segment of segments) expect(segment.length).toBeLessThanOrEqual(cap);
+    expect(segments.length).toBeGreaterThan(10);
+    for (const segment of segments) expect(segment.length).toBeLessThanOrEqual(cap + 2_200); // a cut ends at the next row boundary: one row past the cap
     expect(Buffer.concat([...segments, readFileSync(fixture.ledger)]).equals(original)).toBe(true);
   });
 

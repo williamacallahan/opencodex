@@ -100,7 +100,7 @@ import type { OcxConfig } from "../types";
 import { readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
-import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
 import { requestWorkload } from "./request-attribution";
 import { admissionFields } from "./auth-cors";
 import { createFinalRequestLog } from "./inference/final-log";
@@ -243,9 +243,9 @@ function claudeInboundDisabled(config: OcxConfig): Response | null {
   return anthropicErrorResponse(403, `Messages API is disabled (${detail})`, "permission_error");
 }
 
-async function readAnthropicBody(req: Request, budget: TranslatorBudget, maxBytes: number, sizes?: TurnStringSizes): Promise<unknown> {
+async function readAnthropicBody(req: Request, budget: TranslatorBudget, maxBytes: number, sizes?: TurnStringSizes, onRead?: (wireBytes: number) => void): Promise<unknown> {
   try {
-    return await readBoundedJsonRequestBody(req, maxBytes, budget, { sizes });
+    return await readBoundedJsonRequestBody(req, maxBytes, budget, { sizes, onRead });
   } catch (err) {
     if (isTranslatorBudgetExceededError(err)) throw err;
     throw markProxyError(new AnthropicRequestError(err instanceof Error && messagesOverflowPresentation(err.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : "Invalid JSON body"));
@@ -738,6 +738,7 @@ async function handleClaudeMessagesWithBudget(
         retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
         rejectDuplicateTopLevelKeys: true,
         sizes,
+        onRead: wireBytes => recordRequestBodyRead(logCtx, wireBytes),
       });
       if (!isRec(body) || typeof body.model !== "string" || !body.model || !wire) throw markProxyError(new AnthropicRequestError("model is required"));
       const model = body.model;
@@ -832,7 +833,7 @@ async function handleClaudeMessagesWithBudget(
   // The Advisor caller policy is the admitted snapshot: capture it before the first await (#7859).
   const advisorAdmissionPolicy = logIds?.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, logIds?.admission);
   try {
-    anthropicBody = hybridBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), sizes);
+    anthropicBody = hybridBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), sizes, wireBytes => recordRequestBodyRead(logCtx, wireBytes));
     if (isRec(anthropicBody)) {
       const shape = claudeRequestShape(req.headers, anthropicBody);
       const headerSession = alias ?? safeCallerSessionId(req.headers.get("x-claude-code-session-id"));

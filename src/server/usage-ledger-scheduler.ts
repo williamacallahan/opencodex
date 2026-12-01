@@ -13,7 +13,7 @@ import {
 } from "../usage/ledger-retention";
 import { currentUsageLogRevision, setUsageLedgerAppendHook } from "../usage/log";
 import {
-  USAGE_LEDGER_STARTUP_REASONS, USAGE_LEDGER_TRIM_BOUNDARY_SLACK_BYTES, USAGE_LEDGER_TRIM_PREFIX_CAP_BYTES, usageLedgerTrimArchivedBytes, type UsageLedgerRetentionStatus, type UsageLedgerStartupReason,
+  USAGE_LEDGER_STARTUP_REASONS, USAGE_LEDGER_TRIM_PREFIX_CAP_BYTES, type UsageLedgerRetentionStatus, type UsageLedgerStartupReason,
 } from "../usage/retention-contract";
 import { archiveTotalsPassIntervalMs, scheduleArchiveTotalsStartupBuild, wakeArchiveTotalsBuild } from "./usage-archive-totals-schedule";
 
@@ -121,23 +121,6 @@ function rearmSlice(expired: ReturnType<typeof setTimeout>, due: number, fire: (
   if (trimTimer === expired) trimTimer = next;
   else if (expiryTimer === expired) expiryTimer = next;
   else clearTimeout(next);
-}
-
-/**
- * The ceiling to hand the engine: the configured limit, or the lowest ceiling below the size whose trim archives no more than the
- * cap (a trim archives less as the ceiling rises). A ledger so large that even the highest ceiling archives more than the cap is
- * cut at that one, and the cut exceeds the cap.
- */
-export function effectiveTrimCeiling(size: number, maxBytes: number, prefixCapBytes: number = timing.prefixCapBytes): number {
-  const allowed = prefixCapBytes - USAGE_LEDGER_TRIM_BOUNDARY_SLACK_BYTES;
-  if (usageLedgerTrimArchivedBytes(size, maxBytes) <= allowed) return maxBytes;
-  let low = maxBytes;
-  let high = size - 1;
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    if (usageLedgerTrimArchivedBytes(size, middle) <= allowed) high = middle; else low = middle + 1;
-  }
-  return high;
 }
 
 function fence(s: Running, reason: UsageLedgerStartupReason): void {
@@ -310,7 +293,7 @@ async function attempt(): Promise<void> {
     if (s.unresolved && (!(await resolve(s)) || timing.nowMs() < s.notBefore)) return;
     if (running !== s || s.fenced || !usageLedgerLimitApplies(limit) || s.bytes === undefined || s.bytes <= limit) return;
     s.activity = "trimming";
-    settleTrim(s, await runLedgerTrim({ home: s.home, maxBytes: effectiveTrimCeiling(s.bytes, limit) }, testOptions));
+    settleTrim(s, await runLedgerTrim({ home: s.home, maxBytes: limit, maxPrefixBytes: timing.prefixCapBytes }, testOptions));
   } catch (error) {
     if (running !== s || s.fenced) return;
     // The worker's failure is not a result: whatever it was doing may have left an operation, so resolve before trying again.

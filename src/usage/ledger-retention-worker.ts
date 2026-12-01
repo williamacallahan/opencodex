@@ -36,7 +36,7 @@ async function handle(request: RetentionRequest): Promise<RetentionReply> {
     if (request.type === "resolve") return { type: "resolved", outcome: await resolvePendingTrim(binding, lease) };
     const catalog = openArchiveCatalog(binding, "owner", lease);
     try {
-      const outcome = await prepareTrim({ binding, catalog, lease, maxBytes: request.maxBytes, bootNonce: request.ticket.bootNonce, attemptMs: request.attemptMs });
+      const outcome = await prepareTrim({ binding, catalog, lease, maxBytes: request.maxBytes, ...(request.maxPrefixBytes === undefined ? {} : { maxPrefixBytes: request.maxPrefixBytes }), bootNonce: request.ticket.bootNonce, attemptMs: request.attemptMs });
       if (outcome.kind === "prepared") {
         session = { catalog, trim: outcome.trim };
         return { type: "prepared", opId: outcome.trim.opId, source: outcome.trim.source };
