@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { clearPoolSeatReleases, recordPoolSeatRelease } from "../../src/lib/pool-seat-release";
 import { stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
 import { promptCacheOutcomeLine, type PromptCacheOutcomeInput } from "../../src/server/prompt-cache-outcome";
 import type { ClaudeRequestShape } from "../../src/server/claude-request-shape";
@@ -35,7 +36,10 @@ const field = (line: string, name: string) => new RegExp(` ${name}=(\\S+)`).exec
 const outcome = (line: string) => `${field(line, "reuse_expectation")}/${field(line, "reuse_reason")}`;
 
 describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge", () => {
-  beforeEach(() => stopNativePromptCacheObservations());
+  beforeEach(() => {
+    stopNativePromptCacheObservations();
+    clearPoolSeatReleases();
+  });
 
   test("a conversation's first turn is a fill, and its next turn that reads the previous prompt held its cache", () => {
     const first = promptCacheOutcomeLine(turn({ prompt: 491_303, cached: 0 }), context());
@@ -171,6 +175,49 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(outcome(next)).toBe("reuse/token_continuity");
     expect(field(next, "expected_cached_tokens")).toBe("59904");
     expect(field(next, "lost_cached_tokens")).toBe("0");
+  });
+
+  test("a move off a seat the pool released for a usage limit names the release as its cause", () => {
+    const anthropic = (provider: string) => ({ model: "claude-sonnet-5-5", provider, claudeRequestShape: shape("a".repeat(16)) });
+    const served = (provider: string, startMinute: number, conversationId: string) => turn({
+      provider, requestedModel: "claude-sonnet-5-5", servedModel: "claude-sonnet-5-5",
+      prompt: 60_000, cached: 0, startMinute, conversationId,
+    });
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "quota"), anthropic("anthropic-pa1b2c3"));
+    recordPoolSeatRelease("anthropic-pa1b2c3", T0 + 30_000);
+    const moved = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "quota"), anthropic("anthropic-pd4e5f6"));
+    expect(outcome(moved)).toBe("moved/credential_changed");
+    expect(field(moved, "account_move_cause")).toBe("pool_usage_limit");
+
+    // A conversation that moved without any release on record keeps the account change as its cause.
+    promptCacheOutcomeLine(served("anthropic-pf7a8b9", 0, "manual"), anthropic("anthropic-pf7a8b9"));
+    const manual = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "manual"), anthropic("anthropic-pd4e5f6"));
+    expect(field(manual, "account_move_cause")).toBe("credential_changed");
+
+    // A held turn on the same account names no cause.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "held"), anthropic("anthropic-pa1b2c3"));
+    const held = promptCacheOutcomeLine(served("anthropic-pa1b2c3", 1, "held"), anthropic("anthropic-pa1b2c3"));
+    expect(held).not.toContain("account_move_cause=");
+  });
+
+  test("a move whose cache had expired still names its account change", () => {
+    const anthropic = (provider: string) => ({ model: "claude-sonnet-5-5", provider, claudeRequestShape: shape("a".repeat(16)) });
+    const served = (provider: string, startMinute: number, conversationId: string) => turn({
+      provider, requestedModel: "claude-sonnet-5-5", servedModel: "claude-sonnet-5-5",
+      prompt: 60_000, cached: 0, startMinute, conversationId,
+    });
+    // Past the five-minute horizon the verdict is expired/ttl_elapsed, not credential_changed, so the
+    // account-moved alert could not see this move before this field existed.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "late"), anthropic("anthropic-pa1b2c3"));
+    const late = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 10, "late"), anthropic("anthropic-pd4e5f6"));
+    expect(outcome(late)).toBe("expired/ttl_elapsed");
+    expect(field(late, "account_move_cause")).toBe("credential_changed");
+
+    // The same late move off a released seat is the pool working as designed.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "late-quota"), anthropic("anthropic-pa1b2c3"));
+    recordPoolSeatRelease("anthropic-pa1b2c3", T0 + 9 * MINUTE);
+    const lateQuota = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 10, "late-quota"), anthropic("anthropic-pd4e5f6"));
+    expect(field(lateQuota, "account_move_cause")).toBe("pool_usage_limit");
   });
 
   test("a turn without a conversation, a failed turn, and an impossible counter keep the unjudged verdict", () => {
