@@ -62,12 +62,16 @@ export async function listWithCatalog(configDir: string, listLegacy: () => Promi
 export const hasCatalogSegments = (listing: Pick<ArchiveListing, "catalog">): boolean => (listing.catalog?.segments.length ?? 0) > 0;
 
 /**
- * The files a pass over the missing catalog totals starts, at most `limit` of the entries, newest first: how
- * many are left unbuilt, or 0 when none is missing.
+ * Attempt at most `limit` eligible missing totals, newest first, and resolve with how many of the entries are still unbuilt and
+ * will be tried again without a read asking: those not attempted, those waiting out a failure's delay, and those just failed.
+ * A segment whose delay has reached its cap is no longer counted, so a build that can never succeed does not keep the pass running;
+ * a read still asks for it. The count is taken after the batch settles, because a batch that joined a running build is filtered again.
  */
 export function queueCatalogBatch(entries: readonly ArchiveSegmentEntry[], limit: number, test?: LedgerTrimTestOptions): Promise<number> {
-  const missing = entries.filter(needsCatalogTotals).reverse();
-  return queueCatalogTotals(missing.slice(0, limit), test).then(left => left + Math.max(0, missing.length - limit));
+  const missing = entries.flatMap(entry => entry.catalog !== undefined && entry.catalog.totals === undefined ? [{ entry, segmentId: entry.catalog.raw.segmentId }] : []);
+  const batch = missing.map(({ entry }) => entry).filter(needsCatalogTotals).reverse().slice(0, limit);
+  return queueCatalogTotals(batch, test).then(() => missing.filter(({ segmentId }) =>
+    !attachedHere.has(segmentId) && (failures.get(segmentId)?.retryAfterMs ?? 0) < RETRY_CAP_MS).length);
 }
 
 /** Every row time lies in this span, or is unknown (`null`): the trim recorded none for a segment with an unreadable row. */
@@ -155,8 +159,8 @@ function queueTotalsFor(wanted: readonly { home: string; segmentId: string }[], 
         else {
           failures.delete(segmentId);
           attachedHere.add(segmentId);
+          left -= 1;
         }
-        left -= 1;
       } catch (error) {
         rememberFailure(segmentId, { reason: "build-error" });
         console.warn(`[usage-archive] totals for catalog segment ${segmentId} could not be built: ${error instanceof Error ? error.message : String(error)}`);

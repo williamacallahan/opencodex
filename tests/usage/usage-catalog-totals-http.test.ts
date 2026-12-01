@@ -467,7 +467,7 @@ describe("totals builds of a catalog segment", () => {
       const raw = publishSegment(fixture, fixture.ownerCatalog(binding), { content: catalogRows(0, 40) });
       // A worker that cannot start fails the build the way a full disk would: the segment stays as it was.
       const broken = (): Worker => { throw new Error("no worker"); };
-      expect(await queueCatalogTotals(await catalogEntries(), { spawn: broken })).toBe(0);
+      expect(await queueCatalogTotals(await catalogEntries(), { spawn: broken })).toBeGreaterThan(0);
       expect((await archiveGet()).body).toMatchObject({ complete: false, coverage: { failed: [{ segment: segmentName(raw.segmentId) }] } });
       now += 59_000;
       await queueCatalogTotals(await catalogEntries(), { spawn: testWorker });
