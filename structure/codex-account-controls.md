@@ -154,14 +154,16 @@ code decides how:
 - An eligibility refusal (`needs-reauthentication`, `validation-pending`, `main-duplicate-excluded`,
   `selected-account-unavailable`) re-runs selection with the refused seat excluded (`excludeAccountId`, the same exclusion
   the post-send account move uses) and drops that seat from a Reserve walk's remaining seats. The replacement is judged by
-  the same check and its refusal is final, so one turn never walks the pool. The thread binds to the replacement only when
-  its turn completes (`bindIncludedAlternateOnCompletion`, the after-send move's promotion), so a failed turn leaves the
-  binding on the first seat. The replacement carries `affinityDecision` `{ move: "detour", reason: "unusable", seatRefusal }`,
-  and the request log copies it to `affinity`, `affinityReason` and `seatRefusal`.
+  the same check and its refusal is final, so one turn never walks the pool. The replacement serves that turn only and never
+  rebinds the thread: the binding may name a seat still eligible for later turns, a model lane, or Reserve, and a
+  completion-time rebind would overwrite it without a compare-and-set. The replacement carries `affinityDecision`
+  `{ move: "detour", reason: "unusable", seatRefusal }`, and the request log copies it to `affinity`, `affinityReason` and
+  `seatRefusal` (the in-memory log ring only; `usage.jsonl` persists `affinity` and `affinityReason`).
 - `selected-account-credential-changed` is not an eligibility refusal: the seat is still eligible and a token refresh moved
   its credential generation between selection and the check. Affinity follows a refresh
-  (`registerCodexRefreshGenerationHandoff`), so selection re-runs with no exclusion, returns the same seat at its fresh
-  generation, and the Reserve walk keeps it. A thread bound to a still-eligible seat keeps that seat and its prompt cache.
+  (`registerCodexRefreshGenerationHandoff`), so selection re-runs with no exclusion and, for a token refresh, returns the
+  same seat at its fresh generation; the Reserve walk keeps it. An externally replaced credential bumps the generation
+  without that handoff, so selection releases the binding (reason `generation`) as the next turn would have. A thread bound to a still-eligible seat keeps that seat and its prompt cache.
 
 A turn binds to its seat, and keeps the refusal, when the route names an account, the request is caller-owned main, carries a
 turn-state handle or `x-codex-turn-state` (`carriesAccountBoundTurnState`) or an uploaded file, or the context is a

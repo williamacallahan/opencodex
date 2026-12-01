@@ -201,7 +201,7 @@ describe("a thread bound to a seat", () => {
     expect(boundSeat(result.authCtx)).toBe(resolved[0]);
   });
 
-  test("follows a replacement only after the replaced turn completes, and the log names the refusal", async () => {
+  test("never rebinds the thread to a replacement, even after its turn completes, and the log names the refusal", async () => {
     const cfg = poolConfig();
     SEATS.forEach((id, index) => updateAccountQuota(id, 10 + index * 20, Date.now() + 86_400_000));
     const first = await resolve(cfg, "ordinary-only", 1, { thread });
@@ -209,7 +209,6 @@ describe("a thread bound to a seat", () => {
     if (!first.result.ok) return;
     const [refused, replacement] = first.resolved as [string, string];
     expect(replacement).not.toBe(refused);
-    // Selecting the replacement does not bind the thread to it.
     expect(boundSeat(first.result.authCtx)).not.toBe(replacement);
 
     const logCtx: RequestLogContext = { provider: "openai", model: "gpt-6-luna" };
@@ -224,13 +223,7 @@ describe("a thread bound to a seat", () => {
     );
     if (effects instanceof Response) throw new Error("effects refused");
     effects.notifyResponseComplete({ status: "completed", model: "gpt-6-luna", output: [] });
-    expect(boundSeat(first.result.authCtx)).toBe(replacement);
-
-    // The replacement now carries the most usage, so a thread that was not bound to it would be sent to the third seat.
-    updateAccountQuota(replacement, 90, Date.now() + 86_400_000);
-    const next = await resolve(cfg, "ordinary-only", 0, { thread });
-    expect(next.result.ok).toBe(true);
-    expect(next.resolved).toEqual([replacement]);
+    expect(boundSeat(first.result.authCtx)).not.toBe(replacement);
   });
 
   test("is not bound to the replacement when the replaced turn never completes", async () => {

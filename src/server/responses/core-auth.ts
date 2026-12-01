@@ -399,10 +399,10 @@ export async function resolveResponsesCodexAuth(
           releaseCodexAuthContextProbeLease(alternate);
           throw error;
         }
-        // The thread follows a replacement only after its turn completes, and the log names the refusal.
+        // The replacement serves this turn only: the thread's binding stays where it was (it may name a seat still
+        // eligible for later turns, a model lane, or Reserve), and the log names the refusal.
         if (!refreshed && alternate.kind !== "main") {
           Object.assign(alternate, {
-            bindIncludedAlternateOnCompletion: true as const,
             affinityDecision: { move: "detour", reason: "unusable", seatRefusal: refusedCode } satisfies CodexAffinityDecision,
           });
         }
