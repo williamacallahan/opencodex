@@ -1203,6 +1203,7 @@
     "repo-hygiene.test.ts": "ci-workflows",
     "request-attribution.test.ts": "usage",
     "request-decompress.test.ts": "usage",
+    "request-json-offload.test.ts": "usage",
     "request-evidence.test.ts": "usage",
     "request-history-index.test.ts": "usage", "request-history-hydration.test.ts": "usage", "request-history-inline-ceiling.test.ts": "usage", "request-history-reader-passes.test.ts": "usage","request-history-ingest-parity.test.ts": "usage", "request-history-integrity.test.ts": "usage",
     "request-log-attempt-identity.test.ts": "usage",

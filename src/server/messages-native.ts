@@ -232,6 +232,7 @@ export async function handleStrictNativeMessages(
     const body = options.preRead ? options.preRead.body : await readBoundedJsonRequestBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
       retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
       onRead: wireBytes => recordRequestBodyRead(options.logCtx, wireBytes),
+      offThread: true,
     });
     if (!wire || !isRec(body) || typeof body.model !== "string" || !body.model) {
       return refuse(anthropicErrorResponse(400, "Strict Messages requires a JSON object with a model"));

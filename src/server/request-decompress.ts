@@ -4,7 +4,11 @@ import { promisify } from "node:util";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { TurnStringSizes } from "../lib/turn-string-sizes";
 import { updateInboundBodyReservation } from "./inbound-body-budget";
+import { assertNoDuplicateTopLevelKey, DuplicateJsonKeyError } from "./json-body-parse";
 import { serializedJsonByteLength } from "./json-serialized-bytes";
+import { OFF_THREAD_PARSE_MIN_BYTES, parseJsonBodyOffThread } from "./request-json-offload";
+
+export { DuplicateJsonKeyError };
 
 const decompressBrotli = promisify(brotliDecompress);
 const decompressGzip = promisify(gunzip);
@@ -344,46 +348,6 @@ async function decodeCompressedBody(raw: Uint8Array, encoding: string, maxBytes:
   return assertBodySizeWithinLimit(decoded, maxBytes);
 }
 
-/** A body whose top-level object repeats a key: parsers disagree on which value wins. */
-export class DuplicateJsonKeyError extends Error {
-  constructor(readonly key: string) {
-    super(`duplicate top-level key "${key.slice(0, 80)}"`);
-    this.name = "DuplicateJsonKeyError";
-  }
-}
-
-/** Throws on the first repeated key of the top-level object (escapes decoded). One linear pass. */
-function assertNoDuplicateTopLevelKey(text: string): void {
-  const seen = new Set<string>();
-  let depth = 0;
-  let expectKey = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (ch === '"') {
-      let end = text.indexOf('"', i + 1);
-      // A quote is escaped when an odd run of backslashes precedes it.
-      while (end !== -1) {
-        let slashes = 0;
-        while (text[end - 1 - slashes] === "\\") slashes++;
-        if (slashes % 2 === 0) break;
-        end = text.indexOf('"', end + 1);
-      }
-      if (end === -1) end = text.length;
-      if (depth === 1 && expectKey) {
-        const key = JSON.parse(text.slice(i, end + 1)) as string;
-        if (seen.has(key)) throw new DuplicateJsonKeyError(key);
-        seen.add(key);
-        expectKey = false;
-      }
-      i = end;
-    } else if (ch === "{" || ch === "[") {
-      depth++;
-      expectKey = depth === 1 && ch === "{";
-    } else if (ch === "}" || ch === "]") depth--;
-    else if (ch === "," && depth === 1) expectKey = true;
-  }
-}
-
 /**
  * Parse a bounded JSON request body, transparently decoding compressed payloads.
  *
@@ -403,6 +367,12 @@ export async function readBoundedJsonRequestBody(
     sizes?: TurnStringSizes;
     /** Called with the wire byte length once the whole body is read and parsed, for the request log. */
     onRead?: (wireBytes: number) => void;
+    /**
+     * Parse a body of `OFF_THREAD_PARSE_MIN_BYTES` or more on the parse worker so the serving
+     * thread is not held for the decode, parse and sizing walk. Smaller bodies, and any body the
+     * worker cannot take, parse inline with identical results and errors.
+     */
+    offThread?: boolean;
   },
 ): Promise<unknown> {
   const encoding = req.headers.get("content-encoding");
@@ -442,28 +412,57 @@ export async function readBoundedJsonRequestBody(
       releaseRaw?.(); releaseRaw = undefined;
       raw = undefined;
     }
-    text = new TextDecoder().decode(decoded);
-    // Count UTF-8 without allocating another request-sized byte array for diagnostics.
-    releaseText = budget?.observeAcceptedRequestCopy(Buffer.byteLength(text, "utf8"));
-    // Each copy is dropped as soon as the next exists, so a body is never held three times over.
-    releaseDecoded?.(); releaseDecoded = undefined;
-    decoded = undefined;
-    if (!options?.retainWire && raw !== undefined) {
-      releaseRaw?.(); releaseRaw = undefined;
-      raw = undefined;
+    let parsed: unknown;
+    let parsedBytes: number;
+    const offloaded = options?.offThread && decoded.byteLength >= OFF_THREAD_PARSE_MIN_BYTES
+      ? await parseJsonBodyOffThread(decoded, {
+        allowEmpty: !!options && "emptyBodyFallback" in options,
+        rejectDuplicateTopLevelKeys: options.rejectDuplicateTopLevelKeys === true,
+        collectSizes: options.sizes !== undefined,
+      }, readSignal)
+      : undefined;
+    if (offloaded) {
+      // The worker held the text; account for it here until the decoded copy is dropped, as inline does.
+      releaseText = budget?.observeAcceptedRequestCopy(offloaded.textBytes);
+      releaseDecoded?.(); releaseDecoded = undefined;
+      decoded = undefined;
+      if (!options?.retainWire && raw !== undefined) {
+        releaseRaw?.(); releaseRaw = undefined;
+        raw = undefined;
+      }
+      if (offloaded.empty) {
+        updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
+        options?.onRead?.(rawBytes);
+        return options?.emptyBodyFallback;
+      }
+      parsed = offloaded.value;
+      parsedBytes = offloaded.parsedBytes;
+      options?.sizes?.adopt(offloaded.sizes);
+      releaseText?.(); releaseText = undefined;
+    } else {
+      text = new TextDecoder().decode(decoded);
+      // Count UTF-8 without allocating another request-sized byte array for diagnostics.
+      releaseText = budget?.observeAcceptedRequestCopy(Buffer.byteLength(text, "utf8"));
+      // Each copy is dropped as soon as the next exists, so a body is never held three times over.
+      releaseDecoded?.(); releaseDecoded = undefined;
+      decoded = undefined;
+      if (!options?.retainWire && raw !== undefined) {
+        releaseRaw?.(); releaseRaw = undefined;
+        raw = undefined;
+      }
+      if (options && "emptyBodyFallback" in options && text.trim() === "") {
+        updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
+        options.onRead?.(rawBytes);
+        return options.emptyBodyFallback;
+      }
+      parsed = JSON.parse(text);
+      if (options?.rejectDuplicateTopLevelKeys) assertNoDuplicateTopLevelKey(text);
+      releaseText?.(); releaseText = undefined;
+      text = undefined;
+      // Keep the serialized-size contract: normalization can expand numeric literals. The
+      // measurement walks iteratively, so a deeply nested valid body cannot overflow the stack.
+      parsedBytes = serializedJsonByteLength(parsed, options?.sizes);
     }
-    if (options && "emptyBodyFallback" in options && text.trim() === "") {
-      updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
-      options.onRead?.(rawBytes);
-      return options.emptyBodyFallback;
-    }
-    const parsed = JSON.parse(text);
-    if (options?.rejectDuplicateTopLevelKeys) assertNoDuplicateTopLevelKey(text);
-    releaseText?.(); releaseText = undefined;
-    text = undefined;
-    // Keep the serialized-size contract: normalization can expand numeric literals. The
-    // measurement walks iteratively, so a deeply nested valid body cannot overflow the stack.
-    const parsedBytes = serializedJsonByteLength(parsed, options?.sizes);
     budget?.observeAcceptedRequestCopy(parsedBytes);
     updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes, parsedBytes));
     if (options?.retainWire && raw !== undefined) options.retainWire(raw);
