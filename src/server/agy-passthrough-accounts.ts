@@ -18,13 +18,28 @@
  * a restart forgets it, and agy's next `loadCodeAssist` rebuilds it.
  */
 import { createHash, randomInt } from "node:crypto";
-import { credentialGeneration, listAccounts, mergeAccountCredential } from "../oauth/store";
+import { unlinkSync } from "node:fs";
+import { getConfigDir } from "../config/paths";
+import { isTestHomeGuardArmed } from "../lib/test-home-guard";
+import { credentialGeneration, getAccountSet, listAccounts, mergeAccountCredential } from "../oauth/store";
 import { eligibleFailoverAccounts, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
 import { isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
 import { DISK_MAX_AGE_MS } from "../providers/account-quota-disk";
 import { observedAntigravityAccountQuota } from "../providers/quota/account-cache";
 import type { ProviderQuotaWindow } from "../providers/quota-types";
+import {
+  AGY_CACHE_LIFETIME_MS,
+  AgySessionAffinityStore,
+  agyAffinityPath,
+  agySessionDigest,
+  clearAgyManualSelection,
+  flushAgySessionAffinity,
+  noteAgyManualSelection,
+  takeAgyManualSelection,
+} from "./agy-session-affinity-store";
+
+export { AGY_CACHE_LIFETIME_MS, flushAgySessionAffinity, noteAgyManualSelection };
 
 const CALLER_AFFINITY_LIMIT = 1024;
 const CALLER_AFFINITY_TTL_MS = 6 * 60 * 60_000;
@@ -64,7 +79,9 @@ const lastRecheck = new Map<string, number>();
 
 /** The project Google returned to a slot, with the sign-in it was returned to; a new sign-in in the slot voids it. */
 const learnedProjects = new Map<string, { project: string; login: string }>();
-const callerAccounts = new Map<string, { accountId: string; at: number }>();
+const callerAccounts = new Map<string, { accountId: string; at: number; steered?: boolean }>();
+/** Persisted conversation (`body.session`) -> serving account affinity while its Gemini cache is warm. */
+const sessionAffinity = new AgySessionAffinityStore();
 /** When each slot last sent an agy request to Google, with the pooled sign-in whose token it sent. */
 const lastServed = new Map<string, { at: number; login: string | undefined }>();// A random start spreads callers after a restart instead of sending the first one to account zero.
 let rotationCursor = randomInt(1_000_000);
@@ -82,11 +99,13 @@ export interface AgyAccountRequest {
   readonly callerKey: string;
   /** True only for `loadCodeAssist`: the one call after which agy re-reads its project. */
   readonly mayRotate: boolean;
+  /** Conversation id (`trajectory_id` / `sessionId` / top-level `trajectoryId`) from `agyBodyView`. */
+  readonly session?: string | undefined;
 }
 
-function rememberCaller(callerKey: string, accountId: string, now: number): void {
+function rememberCaller(callerKey: string, accountId: string, now: number, steered = false): void {
   callerAccounts.delete(callerKey);
-  callerAccounts.set(callerKey, { accountId, at: now });
+  callerAccounts.set(callerKey, steered ? { accountId, at: now, steered: true } : { accountId, at: now });
   while (callerAccounts.size > CALLER_AFFINITY_LIMIT) {
     const oldest = callerAccounts.keys().next().value;
     if (oldest === undefined) break;
@@ -235,63 +254,145 @@ function projectOf(row: ReturnType<typeof listAccounts>[number]): string | undef
     ? learned.project : row.credential?.projectId;
 }
 
+function rebalancedAccount(
+  currentId: string,
+  otherSameProject: readonly string[],
+  now: number,
+  rosterById: ReadonlyMap<string, ReturnType<typeof listAccounts>[number]>,
+): string {
+  if (otherSameProject.length === 0) return currentId;
+  const emptiest = Math.min(...otherSameProject.map(id => bindingUsage(id, now, rosterById)));
+  return bindingUsage(currentId, now, rosterById) - emptiest >= BALANCE_MARGIN_PERCENT
+    ? leastUsed(otherSameProject, now, rosterById) ?? currentId
+    : currentId;
+}
+
+function sameProjectEligible(
+  accountId: string | undefined,
+  rosterById: ReadonlyMap<string, ReturnType<typeof listAccounts>[number]>,
+  eligible: readonly string[],
+): string[] {
+  const current = accountId !== undefined ? rosterById.get(accountId) : undefined;
+  const project = current && projectOf(current);
+  if (project === undefined) return [];
+  return eligible.filter(id => {
+    if (id === accountId) return false;
+    const row = rosterById.get(id);
+    return row !== undefined && projectOf(row) === project;
+  });
+}
+
 export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): AgyAccountChoice {
-  const roster = listAccounts(ANTIGRAVITY_OAUTH_STORE_KEY);
+  const set = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY);
+  const roster = set?.accounts ?? [];
   if (roster.length === 0) return { kind: "pool-empty" };
   const rosterById = new Map(roster.map(row => [row.id, row]));
   const usableRow = (row: (typeof roster)[number] | undefined) =>
     row !== undefined && row.paused !== true && row.needsReauth !== true;
   const usable = (accountId: string) => usableRow(rosterById.get(accountId));
-  const accountSet = { activeAccountId: roster[0]!.id, accounts: roster };
+  const accountSet = set ?? { activeAccountId: roster[0]!.id, accounts: roster };
+  const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, accountSet);
+  const eligibleSet = new Set(eligible);
+  const digest = request.session ? agySessionDigest(request.session) : undefined;
+  const pinned = digest ? sessionAffinity.get(digest, accountSet, now) : undefined;
+  const warmPinned = pinned !== undefined && now - pinned.lastUsedAt < AGY_CACHE_LIFETIME_MS;
+  const isSpent = (id: string) => bindingUsage(id, now, rosterById) >= 100;
+
   if (request.project !== undefined) {
     const owners = roster.filter(row => projectOf(row) === request.project);
     if (owners.length === 0) return { kind: "project-unowned" };
-    const callerAccount = callerAccounts.get(request.callerKey)?.accountId;
     const ownerIds = new Set(owners.map(row => row.id));
-    const eligibleOwnerIds = new Set(
-      eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, accountSet)
-        .filter(candidateId => ownerIds.has(candidateId)),
-    );
-    const preferred = callerAccount && eligibleOwnerIds.has(callerAccount)
-      ? owners.find(row => row.id === callerAccount && usableRow(row))
-      : undefined;
-    const nextOwner = () => {
-      const id = leastUsed([...eligibleOwnerIds], now, rosterById);
-      return (id !== undefined ? rosterById.get(id) : undefined) ?? owners.find(usableRow);
-    };
-    const owner = preferred ?? nextOwner();
-    if (!owner) return { kind: "project-account-unavailable" };
-    rememberCaller(request.callerKey, owner.id, now);
-    return { kind: "account", accountId: owner.id };
+    const eligibleOwners = eligible.filter(id => ownerIds.has(id));
+    const eligibleOwnerSet = new Set(eligibleOwners);
+
+    // Keep warm session conversations pinned to their owner while usable and eligible, without touching caller affinity.
+    if (pinned && warmPinned
+      && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
+      sessionAffinity.set(digest!, pinned.accountId, accountSet, now);
+      return { kind: "account", accountId: pinned.accountId };
+    }
+    const callerEntry = callerAccounts.get(request.callerKey);
+    const callerAccount = callerEntry?.accountId;
+    // Keep sessionless calls (e.g. agent_monitoring) on the caller's existing owner so they do not consume a one-shot manual pick.
+    if (digest === undefined && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount)) {
+      rememberCaller(request.callerKey, callerAccount, now, Boolean(callerEntry?.steered));
+      return { kind: "account", accountId: callerAccount };
+    }
+    const manualId = takeAgyManualSelection(accountSet, eligibleOwners, eligibleSet, isSpent);
+    if (manualId !== undefined) {
+      if (digest) sessionAffinity.set(digest, manualId, accountSet, now);
+      rememberCaller(request.callerKey, manualId, now, digest === undefined);
+      return { kind: "account", accountId: manualId };
+    }
+    if (pinned && eligibleOwnerSet.has(pinned.accountId)) {
+      const accountId = rebalancedAccount(pinned.accountId, eligibleOwners.filter(id => id !== pinned.accountId), now, rosterById);
+      if (digest) sessionAffinity.set(digest, accountId, accountSet, now);
+      return { kind: "account", accountId };
+    }
+    const preferCaller = callerEntry?.steered === true && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount);
+    const ownerId = preferCaller ? callerAccount : leastUsed(eligibleOwners, now, rosterById) ?? owners.find(usableRow)?.id;
+    if (!ownerId) return { kind: "project-account-unavailable" };
+    if (digest) sessionAffinity.set(digest, ownerId, accountSet, now);
+    if (digest === undefined || callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, ownerId, now);
+    return { kind: "account", accountId: ownerId };
   }
-  const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, accountSet);
+
+  if (digest !== undefined) {
+    if (pinned && (warmPinned || !request.mayRotate)
+      && (request.mayRotate ? eligibleSet.has(pinned.accountId) : usable(pinned.accountId))) {
+      sessionAffinity.set(digest, pinned.accountId, accountSet, now);
+      return { kind: "account", accountId: pinned.accountId };
+    }
+    const manualId = takeAgyManualSelection(accountSet, eligible, eligibleSet, isSpent);
+    if (manualId !== undefined) {
+      sessionAffinity.set(digest, manualId, accountSet, now);
+      rememberCaller(request.callerKey, manualId, now);
+      return { kind: "account", accountId: manualId };
+    }
+    if (pinned && eligibleSet.has(pinned.accountId)) {
+      const sameProject = sameProjectEligible(pinned.accountId, rosterById, eligible);
+      const accountId = rebalancedAccount(pinned.accountId, sameProject, now, rosterById);
+      sessionAffinity.set(digest, accountId, accountSet, now);
+      return { kind: "account", accountId };
+    }
+    const callerAccount = callerAccounts.get(request.callerKey)?.accountId;
+    if (!request.mayRotate && callerAccount && usable(callerAccount)) {
+      sessionAffinity.set(digest, callerAccount, accountSet, now);
+      return { kind: "account", accountId: callerAccount };
+    }
+    const accountId = leastUsed(eligible, now, rosterById);
+    if (accountId === undefined) {
+      return { kind: "pool-exhausted", retryAfterSeconds: genericFailoverRetryAfterSeconds(ANTIGRAVITY_OAUTH_STORE_KEY, now) };
+    }
+    sessionAffinity.set(digest, accountId, accountSet, now);
+    rememberCaller(request.callerKey, accountId, now);
+    return { kind: "account", accountId };
+  }
+
   const previous = callerAccounts.get(request.callerKey);
   // Accounts owning the caller's current project: a move among them keeps agy's cached project and its
   // open trajectories valid on the new token (measured live: every moved writeTrajectoryAcls 200). An account
   // whose project is not known yet is never one: the caller's other sessions would send their trajectory
-  // writes to it before its answer showed whether it owns their project. A new account therefore waits for a
-  // caller with no binding, up to about an hour; that wait is intended (structure/transports/agy-passthrough.md
-  // §Account choice says why and which faster designs were rejected).
-  const current = previous ? rosterById.get(previous.accountId) : undefined;
-  const project = current && projectOf(current);
-  const sameProject = project === undefined ? []
-    : eligible.filter(id => {
-      if (id === previous?.accountId) return false;
-      const row = rosterById.get(id);
-      return row !== undefined && projectOf(row) === project;
-    });
+  // writes to it before its answer showed whether it owns their project.
+  const sameProject = sameProjectEligible(previous?.accountId, rosterById, eligible);
   if (previous && now - previous.at < CALLER_AFFINITY_TTL_MS
-    && (request.mayRotate ? eligible.includes(previous.accountId) : usable(previous.accountId))) {
-    // A turn boundary (`loadCodeAssist`) may move the caller to a clearly less-used same-project account.
-    const emptiest = request.mayRotate && sameProject.length > 0 ? Math.min(...sameProject.map(id => bindingUsage(id, now, rosterById))) : undefined;
-    const accountId = emptiest !== undefined && bindingUsage(previous.accountId, now, rosterById) - emptiest >= BALANCE_MARGIN_PERCENT
-      ? leastUsed(sameProject, now, rosterById) ?? previous.accountId : previous.accountId;
-    rememberCaller(request.callerKey, accountId, now);
+    && (request.mayRotate ? eligibleSet.has(previous.accountId) : usable(previous.accountId))) {
+    const accountId = request.mayRotate
+      ? rebalancedAccount(previous.accountId, sameProject, now, rosterById)
+      : previous.accountId;
+    rememberCaller(request.callerKey, accountId, now, Boolean(previous.steered && accountId === previous.accountId));
     return { kind: "account", accountId };
   }
-  // A new caller, or one whose account is cooling: an owner of its project first, else any account
-  // (that loadCodeAssist answer hands agy the new account's project).
-  const accountId = leastUsed(sameProject.length > 0 ? sameProject : eligible, now, rosterById);
+  const candidatePool = sameProject.length > 0 ? sameProject : eligible;
+  const manualCandidates = previous === undefined || now - previous.at >= CALLER_AFFINITY_TTL_MS || !usable(previous.accountId)
+    ? eligible
+    : candidatePool;
+  const manualId = takeAgyManualSelection(accountSet, manualCandidates, eligibleSet, isSpent);
+  if (manualId !== undefined) {
+    rememberCaller(request.callerKey, manualId, now, true);
+    return { kind: "account", accountId: manualId };
+  }
+  const accountId = leastUsed(candidatePool, now, rosterById);
   if (accountId === undefined) {
     return { kind: "pool-exhausted", retryAfterSeconds: genericFailoverRetryAfterSeconds(ANTIGRAVITY_OAUTH_STORE_KEY, now) };
   }
@@ -366,8 +467,8 @@ export function agyServing(accountId: string, now = Date.now()): { active: boole
   return { active: now - sent.at < SERVING_NOW_MS, lastAt: sent.at };
 }
 
-/** Test seam: forget process-local ownership and affinity. */
-export function resetAgyAccountState(): void {
+/** Test seam: forget process-local ownership, manual selection, and (unless preserved) persisted session pins. */
+export function resetAgyAccountState(options?: { readonly preservePersisted?: boolean }): void {
   learnedProjects.clear();
   callerAccounts.clear();
   lastServed.clear();
@@ -376,4 +477,9 @@ export function resetAgyAccountState(): void {
   recheckRuns.clear();
   lastRecheck.clear();
   rotationCursor = 0;
+  clearAgyManualSelection();
+  sessionAffinity.resetMemory();
+  if (!options?.preservePersisted && isTestHomeGuardArmed()) {
+    try { unlinkSync(agyAffinityPath(getConfigDir())); } catch {}
+  }
 }

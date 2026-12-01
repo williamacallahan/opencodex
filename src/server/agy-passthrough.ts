@@ -44,6 +44,7 @@ import { extractProjectId } from "../oauth/google-antigravity";
 import { parseRetryAfterMs } from "../combos";
 import { oauthAccountLogLabel } from "../codex/account-label";
 import { nativeHarnessOnly } from "../lib/native-harness";
+import { recordPoolSeatRelease } from "../lib/pool-seat-release";
 import { deriveRequestFailureCause } from "../lib/request-failure-attribution";
 import { authorizeResend } from "../lib/request-resend-gate";
 import {
@@ -675,6 +676,9 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
 function coolAgyAccount(config: OcxConfig, accountId: string, retryAfterSeconds: string | null): void {
   const poolRow: OcxProviderConfig = { adapter: "google", authMode: "oauth", baseUrl: REGISTRY_ORIGIN };
   const poolView: OcxConfig = { ...config, providers: { ...config.providers, [ANTIGRAVITY_OAUTH_STORE_KEY]: poolRow } };
+  if (retryAfterSeconds !== "0") {
+    recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY));
+  }
   rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfterSeconds, Date.now(), null, false);
 }
 
@@ -813,7 +817,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
 
     const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
-      project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist",
+      project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist", session: body.session,
     });
     if (choice.kind !== "account") return abandonLocal(choiceRefusal(choice), choice.kind);
     // Captured with the account choice: a roster change or another sign-in in the slot fences the quota write.

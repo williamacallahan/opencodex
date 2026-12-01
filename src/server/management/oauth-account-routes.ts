@@ -127,7 +127,8 @@ async function clearDevinCloudDirectCaches(): Promise<void> {
 }
 import { ACCOUNT_IMPORT_DEADLINE_MS, ACCOUNT_IMPORT_MAX_REQUEST_BYTES } from "../../oauth/account-import";
 import { readBoundedJsonRequestBody } from "../request-decompress";
-import { agyServing } from "../agy-passthrough-accounts";
+import { agyServing, noteAgyManualSelection } from "../agy-passthrough-accounts";
+import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../../providers/antigravity-quota-identity";
 import { nativeHarnessOnly } from "../../lib/native-harness";
 
 // ACCOUNT_IMPORT_DEADLINE_MS is the shared CLI/server import window. Individual
@@ -603,11 +604,12 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     if (!isPublicOAuthProvider(provider)) return jsonResponse({ error: "unknown oauth provider" }, 400);
     if (provider === "anthropic2" && !configuredAnthropicInstance(config, provider)) return jsonResponse({ error: "Anthropic pool instance is not configured" }, 409);
     if (!body.accountId) return jsonResponse({ error: "missing accountId" }, 400);
-    const { getAccountCredentialWithStatus, setActiveAccount } = await import("../../oauth/store");
+    const { commitOAuthAccountSelection, getAccountCredentialWithStatus } = await import("../../oauth/store");
     const current = getAccountCredentialWithStatus(provider, body.accountId);
     if (!current) return jsonResponse({ error: "account not found" }, 404);
     if (current.paused) return jsonResponse({ error: "account is paused" }, 409);
-    if (!(await setActiveAccount(provider, body.accountId))) {
+    const committed = await commitOAuthAccountSelection(provider, body.accountId);
+    if (!committed) {
       const latest = getAccountCredentialWithStatus(provider, body.accountId);
       if (!latest) return jsonResponse({ error: "account not found" }, 404);
       return jsonResponse({ error: latest.paused ? "account is paused" : "account selection changed" }, 409);
@@ -620,6 +622,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     // side carries resetCodexRoutingForManualSelection for.
     const { genericPoolKey, seedPoolRotationAccount } = await import("../../oauth/pool-kernel");
     seedPoolRotationAccount(genericPoolKey(provider), body.accountId);
+    if (provider === ANTIGRAVITY_OAUTH_STORE_KEY) noteAgyManualSelection(committed.accountId, committed.revision);
     const anthropicRouting = isAnthropicOAuthInstance(provider)
       ? (await import("../../oauth/anthropic-routing")).anthropicRoutingFor(provider) : undefined;
     anthropicRouting?.resetAnthropicRoutingForManualSelection(body.accountId);
