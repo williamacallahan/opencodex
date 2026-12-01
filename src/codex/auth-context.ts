@@ -30,7 +30,7 @@ import { isCodexAccountSelectable } from "./routing/selection";
 import { isAccountNeedsReauth, markAccountNeedsReauth } from "./account-runtime-state";
 import { ConfigMutationLockError } from "../config";
 import { NativeProfileError } from "./native-profile-types";
-import { codexAccountUnusableReason, codexPoolOnlyExcludesMain, isCodexAccountUsable, isCodexMainDuplicateExcluded, type CodexAccountUsabilityOptions } from "./account-usability";
+import { codexAccountRefusal, codexAccountUnusableReason, codexPoolOnlyExcludesMain, isCodexAccountUsable, isCodexMainDuplicateExcluded, type CodexAccountUsabilityOptions } from "./account-usability";
 import { reconcileMainCodexAccountRuntimeState } from "./account-lifecycle";
 import {
   MAIN_CODEX_ACCOUNT_ID,
@@ -1985,10 +1985,10 @@ export function headersForCodexAuthContext(
   return materializeCodexUpstreamAuth(headers, ctx, { config, modelId, admission });
 }
 
-export function isCodexAuthContextUsable(ctx: CodexAuthContext, config: OcxConfig): boolean {
-  if (ctx.kind === "main") return true;
-  if (ctx.kind === "main-pool") {
-    return isCodexAccountUsable(config, ctx.accountId, ctx.fixedAccount === true ? { explicitAccountSelector: true } : undefined);
-  }
-  return isCodexAccountUsable(config, ctx.accountId) && isCodexAccountGenerationLive(ctx.accountId, ctx.generation);
+export function codexAuthContextRefusal(ctx: CodexAuthContext, config: OcxConfig): CodexLocalRefusalCode | undefined {
+  if (ctx.kind === "main") return undefined;
+  if (ctx.kind === "main-pool") return codexAccountRefusal(config, ctx.accountId, ctx.fixedAccount === true ? { explicitAccountSelector: true } : undefined);
+  return codexAccountRefusal(config, ctx.accountId, ctx.poolReserve ? { poolCapacity: "reserve" } : undefined, ctx.generation);
 }
+
+export const isCodexAuthContextUsable = (ctx: CodexAuthContext, config: OcxConfig): boolean => codexAuthContextRefusal(ctx, config) === undefined;

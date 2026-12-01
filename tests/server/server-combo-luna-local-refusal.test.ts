@@ -24,6 +24,13 @@ import { resetSharedPoolBackpressureForTests } from "../../src/routing/probe-lea
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import type { DataPlaneAdmission } from "../../src/server/auth-cors";
+import { writeFileSync } from "node:fs";
+import { routeConcreteModel } from "../../src/router";
+import { resolveResponsesCodexAuth } from "../../src/server/responses/core-auth";
+import { codexAuthContextRefusal, releaseCodexAuthContextProbeLease, resolveCodexAuthContext } from "../../src/codex/auth-context";
+import { codexAccountRefusal } from "../../src/codex/account-usability";
+import { reconcileMainCodexAccountRuntimeState } from "../../src/codex/account-lifecycle";
+import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 
 // A turn the hub refuses before anything leaves it must not cool the provider's combo targets: the next
 // turn's account selection costs milliseconds, while a cooled target answers 503 for the whole cooldown.
@@ -250,5 +257,61 @@ describe("a Luna combo turn the hub refuses before sending", () => {
     expect(line).toContain(" provider=openai ");
     expect(line).toContain(" local=needs-reauthentication ");
     expect(line).not.toMatch(/p[0-9a-f]{6}/);
+  });
+});
+
+// The only stored seat is a copy of the native main login. Luna Reserve spends neither included quota nor
+// credits, so that copy is eligible for Reserve although it is excluded from every ordinary turn.
+describe("a Luna Reserve turn on a stored copy of the main login", () => {
+  const COPY = "luna-refusal-a";
+  let copyConfig: OcxConfig;
+  const copyJwt = (workspace: string) => fakeChatGptJwt({ exp: Math.floor((now + 86_400_000) / 1000), chatgpt_account_id: workspace,
+    "https://api.openai.com/auth": { chatgpt_plan_type: "pro" } });
+  const resolve = (intent: "reserve-only" | "ordinary-only") => resolveResponsesCodexAuth(new Request("http://localhost/v1/responses"), copyConfig,
+    routeConcreteModel(copyConfig, "openai/gpt-6-luna"), { admission: local, poolCapacityIntent: intent });
+
+  beforeEach(() => {
+    copyConfig = { port: 0, defaultProvider: "openai", codexMainAccountHardLock: true, accountPoolStrategy: "quota", autoSwitchThreshold: 0,
+      activeCodexAccountId: COPY, creditCodexAccountIds: [],
+      codexAccounts: [{ id: COPY, email: `${COPY}@example.test`, isMain: false, plan: "pro" as const }],
+      providers: { openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", codexAccountMode: "pool", upstreamWebsocket: false } } };
+    clearAccountNeedsReauth(COPY);
+    writeFileSync(join(home, "auth.json"), JSON.stringify({ tokens: { access_token: copyJwt("fixture-workspace-main"), account_id: "fixture-workspace-main" } }));
+    saveCodexAccountCredential(COPY, { accessToken: copyJwt("fixture-workspace-main"), refreshToken: "fixture-refresh-copy",
+      chatgptAccountId: "fixture-workspace-main", expiresAt: now + 86_400_000 });
+    reconcileMainCodexAccountRuntimeState();
+    updateAccountQuota(COPY, 100, now + 86_400_000);
+  });
+
+  // Old code: selection offers the copy for Reserve, then the final check judged it without Reserve and answered a local 401.
+  test("is served from that seat on Reserve instead of being refused at the final check", async () => {
+    const result = await resolve("reserve-only");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.authCtx).toMatchObject({ kind: "pool", accountId: COPY, poolReserve: true });
+    releaseCodexAuthContextProbeLease(result.authCtx);
+    expect(calls).toEqual([]);
+  });
+
+  // Passes on old code too: the Reserve exemption must not reach an ordinary turn.
+  test("an ordinary turn still excludes the copy, and only Reserve waives that exclusion", async () => {
+    expect(codexAccountRefusal(copyConfig, COPY)).toBe("main-duplicate-excluded");
+    expect(codexAccountRefusal(copyConfig, COPY, { poolCapacity: "reserve" })).toBeUndefined();
+    const result = await resolve("ordinary-only");
+    expect(result).toMatchObject({ ok: true, authCtx: { kind: "main-pool", accountId: "__main__" } });
+    expect(calls).toEqual([]);
+  });
+
+  // Old code returned the whole refusal as an unmarked 401, so neither the code nor the log token existed.
+  test("a selected seat refused at the final check reports the closed code of the real reason", async () => {
+    const ctx = await resolveCodexAuthContext(new Headers(), copyConfig, "pool", { modelId: "gpt-6-luna", poolCapacityIntent: "reserve-only" });
+    try {
+      expect(codexAuthContextRefusal(ctx, copyConfig)).toBeUndefined();
+      saveCodexAccountCredential(COPY, { accessToken: copyJwt("fixture-workspace-main"), refreshToken: "fixture-refresh-rotated",
+        chatgptAccountId: "fixture-workspace-main", expiresAt: now + 86_400_000 });
+      expect(codexAuthContextRefusal(ctx, copyConfig)).toBe("selected-account-credential-changed");
+      markAccountNeedsReauth(COPY);
+      expect(codexAuthContextRefusal(ctx, copyConfig)).toBe("needs-reauthentication");
+    } finally { releaseCodexAuthContextProbeLease(ctx); }
   });
 });

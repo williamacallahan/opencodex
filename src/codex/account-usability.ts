@@ -1,4 +1,5 @@
-import { readCodexAccountRecord } from "./account-store";
+import { isCodexAccountGenerationLive, readCodexAccountRecord } from "./account-store";
+import type { CodexLocalRefusalCode } from "./local-refusal";
 import { isAccountNeedsReauth } from "./account-runtime-state";
 import {
   MAIN_CODEX_ACCOUNT_ID,
@@ -168,4 +169,36 @@ export function isCodexAccountUsable(
   options: CodexAccountUsabilityOptions = {},
 ): boolean {
   return codexAccountUnusableReason(config, accountId, options) === undefined;
+}
+
+/**
+ * The closed refusal for a seat that was selected but cannot serve at the final check, or undefined when
+ * it can. Pass the same options that selected it (a Reserve turn passes `poolCapacity: "reserve"`), so a
+ * duplicate-of-main seat that Reserve made eligible is not refused for the exclusion Reserve waives.
+ * `generation` is the credential generation the turn was materialized from; omit it for a main-pool seat.
+ */
+export function codexAccountRefusal(
+  config: OcxConfig,
+  accountId: string,
+  options?: CodexAccountUsabilityOptions,
+  generation?: number,
+): CodexLocalRefusalCode | undefined {
+  const reason = codexAccountUnusableReason(config, accountId, options);
+  if (reason === undefined) {
+    return generation === undefined || isCodexAccountGenerationLive(accountId, generation) ? undefined : "selected-account-credential-changed";
+  }
+  switch (reason) {
+    case "needs_reauth": return "needs-reauthentication";
+    case "validation_pending": return "validation-pending";
+    case "duplicate_main": return "main-duplicate-excluded";
+    case "pool_only": return "pool-only-excludes-main";
+    case "main_credential_unavailable": return "main-credential-missing";
+    case "model_not_entitled":
+    case "main_hard_locked":
+    case "main_traffic_blocked":
+    case "legacy_pool_sentinel":
+    case "not_in_pool":
+    case "missing_credential":
+    case "deleted": return "selected-account-unavailable";
+  }
 }

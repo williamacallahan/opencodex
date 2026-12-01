@@ -26,7 +26,7 @@ import {
   CodexMainProfileDrainingError,
   materializeCodexUpstreamAuthAsync,
   headersForCodexAuthContext,
-  isCodexAuthContextUsable,
+  codexAuthContextRefusal,
   releaseCodexAuthContextProbeLease,
   CodexAuthContextError,
   applyCodexAuthContextToProvider,
@@ -362,12 +362,11 @@ export async function resolveResponsesCodexAuth(
     // Awaiting even a cached materialization yields. Preserve the policy error if the live
     // quota/config changed during that yield, before usability could mislabel it as reauth.
     headersForCodexAuthContext(headers, authCtx, mainPolicyConfig, route.modelId, options.admission);
-    if (!isCodexAuthContextUsable(authCtx, config)) {
+    const seatRefusal = codexAuthContextRefusal(authCtx, config);
+    if (seatRefusal !== undefined) {
       releaseCodexAuthContextProbeLease(authCtx);
-      return {
-        ok: false,
-        response: markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication")), "needs-reauthentication"),
-      };
+      const message = seatRefusal === "needs-reauthentication" ? "Selected Codex account needs reauthentication" : "Selected Codex account is unavailable";
+      return { ok: false, response: markCodexLocalRefusal(markProxyError(formatErrorResponse(401, "authentication_error", message)), seatRefusal) };
     }
     if (owner) {
       owner.assertHeaders(headers);

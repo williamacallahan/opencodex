@@ -134,8 +134,12 @@ account-qualified subagent route passes `explicitAccountSelector`. `resolveCodex
 the paths that never reach selection: it skips request-owned main pin preservation, stored-main discovery and main
 entitlement reads, both caller-main fallbacks (no candidate, stored-account cooldown) and the no-candidate main policy
 check, and refuses with `CodexPoolAuthenticationError` if any selector still names main. Fixed selectors (an exact account,
-`__main__`, Reserve) and Direct mode stay outside the policy: their selection options and `isCodexAuthContextUsable` for a
-`fixedAccount` main-pool context pass `explicitAccountSelector`. `src/sidecar/auth.ts` (web-search and vision login presence)
+`__main__`, Reserve) and Direct mode stay outside the policy: their selection options and the final seat check
+(`codexAuthContextRefusal`, of which `isCodexAuthContextUsable` is the boolean projection) for a
+`fixedAccount` main-pool context pass `explicitAccountSelector`. That check judges a Reserve pool context with
+`poolCapacity: "reserve"`, the option that selected it, so a duplicate-of-main seat Reserve made eligible is not refused at
+the last step, and its 401 carries the seat's own refusal code (`main-duplicate-excluded`, `validation-pending`,
+`selected-account-credential-changed`, ...) instead of `needs-reauthentication` for every cause. `src/sidecar/auth.ts` (web-search and vision login presence)
 gets no opt-out, so main alone counts as no Codex login under the policy. Paused, duplicate-main, entitlement and cooldown checks are
 unchanged, and the policy never makes an ineligible stored account usable. Coverage:
 `tests/codex-integration/codex-pool-only-policy.test.ts`; `tests/codex-integration/codex-pool-caller-fallback-policy.test.ts`
