@@ -248,6 +248,37 @@ transaction, until the freelist is empty or a step frees nothing, so retired pag
 a refresh that finds free pages schedules the same maintenance. A fresh file sets
 `auto_vacuum = INCREMENTAL` before any table exists.
 
+A trim replaces the ledger with a smaller file, which the refresh sees as a new identity. When the
+publication carries a proved direct cut (`filterIndexCutProof` in `src/usage/adjacent-cut-read.ts`: the
+index describes that cut's predecessor, its recorded size fits inside the file that was cut, at least
+64 KiB of its processed region survives the cut, and the row the index last counted invalid or oversized
+lies before the archived bytes), `rebuild` in `src/usage/filter-index.ts` carries the published generation
+instead of reading the successor from byte 0. It first ingests the successor from the moved watermark;
+that scan checks the stored boundary digest against the successor's bytes at the moved offset, so nothing
+before the watermark is read and a successor that does not verify costs no copy, and rows written between
+the index's last refresh and the freeze arrive with it. It then copies the rows at or after the archived
+byte count, each moved down by that count, in `USAGE_FILTER_INDEX_INSERT_BATCH` batches with a timer turn
+between them (`copySurvivingRowsBatch` in `src/usage/filter-index-schema.ts`), and refuses the carry unless
+the copied rows plus the archived ones add up to the generation's recorded row count. Invalid and oversized counts are the tail scan's alone, and the
+timestamp span is read from the staged rows. It publishes through the same fenced, durable transaction as
+a rebuild and does not count as a full ingest pass. Anything else (no proof, which includes every restart,
+an unknown anomaly position, an unvalidated generation or one invalidated since the proof, a generation
+missing rows, a successor that fails the digest, a newer cut while it copies, a rebuild that was ordered)
+is the ordinary rebuild from byte 0, and a proved carry that falls back logs its reason. An ordered rebuild
+that a cut interrupts stays ordered until a full rebuild publishes. While a trim has put the successor at the ledger path but not
+yet installed its cutover, a refresh that sees the new identity answers `UsageFilterIndexObsoleteIngestError`
+(a pending 503) and ingests nothing. The position behind the anomaly check is the `anomaly_through` meta row,
+stored bound to the generation and watermark it was written with, so a publish by a build that does not
+maintain it leaves it unknown, except that a generation whose invalid and oversized counters are both 0 has
+none. A full rebuild whose publication changes mid-ingest stops at its next batch.
+A filtered build refused because another build holds the cold-rebuild slot schedules the carry outside the
+slot (`scheduleUsageFilterIndexRefresh("restage")`, only once a cut with `adjacentCut` is installed, and only
+when the successor's unindexed tail is at most 8 MiB, and not again for a publication it already settled), so
+the build that runs later re-reads candidates only. A full refresh that finds such a narrower flight running
+waits for it and then refreshes itself.
+`tests/usage/usage-ledger-publication-caches.test.ts` compares the carried answers with a fresh rebuild of the
+successor.
+
 The schema lives in `src/usage/filter-index-schema.ts` (version 8), and the version is part of the
 index's filename, so a new version is a new file built by the ordinary fresh-create path. A file at
 this build's name whose stamp is not exactly this version (older, newer, absent while tables exist,

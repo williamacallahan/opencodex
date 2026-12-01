@@ -112,6 +112,7 @@ export const META_KEYS = {
   maxTimestamp: "max_timestamp",
   validatedInvalidations: "validated_invalidations",
   sourceInvalidations: "source_invalidations",
+  anomalyThrough: "anomaly_through",
 } as const;
 
 /** The file at the index path is not this projection. It is left untouched. */
@@ -149,6 +150,12 @@ export interface IndexMeta {
   validatedInvalidations: number;
   /** Read with the rest so validation compares two counters of one snapshot; only an observer ever writes it. */
   sourceInvalidations: number;
+  /**
+   * Start of the last LF-terminated invalid or oversized row below `indexedOffset`; null when there is none,
+   * undefined when unknown. Stored bound to the generation and offset it was written with, so a publish by a
+   * build that does not maintain it (an older binary) leaves it unknown rather than stale.
+   */
+  anomalyThrough: number | null | undefined;
 }
 
 export function errorCode(error: unknown): unknown {
@@ -213,15 +220,22 @@ export function readMeta(db: Database): IndexMeta {
     : null;
   const minTimestamp = text(META_KEYS.minTimestamp);
   const maxTimestamp = text(META_KEYS.maxTimestamp);
+  const generation = text(META_KEYS.generation);
+  const indexedOffset = number(META_KEYS.indexedOffset);
+  const invalidRows = number(META_KEYS.invalidRows);
+  const oversizedRows = number(META_KEYS.oversizedRows);
+  const anomaly = boundAnomaly(text(META_KEYS.anomalyThrough), generation, indexedOffset);
   return {
     schemaVersion: text(META_KEYS.schemaVersion),
-    generation: text(META_KEYS.generation),
+    generation,
     revision,
-    indexedOffset: number(META_KEYS.indexedOffset),
+    indexedOffset,
+    // A generation that counted no invalid or oversized row has none, whichever build published it.
+    anomalyThrough: anomaly === undefined && generation !== "" && invalidRows === 0 && oversizedRows === 0 ? null : anomaly,
     digest: text(META_KEYS.boundaryDigest),
     indexedRows: number(META_KEYS.indexedRows),
-    invalidRows: number(META_KEYS.invalidRows),
-    oversizedRows: number(META_KEYS.oversizedRows),
+    invalidRows,
+    oversizedRows,
     minTimestamp: minTimestamp === "" ? null : Number(minTimestamp),
     maxTimestamp: maxTimestamp === "" ? null : Number(maxTimestamp),
     validatedInvalidations: number(META_KEYS.validatedInvalidations),
@@ -248,6 +262,72 @@ export function writeMetaStatements(db: Database, meta: IndexMeta): void {
   setMeta(db, META_KEYS.minTimestamp, meta.minTimestamp === null ? "" : meta.minTimestamp);
   setMeta(db, META_KEYS.maxTimestamp, meta.maxTimestamp === null ? "" : meta.maxTimestamp);
   setMeta(db, META_KEYS.validatedInvalidations, meta.validatedInvalidations);
+  setMeta(db, META_KEYS.anomalyThrough, meta.anomalyThrough === undefined
+    ? ""
+    : `${meta.generation}:${meta.indexedOffset}:${meta.anomalyThrough ?? ""}`);
+}
+
+/** The stored anomaly offset, only while it is bound to this generation and offset; anything else is unknown. */
+function boundAnomaly(stored: string, generation: string, indexedOffset: number): number | null | undefined {
+  const prefix = `${generation}:${indexedOffset}:`;
+  if (generation === "" || !stored.startsWith(prefix)) return undefined;
+  const offset = stored.slice(prefix.length);
+  if (offset === "") return null;
+  const parsed = Number(offset);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+/**
+ * Copy one bounded batch of a generation's rows at or after `archivedBytes` and below `below` into `target`,
+ * each moved down by `archivedBytes`, starting after `after`. The caller holds the write lock. A batch ends at
+ * the offset of the `limit`th row or attribution after `after`, whichever comes first, so one row's
+ * attributions are never split; `last` is that offset, or null when nothing was left to copy.
+ */
+export function copySurvivingRowsBatch(
+  db: Database,
+  copy: { source: number; target: number; archivedBytes: number; below: number; after: number; limit: number },
+): { rows: number; last: number | null } {
+  const { source, target, archivedBytes, below, after, limit } = copy;
+  const bound = (table: "usage_rows" | "usage_attributions", order: string): number | null => {
+    const row = db.query<{ byteOffset: number }, [number, number, number, number]>(
+      `SELECT byte_offset AS byteOffset FROM ${table} WHERE generation_id = ? AND byte_offset > ? AND byte_offset < ? ORDER BY ${order} LIMIT 1 OFFSET ?`,
+    ).get(source, after, below, limit - 1);
+    return row?.byteOffset ?? null;
+  };
+  const bounds = [bound("usage_rows", "byte_offset"), bound("usage_attributions", "byte_offset, provider, model")]
+    .filter((offset): offset is number => offset !== null);
+  const last = bounds.length > 0 ? Math.min(...bounds) : below - 1;
+  if (last <= after) return { rows: 0, last: null };
+  const rows = db.query(
+    "INSERT INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable)"
+    + " SELECT ?, byte_offset - ?, timestamp, api_key_id, client, surface, admission_kind, unattributable"
+    + " FROM usage_rows WHERE generation_id = ? AND byte_offset > ? AND byte_offset <= ?",
+  ).run(target, archivedBytes, source, after, last).changes;
+  db.query(
+    "INSERT INTO usage_attributions (generation_id, byte_offset, provider, model)"
+    + " SELECT ?, byte_offset - ?, provider, model FROM usage_attributions WHERE generation_id = ? AND byte_offset > ? AND byte_offset <= ?",
+  ).run(target, archivedBytes, source, after, last);
+  return { rows, last: bounds.length > 0 ? last : null };
+}
+
+/** How many of one generation's rows start before `offset`: one primary-key range count. */
+export function generationRowsBelow(db: Database, generationId: number, offset: number): number {
+  const counted = db.query<{ rows: number }, [number, number]>(
+    "SELECT COUNT(*) AS rows FROM usage_rows WHERE generation_id = ? AND byte_offset < ?",
+  ).get(generationId, offset);
+  if (!counted) throw new Error("usage filter index row count returned no row");
+  return counted.rows;
+}
+
+/** The earliest and latest finite row timestamps of one generation, as an ingest records them (NULL is not one). */
+export function generationTimestampSpan(db: Database, generationId: number): { minTimestamp: number | null; maxTimestamp: number | null } {
+  // One aggregate per subquery: SQLite answers a lone MIN or MAX with one index seek, but not both in one SELECT.
+  const span = db.query<{ minTimestamp: number | null; maxTimestamp: number | null }, [number, number]>(
+    "SELECT (SELECT MIN(timestamp) FROM usage_rows INDEXED BY idx_usage_rows_timestamp WHERE generation_id = ?1) AS minTimestamp,"
+    + " (SELECT MAX(timestamp) FROM usage_rows INDEXED BY idx_usage_rows_timestamp WHERE generation_id = ?2) AS maxTimestamp",
+  ).get(generationId, generationId);
+  if (!span) throw new Error("usage filter index timestamp span returned no row");
+  return span;
 }
 
 function emptyMeta(generation: string): IndexMeta {
@@ -264,6 +344,7 @@ function emptyMeta(generation: string): IndexMeta {
     maxTimestamp: null,
     validatedInvalidations: 0,
     sourceInvalidations: 0,
+    anomalyThrough: null,
   };
 }
 

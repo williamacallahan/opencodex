@@ -72,14 +72,18 @@ import {
   UsageLedgerRebuildRequiredError,
   type UsageLedgerScanResult,
 } from "./ledger-scanner";
-import { currentLedgerPublication, type LedgerPublication } from "./ledger-publication";
+import { currentLedgerPublication, ledgerCutoverInFlight, type LedgerPublication } from "./ledger-publication";
+import { filterIndexCutProof } from "./adjacent-cut-read";
 import { usageCandidateStatements } from "./filter-index-candidate-plan";
 import {
   allocateGeneration,
   classifyDatabase,
+  copySurvivingRowsBatch,
   ensureSchema,
   errorCode,
   generationIdOf,
+  generationRowsBelow,
+  generationTimestampSpan,
   isBusyError,
   isCorruptError,
   META_KEYS,
@@ -195,7 +199,8 @@ export interface UsageFilterIndexQuery {
 
 /**
  * An ingest that started before a cutover still owns the index, and this caller started after it: it must not
- * join that ingest or start a second scan beside it, so it asks to be retried. Reaches only a query that set
+ * join that ingest or start a second scan beside it, so it asks to be retried. The same answer covers a ledger a trim
+ * has replaced before installing the cutover that explains it. Reaches only a query that set
  * `busyOnObsoleteIngest`; any other query treats the same moment as a changed view.
  */
 export class UsageFilterIndexObsoleteIngestError extends Error {
@@ -280,7 +285,7 @@ export interface UsageFilterIndexTestHooks {
 }
 
 /** `publication` is the token the flight started under: a caller under another one neither joins nor starts a second ingest. */
-let ingestFlight: { path: string; promise: Promise<UsageFilterIndexSnapshot>; publication: LedgerPublication | undefined } | null = null;
+let ingestFlight: { path: string; promise: Promise<UsageFilterIndexSnapshot>; publication: LedgerPublication | undefined; scope: RefreshScope } | null = null;
 const ingestPassesByPath = new Map<string, number>();
 const rebuildRequestedPaths = new Set<string>();
 /** Index paths whose kept sidecars this process has already registered for uninstall. */
@@ -1004,39 +1009,86 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
 
 setDestructiveUsageRevisionListener(recordSourceInvalidation);
 
+/** A cut `filterIndexCutProof` proved: the bytes it archived and the live file the prior generation moves onto. */
+interface CutCarry {
+  archivedBytes: number;
+  live: UsageLogRevision;
+}
+
+/** Copy the prior generation's rows that survive a cut into `target`, moved down by the archived bytes, one ingest-sized batch per turn. */
+async function carryRows(db: Database, prior: IndexMeta, target: GenerationKey, archivedBytes: number, onBatch: () => void): Promise<number> {
+  const source = generationIdOf(db, prior.generation);
+  if (source === null) throw new UsageLedgerRebuildRequiredError("content_changed");
+  let copied = 0;
+  for (let after = archivedBytes - 1; ;) {
+    const batch = db.transaction(() => {
+      assertGenerationRegistered(db, target);
+      return copySurvivingRowsBatch(db, {
+        source, target: target.generationId, archivedBytes, below: prior.indexedOffset, after, limit: USAGE_FILTER_INDEX_INSERT_BATCH,
+      });
+    }).immediate();
+    copied += batch.rows;
+    onBatch();
+    if (batch.last === null) break;
+    after = batch.last;
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+  }
+  // A generation that lost rows would be carried into a complete-looking one: every row it counts must be accounted for.
+  if (copied + generationRowsBelow(db, source, archivedBytes) !== prior.indexedRows) throw new UsageLedgerRebuildRequiredError("content_changed");
+  return copied;
+}
+
+/**
+ * Stage and publish a replacement generation from the whole ledger. With `carry`, the staged generation instead
+ * starts as the prior generation's rows the cut kept, moved down by the archived bytes, and the ingest starts at the
+ * moved watermark, where the scanner checks the prior boundary digest against the successor's bytes: nothing before
+ * it is read. A successor that fails that check throws `UsageLedgerRebuildRequiredError` and the caller rebuilds.
+ */
 async function rebuild(
   db: Database,
   dir: string,
   path: string,
   prior: IndexMeta,
+  carry?: CutCarry,
 ): Promise<UsageFilterIndexSnapshot | null> {
   // A destructive change seen now is recorded before the count this ingest is validated against.
   const publication = currentLedgerPublication(dir);
   noteUsageRevision(currentUsageLogRevision());
   const validatedAgainst = sourceInvalidations(db);
   const pendingAtStart = pendingInvalidations.get(path)?.ticket;
+  // The proof judged `prior`'s counters: an invalidation recorded or pending since then voids it.
+  if (carry && (validatedAgainst !== prior.sourceInvalidations || pendingAtStart !== undefined)) throw new UsageLedgerRebuildRequiredError("content_changed");
   const staging = randomUUID();
   const stagingKey: GenerationKey = { generationId: beginStaging(db, path, staging), generation: staging };
   let published = false;
   try {
     await testHooks?.afterStagingRegistered?.({ dbPath: path, generation: staging });
-    const result = await ingest(db, stagingKey, 0, null, () => {
+    const onBatch = (): void => {
+      // A cutover retires this ingest's file: stop now rather than read it to the end only to decline publishing.
+      if (currentLedgerPublication(dir) !== publication) throw new UsageLedgerRebuildRequiredError("content_changed");
       heartbeatLease(db, stagingKey);
       testHooks?.afterIngestBatch?.({ dbPath: path, generation: staging });
-    });
+    };
+    // The tail first: its scan verifies the successor at the moved watermark before anything is copied.
+    const result = await ingest(db, stagingKey, carry ? prior.indexedOffset - carry.archivedBytes : 0,
+      carry ? { identityKey: usageLogIdentityKey(carry.live), digest: prior.digest } : null, onBatch);
+    const carried = carry ? await carryRows(db, prior, stagingKey, carry.archivedBytes, onBatch) : 0;
+    const span = carry ? generationTimestampSpan(db, stagingKey.generationId) : result;
     const next: IndexMeta = {
       schemaVersion: USAGE_FILTER_INDEX_SCHEMA_STAMP,
       generation: staging,
       revision: result.scan.revision,
       indexedOffset: result.scan.processedThroughBytes,
       digest: result.scan.processedThroughDigest,
-      indexedRows: result.rows,
+      indexedRows: carried + result.rows,
+      // A carry starts at zero: the proof admits no invalid or oversized row in what it copied.
       invalidRows: result.scan.invalidRows,
       oversizedRows: result.scan.oversizedRows,
-      minTimestamp: result.minTimestamp,
-      maxTimestamp: result.maxTimestamp,
+      minTimestamp: span.minTimestamp,
+      maxTimestamp: span.maxTimestamp,
       validatedInvalidations: validatedAgainst,
       sourceInvalidations: validatedAgainst,
+      anomalyThrough: result.scan.lastAnomalyRowStart,
     };
     await testHooks?.beforePublish?.({
       dbPath: path,
@@ -1063,7 +1115,8 @@ async function rebuild(
     scheduleRetiredGenerationReclaim(dir, path);
     await testHooks?.afterPublish?.({ dbPath: path, generation: staging });
     hardenSidecars(path);
-    return snapshotFrom(next, result.rows, bumpIngestPasses(path));
+    // A carry reads only the tail, so it is not a full-file ingest pass.
+    return snapshotFrom(next, result.rows, carry ? ingestPassesFor(path) : bumpIngestPasses(path));
   } finally {
     if (!published) {
       // Ending a failed attempt's lease makes its staging a candidate for the same bounded reclamation.
@@ -1098,6 +1151,7 @@ async function append(
     oversizedRows: meta.oversizedRows + result.scan.oversizedRows,
     minTimestamp: earlier(meta.minTimestamp, result.minTimestamp),
     maxTimestamp: later(meta.maxTimestamp, result.maxTimestamp),
+    anomalyThrough: meta.anomalyThrough === undefined ? undefined : result.scan.lastAnomalyRowStart ?? meta.anomalyThrough,
   };
   await testHooks?.beforePublish?.({
     dbPath: path,
@@ -1126,7 +1180,7 @@ async function refreshOnce(
   db: Database,
   dir: string,
   path: string,
-  extendOnly = false,
+  scope: RefreshScope = "full",
 ): Promise<UsageFilterIndexSnapshot | null> {
   assertHomeUnchanged(dir);
   // A sample a read could not compare with the metadata (a locked index) is reconciled before an
@@ -1146,9 +1200,38 @@ async function refreshOnce(
   if (leftovers.candidates.length > 0 || leftovers.orphanLease || freelistCount(db) > 0) scheduleRetiredGenerationReclaim(dir, path);
   const revision = currentUsageLogRevision();
   const rebuildOrRetry = (db: Database, dir: string, path: string, meta: IndexMeta) => {
-    if (extendOnly) throw new UsageFilterIndexRebuildNeededError();
+    if (scope !== "full") throw new UsageFilterIndexRebuildNeededError();
     return rebuildOrRetryFull(db, dir, path, meta);
   };
+  const replaced = revision !== null && meta.schemaVersion === USAGE_FILTER_INDEX_SCHEMA_STAMP && meta.generation !== ""
+    && usageLogIdentityKey(meta.revision) !== usageLogIdentityKey(revision);
+  // A trim puts the successor at the ledger path before it installs the publication that explains it.
+  if (replaced && ledgerCutoverInFlight(dir)) throw new UsageFilterIndexObsoleteIngestError();
+  // An ordered rebuild that a cutover interrupted is still ordered: never carried, and cleared only once one publishes.
+  if (rebuildRequestedPaths.has(path)) {
+    const rebuilt = await rebuildOrRetry(db, dir, path, meta);
+    if (rebuilt) rebuildRequestedPaths.delete(path);
+    return rebuilt;
+  }
+  if (replaced && revision) {
+    // An extend-only request never carries: its answer is the admitted build's, as for any other new identity.
+    const archivedBytes = scope !== "extend" && generationValidated(path, meta)
+      ? filterIndexCutProof(currentLedgerPublication(dir), revision, meta) : undefined;
+    if (archivedBytes !== undefined) {
+      if (scope === "restage" && revision.size - (meta.indexedOffset - archivedBytes) > SCHEDULED_RESTAGE_TAIL_MAX_BYTES) {
+        throw new UsageFilterIndexRebuildNeededError();
+      }
+      try {
+        return await rebuild(db, dir, path, meta, { archivedBytes, live: revision });
+      } catch (error) {
+        // The successor did not verify, the prior generation was incomplete, or a newer cut arrived: rebuild from byte 0.
+        if (!(error instanceof UsageLedgerRebuildRequiredError)) throw error;
+        console.warn(`[usage] the usage filter index could not be carried across a ledger cut and is rebuilt: ${error.reason}`);
+      }
+    }
+  }
+  // A scheduled restage does nothing else: any other refresh is the admitted build's.
+  if (scope === "restage") throw new UsageFilterIndexRebuildNeededError();
   if (meta.schemaVersion !== USAGE_FILTER_INDEX_SCHEMA_STAMP
     || !meta.generation
     || usageLogIdentityKey(meta.revision) !== usageLogIdentityKey(revision)
@@ -1197,12 +1280,13 @@ async function refreshWithRetry(
   db: Database,
   dir: string,
   path: string,
-  extendOnly = false,
+  scope: RefreshScope = "full",
 ): Promise<UsageFilterIndexSnapshot> {
+  const extendOnly = scope !== "full";
   let lastError: unknown;
   for (let attempt = 0; attempt < MAX_REFRESH_ATTEMPTS; attempt += 1) {
     try {
-      const snapshot = await refreshOnce(db, dir, path, extendOnly);
+      const snapshot = await refreshOnce(db, dir, path, scope);
       if (snapshot) return snapshot;
     } catch (error) {
       if (error instanceof UsageLedgerRebuildRequiredError) {
@@ -1228,17 +1312,29 @@ async function refreshWithRetry(
   throw lastError ?? new Error("usage filter index refresh did not settle");
 }
 
+/**
+ * `extend` ingests appended rows only; `restage` only carries the index across a proved cut whose tail is short. Both
+ * throw {@link UsageFilterIndexRebuildNeededError} for anything more.
+ */
+type RefreshScope = "full" | "extend" | "restage";
+/** The most successor tail a restage scheduled outside the cold-rebuild slot ingests; a longer one is left to the slot. */
+const SCHEDULED_RESTAGE_TAIL_MAX_BYTES = 8 * 1024 * 1024;
+
 async function refreshUsageFilterIndex(
   dir: string,
   path: string,
-  extendOnly = false,
+  scope: RefreshScope = "full",
   busyTimeoutMs = SQLITE_BUSY_TIMEOUT_MS,
 ): Promise<UsageFilterIndexSnapshot> {
+  const extendOnly = scope !== "full";
   // An ingest in flight may be a full rebuild; an extend-only caller never waits on one.
   if (ingestFlight?.path === path) {
     if (extendOnly) throw new UsageFilterIndexRebuildNeededError();
     if (currentLedgerPublication(dir) !== ingestFlight.publication) throw new UsageFilterIndexObsoleteIngestError();
-    return ingestFlight.promise;
+    if (ingestFlight.scope === "full") return ingestFlight.promise;
+    // A narrower flight's refusal is not this caller's answer: let it settle, whatever its outcome, then refresh in full.
+    await ingestFlight.promise.catch(() => undefined);
+    return refreshUsageFilterIndex(dir, path, scope, busyTimeoutMs);
   }
   if (extendOnly && (rebuildRequestedPaths.has(path) || !existsSync(path))) throw new UsageFilterIndexRebuildNeededError();
   const publication = currentLedgerPublication(dir);
@@ -1246,15 +1342,18 @@ async function refreshUsageFilterIndex(
     const db = openIndexForWrite(dir, path, busyTimeoutMs, extendOnly);
     try {
       if (rebuildRequestedPaths.delete(path)) {
-        const rebuilt = await rebuild(db, dir, path, readMeta(db));
-        return rebuilt ?? await refreshWithRetry(db, dir, path);
+        const rebuilt = await rebuildOrRetryFull(db, dir, path, readMeta(db));
+        if (rebuilt) return rebuilt;
+        // Interrupted (a cutover, a lost fence): the order stands, so the retry rebuilds rather than carries.
+        rebuildRequestedPaths.add(path);
+        return await refreshWithRetry(db, dir, path);
       }
-      return await refreshWithRetry(db, dir, path, extendOnly);
+      return await refreshWithRetry(db, dir, path, scope);
     } finally {
       db.close();
     }
   })();
-  ingestFlight = { path, promise, publication };
+  ingestFlight = { path, promise, publication, scope };
   try {
     return await promise;
   } finally {
@@ -1467,7 +1566,7 @@ async function readActive(
   query: UsageFilterIndexQuery,
 ): Promise<UsageFilterCandidateRead> {
   const publication = currentLedgerPublication(dir);
-  const refreshed = await refreshUsageFilterIndex(dir, path, query.extendOnly === true);
+  const refreshed = await refreshUsageFilterIndex(dir, path, query.extendOnly === true ? "extend" : "full");
   testHooks?.afterRefresh?.({ dbPath: path });
   assertPublicationHeld(dir, publication);
   const { snapshot, generationId } = withUsageFilterIndexReader(path, db => inReadTransaction(db, () => {
@@ -1779,31 +1878,42 @@ export function verifiedUsageLedgerMinimum(): number | null | undefined {
 
 let scheduledRefresh: { path: string } | null = null;
 const SCHEDULED_REFRESH_BUSY_ATTEMPTS = 8;
+/** The publication a scheduled restage last finished for (carried, or found nothing to carry): it is not tried again. */
+let restageSettledFor: LedgerPublication | null = null;
 
 /**
  * Bring the index up to the current ledger in the background, once per home however many requests
  * ask: started on a later turn than the caller's, it never waits on SQLite's synchronous busy handler
  * (busy timeout 0, retried on timers with capped backoff), joins no ingest already running, and
  * does nothing unless the index is still behind when it starts. A passive read schedules nothing.
+ * `restage` runs only once a cut was published, and only carries the index across that cut (no append, no rebuild).
  */
-export function scheduleUsageFilterIndexRefresh(): void {
+export function scheduleUsageFilterIndexRefresh(scope: "full" | "restage" = "full"): void {
   if (isPassiveRead()) return;
   const dir = getConfigDir();
   const path = usageFilterIndexPath(dir);
+  const publication = currentLedgerPublication(dir);
+  if (scope === "restage" && (!publication?.adjacentCut || publication === restageSettledFor)) return;
   if (scheduledRefresh?.path === path || ingestFlight?.path === path) return;
+  const settled = (): void => { if (scope === "restage" && publication) restageSettledFor = publication; };
   const run = { path };
   scheduledRefresh = run;
   void (async () => {
     let delay = RECLAIM_BUSY_FIRST_DELAY_MS;
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     // A foreign or unreadable index is not caught up by an ingest; only one that is behind is.
-    if (getConfigDir() !== dir || readUsageLedgerMinimum().state !== "behind") return;
+    if (getConfigDir() !== dir) return;
+    if (readUsageLedgerMinimum().state !== "behind") return settled();
     for (let attempt = 0; attempt < SCHEDULED_REFRESH_BUSY_ATTEMPTS && getConfigDir() === dir; attempt += 1) {
       if (ingestFlight?.path === path) return;
       try {
-        await refreshUsageFilterIndex(dir, path, false, 0);
-        return;
+        await refreshUsageFilterIndex(dir, path, scope, 0);
+        return settled();
       } catch (error) {
+        // A cutover still in flight: the next request schedules another.
+        if (error instanceof UsageFilterIndexObsoleteIngestError) return;
+        // No proof or a long tail: the carry is left to the admitted build.
+        if (scope === "restage" && error instanceof UsageFilterIndexRebuildNeededError) return settled();
         if (!isBusyError(error)) throw error;
       }
       await new Promise<void>(resolve => setTimeout(resolve, delay).unref?.());
@@ -1860,6 +1970,7 @@ export function requestUsageFilterIndexRebuild(): void {
 /** Test-only process-state reset for isolated harnesses. */
 export function resetUsageFilterIndexForTests(): void {
   ingestFlight = null;
+  restageSettledFor = null;
   reclaimRun = null;
   reclaimAgain = false;
   pendingInvalidations.clear();

@@ -60,6 +60,8 @@ export interface UsageLedgerScanResult {
   processedThroughBytes: number;
   /** SHA-256 over at most the last 64 KiB ending at processedThroughBytes. */
   processedThroughDigest: string;
+  /** Start of the last LF-terminated row counted invalid or oversized, or null; a torn suffix is not one. */
+  lastAnomalyRowStart: number | null;
 }
 
 export type UsageLedgerRebuildReason =
@@ -322,6 +324,7 @@ export async function scanUsageLedgerCooperatively(
         bytesRead: 0,
         processedThroughBytes: 0,
         processedThroughDigest: createHash("sha256").digest("hex"),
+        lastAnomalyRowStart: null,
       };
     }
     throw error;
@@ -335,6 +338,7 @@ export async function scanUsageLedgerCooperatively(
   let parsedRows = 0;
   let invalidRows = 0;
   let oversizedRows = 0;
+  let lastAnomalyRowStart: number | null = null;
   let bytesRead = 0;
   let bytesSinceYield = 0;
   let linesSinceYield = 0;
@@ -381,10 +385,12 @@ export async function scanUsageLedgerCooperatively(
         entry = normalizePersistedUsageRow(JSON.parse(text), projectDiagnostics);
       } catch {
         invalidRows += 1;
+        lastAnomalyRowStart = rowStartBytes;
         return;
       }
       if (!entry) {
         invalidRows += 1;
+        lastAnomalyRowStart = rowStartBytes;
         return;
       }
       options.onEntry(entry, rowStartBytes);
@@ -440,6 +446,7 @@ export async function scanUsageLedgerCooperatively(
         pendingLineBytes = 0;
         if (droppingOversizedLine) {
           droppingOversizedLine = false;
+          lastAnomalyRowStart = rowStartBytes;
         } else {
           publishLine(rowStartBytes);
         }
@@ -525,6 +532,7 @@ export async function scanUsageLedgerCooperatively(
       bytesRead,
       processedThroughBytes,
       processedThroughDigest,
+      lastAnomalyRowStart,
     };
   } finally {
     if (options.borrowedFd === undefined) closeSync(fd);

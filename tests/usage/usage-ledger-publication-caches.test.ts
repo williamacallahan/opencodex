@@ -4,11 +4,12 @@
  * reader counts of rows the ledger no longer holds. Every case here replaces the ledger on disk and installs the
  * cutover in the middle of the read it is about, then reads what a consumer sees.
  */
-import { appendRows, getJson, stageCatalogLedger, trimOnce } from "../helpers/usage-catalog-http";
+import { appendRows, catalogRows, getJson, stageCatalogLedger, trimOnce } from "../helpers/usage-catalog-http";
 import { TrimHome } from "../helpers/trim-home";
 import { deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
@@ -517,3 +518,198 @@ for (const scenario of ["rebuild publication", "another cut", "rebuild publicati
     release(); await settleUsageColdRebuildForTests(); deactivateFencedLedgerAppends(); fixture.teardown();
   }
 }, 30_000);
+
+describe("the filter index carried across a real trim", () => {
+  type Filtered = Awaited<ReturnType<typeof aggregateCacheModule.getFilteredUsageAggregate>>;
+  const FILTERED = "/api/usage?range=all&provider=openai";
+  /** One filtered aggregate, built in this call if it has to be: a pending answer only means another build held the slot. */
+  async function filtered(): Promise<Filtered> {
+    for (let attempt = 0; ; attempt += 1) {
+      try { return await aggregateCacheModule.getFilteredUsageAggregate({ provider: "openai" }); } catch (error) {
+        if (!(error instanceof UsageColdReadPendingError) || attempt > 4) throw error;
+        await settleUsageColdRebuildForTests();
+      }
+    }
+  }
+  async function answered(path = FILTERED): Promise<{ status: number; body: { generatedAt: number } }> {
+    for (let attempt = 0; ; attempt += 1) {
+      const answer = await getJson<{ generatedAt: number }>(path);
+      if (answer.status !== 503 || attempt > 4) return answer;
+      await settleUsageColdRebuildForTests();
+    }
+  }
+  /** What a process that never saw the old file answers: the index and every cache rebuilt from the successor alone. */
+  async function fresh(fixture: TrimHome): Promise<{ aggregate: Filtered; body: { generatedAt: number } }> {
+    await settleUsageColdRebuildForTests();
+    await filterIndexModule.settleUsageFilterIndexReclaimForTests();
+    resetUsageAggregateCacheForTests();
+    resetUsageColdRebuildForTests();
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(`${filterIndexModule.usageFilterIndexPath(fixture.home)}${suffix}`, { force: true });
+    return { aggregate: await filtered(), body: (await answered()).body };
+  }
+  /** Runs `statement` on the home's index, bound to the published generation's numeric id. */
+  function onPublished<T>(fixture: TrimHome, statement: (index: Database, generationId: number) => T): T {
+    const index = new Database(filterIndexModule.usageFilterIndexPath(fixture.home));
+    try {
+      const published = index.query<{ id: number }, []>(
+        "SELECT generation_id AS id FROM usage_filter_index_generations WHERE generation = (SELECT value FROM usage_filter_index_meta WHERE key = 'generation')",
+      ).get();
+      if (!published) throw new Error("the index publishes no registered generation");
+      return statement(index, published.id);
+    } finally { index.close(); }
+  }
+  const count = (index: Database, table: "usage_rows" | "usage_attributions", generationId: number): number =>
+    index.query<{ rows: number }, [number]>(`SELECT COUNT(*) AS rows FROM ${table} WHERE generation_id = ?`).get(generationId)?.rows ?? -1;
+  /** The parts of an aggregate, and of the index it read, that a fresh rebuild of the successor must reproduce exactly. */
+  const exact = (result: Filtered, fixture: TrimHome) => ({
+    summary: result.accumulator.summarize("all", NOW),
+    usageIncomplete: result.usageIncomplete,
+    usageInvalidRows: result.usageInvalidRows,
+    indexedRows: result.filterIndex?.totalRows,
+    tables: onPublished(fixture, (index, generationId) => [count(index, "usage_rows", generationId), count(index, "usage_attributions", generationId)]),
+  });
+  async function withTrimHome(run: (fixture: TrimHome) => Promise<void>, ledgerText?: string): Promise<void> {
+    const fixture = new TrimHome();
+    fixture.setup();
+    try {
+      stageCatalogLedger(fixture);
+      if (ledgerText !== undefined) writeFileSync(fixture.ledger, ledgerText);
+      await run(fixture);
+    } finally {
+      await settleUsageColdRebuildForTests();
+      await filterIndexModule.settleUsageFilterIndexReclaimForTests();
+      deactivateFencedLedgerAppends();
+      fixture.teardown();
+    }
+  }
+
+  test("a filtered answer after a trim reads only the rows the cut kept unindexed, and equals a fresh rebuild", () => withTrimHome(async fixture => {
+    expect((await filtered()).filterIndex?.ingestPasses).toBe(1);
+    // Rows the index has not seen yet when appends freeze, then rows written to the successor.
+    await appendRows(1300, 40);
+    await trimOnce(fixture);
+    await appendRows(1340, 20);
+    const carried = await filtered();
+    expect(carried.filterIndex).toMatchObject({ ingestPasses: 1, ingestedRows: 60 });
+    const carriedBody = (await answered()).body;
+    // A second cut is carried from the generation the first one published.
+    await appendRows(2000, 360);
+    await trimOnce(fixture);
+    const again = await filtered();
+    expect(again.filterIndex).toMatchObject({ ingestPasses: 1, ingestedRows: 360 });
+    const againBody = (await answered()).body;
+    const carriedExact = exact(again, fixture);
+    const rebuilt = await fresh(fixture);
+    expect(carriedExact).toEqual(exact(rebuilt.aggregate, fixture));
+    expect(againBody).toEqual({ ...rebuilt.body, generatedAt: againBody.generatedAt });
+    expect(carriedBody).not.toEqual(againBody);
+  }), 60_000);
+
+  for (const [where, at] of [["archived", 50], ["kept", 1280]] as const) {
+    test(`a malformed row that the cut ${where} leaves the successor's diagnostics exactly as a fresh rebuild reports them`, () => withTrimHome(async fixture => {
+      expect((await filtered()).usageInvalidRows).toBe(true);
+      await trimOnce(fixture);
+      const after = await filtered();
+      // Only a row the cut archived lets the index be carried; one it kept must be counted by a rebuild.
+      expect(after.filterIndex?.ingestPasses).toBe(where === "archived" ? 1 : 2);
+      const carriedExact = exact(after, fixture);
+      expect(carriedExact).toEqual(exact((await fresh(fixture)).aggregate, fixture));
+    }, `${catalogRows(0, at)}{malformed\n${catalogRows(at, 1300 - at)}`), 60_000);
+  }
+
+  test("a filtered read made while the successor waits for its cutover answers usage_rebuilding and indexes nothing from it", () => withTrimHome(async fixture => {
+    await filtered();
+    const withheld: LedgerCutover[] = [];
+    const publish = spyOn(publicationModule, "publishLedgerCutover").mockImplementationOnce(change => { withheld.push(change); });
+    await trimOnce(fixture);
+    markLedgerCutoverInFlight(fixture.home, fixture.home, true);
+    expect(await getJson(FILTERED)).toMatchObject({ status: 503, body: { error: "usage_rebuilding" } });
+    await settleUsageColdRebuildForTests();
+    publish.mockRestore();
+    publishLedgerCutover(withheld[0]!);
+    markLedgerCutoverInFlight(fixture.home, fixture.home, false);
+    const after = await filtered();
+    expect(after.filterIndex?.ingestPasses).toBe(1);
+    const carriedExact = exact(after, fixture);
+    expect(carriedExact).toEqual(exact((await fresh(fixture)).aggregate, fixture));
+  }), 60_000);
+
+  test("a filtered read refused while the base rebuild holds the slot carries the index outside the slot", () => withTrimHome(async fixture => {
+    await filtered();
+    await trimOnce(fixture);
+    await appendRows(1300, 20);
+    const before = filterIndexModule.publishedUsageFilterIndexGeneration();
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const realScan = scannerModule.scanUsageLedgerCooperatively;
+    // Only whole-file scans wait: the base rebuild holds the slot, while the carry's tail scan still runs.
+    spyOn(scannerModule, "scanUsageLedgerCooperatively").mockImplementation(async options => {
+      if (!options.startAtBytes) await gate;
+      return realScan(options);
+    });
+    try {
+      expect((await getJson("/api/usage")).status).toBe(503);
+      await Bun.sleep(20);
+      expect((await getJson(FILTERED)).status).toBe(503);
+      let carried = before;
+      for (let waited = 0; waited < 5_000 && carried === before; waited += 20) {
+        await Bun.sleep(20);
+        carried = filterIndexModule.publishedUsageFilterIndexGeneration();
+      }
+      expect(carried).not.toBe(before);
+      expect(typeof carried).toBe("string");
+    } finally {
+      release();
+      spyOn(scannerModule, "scanUsageLedgerCooperatively").mockRestore();
+    }
+    await settleUsageColdRebuildForTests();
+    const body = (await answered()).body;
+    const rebuilt = await fresh(fixture);
+    expect(body).toEqual({ ...rebuilt.body, generatedAt: body.generatedAt });
+  }), 60_000);
+
+  test("a rebuild ordered before a cut that interrupts it is still a full rebuild, never a carry", () => withTrimHome(async fixture => {
+    await filtered();
+    let cut = false;
+    filterIndexModule.setUsageFilterIndexTestHooksForTests({
+      afterStagingRegistered: async () => {
+        if (cut) return;
+        cut = true;
+        await trimOnce(fixture);
+      },
+    });
+    filterIndexModule.requestUsageFilterIndexRebuild();
+    try {
+      const after = await filtered();
+      expect(cut).toBe(true);
+      expect(after.filterIndex?.ingestPasses).toBe(2);
+      const orderedExact = exact(after, fixture);
+      expect(orderedExact).toEqual(exact((await fresh(fixture)).aggregate, fixture));
+    } finally {
+      filterIndexModule.setUsageFilterIndexTestHooksForTests(null);
+    }
+  }), 60_000);
+
+  test("a published generation that lost its rows is rebuilt from the successor, never carried", () => withTrimHome(async fixture => {
+    await filtered();
+    onPublished(fixture, (index, generationId) => index.query("DELETE FROM usage_rows WHERE generation_id = ?").run(generationId));
+    await trimOnce(fixture);
+    await appendRows(1300, 20);
+    const after = await filtered();
+    expect(after.filterIndex?.ingestPasses).toBe(2);
+    const rebuiltExact = exact(after, fixture);
+    expect(rebuiltExact).toEqual(exact((await fresh(fixture)).aggregate, fixture));
+  }), 60_000);
+
+  for (const [ledger, malformedAt, passes] of [["no malformed row", null, 1], ["a malformed row the cut archives", 50, 2], ["a malformed row the cut keeps", 1280, 2]] as const) {
+    test(`an index published without its anomaly position, over ${ledger}, carries only when its counters prove there is none`, () => withTrimHome(async fixture => {
+      await filtered();
+      onPublished(fixture, index => index.query("DELETE FROM usage_filter_index_meta WHERE key = 'anomaly_through'").run());
+      await trimOnce(fixture);
+      const after = await filtered();
+      expect(after.filterIndex?.ingestPasses).toBe(passes);
+      const afterExact = exact(after, fixture);
+      expect(afterExact).toEqual(exact((await fresh(fixture)).aggregate, fixture));
+    }, malformedAt === null ? undefined : `${catalogRows(0, malformedAt)}{malformed\n${catalogRows(malformedAt, 1300 - malformedAt)}`), 60_000);
+  }
+});
