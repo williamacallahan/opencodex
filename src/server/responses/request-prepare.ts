@@ -183,6 +183,7 @@ import {
   upstreamHostCircuitOpenResponse,
   applyCodexAccountGatedWireNormalization,
   codexLogAccountId,
+  carriesAccountBoundTurnState,
 } from "./core-codex-account";
 import { acquireUpstreamHostAdmission } from "../../codex/upstream-host-health";
 import { isRequestOwnedAffinityKey } from "../../codex/request-owned-affinity-key";
@@ -1709,6 +1710,7 @@ export async function prepareResponsesRequest(
       credentialDomainWasRewritten,
       conversationCarriesUploadedFiles(parsed._rawBody),
       owner,
+      carriesAccountBoundTurnState(req.headers, parsed._rawBody),
     );
     if (!finalAuth.ok) {
       if (owner) markResponseNonReplayable(finalAuth.response);
