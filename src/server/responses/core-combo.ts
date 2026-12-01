@@ -838,6 +838,7 @@ export async function executeComboResponses(
 
   let portedBeforeDispatch = false;
   let portedReserveOnly = false;
+  let portedIncludedOnly = false;
   if (!pick && !handleOwner && boundTargetKey && ported !== undefined && !unreadableEncryptedAgentTask) {
     const savedBoundKey = boundTargetKey;
     const selected = await portCoolingLunaOwnerBeforeDispatch({
@@ -1186,6 +1187,7 @@ export async function executeComboResponses(
     }
     const legIntent: PoolCapacityIntent | undefined = boundTargetKey && boundTargetKey === nativeKey ? "owner-only"
       : portedReserveOnly && legTargetKey === nativeKey ? "reserve-only"
+      : portedIncludedOnly && legTargetKey === nativeKey ? "included-only"
       : legTargetKey !== lunaLegs?.nativeKey ? undefined
       : lunaStage === "reserve" ? "reserve-only" : lunaStage === "done"
         ? firstComboTarget && emptyReserve.includedOnly ? "included-only" : "ordinary-only" : undefined;
@@ -1795,7 +1797,7 @@ export async function executeComboResponses(
         if (reserveWalk) reserveWalk = createPoolReserveWalk(config);
         if (fresh !== undefined) { handleOwner = undefined; turnRebuilt = true; }
         dispatchBody = replacement; lunaReplay = { kind: "portable", body: replacement };
-        lunaLegs = selected.plan; portedReserveOnly = selected.reserveOnly;
+        lunaLegs = selected.plan; portedReserveOnly = selected.reserveOnly; portedIncludedOnly = selected.includedOnly === true;
         lunaStage = selected.lunaStage;
         evaluatedStrictReserve = selected.lunaStage !== "off";
         logCtx.routeDecision = { ...logCtx.routeDecision!, selected: { ...logCtx.routeDecision!.selected, reason: "luna-owner-spent-ported" } };

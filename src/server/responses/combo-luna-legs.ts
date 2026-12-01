@@ -227,6 +227,10 @@ export function coolingLunaOwnerTarget(
 }
 
 /** True when a bound native seat may still release its turn to other Reserve seats even while relay is cooling. */
+/** Whether a stored seat still has included quota; native main is excluded because it may be draining. */
+const hasIncludedPoolSeat = (config: OcxConfig, at: number): boolean =>
+  getEligiblePoolAccounts(config, MAIN_CODEX_ACCOUNT_ID, at, "shared", { poolCapacity: "included" }).length > 0;
+
 export function canWalkRemainingNativeReserve(
   config: OcxConfig,
   comboId: string,
@@ -261,7 +265,7 @@ export async function portLunaConversationTarget(args: {
   noOwnerSend?: boolean;
   aborted?: () => boolean;
   now: number;
-}): Promise<{ pick: ComboPick; plan: LunaReserveLegPlan | undefined; reserveOnly: boolean; retryReserve: boolean; lunaStage: "off" | "reserve" | "relay" | "done" } | null> {
+}): Promise<{ pick: ComboPick; plan: LunaReserveLegPlan | undefined; reserveOnly: boolean; includedOnly?: boolean; retryReserve: boolean; lunaStage: "off" | "reserve" | "relay" | "done" } | null> {
   const fromKey = targetKey(args.fromTarget);
   const nativeKey = args.native && targetKey(args.native);
   const plan = args.native ? planLunaReserveLegs(args.combo, args.scopedRoute, args.eligible, args.hopAllowed, args.native) : undefined;
@@ -289,9 +293,14 @@ export async function portLunaConversationTarget(args: {
     });
     if (args.aborted?.()) return null;
     // A Reserve-only retry with no offerable seat is refused before sending, and no leg plan remains to
-    // fall back from, so a portable turn retries native Luna on ordinary selection instead.
-    const reserveSeatOffered = createPoolReserveWalk(args.config, args.now).remaining.size > 0;
-    if (nativeRetry) return { pick: nativeRetry, plan: undefined, reserveOnly: reserveSeatOffered, retryReserve: true, lunaStage: "done" };
+    // fall back from, so a portable turn retries native Luna on included quota (or ordinary selection
+    // when no seat has any) instead. Sampled after the pick, with the same eligibility placement uses.
+    const at = Date.now();
+    const walk = createPoolReserveWalk(args.config, at);
+    const reserveSeatOffered = walk.remaining.size > 0 && getEligiblePoolAccounts(
+      args.config, undefined, at, "reserve", { poolCapacity: "reserve", modelEligibleAccountIds: walk.remaining }).length > 0;
+    if (nativeRetry) return { pick: nativeRetry, plan: undefined, reserveOnly: reserveSeatOffered,
+      includedOnly: !reserveSeatOffered && hasIncludedPoolSeat(args.config, at), retryReserve: true, lunaStage: "done" };
   }
 
   const relayKey = plan?.relayKey;
@@ -441,7 +450,7 @@ export async function resolveEmptyLunaReserveStart(args: {
   const walk = createPoolReserveWalk(args.config, now);
   if (walk.remaining.size > 0) return unchanged;
   // Native main may be draining and cannot justify skipping the relay before dispatch acquires its lease.
-  const hasIncluded = (at: number) => getEligiblePoolAccounts(args.config, MAIN_CODEX_ACCOUNT_ID, at, "shared", { poolCapacity: "included" }).length > 0;
+  const hasIncluded = (at: number) => hasIncludedPoolSeat(args.config, at);
   const includedAvailable = hasIncluded(now);
   const cooldownReprobeTargets = args.currentPick.cooldownReprobeTargets
     ? Object.entries(args.currentPick.cooldownReprobeTargets)
