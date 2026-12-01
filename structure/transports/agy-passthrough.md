@@ -158,7 +158,8 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   `listExperiments`) and refuses every other method, model turns and quota-changing calls included, with 403 before an
   account is chosen. `chooseAgyRecheckAccount` starts a run only at a project-less first call and gives it the held or
   spent account read longest ago (the later of this process's last recheck and the saved reading, so the order survives
-  a restart), once per `SPENT_RECHECK_MS` less that account's stagger, so a schedule checks one account at a time. A run
+  a restart), once per `SPENT_RECHECK_MS` less that account's stagger. One run reads one account, and runs with
+  different ids never share one, so two hosts on the schedule read two held accounts at once. A run
   keeps that account for 15 minutes, an expired run id gets 409, and the caller map is never touched, so sessions on the
   same sign-in stay put; 409 also means no account is due. The relayed quota answer renews the hold, or releases it only
   when the reading shows every bucket that was spent below 100% (`agyReadingShowsCapacity`); an answer that omits a
