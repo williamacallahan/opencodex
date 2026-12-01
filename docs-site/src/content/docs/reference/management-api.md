@@ -458,6 +458,8 @@ After a ledger trim, an unfiltered `GET /api/usage` can return a dated summary w
 
 During the same rebuild window, a `GET /api/request-history` page with `index.rebuilding: true` contains only verified surviving rows. Existing cursors still work. Newly appended rows may not appear yet: an unavailable detail returns 503 `request_history_index_busy` with `Retry-After`, not 404. Once the new index is ready the page omits `rebuilding` and a missing request can return 404.
 
+`GET /api/request-history` takes `from` and `to` (inclusive bounds) as epoch milliseconds or as an ISO-8601 datetime with `Z` or a UTC offset, such as `2026-12-01T04:00:00Z`. A datetime without a time zone, or any other value, answers 400 `invalid_from` or `invalid_to`.
+
 `GET /api/usage` and `GET /api/request-history` also filter by who sent each request:
 `workload`, `clientHost`, `clientAddress`, `harness` (a recorded client such as `claude_code`,
 `codex_cli`, `pi`, `amp`, or `antigravity_cli`; an unrecognized value matches `unknown` rows),

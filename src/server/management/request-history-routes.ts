@@ -20,6 +20,7 @@ import { InvalidCursorError } from "../../routing/history/cursor";
 import { parseAttributionFilter } from "../request-attribution";
 import { requestLogEntryFromPersistedUsage } from "../request-log";
 import { upstreamDiagnosticLogProjection } from "../request-log-terminal-status";
+import { parseIsoDatetime } from "../../usage/time-range";
 import { requestLogDto } from "./shared";
 import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
@@ -31,6 +32,16 @@ function parseQueryInt(raw: string | null): number | undefined | "invalid" {
   if (trimmed.length === 0) return "invalid";
   const value = Number(trimmed);
   return Number.isInteger(value) ? value : "invalid";
+}
+
+const TIME_BOUND_MESSAGE = (name: "from" | "to") =>
+  `${name} must be epoch milliseconds (integer) or an ISO-8601 datetime with Z or a UTC offset`;
+
+/** `from` and `to` take epoch milliseconds or a full ISO-8601 datetime with `Z` or an offset. */
+function parseTimeBound(raw: string | null): number | undefined | "invalid" {
+  const integer = parseQueryInt(raw);
+  if (integer !== "invalid" || raw === null) return integer;
+  return parseIsoDatetime(raw.trim()) ?? "invalid";
 }
 
 function finalAttemptTarget(entry: PersistedUsageEntry): { provider: string; model: string } {
@@ -57,13 +68,13 @@ export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promis
     if (status !== undefined && (status < 100 || status > 599)) {
       return jsonResponse({ error: { code: "invalid_status", message: "status must be an integer from 100 to 599" } }, 400, req, config);
     }
-    const fromRaw = parseQueryInt(url.searchParams.get("from"));
+    const fromRaw = parseTimeBound(url.searchParams.get("from"));
     if (fromRaw === "invalid") {
-      return jsonResponse({ error: { code: "invalid_from", message: "from must be an integer timestamp" } }, 400, req, config);
+      return jsonResponse({ error: { code: "invalid_from", message: TIME_BOUND_MESSAGE("from") } }, 400, req, config);
     }
-    const toRaw = parseQueryInt(url.searchParams.get("to"));
+    const toRaw = parseTimeBound(url.searchParams.get("to"));
     if (toRaw === "invalid") {
-      return jsonResponse({ error: { code: "invalid_to", message: "to must be an integer timestamp" } }, 400, req, config);
+      return jsonResponse({ error: { code: "invalid_to", message: TIME_BOUND_MESSAGE("to") } }, 400, req, config);
     }
     const from = fromRaw;
     const to = toRaw;
