@@ -335,16 +335,22 @@ function windowStartedAfter(percent: number | undefined, resetAt: number | undef
 export function releaseStaleReserveBackoff(accountId: string, plan: unknown, now: number): void {
   const health = scopedHealthFor(accountId, "reserve");
   const refusedAt = health?.lastFailureAt;
-  if (!health || health.consecutiveFailures < 1 || refusedAt === undefined || health.probeLeaseId !== undefined
+  // Legacy rows can carry a refusal with consecutiveFailures 0; the refusal itself is what is released.
+  if (!health || refusedAt === undefined || health.probeLeaseId !== undefined
     || (health.cooldownUntil ?? 0) > now || (health.quotaAvoidUntil ?? 0) > now) return;
   const quota = getAccountQuota(accountId);
   const replaced = (readCodexAccountRecord(accountId)?.replacedAt ?? 0) > refusedAt;
+  const shortSpanMs = (quota?.shortWindowSeconds ?? 0) * 1_000;
   const cycled = !!quota && ((quota.updatedAt > refusedAt && isCompleteCodexQuotaRecoverySnapshot(quota, plan))
+    || (shortSpanMs > 0 && windowStartedAfter(quota.shortPercent, quota.shortResetAt, shortSpanMs, refusedAt))
     || windowStartedAfter(quota.weeklyPercent, quota.weeklyResetAt, WEEK_MS, refusedAt)
     || windowStartedAfter(quota.monthlyPercent, quota.monthlyResetAt, MONTH_MS, refusedAt));
   if (!replaced && !cycled) return;
-  if (health.reserveSuccess) setScopedHealth(accountId, "reserve", { consecutiveFailures: 0, reserveSuccess: health.reserveSuccess });
-  else deleteScopedHealth(accountId, "reserve");
+  // A new generation keeps a completion sent before the release from erasing a refusal that follows it.
+  setScopedHealth(accountId, "reserve", {
+    consecutiveFailures: 0, cooldownGeneration: (health.cooldownGeneration ?? 0) + 1,
+    ...(health.reserveSuccess ? { reserveSuccess: health.reserveSuccess } : {}),
+  });
 }
 
 /** Side-effect-free check for a confirmed model-specific quota probe. */

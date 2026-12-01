@@ -288,7 +288,10 @@ export async function portLunaConversationTarget(args: {
       eligible: target => targetKey(target) === nativeKey && args.eligible(target),
     });
     if (args.aborted?.()) return null;
-    if (nativeRetry) return { pick: nativeRetry, plan: undefined, reserveOnly: true, retryReserve: true, lunaStage: "done" };
+    // A Reserve-only retry with no offerable seat is refused before sending, and no leg plan remains to
+    // fall back from, so a portable turn retries native Luna on ordinary selection instead.
+    const reserveSeatOffered = createPoolReserveWalk(args.config, args.now).remaining.size > 0;
+    if (nativeRetry) return { pick: nativeRetry, plan: undefined, reserveOnly: reserveSeatOffered, retryReserve: true, lunaStage: "done" };
   }
 
   const relayKey = plan?.relayKey;
