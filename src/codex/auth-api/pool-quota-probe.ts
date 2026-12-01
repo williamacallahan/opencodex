@@ -37,8 +37,8 @@ function notePoolQuotaAttempt(accountId: string, at: number): void {
 
 /**
  * The exhausted-seat hold: 15 minutes while every exhausted window has a known future reset,
- * 0 otherwise. A seat holding a Luna Reserve window never holds, because its Reserve evidence
- * expires after POOL_RESERVE_FRESHNESS_MS (15 minutes) and must be re-read on the ordinary cadence.
+ * 0 otherwise. A seat holding a Luna Reserve window never holds: that window carries its own reset,
+ * which this hold cannot see, so the seat stays on the ordinary cadence to notice it.
  */
 export function poolExhaustedHoldMs(
   accountId: string, quota: StoredAccountQuota, now: number, readAt: number = quota.updatedAt,

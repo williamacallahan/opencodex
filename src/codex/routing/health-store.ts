@@ -4,7 +4,7 @@ import { MAIN_CODEX_ACCOUNT_ID } from "../account-id";
 import { POOL_KEY_CODEX } from "../pool-rotation";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import type { OcxConfig } from "../../types";
-import { codexReserveProbeIntervalMs, type CodexCooldownSource } from "./cooldown-math";
+import { CODEX_QUOTA_PROBE_INTERVAL_MS, isReserveRefusalHeld, type CodexCooldownSource } from "./cooldown-math";
 import {
   codexHealthCooldownStore,
   codexHealthRowHorizon,
@@ -321,8 +321,9 @@ export function clearCodexAccountCooldown(accountId: string, now = Date.now()): 
     const avoidUntil = health.quotaAvoidUntil;
     const liveAvoidance = typeof avoidUntil === "number" && Number.isFinite(avoidUntil) && avoidUntil > now;
     // A Reserve seat can sit in a multi-hour probe wait long after its cooldown lapsed.
-    const liveReserveWait = scope === "reserve" && (health.consecutiveFailures >= 2
-      || (health.lastProbeAt !== undefined && now - health.lastProbeAt < codexReserveProbeIntervalMs(accountId, health)));
+    const liveReserveWait = scope === "reserve" && (health.consecutiveFailures >= 1
+      || (health.lastProbeAt !== undefined && now - health.lastProbeAt < CODEX_QUOTA_PROBE_INTERVAL_MS)
+      || isReserveRefusalHeld(accountId, health, now));
     if (!liveCooldown && !liveAvoidance && !liveReserveWait) return null;
     const {
       capacityEvidence: _capacity, cooldownUntil: _until,

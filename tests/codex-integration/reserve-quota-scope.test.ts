@@ -18,6 +18,8 @@ import {
 } from "../../src/codex/auth-api";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota } from "../../src/codex/quota";
+import { codexReserveRefusalHoldMs } from "../../src/codex/routing/cooldown-math";
+import { scopedHealthFor } from "../../src/codex/routing/health-store";
 import {
   CODEX_QUOTA_PROBE_INTERVAL_MS,
   claimDueCodexQuotaRecoveryProbes,
@@ -269,8 +271,10 @@ describe("Reserve quota scope", () => {
     });
     expect(flushCodexHealthCooldowns()).toBe(true);
     reloadCodexHealthCooldownsForTests();
-    expect(tryAcquireCodexQuotaScopeProbeLease("reserve-fixture", "reserve", now + 90_000, true)).toBeNull();
-    expect(tryAcquireCodexQuotaScopeProbeLease("reserve-fixture", "reserve", now + 300_000, true)).toBeTruthy();
+    const hold = codexReserveRefusalHoldMs("reserve-fixture", scopedHealthFor("reserve-fixture", "reserve"));
+    expect(tryAcquireCodexQuotaScopeProbeLease("reserve-fixture", "reserve", now + 300_000, true)).toBeNull();
+    expect(tryAcquireCodexQuotaScopeProbeLease("reserve-fixture", "reserve", now + hold - 1, true)).toBeNull();
+    expect(tryAcquireCodexQuotaScopeProbeLease("reserve-fixture", "reserve", now + hold, true)).toBeTruthy();
   });
 
   test("explicit Reserve and account-wide holds survive restart and manual clear", () => {
