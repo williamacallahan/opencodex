@@ -28,6 +28,8 @@ import {
   clearReasoningReplayCacheForTests,
   commitReasoningReplayServingIdentity,
 } from "../../src/responses/reasoning-replay-cache";
+import { clearPoolSeatReleases, poolSeatReleaseAt } from "../../src/lib/pool-seat-release";
+import { oauthAccountLogLabel } from "../../src/codex/account-label";
 import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
@@ -1060,5 +1062,27 @@ describe("Antigravity authentication refusal selection", () => {
     clearGenericSessionAffinityForAccount("google-antigravity", a!);
     expect(genericSessionAccount(cfg, "google-antigravity", "sess-a")).toBeNull();
     expect(genericSessionAccount(cfg, "google-antigravity", "sess-b")).toBe(b!);
+  });
+
+  test("rotateGenericOAuthAccountOn429 records a pool seat release only for non-zero google-antigravity cooldowns", async () => {
+    clearPoolSeatReleases();
+    try {
+      const [a] = await seedProvider("google-antigravity", 2);
+      const [xaiA] = await seedProvider("xai", 2);
+      const now = Date.now();
+      const agyCfg = { providers: { "google-antigravity": { authMode: "oauth" } } } as unknown as OcxConfig;
+      const xaiCfg = { providers: { xai: { authMode: "oauth" } } } as unknown as OcxConfig;
+
+      expect(rotateGenericOAuthAccountOn429(agyCfg, "google-antigravity", a!, "0", now, "gemini-3.8-flash")).not.toBeNull();
+      expect(poolSeatReleaseAt(oauthAccountLogLabel(a!, "google-antigravity"), now)).toBeUndefined();
+
+      expect(rotateGenericOAuthAccountOn429(agyCfg, "google-antigravity", a!, "120", now, "gemini-3.8-flash")).not.toBeNull();
+      expect(poolSeatReleaseAt(oauthAccountLogLabel(a!, "google-antigravity"), now)).toBe(now);
+
+      expect(rotateGenericOAuthAccountOn429(xaiCfg, "xai", xaiA!, "120", now)).not.toBeNull();
+      expect(poolSeatReleaseAt(oauthAccountLogLabel(xaiA!, "xai"), now)).toBeUndefined();
+    } finally {
+      clearPoolSeatReleases();
+    }
   });
 });
