@@ -1,3 +1,4 @@
+import { fallbackCodexAccountLogLabel } from "../codex/account-label";
 import { registerRetainedStore, type RetainedStoreSnapshot } from "../lib/app-owned-memory";
 import { classifyCredential, relateCacheDomain, type IdentityDomain } from "../routing/identity-domains";
 import { isCachePositionReachable, type CachePosition, type CacheTtl, type PrefixWalk, type PrefixUnsupportedReason } from "./prompt-cache-prefix";
@@ -20,6 +21,14 @@ export interface ReuseClassification {
   readonly reuse_coverage_reason: CoverageReason;
   readonly expected_cached_tokens?: number;
   readonly lost_cached_tokens?: number;
+  /**
+   * The pool provider id (`anthropic-p4d9928`) the previous prefix was sent on, when this send's
+   * account differs. The outcome line reports it beside the verdict, so an account move whose
+   * prefix also changed still names the move and can be told apart from a pool seat release.
+   */
+  readonly account_move_from?: string;
+  /** When that previous send was dispatched; a release after it is what moved the conversation. */
+  readonly account_move_since?: number;
 }
 export interface SendIdentity {
   readonly sendId: string;
@@ -79,6 +88,15 @@ function cacheRelation(first: Pick<SendObservation, "account" | "cacheDomain">, 
   const relation = relateCacheDomain(first, second);
   // A credential is in one workspace even when that workspace's name is unavailable.
   return relation === "unknown" && first.account !== null && first.account === second.account ? "shared" : relation;
+}
+/**
+ * The pool provider id the outcome line prints (`anthropic-p4d9928`) for an opaque OAuth
+ * credential identity built by the observer (`oauth:<provider>:<accountId>:<generation>`).
+ * Anything else names no serving account here.
+ */
+function providerIdForAccount(account: string): string | undefined {
+  const [kind, provider, accountId] = account.split(":");
+  return kind === "oauth" && provider && accountId ? `${provider}-${fallbackCodexAccountLogLabel(accountId)}` : undefined;
 }
 const horizon = 3600000;
 const tokenCount = (count: unknown): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
@@ -340,12 +358,15 @@ export class PromptCacheReuseLedger {
     }
     this.#insert(send, prefill, anchor.position, anchor.ttl, anchor.tokens);
   }
-  #result(send: SendObservation, expectation: ReuseClassification["reuse_expectation"], reason: ReuseReason, expected?: number): ReuseClassification {
+  #result(send: SendObservation, expectation: ReuseClassification["reuse_expectation"], reason: ReuseReason,
+    expected?: number, move?: { account: string; since: number }): ReuseClassification {
     const read = this.#pending.get(send)?.prefill?.read;
     const coverage = send.epoch !== this.epoch ? "startup" : send.gapSequence === this.#gapSequence ? send.coverage : this.#gap;
+    const moveFrom = move === undefined ? undefined : providerIdForAccount(move.account);
     return { reuse_expectation: expectation, reuse_reason: reason, reuse_scope: "process", reuse_epoch: this.epoch,
       reuse_coverage: coverage === "tracking_horizon" ? "complete" : "partial", reuse_coverage_reason: coverage,
       ...(expected !== undefined && read !== undefined ? { expected_cached_tokens: expected, lost_cached_tokens: Math.max(0, expected - read) } : {}),
+      ...(moveFrom !== undefined && move !== undefined ? { account_move_from: moveFrom, account_move_since: move.since } : {}),
     };
   }
   classify(send: SendObservation): ReuseClassification {
@@ -362,6 +383,7 @@ export class PromptCacheReuseLedger {
     let predecessorPending = false;
     let moved = false;
     let credentialChanged = false;
+    let credentialAnchor: Anchor | undefined;
     let expired = false;
     let overlap = false;
     let unreachable = false;
@@ -378,7 +400,7 @@ export class PromptCacheReuseLedger {
         if (ready && alive) {
           if (!anchor.finalized) { predecessorPending = true; continue; }
           if (relation === "distinct") moved = true;
-          else if (relation === "unknown") credentialChanged = true;
+          else if (relation === "unknown") { credentialChanged = true; credentialAnchor ??= anchor; }
           else {
             if (measured !== undefined && measured !== anchor.tokens) return this.#result(send, "unknown", "unmeasured_anchor");
             measured = anchor.tokens;
@@ -393,7 +415,8 @@ export class PromptCacheReuseLedger {
     if (predecessorPending) return this.#result(send, "unknown", "predecessor_pending");
     if (warm) return this.#result(send, "reuse", warm.account === send.account ? "same_account_anchor" : "shared_cache_domain", warm.tokens);
     if (moved) return this.#result(send, "moved", "cache_domain_changed");
-    if (credentialChanged) return this.#result(send, "unknown", "credential_changed");
+    if (credentialChanged) return this.#result(send, "unknown", "credential_changed", undefined,
+      credentialAnchor === undefined ? undefined : { account: credentialAnchor.account, since: credentialAnchor.dispatchedAt });
     if (overlap) return this.#result(send, "overlap", "prefill_overlap");
     if (expired) return this.#result(send, "expired", "ttl_elapsed");
     if (unreachable) return this.#result(send, "unknown", pending.prefix.breakpoints.length ? "lookback_gap" : "breakpoints_removed");
@@ -402,7 +425,12 @@ export class PromptCacheReuseLedger {
       for (const id of this.#conversations.get(conversation) ?? []) {
         const anchor = this.#records.get(id)!;
         if (anchor.readySequence < send.sequence && anchor.dispatchSequence < send.sequence
-          && pending.prefix.positions[anchor.position.index]?.digest !== anchor.position.digest) return this.#result(send, "unknown", "prefix_changed");
+          && pending.prefix.positions[anchor.position.index]?.digest !== anchor.position.digest) {
+          // The prefix changed, but a different serving account is still an account move: report it
+          // beside the verdict so the account-moved alert can count a handoff it could not name.
+          return this.#result(send, "unknown", "prefix_changed", undefined,
+            anchor.account !== send.account ? { account: anchor.account, since: anchor.dispatchedAt } : undefined);
+        }
       }
     }
     for (const [other, observation] of this.#pending) {
