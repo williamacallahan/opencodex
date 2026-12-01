@@ -1735,6 +1735,10 @@ export function anthropicPoolUsageLimitAfterRefusal(now = Date.now(), decision: 
   return anthropicRoutingFor("anthropic").anthropicPoolUsageLimitAfterRefusal(now, decision, model);
 }
 
+export function anthropicRetryHasAlternate(now: number, decision: AnthropicRouteDecision | null, model: string, refusedAccountId: string): boolean {
+  return anthropicRoutingFor("anthropic").anthropicRetryHasAlternate(now, decision, model, refusedAccountId);
+}
+
 export function pickAlternateAnthropicAccount(
   config: OcxConfig,
   excludeId: string,
