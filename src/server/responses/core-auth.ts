@@ -42,6 +42,7 @@ import { clientCancelledResponse } from "./core-errors";
 import { formatCodexProviderForLog, handOffThreadAffinityGeneration } from "../../codex/routing";
 import { mapCodexAuthContextErrorToResponse, nativeMainRefreshFailureResponse } from "./codex-auth-error";
 import { markCodexLocalRefusal } from "../../codex/local-refusal";
+import type { CodexAffinityDecision } from "../../codex/routing/thread-affinity";
 import {
   isTerminalCodexPoolRefreshFailure,
   forceRefreshCodexPoolToken,
@@ -382,13 +383,32 @@ export async function resolveResponsesCodexAuth(
       && route.codexAccountId === undefined && !requestScopedMainCredential && !owner
       && !retainAccountForUploadedFiles && !carriesSeatBoundTurnState) {
       const refused = authCtx;
+      const refusedCode = seatRefusal;
+      // A refresh between selection and this check retired the generation of a seat that is still
+      // eligible, and affinity follows the refresh, so the same seat is selected again. Only an
+      // eligibility refusal drops the seat from this turn and from a Reserve walk.
+      const refreshed = refusedCode === "selected-account-credential-changed";
       releaseCodexAuthContextProbeLease(refused);
-      options.reserveWalk?.remaining.delete(refused.accountId);
+      if (!refreshed) options.reserveWalk?.remaining.delete(refused.accountId);
       try {
-        const alternate = await selectSeat(refused.accountId);
-        authCtx = alternate;
+        const alternate = await selectSeat(refreshed ? undefined : refused.accountId);
+        let alternateHeaders: Headers;
+        try {
+          alternateHeaders = await materialize(alternate);
+        } catch (error) {
+          releaseCodexAuthContextProbeLease(alternate);
+          throw error;
+        }
+        // The thread follows a replacement only after its turn completes, and the log names the refusal.
+        if (!refreshed && alternate.kind !== "main") {
+          Object.assign(alternate, {
+            bindIncludedAlternateOnCompletion: true as const,
+            affinityDecision: { move: "detour", reason: "unusable", seatRefusal: refusedCode } satisfies CodexAffinityDecision,
+          });
+        }
         options.onCodexAuthContextResolved?.(alternate);
-        headers = await materialize(alternate);
+        authCtx = alternate;
+        headers = alternateHeaders;
         seatRefusal = codexAuthContextRefusal(alternate, config);
       } catch (error) {
         // No other seat can serve: the first seat's own refusal is the more useful answer.

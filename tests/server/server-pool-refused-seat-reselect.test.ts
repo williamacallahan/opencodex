@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import * as authContext from "../../src/codex/auth-context";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,11 +7,14 @@ import type { OcxConfig } from "../../src/types";
 import { routeConcreteModel } from "../../src/router";
 import { resolveResponsesCodexAuth } from "../../src/server/responses/core-auth";
 import type { HandleResponsesOptions } from "../../src/server/responses/core-options";
-import { releaseCodexAuthContextProbeLease } from "../../src/codex/auth-context";
+import { releaseCodexAuthContextProbeLease, CodexPoolAuthenticationError } from "../../src/codex/auth-context";
 import { codexLocalRefusalOf } from "../../src/codex/local-refusal";
-import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { readCodexAccountRecord, saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota, updateAccountQuota } from "../../src/codex/quota";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
+import { getThreadAffinity, handOffThreadAffinityGeneration } from "../../src/codex/routing/thread-affinity";
+import { createResponsesEffects } from "../../src/server/responses/response-effects";
+import { noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
 import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../../src/codex/account-runtime-state";
 import { resetQuotaQueryBackoffForTests } from "../../src/codex/quota-query-backoff";
@@ -58,7 +62,7 @@ interface Run { result: Awaited<ReturnType<typeof resolveResponsesCodexAuth>>; r
  * first `refuse` resolutions run, which is the state the final check then refuses it for.
  */
 async function resolve(cfg: OcxConfig, intent: "ordinary-only" | "reserve-only", refuse: number,
-  bound: { uploads?: boolean; turnState?: boolean; seat?: string } = {}): Promise<Run> {
+  bound: { uploads?: boolean; turnState?: boolean; seat?: string; thread?: string; refresh?: boolean } = {}): Promise<Run> {
   const resolved: string[] = [];
   const options: HandleResponsesOptions = {
     admission: local, poolCapacityIntent: intent,
@@ -66,11 +70,20 @@ async function resolve(cfg: OcxConfig, intent: "ordinary-only" | "reserve-only",
       if (ctx?.kind !== "pool") return;
       resolved.push(ctx.accountId);
       if (resolved.length <= refuse) markAccountNeedsReauth(ctx.accountId);
+      // A token refresh between selection and the final check: a new credential generation, with the
+      // conversation's binding handed to it the way a shared refresh does.
+      if (bound.refresh && resolved.length === 1) {
+        const from = readCodexAccountRecord(ctx.accountId)!.generation;
+        saveCodexAccountCredential(ctx.accountId, { accessToken: jwt(`workspace-${ctx.accountId}`), refreshToken: `refresh-${ctx.accountId}`,
+          chatgptAccountId: `workspace-${ctx.accountId}`, expiresAt: Date.now() + 86_400_000 });
+        handOffThreadAffinityGeneration(ctx.accountId, from, from + 1);
+      }
     },
   };
   const route = routeConcreteModel(cfg, "openai/gpt-6-luna");
   if (bound.seat) route.codexAccountId = bound.seat;
-  const result = await resolveResponsesCodexAuth(new Request("http://localhost/v1/responses"), cfg, route, options,
+  const headers = bound.thread ? { "thread-id": bound.thread, "session-id": bound.thread } : undefined;
+  const result = await resolveResponsesCodexAuth(new Request("http://localhost/v1/responses", { headers }), cfg, route, options,
     false, bound.uploads === true, undefined, bound.turnState === true);
   if (result.ok) releaseCodexAuthContextProbeLease(result.authCtx);
   return { result, resolved };
@@ -164,5 +177,95 @@ describe("a seat the final check refuses before anything is sent", () => {
     if (result.ok) return;
     expect(resolved).toHaveLength(1);
     expect(codexLocalRefusalOf(result.response)).toBeDefined();
+  });
+});
+
+describe("a thread bound to a seat", () => {
+  const thread = "reselect-thread";
+  // The account the thread is bound to under the key and quota lane the selection reports.
+  const boundSeat = (ctx: authContext.CodexAuthContext) => {
+    const { affinityKey, quotaScope } = ctx as { affinityKey?: string; quotaScope?: Parameters<typeof getThreadAffinity>[1] };
+    return getThreadAffinity(affinityKey!, quotaScope)?.accountId;
+  };
+
+  // The seat is still eligible: its token refreshed between selection and the final check, and affinity follows a refresh.
+  test("keeps its seat when only the credential generation changed", async () => {
+    const cfg = poolConfig();
+    for (const id of SEATS) updateAccountQuota(id, 10, Date.now() + 86_400_000);
+    const { result, resolved } = await resolve(cfg, "ordinary-only", 0, { thread, refresh: true });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(resolved).toHaveLength(2);
+    expect(resolved[1]).toBe(resolved[0]);
+    expect(result.authCtx).toMatchObject({ kind: "pool", accountId: resolved[0] });
+    expect(boundSeat(result.authCtx)).toBe(resolved[0]);
+  });
+
+  test("follows a replacement only after the replaced turn completes, and the log names the refusal", async () => {
+    const cfg = poolConfig();
+    SEATS.forEach((id, index) => updateAccountQuota(id, 10 + index * 20, Date.now() + 86_400_000));
+    const first = await resolve(cfg, "ordinary-only", 1, { thread });
+    expect(first.result.ok).toBe(true);
+    if (!first.result.ok) return;
+    const [refused, replacement] = first.resolved as [string, string];
+    expect(replacement).not.toBe(refused);
+    // Selecting the replacement does not bind the thread to it.
+    expect(boundSeat(first.result.authCtx)).not.toBe(replacement);
+
+    const logCtx: RequestLogContext = { provider: "openai", model: "gpt-6-luna" };
+    noteCodexSelectionAffinity(logCtx, first.result.authCtx, cfg);
+    expect(logCtx).toMatchObject({ affinity: "detour", affinityReason: "unusable", seatRefusal: "needs-reauthentication" });
+
+    const effects = createResponsesEffects(
+      { options: {}, req: new Request("http://localhost/v1/responses"), config: cfg },
+      { authCtx: first.result.authCtx } as never,
+      { parsed: {} as never, poolAffinityKey: null, route: routeConcreteModel(cfg, "openai/gpt-6-luna"), substituteMainCredential: false },
+      { routedCompaction: false },
+    );
+    if (effects instanceof Response) throw new Error("effects refused");
+    effects.notifyResponseComplete({ status: "completed", model: "gpt-6-luna", output: [] });
+    expect(boundSeat(first.result.authCtx)).toBe(replacement);
+
+    // The replacement now carries the most usage, so a thread that was not bound to it would be sent to the third seat.
+    updateAccountQuota(replacement, 90, Date.now() + 86_400_000);
+    const next = await resolve(cfg, "ordinary-only", 0, { thread });
+    expect(next.result.ok).toBe(true);
+    expect(next.resolved).toEqual([replacement]);
+  });
+
+  test("is not bound to the replacement when the replaced turn never completes", async () => {
+    const cfg = poolConfig();
+    for (const id of SEATS) updateAccountQuota(id, 10, Date.now() + 86_400_000);
+    const { result, resolved } = await resolve(cfg, "ordinary-only", 1, { thread });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(resolved).toHaveLength(2);
+    expect(boundSeat(result.authCtx)).not.toBe(resolved[1]);
+  });
+
+  test("releases a replacement whose credential cannot be materialized and never reports it as resolved", async () => {
+    const cfg = poolConfig();
+    for (const id of SEATS) updateAccountQuota(id, 10, Date.now() + 86_400_000);
+    const real = authContext.materializeCodexUpstreamAuthAsync;
+    let materialized = 0;
+    spyOn(authContext, "materializeCodexUpstreamAuthAsync").mockImplementation(async (...args) => {
+      if (++materialized === 2) throw new CodexPoolAuthenticationError("replacement credential unavailable", { refusal: "pool-no-usable-credential" });
+      return real(...args);
+    });
+    const released: string[] = [];
+    const realRelease = authContext.releaseCodexAuthContextProbeLease;
+    spyOn(authContext, "releaseCodexAuthContextProbeLease").mockImplementation(ctx => {
+      if (ctx?.kind === "pool") released.push(ctx.accountId);
+      realRelease(ctx);
+    });
+    const { result, resolved } = await resolve(cfg, "ordinary-only", 1, { thread });
+    expect(materialized).toBe(2);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(codexLocalRefusalOf(result.response)).toBe("needs-reauthentication");
+    expect(resolved).toHaveLength(1);
+    // The refused seat and the replacement each give their lease back; only the first was ever reported.
+    expect(new Set(released).size).toBe(2);
+    expect(released.filter(id => id !== resolved[0])).not.toHaveLength(0);
   });
 });
