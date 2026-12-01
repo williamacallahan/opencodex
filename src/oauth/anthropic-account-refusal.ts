@@ -124,6 +124,8 @@ export async function rotateAnthropicAccountOnResponseForInstance(
   const ratePolicy = anthropicRatePolicyFor(instance);
   if (response.ok) return null;
   const routing = anthropicRoutingFor(instance);
+  // The route as it stands now: native dispatch re-reads operator policy after each wait.
+  const routeNow = () => options.currentDecision ? options.currentDecision() : options.decision ?? null;
   const { pauseAnthropicRateAdmission, anthropicRatePauseUntil, recordAnthropicRateRefusal } = ratePolicy;
   const { recordAnthropicAccountRefusal, rotateAnthropicAccountOnRefusal,
     hasAnthropicFailoverQuorum, isAnthropicAccountPoolEnabled, pickAlternateAnthropicAccount } = routing;
@@ -131,7 +133,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     routing.clearAnthropicSessionAffinityForAccount(sent.accountId);
     if (!options.canRetry || options.signal?.aborted) return null;
     return pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(),
-      options.currentDecision ? options.currentDecision() : options.decision ?? null, options.model, options.excludedAccountIds);
+      routeNow(), options.model, options.excludedAccountIds);
   }
   const ownedCurrent = () => {
     if (configuredAnthropicInstance(options.config, instance) !== instance
@@ -258,7 +260,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       // A session on its own second refused request leaves even when other sessions' successes reset the account's strikes.
       if ((kind === "transient-rate" || repeated || sessionMoves) && !state.detour) {
         state.detour = true;
-        const detour = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), (options.currentDecision ? options.currentDecision() : options.decision ?? null), options.model, options.excludedAccountIds);
+        const detour = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), routeNow(), options.model, options.excludedAccountIds);
         // The session's own second refusal moves it; any other detour keeps its binding for the next turn.
         if (detour && sessionMoves) moveSession(detour);
         if (detour && repeated) {
@@ -292,7 +294,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     if (!current || current.paused || current.needsReauth || credentialGeneration(current.credential) !== sent.generation
       || sent.checkProviderUuid && current.credential.accountId !== sent.providerAccountUuid) return null;
   }
-  const decision = options.currentDecision ? options.currentDecision() : options.decision;
+  const decision = routeNow();
   const status = response.status === 429 ? 429 : 403;
   if (!options.canRetry) {
     recordAnthropicAccountRefusal(options.config, options.accountId, status,

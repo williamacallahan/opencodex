@@ -1,4 +1,4 @@
-import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelPercents, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
+import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
 /**
  * Opt-in Anthropic OAuth account pool (#294).
  *
@@ -1121,9 +1121,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         manualPreference = null;
       } else {
         const chosen = manualPreference.accountId;
-        const quota = getCachedProviderAccountQuota(PROVIDER, chosen);
-        const exhausted = anthropicModelPercents(quota, model).some(percent => percent >= 100);
-        if (!exhausted && eligible.includes(chosen)) {
+        if (!anthropicModelExhausted(chosen, model) && eligible.includes(chosen)) {
           return { accountId: chosen, reason: "manual", routePosition: decision?.position };
         }
       }
