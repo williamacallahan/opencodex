@@ -124,3 +124,16 @@ export function registerOptionalAsyncFlushHook(key: string, hook: AsyncFlushHook
 export function runOptionalAsyncFlushHooks(): Promise<PromiseSettledResult<void>[]> {
   return Promise.allSettled([...asyncFlushHooks.values()].map(hook => hook()));
 }
+
+/** Wait for `work` but never longer than `boundMs`; a flush hook uses it so shutdown cannot hang. */
+export async function boundedSettle(work: Promise<unknown>, boundMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      work.catch(() => {}),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, boundMs); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}

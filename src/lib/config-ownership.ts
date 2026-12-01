@@ -196,6 +196,12 @@ function homeStillHolds(configDir: string, name: string | undefined): boolean {
  */
 let teardownDepth = 0;
 
+/** Test seam: runs right after an unowned home's witness is read, before its unowned state is cached. */
+let witnessReadHookForTests: (() => void) | undefined;
+export function setWitnessReadHookForTests(hook: (() => void) | undefined): void {
+  witnessReadHookForTests = hook;
+}
+
 type UninstallStep = "snapshot-removed" | "owner-deleted" | "lock-retired";
 let uninstallStepHookForTests: ((step: UninstallStep) => void) | undefined;
 /**
@@ -609,7 +615,15 @@ export function initializeConfigOwnership(configDir: string): boolean {
     } else {
       ownership = loadOrCreateOwnership(configDir);
       const current = creationWaitIdentity(configDir);
-      const witness = ownership === null && current === null ? populatedHomeWitness(configDir) : undefined;
+      let witness = ownership === null && current === null ? populatedHomeWitness(configDir) : undefined;
+      if (witness !== undefined) witnessReadHookForTests?.();
+      // A manifest published after the manifest read above but before the unowned state is cached
+      // would be missed until the next registration; one more read closes that window. Its owner
+      // file can still be in flight (the manifest is written first), so wait for the pair.
+      if (witness !== undefined && creationWaitIdentity(configDir) !== null) {
+        ownership = loadOrCreateOwnership(configDir);
+        witness = undefined;
+      }
       if (witness !== undefined) populatedUnownedHome.set(cacheKey, witness);
       else populatedUnownedHome.delete(cacheKey);
       // Record only the identity the wait actually ran out on: unchanged across it, so its last
