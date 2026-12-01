@@ -1273,6 +1273,34 @@ describe("strict Messages public HTTP transport", () => {
     } finally { abort.abort(); reset.stop(); }
   });
 
+  test("strict SSE reset after content records first output, so the row is committed and not a prelude failure", async () => {
+    const delivered = sseText(SSE_FRAMES.slice(0, 3));
+    const reset = startTruncatedSseUpstream(delivered);
+    allowed.add(`http://127.0.0.1:${reset.port}`);
+    const abort = new AbortController();
+    try {
+      await launch(undefined, config => { config.providers.anth!.baseUrl = `http://127.0.0.1:${reset.port}`; });
+      const response = await post(encode(raw.replace('"stream":false', '"stream":true')), "/v1/messages", {}, abort.signal);
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const received: number[] = [];
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          received.push(...chunk.value);
+        }
+      } catch { /* The reset may surface as a body error. */ }
+      finally { await reader.cancel().catch(() => {}); }
+      expect(Uint8Array.from(received)).toEqual(encode(delivered));
+      const deadline = Date.now() + 2_000;
+      while (!getRequestLogEntries().some(row => !priorLogIds.has(row.requestId)) && Date.now() < deadline) await Bun.sleep(5);
+      const row = getRequestLogEntries().find(candidate => !priorLogIds.has(candidate.requestId));
+      expect(row?.firstOutputMs).toBeGreaterThanOrEqual(0);
+      expect(row?.failureStage).toBe("semantic-output");
+    } finally { abort.abort(); reset.stop(); }
+  });
+
   test("strict SSE delivers a prefix before EOF and cancellation releases upstream", async () => {
     const cancelled = Promise.withResolvers<void>();
     const prefix = encode(": first bytes, not a recognized event\n\n");

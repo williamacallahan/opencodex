@@ -1139,7 +1139,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     }, { ...guard, onPrefill: nativePromptCacheObservation(logCtx),
       verbatim: { status: response.status, inspectSse: sse, contentEncoding: headers.get("content-encoding") } });
     if (!relayed) { cleanupAbort(); releaseStreamTurn(); finishLog(response.status); }
-    return new Response(relayed, { status: response.status, headers });
+    // Records first output once the tap has seen a content frame; the chunks pass on untouched.
+    return new Response(relayed && sse ? watchFirstOutput(relayed) : relayed, { status: response.status, headers });
   }
 
   // The last pool account refused on spent quota and rotation found no replacement: answer the

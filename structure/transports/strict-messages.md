@@ -101,7 +101,7 @@ admission: it is not guaranteed to succeed, and the alternate can still reject a
 shared-quota refusal cools the account and releases its sessions; a family-only refusal excludes the account for that
 model only. In every other case (any condition unproven, a cancelled caller, a changed route, another client,
 `count_tokens`, transient or headerless 429s) the upstream refusal is forwarded unchanged. Nothing counts a client's retry chain (Claude Code sends `x-stainless-retry-count: 0` and identical bodies on every attempt). The bound is that each hold is answered at most once per refused account while its hold lasts, so a turn receives at most one hint per account the route can use, and Claude Code stops after its own ten retries. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
-failure terminates the body without synthetic frames. Bounded usage observation decodes gzip/deflate
+failure terminates the body without synthetic frames. The streaming relay records first output once the log tap has parsed a content frame, passing every chunk through unmodified, so a later upstream loss logs as committed output (`semantic-output`) rather than a prelude failure. Bounded usage observation decodes gzip/deflate
 separately from forwarding; unsupported or malformed coding and inspection overflow leave usage
 unresolved rather than inventing it. Counting goes upstream and settles as non-generation work.
 Body/turn leases last through response completion or cancellation for both endpoints.
