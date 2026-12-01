@@ -222,6 +222,7 @@ function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }):
     notifyCodexStoreLoaded({});
     return { status: "failed" };
   }
+  if (options?.forMutation) backfillQuotaHistoryIdentities(normalized);
   if (!options?.forMutation) {
     // Shared by every reader until the file changes, so an edit must fail here rather than be served.
     for (const record of Object.values(normalized)) Object.freeze(record.credential);
@@ -234,6 +235,23 @@ function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }):
   // Outside the parse try: roster publication is advisory and must never route a loaded store into the invalid-config backup path.
   notifyCodexStoreLoaded(normalized);
   return { status: "ok", records: normalized };
+}
+
+/**
+ * A seat stored before `quotaHistoryIdentity` existed (or written without one) gains it the first time any
+ * writer holding the credential mutation lock loads the store, so retention tags never wait on a contended
+ * first-use capture. The write keeps generation and mutation epoch; a failed write leaves the in-memory
+ * identity to be persisted by the caller's own write.
+ */
+function backfillQuotaHistoryIdentities(store: CodexAccountStore): void {
+  let changed = false;
+  for (const record of Object.values(store)) {
+    if (!record.credential || record.deletedAt != null || validQuotaHistoryIdentity(record.quotaHistoryIdentity)) continue;
+    record.quotaHistoryIdentity = crypto.randomUUID();
+    changed = true;
+  }
+  if (!changed) return;
+  try { persist(store); } catch { /* optional evidence; the caller's mutation persists the same value */ }
 }
 
 /** Atomically write the Codex account store, then hand it to the opt-in decision-quota slot so active advisory evidence tracks the persisted credentials. */

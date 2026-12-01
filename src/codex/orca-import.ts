@@ -185,7 +185,7 @@ export function importOrcaAccounts(options: { sourceDir: string; registryPath: s
         let id = recoverId;
         if (id === undefined) {
           do { id = `orca-${randomUUID()}`; } while (state.store[id]);
-          state.store[id] = { credential, generation: 1, codexValidationPending: true };
+          state.store[id] = { credential, generation: 1, codexValidationPending: true, quotaHistoryIdentity: randomUUID() };
         }
         return { id, email: "", alias: "Orca account", isMain: false, chatgptAccountId: credential.chatgptAccountId };
       });

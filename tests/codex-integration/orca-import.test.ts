@@ -208,6 +208,11 @@ describe("offline Orca import", () => {
     symlinkSync(source, link, process.platform === "win32" ? "junction" : "dir");
     expect(() => readBoundedLocalFile(path.replace(source, link))).toThrow();
   });
+  test("an imported seat carries a quota history identity before any request", () => {
+    addSource(); importOrcaAccounts({ sourceDir: source, registryPath: registry, apply: true });
+    expect(readCodexAccountRecord(importedId())?.quotaHistoryIdentity)
+      .toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
   test("a validated source retains validation across same-identity rotation", async () => {
     const path = addSource(); importOrcaAccounts({ sourceDir: source, registryPath: registry, apply: true });
     const id = importedId();
