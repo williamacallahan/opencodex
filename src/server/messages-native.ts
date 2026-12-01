@@ -94,6 +94,7 @@ import {
 import { stampApiKeyAccountLabel } from "../providers/label";
 import { publicOAuthErrorPresentation, OAuthAccountPausedError, OAuthLoginRequiredError, publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { AnthropicAccountCooldownError, formatAnthropicProviderForLog, anthropicRoutingFor } from "../oauth/anthropic-routing";
+import { classifyAnthropic429 } from "../oauth/anthropic-rate-limit-policy";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import { resolveProtocolSettings } from "../protocols/settings";
 import { addProtocolEntryReason, markProtocolBlocked } from "../protocols/trace";
@@ -1101,6 +1102,19 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   dispatchMask ??= responseCredentialMask(response, activeRequest.headers);
   if (options.integrity) {
     settleDistributedFailure();
+    // A quota refusal that another account can absorb is answered with a retryable hold, so the
+    // client's own retry is admitted on that account (the refusal above already released the session).
+    const quotaKind = response.status === 429 && oauthBinding && !options.integrity.countTokens
+      ? classifyAnthropic429(response.headers) : undefined;
+    if ((quotaKind === "shared-quota" || quotaKind === "family-quota") && oauthBinding
+      && anthropicRoutingFor(nativeInstance!).anthropicPoolUsageLimitAfterRefusal(Date.now(), oauthBinding.routeDecision, route.modelId) === null) {
+      discard(response);
+      cleanupAbort();
+      logCtx.errorCode = "account_quota_retry";
+      const retryable = markProxyError(fail(429, "The Claude account serving this session reached its usage limit; retry to continue on another account.", "rate_limit_error"));
+      retryable.headers.set("retry-after", formatClientRetryAfter(1)!);
+      return retainUpstreamMessagesRequestId(retryable, response.headers);
+    }
     response = await publicStrictMessagesResponse(response, dispatchMask, upstream.signal);
     const headers = response.headers;
     const sse = isEventStream(headers);

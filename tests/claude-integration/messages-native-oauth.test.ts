@@ -1230,6 +1230,8 @@ describe("strict Messages OAuth public HTTP transport", () => {
 
   for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
     for (const kind of ["revoked", "entitlement", "shared-quota", "transient-rate"] as const) {
+      // A generation request refused on shared quota is answered with a retryable hold (T1).
+      if (kind === "shared-quota" && !path.endsWith("count_tokens")) continue;
       test(`strict gzip ${kind} settles the sticky account only for the next request on ${path}`, async () => {
         await seed(2);
         const status = kind === "revoked" ? 401 : kind === "entitlement" ? 403 : 429;
@@ -1328,6 +1330,118 @@ describe("strict Messages OAuth public HTTP transport", () => {
       expect(captured[0]!.bytes).toEqual(encode(raw));
     });
   }
+
+  describe("a quota-refused generation request while another account can serve", () => {
+    const refusalBytes = encode('{"type":"error","error":{"type":"rate_limit_error","message":"synthetic usage limit"}}');
+    const quotaHeaders = (): Record<string, string> => ({
+      "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-5h-reset": String(Math.floor(Date.now() / 1000) + 7_200),
+      "retry-after": "7200",
+    });
+    const familyHeaders = (): Record<string, string> => ({
+      "content-type": "application/json", "anthropic-ratelimit-unified-7d_oi-status": "rejected",
+      "anthropic-ratelimit-unified-7d_oi-reset": String(Math.floor(Date.now() / 1000) + 7_200), "retry-after": "7200",
+    });
+    const served = () => new Response(answer, { headers: { "content-type": "application/json" } });
+    const bearerOf = (index: number) => `Bearer ${credential(index).access}`;
+    const bearers = () => captured.map(entry => entry.headers.get("authorization"));
+    const asSession = (session: string, body = raw, path = "/v1/messages") => post(path, body, undefined, { "x-claude-code-session-id": session });
+    const ratelimitHeaderNames = (response: Response) => [...response.headers.keys()].filter(name => name.startsWith("anthropic-ratelimit-"));
+    const expectRetryableHold = async (response: Response) => {
+      expect(response.status).toBe(429);
+      expect((await response.json() as { error: { type: string } }).error.type).toBe("rate_limit_error");
+      expect(response.headers.get("retry-after")).toBe("1");
+      expect(ratelimitHeaderNames(response)).toEqual([]);
+      expect(response.headers.get("x-should-retry")).not.toBe("false");
+    };
+
+    test("T1: the refused turn is answered with a retryable hold and the retry is served by another account", async () => {
+      await seed(2);
+      await launch(entry => entry.headers.get("authorization") === bearerOf(0)
+        ? new Response(refusalBytes, { status: 429, headers: quotaHeaders() }) : served());
+      const session = "fixture-quota-retry";
+      await expectRetryableHold(await asSession(session));
+      expect(bearers()).toEqual([bearerOf(0)]);
+      const key = new Bun.CryptoHasher("sha256").update(session).digest("hex").slice(0, 32);
+      expect(getRequestLogEntries().find(row => row.conversationId === key)).toMatchObject({ status: 429, errorCode: "account_quota_retry" });
+      for (const turn of [2, 3]) {
+        const retry = await asSession(session);
+        expect(retry.status).toBe(200); await retry.arrayBuffer();
+        expect(bearers()[turn - 1]).toBe(bearerOf(1));
+      }
+      expect(captured).toHaveLength(3);
+    });
+
+    for (const [name, pool] of [["the only other account is paused", 2], ["a one-account pool", 1]] as const) {
+      test(`T2: with no account to serve the retry (${name}) the upstream refusal is forwarded unchanged`, async () => {
+        const ids = await seed(pool);
+        if (pool === 2) await setAccountPaused("anthropic", ids[1]!, true);
+        const headers = quotaHeaders();
+        await launch(() => new Response(refusalBytes, { status: 429, headers }));
+        const response = await asSession("fixture-quota-exhausted");
+        expect(response.status).toBe(429);
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(refusalBytes);
+        for (const [headerName, value] of Object.entries(headers).filter(([headerName]) => headerName.startsWith("anthropic-ratelimit-"))) {
+          expect(response.headers.get(headerName)).toBe(value);
+        }
+        expect(response.headers.get("retry-after")).toBe("7200");
+        expect(captured).toHaveLength(1);
+      });
+    }
+
+    test("T3: a recognized family-only refusal moves its session on, and a Sonnet session on the same account stays", async () => {
+      await seed(2);
+      const fable = raw.replace("claude-sonnet-4-5", "claude-fable-5-1");
+      await launch(entry => entry.headers.get("authorization") === bearerOf(0) && new TextDecoder().decode(entry.bytes).includes("claude-fable-5-1")
+        ? new Response(refusalBytes, { status: 429, headers: familyHeaders() }) : served(),
+      cfg => { cfg.providers.anthropic!.models = ["claude-sonnet-4-5", "claude-fable-5-1"]; });
+      const sonnetWarm = await asSession("fixture-family-sonnet");
+      expect(sonnetWarm.status).toBe(200); await sonnetWarm.arrayBuffer();
+      await expectRetryableHold(await asSession("fixture-family-fable", fable));
+      const retry = await asSession("fixture-family-fable", fable);
+      expect(retry.status).toBe(200); await retry.arrayBuffer();
+      const sonnetAgain = await asSession("fixture-family-sonnet");
+      expect(sonnetAgain.status).toBe(200); await sonnetAgain.arrayBuffer();
+      expect(bearers()).toEqual([bearerOf(0), bearerOf(0), bearerOf(1), bearerOf(0)]);
+    });
+
+    test("T4: ten sessions refused together each get the retryable hold and none is retried on the refusing account", async () => {
+      await seed(2);
+      let refusing = false;
+      let arrivals = 0;
+      let releaseBurst!: () => void;
+      const everyoneArrived = new Promise<void>(resolve => { releaseBurst = resolve; });
+      await launch(async entry => {
+        if (!refusing || entry.headers.get("authorization") !== bearerOf(0)) return served();
+        if (++arrivals === 10) releaseBurst();
+        await Promise.race([everyoneArrived, new Promise(resolve => setTimeout(resolve, 5_000))]);
+        return new Response(refusalBytes, { status: 429, headers: quotaHeaders() });
+      });
+      const sessions = Array.from({ length: 10 }, (_, index) => `fixture-burst-${index}`);
+      for (const session of sessions) { const warm = await asSession(session); expect(warm.status).toBe(200); await warm.arrayBuffer(); }
+      expect(new Set(bearers())).toEqual(new Set([bearerOf(0)]));
+      refusing = true;
+      for (const response of await Promise.all(sessions.map(session => asSession(session)))) await expectRetryableHold(response);
+      refusing = false;
+      const sentBeforeRetries = captured.length;
+      for (const response of await Promise.all(sessions.map(session => asSession(session)))) { expect(response.status).toBe(200); await response.arrayBuffer(); }
+      expect(bearers().slice(sentBeforeRetries)).toEqual(Array(10).fill(bearerOf(1)));
+    });
+
+    for (const [name, path, headers] of [
+      ["count_tokens refused on shared quota", "/v1/messages/count_tokens", quotaHeaders()],
+      ["a transient 429 with a short retry-after", "/v1/messages", { "content-type": "application/json", "retry-after": "3" }],
+      ["a headerless 429", "/v1/messages", { "content-type": "application/json" }],
+    ] as const) test(`T5: ${name} is forwarded unchanged`, async () => {
+      await seed(2);
+      await launch(() => new Response(refusalBytes, { status: 429, headers }));
+      const response = await asSession("fixture-unchanged", raw, path);
+      expect(response.status).toBe(429);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(refusalBytes);
+      for (const [headerName, value] of Object.entries(headers)) expect(response.headers.get(headerName)).toBe(value);
+      expect(captured).toHaveLength(1);
+    });
+  });
 
   test("strict encoded invalid UTF-8 cannot authorize an account cooldown", async () => {
     const [id] = await seed(2);

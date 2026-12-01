@@ -682,6 +682,10 @@ the selected account's credential. No client needs the pool's individual tokens.
 - Existing account selection, pacing, scope checks and quota observation remain active.
   Selection and credential refresh happen before sending. After sending, the first response
   wins: no automatic retry, redirect following, account failover or translation fallback.
+  The one exception is a usage-limit refusal of a generation request while another account can
+  serve it: the gateway answers with a short retryable 429 instead of Anthropic's limit message,
+  Claude Code briefly retries on its own, and the retry continues on another account. When no
+  account is available, Claude Code shows the limit message as before.
   Passive OAuth refusal handling can mark a revoked token for reauthentication or record a
   cooldown/admission pause for later requests; optional account auto-pause still applies.
 - Responses retain their status and body bytes. Broken streams terminate without appended
