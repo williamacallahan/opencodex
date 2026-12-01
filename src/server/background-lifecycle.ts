@@ -34,6 +34,7 @@ import {
   startMemoryWatchdog,
   type MemoryWatchdog,
 } from "./memory-watchdog";
+import { startEventLoopStallMonitor } from "./event-loop-stall";
 import { ensureQuotaPoolIdentity } from "../quota-pool/identity";
 import { isTelemetryEnvOptOut } from "../telemetry/consent";
 // The state module alone: the scheduler and its aggregation stay behind the dynamic import below.
@@ -45,6 +46,7 @@ type PolicyApply = (policy: StorageCleanupPolicy) => void;
 type ProcessLoops = {
   memoryWatchdog: MemoryWatchdog;
   stateStoreSweeper: ReturnType<typeof startStateStoreSweeper>;
+  stopEventLoopStallMonitor: () => void;
 };
 
 type LeaseOwner = {
@@ -110,8 +112,10 @@ async function refreshConnectedClientsAfterCatalogChange(isCurrent: () => boolea
 function startProcessLoops(applyPolicy: PolicyApply): ProcessLoops {
   let memoryWatchdog: MemoryWatchdog | null = null;
   let stateStoreSweeper: ReturnType<typeof startStateStoreSweeper> | null = null;
+  let stopEventLoopStallMonitor: (() => void) | null = null;
   try {
     memoryWatchdog = startMemoryWatchdog();
+    stopEventLoopStallMonitor = startEventLoopStallMonitor();
     stateStoreSweeper = startStateStoreSweeper();
     setLivePolicyOwner(applyPolicy);
     startStorageCleanupScheduler();
@@ -178,7 +182,7 @@ function startProcessLoops(applyPolicy: PolicyApply): ProcessLoops {
           // Optional background loop.
         });
     }
-    return { memoryWatchdog, stateStoreSweeper };
+    return { memoryWatchdog, stateStoreSweeper, stopEventLoopStallMonitor };
   } catch (error) {
     telemetryLoopGeneration += 1;
     stopTelemetryLoop?.();
@@ -188,6 +192,7 @@ function startProcessLoops(applyPolicy: PolicyApply): ProcessLoops {
     clearTelemetryEnvOptOutRefresh();
     memoryWatchdog?.stop();
     stateStoreSweeper?.stop();
+    stopEventLoopStallMonitor?.();
     stopStorageCleanupScheduler();
     stopQuotaResetPoller();
     stopCatalogAutoRefresh();
@@ -214,6 +219,7 @@ function stopProcessLoops(): void {
   processLoops = null;
   loops?.memoryWatchdog.stop();
   loops?.stateStoreSweeper.stop();
+  loops?.stopEventLoopStallMonitor();
   stopStorageCleanupScheduler();
   stopArchiveTotalsStartupBuild();
   stopQuotaResetPoller();
