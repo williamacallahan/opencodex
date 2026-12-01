@@ -15,7 +15,7 @@ import {
   type SpendLedgerOwnerLease,
 } from "../lib/spend-ledger-owner";
 import { spawnWorker } from "../lib/worker-embed";
-import { identityOf, type FileIdentity } from "./archive-binding";
+import { identityOf, sameIdentity, type FileIdentity } from "./archive-binding";
 import { inspectArchiveBinding } from "./archive-catalog";
 import type { LiveIdentity, PublishedCutover } from "./archive-catalog-trim";
 import { canonicalHome, createLivenessCell, type WorkerLeaseTicket } from "./archive-lease";
@@ -24,7 +24,7 @@ import {
 } from "./ledger-append";
 import { closeLedgerFd, openLedgerSuccessor } from "./ledger-append-io";
 import { getConfigDir } from "../config";
-import { currentLedgerPublication, publishLedgerCutover, registerLedgerHomeSpelling, type LedgerCutover } from "./ledger-publication";
+import { currentLedgerPublication, markLedgerCutoverInFlight, publishLedgerCutover, registerLedgerHomeSpelling, type LedgerCutover } from "./ledger-publication";
 import { clearReplayGrant, issueReplayGrant, setLedgerOperationRunning } from "./ledger-replay-grant";
 import { WorkerChannel, WorkerTimeoutError } from "./ledger-retention-channel";
 import { OwnedFd } from "./ledger-retention-files";
@@ -213,7 +213,13 @@ async function runTrim(input: { home: string; maxBytes: number; maxPrefixBytes?:
       return deferredFrom(reply.deferral);
     }
     if (reply.type !== "prepared") return { kind: "deferred", reason: "worker-failed" };
-    return cutOver(session, { path: usageLogPath(session.home), configuredHome: input.home, opId: reply.opId, source: reply.source, started, deadline: started + attemptMs, finalizeMs: test?.finalizeMs ?? FINALIZE_REPLY_LIMIT_MS });
+    // Readers that find the file replaced before the token is installed keep what they hold and answer busy meanwhile.
+    markLedgerCutoverInFlight(session.home, input.home, true);
+    try {
+      return await cutOver(session, { path: usageLogPath(session.home), configuredHome: input.home, opId: reply.opId, source: reply.source, started, deadline: started + attemptMs, finalizeMs: test?.finalizeMs ?? FINALIZE_REPLY_LIMIT_MS });
+    } finally {
+      markLedgerCutoverInFlight(session.home, input.home, false);
+    }
     // Appends are the caller's to activate, after it has resolved the home: a trim never starts them itself.
   }, () => (fencedLedgerAppendsActive() ? undefined : "appender-inactive"));
 }
@@ -280,7 +286,18 @@ async function cutOver(
       heldFence = fence;
       return { kind: "cutover-uncertain", detail: "the trim worker published a cutover this trim did not start" };
     }
-    const change: LedgerCutover = { home: session.home, configuredHome: context.configuredHome, publication: outcome.publication };
+    // Proof for readers that this publication is one direct cut of the file they last read: in-memory comparisons only.
+    const previous = currentLedgerPublication(session.home);
+    const base = previous ? previous.trimmedPrefixBytes : 0;
+    const { publication, prefixBytes, successorBytes } = outcome;
+    const adjacent = publication.epoch === (previous?.epoch ?? 0) + 1 && base !== undefined
+      && (!previous || sameIdentity(previous.live, context.source)) && !sameIdentity(publication.live, context.source)
+      && Number.isSafeInteger(successorBytes) && successorBytes > 0 && Number.isSafeInteger(prefixBytes) && prefixBytes > 0
+      && publication.segment.epoch === publication.epoch && prefixBytes === publication.segment.bytes && publication.segment.opId === context.opId
+      && Number.isSafeInteger(base + prefixBytes) && base + prefixBytes === publication.trimmedPrefixBytes;
+    const change: LedgerCutover = { home: session.home, configuredHome: context.configuredHome, publication: {
+      ...publication, ...(adjacent && { adjacentCut: { opId: context.opId, predecessor: context.source, archivedBytes: prefixBytes, successorBytes } }),
+    } };
     if (!await reopenAndResume(fence, context.path, outcome.publication.live, change)) {
       heldFence = fence;
       return { kind: "cutover-uncertain", detail: "the ledger path no longer names the published successor" };

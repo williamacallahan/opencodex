@@ -31,6 +31,7 @@ export interface HistoryRowLocator {
 export interface HistoryLedgerSource {
   identityKey: string;
   indexedOffset: number;
+  archivedBytes?: number;
 }
 
 /** The ledger no longer matches the index: replaced, shrunk, or a span frames different bytes. */
@@ -41,10 +42,10 @@ export class HistoryLedgerMismatchError extends Error {
   }
 }
 
-export function readHistoryLedgerSource(handle: Database): HistoryLedgerSource {
+export function readHistoryLedgerSource(handle: Database, requireCursor = false): HistoryLedgerSource {
   const text = (key: string): string => metaValue(handle, key) ?? "";
   const path = text(HISTORY_META_KEYS.sourcePath);
-  const indexedOffset = Number(text(HISTORY_META_KEYS.indexedOffset));
+  const indexedOffset = Number(text(HISTORY_META_KEYS.indexedOffset) || NaN);
   return {
     // An index built with no ledger holds no rows, so no read ever compares this key.
     identityKey: path
@@ -58,7 +59,7 @@ export function readHistoryLedgerSource(handle: Database): HistoryLedgerSource {
         ctimeMs: 0,
       })
       : usageLogIdentityKey(null),
-    indexedOffset: Number.isFinite(indexedOffset) ? indexedOffset : 0,
+    indexedOffset: Number.isFinite(indexedOffset) ? indexedOffset : requireCursor ? -1 : 0,
   };
 }
 
@@ -80,7 +81,7 @@ export async function hydrateHistoryRows(
   let read: Awaited<ReturnType<typeof readUsageLedgerRowsAtOffsets>>;
   try {
     read = await readUsageLedgerRowsAtOffsets({
-      offsets: ascending.map(locator => locator.byteOffset),
+      offsets: ascending.map(locator => locator.byteOffset - (source.archivedBytes ?? 0)),
       spans: ascending.map(locator => ({
         length: locator.byteLength,
         requestId: locator.requestId,

@@ -116,6 +116,7 @@ export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promis
         ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         hasMore: page.hasMore,
         index: {
+          ...(page.meta.rebuilding && { rebuilding: true }),
           schemaVersion: page.meta.schemaVersion,
           indexedRows: page.meta.indexedRows,
           sourceSize: page.meta.sourceSize,

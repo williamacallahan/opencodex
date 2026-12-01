@@ -1,10 +1,15 @@
+import { appendRows, getJson, trimOnce } from "../helpers/usage-catalog-http";
+import { TrimHome } from "../helpers/trim-home";
+import { activateFencedLedgerAppends, appendFencedLedgerRow, deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
+import { openRequestHistoryIndexSync, rebuildRequestHistoryIndex } from "../../src/routing/history/indexer";
+import { computeRoutingAnalytics } from "../../src/routing/analytics";
 /**
  * A trim replaces the ledger with a smaller file, so an index a worker built from the retired file must not be
  * installed, even though the worker's reply is complete and the index lifetime is unchanged.
  */
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { getConfigDir } from "../../src/config";
@@ -20,7 +25,8 @@ import {
 } from "../../src/routing/history/indexer";
 import { RebuildWorkerJob } from "../../src/routing/history/rebuild-job";
 import { historyIndexPath } from "../../src/routing/history/schema";
-import { currentLedgerPublication, publishLedgerCutover, registerLedgerHomeSpelling } from "../../src/usage/ledger-publication";
+import { currentLedgerPublication, ledgerCutoverInFlight, markLedgerCutoverInFlight, publishLedgerCutover, resetLedgerPublicationsForTests, registerLedgerHomeSpelling, type LedgerCutover } from "../../src/usage/ledger-publication";
+import * as publicationModule from "../../src/usage/ledger-publication";
 import { resetUsageReadCacheForTests, usageLogPath } from "../../src/usage/log";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -196,3 +202,100 @@ describe("one directory under two spellings", () => {
     }
   });
 });
+
+interface Page { entries: Array<{ requestId: string; model: string; timestamp: number }>; nextCursor?: string; index: { rebuilding?: true } }
+const page = (query = "") => getJson<Page>(`/api/request-history${query}`);
+const detail = (id: string) => getJson<{ error?: { code: string } }>(`/api/request-history/${id}`);
+
+function holdBuild() {
+  const gate = Promise.withResolvers<void>();
+  const installed = Promise.withResolvers<void>();
+  let failure: Error | undefined;
+  setRequestHistoryRebuildJobFactoryForTests(() => {
+    const job = new RebuildWorkerJob();
+    return {
+      build: async (...args) => { const count = await job.build(...args); await gate.promise; if (failure) throw failure; return count; },
+      dispose: () => job.dispose(),
+      afterExit: cleanup => job.afterExit(() => { cleanup(); installed.resolve(); }),
+    };
+  });
+  return { release: gate.resolve, fail: () => { failure = new Error("build failed"); gate.resolve(); }, installed: installed.promise };
+}
+
+for (const scenario of ["install", "second cut", "changed bytes", "restart", "a read during the cutover", "a failed rebuild"] as const) {
+  test(`a verified cut serves translated request history: ${scenario}`, async () => {
+    const fixture = new TrimHome();
+    fixture.setup();
+    let build: ReturnType<typeof holdBuild> | undefined;
+    try {
+      // Only a few rows survive, but their large multibyte payloads put the trim over its threshold.
+      const rows = Array.from({ length: 18 }, (_, i) => JSON.stringify({ requestId: `read-${i}`, timestamp: 1000 + i,
+        provider: "p", model: `模型${i}`, status: 200, durationMs: 1, padding: "界".repeat(24_000) }));
+      writeFileSync(fixture.ledger, rows.join("\n") + "\n");
+      fixture.bound(); activateFencedLedgerAppends();
+      const warm = await page("?limit=2");
+      expect(warm.body.nextCursor).toBeString();
+      // The successor is on disk before its token is installed; a read in that span must not cost the index.
+      const withheld: LedgerCutover[] = [];
+      let markedAtInstall = false;
+      const publish = scenario === "a read during the cutover"
+        ? spyOn(publicationModule, "publishLedgerCutover").mockImplementationOnce(change => { withheld.push(change); markedAtInstall = ledgerCutoverInFlight(fixture.home); }) : undefined;
+      await trimOnce(fixture);
+      if (publish) {
+        // The trim itself marks the span up to the install and ends it when the cutover returns.
+        expect([markedAtInstall, ledgerCutoverInFlight(fixture.home)]).toEqual([true, false]);
+        markLedgerCutoverInFlight(fixture.home, fixture.home, true);
+        expect(await page()).toMatchObject({ status: 503, retryAfter: "1" });
+        publish.mockRestore();
+        publishLedgerCutover(withheld[0]!);
+        markLedgerCutoverInFlight(fixture.home, fixture.home, false);
+      }
+      const bytes = readFileSync(fixture.ledger, "utf8");
+      const first = rows.indexOf(bytes.split("\n")[0]!);
+      expect(first).toBeGreaterThan(0);
+      const survivors = rows.slice(first).map((_, offset) => `read-${first + offset}`).reverse();
+      build = holdBuild();
+      const carried = await Promise.race([page(), Bun.sleep(10_000).then(() => { throw new Error("page waited for worker"); })]);
+      expect(carried.status).toBe(200);
+      expect(carried.body.index.rebuilding).toBe(true);
+      expect(carried.body.entries.map(row => row.requestId)).toEqual(survivors);
+      expect(carried.body.entries.map(row => row.model)).toEqual(survivors.map(id => `模型${id.slice(5)}`));
+      expect((await page(`?cursor=${warm.body.nextCursor}`)).body.entries).toEqual(carried.body.entries.slice(2));
+      appendFencedLedgerRow(rows[0]!.replace("read-0", "new-id") + "\n", () => {});
+      for (const id of ["read-0", "new-id"]) expect(await detail(id)).toMatchObject({ status: 503, retryAfter: "1", body: { error: { code: "request_history_index_busy" } } });
+      // Routing-time health scoring never reads the old index: its evidence would count archived rows.
+      expect(() => openRequestHistoryIndexSync()).toThrow(RequestHistoryIndexBusyError);
+      // Analytics totals cannot flag rows the old index lacks, so they wait for the rebuilt one.
+      await expect(computeRoutingAnalytics({})).rejects.toBeInstanceOf(RequestHistoryIndexBusyError);
+      if (scenario === "a failed rebuild") {
+        build.fail(); await build.installed;
+        // No rebuild is running, so the old index stops serving and the failure path that existed before answers.
+        expect((await page()).status).toBe(503);
+        return;
+      }
+      if (scenario === "restart") {
+        closeRequestHistoryIndex(); resetLedgerPublicationsForTests();
+        build.release(); await build.installed;
+        build = holdBuild();
+        expect(() => openRequestHistoryIndexSync()).toThrow(RequestHistoryIndexBusyError);
+      } else if (scenario === "second cut") {
+        await appendRows(100, 1000); await trimOnce(fixture);
+        expect((await page()).status).toBe(503);
+      } else if (scenario === "changed bytes") {
+        const current = readFileSync(fixture.ledger, "utf8");
+        writeFileSync(fixture.ledger, current.replace(survivors.at(-1)!, "x" + survivors.at(-1)!.slice(1)));
+        expect((await page()).status).toBe(503);
+      }
+      build.release(); await build.installed;
+      const exact = await page();
+      expect(exact.body.index.rebuilding).toBeUndefined();
+      const exactDetail = await detail("new-id");
+      await rebuildRequestHistoryIndex();
+      expect(exact.body.entries).toEqual((await page()).body.entries);
+      expect(exactDetail).toEqual(await detail("new-id"));
+      if (scenario !== "second cut") expect(exactDetail.status).toBe(200);
+    } finally {
+      build?.release(); closeRequestHistoryIndex(); deactivateFencedLedgerAppends(); fixture.teardown();
+    }
+  }, 30_000);
+}

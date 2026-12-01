@@ -454,6 +454,10 @@ are observed before image/search loops or continuation guards combine their usag
 sum the flat attempts by provider/account and do not add the parent combo total again. These
 records identify usage; provider quota percentages remain separate upstream observations.
 
+After a ledger trim, an unfiltered `GET /api/usage` can return a dated summary while the new one builds. It describes the ledger as of `snapshotAt`: it can include rows archived since and lacks rows written since. Without a usable summary the route returns 503 `usage_rebuilding`.
+
+During the same rebuild window, a `GET /api/request-history` page with `index.rebuilding: true` contains only verified surviving rows. Existing cursors still work. Newly appended rows may not appear yet: an unavailable detail returns 503 `request_history_index_busy` with `Retry-After`, not 404. Once the new index is ready the page omits `rebuilding` and a missing request can return 404.
+
 `GET /api/usage` and `GET /api/request-history` also filter by who sent each request:
 `workload`, `clientHost`, `clientAddress`, `harness` (a recorded client such as `claude_code`,
 `codex_cli`, `pi`, `amp`, or `antigravity_cli`; an unrecognized value matches `unknown` rows),

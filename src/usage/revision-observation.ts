@@ -36,7 +36,12 @@ const MAX_TRACKED_FILES = 64;
 
 /** The destructive epoch of `revision`'s file, without recording anything. */
 export function usageRevisionEpoch(revision: UsageLogRevision | null): number {
-  return highWater.get(usageLogIdentityKey(revision))?.epoch ?? 0;
+  return usageIdentityEpoch(usageLogIdentityKey(revision));
+}
+
+/** The same epoch by identity key, for a file that a trim has since replaced. */
+export function usageIdentityEpoch(identityKey: string): number {
+  return highWater.get(identityKey)?.epoch ?? 0;
 }
 
 /**

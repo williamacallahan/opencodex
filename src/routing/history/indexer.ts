@@ -23,10 +23,12 @@ import { getConfigDir } from "../../config";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
 import { UNDECLARED_WORKLOAD_SOURCES, type RequestAttributionFilter } from "../../server/request-attribution";
 import { upstreamDiagnosticLogProjection } from "../../server/request-log-terminal-status";
-import { currentLedgerPublication, type LedgerPublication } from "../../usage/ledger-publication";
+import { cutPredecessorKey } from "../../usage/adjacent-cut-read";
+import { currentLedgerPublication, ledgerCutoverInFlight, type LedgerPublication } from "../../usage/ledger-publication";
 import {
   currentUsageLogRevision,
   encodePersistedRequestedModel,
+  usageLogIdentityKey,
   type PersistedUsageEntry,
   type UsageLogRevision,
 } from "../../usage/log";
@@ -71,6 +73,7 @@ export {
 } from "./ingest";
 
 export interface RequestHistoryIndexMeta {
+  rebuilding?: true;
   schemaVersion: number;
   dbPath: string;
   sourceSize: number;
@@ -171,6 +174,15 @@ let dbPath = "";
 let openPromise: Promise<RequestHistoryIndexMeta> | null = null;
 let openPublication: LedgerPublication | undefined;
 let manualRebuild: Promise<RequestHistoryIndexMeta> | null = null;
+interface CarriedIndex {
+  publication: LedgerPublication;
+  archivedBytes: number;
+  predecessorKey: string;
+  successorKey: string;
+  sourceBytes: number;
+}
+let carried: CarriedIndex | undefined;
+
 let workerRebuild: WorkerRebuild | null = null;
 let workerFailure: { at: number; error: unknown; consecutive: number } | null = null;
 let workerFailureCooldownMs = WORKER_FAILURE_COOLDOWN_MS;
@@ -255,7 +267,7 @@ function readIndexedMeta(dbHandle: Database): Omit<RequestHistoryIndexMeta, "dbP
 }
 
 function metaFor(dbHandle: Database): RequestHistoryIndexMeta {
-  return { dbPath, ...readIndexedMeta(dbHandle) };
+  return { dbPath, ...readIndexedMeta(dbHandle), ...(carried && { rebuilding: true }) };
 }
 
 function sourceIdentity(): UsageLogRevision | null {
@@ -391,6 +403,7 @@ function removeIndexFiles(path: string, options: { mustRemove: boolean }): void 
 
 function destroyAndRecreate(path: string, reason: string): Database {
   prepareIndexReplacement();
+  carried = undefined;
   if (db) {
     try { db.close(); } catch { /* already closed */ }
     db = null;
@@ -463,7 +476,44 @@ function storedSchemaVersion(dbHandle: Database): string | null {
   return hasMeta ? metaValue(dbHandle, HISTORY_META_KEYS.schemaVersion) : null;
 }
 
-function ensureSchemaAndIdentity(dbHandle: Database, revision: UsageLogRevision | null): "ready" | "rebuilt" {
+function rejectCarriedIndex(): void {
+  if (carried) stopIntegrityScan();
+  carried = undefined;
+}
+
+function validCursor(offset: number, sourceBytes: number): boolean {
+  return Number.isSafeInteger(offset) && offset >= 0 && offset <= sourceBytes;
+}
+
+/** Only an already trusted handle may lend its predecessor coordinates. Nothing here updates SQLite. */
+function canServePredecessor(handle: Database, publication: LedgerPublication, revision: UsageLogRevision): boolean {
+  const cut = publication.adjacentCut;
+  if (!cut || !integrity.trusts(handle, dbPath)) return false;
+  const sourceBytes = cut.archivedBytes + cut.successorBytes;
+  const source = readHistoryLedgerSource(handle, true);
+  if (!Number.isSafeInteger(sourceBytes) || !validCursor(source.indexedOffset, sourceBytes)
+    || source.identityKey !== cutPredecessorKey(publication, revision) || integrity.inspect(handle, dbPath).state !== "ready") return false;
+  carried ??= { publication, archivedBytes: cut.archivedBytes, predecessorKey: source.identityKey,
+    successorKey: usageLogIdentityKey(revision), sourceBytes };
+  return carried.publication === publication;
+}
+
+function carriedIndexTrusted(loan: CarriedIndex): boolean {
+  return loan === carried && db !== null && integrity.trusts(db, dbPath);
+}
+
+/** Read in the same transaction as the locators, including a competing writer's watermark. */
+function selectionSource(handle: Database): HistoryLedgerSource {
+  if (!carried) return readHistoryLedgerSource(handle);
+  const source = readHistoryLedgerSource(handle, true);
+  if (source.identityKey !== carried.predecessorKey || !validCursor(source.indexedOffset, carried.sourceBytes)) {
+    rejectCarriedIndex();
+    throw new RequestHistoryIndexBusyError();
+  }
+  return { identityKey: carried.successorKey, indexedOffset: Math.max(0, source.indexedOffset - carried.archivedBytes), archivedBytes: carried.archivedBytes };
+}
+
+function ensureSchemaAndIdentity(dbHandle: Database, revision: UsageLogRevision | null): "ready" | "rebuilt" | "carried" {
   try {
     if (corruptHandle === dbHandle) {
       destroyAndRecreate(dbPath, "integrity check failed; index rebuilt");
@@ -475,9 +525,17 @@ function ensureSchemaAndIdentity(dbHandle: Database, revision: UsageLogRevision 
       return "rebuilt";
     }
     if (!sourceIdentityMatches(dbHandle, revision)) {
+      // A trim can replace the file before it installs the token that explains the replacement: keep the index until then.
+      if (ledgerCutoverInFlight(getConfigDir)) throw new RequestHistoryIndexBusyError("request-history ledger is being trimmed");
+      if (revision && revision.size >= workerRebuildMinBytes) {
+        const publication = carried?.publication ?? currentLedgerPublication(getConfigDir);
+        if (publication?.adjacentCut && canServePredecessor(dbHandle, publication, revision)) return "carried";
+      }
+      if (carried) rejectCarriedIndex();
       destroyAndRecreate(dbPath, "source identity changed; index rebuilt");
       return "rebuilt";
     }
+    carried = undefined;
     const check = integrity.inspect(dbHandle, dbPath);
     if (check.state === "pending") throw new IntegrityHandedOff(check.promise);
     if (check.state === "unavailable") {
@@ -553,13 +611,22 @@ function startWorkerRebuild(reason: string, revision: UsageLogRevision): WorkerR
   const indexPath = dbPath || indexDbPath();
   const buildPath = buildFilePath(indexPath, process.pid, ++buildSequence);
   const rebuild: { job: RebuildJob; promise: Promise<void>; publication: LedgerPublication | undefined } = { job, promise: Promise.resolve(), publication };
+  const lent = carried;
+  const install = () => {
+    if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+    // A trim replaced the ledger this build indexed; its offsets address the retired file.
+    if (currentLedgerPublication(getConfigDir) !== publication || (lent && lent !== carried)) throw new RequestHistoryIndexStaleError("usage log was replaced while the index was built");
+    installBuild(buildPath, indexPath);
+    workerFailure = null;
+  };
   rebuild.promise = job.build(indexPath, buildPath, reason, revision)
     .then(() => {
-      if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
-      // A trim replaced the ledger this build indexed; its offsets address the retired file.
-      if (currentLedgerPublication(getConfigDir) !== publication) throw new RequestHistoryIndexStaleError("usage log was replaced while the index was built");
-      installBuild(buildPath, indexPath);
-      workerFailure = null;
+      // Only carried reads can keep an integrity scan active during this build.
+      if (lent && lent === carried && lifetime === indexLifetime && currentLedgerPublication(getConfigDir) === publication) {
+        const draining = stopIntegrityScan();
+        if (draining) return draining.then(install);
+      }
+      install();
     })
     .catch((error: unknown) => {
       // A replaced ledger is retried at once; a close is nobody's failure.
@@ -584,6 +651,7 @@ function startWorkerRebuild(reason: string, revision: UsageLogRevision): WorkerR
 /** Swap a complete worker build in for the current index file. */
 function installBuild(buildPath: string, indexPath: string): void {
   prepareIndexReplacement();
+  carried = undefined;
   if (db) {
     try { db.close(); } catch { /* already closed */ }
     db = null;
@@ -653,13 +721,27 @@ function pauseAfterReaderPass(passMs: number): Promise<void> {
 }
 
 function refreshOnceLockedSync(caller: RefreshCaller, passBytes: number, limitOffset = Number.POSITIVE_INFINITY): RequestHistoryIndexMeta {
-  if (workerRebuild) {
+  if (carried && carried.publication !== currentLedgerPublication(getConfigDir)) rejectCarriedIndex();
+  if (workerRebuild && !carried) {
     if (workerRebuild.publication !== currentLedgerPublication(getConfigDir)) throw new RequestHistoryIndexBusyError("request-history ledger changed while an index rebuild was running");
     throw new RebuildHandedOff(workerRebuild);
   }
   openIndexDb();
   const revision = sourceIdentity();
-  const state = ensureSchemaAndIdentity(db!, revision);
+  let state = ensureSchemaAndIdentity(db!, revision);
+  if (state === "carried" && revision) {
+    // The old index serves only beside a rebuild that is running or just started, and never to routing-time health
+    // scoring, whose evidence must not count archived rows. With no rebuild the previous path decides what follows.
+    const rebuild = workerRebuild ?? (workerCoolingDown() ? null : startWorkerRebuild("published ledger cut", revision));
+    if (rebuild) {
+      if (caller === "routing") throw new RebuildHandedOff(rebuild);
+      return metaFor(db!);
+    }
+    rejectCarriedIndex();
+    destroyAndRecreate(dbPath, "source identity changed; index rebuilt");
+    state = "rebuilt";
+  }
+  if (workerRebuild) throw new RebuildHandedOff(workerRebuild);
   if (state === "rebuilt") {
     rebuildFromLedger("rebuilt after identity/schema mismatch", caller);
     return metaFor(db!);
@@ -709,6 +791,10 @@ function refreshLockedSync(caller: RefreshCaller, passBytes: number, limitOffset
       corruptHandle = db;
       integrity.markCorrupt(db);
     }
+    if (carried && workerRebuild) {
+      rejectCarriedIndex();
+      throw new RebuildHandedOff(workerRebuild);
+    }
     destroyAndRecreate(dbPath, "SQLite corruption; index rebuilt");
     rebuildFromLedger("SQLite corruption; index rebuilt", caller);
     return metaFor(db!);
@@ -754,7 +840,7 @@ async function refreshWaitingForWorker(fromManualRebuild = false): Promise<Reque
       }
       if (pin === undefined && before !== null) pin = { dev: before.dev, ino: before.ino, size: Number(before.size) };
       const meta = refreshLockedSync("reader", READER_TAIL_PASS_BYTES, pin?.size);
-      if (pin === undefined || meta.indexedOffset >= pin.size) return meta;
+      if (meta.rebuilding || pin === undefined || meta.indexedOffset >= pin.size) return meta;
       if (meta.indexedOffset < reachedOffset) reachedOffset = -1;
       // Oversized lines are skipped across passes, so only an unterminated tail shorter than a
       // pass makes none: an append still in flight.
@@ -806,6 +892,7 @@ export function openRequestHistoryIndex(): Promise<RequestHistoryIndexMeta> {
 
 export function closeRequestHistoryIndex(): void {
   indexLifetime += 1;
+  carried = undefined;
   stopIntegrityScan();
   corruptHandle = null;
   validatedBuildPath = null;
@@ -865,6 +952,7 @@ function queryRows(
   filters: RequestHistoryFilters,
   cursor: HistoryCursor | null,
   limit: number,
+  archivedBytes: number,
 ): { rows: HistoryRowLocator[]; fetched: number } {
   const where: string[] = [];
   const values: Array<string | number> = [];
@@ -872,6 +960,7 @@ function queryRows(
     where.push(clause);
     values.push(value);
   };
+  if (archivedBytes) add("byte_offset >= ?", archivedBytes);
   if (filters.provider !== undefined) add("provider = ?", filters.provider);
   if (filters.model !== undefined) add("model = ?", filters.model);
   // Rows store the bounded encoded form, so the lookup value must be encoded the
@@ -917,6 +1006,7 @@ function requireDb(): Database {
 export function reportRequestHistoryCorruption(error: unknown, handle: Database): boolean {
   if (!isHistoryIndexCorruption(error)) return false;
   if (db === handle) {
+    carried = undefined;
     corruptHandle = handle;
     integrity.markCorrupt(handle);
   }
@@ -932,6 +1022,11 @@ export async function withRequestHistoryRead<T>(read: (handle: Database, meta: R
       if (attempt > 0) throw new RequestHistoryIndexBusyError("request-history ledger changed while it was read");
       continue;
     }
+    // The swap landed between the refresh and this read: the metadata describes the other index, so refresh again.
+    if (!!meta.rebuilding !== !!carried) {
+      if (attempt > 0) throw new RequestHistoryIndexBusyError();
+      continue;
+    }
     const handle = requireDb();
     try {
       return read(handle, meta);
@@ -944,6 +1039,7 @@ export async function withRequestHistoryRead<T>(read: (handle: Database, meta: R
 /** What one read selected, with the ledger the index says its locators address. */
 interface SelectedHistory<S> {
   selected: S;
+  loan: CarriedIndex | undefined;
   meta: RequestHistoryIndexMeta;
   source: HistoryLedgerSource;
 }
@@ -954,7 +1050,7 @@ interface SelectedHistory<S> {
  * mismatch is the busy answer the routes already map to 503, never a partial page or a false 404.
  */
 export async function withHydratedHistoryRead<S, T>(
-  select: (handle: Database) => S,
+  select: (handle: Database, archivedBytes: number) => S,
   use: (
     selected: SelectedHistory<S>,
     hydrate: (locators: readonly HistoryRowLocator[]) => Promise<Array<PersistedUsageEntry | null>>,
@@ -965,15 +1061,24 @@ export async function withHydratedHistoryRead<S, T>(
     // One read transaction, so the locators and the ledger identity they address come from the same
     // snapshot; it ends here, before any ledger I/O.
     const snapshot = await withRequestHistoryRead((handle, meta): SelectedHistory<S> => handle.transaction(
-      (): SelectedHistory<S> => ({ selected: select(handle), meta, source: readHistoryLedgerSource(handle) }),
+      (): SelectedHistory<S> => ({ selected: select(handle, carried?.archivedBytes ?? 0), meta, source: selectionSource(handle), loan: carried }),
     ).deferred());
     const projectDiagnostics = upstreamDiagnosticLogProjection();
     try {
       const answer = await use(snapshot, locators => hydrateHistoryRows(locators, snapshot.source, projectDiagnostics));
       if (currentLedgerPublication(getConfigDir) !== publication) throw new HistoryLedgerMismatchError("usage log was replaced while the answer was built");
+      // The rebuilt index was installed, or the old one lost trust, while this answer was built: read again.
+      if (snapshot.loan && !carriedIndexTrusted(snapshot.loan)) {
+        if (attempt > 0) throw new RequestHistoryIndexBusyError();
+        continue;
+      }
       return answer;
     } catch (error) {
       if (!(error instanceof HistoryLedgerMismatchError)) throw error;
+      if (snapshot.loan && publication === currentLedgerPublication(getConfigDir)) {
+        if (snapshot.loan === carried) rejectCarriedIndex();
+        throw new RequestHistoryIndexBusyError();
+      }
       if (attempt > 0) throw new RequestHistoryIndexBusyError("request-history ledger changed while it was read");
     }
   }
@@ -993,7 +1098,7 @@ export async function queryRequestHistory(
     REQUEST_HISTORY_MAX_PAGE_SIZE,
   );
   return withHydratedHistoryRead(
-    handle => queryRows(handle, filters, cursor, limit),
+    (handle, archivedBytes) => queryRows(handle, filters, cursor, limit, archivedBytes),
     async ({ selected: { rows, fetched }, meta }, hydrate) => {
       const hasMore = fetched > limit;
       // The lookahead row only proves there is another page; it is never read from the ledger.
@@ -1013,10 +1118,14 @@ export async function requestHistoryRowById(requestId: string): Promise<Persiste
   const pending = openPromise;
   const observedSize = pending ? Number(sourceIdentity()?.size ?? 0) : 0;
   const read = () => withHydratedHistoryRead(
-    handle => handle.query(
-      "SELECT byte_offset AS byteOffset, byte_length AS byteLength, request_id AS requestId, timestamp FROM requests WHERE request_id = ?",
-    ).get(requestId) as HistoryRowLocator | null,
-    async ({ selected }, hydrate) => (selected ? (await hydrate([selected]))[0] ?? null : null),
+    (handle, archivedBytes) => handle.query(
+      `SELECT byte_offset AS byteOffset, byte_length AS byteLength, request_id AS requestId, timestamp FROM requests WHERE request_id = ?${archivedBytes ? " AND byte_offset >= ?" : ""}`,
+    ).get(requestId, ...(archivedBytes ? [archivedBytes] : [])) as HistoryRowLocator | null,
+    async ({ selected, meta }, hydrate) => {
+      const row = selected ? (await hydrate([selected]))[0] : null;
+      if (!row && meta.rebuilding) throw new RequestHistoryIndexBusyError();
+      return row ?? null;
+    },
   );
   const row = await read();
   return row === null && pending && (await pending).indexedOffset < observedSize ? read() : row;
