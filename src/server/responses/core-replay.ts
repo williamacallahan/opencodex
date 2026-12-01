@@ -266,11 +266,18 @@ export function nativeReasoningOwnerForRoute(args: {
     );
   } else if (provider.authMode === "forward") {
     const context = args.codexAuthContext;
-    if (context && (context.kind === "pool" || context.kind === "main-pool")
-      && context.accountId && context.writerGeneration !== undefined
-      && (context.kind !== "pool" || context.generation !== undefined)) {
+    // A stored seat is named by its persisted credential incarnation, which survives a restart and a
+    // configuration reconciliation. The process-local configuration counter used here before changed
+    // on both, so every replayed blob lost its tag and the upstream prompt cache missed from there.
+    const writer = context?.kind === "pool" ? context.poolQuotaWriter : undefined;
+    if (writer?.historyIdentity) {
       credential = durableReplayCredentialIdentity("codex", JSON.stringify([
-        context.accountId, context.kind === "pool" ? context.generation : null, context.writerGeneration,
+        writer.accountId, writer.credentialGeneration, writer.historyIdentity,
+      ]), provider.headers, salt);
+    } else if (context?.kind === "main-pool" && context.accountId && context.writerGeneration !== undefined) {
+      // The main login has no persisted incarnation; its tag stays bound to this process's counter.
+      credential = durableReplayCredentialIdentity("codex", JSON.stringify([
+        context.accountId, null, context.writerGeneration,
       ]), provider.headers, salt);
     }
   } else if (provider.authMode !== "local") {
