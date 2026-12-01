@@ -160,9 +160,9 @@ export function isLikelyRealAnthropicThinkingSignature(signature: string | undef
 export const NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS = 2.5 * 1024 * 1024;
 
 /**
- * Completed turns leave replay oldest first in steps of this many signature characters, so the
- * cutoff stays put for many turns instead of moving every request. GPT-6.2 keeps later reasoning
- * when whole earlier items are deleted, but every move still costs the prompt cache from that point.
+ * The active tool chain, and the byte-budget fit in `fitNativeReasoningReplayToBudget`, drop oldest
+ * replay in steps of this many signature characters so their cutoff moves rarely. Completed turns
+ * never use it: each is decided oldest first against the cap alone, which keeps the cache prefix.
  */
 const NATIVE_REASONING_REPLAY_PRUNE_STEP_CHARS = NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS / 2;
 
@@ -204,8 +204,11 @@ export function quantizedNativeReasoningPruneChars(excessChars: number): number 
  * Decide, per thinking block (by identity), which provider-native blobs one Messages request
  * replays. Blocks absent from the result are not native envelopes and keep the translator's own
  * validation. Only blobs `requestedModel` minted count toward the cap; one over the cap alone is
- * skipped without ending the selection. Completed turns leave first, whole turns at a time; the
- * active tool chain (after the last user turn) keeps its newest blobs that fit.
+ * skipped without ending the selection. Completed turns replay oldest first while their running
+ * total fits the cap, and every later completed blob is omitted. A blob's decision then depends
+ * only on the history before it, so an append-only conversation never changes what an earlier
+ * request replayed (a moved cutoff would break the provider's prompt-cache prefix). The active
+ * tool chain (after the last user turn) keeps its newest blobs that fit, and always its newest.
  */
 export function nativeReasoningReplayPlan(
   messages: readonly unknown[],
@@ -242,19 +245,21 @@ export function nativeReasoningReplayPlan(
       total += signature.length;
     }
   }
-  let excess = total - NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS;
+  if (total <= NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS) return plan;
+  let kept = 0;
+  let full = false;
+  let next = 0;
+  for (; next < candidates.length && candidates[next]!.turn < turn; next++) {
+    const { block, chars } = candidates[next]!;
+    full ||= kept + chars > NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS;
+    if (full) plan.set(block, "omit");
+    else kept += chars;
+  }
+  let excess = kept - NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS;
+  for (let i = next; i < candidates.length; i++) excess += candidates[i]!.chars;
   if (excess <= 0) return plan;
   let drop = quantizedNativeReasoningPruneChars(excess);
-  let next = 0;
-  while (drop > 0 && next < candidates.length && candidates[next]!.turn < turn) {
-    const completed = candidates[next]!.turn;
-    for (; next < candidates.length && candidates[next]!.turn === completed; next++) {
-      plan.set(candidates[next]!.block, "omit");
-      drop -= candidates[next]!.chars;
-      excess -= candidates[next]!.chars;
-    }
-  }
-  for (; next < candidates.length && (excess > 0 || (drop > 0 && next < candidates.length - 1)); next++) {
+  for (; next < candidates.length - 1 && (excess > 0 || drop > 0); next++) {
     plan.set(candidates[next]!.block, "omit");
     excess -= candidates[next]!.chars;
     drop -= candidates[next]!.chars;
