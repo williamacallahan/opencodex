@@ -23,7 +23,7 @@ const MAIN_KEY = "ded3519449f6b3132a5908b61cafe21f";
 const MAIN_SESSION_ID = "ded35194-49f6-4313-8a59-08b61cafe21f";
 const SUBAGENT_KEYS = { a1b2c3d4e5f60718: "40dfe2ab195caa9b78ba1a0f8412bf3c", f0e1d2c3b4a59687: "c297a4f3a042b973a147c1e60b1a153d" } as const;
 let home: string, previous: string | undefined, isolated: IsolatedCodexHome, release: () => void;
-let wires: Array<{ headers: Headers; key: unknown }>;
+let wires: Array<{ headers: Headers; key: unknown; body: Record<string, unknown> }>;
 
 beforeEach(() => {
   previous = process.env.OPENCODEX_HOME;
@@ -36,8 +36,8 @@ beforeEach(() => {
   updateAccountQuota("fixture-a", 10, 10);
   wires = [];
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body ?? "{}")) as { prompt_cache_key?: unknown };
-    wires.push({ headers: new Headers(init?.headers), key: body.prompt_cache_key });
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    wires.push({ headers: new Headers(init?.headers), key: body.prompt_cache_key, body });
     return Response.json({ id: "resp_fixture", object: "response", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } });
   }) as typeof fetch;
 });
@@ -57,12 +57,21 @@ async function turn(agentId?: string): Promise<void> {
   try {
     const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", { method: "POST",
       headers: { "content-type": "application/json", ...(agentId ? { "x-claude-code-agent-id": agentId } : {}) },
-      body: JSON.stringify({ model: "openai/gpt-5.4", max_tokens: 32, stream: false, metadata: { user_id: userId }, messages: [{ role: "user", content: agentId ? "a fresh subagent brief" : "ping" }] }),
+      body: JSON.stringify({ model: "openai/gpt-5.4", max_tokens: 32, stream: false, metadata: { user_id: userId }, system: "Baseline system text", messages: [{ role: "user", content: agentId ? "a fresh subagent brief" : "ping" }] }),
     }), config, { model: "", provider: "" }, { requestId: "fixture", start: Date.now(), turnAdmissionLease: lease!, admission: { kind: "loopback", source: "loopback" } });
     await response.text();
     expect(response.status).toBe(200);
   } finally { lease?.release(); }
 }
+
+test("the ChatGPT backend receives the Claude system prompt as the leading developer message", async () => {
+  await turn();
+  // GPT-6.2 bills top-level `instructions` uncached on every turn; the leading message is cached.
+  expect(wires[0]!.body.instructions).toBeUndefined();
+  expect((wires[0]!.body.input as unknown[])[0]).toEqual(
+    { type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline system text" }] },
+  );
+});
 
 test("the upstream sees fixed per-agent cache keys and distinct threads under the same wire session", async () => {
   await turn();

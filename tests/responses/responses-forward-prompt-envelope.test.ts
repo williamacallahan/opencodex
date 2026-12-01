@@ -16,6 +16,7 @@ const canonicalForward: OcxProviderConfig = {
 function outboundBody(
   provider: OcxProviderConfig,
   rawBody: Record<string, unknown>,
+  translated = false,
 ): Record<string, unknown> {
   const adapter = createAdapter(provider);
   const request = adapter.buildRequest(
@@ -25,6 +26,7 @@ function outboundBody(
       stream: rawBody.stream === true,
       options: {},
       _rawBody: rawBody,
+      ...(translated ? { _translatedInbound: true as const } : {}),
     },
     { headers: new Headers({ authorization: "Bearer test-token" }) },
   );
@@ -70,6 +72,47 @@ describe("canonical ChatGPT forward prompt envelope", () => {
       { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
       functionCall,
     ]);
+  });
+
+  test("sends a translated request's instructions as the leading developer message", () => {
+    const developer = { type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline" }] };
+    const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
+    const raw = { model: "gpt-6.2-sol", instructions: "Baseline", input: [user] };
+    const body = outboundBody(canonicalForward, raw, true);
+    expect(body.instructions).toBeUndefined();
+    expect(body.input).toEqual([developer, user]);
+    expect(raw.input).toEqual([user]);
+
+    // A native Responses caller keeps its envelope: its WebSocket successors resend only `instructions`.
+    const native = outboundBody(canonicalForward, raw);
+    expect(native.instructions).toBe("Baseline");
+    expect(native.input).toEqual([user]);
+
+    // Every other destination keeps the translated layout.
+    const keyed = outboundBody({ ...canonicalForward, baseUrl: "https://api.openai.com/v1", authMode: "key" }, raw, true);
+    expect(keyed.instructions).toBe("Baseline");
+    expect(keyed.input).toEqual([user]);
+  });
+
+  test("places the developer message after the opening tool bundle that survives normalization", () => {
+    const developer = { type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline" }] };
+    const bundle = { type: "additional_tools", role: "developer", tools: [] };
+    const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
+    const loaded = { type: "additional_tools", role: "developer", tools: [{ type: "function", name: "late", parameters: { type: "object" } }] };
+    const body = outboundBody(canonicalForward, {
+      model: "gpt-6.2-sol", instructions: "Baseline", input: [bundle, user, loaded],
+    }, true);
+    expect(body.instructions).toBeUndefined();
+    expect(body.input).toEqual([bundle, developer, user, loaded]);
+
+    // A system message ahead of the bundle is folded away first; its text stays in `instructions`
+    // so a system message from a later turn cannot rewrite the cached opening.
+    const folded = outboundBody(canonicalForward, {
+      model: "gpt-6.2-sol", instructions: "Baseline",
+      input: [{ type: "message", role: "system", content: "Later note" }, bundle, user],
+    }, true);
+    expect(folded.instructions).toBe("Later note");
+    expect(folded.input).toEqual([bundle, developer, user]);
   });
 
   test("wraps a plain-string input as one user message, which the backend requires", () => {

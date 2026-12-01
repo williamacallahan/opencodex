@@ -54,7 +54,7 @@ import { normalizeToolSchemas, promoteClientLoadedTools, stripUnsupportedHostedT
 import { annotateEmptyResponsesToolOutputs, backfillWebSearchQueries, normalizeResponsesToolResultAdjacency, repairOrphanedInputItems, repairOversizedReplayCallIds, repairUnidentifiedToolOutputItems, restoreBridgedWebSearchCalls } from "./tool-output-recovery";
 import { bridgeSearchReplayScope } from "../../responses/bridge-search-replay-cache";
 import { tagHistoricalInputItems } from "../../responses/item-provenance";
-import { applyTierDecisionToResponsesBody, normalizeCanonicalForwardContinuationEnvelope, normalizeCanonicalForwardPromptEnvelope, stripCanonicalForwardSamplingParams, stripPreviousResponseId, stripStatefulResponsesParams, stripUnsupportedForwardParams } from "./canonical-forward";
+import { applyTierDecisionToResponsesBody, hoistCanonicalForwardInstructions, normalizeCanonicalForwardContinuationEnvelope, normalizeCanonicalForwardPromptEnvelope, stripCanonicalForwardSamplingParams, stripPreviousResponseId, stripStatefulResponsesParams, stripUnsupportedForwardParams } from "./canonical-forward";
 import { normalizeImageGenClientTools, preferConfiguredHostedTools } from "./image-gen";
 import { stripMuseSparkUnsupportedWebSearchFields, stripOpenAiOnlyWebSearchFields } from "./web-search";
 import { observeOutbound } from "../../usage/cache-diagnostic";
@@ -294,8 +294,8 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
           outBody = stripCanonicalForwardSamplingParams(outBody);
           outBody = stripDeprecatedPromptCacheRetention(outBody, parsed.modelId);
           outBody = stripCanonicalForwardPromptCacheOptions(outBody);
-          outBody = normalizeCanonicalForwardPromptEnvelope(outBody);
-          outBody = normalizeCanonicalForwardContinuationEnvelope(outBody);
+          const envelopes = (body: unknown) => normalizeCanonicalForwardContinuationEnvelope(normalizeCanonicalForwardPromptEnvelope(body));
+          outBody = parsed._translatedInbound ? hoistCanonicalForwardInstructions(outBody, envelopes) : envelopes(outBody);
         }
       } else {
         outBody = preferConfiguredHostedTools(

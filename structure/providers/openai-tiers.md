@@ -94,7 +94,7 @@ The two routes also keep separate request-compatibility contracts. The canonical
 forward destination removes public `prompt_cache_options` because that backend rejects the field
 before inference; `prompt_cache_key` remains supported. `openai-apikey` and noncanonical/custom
 Responses destinations preserve caller-provided options because their upstream contracts may
-support them.
+support them. For a request this proxy translated from Messages or Chat Completions, the canonical destination receives the top-level `instructions` as a leading `developer` message of `input` (`hoistCanonicalForwardInstructions` in `src/adapters/openai-responses/canonical-forward.ts`, selected by `_translatedInbound`): gpt-6.2-sol on this backend renders `instructions` after `input`, past every cache breakpoint, and billed a 2.7K-token system text uncached on every turn (2,681 uncached tokens per turn against 121), while gpt-6.1-terra and gpt-6-luna cache both layouts alike. The message follows any opening `additional_tools` bundle left after the envelope rewrites; system messages folded from `input` stay in `instructions` so a later turn cannot rewrite the cached opening. A native Responses caller keeps its envelope, because a native WebSocket successor replaces `input` and resends only its pinned `instructions` ([streaming health](../transports/streaming-health.md)), and every other destination keeps the translated layout; `tests/responses/responses-forward-prompt-envelope.test.ts` and `tests/claude-integration/claude-subagent-wire-key.test.ts` cover it.
 
 > Decision record: [ADR-0084](../decisions/ADR-0084-public-provider-contract.md)
 

@@ -176,6 +176,47 @@ export function stringInputAsMessages(text: string): unknown[] {
 }
 
 /**
+ * Send a translated request's top-level `instructions` as the leading `developer` message instead.
+ *
+ * GPT-6.2 renders `instructions` after `input`, past every cache breakpoint, so the ChatGPT backend
+ * bills that text uncached on every turn. Measured on gpt-6.2-sol with a 2.7K-token system text: a
+ * growing conversation paid 2,681 uncached tokens per turn with `instructions` and 121 with the
+ * leading developer message (2,685 and 125 behind an opening `additional_tools` bundle, where a
+ * bundle loaded on a later turn still read the whole earlier prompt from cache); gpt-6.1-terra and
+ * gpt-6-luna cache both layouts alike.
+ *
+ * Only a request this proxy translated from Messages or Chat Completions is rewritten: the proxy
+ * authored that layout. A native Responses caller keeps its envelope, because a native WebSocket
+ * successor replaces `input` and must still carry the instructions the caller pinned.
+ *
+ * `normalize` (the envelope rewrites below) runs on the body without `instructions` first, so the
+ * text it folds from system messages stays in `instructions` and a later turn cannot rewrite the
+ * cached opening. The message is then placed after any opening `additional_tools` bundle that
+ * survived, the order Codex itself sends.
+ */
+export function hoistCanonicalForwardInstructions(raw: unknown, normalize: (body: unknown) => unknown): unknown {
+  if (!isPlainObject(raw) || typeof raw.instructions !== "string" || raw.instructions === "") return normalize(raw);
+  const { instructions, ...rest } = raw;
+  const body = normalize(rest);
+  if (!isPlainObject(body) || !Array.isArray(body.input)) return normalize(raw);
+  const input: unknown[] = body.input;
+  let opening = 0;
+  while (opening < input.length) {
+    const item = input[opening];
+    if (!isPlainObject(item) || item.type !== "additional_tools") break;
+    opening++;
+  }
+  return {
+    ...body,
+    input: [
+      ...input.slice(0, opening),
+      { type: "message", role: "developer", content: [{ type: "input_text", text: instructions }] },
+      ...input.slice(opening),
+    ],
+  };
+}
+
+/**
  * The public Responses API accepts a plain-string `input`, input system messages, and
  * `truncation`, but the canonical ChatGPT Codex forward endpoint rejects all three (a string input
  * returns 400 "Input must be a list"). Wrap a string input as one user message, fold only fully
