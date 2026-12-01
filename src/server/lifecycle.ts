@@ -150,6 +150,9 @@ export function beginShutdownDrain(): boolean {
 
 export function isShutdownDraining(): boolean { return shutdownPhase === "draining"; }
 
+/** True from the first shutdown phase: new work must no longer be scheduled once a stop has begun. */
+export function isShutdownStarted(): boolean { return shutdownPhase !== "serving"; }
+
 export function waitForTemporaryDrains(): Promise<void> {
   if (temporaryDrainCount() === 0) return Promise.resolve();
   return new Promise(resolve => temporaryDrainWaiters.add(resolve));
@@ -593,7 +596,12 @@ async function awaitGateStopAdmitting(): Promise<void> {
         console.log(`[shutdown] gate stopped admitting after ${Date.now() - started}ms (state=${state})`);
         return;
       }
-    } catch { return; } // unreachable: no holding gate to wait for
+    } catch (error) {
+      // A probe that timed out says nothing about the gate; keep polling until the deadline so a
+      // busy controller is never mistaken for an absent one. A refused connection means no gate
+      // exists on this network, and there is nothing to wait for.
+      if (!(error instanceof DOMException)) return;
+    }
     if (Date.now() - started >= GATE_HOLD_DEADLINE_MS) break;
     await Bun.sleep(GATE_STATUS_POLL_MS);
   }

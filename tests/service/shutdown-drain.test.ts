@@ -22,6 +22,7 @@ import {
   acquireNativeMainProfileDrain,
   activeRegistryMetrics,
   beginShutdownDrain,
+  inferenceGateStatus,
   releaseServerStartupLifecycle,
   resetLifecycleDrainStateForTests,
   setServerStartupLifecycleReleaseForTests,
@@ -529,12 +530,14 @@ describe("drain announcement to the holding gate", () => {
   // pending while it still admits and only start refusing once the gate has stopped admitting.
   test("announces pending and waits for the gate to stop admitting before refusing", async () => {
     let polls = 0;
-    const drainStateSeenByGate: boolean[] = [];
+    const seenByGate: Array<{ draining: boolean; status: string; admitted: boolean }> = [];
     const gate = Bun.serve({
       hostname: "127.0.0.1", port: 0,
       fetch: () => {
         polls += 1;
-        drainStateSeenByGate.push(isDraining());
+        const lease = tryAdmitTurn();
+        seenByGate.push({ draining: isDraining(), status: inferenceGateStatus(), admitted: lease !== null });
+        lease?.release();
         return Response.json({ state: polls >= 2 ? "HOLD" : "OPEN" });
       },
     });
@@ -543,7 +546,9 @@ describe("drain announcement to the holding gate", () => {
       const fake = fakeServer();
       await drainAndShutdown(fake.server, 1_000);
       expect(polls).toBeGreaterThanOrEqual(2);
-      expect(drainStateSeenByGate[0]).toBe(false);
+      // The announce is visible to the gate as pending while the hub still admits inference;
+      // without beginShutdownAnnouncement this reads ready-and-draining instead.
+      expect(seenByGate[0]).toEqual({ draining: false, status: "pending", admitted: true });
       expect(isDraining()).toBe(true);
     } finally {
       delete process.env.OPENCODEX_GATE_STATUS_URL;
@@ -579,5 +584,5 @@ describe("drain announcement to the holding gate", () => {
       delete process.env.OPENCODEX_GATE_STATUS_URL;
       await gate.stop(true);
     }
-  });
+  }, 10_000);
 });

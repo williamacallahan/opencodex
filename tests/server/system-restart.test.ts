@@ -9,7 +9,7 @@ import { consumeSiblingHandoff } from "../../src/codex/sibling-handoff";
 import { honorSiblingMarker, markSiblingStart, resetSiblingStartForTests } from "../../src/codex/sibling-start";
 import { removeRuntimePort, writeRuntimePort } from "../../src/config/process-state";
 import { handleManagementAPI } from "../../src/server/management-api";
-import { resetLifecycleDrainStateForTests, setDraining } from "../../src/server/lifecycle";
+import { beginShutdownAnnouncement, resetLifecycleDrainStateForTests, setDraining } from "../../src/server/lifecycle";
 import {
   DEADLINE_LISTENER_STOP_TIMEOUT_MS,
   MEMORY_DRAIN_RESTART_MS,
@@ -67,6 +67,26 @@ test("a sibling replacement environment carries a one-use handoff before restart
 });
 
 describe("acceptSystemRestart", () => {
+  // The announce phase is a stop in progress. A restart accepted inside it would schedule a
+  // second drain and handoff beside the one already running.
+  test("treats an announced drain as already draining and schedules nothing", () => {
+    const calls: string[] = [];
+    beginShutdownAnnouncement();
+    try {
+      const result = acceptSystemRestart({
+        getActiveTurnCount: () => 0,
+        schedule: () => { calls.push("scheduled"); },
+        scheduleDeadline: () => () => {},
+        drainAndShutdown: async () => { calls.push("drain"); },
+        exitProcess: (code) => { calls.push(`exit:${code}`); },
+      });
+      expect(result.alreadyDraining).toBe(true);
+      expect(calls).toEqual([]);
+    } finally {
+      resetLifecycleDrainStateForTests();
+    }
+  });
+
   test("uses the remaining absolute restart budget, spawns start, marks recycle, then exits 0", async () => {
     const calls: string[] = [];
     let scheduled: (() => void | Promise<void>) | null = null;

@@ -44,8 +44,7 @@ import {
   drainAndShutdown,
   getActiveTurnCount,
   getServerListenPort,
-  isDraining,
-  isShutdownDraining,
+  isShutdownStarted,
   markRecyclingForExit,
   stopServerListener,
 } from "../lifecycle";
@@ -375,9 +374,11 @@ export function acceptSystemRestart(io: SystemRestartIo = restartIo, admission: 
   activeTurnCount: number;
   drainTimeoutMs: number;
 } {
+  // An announced drain is already a stop in progress: a second restart requested in that window
+  // must not schedule a second drain and handoff beside it.
   const shutdownActive = io.isShutdownDraining
     ?? io.isDraining
-    ?? isShutdownDraining;
+    ?? isShutdownStarted;
   const alreadyDraining = restartAccepted || shutdownActive();
   const drainGraceMs = alreadyDraining
     ? (restartAccepted ? acceptedDrainGraceMs : MEMORY_DRAIN_RESTART_MS)
