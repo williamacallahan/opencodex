@@ -1,6 +1,6 @@
 import type { OcxConfig } from "../types";
 import type { DataPlaneAdmission } from "../server/auth-cors";
-import { resolveAdmissionModelScope, routeAllowedByScope } from "../server/admission-model-scope";
+import { resolveAdmissionModelScope, routeAllowedByScope, scopeNamesAnyProvider, scopeNamesProvider } from "../server/admission-model-scope";
 import { readQuotaPool } from "./assemble";
 import type { QuotaPoolWindow } from "./contract";
 
@@ -8,8 +8,8 @@ import type { QuotaPoolWindow } from "./contract";
 export async function readClientCapacity(config: OcxConfig, admission: DataPlaneAdmission) {
   const scope = resolveAdmissionModelScope(config, admission);
   // A model name alone does not prove that a provider serves it. Require an explicit
-  // provider grant before exposing its pool to a model-restricted client.
-  if (scope?.models.length && !scope.providers.length) {
+  // provider grant (`scopeNamesProvider`) before exposing its pool to a model-restricted client.
+  if (!scopeNamesAnyProvider(scope)) {
     return { available: false as const, reason: "provider_scope_required" as const };
   }
   const result = await readQuotaPool(config);
@@ -20,7 +20,7 @@ export async function readClientCapacity(config: OcxConfig, admission: DataPlane
     // Never sum gateways or providers: a delegated route may consume the same account pool.
     aggregation: "per-provider" as const,
     providers: result.pool.providers
-      .filter(row => !scope?.providers.length || scope.providers.includes(row.provider.toLowerCase()))
+      .filter(row => scopeNamesProvider(scope, row.provider))
       .map(row => ({
         provider: row.provider,
         windows: row.pooled.windows
