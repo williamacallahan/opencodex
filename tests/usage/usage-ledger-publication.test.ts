@@ -20,6 +20,7 @@ import {
   openRequestHistoryIndex,
   RequestHistoryIndexBusyError,
   requestHistoryDb,
+  setRequestHistoryIntegrityOptionsForTests,
   setRequestHistoryRebuildJobFactoryForTests,
   setRequestHistoryWorkerRebuildMinBytesForTests,
 } from "../../src/routing/history/indexer";
@@ -299,3 +300,31 @@ for (const scenario of ["install", "second cut", "changed bytes", "restart", "a 
     }
   }, 30_000);
 }
+
+test("a read served from the carried index starts no integrity check", async () => {
+  const fixture = new TrimHome();
+  // An interval of zero makes every inspection of a verified index eligible to start a check, so any check the carried read starts shows up in the count.
+  let created = 0;
+  setRequestHistoryIntegrityOptionsForTests({
+    intervalMs: 0,
+    createJob: () => { created++; return { check: async () => true, dispose: async () => {}, afterExit: async (cleanup: () => void) => { cleanup(); } }; },
+  });
+  fixture.setup();
+  let build: ReturnType<typeof holdBuild> | undefined;
+  try {
+    const rows = Array.from({ length: 18 }, (_, i) => JSON.stringify({ requestId: `read-${i}`, timestamp: 1000 + i,
+      provider: "p", model: `m${i}`, status: 200, durationMs: 1, padding: "x".repeat(72_000) }));
+    writeFileSync(fixture.ledger, rows.join("\n") + "\n");
+    fixture.bound(); activateFencedLedgerAppends();
+    expect((await page("?limit=2")).status).toBe(200);
+    await trimOnce(fixture);
+    const checksBeforeCarriedRead = created;
+    build = holdBuild();
+    const carried = await Promise.race([page(), Bun.sleep(10_000).then(() => { throw new Error("page waited for worker"); })]);
+    expect(carried.status).toBe(200);
+    expect(carried.body.index.rebuilding).toBe(true);
+    expect(created).toBe(checksBeforeCarriedRead);
+  } finally {
+    build?.release(); closeRequestHistoryIndex(); setRequestHistoryIntegrityOptionsForTests(undefined); deactivateFencedLedgerAppends(); fixture.teardown();
+  }
+}, 30_000);

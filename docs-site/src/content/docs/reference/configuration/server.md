@@ -562,7 +562,8 @@ grows without limit. Nothing deletes history you did not ask to have deleted.
 With a limit set, the proxy keeps `usage.jsonl` at or under it: when the file grows past the limit, the oldest
 rows move into the `usage-archive` directory beside it and the live file keeps the newest rows. A very large excess
 is cut in several steps of about 512 MiB each (approximate: a cut ends at the next row boundary), and the file can stay
-over the limit until the last step; after it the file holds at most 90% of the limit. Archived segments stay readable
+over the limit until the last step. Each cut keeps the larger of 90% of the limit or the ledger's size minus about 512 MiB, so
+with a limit above about 4.7 GiB the file settles roughly 480 MiB under the limit instead of at 90% of it. Archived segments stay readable
 through `GET /api/usage/archive` and are deleted within a day after the 31 days following their sealing. The minimum accepted value is
 1 MiB; a smaller number, or one that is not a safe integer, is rejected at the write boundary and ignored if
 read from a hand-edited file.

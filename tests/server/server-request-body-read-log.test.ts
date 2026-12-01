@@ -6,9 +6,11 @@ import { saveConfig } from "../../src/config";
 import { encodeMessage } from "../../src/lib/eventstream-decoder";
 import { saveCredential } from "../../src/oauth/store";
 import { startServer } from "../../src/server";
-import { clearRequestLogsForTests, getRequestLogEntries, requestLogEntryFromPersistedUsage } from "../../src/server/request-log";
+import { handleResponsesCompact } from "../../src/server/responses";
+import { clearRequestLogsForTests, getRequestLogEntries, requestLogEntryFromPersistedUsage, type RequestLogContext } from "../../src/server/request-log";
 import { readUsageEntries, resetUsageReadCacheForTests } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
+import { loopbackAdmission } from "../helpers/combo-recall-admission";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -145,4 +147,18 @@ describe("a request's persisted row records how its body arrived", () => {
       }
     });
   }
+});
+
+describe("a compaction request records the body the client sent", () => {
+  test("the read stamps the wire byte length and read time on the request's log context", async () => {
+    // The request is refused for lacking a model, which happens after the body is read and before any routing.
+    const sent = JSON.stringify({ input: PROMPT });
+    const log: RequestLogContext = { model: "", provider: "" };
+    const response = await handleResponsesCompact(
+      new Request("http://localhost/v1/responses/compact", { method: "POST", headers: { "content-type": "application/json" }, body: sent }),
+      { port: 0, defaultProvider: "kiro", providers: {} } as unknown as OcxConfig, log, undefined, loopbackAdmission);
+    expect(response.status).toBe(400);
+    expect(log.bodyBytes).toBe(Buffer.byteLength(sent));
+    expect(Number.isInteger(log.bodyReadAt)).toBe(true);
+  });
 });
