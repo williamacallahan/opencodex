@@ -1,14 +1,14 @@
 /**
- * Anthropic pool seats released for a usage limit, so a later account move can name its cause.
+ * Pooled OAuth seats released for a usage limit, so a later account move can name its cause.
  *
- * The pool clears a seat's session affinity when it answers a shared-quota 429, and every
- * conversation bound to that seat then moves on its next turn. That move is the pool working as
- * designed, but the outcome line alone cannot tell it from a reauthentication or a manual change:
- * the first turn on the replacement seat reports `reuse_reason=credential_changed` either way.
- * Recording the release here lets the outcome emitter label only the moves a release caused.
+ * When a seat hits a rate limit (HTTP 429) or a spent quota hold, affected conversations move on
+ * their next turn. That move is the pool working as designed, but the outcome line alone cannot tell
+ * it from a reauthentication or an unexpected change: the first turn on the replacement seat reports
+ * `reuse_reason=credential_changed` either way. Recording the release here lets the outcome
+ * emitter label only the moves a release caused (`account_move_cause=pool_usage_limit`).
  *
- * The provider id is what the outcome line's `provider_id` carries (`anthropic-p4d9928`), not the
- * bare account label.
+ * The key matches `provider_id` (`anthropic-p4d9928`) on Anthropic pools, and `account`
+ * (`ob8d125`) on pooled Antigravity traffic.
  */
 const released = new Map<string, number>();
 /** A move off a released seat happens on its next turn; nothing needs a release older than a day. */

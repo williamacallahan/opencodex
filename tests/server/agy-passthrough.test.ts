@@ -989,4 +989,300 @@ describe("agy pass-through public HTTP lane", () => {
     const chosen = chooseAgyAccount({ project: "shared-gemini-project", callerKey: "gemini-usage-test", mayRotate: true }, now);
     expect(chosen).toMatchObject({ kind: "account", accountId: acctA.id });
   });
+
+  async function isolateSharedProjectPool(projectId = "shared-pin-project") {
+    const { mergeAccountCredential } = await import("../../src/oauth/store");
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const accounts = getAccountSet("google-antigravity")!.accounts;
+    const [acctA, acctB] = accounts as [typeof accounts[number], typeof accounts[number]];
+    for (const row of [acctA, acctB]) {
+      await mergeAccountCredential("google-antigravity", row.id, { ...row.credential, projectId });
+    }
+    for (const rest of accounts.slice(2)) {
+      await mergeAccountCredential("google-antigravity", rest.id, { ...rest.credential, projectId: "other-isolated-project" });
+    }
+    const setUsage = (row: typeof acctA, percent: number, at: number) => {
+      const latest = getAccountSet("google-antigravity")!.accounts.find(a => a.id === row.id)!;
+      recordPassiveAccountQuota("google-antigravity", row.id, {
+        customWindows: [{ label: "Gem", percent, resetAt: at + 3_600_000 }],
+        updatedAt: at,
+      }, Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(row.id, latest.credential));
+    };
+    return { acctA, acctB, setUsage };
+  }
+
+  test("warm session stays pinned across 10pp loadCodeAssist rebalance and cooling writeTrajectoryAcls while new sessions pick emptier owners", async () => {
+    await launch();
+    const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { rotateGenericOAuthAccountOn429 } = await import("../../src/oauth/generic-account-failover");
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    const s1 = "11111111-1111-4111-8111-111111111111";
+    const s2 = "22222222-2222-4222-8222-222222222222";
+    setUsage(acctA, 10, now);
+    setUsage(acctB, 60, now);
+
+    // First turn binds s1 (and caller-1) to least-used acctA.
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-1", mayRotate: false, session: s1 }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-1", mayRotate: true }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // Sibling loadCodeAssist rebalances caller-1 to acctB once acctB is 60pp less used.
+    setUsage(acctA, 80, now + 30_000);
+    setUsage(acctB, 20, now + 30_000);
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-1", mayRotate: true }, now + 60_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+
+    // Warm session s1 stays pinned on acctA for both streamGenerateContent and writeTrajectoryAcls.
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-1", mayRotate: false, session: s1 }, now + 120_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-1", mayRotate: false, session: s1 }, now + 121_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // A brand-new session on the same caller takes the emptier account acctB.
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-1", mayRotate: false, session: s2 }, now + 122_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+
+    // While acctA cools down, writeTrajectoryAcls for s1 remains on acctA (usable), while streamGenerateContent fails over.
+    const poolConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: "https://127.0.0.1" },
+      },
+    } as OcxConfig;
+    rotateGenericOAuthAccountOn429(poolConfig, "google-antigravity", acctA.id, "60", now + 125_000, null, false);
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-1", mayRotate: false, session: s1 }, now + 126_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-1", mayRotate: false, session: s1 }, now + 127_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+  });
+
+  test("warm session stays pinned across callerKey (local bearer) refreshes end to end", async () => {
+    await launch();
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    setUsage(acctA, 15, now);
+    setUsage(acctB, 70, now);
+
+    const s1 = "33333333-3333-4333-8333-333333333333";
+    const turnBody = JSON.stringify({
+      project: "shared-pin-project",
+      requestId: "req-bearer-pin",
+      model: "gemini-3.8-flash",
+      request: { contents: [{ role: "user", parts: [{ text: "hello" }] }], labels: { trajectory_id: s1 } },
+    });
+
+    const first = await post("streamGenerateContent?alt=sse", turnBody, { authorization: "Bearer agy-local-bearer-1" });
+    expect(first.status).toBe(200);
+    expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${acctA.credential.access}`);
+
+    // Make acctB dramatically emptier and refresh agy's local bearer token.
+    setUsage(acctA, 85, now + 1_000);
+    setUsage(acctB, 10, now + 1_000);
+    const second = await post("streamGenerateContent?alt=sse", turnBody, { authorization: "Bearer agy-local-bearer-2" });
+    expect(second.status).toBe(200);
+    expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${acctA.credential.access}`);
+  });
+
+  test("warm session persists across hub restart and invalidates when the slot login changes", async () => {
+    await launch();
+    const { mergeAccountCredential } = await import("../../src/oauth/store");
+    const { chooseAgyAccount, flushAgySessionAffinity } = await import("../../src/server/agy-passthrough-accounts");
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    const s1 = "44444444-4444-4444-8444-444444444444";
+    setUsage(acctA, 10, now);
+    setUsage(acctB, 70, now);
+
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-restart", mayRotate: false, session: s1 }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    await flushAgySessionAffinity();
+
+    // Flip usage strongly in favor of acctB and wipe in-memory maps while keeping disk persistence.
+    setUsage(acctA, 90, now + 10_000);
+    setUsage(acctB, 10, now + 10_000);
+    resetAgyAccountState({ preservePersisted: true });
+
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-after-restart", mayRotate: false, session: s1 }, now + 60_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // Replacing the Google sign-in in slot acctA voids its login fence on the next lookup.
+    await mergeAccountCredential("google-antigravity", acctA.id, {
+      ...acctA.credential,
+      refresh: "synthetic-refresh-replaced-login",
+      accountId: "synthetic-replaced-sub",
+    });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-after-reauth", mayRotate: false, session: s1 }, now + 120_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+  });
+
+  test("idle session past AGY_CACHE_LIFETIME_MS rebalances at 10pp gap and stays put below margin", async () => {
+    await launch();
+    const { AGY_CACHE_LIFETIME_MS, chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    const s1 = "55555555-5555-4555-8555-555555555555";
+    setUsage(acctA, 10, now);
+    setUsage(acctB, 60, now);
+
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-ttl", mayRotate: false, session: s1 }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // Past 30m idle with only a 7pp difference (<10pp BALANCE_MARGIN_PERCENT): stay on acctA.
+    const t1 = now + AGY_CACHE_LIFETIME_MS + 1_000;
+    setUsage(acctA, 55, t1);
+    setUsage(acctB, 48, t1);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-ttl", mayRotate: false, session: s1 }, t1))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // Past 30m idle with a 15pp difference (>=10pp): rebalance onto acctB.
+    const t2 = t1 + AGY_CACHE_LIFETIME_MS + 1_000;
+    setUsage(acctA, 55, t2);
+    setUsage(acctB, 40, t2);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-ttl", mayRotate: false, session: s1 }, t2))
+      .toEqual({ kind: "account", accountId: acctB.id });
+  });
+
+  test("PUT /api/oauth/accounts/active steers the next new session or unbound caller without moving running chats or spent accounts", async () => {
+    await launch();
+    const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    const admin = readFileSync(join(home, "admin-api-token"), "utf8").trim();
+    const setActiveViaApi = async (accountId: string) => fetch(new URL("/api/oauth/accounts/active", `http://127.0.0.1:${proxy!.port}`), {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-opencodex-api-key": admin },
+      body: JSON.stringify({ provider: "google-antigravity", accountId }),
+    });
+
+    setUsage(acctA, 10, now);
+    setUsage(acctB, 50, now);
+    const s1 = "66666666-6666-4666-8666-666666666666";
+    const s2 = "77777777-7777-4777-8777-777777777777";
+    const s3 = "88888888-8888-4888-8888-888888888888";
+    const s4 = "99999999-9999-4999-8999-999999999999";
+
+    // S1 starts on least-used acctA; caller-live binds to acctA.
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-live", mayRotate: false, session: s1 }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-live", mayRotate: true }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // Select higher-usage acctB via management API.
+    expect((await setActiveViaApi(acctB.id)).status).toBe(200);
+
+    // Running warm chat S1, its bound loadCodeAssist, and sessionless monitoring calls stay on acctA and do NOT consume the pick.
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-live", mayRotate: false, session: s1 }, now + 5_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-live", mayRotate: true }, now + 6_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-live", mayRotate: false }, now + 7_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // Next new session S2 consumes the one-shot pick onto acctB; subsequent S3 falls back to least-used acctA.
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-live", mayRotate: false, session: s2 }, now + 8_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-live", mayRotate: false, session: s3 }, now + 9_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // A fresh unbound caller also consumes a new manual selection on loadCodeAssist and carries it into its first turn.
+    expect((await setActiveViaApi(acctB.id)).status).toBe(200);
+    expect(chooseAgyAccount({ project: undefined, callerKey: "caller-unbound", mayRotate: true }, now + 10_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-unbound", mayRotate: false, session: "aaaa1111-1111-4111-8111-111111111111" }, now + 11_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+
+    // Selecting a 100%-Gemini-spent account is ignored on unbound placement.
+    setUsage(acctB, 100, now + 12_000);
+    expect((await setActiveViaApi(acctB.id)).status).toBe(200);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-live", mayRotate: false, session: s4 }, now + 13_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+  });
+
+  test("429 cooldown records pool_seat_release so prompt_cache.outcome attributes the failover move to pool_usage_limit", async () => {
+    await launch();
+    const { clearPoolSeatReleases } = await import("../../src/lib/pool-seat-release");
+    const { promptCacheOutcomeLine } = await import("../../src/server/prompt-cache-outcome");
+    const { stopNativePromptCacheObservations } = await import("../../src/server/prompt-cache-observer");
+    clearPoolSeatReleases();
+    stopNativePromptCacheObservations();
+
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    setUsage(acctA, 10, now);
+    setUsage(acctB, 50, now);
+
+    const s1 = "bbbb2222-2222-4222-8222-222222222222";
+    const usageSse = `data: ${JSON.stringify({
+      response: {
+        modelVersion: "gemini-3.8-flash",
+        usageMetadata: { promptTokenCount: 4096, candidatesTokenCount: 64, cachedContentTokenCount: 0 },
+      },
+    })}\r\n\r\n`;
+    const body = JSON.stringify({
+      project: "shared-pin-project",
+      requestId: "req-429-attr",
+      model: "gemini-3.8-flash",
+      request: { contents: [{ role: "user", parts: [{ text: "prompt" }] }], labels: { trajectory_id: s1 } },
+    });
+
+    const outcomeLines: string[] = [];
+    const origInfo = console.info;
+    const infoSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      const line = args.map(String).join(" ");
+      if (line.includes("event=prompt_cache.outcome")) outcomeLines.push(line);
+      origInfo(...args);
+    });
+    let trigger429OnAcctA = false;
+    reply = captured => {
+      if (trigger429OnAcctA && captured.headers.get("authorization") === `Bearer ${acctA.credential.access}`) {
+        return new Response("rate limited", { status: 429, headers: { "retry-after": "300" } });
+      }
+      return new Response(usageSse, { headers: { "content-type": "text/event-stream" } });
+    };
+
+    try {
+      // Turn 1 pins s1 onto acctA.
+      expect((await post("streamGenerateContent?alt=sse", body, { authorization: "Bearer agy-429-caller" })).status).toBe(200);
+      for (let w = 0; w < 2_000 && outcomeLines.length < 1; w += 10) await Bun.sleep(10);
+      expect(outcomeLines.at(-1)).toContain("reuse_expectation=fill");
+
+      // Turn 2 meets 429 on acctA -> cools acctA + records pool seat release; retry moves to acctB.
+      trigger429OnAcctA = true;
+      expect((await post("streamGenerateContent?alt=sse", body, { authorization: "Bearer agy-429-caller" })).status).toBe(429);
+      const failover = await post("streamGenerateContent?alt=sse", body, { authorization: "Bearer agy-429-caller" });
+      expect(failover.status).toBe(200);
+      expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${acctB.credential.access}`);
+      for (let w = 0; w < 2_000 && outcomeLines.length < 2; w += 10) await Bun.sleep(10);
+      const movedLine = outcomeLines.at(-1)!;
+      expect(movedLine).toContain("provider_id=google-antigravity");
+      expect(movedLine).toContain("account_move_cause=pool_usage_limit");
+
+      // An unheld move for another conversation keeps credential_changed.
+      const unheldConvo = "cccc3333-3333-4333-8333-333333333333";
+      const baseTurn = {
+        provider: "google-antigravity",
+        requestedModel: "streamGenerateContent",
+        servedModel: "gemini-3.8-flash",
+        usage: { inputTokens: 4096, outputTokens: 64, totalTokens: 4160, cacheReadInputTokens: 0 },
+        usageStatus: "reported" as const,
+        wireParsed: true,
+        nativeCacheWire: true,
+        succeeded: true,
+        locallyAnswered: false,
+        comboParent: false,
+        conversationId: unheldConvo,
+      };
+      promptCacheOutcomeLine({ ...baseTurn, startedAt: now, finishedAt: now + 10 }, { cacheHistoryModel: "gemini-3.8-flash", accountLogLabel: "o111111" });
+      const unexpected = promptCacheOutcomeLine({ ...baseTurn, startedAt: now + 10_000, finishedAt: now + 10_010 }, { cacheHistoryModel: "gemini-3.8-flash", accountLogLabel: "o222222" });
+      expect(unexpected).toContain("account_move_cause=credential_changed");
+    } finally {
+      infoSpy.mockRestore();
+      clearPoolSeatReleases();
+      stopNativePromptCacheObservations();
+    }
+  });
 });

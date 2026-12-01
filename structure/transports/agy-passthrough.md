@@ -107,9 +107,32 @@ fallback. `tests/server/agy-passthrough.test.ts` and
 - A body naming `project` goes to an account that owns that project: the stored
   `credential.projectId`, or the project Google returned on a `loadCodeAssist` this lane relayed for
   that account. Google can hand several accounts the same project (two pooled sign-ins shared one on
-  2026-11-22), so among owners the caller's own account wins; a caller with no account yet (a restart, or agy refreshing its own token about hourly) takes the least-used owner that is not cooling down, then the first usable owner. An
-  unowned project is a local 400; a project whose owners are all paused or reauth-marked is a local 503.
-- Accounts are balanced by usage: `bindingUsage` is an account's most-used current Gem or Cla window from agy's reading of the slot's current sign-in within the last 6 hours (an unread account, or one whose reading belongs to a replaced sign-in, counts as 0); a spent Gemini bucket, or a quota 429 with no reading since, counts as full until it resets or a newer reading replaces it, because an account nobody uses gets no newer reading and would otherwise rank unused and draw every new caller (2026-11-29: five weekly-spent accounts drew callers this way and answered each turn with 429). When agy's own quota answer reads the serving account spent, the hub holds it the same way at once, so its caller moves at the next `loadCodeAssist` before a turn meets the 429. A new caller starts on the least-used eligible account (ties take turns), and at `loadCodeAssist` a caller moves when another eligible account that owns the caller's current project is at least `BALANCE_MARGIN_PERCENT` (10) points less used. Only a same-project move keeps agy's cached project and open trajectories valid on the new token; accounts with different projects never trade callers mid-session, and a bound caller never moves to an account whose project is not known yet (its other sessions' trajectory writes would follow it there first).
+  2026-11-22), so among owners a bound warm conversation (`body.session`) wins first, then any pending
+  manual selection, then the caller's own account on sessionless calls, and otherwise the least-used
+  owner that is not cooling down (falling back to the first usable owner). An unowned project is a local
+  400; a project whose owners are all paused or reauth-marked is a local 503.
+- **Per-session persisted affinity (`src/server/agy-session-affinity-store.ts`).** Every request carrying
+  a session identifier (`trajectory_id`, `sessionId`, or top-level `trajectoryId` from `agyBodyView`) is
+  pinned to its serving account by a SHA-256 session digest in `agy-session-affinity.json` under the
+  config directory (bounded to `MAX_AGY_AFFINITY_ENTRIES = 2_000` / 1 MiB, `AGY_AFFINITY_IDLE_TTL_MS`
+  24-hour disk TTL, and fenced by `antigravityLoginIdentity` so changing the Google login in a slot
+  voids its pins; flushed on shutdown via `flushAgySessionAffinity`). Within the 30-minute Gemini implicit
+  cache lifetime (`AGY_CACHE_LIFETIME_MS = 30 * 60_000`), a warm session stays pinned across hourly
+  local-bearer rotations (`callerKey` changes), sibling sessions' `loadCodeAssist` rebalances, and hub
+  restarts, without touching the shared `callerAccounts` map. An idle session past 30 minutes rebalances
+  only if another eligible same-project owner is at least `BALANCE_MARGIN_PERCENT` (10) points less used;
+  otherwise it keeps its pinned account. A session leaves its account early only if that account cools
+  (HTTP 429 or spent hold), is paused or marked for reauth, or no longer owns `request.project` (with
+  `writeTrajectoryAcls` staying on the pinned/usable account even while cooling). Calling
+  `coolAgyAccount` on a non-zero hold records `recordPoolSeatRelease(oauthAccountLogLabel(...))` so
+  `prompt_cache.outcome` labels cooldown/spent-induced moves as `account_move_cause=pool_usage_limit`.
+- **One-shot active-account steering (`PUT /api/oauth/accounts/active`).** Setting the active
+  `google-antigravity` account commits `commitOAuthAccountSelection` and records a one-shot
+  `noteAgyManualSelection` consumed (`takeAgyManualSelection`) by the next unbound conversation or truly
+  unbound caller—without moving running warm conversations or letting bound sessionless calls (`loadCodeAssist`
+  or `agent_monitoring` on an already-bound caller) steal the pick—and ignores picks that are 100% Gemini
+  spent, cooling, paused, or unowned for the request's project.
+- Accounts are balanced by usage: `bindingUsage` is an account's most-used current Gem window (5-hour or weekly family bucket) from agy's reading of the slot's current sign-in within the last 6 hours (an unread account, or one whose reading belongs to a replaced sign-in, counts as 0); a spent Gemini bucket, or a quota 429 with no reading since, counts as full until it resets or a newer reading replaces it, because an account nobody uses gets no newer reading and would otherwise rank unused and draw every new caller (2026-11-29: five weekly-spent accounts drew callers this way and answered each turn with 429). When agy's own quota answer reads the serving account spent, the hub holds it the same way at once, so its caller moves at the next turn or `loadCodeAssist` before meeting another 429. An unbound conversation or caller starts on the least-used eligible account (ties take turns), and a bound `loadCodeAssist` caller or cache-expired (>30m idle) session moves when another eligible account that owns its current project is at least `BALANCE_MARGIN_PERCENT` (10) points less used. Only a same-project move keeps agy's cached project and open trajectories valid on the new token; accounts with different projects never trade callers mid-session, and a bound caller never moves to an account whose project is not known yet (its other sessions' trajectory writes would follow it there first).
 - A newly added account staying unused for up to about an hour is intended; do not change it. An account imported under nativeHarnessOnly has no project until Google answers it a `loadCodeAssist` that agy sent through it. It therefore first serves a caller with no binding (a hub restart, a new agy sign-in, or agy refreshing its own token, about hourly), since an unread account ranks least used; from that answer on it is an ordinary owner, and bound callers move to it at their next turn. Every agy session on one sign-in is one caller, so new sessions alone do not reach it sooner. Both faster designs were rejected:
   - Moving a bound caller to the unknown account: its other sessions' `writeTrajectoryAcls` would follow before the answer shows whether the account owns their project.
   - Learning the project with a request of the hub's own (a background copy of a caller's `loadCodeAssist`, or a try-and-resend of the caller's turn): Antigravity accounts carry only agy's own requests under nativeHarnessOnly.
@@ -231,7 +254,10 @@ next request.
 
 Coverage: `tests/server/agy-passthrough.test.ts` drives the real public listener against a loopback
 Cloud Code capture with synthetic accounts: byte, path, query and header preservation; caller
-affinity and project learning; usage balancing, same-project moves and sign-in-bound learned projects; 429 pass-through and cooldown; the verify-refusal quarantine and an untouched non-verify 403; refusals before any upstream call; and
+affinity, persisted per-session pinning across rebalances, bearer refreshes, and hub restarts, login-fenced
+invalidations, one-shot active-account steering, and project learning; usage balancing, idle-expired moves,
+and quota-release `pool_usage_limit` outcome attribution; 429 pass-through and cooldown; the verify-refusal
+quarantine and an untouched non-verify 403; refusals before any upstream call; and
 a translated Responses turn refused with the switch on. `tests/server/agy-passthrough-resilience.test.ts`
 covers zero-AST project extraction, cooled-down project-owner failover, async gzip/deflate/brotli decoding,
 bounded header timeouts, single bounded same-account resend on headers-only 503s, and redacted upstream failure logging.
