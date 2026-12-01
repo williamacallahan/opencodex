@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CodexAuthContext } from "../../src/codex/auth-context";
+import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/account-id";
 import { parseRequest } from "../../src/responses/parser";
 import {
   clearReasoningReplayCacheForTests,
@@ -19,8 +20,9 @@ const BLOB = "fixture-native-reasoning-merge";
 const provider: OcxProviderConfig = {
   adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex",
 };
-const account = (accountId = "slot-a", generation = 1): CodexAuthContext => ({
+const account = (accountId = "slot-a", generation = 1, historyIdentity = "00000000-0000-4000-8000-000000000001"): Extract<CodexAuthContext, { kind: "pool" }> => ({
   kind: "pool", accountId, generation, writerGeneration: 1,
+  poolQuotaWriter: { accountId, credentialGeneration: generation, historyIdentity },
   accessToken: `fixture-${accountId}-${generation}`, chatgptAccountId: "fixture-workspace",
 });
 let home = "";
@@ -79,6 +81,8 @@ describe("native reasoning retention with upstream replay ownership", () => {
     { label: "same owner", context: account(), retain: true },
     { label: "other account", context: account("slot-b"), retain: false },
     { label: "new credential generation", context: account("slot-a", 2), retain: false },
+    { label: "recreated slot at the same generation", context: account("slot-a", 1, "00000000-0000-4000-8000-000000000002"), retain: false },
+    { label: "missing credential incarnation", context: { ...account(), poolQuotaWriter: undefined }, retain: false },
   ])("Claude tag verification remains authoritative for $label with both opt-ins enabled", ({ context, retain }) => {
     const tag = nativeReasoningTag(nativeReasoningOwnerForRoute({ provider, codexAuthContext: account() }), BLOB)!;
     expect(tag).toMatch(/^[a-f0-9]{64}$/);
@@ -95,6 +99,17 @@ describe("native reasoning retention with upstream replay ownership", () => {
       expect(JSON.stringify(replay._rawBody)).not.toContain(BLOB);
       expect(JSON.stringify(replay.context)).not.toContain(BLOB);
     }
+  });
+
+  test("an uncaptured pool credential cannot mint a Claude tag; the main login keeps its process-bound tag", () => {
+    const seat = account();
+    const main = (writerGeneration: number): CodexAuthContext => ({ kind: "main-pool", accountId: MAIN_CODEX_ACCOUNT_ID,
+      writerGeneration, accessToken: seat.accessToken, chatgptAccountId: seat.chatgptAccountId });
+    const tag = (context: CodexAuthContext) => nativeReasoningTag(nativeReasoningOwnerForRoute({ provider, codexAuthContext: context }), BLOB);
+    expect(tag({ ...seat, poolQuotaWriter: undefined })).toBeUndefined();
+    expect(tag(main(1))).toBeDefined();
+    expect(tag(main(1))).toBe(tag(main(1)));
+    expect(tag(main(2))).not.toBe(tag(main(1)));
   });
 
   test("a forged Claude tag cannot gain authority from retention", () => {

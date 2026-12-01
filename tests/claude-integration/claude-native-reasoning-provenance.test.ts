@@ -12,6 +12,9 @@ import { bindRouteReasoningReplayScope, nativeReasoningOwnerForRoute } from "../
 import { parseRequest } from "../../src/responses/parser";
 import { clearReasoningReplayCacheForTests } from "../../src/responses/reasoning-replay-cache";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { captureConfigGeneration, reconcileStateGeneration } from "../../src/lib/state-store-sweeper";
+import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
@@ -98,6 +101,36 @@ describe("Claude native reasoning provenance", () => {
       expect(JSON.stringify(switched.wires[0])).not.toContain(BLOB);
       expect(JSON.stringify(switched.wires[0])).not.toContain("rs_fixture");
     }
+  });
+
+  test("pool reasoning survives configuration reconciliation but not a new login in the same slot", async () => {
+    const isolated = installIsolatedCodexHome();
+    const accountId = "fixture-replay-seat";
+    const model = "openai/gpt-5.4";
+    const cfg: OcxConfig = { ...config(), defaultProvider: "openai", activeCodexAccountId: accountId,
+      codexAccounts: [{ id: accountId, label: "Replay seat" }], providers: { openai: {
+        adapter: "openai-responses", authMode: "forward", codexAccountMode: "pool", upstreamWebsocket: false,
+        baseUrl: "https://chatgpt.com/backend-api/codex",
+      } } };
+    const login = (grant: string) => saveCodexAccountCredential(accountId, { accessToken: `fixture-access-${grant}`,
+      refreshToken: `fixture-refresh-${grant}`, expiresAt: Date.now() + 3_600_000, chatgptAccountId: "fixture-workspace" });
+    try {
+      login("one");
+      const signed = signature((await send(cfg, turn(undefined, model))).body);
+      expect(decodeReasoningEnvelope(signed)?.nat?.enc).toBe(BLOB);
+      const replay = async () => (await send(cfg, turn(signed, model))).wires[0]!.input;
+      const original = expect.objectContaining({ type: "reasoning", encrypted_content: BLOB });
+      expect(await replay()).toContainEqual(original);
+      const before = captureConfigGeneration();
+      reconcileStateGeneration({ generation: before, providerNames: new Set(["openai"]), codexAccountIds: new Set([accountId]),
+        comboIds: new Set(), comboTargets: new Set(), oauthAccountKeys: new Set(), configRoots: new Set([home]) });
+      expect(captureConfigGeneration()).toBe(before + 1);
+      expect(await replay()).toContainEqual(original);
+      login("two");
+      const replaced = JSON.stringify(await replay());
+      expect(replaced).not.toContain(BLOB);
+      expect(replaced).not.toContain("rs_fixture");
+    } finally { isolated.restore(); }
   });
 
   test.each(["json", "sse"])("%s reasoning keeps the normalized selector, not the displayed [1m] label", async format => {
