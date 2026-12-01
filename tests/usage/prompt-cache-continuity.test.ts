@@ -136,22 +136,33 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(field(next, "expected_cached_tokens")).toBe("59904");
   });
 
-  // Both Anthropic pools cache only up to the client's breakpoints: the second pool once counted the
-  // whole previous prompt as cached, a false 12,288-token loss on this turn.
-  for (const provider of ["anthropic-pabc123", "anthropic2"]) {
-    test(`on ${provider} a turn is expected to read only what the previous turn read and wrote`, () => {
-      const anthropic = (cacheRead: number, cacheWrite: number, uncached: number, startMinute: number) => promptCacheOutcomeLine({
-        ...turn({ prompt: 0, cached: 0, startMinute }), provider, requestedModel: "claude-opus-5-5", servedModel: "claude-opus-5-5",
-        usage: { inputTokens: uncached, outputTokens: 40, cacheReadInputTokens: cacheRead, cacheCreationInputTokens: cacheWrite },
-      }, { ...context(), model: "claude-opus-5-5", provider });
-      // 16,384-token prompt of which only a 4,096-token prefix was written to cache.
-      anthropic(0, 4_096, 12_288, 0);
-      const held = anthropic(4_096, 0, 12_500, 1);
+  // Both Anthropic pool instances cache only up to the client's breakpoints: the second pool once counted
+  // the whole previous prompt as cached, a false 12,288-token loss on this turn. The pool is the instance
+  // the request path resolved (`logCtx.anthropicInstance`); a provider that merely carries the name is not it.
+  const anthropicTurns = (provider: string, anthropicInstance?: "anthropic" | "anthropic2") => {
+    const anthropic = (cacheRead: number, cacheWrite: number, uncached: number, startMinute: number) => promptCacheOutcomeLine({
+      ...turn({ prompt: 0, cached: 0, startMinute }), provider, requestedModel: "claude-opus-5-5", servedModel: "claude-opus-5-5",
+      usage: { inputTokens: uncached, outputTokens: 40, cacheReadInputTokens: cacheRead, cacheCreationInputTokens: cacheWrite },
+    }, { ...context(), model: "claude-opus-5-5", provider, ...(anthropicInstance ? { anthropicInstance } : {}) });
+    // 16,384-token prompt of which only a 4,096-token prefix was written to cache.
+    anthropic(0, 4_096, 12_288, 0);
+    return anthropic(4_096, 0, 12_500, 1);
+  };
+  for (const [provider, instance] of [["anthropic-pabc123", "anthropic"], ["anthropic2", "anthropic2"]] as const) {
+    test(`on the ${instance} pool instance (${provider}) a turn is expected to read only what the previous turn read and wrote`, () => {
+      const held = anthropicTurns(provider, instance);
       expect(outcome(held)).toBe("reuse/token_continuity");
       expect(field(held, "expected_cached_tokens")).toBe("4096");
       expect(field(held, "lost_cached_tokens")).toBe("0");
     });
   }
+
+  test("a custom provider named anthropic2 that is not the pool instance is judged by the ordinary whole-prompt rule", () => {
+    const custom = anthropicTurns("anthropic2");
+    expect(outcome(custom)).toBe("reuse/token_continuity");
+    expect(field(custom, "expected_cached_tokens")).toBe("12288");
+    expect(field(custom, "lost_cached_tokens")).toBe("8192");
+  });
 
   test("a subagent sharing its parent's conversation key is judged against its own previous turn", () => {
     const parent = shape("a".repeat(16));

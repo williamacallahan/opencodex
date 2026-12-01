@@ -454,6 +454,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   logCtx.inboundProtocol = "messages";
   logCtx.model = route.modelId;
   logCtx.provider = route.providerName;
+  logCtx.anthropicInstance = nativeInstance;
   logCtx.spendPoolId = route.providerName;
   logCtx.providerAdapter = route.provider.adapter;
   logCtx.requestedModel = requestedModel;

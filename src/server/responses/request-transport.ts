@@ -588,6 +588,7 @@ export async function prepareResponsesTransport(
     if (anthropicInstance !== undefined) {
       anthropicPoolAccountId = snapshot.accountId;
       logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, snapshot.accountId, config);
+      logCtx.anthropicInstance = anthropicInstance;
     } else if (!deferPhysicalAttribution) {
       genericFailoverAccountId = snapshot.accountId;
     }
@@ -1157,6 +1158,7 @@ export async function prepareResponsesTransport(
         if (anthropicRouteDecision) console.info(`[${anthropicInstance}-pool] route:#${anthropicRouteDecision.position} ${selection.reason}`);
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
         logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
+        logCtx.anthropicInstance = anthropicInstance;
       } else {
         // Prefer the account with known headroom BEFORE the first attempt. Rotation alone
         // only reacts to a 429, so a turn could open on an account a previous probe already

@@ -32,6 +32,7 @@ import type { ClaudeRequestShape } from "./claude-request-shape";
 import type { AdapterRequest } from "../adapters/base";
 import type { RequestSpendSettlement } from "./responses/request-spend";
 import type { AdapterTierMetadata } from "../providers/fastwire";
+import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { REASONING_LOOP_ERROR_CODE } from "../lib/upstream-retry";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import type { UpstreamCondition } from "../lib/upstream-condition";
@@ -156,6 +157,12 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   nativeCacheProvider?: string;
   /** Configured name of the provider on the latest physical send; the registry is read by it, not by the account label. */
   sentProvider?: string;
+  /**
+   * The Anthropic account-pool instance serving this request, as the request path resolved it
+   * (`configuredAnthropicInstance`). A provider merely named `anthropic2` leaves it unset, so the
+   * prompt-cache estimate keys the pool's caching rule on this, never on the name.
+   */
+  anthropicInstance?: AnthropicInstanceId;
   /** Every affinity reason for this request, in order; `affinityReason` keeps only the final one. */
   affinityMoveReasons?: CodexAffinityReason[];
   /** TTFT: ms from request start to the first non-empty model output delta (WP4, devlog 040). */

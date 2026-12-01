@@ -1,4 +1,4 @@
-import { isAnthropicInstanceId } from "../providers/anthropic-instance-id";
+import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import type { ClaudeRequestShape } from "./claude-request-shape";
 import type { ReuseClassification } from "./prompt-cache-reuse";
 
@@ -60,6 +60,8 @@ export interface ContinuityTurn {
   conversation: string;
   /** Provider family, the outcome line's `provider_name`. */
   provider: string;
+  /** The Anthropic account-pool instance that served this turn; unset for every other provider, whatever its name. */
+  anthropicInstance?: AnthropicInstanceId;
   /** What the provider scopes its cache to as far as the hub can see: the serving account, else the provider. */
   account: string;
   /** Agent or subagent transcript this turn belongs to when the lane names one outside a Claude request shape. */
@@ -132,7 +134,7 @@ export class PromptCacheContinuity {
         provider: turn.provider, account: turn.account, promptTokens: turn.promptTokens,
         // Both Anthropic pools cache only up to the client's breakpoints and report what they wrote,
         // so a turn leaves its reads plus its writes cached. Every other provider caches the whole prompt.
-        warmTokens: isAnthropicInstanceId(turn.provider) ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
+        warmTokens: turn.anthropicInstance !== undefined ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
         startedAt: turn.startedAt, finishedAt: turn.finishedAt,
         ...(turn.shape ? { tools: turn.shape.tools, system: turn.shape.system, firstMessage: turn.shape.firstMessage } : {}),
       });

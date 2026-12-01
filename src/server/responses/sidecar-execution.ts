@@ -438,6 +438,7 @@ export async function executeResponsesSidecars(
         transportState.anthropicPoolFailovers += 1;
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
         logCtx.provider = formatAnthropicProviderForLog(anthropicInstance, admitted.accountId, config);
+        logCtx.anthropicInstance = anthropicInstance;
       } catch {
         hop.permit?.release();
         return null;

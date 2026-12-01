@@ -466,6 +466,7 @@ export function createAdapterContinuations(
             route.provider = { ...route.provider, apiKey: admitted.accessToken };
             invalidateSameTargetRequest();
             logCtx.provider = formatAnthropicProviderForLog(anthropicInstance, admitted.accountId, config);
+            logCtx.anthropicInstance = anthropicInstance;
             transportState.activeAdapter = resolveSelectionAdapter(
               resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
               config.cacheRetention,

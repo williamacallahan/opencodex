@@ -153,7 +153,10 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     && (shape !== undefined || logCtx?.cacheHistoryModel !== undefined)
     && Number.isSafeInteger(read) && read >= 0 && read <= prompt
     ? estimatePromptCacheContinuity({
-      conversation: keyHash, provider: family, account: accountLabel ?? input.provider, model: historyModel,
+      conversation: keyHash, provider: family,
+      // The pool is the instance the request path resolved, not a provider that merely carries its name.
+      ...(logCtx?.anthropicInstance === family ? { anthropicInstance: logCtx.anthropicInstance } : {}),
+      account: accountLabel ?? input.provider, model: historyModel,
       ...(logCtx?.harnessAgentId ? { harnessAgentId: logCtx.harnessAgentId } : {}),
       promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
       startedAt: input.startedAt ?? finishedAt, finishedAt,

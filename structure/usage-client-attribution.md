@@ -413,8 +413,7 @@ parallel transcripts, so its turns stay unjudged rather than compare transcripts
 conversation key, served model and Claude Code agent id (a subagent that shares its parent's key has
 its own transcript), the previous turn's provider, serving account, prompt size, what it left
 cached, arrival and finish times and request-shape hashes, for up to 16,384 histories. What a turn
-leaves cached is its reads plus its writes on either Anthropic pool (`anthropic`, `anthropic2`),
-which cache only up to the client's breakpoints, and the whole prompt elsewhere. A turn that arrives within the horizon of the previous
+leaves cached is its reads plus its writes on either Anthropic account-pool instance, which cache only up to the client's breakpoints, and the whole prompt elsewhere. The instance is the one the request path resolved (`configuredAnthropicInstance`, carried as `anthropicInstance` on the request log context), never the provider's name: a custom provider named `anthropic2` is judged by the whole-prompt rule. A turn that arrives within the horizon of the previous
 finish (30 minutes on the ChatGPT backend, direct or through codex-lb, whose usage reports
 `ttl_30m_tokens` and `ttl_12h_tokens` write classes; 5 minutes elsewhere), from the same provider and
 account, with a prompt at least half the previous one, reports `reuse/token_continuity`. It expected
