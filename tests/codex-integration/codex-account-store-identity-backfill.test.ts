@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
-import { saveCodexAccountCredential, readCodexAccountRecord } from "../../src/codex/account-store";
+import { markCodexAccountValidated, saveCodexAccountCredential, readCodexAccountRecord } from "../../src/codex/account-store";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { createTempHome, type TempHome } from "../helpers/temp-home";
@@ -30,7 +30,8 @@ describe("pool seat quota history identity backfill", () => {
     writeFileSync(path, JSON.stringify({ legacy: { credential: credential("acct-legacy"), generation: 4 } }));
     expect(readCodexAccountRecord("legacy")?.quotaHistoryIdentity).toBeUndefined();
 
-    saveCodexAccountCredential("other", credential("acct-other"));
+    // A locked load that changes nothing itself: only the backfill's own write can store the identity.
+    markCodexAccountValidated("no-such-seat");
     const first = readCodexAccountRecord("legacy");
     expect(first?.quotaHistoryIdentity).toMatch(UUID_V4);
     expect(first?.generation).toBe(4);

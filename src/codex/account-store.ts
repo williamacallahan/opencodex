@@ -240,18 +240,19 @@ function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }):
 /**
  * A seat stored before `quotaHistoryIdentity` existed (or written without one) gains it the first time any
  * writer holding the credential mutation lock loads the store, so retention tags never wait on a contended
- * first-use capture. The write keeps generation and mutation epoch; a failed write leaves the in-memory
- * identity to be persisted by the caller's own write.
+ * first-use capture. The write keeps generation and mutation epoch. A failed write takes the new
+ * identities back out of memory: one that was never stored must not tag a turn, because the next load
+ * would mint a different one.
  */
 function backfillQuotaHistoryIdentities(store: CodexAccountStore): void {
-  let changed = false;
+  const assigned: CodexAccountCredentialRecord[] = [];
   for (const record of Object.values(store)) {
     if (!record.credential || record.deletedAt != null || validQuotaHistoryIdentity(record.quotaHistoryIdentity)) continue;
     record.quotaHistoryIdentity = crypto.randomUUID();
-    changed = true;
+    assigned.push(record);
   }
-  if (!changed) return;
-  try { persist(store); } catch { /* optional evidence; the caller's mutation persists the same value */ }
+  if (assigned.length === 0) return;
+  try { persist(store); } catch { for (const record of assigned) delete record.quotaHistoryIdentity; }
 }
 
 /** Atomically write the Codex account store, then hand it to the opt-in decision-quota slot so active advisory evidence tracks the persisted credentials. */
