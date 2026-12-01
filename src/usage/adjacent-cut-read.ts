@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import type { LedgerPublication } from "./ledger-publication";
+import { USAGE_LEDGER_BOUNDARY_DIGEST_BYTES } from "./ledger-scanner";
 import { usageLogIdentityKey, type UsageLogRevision } from "./log";
 
 // Match the numeric stat used by usage revisions without first rounding a nanosecond epoch to a double.
@@ -18,6 +19,28 @@ export function revisionBirthNs(revision: UsageLogRevision | null): string | und
     if (error instanceof Error && "syscall" in error && error.syscall === "stat") return undefined;
     throw error;
   }
+}
+
+/**
+ * The archived byte count when the filter index's published generation can be carried onto the live file by moving
+ * its rows down by that count: the index describes this cut's predecessor, it ends inside the file that was cut, and
+ * at least the 64 KiB its boundary digest covers survives the cut, so the successor can verify that digest at the
+ * moved offset, and every row it counted invalid or oversized was archived (an unknown position never qualifies), so
+ * the kept rows add none to those counts. Undefined means rebuild.
+ */
+export function filterIndexCutProof(
+  publication: LedgerPublication | undefined,
+  live: UsageLogRevision,
+  indexed: { revision: UsageLogRevision | null; indexedOffset: number; anomalyThrough: number | null | undefined },
+): number | undefined {
+  const cut = publication?.adjacentCut;
+  if (!cut || !indexed.revision || indexed.anomalyThrough === undefined) return undefined;
+  const cutSourceBytes = cut.archivedBytes + cut.successorBytes;
+  if (!Number.isSafeInteger(cutSourceBytes) || indexed.revision.size > cutSourceBytes
+    || (indexed.anomalyThrough !== null && indexed.anomalyThrough >= cut.archivedBytes)
+    || indexed.indexedOffset - cut.archivedBytes < USAGE_LEDGER_BOUNDARY_DIGEST_BYTES
+    || usageLogIdentityKey(indexed.revision) !== cutPredecessorKey(publication, live)) return undefined;
+  return cut.archivedBytes;
 }
 
 /** The rename stays on one device at one path. Neither is persisted in the catalog identity. */

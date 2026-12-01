@@ -18,6 +18,7 @@ import {
   readUsageFilterCandidatesPassive,
   requestUsageFilterIndexRebuild,
   resetUsageFilterIndexForTests,
+  scheduleUsageFilterIndexRefresh,
   UsageFilterIndexPageError,
   type UsageFilterCandidateRead,
   type UsageFilterIndexQuery,
@@ -792,6 +793,8 @@ function admitFilteredBuild(
   if (failure !== undefined) throw failure;
   // Every slot holding an undelivered answer is busy, without starting a scan whose result has no room.
   const state = startFilteredBuild(key, () => buildFilteredInBackground(key, filter, window, onBuilt));
+  // Another build holds the slot: carry the index across a published cut meanwhile, so this build only re-reads rows.
+  if (state === "busy") scheduleUsageFilterIndexRefresh("restage");
   throw new UsageColdReadPendingError(state === "full" ? "busy" : state);
 }
 
