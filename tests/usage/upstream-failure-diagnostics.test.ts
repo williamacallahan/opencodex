@@ -122,6 +122,16 @@ test("a spent-quota 429 prints its quota code, so it reads differently from a br
   expect(lines[0]).not.toContain("secret upstream body");
 });
 
+test("a held quota refusal prints account_quota_retry, and the same 429 without that row code still prints unknown", () => {
+  // The hold discards the upstream response, so no diagnostics are captured and only the row's own code names it.
+  const held = finalWarnings({ ...context(), errorCode: "account_quota_retry" }, 429);
+  expect(held).toHaveLength(1);
+  expect(held[0]).toContain("status=429 type=unknown code=account_quota_retry cause=");
+  const passedThrough = finalWarnings(context(), 429);
+  expect(passedThrough).toHaveLength(1);
+  expect(passedThrough[0]).toContain("status=429 type=unknown code=unknown cause=");
+});
+
 test("a usage-limit refusal from the pool logs its type and code instead of unknown", () => {
   const log = context();
   inspectResponseLogJson(log, JSON.stringify({ error: { type: "usage_limit_reached", code: "usage_limit_reached",

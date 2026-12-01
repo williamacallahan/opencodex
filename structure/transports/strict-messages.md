@@ -96,7 +96,7 @@ instead of the upstream refusal when `anthropicRetryHasAlternate` proves, read-o
 route re-resolved at that moment, that the refused account stays excluded for the route and model by a spent-quota hold that lasts past the advertised
 delay plus `ANTHROPIC_RETRY_HINT_MARGIN_MS` (an account-wide rate pause does not qualify), and that every other route
 candidate has a refresh grant or an access token that outlasts that horizon plus the refresh skew. The hold is a 429 `rate_limit_error`, marked proxy-authored, with `retry-after: 1`, no `anthropic-ratelimit-*`
-header and no `x-should-retry`, logged as `account_quota_retry`. The client's own retry is a new request under fresh
+header and no `x-should-retry`, logged as `account_quota_retry`, which the `level=warn upstream failure` line also prints as `code=` (the refusal's own diagnostics are discarded). The client's own retry is a new request under fresh
 admission: it is not guaranteed to succeed, and the alternate can still reject account-bound request metadata. A
 shared-quota refusal cools the account and releases its sessions; a family-only refusal excludes the account for that
 model only. In every other case (any condition unproven, a cancelled caller, a changed route, another client,

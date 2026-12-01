@@ -154,6 +154,8 @@ export function warnUpstreamFailures(input: {
   diagnostics: UpstreamErrorDiagnostics;
   /** The request's attribution, for the synthetic attempt of a request that recorded none. */
   failureCause?: RequestFailureCause | undefined;
+  /** The row's final error code: a held quota refusal captures no upstream diagnostics, so only this names it. */
+  errorCode?: string | undefined;
 }): void {
   const terminalFailed = input.terminalStatus === "failed" || input.terminalStatus === "incomplete";
   const snapshot: DiagnosticSources = { registry: outboundCredentials(), configured: configuredCredentials() };
@@ -170,7 +172,7 @@ export function warnUpstreamFailures(input: {
     // Quota codes print too: cause says rate-limit for every 429, and only the code tells an
     // operator that the account is spent rather than briefly throttled.
     const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode))
-      ? rawCode : undefined;
+      ? rawCode : index === lastIndex && input.errorCode === "account_quota_retry" ? input.errorCode : undefined;
     const refusal = input.localRefusals?.[index];
     console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) + comboWsWarningSuffix(attempt.codexWsStage) : ""}`);
   });

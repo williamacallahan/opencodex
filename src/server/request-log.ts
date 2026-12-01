@@ -1537,6 +1537,7 @@ function writeFinalRequestLog(
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
+    errorCode,
   });
   const isCombo = logCtx.comboId !== undefined && (attempts?.length ?? 0) > 0;
   // A key or account rotation splits the attempt and clears `logCtx.usage`, so a multi-attempt

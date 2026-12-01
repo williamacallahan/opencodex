@@ -1379,11 +1379,16 @@ describe("strict Messages OAuth public HTTP transport", () => {
       const warm = await asSession(session, streamed);
       expect(warm.status).toBe(200); await warm.arrayBuffer();
       refusing = true;
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
       const refused = await asSession(session, streamed);
       expect(captured).toHaveLength(2);
       expect(refused.headers.get("request-id")).toBeNull();
       expect(refused.headers.get("x-test-upstream")).toBeNull();
       await expectRetryableHold(refused);
+      const heldLines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes("upstream failure") && line.includes("status=429"));
+      warn.mockRestore();
+      expect(heldLines).toHaveLength(1);
+      expect(heldLines[0]).toContain("code=account_quota_retry");
       expect(bearers()).toEqual([bearerOf(0), bearerOf(0)]);
       const key = new Bun.CryptoHasher("sha256").update(session).digest("hex").slice(0, 32);
       expect(getRequestLogEntries().find(row => row.conversationId === key && row.status === 429)).toMatchObject({ errorCode: "account_quota_retry" });
