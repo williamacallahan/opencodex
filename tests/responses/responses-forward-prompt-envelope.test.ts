@@ -140,9 +140,12 @@ describe("canonical ChatGPT forward prompt envelope", () => {
     const notice = "<total_tokens>1234 tokens left</total_tokens>";
 
     // codex-lb requires the field, so it stays, empty.
-    const body = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", input: [bundle, user] }, true);
+    // Top-level tools beside the bundle: the hub's layout, which codex-lb does not treat as Lite.
+    const tools = [{ type: "function", name: "lookup", parameters: { type: "object" } }];
+    const body = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", tools, input: [bundle, user] }, true);
     expect(body.instructions).toBe("");
     expect(body.input).toEqual([bundle, developer, user]);
+    expect((body.tools as unknown[]).length).toBe(1);
     const noticed = outboundBody(relay, { model: "gpt-6.2-sol", instructions: `Baseline\n\n${notice}`, input: [bundle, user] }, true);
     expect(noticed.instructions).toBe(notice);
     expect(noticed.input).toEqual([bundle, developer, user]);

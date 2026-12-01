@@ -88,6 +88,42 @@ test("the upstream sees fixed per-agent cache keys and distinct threads under th
   expect(new Set(threads).size).toBe(3);
 });
 
+test("a spent relay thread resends a turn that carries tool bundles and its system text behind them", async () => {
+  const refusal = { error: { type: "invalid_request_error", code: "previous_response_not_found",
+    message: "The previous response owner is out of usage. Resend the full conversation without previous_response_id." } };
+  const sent: Array<{ thread: string | null; body: Record<string, unknown> }> = [];
+  globalThis.fetch = Object.assign(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const thread = new Headers(init?.headers).get("thread-id");
+    sent.push({ thread, body: JSON.parse(String(init?.body)) });
+    if (thread === sent[0]!.thread) return Response.json(refusal, { status: 400 });
+    return new Response([
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"continued"}\n\n',
+      'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_good","status":"completed","usage":{"input_tokens":20,"output_tokens":1}}}\n\n',
+    ].join(""), { headers: { "Content-Type": "text/event-stream" } });
+  }, originalFetch);
+  const tool = (name: string, deferred = false) => ({ name, input_schema: { type: "object", properties: {} }, ...(deferred ? { defer_loading: true } : {}) });
+  const config = { port: 0, defaultProvider: "relay", claudeCode: { appendOnlyToolLoadingModels: ["relay/gpt-6.2-sol"] },
+    providers: { relay: { adapter: "openai-responses", baseUrl: "https://relay.example/backend-api/codex", responsesPath: "/responses", apiKey: "fixture-key", upstreamWebsocket: false } } } satisfies OcxConfig;
+  const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "relay/gpt-6.2-sol", stream: true, max_tokens: 128, metadata: { user_id: userId }, system: "Baseline system text",
+      messages: [{ role: "user", content: "start" },
+        { role: "assistant", content: [{ type: "tool_use", id: "call_search", name: "ToolSearch", input: { query: "WebFetch" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "call_search", content: [{ type: "tool_reference", tool_name: "WebFetch" }] }] },
+        { role: "user", content: "wake up" }],
+      tools: [tool("ToolSearch"), tool("Bash"), tool("WebFetch", true)] }) }), config, { model: "", provider: "" });
+  const text = await response.text(); expect(response.status).toBe(200); expect(text).toContain("continued");
+  expect(sent).toHaveLength(2);
+  expect(sent[1]!.thread).not.toBe(sent[0]!.thread);
+  for (const { body } of sent) {
+    const input = body.input as Array<Record<string, unknown>>;
+    expect(input[0]).toEqual({ type: "additional_tools", role: "developer", tools: [] });
+    expect(input[1]).toEqual({ type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline system text" }] });
+    expect(input.filter(item => item.type === "additional_tools")).toHaveLength(2);
+    expect(body.instructions).toBe("");
+  }
+  expect(sent[1]!.body.input).toEqual(sent[0]!.body.input);
+});
+
 test("a spent relay thread accepts the complete Claude turn on a fresh thread", async () => {
   const refusal = { error: { type: "invalid_request_error", code: "previous_response_not_found",
     message: "The previous response owner is out of usage. Resend the full conversation without previous_response_id." } };

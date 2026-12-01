@@ -138,8 +138,9 @@ export function portSpentLunaReasoning(body: unknown, expanded: boolean, headers
 export function portUnavailableLunaTurn(body: unknown, headers: Headers): unknown | undefined {
   if (!isPlainObject(body) || body.store !== false || body.previous_response_id != null || body.background === true
     || Object.hasOwn(body, "stream_id") || !Array.isArray(body.input)) return;
-  if (body.tools != null && (!Array.isArray(body.tools) || !body.tools.every(tool => isPlainObject(tool)
-    && (tool.type === "function" || tool.type === "custom") && typeof tool.name === "string" && tool.name.trim()))) return;
+  const clientTools = (tools: unknown) => Array.isArray(tools) && tools.every(tool => isPlainObject(tool)
+    && (tool.type === "function" || tool.type === "custom") && typeof tool.name === "string" && tool.name.trim());
+  if (body.tools != null && !clientTools(body.tools)) return;
   const inlineParts = (parts: unknown) => Array.isArray(parts) && parts.every(part => isPlainObject(part)
     && ((part.type === "input_text" || part.type === "output_text") && typeof part.text === "string"
       || part.type === "refusal" && typeof part.refusal === "string"
@@ -161,6 +162,9 @@ export function portUnavailableLunaTurn(body: unknown, headers: Headers): unknow
       if (item.role === "user" && (typeof item.content === "string" ? item.content.trim()
         : Array.isArray(item.content) && item.content.some(part => isPlainObject(part) && part.type === "input_text"
           && typeof part.text === "string" && part.text.trim()))) hasUserInput = true;
+    } else if (item.type === "additional_tools") {
+      // Append-only tool loading declares client tools inside `input`; a bundle holds no server state.
+      if (item.role !== "developer" || !clientTools(item.tools)) return;
     } else if (item.type !== "reasoning") return;
   }
   if (!hasUserInput || [...calls.values()].some(state => state !== "completed")) return;
