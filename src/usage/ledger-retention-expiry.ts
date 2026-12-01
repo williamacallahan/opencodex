@@ -121,17 +121,18 @@ export function expireArchive(
         obstruction ??= { reason: "reason" in taken ? taken.reason : "catalog-refused", expiresAfterMs: next.expiresAfterMs };
         continue;
       }
-      // The write boundary: a permission withdrawn while the objects were being verified still stops this retirement.
       checkpoint?.("verified");
-      if (mayRetire && !mayRetire()) {
-        release(taken.locked);
-        return deferred(removed, "cancelled");
-      }
+      // The write boundary is inside the catalog transaction: a permission withdrawn while the objects were verified, or while the write lock was awaited, stops this retirement.
+      let retiredNow: boolean;
       try {
-        catalog.retireExpiredSegment(candidate, nowMs);
+        retiredNow = catalog.retireExpiredSegment(candidate, nowMs, mayRetire);
       } catch (error) {
         release(taken.locked);
         throw error;
+      }
+      if (!retiredNow) {
+        release(taken.locked);
+        return deferred(removed, "cancelled");
       }
       deletion = candidate;
       locked = taken.locked;

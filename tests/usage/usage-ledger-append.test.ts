@@ -16,6 +16,7 @@ import {
   resumeLedgerAppends,
 } from "../../src/usage/ledger-append";
 import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage/ledger-append-io";
+import { HELD_ROW_LIMIT } from "../../src/usage/ledger-append-journal-file";
 import {
   appendUsageEntry,
   readRecentUsageEntries,
@@ -427,15 +428,15 @@ describe("an active fenced appender", () => {
     expect(idsOf()).toEqual(["h1", "h2", "h3"]);
   });
 
-  test("overflow while frozen refuses the newest row; the first 256 land in order after resume", async () => {
+  test("overflow while frozen refuses the newest row; the first HELD_ROW_LIMIT land in order after resume", async () => {
     writeFileSync(usageLogPath(), "", { mode: 0o600 });
     activateFencedLedgerAppends();
     const { fence } = freezeLedgerAppends();
-    const expected = Array.from({ length: 256 }, (_, index) => `r${index}`);
+    const expected = Array.from({ length: HELD_ROW_LIMIT }, (_, index) => `r${index}`);
     for (const id of expected) appendUsageEntry(row(id));
-    expect(() => appendUsageEntry(row("r256"))).toThrow(expect.objectContaining({ code: "ENOBUFS" }));
+    expect(() => appendUsageEntry(row("over"))).toThrow(expect.objectContaining({ code: "ENOBUFS" }));
     expect(usageLedgerAppendFailureStats()).toMatchObject({ count: 1, lastCode: "ENOBUFS" });
-    expect(heldLedgerAppends().rows).toBe(256);
+    expect(heldLedgerAppends().rows).toBe(HELD_ROW_LIMIT);
     resumeLedgerAppends(fence, successorOf(usageLogPath(), false));
     await heldLedgerAppendsDrained();
     expect(idsOf()).toEqual(expected);

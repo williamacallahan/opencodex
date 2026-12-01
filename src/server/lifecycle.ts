@@ -14,7 +14,7 @@ import {
   cancelQueuedStorageWorkerSpawns,
   drainStorageWorkers,
 } from "../storage/worker-lifecycle";
-import { createAdmissionGate, type AdmissionLease, type AdmissionMetrics } from "../lib/admission";
+import { createAdmissionGate, MAX_ACTIVE_TURNS, type AdmissionLease, type AdmissionMetrics } from "../lib/admission";
 import { codexWebSocketAdmissionMetrics } from "../codex/websocket-registry";
 import { storageMutationAdmissionMetrics } from "../storage/storage-mutation-coordinator";
 import { storageWorkerAdmissionMetrics } from "../storage/worker-lifecycle";
@@ -32,7 +32,7 @@ import { usageLedgerAdmissionStatus, usageLedgerUnderPressure } from "../usage/l
 // Active turn tracking + graceful shutdown drain
 // ---------------------------------------------------------------------------
 
-export const MAX_ACTIVE_TURNS = 256;
+export { MAX_ACTIVE_TURNS };
 export const MAX_ACTIVE_SESSION_LANES = 64;
 export const SESSION_LANE_ID_BYTES = 32;
 const turnGate = createAdmissionGate("active_turns", MAX_ACTIVE_TURNS);

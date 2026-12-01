@@ -350,7 +350,7 @@ export async function prepareTrim(input: TrimInput): Promise<PrepareOutcome> {
     if (error instanceof ArchiveTrimError && (error.kind === "operation-unresolved" || error.kind === "cleanup-outstanding")) {
       return { kind: "deferred", reason: error.kind, cleanup: "none" };
     }
-    return { kind: "deferred", reason: deferralOf(error), cleanup: "none" };
+    return { kind: "deferred", reason: deferralOf(error), cleanup: error instanceof Deferred || error instanceof ArchiveTrimError ? "none" : "pending" };
   }
   const attempt: Attempt = {
     input, operation, source: captured, deadline,

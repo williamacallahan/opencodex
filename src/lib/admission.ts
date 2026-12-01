@@ -25,6 +25,9 @@ export interface AdmissionReservation<T> extends AdmissionLease {
   bind(value: T): void;
 }
 
+/** How many inference turns the server holds open at once; the usage ledger's journal is sized from it. */
+export const MAX_ACTIVE_TURNS = 256;
+
 export function createAdmissionGate(name: string, limit: number): {
   tryAcquire(): AdmissionLease | null;
   metrics(): Readonly<AdmissionMetrics>;

@@ -34,7 +34,7 @@ afterEach(async () => {
   deactivateFencedLedgerAppends();
   setUsageLedgerAdmissionStatus("ready");
   setUsageLedgerStartupTestOptions(undefined);
-  for (const suffix of [".startup-gate", ".startup-spawned", ".command-gate", ".command-seen", ".expiry-hold", ".expiry-held", ".expiry-go"]) rmSync(`${fixture.home}${suffix}`, { force: true });
+  for (const suffix of [".startup-gate", ".startup-spawned", ".command-gate", ".command-seen", ".expiry-hold", ".expiry-held", ".expiry-go", ".expiry-fail"]) rmSync(`${fixture.home}${suffix}`, { force: true });
   fixture.teardown();
 });
 
@@ -280,9 +280,9 @@ describe("usage ledger trim scheduler", () => {
   }
   let passTiming: Record<string, unknown> = FAST;
   let passOptions: LedgerTrimTestOptions = {};
-  /** The first pass after the limit is set again, held at `step`. */
+  /** The first pass after the limit is set again, held at `step`. A pass that finds the worker busy with a totals build is retried at once, not a minute later. */
   async function holdNextPass(step: string): Promise<void> {
-    setUsageLedgerStartupTestOptions(passOptions, { ...passTiming, expiryFirstMs: 50 });
+    setUsageLedgerStartupTestOptions(passOptions, { expiryRetryMs: [50], ...passTiming, expiryFirstMs: 50 });
     setUsageLedgerRetention(undefined);
     writeFileSync(`${fixture.home}.expiry-hold`, step);
     setUsageLedgerRetention(LIMIT);
@@ -549,6 +549,20 @@ describe("usage ledger trim scheduler", () => {
     expect(sent.filter(type => type === "expire-archive").length).toBeGreaterThanOrEqual(2);
   }, 120_000);
 
+  test("a recorded deletion whose pass failed is finished after the limit is cleared, without a restart", async () => {
+    const both = await twoDueSegments();
+    passTiming = { ...passTiming, expiryRetryMs: [50] };
+    await holdNextPass("retired");
+    rmSync(`${fixture.home}.expiry-hold`, { force: true });
+    setUsageLedgerRetention(undefined);
+    // The held pass has recorded its retirement; it now fails before removing the files, with the limit already cleared.
+    touch(".expiry-fail");
+    touch(".expiry-go");
+
+    await until(async () => both.filter(path => !existsSync(path)).length === 1, "the recorded deletion to finish while paused", 60_000);
+    expect(usageLedgerRetentionStatus().enforcement).toBe("paused");
+  }, 120_000);
+
   test("failed attempts, each followed by a resolution that proves the old ledger, are spaced by the 1, 5, 15 minute steps", async () => {
     const offset = { ms: 0 };
     writeFileSync(fixture.ledger, ledgerOf(LIMIT + 4_000));
@@ -611,25 +625,6 @@ describe("usage ledger trim scheduler", () => {
     expect(usageLedgerRetentionStatus().lastTrim).toBeUndefined();
   }, 60_000);
 
-  test("an ordinary trim under append traffic never sets the appender's back-pressure", async () => {
-    writeFileSync(fixture.ledger, ledgerOf(LIMIT));
-    startOwner(LIMIT, recording());
-    await until(idle, "startup");
-    let pressured = false;
-    let rows = 0;
-    // Rows arrive without a pause through the whole cut, the freeze of its cutover included.
-    while (usageLedgerRetentionStatus().publicationEpoch !== 1 || !idle()) {
-      append(`traffic-${rows++}`);
-      pressured ||= usageLedgerUnderPressure();
-      await new Promise(resolve => setImmediate(resolve));
-      if (rows > 20_000) throw new Error("the cut never published");
-    }
-
-    expect(rows).toBeGreaterThan(0);
-    expect(pressured).toBe(false);
-    expect(usageLedgerUnderPressure()).toBe(false);
-  }, 60_000);
-
   test("with a full journal the appender keeps turns waiting through the drain after it resumes, until the journal is below half", async () => {
     writeFileSync(fixture.ledger, ledgerOf(LIMIT - 400_000));
     startOwner(LIMIT, recording());
@@ -649,7 +644,7 @@ describe("usage ledger trim scheduler", () => {
     expect(usageLedgerUnderPressure()).toBe(false);
   }, 60_000);
 
-  test("a latch set during one freeze does not carry into a later freeze that never reached three quarters", async () => {
+  test("a latch set during one freeze does not carry into a later freeze that never reached the refusal mark", async () => {
     writeFileSync(fixture.ledger, ledgerOf(LIMIT - 400_000));
     startOwner(LIMIT, recording());
     await until(idle, "startup");

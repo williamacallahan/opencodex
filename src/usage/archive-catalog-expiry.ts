@@ -25,8 +25,11 @@ export interface CatalogExpiryOperations {
   nextArchiveExpiry(after?: { segmentId: string; expiresAfterMs: number }): { segmentId: string; expiresAfterMs: number } | undefined;
   /** The segment's records as a retirement would take them: undefined without a key or a recorded revision, and while its totals are `reserved` or `created`. */
   archiveExpiryCandidate(segmentId: string): PendingArchiveDeletion | undefined;
-  /** Strictly later than the segment's expiry key, with the candidate still exactly what the catalog holds; one transaction, no file I/O, refused while a slot is pending. */
-  retireExpiredSegment(candidate: PendingArchiveDeletion, nowMs: number): void;
+  /**
+   * Strictly later than the segment's expiry key, with the candidate still exactly what the catalog holds; one transaction, no file I/O, refused while a slot is pending.
+   * `mayRetire` is asked inside the transaction, once the write lock is held, and false writes nothing and returns false.
+   */
+  retireExpiredSegment(candidate: PendingArchiveDeletion, nowMs: number, mayRetire?: () => boolean): boolean;
   /** Clears the slot when it names `segmentId`, and nothing else; a repeat after a lost acknowledgement is a no-op. Call it only after both objects are proved absent and the store directory is synced: a file the catalog no longer accounts for makes the store foreign. */
   completeArchiveDeletion(segmentId: string): void;
   /** The oldest first row and newest last row of every retired segment, or null before the first retirement; it only widens. A retired segment always had both bounds, since a key needs them. */
@@ -109,7 +112,7 @@ export function catalogExpiryOperations(db: Database, read: <T>(fn: () => T) => 
 
     archiveExpiryCandidate: segmentId => read(() => candidateOf(segmentId)),
 
-    retireExpiredSegment: (candidate, nowMs) => write(() => {
+    retireExpiredSegment: (candidate, nowMs, mayRetire) => write(() => {
       if (!validTime(nowMs)) throw refuse("invalid-input", "the retirement time is not a valid instant");
       const { raw } = candidate;
       if (slotRow()) throw refuse("deletion-pending", "a retired segment's objects are not yet confirmed removed");
@@ -122,6 +125,8 @@ export function catalogExpiryOperations(db: Database, read: <T>(fn: () => T) => 
       if (key === null || !current || !raw.rows.known) throw refuse("not-expired", "the segment has no provable expiry or its totals are not settled");
       if (nowMs <= key) throw refuse("not-expired", "the segment is not strictly past its expiry key");
       if (!sameRaw(current.raw, raw) || !sameTotals(current.totals, candidate.totals)) throw refuse("object-conflict", "the segment is not the candidate that was read");
+      // Asked last, with the write lock held: a permission withdrawn while this call waited for the lock or checked the candidate stops the write.
+      if (mayRetire && !mayRetire()) return false;
       db.query("INSERT INTO pending_deletion (singleton, segment_id, raw, totals) VALUES (1, ?, ?, ?)")
         .run(raw.segmentId, JSON.stringify(current.raw), current.totals === null ? null : JSON.stringify(current.totals));
       db.query("DELETE FROM totals WHERE segment_id = ?").run(raw.segmentId);
@@ -131,6 +136,7 @@ export function catalogExpiryOperations(db: Database, read: <T>(fn: () => T) => 
       const { firstMs, lastMs } = rows;
       db.query("UPDATE live SET retired_from_ms = min(ifnull(retired_from_ms, ?), ?), retired_through_ms = max(ifnull(retired_through_ms, ?), ?) WHERE singleton = 1")
         .run(firstMs, firstMs, lastMs, lastMs);
+      return true;
     }),
 
     completeArchiveDeletion: segmentId => write(() => {

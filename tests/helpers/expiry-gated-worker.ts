@@ -17,6 +17,8 @@ self.onmessage = (event: MessageEvent<RetentionRequest>) => {
     if (step !== holdAt) return;
     writeFileSync(`${home}.expiry-held`, "");
     while (!existsSync(`${home}.expiry-go`)) Atomics.wait(sleeper, 0, 0, 5);
+    // `<home>.expiry-fail` makes the pass fail at the step it was held at, the way a filesystem error there would.
+    if (existsSync(`${home}.expiry-fail`)) throw Object.assign(new Error("the held step failed"), { code: "EIO" });
   });
   self.postMessage({ type: "archive-expired", outcome });
 };

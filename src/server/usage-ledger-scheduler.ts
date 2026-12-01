@@ -285,9 +285,9 @@ function settleTrim(s: Running, outcome: LedgerTrimOutcome): void {
     case "trim-unresolved":
     case "cutover-uncertain":
       s.unresolved = true;
-      s.deferral = outcome.kind === "trim-unresolved" ? "trim-unresolved" : "cutover-uncertain";
-      // The appender stays frozen under an unknown result: the resolution runs at once.
+      // The appender stays frozen under an unknown result: the resolution runs at once. With appends open it waits the ordinary backoff, so a failure that repeats is not retried every tick.
       if (heldLedgerAppends().fence) owe(s, outcome.kind === "trim-unresolved" ? "trim-unresolved" : "cutover-uncertain");
+      else defer(s, outcome.kind === "trim-unresolved" ? "trim-unresolved" : "cutover-uncertain");
       return;
     case "deferred": {
       if (outcome.reason === "cancelled") return;
@@ -378,29 +378,29 @@ async function expire(): Promise<void> {
   } finally {
     s.expiryRunning = false;
   }
-  // Cleared while the pass ran: nothing. Set again meanwhile: the ordinary first pass. Proof lost meanwhile: the pass waits for it.
+  // A paused home still finishes any deletion recorded before permission was withdrawn.
   const first = s.expiryFirstPending;
   s.expiryFirstPending = false;
-  if (!usageLedgerLimitApplies(limit)) return;
+  if (!usageLedgerLimitApplies(limit)) { void reconcile(); return; }
   if (s.unresolved) { s.expiryOwed = true; return; }
   armExpiry(first ? timing.expiryFirstMs : next);
 }
 
 const RECONCILE_DONE: readonly UsageLedgerStartupReason[] = ["cancelled", "lease-not-held", "catalog-refused", "clock-untrusted"];
 
-/** A paused home finishes a deletion the catalog already recorded; the pass holds no permission to retire anything new. Retried until nothing is left to finish. */
+/** A paused home finishes a deletion the catalog already recorded; the pass holds no permission to retire anything new. Retried until nothing is left to finish. It counts as the running expiry pass, so a limit set while it runs arms nothing and the ordinary first pass follows it. */
 async function reconcile(): Promise<void> {
   const s = running;
-  if (!s || s.fenced || usageLedgerLimitApplies(limit)) return;
+  if (!s || s.fenced || s.expiryRunning || usageLedgerLimitApplies(limit)) return;
+  s.expiryRunning = true;
   let again = false;
   try {
     const outcome = await runArchiveExpiry({ home: s.home, permitted: () => false }, testOptions);
     const reason: UsageLedgerStartupReason | undefined = outcome.kind === "deferred" ? outcome.reason : undefined;
     again = reason !== undefined && !RECONCILE_DONE.includes(reason);
-  } catch {
-    again = true;
-  }
-  if (again && running === s && !s.fenced && !usageLedgerLimitApplies(limit)) armSlot(jittered(stepDelay(timing.expiryRetryMs, s.reconcileStep++)), reconcile);
+  } catch { again = true; } finally { s.expiryRunning = false; }
+  if (running !== s || s.fenced) return;
+  if (usageLedgerLimitApplies(limit)) { s.expiryFirstPending = false; armExpiry(timing.expiryFirstMs); } else if (again) armSlot(jittered(stepDelay(timing.expiryRetryMs, s.reconcileStep++)), reconcile);
 }
 
 function clearTimers(): void {
@@ -472,6 +472,7 @@ export function setUsageLedgerSchedulerLimit(maxBytes: number | undefined): void
     s.expiryOwed = false;
     s.expiryFirstPending = false;
     withdrawArchiveExpiry();
+    void reconcile();
     arm();
     return;
   }

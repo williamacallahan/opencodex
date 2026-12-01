@@ -14,6 +14,7 @@ import {
 } from "../../src/usage/ledger-append";
 import { resetUsageLedgerAppendFailuresForTests, usageLedgerAppendFailureStats } from "../../src/usage/ledger-append-accounting";
 import { openLedgerSuccessor } from "../../src/usage/ledger-append-io";
+import { HELD_ROW_LIMIT } from "../../src/usage/ledger-append-journal-file";
 import { replayHeldLedgerAppends } from "../../src/usage/ledger-append-replay";
 import { runLedgerTrim, settleLedgerTrim } from "../../src/usage/ledger-retention";
 import type { RetentionReply, RetentionRequest } from "../../src/usage/ledger-retention-protocol";
@@ -225,9 +226,9 @@ describe("a batch that cannot be removed", () => {
     const { rows } = await failAfterFirstRow(binding, []);
 
     expect(heldLedgerAppends()).toMatchObject({ rows: 3, bytes: rows.reduce((total, text) => total + Buffer.byteLength(text), 0) });
-    for (let index = 0; index < 253; index++) appendFencedLedgerRow(row(`fill${index}`, 5), () => {});
+    for (let index = 0; index < HELD_ROW_LIMIT - 3; index++) appendFencedLedgerRow(row(`fill${index}`, 5), () => {});
     expect(() => appendFencedLedgerRow(row("over", 5), () => {})).toThrow(expect.objectContaining({ code: "ENOBUFS" }));
-    expect(heldLedgerAppends().rows).toBe(256);
+    expect(heldLedgerAppends().rows).toBe(HELD_ROW_LIMIT);
     expect(failures()).toBe(1);
   });
 });
