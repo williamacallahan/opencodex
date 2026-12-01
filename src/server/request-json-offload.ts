@@ -11,7 +11,9 @@ import { DuplicateJsonKeyError, type JsonBodyParseRequest, type JsonBodyParseRes
  * the serving thread receives only the finished tree. Measured on Bun 1.4.4 (Apple arm64, 14 warm
  * runs): the serving thread spends 0.93, 2.61 and 5.57 ms receiving the result of a 2, 6 and 12 MB
  * body, against 7.29, 22.40 and 42.21 ms parsing it inline. The body goes over as an owned copy
- * (about 0.1 ms per 6 MB), which keeps the original for the inline fallback.
+ * (about 0.1 ms per 6 MB), which keeps the original for the inline fallback. Jobs wait in a FIFO on
+ * the serving thread and the copy is made only when a job is posted, so a burst of large bodies is
+ * held once each, never twice, and a request cancelled while queued is never posted.
  *
  * The worker never decides an outcome. When it is unavailable (spawn failure, crash, shutdown,
  * a tree that cannot be cloned) the caller parses inline and the request is unaffected. A worker
@@ -26,24 +28,40 @@ export type JsonParseReply =
   | { id: number; ok: true; result: JsonBodyParseResult }
   | { id: number; ok: false; unavailable?: true; error: { name: string; message: string; key?: string } };
 
-interface Pending { resolve(reply: JsonParseReply): void; reject(reason: unknown): void }
+interface Job {
+  id: number;
+  decoded: Uint8Array;
+  request: JsonBodyParseRequest;
+  signal: AbortSignal | undefined;
+  /** The caller was already answered (abort); the worker's reply, when it comes, is dropped unread. */
+  cancelled: boolean;
+  resolve(reply: JsonParseReply): void;
+  reject(reason: unknown): void;
+}
 
 let worker: Worker | undefined;
 let nextId = 0;
 let retryAt = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
-const pending = new Map<number, Pending>();
-const stats = { offloaded: 0, inline: 0 };
+/** Jobs waiting for their turn. They hold only the caller's own decoded bytes; the copy is made at dispatch. */
+const queue: Job[] = [];
+/** The one job the worker holds. */
+let current: Job | undefined;
+const stats = { offloaded: 0, inline: 0, posted: 0 };
 
-/** Bodies parsed on the worker, eligible bodies that fell back to the serving thread, and jobs in flight. */
-export function offThreadParseStats(): { offloaded: number; inline: number; inFlight: number } {
-  return { ...stats, inFlight: pending.size };
+/**
+ * Counters for tests: bodies parsed on the worker, eligible bodies that fell back to the serving
+ * thread, jobs posted to the worker, the job in flight (0 or 1) and the jobs queued behind it.
+ */
+export function offThreadParseStateForTests(): { offloaded: number; inline: number; posted: number; inFlight: number; queued: number } {
+  return { ...stats, inFlight: current ? 1 : 0, queued: queue.length };
 }
 
 function failAll(reason: unknown): void {
-  const jobs = [...pending.values()];
-  pending.clear();
-  for (const job of jobs) job.reject(reason);
+  const jobs = [...(current ? [current] : []), ...queue];
+  current = undefined;
+  queue.length = 0;
+  for (const job of jobs) if (!job.cancelled) job.reject(reason);
 }
 
 function stopWorker(reason: unknown): void {
@@ -63,9 +81,34 @@ function fault(reason: unknown): void {
 function armIdle(): void {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = undefined;
-  if (pending.size > 0) return;
-  idleTimer = setTimeout(() => { if (pending.size === 0) stopWorker(new Error("idle")); }, IDLE_TERMINATE_MS);
+  if (current || queue.length > 0) return;
+  idleTimer = setTimeout(() => { if (!current && queue.length === 0) stopWorker(new Error("idle")); }, IDLE_TERMINATE_MS);
   idleTimer.unref();
+}
+
+/**
+ * Post the next queued job when the worker is free. Each body is copied only now, so bodies waiting
+ * their turn are held once (by their caller), not twice. A job whose request was cancelled while it
+ * waited is never posted.
+ */
+function pump(): void {
+  const target = worker;
+  if (!target || current) return;
+  for (let job = queue.shift(); job; job = queue.shift()) {
+    if (job.signal?.aborted) { job.cancelled = true; job.reject(job.signal.reason); continue; }
+    // An owned copy: the transfer detaches it, and the caller keeps the original for the fallback.
+    const bytes = new Uint8Array(job.decoded);
+    current = job;
+    try {
+      target.postMessage({ id: job.id, bytes, request: job.request } satisfies JsonParseJob, [bytes.buffer]);
+      stats.posted++;
+      return;
+    } catch (error) {
+      current = undefined;
+      job.reject(error);
+    }
+  }
+  armIdle();
 }
 
 function ensureWorker(): Worker | undefined {
@@ -76,10 +119,11 @@ function ensureWorker(): Worker | undefined {
     // A terminated worker's late events must not touch its replacement.
     created.onmessage = (event: MessageEvent<JsonParseReply>) => {
       if (worker !== created) return;
-      const job = pending.get(event.data.id);
-      pending.delete(event.data.id);
-      job?.resolve(event.data);
-      armIdle();
+      const job = current;
+      if (!job || job.id !== event.data.id) return;
+      current = undefined;
+      if (!job.cancelled) job.resolve(event.data);
+      pump();
     };
     created.onerror = () => { if (worker === created) fault(new Error("request json worker error")); };
     created.addEventListener("messageerror", () => { if (worker === created) fault(new Error("request json worker message error")); });
@@ -90,12 +134,6 @@ function ensureWorker(): Worker | undefined {
     retryAt = performance.now() + FAULT_BACKOFF_MS;
     return undefined;
   }
-}
-
-/** Terminate the worker; jobs in flight fall back to the serving thread. Used at shutdown and by tests. */
-export function stopOffThreadParse(): void {
-  stopWorker(new Error("stopped"));
-  retryAt = 0;
 }
 
 function revive(error: { name: string; message: string; key?: string }): Error {
@@ -115,27 +153,26 @@ export async function parseJsonBodyOffThread(
   request: JsonBodyParseRequest,
   signal?: AbortSignal,
 ): Promise<JsonBodyParseResult | undefined> {
-  const target = ensureWorker();
-  if (!target) { stats.inline++; return undefined; }
+  if (!ensureWorker()) { stats.inline++; return undefined; }
   signal?.throwIfAborted();
-  const id = ++nextId;
-  if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
   let onAbort: (() => void) | undefined;
   try {
     const reply = await new Promise<JsonParseReply>((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      const job: Job = { id: ++nextId, decoded, request, signal, cancelled: false, resolve, reject };
       if (signal) {
-        onAbort = () => { pending.delete(id); reject(signal.reason); armIdle(); };
+        onAbort = () => {
+          job.cancelled = true;
+          const at = queue.indexOf(job);
+          if (at >= 0) queue.splice(at, 1);
+          reject(signal.reason);
+          // A job already on the worker finishes there; its reply is dropped and the next job waits for it.
+          armIdle();
+        };
         signal.addEventListener("abort", onAbort, { once: true });
       }
-      // An owned copy: the transfer detaches it, and the caller keeps the original for the fallback.
-      const bytes = new Uint8Array(decoded);
-      try {
-        target.postMessage({ id, bytes, request } satisfies JsonParseJob, [bytes.buffer]);
-      } catch (error) {
-        pending.delete(id);
-        reject(error);
-      }
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+      queue.push(job);
+      pump();
     });
     if (!reply.ok) {
       if (reply.unavailable) { stats.inline++; return undefined; }

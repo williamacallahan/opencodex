@@ -107,15 +107,17 @@ receives only the finished tree, the UTF-8 text length, the serialized length an
 `TurnStringSizes.adopt` takes under the same caps as `store`. Measured on Bun 1.4.4 (Apple arm64, 14 warm runs), the serving
 thread's cost for a 2, 6 and 12 MB body falls from 7.29, 22.40 and 42.21 ms to 0.93, 2.61 and 5.57 ms; the 6 MB worker round
 trip takes about 29 ms of wall time, so this frees the loop for other requests rather than speeding the request itself. The worker takes an owned copy of the body
-(a memcpy, about 0.1 ms per 6 MB), so the original stays available for the inline fallback. Jobs run one at a time, which keeps one
-decoded text and one tree resident in the worker; the worker stops after 60 s idle. Errors are the inline errors: a `SyntaxError`
+(a memcpy, about 0.1 ms per 6 MB), so the original stays available for the inline fallback. Jobs wait in a FIFO on the serving thread and are posted one at a
+time, the copy made only at dispatch, so concurrent large bodies are held once each (by their requests) and the worker holds
+one decoded text and one tree; the worker stops after 60 s idle. Errors are the inline errors: a `SyntaxError`
 or `DuplicateJsonKeyError` raised in the worker is raised again, with the same message, on the serving thread, and an abort
-while a job waits rejects with the abort reason. The worker never decides an outcome: a spawn failure, crash, shutdown, a tree
+rejects with the abort reason at once: a job still queued is dropped and never posted, while a job already on the worker
+finishes there (the worker cannot be interrupted) and its reply is discarded unread. The worker never decides an outcome: a spawn failure, crash, shutdown, a tree
 that cannot be cloned, or a body under the threshold parses inline instead, and a failed worker is not respawned for 30 s.
 The string-size table is copied as well as the tree, so a body with many large strings holds those strings twice for the turn,
 bounded by the table's 16 Mi-unit cap. `tests/usage/request-json-offload.test.ts` covers parity of value, size table and
 accounting, the compressed and retained-wire hand-offs, error parity, the empty-body fallback, the small-body inline path, a
-worker stopped mid-job, and abort.
+worker stopped mid-job, abort of a job in flight, and abort of a queued job that is never posted.
 
 `tests/usage/request-decompress.test.ts` covers exact accounting across codecs and Unicode/numeric
 normalization, UTF-8 counting without encoded copies, release after malformed or optional empty input,

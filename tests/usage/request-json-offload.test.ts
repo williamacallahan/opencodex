@@ -3,10 +3,22 @@ import { gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
 import { DuplicateJsonKeyError, readBoundedJsonRequestBody } from "../../src/server/request-decompress";
-import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStats, stopOffThreadParse } from "../../src/server/request-json-offload";
+import { resetOptionalShutdownHooksForTests, runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
+import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStateForTests as offThreadParseStats } from "../../src/server/request-json-offload";
 
 const MAX = 64 * 1024 * 1024;
-afterAll(() => stopOffThreadParse());
+afterAll(() => { runOptionalShutdownHooks(); resetOptionalShutdownHooksForTests(); });
+
+/** Stop the worker through the shutdown hook, then let a new one start. */
+function stopWorkerNow(): void {
+  runOptionalShutdownHooks();
+  resetOptionalShutdownHooksForTests();
+}
+
+async function until(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 5000 && !done(); i++) await Bun.sleep(1);
+  expect(done()).toBe(true);
+}
 
 /** A Messages-shaped body of at least `minBytes` with large, escaped, non-ASCII and numeric content. */
 function messagesBody(minBytes: number): Record<string, unknown> {
@@ -104,19 +116,57 @@ describe("large JSON request bodies parse off the serving thread", () => {
     const large = new TextEncoder().encode(JSON.stringify(messagesBody(8 * 1024 * 1024)));
     const before = offThreadParseStats();
     const pending = read(large, true);
-    for (let i = 0; i < 2000 && offThreadParseStats().inFlight === 0; i++) await Bun.sleep(0);
-    expect(offThreadParseStats().inFlight).toBe(1);
-    stopOffThreadParse();
+    await until(() => offThreadParseStats().inFlight === 1);
+    stopWorkerNow();
     const result = await pending;
     expect(result.value).toEqual(JSON.parse(new TextDecoder().decode(large)));
     expect(offThreadParseStats().inline).toBe(before.inline + 1);
     expect(offThreadParseStats().offloaded).toBe(before.offloaded);
   });
 
-  test("a request aborted while its body waits for the worker rejects with the abort reason", async () => {
+  const large = new TextEncoder().encode(JSON.stringify(messagesBody(8 * 1024 * 1024)));
+  const readWithSignal = (body: Uint8Array, signal: AbortSignal) =>
+    readBoundedJsonRequestBody(post(body), MAX, undefined, { offThread: true, signal });
+
+  test("a request aborted while its job is on the worker rejects at once and its reply is discarded", async () => {
+    const before = offThreadParseStats();
     const controller = new AbortController();
-    const pending = readBoundedJsonRequestBody(post(bytes), MAX, undefined, { offThread: true, signal: controller.signal });
-    queueMicrotask(() => controller.abort(new Error("client gone")));
+    const pending = readWithSignal(large, controller.signal);
+    await until(() => offThreadParseStats().inFlight === 1);
+    controller.abort(new Error("client gone"));
     await expect(pending).rejects.toThrow("client gone");
+    // The worker finishes the job it already holds; nothing is resolved from it.
+    await until(() => offThreadParseStats().inFlight === 0);
+    expect(offThreadParseStats().offloaded).toBe(before.offloaded);
+    expect(offThreadParseStats().posted).toBe(before.posted + 1);
+  });
+
+  test("a job queued behind another and aborted before its turn is never posted", async () => {
+    const before = offThreadParseStats();
+    const first = new AbortController();
+    const second = new AbortController();
+    const running = readWithSignal(large, first.signal);
+    await until(() => offThreadParseStats().inFlight === 1);
+    const waiting = readWithSignal(bytes, second.signal);
+    await until(() => offThreadParseStats().queued === 1);
+    expect(offThreadParseStats().posted).toBe(before.posted + 1);
+    second.abort(new Error("queued client gone"));
+    await expect(waiting).rejects.toThrow("queued client gone");
+    expect(offThreadParseStats().queued).toBe(0);
+    expect(((await running) as { messages: unknown[] }).messages.length).toBeGreaterThan(0);
+    expect(offThreadParseStats().posted).toBe(before.posted + 1);
+    expect(offThreadParseStats().offloaded).toBe(before.offloaded + 1);
+  });
+
+  test("concurrent large bodies are posted one at a time and each completes", async () => {
+    const before = offThreadParseStats();
+    const a = readWithSignal(large, new AbortController().signal);
+    await until(() => offThreadParseStats().inFlight === 1);
+    const b = readWithSignal(bytes, new AbortController().signal);
+    await until(() => offThreadParseStats().queued === 1);
+    expect(offThreadParseStats().posted).toBe(before.posted + 1);
+    await Promise.all([a, b]);
+    expect(offThreadParseStats().posted).toBe(before.posted + 2);
+    expect(offThreadParseStats().offloaded).toBe(before.offloaded + 2);
   });
 });
