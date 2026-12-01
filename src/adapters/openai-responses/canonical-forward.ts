@@ -224,6 +224,21 @@ export function hoistCanonicalForwardInstructions(raw: unknown, normalize: (body
 }
 
 /**
+ * The codex-lb relay forwards to the same ChatGPT backend, so a translated request needs the same
+ * move there. codex-lb lifts a leading `developer` message back into `instructions` unless the
+ * input carries an `additional_tools` bundle, so only a request that opens with one is rewritten
+ * (measured through codex-lb on gpt-6.2-sol: 2,642 uncached tokens per warm turn with the text in
+ * `instructions`, 82 behind the opening bundle). codex-lb requires the field, so it stays, empty.
+ */
+export function hoistRelayInstructionsBehindToolBundle(raw: unknown): unknown {
+  if (!isPlainObject(raw) || !Array.isArray(raw.input)) return raw;
+  const first: unknown = raw.input[0];
+  if (!isPlainObject(first) || first.type !== "additional_tools") return raw;
+  const moved = hoistCanonicalForwardInstructions(raw, body => body);
+  return isPlainObject(moved) && moved.instructions === undefined ? { ...moved, instructions: "" } : moved;
+}
+
+/**
  * The public Responses API accepts a plain-string `input`, input system messages, and
  * `truncation`, but the canonical ChatGPT Codex forward endpoint rejects all three (a string input
  * returns 400 "Input must be a list"). Wrap a string input as one user message, fold only fully

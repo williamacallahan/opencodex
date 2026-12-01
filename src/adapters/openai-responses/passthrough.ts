@@ -30,7 +30,7 @@ import { rewriteRoutedNamespaceToolsForUpstream } from "../../responses/namespac
 import { repairLegacyDottedToolCallNames } from "../../responses/legacy-dotted-tool-name-repair";
 import { preparePlaintextV2AgentMessages } from "../../responses/plaintext-v2-agent-messages";
 import { isMetaAiResponsesDestination, rewriteMuseToolNamesForUpstream } from "../../responses/muse-tool-name-alias";
-import { applyCodexLbThreadHeaders, buildResponsesTransport } from "./transport";
+import { applyCodexLbThreadHeaders, buildResponsesTransport, isCodexRelaySend } from "./transport";
 import { poolReserveWireBody } from "../../codex/pool-reserve";
 export { FORWARD_HEADERS } from "./transport";
 import { normalizeResponsesCodeMode } from "../responses-code-mode";
@@ -54,7 +54,7 @@ import { normalizeToolSchemas, promoteClientLoadedTools, stripUnsupportedHostedT
 import { annotateEmptyResponsesToolOutputs, backfillWebSearchQueries, normalizeResponsesToolResultAdjacency, repairOrphanedInputItems, repairOversizedReplayCallIds, repairUnidentifiedToolOutputItems, restoreBridgedWebSearchCalls } from "./tool-output-recovery";
 import { bridgeSearchReplayScope } from "../../responses/bridge-search-replay-cache";
 import { tagHistoricalInputItems } from "../../responses/item-provenance";
-import { applyTierDecisionToResponsesBody, hoistCanonicalForwardInstructions, normalizeCanonicalForwardContinuationEnvelope, normalizeCanonicalForwardPromptEnvelope, stripCanonicalForwardSamplingParams, stripPreviousResponseId, stripStatefulResponsesParams, stripUnsupportedForwardParams } from "./canonical-forward";
+import { applyTierDecisionToResponsesBody, hoistCanonicalForwardInstructions, hoistRelayInstructionsBehindToolBundle, normalizeCanonicalForwardContinuationEnvelope, normalizeCanonicalForwardPromptEnvelope, stripCanonicalForwardSamplingParams, stripPreviousResponseId, stripStatefulResponsesParams, stripUnsupportedForwardParams } from "./canonical-forward";
 import { normalizeImageGenClientTools, preferConfiguredHostedTools } from "./image-gen";
 import { stripMuseSparkUnsupportedWebSearchFields, stripOpenAiOnlyWebSearchFields } from "./web-search";
 import { observeOutbound } from "../../usage/cache-diagnostic";
@@ -306,6 +306,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
           hostedToolSubstitutions,
         );
         outBody = normalizeImageGenClientTools(outBody);
+        if (parsed._translatedInbound && isCodexRelaySend(provider)) outBody = hoistRelayInstructionsBehindToolBundle(outBody);
       }
       if (forward || parsed._previousResponseInputExpanded === true) {
         outBody = repairOversizedReplayCallIds(outBody);
