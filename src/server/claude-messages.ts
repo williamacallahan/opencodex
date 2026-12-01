@@ -245,7 +245,7 @@ function claudeInboundDisabled(config: OcxConfig): Response | null {
 
 async function readAnthropicBody(req: Request, budget: TranslatorBudget, maxBytes: number, sizes?: TurnStringSizes, onRead?: (wireBytes: number) => void): Promise<unknown> {
   try {
-    return await readBoundedJsonRequestBody(req, maxBytes, budget, { sizes, onRead });
+    return await readBoundedJsonRequestBody(req, maxBytes, budget, { sizes, onRead, offThread: true });
   } catch (err) {
     if (isTranslatorBudgetExceededError(err)) throw err;
     throw markProxyError(new AnthropicRequestError(err instanceof Error && messagesOverflowPresentation(err.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : "Invalid JSON body"));
@@ -737,6 +737,7 @@ async function handleClaudeMessagesWithBudget(
       const body = await readBoundedJsonRequestBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
         retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
         rejectDuplicateTopLevelKeys: true,
+        offThread: true,
         sizes,
         onRead: wireBytes => recordRequestBodyRead(logCtx, wireBytes),
       });

@@ -125,6 +125,23 @@ export class TurnStringSizes {
     return visit(root, 0) && chars <= MAX_REUSED_STRING_TOTAL_UNITS ? { chars, cjk } : undefined;
   }
 
+  /** Every recorded measurement, for a worker that measured this turn's strings off the serving thread. */
+  snapshot(): [string, StringMeasure][] {
+    return [...this.measured];
+  }
+
+  /**
+   * Take measurements another table computed from the same strings. Each entry is still held to
+   * this table's window and caps, so an adopted table can never exceed what `store` would allow.
+   */
+  adopt(entries: Iterable<readonly [string, StringMeasure]>): void {
+    for (const [text, measure] of entries) {
+      if (!this.admits(text) || this.measured.has(text)) continue;
+      this.units += text.length;
+      this.measured.set(text, measure);
+    }
+  }
+
   /** End of turn: drop every entry so the strings are no longer reachable through the table. */
   release(): void {
     this.released = true;

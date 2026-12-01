@@ -38,6 +38,7 @@ const WORKER_ENTRIES: Record<string, string> = {
   "restore-worker": join(repoRoot, "src", "storage", "restore-worker.ts"),
   "history-worker": join(repoRoot, "src", "codex", "history-worker.ts"),
   "prompt-cache-observation-worker": join(repoRoot, "src", "server", "prompt-cache-observation-worker.ts"),
+  "request-json-worker": join(repoRoot, "src", "server", "request-json-worker.ts"),
   "cli-update-worker": join(repoRoot, "src", "codex", "cli-update-worker.ts"),
   "request-history-rebuild-worker": join(repoRoot, "src", "routing", "history", "rebuild-worker.ts"),
   "usage-ledger-retention-worker": join(repoRoot, "src", "usage", "ledger-retention-worker.ts"),
