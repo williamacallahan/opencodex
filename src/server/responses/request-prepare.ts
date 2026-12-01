@@ -273,7 +273,7 @@ export async function prepareResponsesRequest(
       updateInboundBodyReservation(req, bodyBytes);
       body = options.preParsedBody;
     } else {
-      body = await readJsonRequestBody(req, translatorBudget, maxInboundBytes, wireBytes => recordRequestBodyRead(logCtx, wireBytes));
+      body = await readJsonRequestBody(req, translatorBudget, maxInboundBytes, options.inboundTransport !== "websocket" ? wireBytes => recordRequestBodyRead(logCtx, wireBytes) : undefined);
     }
   } catch (err) {
     if (options.abortSignal?.aborted || req.signal.aborted) {

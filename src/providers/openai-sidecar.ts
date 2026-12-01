@@ -189,6 +189,7 @@ export async function resolveFirstUsableOpenAiSidecar(
         codexAuthPolicy: policy,
         accountId: exactAccount.accountId,
         modelId: exactAccount.modelId,
+        poolCapacityIntent: "ordinary-only",
         admission: options.admission,
         beginCodexAccountSelection: options.beginCodexAccountSelection,
         signal: options.signal,
