@@ -11,7 +11,7 @@ import { CODEX_RESPONSES_HTTP_URL } from "../../src/server/responses/codex-ws-re
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { warnUpstreamFailures } from "../../src/server/request-log-terminal-status";
 import type { RequestLogContext } from "../../src/server/request-log";
-import { clearAccountQuota, updateAccountQuota } from "../../src/codex/quota";
+import { clearAccountQuota, setAccountQuotaFromParsed, updateAccountQuota } from "../../src/codex/quota";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
 import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../../src/codex/account-runtime-state";
@@ -27,7 +27,8 @@ import type { DataPlaneAdmission } from "../../src/server/auth-cors";
 import { writeFileSync } from "node:fs";
 import { routeConcreteModel } from "../../src/router";
 import { resolveResponsesCodexAuth } from "../../src/server/responses/core-auth";
-import { codexAuthContextRefusal, releaseCodexAuthContextProbeLease, resolveCodexAuthContext } from "../../src/codex/auth-context";
+import { CodexPoolAuthenticationError, codexAuthContextRefusal, releaseCodexAuthContextProbeLease, resolveCodexAuthContext } from "../../src/codex/auth-context";
+import { listOpenAiForwardSidecarCandidates, resolveFirstUsableOpenAiSidecar } from "../../src/providers/openai-sidecar";
 import { codexAccountRefusal } from "../../src/codex/account-usability";
 import { reconcileMainCodexAccountRuntimeState } from "../../src/codex/account-lifecycle";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
@@ -299,6 +300,15 @@ describe("a Luna Reserve turn on a stored copy of the main login", () => {
     expect(codexAccountRefusal(copyConfig, COPY, { poolCapacity: "reserve" })).toBeUndefined();
     const result = await resolve("ordinary-only");
     expect(result).toMatchObject({ ok: true, authCtx: { kind: "main-pool", accountId: "__main__" } });
+    expect(calls).toEqual([]);
+  });
+
+  // The search and vision sidecar sends the ordinary model, so a seat only Reserve makes eligible is not its to use.
+  // Without the ordinary-only intent on that call, the copy's fresh Reserve grant got it selected and accepted.
+  test("an account-qualified sidecar call is refused the copy even with a fresh Reserve grant", async () => {
+    setAccountQuotaFromParsed(COPY, { customWindows: [{ label: "Luna Reserve", percent: 25, resetAt: now + 604_800_000, observedAt: now }] });
+    await expect(resolveFirstUsableOpenAiSidecar(listOpenAiForwardSidecarCandidates(copyConfig), new Headers(), copyConfig,
+      { exactAccount: { accountId: COPY, modelId: "gpt-6-luna" }, admission: local })).rejects.toBeInstanceOf(CodexPoolAuthenticationError);
     expect(calls).toEqual([]);
   });
 
