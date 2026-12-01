@@ -485,14 +485,17 @@ function validCursor(offset: number, sourceBytes: number): boolean {
   return Number.isSafeInteger(offset) && offset >= 0 && offset <= sourceBytes;
 }
 
-/** Only an already trusted handle may lend its predecessor coordinates. Nothing here updates SQLite. */
+/**
+ * Only an already trusted handle may lend its predecessor coordinates. Nothing here updates SQLite, and nothing asks
+ * the integrity monitor to inspect: that would start a periodic scan of a file about to be replaced.
+ */
 function canServePredecessor(handle: Database, publication: LedgerPublication, revision: UsageLogRevision): boolean {
   const cut = publication.adjacentCut;
   if (!cut || !integrity.trusts(handle, dbPath)) return false;
   const sourceBytes = cut.archivedBytes + cut.successorBytes;
   const source = readHistoryLedgerSource(handle, true);
   if (!Number.isSafeInteger(sourceBytes) || !validCursor(source.indexedOffset, sourceBytes)
-    || source.identityKey !== cutPredecessorKey(publication, revision) || integrity.inspect(handle, dbPath).state !== "ready") return false;
+    || source.identityKey !== cutPredecessorKey(publication, revision)) return false;
   carried ??= { publication, archivedBytes: cut.archivedBytes, predecessorKey: source.identityKey,
     successorKey: usageLogIdentityKey(revision), sourceBytes };
   return carried.publication === publication;
