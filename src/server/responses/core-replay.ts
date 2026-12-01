@@ -274,10 +274,13 @@ export function nativeReasoningOwnerForRoute(args: {
       credential = durableReplayCredentialIdentity("codex", JSON.stringify([
         writer.accountId, writer.credentialGeneration, writer.historyIdentity,
       ]), provider.headers, salt);
-    } else if (context?.kind === "main-pool" && context.accountId && context.writerGeneration !== undefined) {
+    } else if (context?.kind === "main-pool" && context.accountId && context.writerGeneration !== undefined
+      && context.chatgptAccountId) {
       // The main login has no persisted incarnation; its tag stays bound to this process's counter.
+      // The slot id is one sentinel for every login, so the ChatGPT account keeps a second login
+      // that reaches the same counter after a restart from verifying the first one's tag.
       credential = durableReplayCredentialIdentity("codex", JSON.stringify([
-        context.accountId, null, context.writerGeneration,
+        context.accountId, null, context.writerGeneration, context.chatgptAccountId,
       ]), provider.headers, salt);
     }
   } else if (provider.authMode !== "local") {

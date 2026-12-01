@@ -103,13 +103,15 @@ describe("native reasoning retention with upstream replay ownership", () => {
 
   test("an uncaptured pool credential cannot mint a Claude tag; the main login keeps its process-bound tag", () => {
     const seat = account();
-    const main = (writerGeneration: number): CodexAuthContext => ({ kind: "main-pool", accountId: MAIN_CODEX_ACCOUNT_ID,
-      writerGeneration, accessToken: seat.accessToken, chatgptAccountId: seat.chatgptAccountId });
+    const main = (writerGeneration: number, chatgptAccountId = seat.chatgptAccountId): CodexAuthContext => ({ kind: "main-pool",
+      accountId: MAIN_CODEX_ACCOUNT_ID, writerGeneration, accessToken: seat.accessToken, chatgptAccountId });
     const tag = (context: CodexAuthContext) => nativeReasoningTag(nativeReasoningOwnerForRoute({ provider, codexAuthContext: context }), BLOB);
     expect(tag({ ...seat, poolQuotaWriter: undefined })).toBeUndefined();
     expect(tag(main(1))).toBeDefined();
     expect(tag(main(1))).toBe(tag(main(1)));
     expect(tag(main(2))).not.toBe(tag(main(1)));
+    // Another login that reaches the same counter after a restart must not verify this one's tag.
+    expect(tag(main(1, "another-chatgpt-account"))).not.toBe(tag(main(1)));
   });
 
   test("a forged Claude tag cannot gain authority from retention", () => {
