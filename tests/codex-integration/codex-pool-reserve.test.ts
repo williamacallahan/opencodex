@@ -10,7 +10,7 @@ import { poolAccountDto } from "../../src/codex/auth-api/account-list";
 import { handleCodexAuthAPI } from "../../src/codex/auth-api/routes";
 import { applyAccountQuotaFromUpstreamHeaders, clearAccountQuota, getAccountQuota, setAccountQuotaFromParsed, updateAccountQuota } from "../../src/codex/quota";
 import { resetQuotaQueryBackoffForTests } from "../../src/codex/quota-query-backoff";
-import { POOL_RESERVE_FRESHNESS_MS, poolLunaReserveSelection } from "../../src/codex/pool-reserve";
+import { POOL_RESERVE_FRESHNESS_MS, poolLunaReserveSelection, createPoolReserveWalk } from "../../src/codex/pool-reserve";
 import { clearAccountNeedsReauth } from "../../src/codex/account-runtime-state";
 import { clearCodexAccountCooldown, clearCodexUpstreamHealth, clearThreadAccountMap, getCodexQuotaHealthSnapshot, recordCodexUpstreamOutcome } from "../../src/codex/routing";
 import { bindThreadAffinity, deleteThreadAffinity, getThreadAffinity } from "../../src/codex/routing/thread-affinity";
@@ -41,7 +41,9 @@ import { handleResponsesCompact } from "../../src/server/responses/compact";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { canTryUnknownCodexReserve, markCodexQuotaProbeLeaseDispatched, releaseCodexQuotaScopeProbeLease, tryAcquireCodexQuotaScopeProbeLease } from "../../src/codex/routing/probe-lease";
 import { flushCodexHealthCooldowns, reloadCodexHealthCooldownsForTests, scopedHealthFor, setScopedHealth } from "../../src/codex/routing/health-store";
-import { CODEX_QUOTA_PROBE_INTERVAL_MS } from "../../src/codex/routing/cooldown-math";
+import { CODEX_QUOTA_PROBE_INTERVAL_MS, codexReserveRefusalHoldMs } from "../../src/codex/routing/cooldown-math";
+
+import { isCodexHealthRowAlive } from "../../src/codex/routing/health-cooldown-store";
 
 const A = "pool-reserve-a";
 const B = "pool-reserve-b";
@@ -286,7 +288,7 @@ describe("automatic Luna Reserve selection and shared HTTP/WebSocket wire model"
     recordCodexUpstreamOutcome(cfg, B, 429, { ...codexFailureWindowOutcomeMeta(first.ctx), modelId: "gpt-6-luna", now,
       probeQuotaScope: "reserve", probeLeaseId: first.ctx.probeLeaseId, resetAt: Math.floor(now / 1000) + 604_800 });
     expect((await build(cfg)).ctx.accountId).toBe(A);
-    now += 5 * 60_000 + 1;
+    now += codexReserveRefusalHoldMs(B, scopedHealthFor(B, "reserve")) + 1;
     const again = await build(cfg);
     expect(again.ctx.accountId).toBe(B);
     expect(JSON.parse(again.request.body).model).toBe("gpt-reserve");
@@ -518,7 +520,8 @@ describe("automatic Luna Reserve selection and shared HTTP/WebSocket wire model"
       else await response.text();
       expect(models).toEqual(["gpt-reserve"]);
       expect(getThreadAffinity(codexPoolAffinityKey(trialHeaders)!, "reserve")).toBeUndefined();
-      const interval = ending === "quota" ? 900_000 : 300_000;
+      // The quota refusal carries Retry-After: 900, which wins over the six-hour refusal hold.
+      const interval = ending === "quota" ? 900_000 : CODEX_QUOTA_PROBE_INTERVAL_MS;
       now += interval - 1;
       expect((await send()).status).toBe(200);
       now += 1;
@@ -1067,8 +1070,59 @@ describe("request-local native Luna capacity intent", () => {
   });
 });
 
-// A seat whose included usage is spent keeps refusing Reserve until its plan window resets, so each
-// refused probe episode doubles the wait toward six hours instead of re-asking every five minutes.
+test("a refusal holds a previously verified seat until its jittered interval expires", () => {
+  ordinary(A, 40);
+  reserve(B);
+  const cfg = config();
+  recordCodexUpstreamOutcome(cfg, B, 429, { modelId: "gpt-reserve", poolReserve: true, now });
+  const wait = codexReserveRefusalHoldMs(B, scopedHealthFor(B, "reserve"));
+  for (const elapsed of [5 * 60_000, 5 * 60 * 60_000 + 59 * 60_000]) {
+    expect(createPoolReserveWalk(cfg, now + elapsed).remaining.has(B)).toBe(false);
+    expect(poolLunaReserveSelection(cfg, "gpt-6-luna", undefined, {}, undefined, undefined, now + elapsed).reserve).toBe(false);
+  }
+  now += wait + 1;
+  ordinary(B);
+  reserve(B);
+  expect(createPoolReserveWalk(cfg, now).remaining.has(B)).toBe(true);
+});
+
+test("a served seat remains verified five hours later but a later refusal holds it", () => {
+  ordinary(A, 40);
+  const cfg = config();
+  recordCodexUpstreamOutcome(cfg, B, 200, { modelId: "gpt-reserve", poolReserve: true, reserveServed: true, now });
+  now += 5 * 60 * 60_000;
+  expect(poolLunaReserveSelection(cfg, "gpt-6-luna", undefined, {}, undefined, undefined, now).reserve).toBe(true);
+  recordCodexUpstreamOutcome(cfg, B, 429, { modelId: "gpt-reserve", poolReserve: true, now });
+  now += 5 * 60_000;
+  expect(createPoolReserveWalk(cfg, now).remaining.has(B)).toBe(false);
+});
+
+test("a queued verified Reserve send is refused after a sibling refusal", async () => {
+  ordinary(A, 40);
+  reserve(B);
+  const cfg = config();
+  const queued = await build(cfg);
+  expect(queued.ctx.accountId).toBe(B);
+  recordCodexUpstreamOutcome(cfg, B, 429, { modelId: "gpt-reserve", poolReserve: true, now });
+  now += 2 * 60_000;
+  expect(() => createCodexAuthDispatchGuard(queued.ctx, cfg, "gpt-6-luna")?.(queued.headers)).toThrow(CodexAccountCooldownError);
+});
+
+test("an inconclusive trial is eligible again after five minutes", () => {
+  const lease = tryAcquireCodexQuotaScopeProbeLease(B, "reserve", now, true);
+  if (!lease) throw new Error("expected a Reserve trial");
+  markCodexQuotaProbeLeaseDispatched(B, "reserve", lease);
+  releaseCodexQuotaScopeProbeLease(B, "reserve", lease, now);
+  expect(canTryUnknownCodexReserve(B, now + CODEX_QUOTA_PROBE_INTERVAL_MS - 1)).toBe(false);
+  expect(canTryUnknownCodexReserve(B, now + CODEX_QUOTA_PROBE_INTERVAL_MS)).toBe(true);
+});
+
+test("Reserve success and refusal-only rows survive five hours", () => {
+  expect(isCodexHealthRowAlive({ consecutiveFailures: 0, reserveSuccess: { at: now, credentialGeneration: 1 } }, now + 5 * 60 * 60_000, "reserve")).toBe(true);
+  expect(isCodexHealthRowAlive({ consecutiveFailures: 1, lastFailureAt: now }, now + 5 * 60 * 60_000, "reserve")).toBe(true);
+});
+
+// A refused seat waits six hours with jitter unless its ordinary quota cycles.
 describe("sustained Reserve refusal backoff", () => {
   const MIN = 60_000;
   const refuse = (cfg: OcxConfig, id: string) => {
@@ -1087,9 +1141,9 @@ describe("sustained Reserve refusal backoff", () => {
     return hi;
   };
 
-  test("consecutive refused probe episodes back off to six hours and desynchronize seats", () => {
+  test("every refused probe episode waits six hours and desynchronizes seats", () => {
     const cfg = config();
-    const expected = [5, 15, 30, 60, 120, 360, 360].map(minutes => minutes * MIN);
+    const expected = [360, 360, 360, 360, 360, 360, 360].map(minutes => minutes * MIN);
     const dues: Record<string, number[]> = { [A]: [], [B]: [] };
     for (const base of expected) {
       for (const id of [A, B]) refuse(cfg, id);
@@ -1101,9 +1155,7 @@ describe("sustained Reserve refusal backoff", () => {
       }
       now += Math.max(dues[A]!.at(-1)!, dues[B]!.at(-1)!);
     }
-    expect(dues[A]![0]).toBe(5 * MIN);
-    expect(dues[B]![0]).toBe(5 * MIN);
-    expect(dues[A]!.slice(1).some((due, index) => due !== dues[B]![index + 1])).toBe(true);
+    expect(dues[A]!.some((due, index) => due !== dues[B]![index])).toBe(true);
   });
 
   test("concurrent refusals inside one episode do not advance the backoff", () => {
@@ -1113,27 +1165,26 @@ describe("sustained Reserve refusal backoff", () => {
       now += 1_000;
     }
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(1);
-    // The last sibling stamped the probe clock one second before `now`; the wait is still the five-minute episode-1 wait.
-    expect(dueAfterMs(B)).toBe(5 * MIN - 1_000);
+    expect(dueAfterMs(B)).toBe(codexReserveRefusalHoldMs(B, scopedHealthFor(B, "reserve")) - 1_000);
   });
 
   test("a multi-hour Reserve hold is restored after a restart", () => {
     const cfg = config();
-    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += 2 * 60 * MIN; }
+    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += dueAfterMs(B) + 1; }
     refuse(cfg, B);
     now += 40 * MIN;
     expect(flushCodexHealthCooldowns()).toBe(true);
     reloadCodexHealthCooldownsForTests();
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(4);
     expect(canTryUnknownCodexReserve(B, now)).toBe(false);
-    now += 30 * MIN;
+    now += dueAfterMs(B) + 1;
     expect(canTryUnknownCodexReserve(B, now)).toBe(true);
   });
 
-  test("a served Reserve turn returns the seat to the five-minute probe interval", async () => {
+  test("a served Reserve turn resets the refusal streak", async () => {
     ordinary(A, 40);
     const cfg = config();
-    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += 60 * MIN; }
+    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += dueAfterMs(B) + 1; }
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(3);
     const probe = await build(cfg);
     if (probe.ctx.kind !== "pool" || !probe.ctx.probeLeaseId) throw new Error("expected a discovery lease");
@@ -1142,15 +1193,15 @@ describe("sustained Reserve refusal backoff", () => {
       probeQuotaScope: "reserve", probeLeaseId: probe.ctx.probeLeaseId });
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(0);
     recordCodexUpstreamOutcome(cfg, B, 429, { modelId: "gpt-reserve", poolReserve: true, now });
-    expect(canTryUnknownCodexReserve(B, now + 5 * MIN + 1)).toBe(true);
+    expect(canTryUnknownCodexReserve(B, now + codexReserveRefusalHoldMs(B, scopedHealthFor(B, "reserve")) + 1)).toBe(true);
   });
 
   test("a new ordinary quota cycle ends the old Reserve backoff", async () => {
     ordinary(A, 40);
     const cfg = config();
-    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += 20 * MIN; }
-    expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(3);
-    now += MIN;
+    refuse(cfg, B);
+    now += 2 * MIN;
+    expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(1);
     updateAccountQuota(B, 14, now + 7 * 86_400_000);
     expect((await build(cfg)).ctx.accountId).toBe(A);
     expect(scopedHealthFor(B, "reserve")).toBeUndefined();
@@ -1163,7 +1214,7 @@ describe("sustained Reserve refusal backoff", () => {
 
   test("an operator clear ends a multi-hour Reserve wait after its cooldown lapsed", () => {
     const cfg = config();
-    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += 2 * 60 * MIN; }
+    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += dueAfterMs(B) + 1; }
     refuse(cfg, B);
     now += 40 * MIN;
     expect(canTryUnknownCodexReserve(B, now)).toBe(false);
@@ -1175,7 +1226,7 @@ describe("sustained Reserve refusal backoff", () => {
   test("a replaced credential ends the old Reserve backoff", async () => {
     ordinary(A, 40);
     const cfg = config();
-    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += 20 * MIN; }
+    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += dueAfterMs(B) + 1; }
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(3);
     now += MIN;
     saveCodexAccountCredential(B, { accessToken: "fixture-access-replaced", refreshToken: "fixture-refresh-replaced",
@@ -1188,7 +1239,7 @@ describe("sustained Reserve refusal backoff", () => {
   test("an incomplete Reserve terminal restarts the backoff instead of repeating it", async () => {
     ordinary(A, 40);
     const cfg = config();
-    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += 60 * MIN; }
+    for (let i = 0; i < 3; i++) { refuse(cfg, B); now += dueAfterMs(B) + 1; }
     const probe = await build(cfg);
     if (probe.ctx.kind !== "pool" || !probe.ctx.probeLeaseId) throw new Error("expected a discovery lease");
     expect(probe.ctx.accountId).toBe(B);
@@ -1196,7 +1247,7 @@ describe("sustained Reserve refusal backoff", () => {
       probeQuotaScope: "reserve", probeLeaseId: probe.ctx.probeLeaseId });
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(0);
     expect(scopedHealthFor(B, "reserve")?.reserveSuccess).toBeUndefined();
-    now += 5 * MIN;
+    now += CODEX_QUOTA_PROBE_INTERVAL_MS;
     refuse(cfg, B);
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(1);
   });

@@ -11,7 +11,7 @@ import { peekConversationStateIssuer, peekConversationStateStoredIssuerAccount, 
 import { isCodexAccountGenerationLive } from "./account-store";
 import { hasUnrecoveredCodexQuotaRefusal, scopedHealthFor, type CodexQuotaScope } from "./routing/health-store";
 import { canTryUnknownCodexReserve, releaseStaleReserveBackoff } from "./routing/probe-lease";
-import { codexReserveProbeIntervalMs } from "./routing/cooldown-math";
+import { CODEX_QUOTA_PROBE_INTERVAL_MS, CODEX_RESERVE_EVIDENCE_TTL_MS, isReserveRefusalHeld } from "./routing/cooldown-math";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers-destination";
 
 const LABEL = "Luna Reserve";
@@ -22,9 +22,8 @@ export const modelHasPoolReserve = (modelId: unknown): boolean => modelId === "g
 export type PoolCapacityIntent = "reserve-only" | "ordinary-only" | "included-only" | "owner-only";
 export const permitsPoolWireModel = (intent: PoolCapacityIntent | undefined, wireModel: string | undefined): boolean =>
   intent !== "reserve-only" || wireModel === NATIVE_RESERVE_MODEL;
-// Longer than the 5-minute recovery probe cadence (CODEX_QUOTA_PROBE_INTERVAL_MS), so a grant
-// does not lapse between two scheduled re-reads; a revoked grant still fails closed upstream.
-export const POOL_RESERVE_FRESHNESS_MS = 15 * 60_000;
+// Keep reported grants and served evidence for the same six-hour window as refusals.
+export const POOL_RESERVE_FRESHNESS_MS = CODEX_RESERVE_EVIDENCE_TTL_MS;
 
 /** Only a capability-aware WHAM read grants or retracts this independently timed window. */
 function poolReserveWindows(
@@ -52,7 +51,7 @@ export function withPoolReserveQuota(
   return { ...quota, customWindows };
 }
 
-/** Any stored Luna Reserve window, fresh or stale: its freshness lapses after 15 minutes, so the seat is read on the ordinary cadence. */
+/** A stored window remains distinct from a seat whose Reserve grant was never reported. */
 export function holdsPoolReserveWindow(accountId: string): boolean {
   return getAccountQuota(accountId)?.customWindows?.some(window => window.label === LABEL) === true;
 }
@@ -89,17 +88,16 @@ export function poolReserveHoldResetAt(accountId: string, now = Date.now()): num
   return now + 60_000;
 }
 
-// Stale evidence is deliberately not re-read on the request path. The hub's `quota-refresh` service
-// refreshes non-exhausted seats and seats holding a Reserve window on the 5-minute cadence, well inside
-// POOL_RESERVE_FRESHNESS_MS; an exhausted seat without a Reserve window is read every 15 minutes, so a
-// reported window on it is seen within that hold. A seat whose probe keeps failing is not helped by a
-// request waiting on it. A seat holding only a stale window is skipped for that request, which falls
-// back to the unchanged selection; a wait here was rejected twice in review for delaying or
-// desynchronizing bursts.
+// Request placement never waits for a fresh quota read: exhausted seats holding a Reserve window
+// are refreshed every five minutes, and other exhausted seats every fifteen. A stale window is skipped.
+
+export const poolReserveRefusalHeld = (accountId: string, now: number): boolean =>
+  isReserveRefusalHeld(accountId, scopedHealthFor(accountId, "reserve"), now);
 
 function reserveSeatEvidence(account: NonNullable<OcxConfig["codexAccounts"]>[number], now: number, pinned: boolean) {
   const { id } = account;
   releaseStaleReserveBackoff(id, account.plan, now);
+  if (poolReserveRefusalHeld(id, now)) return;
   if (codexUsageLimitResetAt(getAccountQuota(id), account.plan, now) === undefined
     || scopedHealthFor(id, "reserve")?.probeLeaseId !== undefined) return;
   if (pinned ? hasFreshPoolReserve(id, now) : hasVerifiedPoolReserve(id, now)) return "verified";
@@ -117,7 +115,8 @@ export function createPoolReserveWalk(config: OcxConfig, now = Date.now()): Pool
     const health = scopedHealthFor(account.id, "reserve");
     const unreported = !holdsPoolReserveWindow(account.id);
     const held = health && ((health.cooldownUntil ?? 0) > now || (health.quotaAvoidUntil ?? 0) > now
-      || (unreported && health.lastProbeAt !== undefined && now - health.lastProbeAt < codexReserveProbeIntervalMs(account.id, health)));
+      || poolReserveRefusalHeld(account.id, now)
+      || (unreported && health.lastProbeAt !== undefined && now - health.lastProbeAt < CODEX_QUOTA_PROBE_INTERVAL_MS));
     if (held && (unreported || hasFreshPoolReserve(account.id, now))) {
       hasHeldSeat = isCodexAccountSelectable(config, account.id, now, undefined, { poolCapacity: "reserve", modelEligibleAccountIds: new Set([account.id]) });
     }
@@ -199,7 +198,7 @@ export function poolLunaReserveSelection(
 export function liveReserveMoveSeat(config: OcxConfig, remaining: ReadonlySet<string>, id: string, now = Date.now()): boolean {
   if (!remaining.has(id)) return false;
   const seat = config.codexAccounts?.find(account => account.id === id);
-  return seat !== undefined && codexUsageLimitResetAt(getAccountQuota(id), seat.plan, now) !== undefined
+  return seat !== undefined && !poolReserveRefusalHeld(id, now) && codexUsageLimitResetAt(getAccountQuota(id), seat.plan, now) !== undefined
     && isCodexAccountSelectable(config, id, now, "reserve", { poolCapacity: "reserve", modelEligibleAccountIds: remaining });
 }
 

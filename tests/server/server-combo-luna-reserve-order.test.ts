@@ -17,7 +17,8 @@ import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota, setAccountQuotaFromParsed, updateAccountQuota } from "../../src/codex/quota";
 import { clearCodexUpstreamHealth, clearThreadAccountMap, recordCodexUpstreamOutcome } from "../../src/codex/routing";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
-import { flushCodexHealthCooldowns, reloadCodexHealthCooldownsForTests } from "../../src/codex/routing/health-store";
+import { flushCodexHealthCooldowns, reloadCodexHealthCooldownsForTests, scopedHealthFor } from "../../src/codex/routing/health-store";
+import { codexReserveRefusalHoldMs } from "../../src/codex/routing/cooldown-math";
 import { clearAccountNeedsReauth } from "../../src/codex/account-runtime-state";
 import { resetQuotaQueryBackoffForTests } from "../../src/codex/quota-query-backoff";
 import { comboExecutionBudgetPolicy } from "../../src/server/responses/core-combo";
@@ -1653,7 +1654,16 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
     now += 4 * 60_000;
     calls.length = 0;
     expect((await post(cfg, { store: false })).text).toContain("response.completed");
-    expect(calls).toEqual([retryAfter ? "relay:gpt-6-luna" : "native:gpt-reserve"]);
+    // A plain refusal holds the seat for six hours; an explicit Retry-After of 900 s still holds here.
+    expect(calls).toEqual(["relay:gpt-6-luna"]);
+    now += 16 * 60_000;
+    calls.length = 0;
+    expect((await post(cfg, { store: false })).text).toContain("response.completed");
+    expect(calls).toEqual([retryAfter ? "native:gpt-reserve" : "relay:gpt-6-luna"]);
+    now += codexReserveRefusalHoldMs(B, scopedHealthFor(B, "reserve"));
+    calls.length = 0;
+    expect((await post(cfg, { store: false })).text).toContain("response.completed");
+    expect(calls).toEqual(["native:gpt-reserve"]);
   });
 
   test.each([false, true])("a persisted legacy default hold expires after the probe interval (manually selected: %s)", async manuallySelected => {
@@ -1678,7 +1688,8 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
       });
       expect(response.status).toBe(200);
       expect(await response.text()).toContain("response.completed");
-      expect(calls).toEqual(["native:gpt-reserve"]);
+      // The legacy 30-minute cooldown is gone either way; a recorded refusal still holds for six hours.
+      expect(calls).toEqual([manuallySelected ? "native:gpt-reserve" : "relay:gpt-6-luna"]);
     } finally { await server.stop(true); }
   });
 

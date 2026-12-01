@@ -5,7 +5,7 @@ import { isSelectableCodexPoolAccount } from "../account-id";
 import { isAccountNeedsReauth } from "../account-runtime-state";
 import { MAIN_CODEX_ACCOUNT_ID } from "../main-account";
 import type { OcxConfig } from "../../types";
-import { CODEX_QUOTA_PROBE_INTERVAL_MS, codexReserveProbeIntervalMs, type CodexUpstreamOutcomeMeta } from "./cooldown-math";
+import { CODEX_QUOTA_PROBE_INTERVAL_MS, isReserveRefusalHeld, type CodexUpstreamOutcomeMeta } from "./cooldown-math";
 import { CODEX_EXHAUSTED_USAGE_PERCENT, getAccountQuota, isCompleteCodexQuotaRecoverySnapshot } from "../quota";
 import { resetAtToMs } from "../quota-types";
 import {
@@ -315,7 +315,8 @@ export function canTryUnknownCodexReserve(accountId: string, now: number): boole
   const health = scopedHealthFor(accountId, "reserve");
   return !health?.probeLeaseId && (health?.cooldownUntil ?? 0) <= now
     && (health?.quotaAvoidUntil ?? 0) <= now
-    && (health?.lastProbeAt === undefined || now - health.lastProbeAt >= codexReserveProbeIntervalMs(accountId, health));
+    && (health?.lastProbeAt === undefined || now - health.lastProbeAt >= CODEX_QUOTA_PROBE_INTERVAL_MS)
+    && !isReserveRefusalHeld(accountId, health, now);
 }
 
 const WEEK_MS = 7 * 86_400_000;
@@ -327,14 +328,14 @@ function windowStartedAfter(percent: number | undefined, resetAt: number | undef
 }
 
 /**
- * A seat's multi-episode Reserve backoff describes the plan window that was spent when it was
+ * A seat's Reserve backoff describes the plan window that was spent when it was
  * earned. Once the ordinary quota is observed unspent after the last refusal, the spent window
  * is a newer one, or the credential was replaced, the seat's next depletion asks Reserve at once.
  */
 export function releaseStaleReserveBackoff(accountId: string, plan: unknown, now: number): void {
   const health = scopedHealthFor(accountId, "reserve");
   const refusedAt = health?.lastFailureAt;
-  if (!health || health.consecutiveFailures < 2 || refusedAt === undefined || health.probeLeaseId !== undefined
+  if (!health || health.consecutiveFailures < 1 || refusedAt === undefined || health.probeLeaseId !== undefined
     || (health.cooldownUntil ?? 0) > now || (health.quotaAvoidUntil ?? 0) > now) return;
   const quota = getAccountQuota(accountId);
   const replaced = (readCodexAccountRecord(accountId)?.replacedAt ?? 0) > refusedAt;

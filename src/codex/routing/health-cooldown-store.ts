@@ -12,7 +12,7 @@ import { atomicWriteFile } from "../../config/atomic-write";
 import { withConfigMutationLockSync } from "../../config/mutation-lock";
 import { getConfigDir } from "../../config/paths";
 import { registerOptionalShutdownHook } from "../../lib/optional-shutdown-hooks";
-import { CODEX_DEFAULT_QUOTA_COOLDOWN_MS, codexReserveProbeHorizonMs } from "./cooldown-math";
+import { CODEX_DEFAULT_QUOTA_COOLDOWN_MS, CODEX_QUOTA_PROBE_INTERVAL_MS, CODEX_RESERVE_EVIDENCE_TTL_MS, codexReserveProbeHorizonMs } from "./cooldown-math";
 import type { CodexQuotaScope, CodexUpstreamHealth } from "./health-store";
 
 const FILE = "codex-health-cooldowns.json";
@@ -120,7 +120,11 @@ export function codexHealthRowHorizon(row: CodexUpstreamHealth, scope?: CodexQuo
     finiteNumber(row.quotaAvoidUntil) ?? 0,
     finiteNumber(row.softAvoidUntil) ?? 0,
     scope === "reserve" && row.lastProbeAt !== undefined
-      ? row.lastProbeAt + codexReserveProbeHorizonMs(row) : 0,
+      ? row.lastProbeAt + CODEX_QUOTA_PROBE_INTERVAL_MS : 0,
+    scope === "reserve" && row.lastFailureAt !== undefined
+      ? row.lastFailureAt + codexReserveProbeHorizonMs(row) : 0,
+    scope === "reserve" && row.reserveSuccess !== undefined
+      ? row.reserveSuccess.at + CODEX_RESERVE_EVIDENCE_TTL_MS : 0,
   );
 }
 
