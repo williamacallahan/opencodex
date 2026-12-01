@@ -1064,23 +1064,15 @@ describe("Antigravity authentication refusal selection", () => {
     expect(genericSessionAccount(cfg, "google-antigravity", "sess-b")).toBe(b!);
   });
 
-  test("rotateGenericOAuthAccountOn429 records a pool seat release only for non-zero google-antigravity cooldowns", async () => {
+  test("a translated Antigravity family cooldown does not release the whole seat", async () => {
     clearPoolSeatReleases();
     try {
-      const [a] = await seedProvider("google-antigravity", 2);
-      const [xaiA] = await seedProvider("xai", 2);
+      const [refused, sibling] = await seedProvider("google-antigravity", 2);
       const now = Date.now();
       const agyCfg = { providers: { "google-antigravity": { authMode: "oauth" } } } as unknown as OcxConfig;
-      const xaiCfg = { providers: { xai: { authMode: "oauth" } } } as unknown as OcxConfig;
 
-      expect(rotateGenericOAuthAccountOn429(agyCfg, "google-antigravity", a!, "0", now, "gemini-3.8-flash")).not.toBeNull();
-      expect(poolSeatReleaseAt(oauthAccountLogLabel(a!, "google-antigravity"), now)).toBeUndefined();
-
-      expect(rotateGenericOAuthAccountOn429(agyCfg, "google-antigravity", a!, "120", now, "gemini-3.8-flash")).not.toBeNull();
-      expect(poolSeatReleaseAt(oauthAccountLogLabel(a!, "google-antigravity"), now)).toBe(now);
-
-      expect(rotateGenericOAuthAccountOn429(xaiCfg, "xai", xaiA!, "120", now)).not.toBeNull();
-      expect(poolSeatReleaseAt(oauthAccountLogLabel(xaiA!, "xai"), now)).toBeUndefined();
+      expect(rotateGenericOAuthAccountOn429(agyCfg, "google-antigravity", refused!, "120", now, "claude-sonnet-4-6")).toBe(sibling!);
+      expect(poolSeatReleaseAt(oauthAccountLogLabel(refused!, "google-antigravity"), now)).toBeUndefined();
     } finally {
       clearPoolSeatReleases();
     }

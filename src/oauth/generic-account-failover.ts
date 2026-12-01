@@ -47,8 +47,6 @@ import { antigravityAccountSupportsModel } from "../providers/antigravity-accoun
 import { ACCOUNT_QUOTA_TTL_MS } from "../providers/quota-wire";
 import { sweepExpiredOnWrite } from "../lib/state-store-sweeper";
 import { subscribeOAuthAccountPauseChanges } from "../lib/account-selection-events";
-import { recordPoolSeatRelease } from "../lib/pool-seat-release";
-import { oauthAccountLogLabel } from "../codex/account-label";
 import type { OcxConfig, OcxProviderConfig } from "../types";
 
 /** Cap same-request rotations so a short Retry-After cannot spin. Mirrors the Anthropic bound. */
@@ -656,15 +654,10 @@ export function rotateGenericOAuthAccountOnRefusal(
   const family = classifyModelFamilyForQuota(providerName, requestedModelId);
   // Suspension is recorded by the caller with the sent generation before the quorum check.
   // Rewriting it here would lose its login-identity fence.
-  if (kind !== "suspended") {
-    health.set(healthKey(providerName, failedAccountId, providerName === "kiro" ? undefined : family), {
-      cooldownUntil: now + cooldownMs,
-      cooldownSource: parsed ? "retry-after" : "default",
-    });
-    if (providerName === "google-antigravity" && kind === "rate" && retryAfterHeader !== "0" && cooldownMs > 0) {
-      recordPoolSeatRelease(oauthAccountLogLabel(failedAccountId, providerName), now);
-    }
-  }
+  if (kind !== "suspended") health.set(healthKey(providerName, failedAccountId, providerName === "kiro" ? undefined : family), {
+    cooldownUntil: now + cooldownMs,
+    cooldownSource: parsed ? "retry-after" : "default",
+  });
   sweepExpiredOnWrite(now);
 
   const eligible = eligibleFailoverAccounts(providerName, now, family).filter(id => id !== failedAccountId);

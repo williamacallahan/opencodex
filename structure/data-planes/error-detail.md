@@ -251,6 +251,9 @@ rows to client or catalog model identities and validated provider ids, omitting 
 is interpolated into those local messages. No serialized flag, code or header mints identity.
 The shared builders live in `src/combos/resolve.ts`, `src/server/admission-model-scope.ts`,
 `src/server/responses/input-admission.ts` and `src/oauth/generic-account-failover.ts`.
+The generic rotator applies Antigravity cooldowns to the affected model family; a family cooldown does not
+record an account-wide cache seat release. The [native Antigravity lane](../transports/agy-passthrough.md)
+records its own account-wide holds.
 `src/lib/upstream-retry.ts` owns the retry constructors. For a transient 5xx, `fetchWithTransientRetry`
 inspects one bounded body before another send. A context overflow in the first 16,384 bytes or a policy
 refusal in a complete error document of up to 65,536 bytes stops the retry. Direct Responses delivery

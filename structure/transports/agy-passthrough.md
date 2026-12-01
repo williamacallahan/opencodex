@@ -125,8 +125,10 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   otherwise it keeps its pinned account. A session leaves its account early only if that account cools
   (HTTP 429 or spent hold), is paused or marked for reauth, or no longer owns `request.project` (with
   `writeTrajectoryAcls` staying on the pinned/usable account even while cooling). Calling
-  `coolAgyAccount` on a non-zero hold records `recordPoolSeatRelease(oauthAccountLogLabel(...))` so
-  `prompt_cache.outcome` labels cooldown/spent-induced moves as `account_move_cause=pool_usage_limit`.
+  `coolAgyAccount` on a native account-wide, non-immediate hold records the seat release so
+  `prompt_cache.outcome` can attribute the move to `pool_usage_limit`. An immediate `Retry-After`,
+  including another spelling of zero, does not record a release; translated family cooldowns do not
+  update the account-wide record.
 - **One-shot active-account steering (`PUT /api/oauth/accounts/active`).** Setting the active
   `google-antigravity` account commits `commitOAuthAccountSelection` and records a one-shot
   `noteAgyManualSelection` consumed (`takeAgyManualSelection`) by the next unbound conversation or truly

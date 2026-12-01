@@ -665,21 +665,21 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
   // agy just read this account spent: hold it now, so its caller moves at the next turn instead of meeting a 429.
   // A reading that proves a held account has capacity again is the one thing that releases it early.
   const hold = agySpentHoldSeconds(accountId);
-  if (hold !== undefined) coolAgyAccount(config, accountId, String(extendAgyHold(accountId, hold)));
+  if (hold !== undefined) coolAgyAccount(config, accountId, extendAgyHold(accountId, hold));
   else if (heldBefore && agyReadingShowsCapacity(accountId, spentBefore)) {
     releaseAgyHold(accountId);
-    coolAgyAccount(config, accountId, "0");
+    coolAgyAccount(config, accountId, 0);
   }
 }
 
 /** Cool an account in the generic OAuth pool; it needs no translatable provider row, only the OAuth row it keys on. */
-function coolAgyAccount(config: OcxConfig, accountId: string, retryAfterSeconds: string | null): void {
+function coolAgyAccount(config: OcxConfig, accountId: string, retryAfterSeconds: number | null): void {
   const poolRow: OcxProviderConfig = { adapter: "google", authMode: "oauth", baseUrl: REGISTRY_ORIGIN };
   const poolView: OcxConfig = { ...config, providers: { ...config.providers, [ANTIGRAVITY_OAUTH_STORE_KEY]: poolRow } };
-  if (retryAfterSeconds !== "0") {
-    recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY));
-  }
-  rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfterSeconds, Date.now(), null, false);
+  const now = Date.now();
+  if (retryAfterSeconds !== 0) recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+  const retryAfter = retryAfterSeconds === null ? null : String(retryAfterSeconds);
+  rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfter, now, null, false);
 }
 
 /**
@@ -695,7 +695,7 @@ async function holdSpentAccountOn429(copy: ReadableStream<Uint8Array>, contentEn
   const refusal = text !== undefined && isQuotaExhaustedBody(text)
     ? { statedSeconds: Number(extractGoogleRetryAfterSeconds(text)) || undefined } : undefined;
   const hold = agySpentHoldSeconds(accountId, Date.now(), refusal);
-  if (hold !== undefined) coolAgyAccount(config, accountId, String(extendAgyHold(accountId, hold)));
+  if (hold !== undefined) coolAgyAccount(config, accountId, extendAgyHold(accountId, hold));
 }
 
 /**
@@ -959,10 +959,12 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     // so the body check below can lengthen it but never shorten it.
     if (upstream.status === 429) {
       const header = upstream.headers.get("retry-after");
-      const statedMs = parseRetryAfterMs(header, Date.now(), { preserveServerDelay: true });
-      const statedSeconds = statedMs === undefined ? undefined : Math.ceil(statedMs / 1000);
-      const seconds = statedSeconds !== undefined ? extendAgyHold(choice.accountId, statedSeconds) : remainingAgyHoldSeconds(choice.accountId);
-      coolAgyAccount(config, choice.accountId, seconds !== undefined ? String(seconds) : header);
+      const now = Date.now();
+      const statedMs = parseRetryAfterMs(header, now, { preserveServerDelay: true });
+      const seconds = statedMs === undefined ? remainingAgyHoldSeconds(choice.accountId, now)
+        : extendAgyHold(choice.accountId, Math.ceil(statedMs / 1000), now);
+      // A parsed immediate delay (zero or a past HTTP date) is not a seat release.
+      coolAgyAccount(config, choice.accountId, seconds ?? (parseRetryAfterMs(header, now, { preserveImmediate: true }) !== undefined ? 0 : null));
     }
     // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
     if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});

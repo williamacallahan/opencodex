@@ -1204,7 +1204,8 @@ describe("agy pass-through public HTTP lane", () => {
 
   test("429 cooldown records pool_seat_release so prompt_cache.outcome attributes the failover move to pool_usage_limit", async () => {
     await launch();
-    const { clearPoolSeatReleases } = await import("../../src/lib/pool-seat-release");
+    const { clearPoolSeatReleases, poolSeatReleaseAt } = await import("../../src/lib/pool-seat-release");
+    const { oauthAccountLogLabel } = await import("../../src/codex/account-label");
     const { promptCacheOutcomeLine } = await import("../../src/server/prompt-cache-outcome");
     const { stopNativePromptCacheObservations } = await import("../../src/server/prompt-cache-observer");
     clearPoolSeatReleases();
@@ -1236,10 +1237,10 @@ describe("agy pass-through public HTTP lane", () => {
       if (line.includes("event=prompt_cache.outcome")) outcomeLines.push(line);
       origInfo(...args);
     });
-    let trigger429OnAcctA = false;
+    let rateLimit: { access: string; retryAfter: string } | undefined;
     reply = captured => {
-      if (trigger429OnAcctA && captured.headers.get("authorization") === `Bearer ${acctA.credential.access}`) {
-        return new Response("rate limited", { status: 429, headers: { "retry-after": "300" } });
+      if (rateLimit && captured.headers.get("authorization") === `Bearer ${rateLimit.access}`) {
+        return new Response("rate limited", { status: 429, headers: { "retry-after": rateLimit.retryAfter } });
       }
       return new Response(usageSse, { headers: { "content-type": "text/event-stream" } });
     };
@@ -1251,7 +1252,7 @@ describe("agy pass-through public HTTP lane", () => {
       expect(outcomeLines.at(-1)).toContain("reuse_expectation=fill");
 
       // Turn 2 meets 429 on acctA -> cools acctA + records pool seat release; retry moves to acctB.
-      trigger429OnAcctA = true;
+      rateLimit = { access: acctA.credential.access, retryAfter: "300" };
       expect((await post("streamGenerateContent?alt=sse", body, { authorization: "Bearer agy-429-caller" })).status).toBe(429);
       const failover = await post("streamGenerateContent?alt=sse", body, { authorization: "Bearer agy-429-caller" });
       expect(failover.status).toBe(200);
@@ -1260,6 +1261,10 @@ describe("agy pass-through public HTTP lane", () => {
       const movedLine = outcomeLines.at(-1)!;
       expect(movedLine).toContain("provider_id=google-antigravity");
       expect(movedLine).toContain("account_move_cause=pool_usage_limit");
+
+      rateLimit = { access: acctB.credential.access, retryAfter: "00" };
+      expect((await post("streamGenerateContent?alt=sse", body, { authorization: "Bearer agy-429-caller" })).status).toBe(429);
+      expect(poolSeatReleaseAt(oauthAccountLogLabel(acctB.id, "google-antigravity"))).toBeUndefined();
 
       // An unheld move for another conversation keeps credential_changed.
       const unheldConvo = "cccc3333-3333-4333-8333-333333333333";
@@ -1276,8 +1281,9 @@ describe("agy pass-through public HTTP lane", () => {
         comboParent: false,
         conversationId: unheldConvo,
       };
-      promptCacheOutcomeLine({ ...baseTurn, startedAt: now, finishedAt: now + 10 }, { cacheHistoryModel: "gemini-3.8-flash", accountLogLabel: "o111111" });
-      const unexpected = promptCacheOutcomeLine({ ...baseTurn, startedAt: now + 10_000, finishedAt: now + 10_010 }, { cacheHistoryModel: "gemini-3.8-flash", accountLogLabel: "o222222" });
+      const logContext = { model: baseTurn.requestedModel, provider: baseTurn.provider, cacheHistoryModel: baseTurn.servedModel };
+      promptCacheOutcomeLine({ ...baseTurn, startedAt: now, finishedAt: now + 10 }, { ...logContext, accountLogLabel: "o111111" });
+      const unexpected = promptCacheOutcomeLine({ ...baseTurn, startedAt: now + 10_000, finishedAt: now + 10_010 }, { ...logContext, accountLogLabel: "o222222" });
       expect(unexpected).toContain("account_move_cause=credential_changed");
     } finally {
       infoSpy.mockRestore();
