@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { atomicWriteFileNoFollow } from "../config/atomic-write";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
 import { readBoundedRegularFileSync } from "../lib/bounded-file-read";
-import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
+import { registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import { trackBackgroundWork } from "../lib/background-work";
 import { getAccountSet } from "../oauth/store";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
@@ -84,7 +84,7 @@ export function takeAgyManualSelection(
 function registerShutdownFlush(): void {
   if (shutdownHookRegistered) return;
   shutdownHookRegistered = true;
-  registerOptionalShutdownHook("agy-session-affinity", () => flushAgySessionAffinity());
+  registerOptionalAsyncFlushHook("agy-session-affinity", () => flushAgySessionAffinity());
 }
 
 /** Digest an Antigravity trajectory or session identifier before storing it on disk or in memory. */
