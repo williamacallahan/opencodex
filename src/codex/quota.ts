@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
 import { withConfigDirHardeningSettled } from "../config/paths";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
+import { boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import { captureConfigGeneration, type GenerationContext } from "../lib/state-store-sweeper";
 import { isThirtyDayOnlyCodexPlan } from "./plan";
 import { stampCodexQuotaUsageObservation } from "./quota-observation-freshness";
@@ -29,6 +30,7 @@ const QUOTA_CACHE_FILENAME = "codex-quota-cache.json";
 /** Keep last-known bars across restarts; WHAM still refreshes on TTL in live/prime paths. */
 const QUOTA_DISK_MAX_AGE_MS = 6 * 60 * 60_000;
 const QUOTA_PERSIST_DEBOUNCE_MS = 250;
+const QUOTA_FLUSH_BOUND_MS = 500;
 /** Match the reset ledger's maximum deferral under sustained quota observations. */
 const QUOTA_PERSIST_MAX_DEFERRAL_MS = 1_000;
 
@@ -45,6 +47,8 @@ type MainPolicyQuotaObservation = Omit<StoredAccountQuota, "updatedAt"> & { shor
 let mainPolicyQuota: MainPolicyQuota | null = null;
 let diskHydrated = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+/** The scheduled timer's body, kept so a shutdown flush can run it now instead of losing it. */
+let pendingPersistFire: (() => void) | null = null;
 let persistStartedAt: number | null = null;
 /** The latest admitted snapshot write; settles even when admission times out. */
 let persistWrite: Promise<void> = Promise.resolve();
@@ -932,8 +936,9 @@ function schedulePersistAccountQuotas(): void {
   const delay = Math.max(0, Math.min(QUOTA_PERSIST_DEBOUNCE_MS,
     QUOTA_PERSIST_MAX_DEFERRAL_MS - (now - persistStartedAt)));
   if (persistTimer) clearTimeout(persistTimer);
-  persistTimer = setTimeout(() => {
+  const fire = () => {
     persistTimer = null;
+    pendingPersistFire = null;
     persistStartedAt = null;
     // Admitted after an overlapping optional config-root ACL flight (#7815); the snapshot is
     // taken inside the callback, and a timed-out admission skips this best-effort write.
@@ -967,8 +972,24 @@ function schedulePersistAccountQuotas(): void {
       queuedPersist = undefined;
       return write?.();
     }).catch(() => { /* Best-effort persistence only. */ });
-  }, delay);
+  };
+  pendingPersistFire = fire;
+  persistTimer = setTimeout(fire, delay);
 }
+
+/**
+ * Shutdown flush: a snapshot whose debounce timer has not fired, or whose write is still in
+ * flight, would otherwise be lost to the restart. Fires the pending timer now and waits for the
+ * write, bounded so a wedged filesystem cannot hold the drain.
+ */
+export function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS): Promise<void> {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    pendingPersistFire?.();
+  }
+  return boundedSettle(persistWrite, boundMs);
+}
+registerOptionalAsyncFlushHook("codex-quota-cache", () => flushQuotaPersistence());
 
 export function getAccountQuota(accountId: string): StoredAccountQuota | null {
   hydrateAccountQuotasFromDisk();
@@ -1041,6 +1062,7 @@ export function clearAccountQuota(accountId?: string): void {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
+  pendingPersistFire = null;
   persistStartedAt = null;
   persistGeneration += 1;
   try {

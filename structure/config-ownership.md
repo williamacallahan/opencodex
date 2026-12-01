@@ -65,7 +65,9 @@ before the tombstone can still create its file afterwards; see the last item bel
   become empty is claimed like an absent one. A populated home with no manifest is listed once to
   establish that; later registrations only check that one entry seen then still exists, and list
   again when it does not, so an atomic write to a home that predates ownership metadata does not
-  list the directory on the serving thread. An uncached or previously unowned registration with a
+  list the directory on the serving thread. The manifest is read again after the witness is read or
+  matched, so one published in between makes the home owned instead of being cached as unowned
+  (`tests/config/config-ownership-witness-race.test.ts`). An uncached or previously unowned registration with a
   manifest but no valid matching ownership pair waits up to 100 ms for publication to finish, including when the owner
   file exists but its JSON is still being written. A complete pair loads immediately; a tombstoned
   manifest without an owner is not treated as creation. Expiry records nothing, and damaged or

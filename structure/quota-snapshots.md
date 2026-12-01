@@ -77,7 +77,12 @@ reset ledger in `src/quota/reset-seen-store.ts` without making producer calls wr
 Each timer queues at most one write behind an in-flight write, replacing the queued request;
 the snapshot is built when that write starts. Writes are async except on Windows, where the
 synchronous writer prevents config-root ACL propagation racing publication. Atomic rename keeps
-the prior complete file if the process exits before publication. Neither writer has a shutdown flush.
+the prior complete file if the process exits before publication. Both writers register an async
+flush with `registerOptionalAsyncFlushHook` (`src/lib/optional-shutdown-hooks.ts`), which
+`drainAndShutdown` awaits: a debounce timer still pending is fired at once, and the wait for the
+resulting write is bounded to 500 ms (`boundedSettle`), so a restart keeps the latest snapshot and a
+wedged filesystem cannot hold the drain. Registration is a module-load side effect, so no
+`src/lab/` module enters the core import graph.
 
 Both asynchronous writes register their file with the uninstall manifest of the config home captured when the timer fired, independent of fsync, as the synchronous writer does: registration creates a missing home, refuses once the uninstall tombstone exists, and is checked again immediately before the rename, so a tombstone written during the write leaves the prior snapshot untouched. See [Config Ownership](config-ownership.md).
 Completion, failure, and cancellation reset the deadline. Clearing all Codex quotas
@@ -91,3 +96,7 @@ controlled timers: idle debounce, consecutive sustained-update windows, cancella
 home reset, removed rows, latest provider callbacks, and recovery after a failed write.
 
 When Reserve is offerable on a depleted seat, a Luna thread moves to it even from an eligible included owner; a live Reserve binding keeps its seat after the old owner's ordinary quota resets. The canonical legacy-lineage adoption preserves the original binding clocks, and the planner compares those last-use times; it creates no separate owner record.
+
+`tests/codex-integration/codex-quota-shutdown-flush.test.ts` and
+`tests/providers/provider-account-quota-shutdown-flush.test.ts` check that a snapshot still waiting on
+its timer is on disk after the shutdown flush hooks settle, and that the flush wait is bounded.
