@@ -94,6 +94,23 @@ describe("canonical ChatGPT forward prompt envelope", () => {
     expect(keyed.input).toEqual([user]);
   });
 
+  test("keeps a per-turn notice at the end of the system text out of the cached opening", () => {
+    const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
+    const notice = "<total_tokens>1234 tokens left</total_tokens>";
+    const body = outboundBody(canonicalForward, {
+      model: "gpt-6.2-sol", instructions: `Baseline\n\n${notice}`, input: [user],
+    }, true);
+    expect(body.instructions).toBe(notice);
+    expect(body.input).toEqual([
+      { type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline" }] },
+      user,
+    ]);
+    // System text that is only a notice has nothing stable to lead with.
+    const only = outboundBody(canonicalForward, { model: "gpt-6.2-sol", instructions: notice, input: [user] }, true);
+    expect(only.instructions).toBe(notice);
+    expect(only.input).toEqual([user]);
+  });
+
   test("places the developer message after the opening tool bundle that survives normalization", () => {
     const developer = { type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline" }] };
     const bundle = { type: "additional_tools", role: "developer", tools: [] };

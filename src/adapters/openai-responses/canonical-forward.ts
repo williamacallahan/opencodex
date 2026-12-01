@@ -7,6 +7,7 @@ import {
   type TierDecision,
 } from "../../types";
 import { stripItemIdsWhenUnstored } from "./request-strips";
+import { stabilizeClaudeInstructionsForPromptCache } from "../../claude/inbound-cache-stabilize";
 import { isPlainObject } from "./internal";
 import { stripPromptCacheBreakpoints } from "./prompt-cache";
 
@@ -196,8 +197,14 @@ export function stringInputAsMessages(text: string): unknown[] {
  */
 export function hoistCanonicalForwardInstructions(raw: unknown, normalize: (body: unknown) => unknown): unknown {
   if (!isPlainObject(raw) || typeof raw.instructions !== "string" || raw.instructions === "") return normalize(raw);
-  const { instructions, ...rest } = raw;
-  const body = normalize(rest);
+  // Claude Code can end its system text with notices that change every turn (a token countdown, a
+  // task nudge). Those stay in `instructions`, after `input`: at the head of the cached opening one
+  // changed digit would make the upstream re-read the whole conversation.
+  const instructions = stabilizeClaudeInstructionsForPromptCache(raw.instructions).instructions;
+  const changing = raw.instructions.slice(instructions.length).trim();
+  if (instructions === "") return normalize(raw);
+  const { instructions: _moved, ...rest } = raw;
+  const body = normalize(changing === "" ? rest : { ...rest, instructions: changing });
   if (!isPlainObject(body) || !Array.isArray(body.input)) return normalize(raw);
   const input: unknown[] = body.input;
   let opening = 0;

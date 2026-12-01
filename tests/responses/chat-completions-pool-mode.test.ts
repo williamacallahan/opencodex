@@ -47,13 +47,15 @@ describe("chat-completions pool vs direct credential injection", () => {
     );
 
     const seen: Array<{ authorization: string | null; chatgptAccountId: string | null }> = [];
+    const bodies: Array<Record<string, unknown>> = [];
     const upstream = Bun.serve({
       port: 0,
-      fetch(req) {
+      async fetch(req) {
         seen.push({
           authorization: req.headers.get("authorization"),
           chatgptAccountId: req.headers.get("chatgpt-account-id"),
         });
+        bodies.push(await req.json() as Record<string, unknown>);
         return Response.json({
           id: "resp_pool_test",
           object: "response",
@@ -111,13 +113,18 @@ describe("chat-completions pool vs direct credential injection", () => {
         body: JSON.stringify({
           model: "gpt-5.5",
           stream: false,
-          messages: [{ role: "user", content: "hello" }],
+          messages: [{ role: "system", content: "Chat baseline" }, { role: "user", content: "hello" }],
         }),
       });
 
       expect(response.status).toBe(200);
       const json = await response.json();
       expect(json.choices[0].message.content).toBe("pool-ok");
+      // A translated Chat request sends its system text as the leading developer message.
+      expect(bodies[0]!.instructions).toBeUndefined();
+      expect((bodies[0]!.input as unknown[])[0]).toEqual(
+        { type: "message", role: "developer", content: [{ type: "input_text", text: "Chat baseline" }] },
+      );
       expect(seen).toEqual([{
         authorization: "Bearer pool-account-token",
         chatgptAccountId: "pool-account-uuid",

@@ -47,7 +47,7 @@ afterEach(() => {
   removeTreeWithRetry(home); clearThreadAccountMap(); clearCodexUpstreamHealth(); clearAccountQuota(); clearCodexThreadLineageForTests(); clearConversationStateIssuerMap();
 });
 
-async function turn(agentId?: string): Promise<void> {
+async function turn(agentId?: string, system?: string): Promise<void> {
   const config = { defaultProvider: "openai", activeCodexAccountId: "fixture-a", autoSwitchThreshold: 0,
     codexAccounts: [{ id: "fixture-a", label: "a" }],
     providers: { openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool", upstreamWebsocket: false } },
@@ -57,7 +57,7 @@ async function turn(agentId?: string): Promise<void> {
   try {
     const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", { method: "POST",
       headers: { "content-type": "application/json", ...(agentId ? { "x-claude-code-agent-id": agentId } : {}) },
-      body: JSON.stringify({ model: "openai/gpt-5.4", max_tokens: 32, stream: false, metadata: { user_id: userId }, system: "Baseline system text", messages: [{ role: "user", content: agentId ? "a fresh subagent brief" : "ping" }] }),
+      body: JSON.stringify({ model: "openai/gpt-5.4", max_tokens: 32, stream: false, metadata: { user_id: userId }, ...(system ? { system } : {}), messages: [{ role: "user", content: agentId ? "a fresh subagent brief" : "ping" }] }),
     }), config, { model: "", provider: "" }, { requestId: "fixture", start: Date.now(), turnAdmissionLease: lease!, admission: { kind: "loopback", source: "loopback" } });
     await response.text();
     expect(response.status).toBe(200);
@@ -65,7 +65,7 @@ async function turn(agentId?: string): Promise<void> {
 }
 
 test("the ChatGPT backend receives the Claude system prompt as the leading developer message", async () => {
-  await turn();
+  await turn(undefined, "Baseline system text");
   // GPT-6.2 bills top-level `instructions` uncached on every turn; the leading message is cached.
   expect(wires[0]!.body.instructions).toBeUndefined();
   expect((wires[0]!.body.input as unknown[])[0]).toEqual(
