@@ -41,7 +41,7 @@ export default function Dashboard({ apiBase, targetKey, readOnly = false, connec
     );
   }
 
-  const overviewSection = <DashboardOverviewSection {...d} readOnly={readOnly} />;
+  const overviewSection = <DashboardOverviewSection {...d} readOnly={readOnly} targetKey={targetKey} />;
   const providersSection = <DashboardProvidersSection t={t} providers={providers} />;
   const modelsSection = (
     <DashboardModelsSection

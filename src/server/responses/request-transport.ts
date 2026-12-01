@@ -172,6 +172,8 @@ export async function prepareResponsesTransport(
   const genericAffinityMode = genericSessionAffinityEnabled(config, route.providerName);
   const anthropicInstance = route.provider.authMode === "oauth"
     ? configuredAnthropicInstance(config, route.providerName) : undefined;
+  // Unconditional so a reused context never keeps a stale value and the non-pooled branch is judged by the same rule.
+  logCtx.anthropicInstance = anthropicInstance;
   // Refuse custom/orphan B OAuth before any generic resolver can observe its auth row.
   if (route.providerName === "anthropic2" && route.provider.authMode === "oauth" && !anthropicInstance) {
     return markProxyError(formatErrorResponse(401, "authentication_error", "Anthropic Pool 2 requires an enabled builtin OAuth provider"));
@@ -588,7 +590,6 @@ export async function prepareResponsesTransport(
     if (anthropicInstance !== undefined) {
       anthropicPoolAccountId = snapshot.accountId;
       logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, snapshot.accountId, config);
-      logCtx.anthropicInstance = anthropicInstance;
     } else if (!deferPhysicalAttribution) {
       genericFailoverAccountId = snapshot.accountId;
     }
@@ -1158,7 +1159,6 @@ export async function prepareResponsesTransport(
         if (anthropicRouteDecision) console.info(`[${anthropicInstance}-pool] route:#${anthropicRouteDecision.position} ${selection.reason}`);
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
         logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
-        logCtx.anthropicInstance = anthropicInstance;
       } else {
         // Prefer the account with known headroom BEFORE the first attempt. Rotation alone
         // only reacts to a 429, so a turn could open on an account a previous probe already

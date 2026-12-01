@@ -22,6 +22,7 @@ import { readManagementHealth } from "../lib/proxy-health";
 
 interface HomeProps {
   apiBase: string;
+  targetKey: string;
   navigate: (page: Page, subPath?: string) => void;
   onReloadCodex: () => void;
   reloadingCodex: boolean;
@@ -40,7 +41,7 @@ async function getJson<T>(url: string, signal: AbortSignal): Promise<T | null> {
   return (await res.json()) as T;
 }
 
-export default function Home({ apiBase, navigate, onReloadCodex, reloadingCodex }: HomeProps) {
+export default function Home({ apiBase, targetKey, navigate, onReloadCodex, reloadingCodex }: HomeProps) {
   const t = useT();
   const locale = getActiveLocale();
   const number = new Intl.NumberFormat(locale);
@@ -112,7 +113,7 @@ export default function Home({ apiBase, navigate, onReloadCodex, reloadingCodex 
         </div>
       </header>
 
-      <PromptCacheBreakNotice apiBase={apiBase} />
+      <PromptCacheBreakNotice apiBase={apiBase} targetKey={targetKey} />
 
       <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
         <Stat label={t("shellV2.tileVersion")} value={health.data?.version ? `v${health.data.version}` : "—"} />

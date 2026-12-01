@@ -8,10 +8,13 @@ import type { PromptCacheBreakCause } from "../i18n/prompt-cache-break-copy";
 
 type ProviderBreaks = { provider: string; turns: number; lostTokens: number; causes: Partial<Record<PromptCacheBreakCause, number>> };
 
-export function PromptCacheBreakNotice({ apiBase }: { apiBase: string }) {
+export function PromptCacheBreakNotice({ apiBase, targetKey }: { apiBase: string; targetKey: string }) {
   const { t, locale } = useI18n();
-  const [providers, setProviders] = useState<ProviderBreaks[]>([]);
+  const [snapshot, setSnapshot] = useState<{ apiBase: string; targetKey: string; providers: ProviderBreaks[] }>({ apiBase, targetKey, providers: [] });
+  // Rows belong to the hub that returned them: another hub on the same relay URL starts with none.
+  const providers = snapshot.apiBase === apiBase && snapshot.targetKey === targetKey ? snapshot.providers : [];
   useEffect(() => {
+    const setProviders = (next: ProviderBreaks[]) => setSnapshot({ apiBase, targetKey, providers: next });
     let cancelled = false;
     let inFlight = false;
     let refused = false;
@@ -26,8 +29,8 @@ export function PromptCacheBreakNotice({ apiBase }: { apiBase: string }) {
         // A linked child hub may not read this hub-wide view; asking again every 30 seconds changes nothing.
         if (response.status === 403) { refused = true; throw new Error("prompt cache diagnostics refused"); }
         if (!response.ok) throw new Error("prompt cache diagnostics unavailable");
-        const snapshot = await response.json() as { providers?: ProviderBreaks[] };
-        if (!cancelled) setProviders(Array.isArray(snapshot.providers) ? snapshot.providers : []);
+        const body = await response.json() as { providers?: ProviderBreaks[] };
+        if (!cancelled) setProviders(Array.isArray(body.providers) ? body.providers : []);
       } catch {
         if (!cancelled) setProviders([]);
       } finally {
@@ -39,7 +42,7 @@ export function PromptCacheBreakNotice({ apiBase }: { apiBase: string }) {
     void poll();
     const stop = startVisibilityPoll(() => void poll(), 30_000);
     return () => { cancelled = true; active?.controller.abort(); active?.clear(); stop(); };
-  }, [apiBase]);
+  }, [apiBase, targetKey]);
 
   if (!providers.length) return null;
   return <div className="notice notice-err maintenance-notice" role="alert">

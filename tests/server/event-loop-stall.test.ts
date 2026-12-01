@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { startEventLoopStallMonitor } from "../../src/server/event-loop-stall";
 
-function harness() {
+function harness(memory?: () => { rss: number; heapUsed: number }) {
   let clock = 0;
   let tick: (() => void) | undefined;
   let intervalMs = 0;
@@ -10,6 +10,7 @@ function harness() {
   const stop = startEventLoopStallMonitor({
     now: () => clock,
     log: line => lines.push(line),
+    ...(memory ? { memory } : {}),
     schedule: (callback, ms) => {
       tick = callback;
       intervalMs = ms;
@@ -36,6 +37,12 @@ describe("event loop stall monitor", () => {
     monitor.advanceAndTick(6_500);
     expect(monitor.lines).toHaveLength(1);
     expect(monitor.lines[0]).toMatch(/^\[opencodex\] level=warn event=event_loop\.stall stall_ms=5500 rss_mb=\d+ heap_used_mb=\d+$/);
+  });
+
+  test("a stall is still logged, without memory fields, when the memory sample throws", () => {
+    const monitor = harness(() => { throw new Error("EMFILE: too many open files"); });
+    monitor.advanceAndTick(6_500);
+    expect(monitor.lines).toEqual(["[opencodex] level=warn event=event_loop.stall stall_ms=5500 memory=unavailable"]);
   });
 
   test("a stall is measured from the previous tick, so recovery logs nothing more", () => {

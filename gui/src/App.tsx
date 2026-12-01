@@ -686,7 +686,7 @@ export default function App() {
                     setSharedSessionEpoch(epoch => epoch + 1);
                   }} />
                 )}
-                {page === "home" && <Home apiBase={sharedBase} navigate={navigateToPage}
+                {page === "home" && <Home apiBase={sharedBase} targetKey={sharedTarget.key} navigate={navigateToPage}
                   onReloadCodex={() => { void handleCodexRestart(); }} reloadingCodex={codexRestarting} />}
                 {page === "setup" && <SetupHub apiBase={sharedBase} navigate={navigateToPage} />}
                 {page === "advanced" && <AdvancedHub navigate={navigateToPage} />}

@@ -801,3 +801,41 @@ describe("A/B native wire features", () => {
     }
   });
 });
+
+describe("prompt-cache continuity on the active-account (pooling off) translated lane", () => {
+  test("a healthy cache-writing turn on an Anthropic OAuth instance is not logged as a cache loss", async () => {
+    await seed();
+    f.config.protocols!.rollout!.managedMessagesNativeOAuth = false;
+    f.publishConfig();
+    // A 120,000-token prompt of which only the first turn's 4,096-token prefix is cached; the second turn reads it.
+    const usageFor = (cacheRead: number, cacheWrite: number) => ({
+      input_tokens: 120_000 - cacheRead - cacheWrite, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheWrite,
+    });
+    let turnNumber = 0;
+    f.config.providers.anthropic!.fetch = transport("anthropic", () => {
+      const usage = turnNumber++ === 0 ? usageFor(0, 4_096) : usageFor(4_096, 0);
+      const frames: Rec[] = [
+        { type: "message_start", message: { ...answer(f.model), content: [], stop_reason: null, usage: { ...usage, output_tokens: 0 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "fixture reply" } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } },
+        { type: "message_stop" },
+      ];
+      return new Response(frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } });
+    });
+    const info = spyOn(console, "info");
+    restorations.push(() => info.mockRestore());
+    for (let turn = 0; turn < 2; turn++) {
+      const { response, text } = await send(`anthropic/${f.model}`, {}, { sessionKey: "fixture-cache-continuity" });
+      expect(response.status, text).toBe(200);
+    }
+    const lines = info.mock.calls.map(call => String(call[0])).filter(line => line.includes("event=prompt_cache.outcome"));
+    expect(lines).toHaveLength(2);
+    const second = lines[1]!;
+    expect(second).toContain("reuse_expectation=reuse");
+    expect(second).not.toMatch(/ lost_cached_tokens=[1-9]/);
+    expect(second).not.toContain("break_cause=");
+  });
+});
