@@ -33,6 +33,8 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let running = false;
 /** A wake that arrived while a pass was running: the pass runs once more as soon as it ends. */
 let wakeRequested = false;
+/** A schedule request that arrived while a pass was running: that pass listed the archive before the work existed, so one more follows at the ordinary interval. */
+let scheduleRequested = false;
 let currentPass: Pass = DEFAULT_PASS;
 /** Bumped by a stop, so a pass already running when the lifecycle stops never re-arms. */
 let generation = 0;
@@ -47,14 +49,17 @@ function runPass(): void {
       running = false;
       timer = null;
       const again = wakeRequested;
+      const scheduled = scheduleRequested;
       wakeRequested = false;
-      if (remaining > 0 || again) scheduleArchiveTotalsStartupBuild(again ? 0 : currentPass.intervalMs, currentPass);
+      scheduleRequested = false;
+      if (remaining > 0 || again || scheduled) scheduleArchiveTotalsStartupBuild(again ? 0 : currentPass.intervalMs, currentPass);
     })
     .catch(error => {
       if (mine !== generation) return;
       running = false;
       timer = null;
       wakeRequested = false;
+      scheduleRequested = false;
       // A pass that ran before the catalog was ready, or across a cutover, retries on the ordinary spacing.
       if (!(error instanceof Error && error.name === "UsageLedgerRebuildRequiredError")) {
         console.warn(`[usage-archive] hourly totals for existing segments could not be built: ${error instanceof Error ? error.message : String(error)}`);
@@ -72,10 +77,11 @@ export const settleArchiveTotalsPass = (): Promise<void> => flight ?? Promise.re
  * Build totals for segments that have none (written before totals existed, a crash, a format bump), starting a minute after the
  * server starts serving, so the first archive read after a restart is not all `pending`. Each pass builds at most
  * {@link ARCHIVE_TOTALS_PASS_SEGMENTS} segments, newest first, and re-arms after {@link ARCHIVE_TOTALS_PASS_INTERVAL_MS} while any
- * remain and after any failure. A second call while one is armed or running changes nothing.
+ * remain and after any failure. A call during a running pass requests another pass at the ordinary interval.
  */
 export function scheduleArchiveTotalsStartupBuild(delayMs = startupDelayMs, pass: Pass = { segments: ARCHIVE_TOTALS_PASS_SEGMENTS, intervalMs: passIntervalMs }): void {
-  if (timer || running) return;
+  if (running) { scheduleRequested = true; return; }
+  if (timer) return;
   currentPass = pass;
   timer = setTimeout(() => { timer = null; runPass(); }, delayMs);
   timer.unref?.();
@@ -94,4 +100,5 @@ export function stopArchiveTotalsStartupBuild(): void {
   timer = null;
   running = false;
   wakeRequested = false;
+  scheduleRequested = false;
 }

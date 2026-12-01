@@ -1,4 +1,5 @@
 {
+  "usage-catalog-totals-retry.test.ts": "usage",
   "prompt-cache-prefix.test.ts": "usage",
   "prompt-cache-reuse.test.ts": "usage",
   "prompt-cache-reuse-paths.test.ts": "usage",

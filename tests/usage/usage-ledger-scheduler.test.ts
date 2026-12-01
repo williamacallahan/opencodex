@@ -560,6 +560,8 @@ describe("usage ledger trim scheduler", () => {
     touch(".expiry-go");
 
     await until(async () => both.filter(path => !existsSync(path)).length === 1, "the recorded deletion to finish while paused", 60_000);
+    await settleLedgerTrim();
+    expect(both.filter(path => !existsSync(path))).toHaveLength(1);
     expect(usageLedgerRetentionStatus().enforcement).toBe("paused");
   }, 120_000);
 

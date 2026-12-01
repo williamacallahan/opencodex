@@ -527,7 +527,7 @@ export async function missingWindowSegments(listing: ArchiveListing, since: numb
 /**
  * Build the totals of at most `limit` counted segments that lack current ones, newest first since
  * recent days are asked about most, and wait for them. Each goes through the paced build queue; one
- * that fails is remembered and not queued again until the process restarts. Returns how many
+ * that fails is remembered; catalog failures retry after a delay, legacy failures after restart. Returns how many
  * segments still lack totals, so a caller can schedule the next pass instead of queueing everything.
  */
 export async function buildMissingArchiveTotals(limit: number, configDir = getConfigDir(), test?: LedgerTrimTestOptions): Promise<number> {
