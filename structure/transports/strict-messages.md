@@ -95,8 +95,10 @@ serve its route and model is answered with the hub's retryable hold instead of t
 `rate_limit_error` that is marked as proxy-authored, carries `retry-after: 1`, no `anthropic-ratelimit-*` header and no
 `x-should-retry`, and is logged with `account_quota_retry`. The client's own retry is an ordinary new request admitted on
 the account the refusal's settlement left eligible, so there is still one physical send per request. "Another account
-can serve" is `anthropicPoolUsageLimitAfterRefusal` returning null after the settlement; when it does not (no account
-is admissible), the upstream refusal is forwarded unchanged, as are transient and headerless 429s. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
+can serve" is `anthropicRetryHasAlternate` after the settlement: the refused account is excluded for the route and
+model (it carries a hold) and another account is admissible. When the refusal left the sender admissible (nothing was
+recorded, or a family-quota refusal for a model with no family hold and no Retry-After), or no other account is admissible,
+the upstream refusal is forwarded unchanged, as are transient and headerless 429s. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
 failure terminates the body without synthetic frames. Bounded usage observation decodes gzip/deflate
 separately from forwarding; unsupported or malformed coding and inspection overflow leave usage
 unresolved rather than inventing it. Counting goes upstream and settles as non-generation work.

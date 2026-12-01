@@ -348,6 +348,7 @@ type RoutingFacadeSymbol =
   | "getAnthropicPoolRetryAfterSeconds"
   | "anthropicPoolCooldownError"
   | "anthropicPoolUsageLimitAfterRefusal"
+  | "anthropicRetryHasAlternate"
   | "pickAlternateAnthropicAccount"
   | "resolveAnthropicAccountForSession"
   | "resolveAnthropicDispatchAccountId"
@@ -836,6 +837,16 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   function anthropicPoolUsageLimitAfterRefusal(now = Date.now(), decision: AnthropicRouteDecision | null = null, model?: string): AnthropicAccountCooldownError | null {
     const refusal = anthropicPoolCooldownError(now, decision, model);
     return refusal.usageLimit === null ? null : refusal;
+  }
+
+  /**
+   * True only when a retry of a request the refused account just answered would be admitted on
+   * another account: the refused account is excluded for this route and model (it carries a hold)
+   * and at least one other account is admissible. False when the refusal left it admissible.
+   */
+  function anthropicRetryHasAlternate(now: number, decision: AnthropicRouteDecision | null, model: string, refusedAccountId: string): boolean {
+    const candidates = routeCandidates(getEligibleAnthropicAccounts(now, model), decision);
+    return candidates.length > 0 && !candidates.includes(refusedAccountId);
   }
 
   function pickLowestUsage(
@@ -1595,7 +1606,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     clearAnthropicAccountCooldown, clearAnthropicAccountCooldownForReset, clearAnthropicAccountCooldownForReading, sweepExpiredAnthropicRoutingHealth, clearAnthropicAccountPoolState,
     anthropicSessionAffinitySizeForTests, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
     forgetAnthropicFailoverQuorum, getAnthropicPoolRetryAfterSeconds, anthropicPoolCooldownError,
-    anthropicPoolUsageLimitAfterRefusal, pickAlternateAnthropicAccount,
+    anthropicPoolUsageLimitAfterRefusal, anthropicRetryHasAlternate, pickAlternateAnthropicAccount,
     resolveAnthropicAccountForSession, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity, moveAnthropicSessionAffinity,
     clearAnthropicSessionAffinityForAccount, rotateAnthropicAccountOn429, rotateAnthropicAccountOnRefusal,
     recordAnthropicAccount429, recordAnthropicAccountRefusal, promoteAnthropicActiveAccount,

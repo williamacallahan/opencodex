@@ -1107,7 +1107,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     const quotaKind = response.status === 429 && oauthBinding && !options.integrity.countTokens
       ? classifyAnthropic429(response.headers) : undefined;
     if ((quotaKind === "shared-quota" || quotaKind === "family-quota") && oauthBinding
-      && anthropicRoutingFor(nativeInstance!).anthropicPoolUsageLimitAfterRefusal(Date.now(), oauthBinding.routeDecision, route.modelId) === null) {
+      && anthropicRoutingFor(nativeInstance!).anthropicRetryHasAlternate(Date.now(), oauthBinding.routeDecision, route.modelId, oauthBinding.snapshot.accountId)) {
       discard(response);
       cleanupAbort();
       logCtx.errorCode = "account_quota_retry";

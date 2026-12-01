@@ -1428,6 +1428,34 @@ describe("strict Messages OAuth public HTTP transport", () => {
       expect(bearers().slice(sentBeforeRetries)).toEqual(Array(10).fill(bearerOf(1)));
     });
 
+    test("T6: a family-only refusal for a model with no family hold leaves the sender admissible and is forwarded unchanged", async () => {
+      const ids = await seed(2);
+      // Without a Retry-After the settlement strikes the sender but sets no admission pause, and only a Fable family is held.
+      const { "retry-after": _omitted, ...headers } = familyHeaders();
+      await launch(() => new Response(refusalBytes, { status: 429, headers }));
+      const response = await asSession("fixture-family-unheld");
+      expect(response.status).toBe(429);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(refusalBytes);
+      for (const [headerName, value] of Object.entries(headers)) expect(response.headers.get(headerName)).toBe(value);
+      expect(captured).toHaveLength(1);
+      expect(anthropicRoutingFor("anthropic").getEligibleAnthropicAccounts(Date.now(), "claude-sonnet-4-5")).toContain(ids[0]!);
+    });
+
+    test("T7: a refusal the settlement could not record (the sending credential was replaced) is forwarded unchanged", async () => {
+      const ids = await seed(2);
+      const headers = quotaHeaders();
+      await launch(async entry => {
+        if (entry.headers.get("authorization") === bearerOf(0)) await saveAccountCredential("anthropic", ids[0]!, { ...credential(0), access: "synthetic-replacement-access" });
+        return new Response(refusalBytes, { status: 429, headers });
+      });
+      const response = await asSession("fixture-unrecorded");
+      expect(response.status).toBe(429);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(refusalBytes);
+      for (const [headerName, value] of Object.entries(headers)) expect(response.headers.get(headerName)).toBe(value);
+      expect(captured).toHaveLength(1);
+      expect(getAnthropicAccountHealthSnapshot(ids[0]!)).toBeNull();
+    });
+
     for (const [name, path, headers] of [
       ["count_tokens refused on shared quota", "/v1/messages/count_tokens", quotaHeaders()],
       ["a transient 429 with a short retry-after", "/v1/messages", { "content-type": "application/json", "retry-after": "3" }],
