@@ -80,9 +80,11 @@ synchronous writer prevents config-root ACL propagation racing publication. Atom
 the prior complete file if the process exits before publication. Both writers register an async
 flush with `registerOptionalAsyncFlushHook` (`src/lib/optional-shutdown-hooks.ts`), which
 `drainAndShutdown` awaits: a debounce timer still pending is fired at once, and the wait for the
-resulting write is bounded to 500 ms (`boundedSettle`), so a restart keeps the latest snapshot and a
-wedged filesystem cannot hold the drain. Registration is a module-load side effect, so no
-`src/lab/` module enters the core import graph.
+asynchronous part of the resulting write is bounded to 500 ms (`boundedSettle`), so a restart keeps the
+latest snapshot and a wedged filesystem cannot hold the drain; synchronous steps (a Windows write, the
+ownership lock's up-to-50 ms wait) run inside it and are not interruptible. Registration is a
+module-load side effect, and `optional-shutdown-hooks.ts` imports nothing, so no `src/lab/` module
+enters the core import graph.
 
 Both asynchronous writes register their file with the uninstall manifest of the config home captured when the timer fired, independent of fsync, as the synchronous writer does: registration creates a missing home, refuses once the uninstall tombstone exists, and is checked again immediately before the rename, so a tombstone written during the write leaves the prior snapshot untouched. See [Config Ownership](config-ownership.md).
 Completion, failure, and cancellation reset the deadline. Clearing all Codex quotas
@@ -99,4 +101,5 @@ When Reserve is offerable on a depleted seat, a Luna thread moves to it even fro
 
 `tests/codex-integration/codex-quota-shutdown-flush.test.ts` and
 `tests/providers/provider-account-quota-shutdown-flush.test.ts` check that a snapshot still waiting on
-its timer is on disk after the shutdown flush hooks settle, and that the flush wait is bounded.
+its timer is on disk after the shutdown flush hooks settle; the Codex test also checks `boundedSettle`
+returns at its bound for a write that never settles.
