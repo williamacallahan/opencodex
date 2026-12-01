@@ -132,6 +132,34 @@ describe("canonical ChatGPT forward prompt envelope", () => {
     expect(folded.input).toEqual([bundle, developer, user]);
   });
 
+  test("a translated request to the codex-lb relay moves instructions behind its opening tool bundle", () => {
+    const relay: OcxProviderConfig = { adapter: "openai-responses", baseUrl: "https://lb.example.test/backend-api/codex", apiKey: "k" };
+    const developer = { type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline" }] };
+    const bundle = { type: "additional_tools", role: "developer", tools: [] };
+    const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
+    const notice = "<total_tokens>1234 tokens left</total_tokens>";
+
+    // codex-lb requires the field, so it stays, empty.
+    const body = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", input: [bundle, user] }, true);
+    expect(body.instructions).toBe("");
+    expect(body.input).toEqual([bundle, developer, user]);
+    const noticed = outboundBody(relay, { model: "gpt-6.2-sol", instructions: `Baseline\n\n${notice}`, input: [bundle, user] }, true);
+    expect(noticed.instructions).toBe(notice);
+    expect(noticed.input).toEqual([bundle, developer, user]);
+
+    // Without a bundle codex-lb would lift the message straight back, so the layout stays.
+    const plain = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", input: [user] }, true);
+    expect(plain.instructions).toBe("Baseline");
+    expect(plain.input).toEqual([user]);
+    // A native Responses caller and a keyed destination that is not the relay keep their envelope.
+    const native = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", input: [bundle, user] });
+    expect(native.instructions).toBe("Baseline");
+    expect(native.input).toEqual([bundle, user]);
+    const other = outboundBody({ ...relay, baseUrl: "https://api.example.test/v1" }, { model: "gpt-6.2-sol", instructions: "Baseline", input: [bundle, user] }, true);
+    expect(other.instructions).toBe("Baseline");
+    expect(other.input).toEqual([bundle, user]);
+  });
+
   test("wraps a plain-string input as one user message, which the backend requires", () => {
     const raw = { model: "gpt-5.6-luna", input: "Reply with ok" };
     const body = outboundBody(canonicalForward, raw);
