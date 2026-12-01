@@ -56,15 +56,23 @@ export function codexAccountLogLabel(account: CodexAccount): string {
     : fallbackCodexAccountLogLabel(account.id);
 }
 
+/** Effective durable label for a resolved Codex Pool account id. */
+export function codexPoolAccountLogLabel(
+  accountId: string,
+  config: Pick<OcxConfig, "codexAccounts">,
+): "main" | `p${string}` | undefined {
+  if (accountId === MAIN_CODEX_ACCOUNT_ID) return "main";
+  const account = (config.codexAccounts ?? []).find(candidate => candidate.id === accountId);
+  return account ? codexAccountLogLabel(account) as `p${string}` : undefined;
+}
+
 /** Effective durable label for a resolved Codex Pool account. */
 export function codexAuthContextLogLabel(
   authCtx: CodexAuthContext,
   config: Pick<OcxConfig, "codexAccounts">,
 ): "main" | `p${string}` | undefined {
   if (authCtx.kind !== "pool" && authCtx.kind !== "main-pool") return undefined;
-  if (authCtx.accountId === MAIN_CODEX_ACCOUNT_ID) return "main";
-  const account = (config.codexAccounts ?? []).find(candidate => candidate.id === authCtx.accountId);
-  return account ? codexAccountLogLabel(account) as `p${string}` : undefined;
+  return codexPoolAccountLogLabel(authCtx.accountId, config);
 }
 
 export function withCodexAccountLogLabel(

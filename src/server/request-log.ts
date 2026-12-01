@@ -4,7 +4,7 @@ import { promptCacheOutcomeLine, providerReportsNativeCache } from "./prompt-cac
 import { requestAttributionLogFields, type RequestAttribution } from "./request-attribution";
 import { normalizeRecordedClient, type UsageClient } from "../usage/client";
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
-import { KEY_ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
+import { KEY_ACCOUNT_LOG_LABEL_RE, codexPoolAccountLogLabel } from "../codex/account-label";
 import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log-account-rotation";
 export { sealRequestAttemptIdentity };
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
@@ -24,7 +24,7 @@ import { CODEX_CONFIG_PATH, readRootTomlString } from "../codex/paths";
 import type { CodexAffinityMove, CodexAffinityReason } from "../codex/routing";
 import type { CodexAuthContext } from "../codex/auth-context";
 import { readCodexCatalogPath } from "../codex/catalog";
-import type { AttemptTierOutcome, OcxProviderConfig, OcxUsage } from "../types";
+import type { AttemptTierOutcome, OcxConfig, OcxProviderConfig, OcxUsage } from "../types";
 import { normalizeRouteDecisionTrace, type RouteDecisionTraceV1 } from "../routing/trace";
 import { parseProtocolTraceV1, type ProtocolTraceV1 } from "../protocols/dto";
 import { protocolTraceForRequest } from "../protocols/trace";
@@ -165,6 +165,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   anthropicInstance?: AnthropicInstanceId;
   /** Every affinity reason for this request, in order; `affinityReason` keeps only the final one. */
   affinityMoveReasons?: CodexAffinityReason[];
+  /** Pool log label (`main` or `p<hex6>`) of the transient detour account this request just returned home from. */
+  returnedFromTransientDetourAccount?: string;
   /** TTFT: ms from request start to the first non-empty model output delta (WP4, devlog 040). */
   firstOutputMs?: number;
   /** Epoch ms of the first output item and of the last output delta; see request-log-generation-window.ts. */
@@ -1303,11 +1305,18 @@ export function noteAffinityMove(
  * one: a stored Pool account and the main login rotating as `main-pool` (#4546, #7799). A keyed
  * caller-owned main can also carry one. A move reads as an event with its cause.
  */
-export function noteCodexSelectionAffinity(logCtx: RequestLogContext, authCtx: CodexAuthContext): void {
+export function noteCodexSelectionAffinity(
+  logCtx: RequestLogContext,
+  authCtx: CodexAuthContext,
+  config?: Pick<OcxConfig, "codexAccounts">,
+): void {
   const decision = authCtx.affinityDecision;
   if (!decision) return;
   logCtx.affinity = decision.move;
   logCtx.affinityReason = decision.reason;
+  if (decision.returnedFromDetourAccountId && config) {
+    logCtx.returnedFromTransientDetourAccount = codexPoolAccountLogLabel(decision.returnedFromDetourAccountId, config);
+  }
 }
 
 /**

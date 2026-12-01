@@ -17,12 +17,15 @@ import { createHash, randomUUID } from "node:crypto";
 export const TURN_STATE_HEADER = "x-codex-turn-state";
 /** Where the provider fetch attaches a send's binding on the RequestInit it hands the WebSocket upstream. */
 export const TURN_STATE_BINDING_INIT: unique symbol = Symbol("opencodex.turn-state-binding");
+/** Where the provider fetch attaches an advisory turn-state observer for translated routes on WebSocket sends. */
+export const TURN_STATE_OBSERVER_INIT: unique symbol = Symbol("opencodex.turn-state-observer-init");
 export const TURN_STATE_OWNER: unique symbol = Symbol("opencodex.required-turn-state-owner");
 export type TurnStateOwner = NonNullable<ReturnType<typeof requiredTurnStateOwner>>;
 export interface TurnStateConstrained { [TURN_STATE_OWNER]?: TurnStateOwner }
 export class CodexTurnStateOwnerUnavailableError extends Error {
   constructor() { super("The credential for this send does not own a usable turn state; nothing was sent to it."); }
 }
+export const TURN_STATE_VALUE = /^[A-Za-z0-9._~+/=:-]{1,8192}$/;
 const HANDLE_PREFIX = "ocx-ts-";
 const HANDLE = /^ocx-ts-[0-9a-f]{32}$/;
 const MAX_HANDLES = 4096;
@@ -31,10 +34,53 @@ const HANDLE_TTL_MS = 6 * 60 * 60 * 1000;
 type Entry = { value: string; binding: string; expiresAt: number };
 const byHandle = new Map<string, Entry>();
 const byBoundValue = new Map<string, string>();
+const byAdvisoryKey = new Map<string, Entry>();
 
 // The admitted caller of the request being served. Admission records it; the provider fetch reads it.
-type CallerScope = { caller?: string; owner?: ComboTurnStateOwner };
+type CallerScope = { caller?: string; owner?: ComboTurnStateOwner; advisoryTurnStateKey?: string };
 const callerScope = new AsyncLocalStorage<CallerScope>();
+
+/** Bind (or explicitly clear with `undefined`) the advisory translated-session turn-state key for this call tree. */
+export function withAdvisoryTurnStateKey<T>(key: string | undefined, run: () => T): T {
+  return callerScope.run({ ...callerScope.getStore(), advisoryTurnStateKey: key }, run);
+}
+
+/** Current translated-session key for advisory turn-state retention, if this call tree opted in. */
+export function currentAdvisoryTurnStateKey(): string | undefined {
+  return callerScope.getStore()?.advisoryTurnStateKey;
+}
+
+/** Remember an upstream `x-codex-turn-state` token for a translated thread bound to `(caller, provider, account)`. */
+export function rememberAdvisoryTurnState(
+  advisoryKey: string,
+  binding: string,
+  value: string,
+  now = Date.now(),
+): void {
+  if (!advisoryKey || !binding || value.startsWith(HANDLE_PREFIX) || !TURN_STATE_VALUE.test(value)) return;
+  byAdvisoryKey.delete(advisoryKey);
+  byAdvisoryKey.set(advisoryKey, { value, binding, expiresAt: now + HANDLE_TTL_MS });
+  while (byAdvisoryKey.size > MAX_HANDLES) {
+    const oldest = byAdvisoryKey.keys().next().value;
+    if (oldest === undefined) break;
+    byAdvisoryKey.delete(oldest);
+  }
+}
+
+/** Look up a remembered advisory turn-state token; mismatches and expirations miss silently. */
+export function lookupAdvisoryTurnState(
+  advisoryKey: string,
+  binding: string,
+  now = Date.now(),
+): string | undefined {
+  const entry = byAdvisoryKey.get(advisoryKey);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= now) {
+    byAdvisoryKey.delete(advisoryKey);
+    return undefined;
+  }
+  return entry.binding === binding ? entry.value : undefined;
+}
 
 /** Run one request (or one WebSocket frame) with its own caller slot. */
 export function runTurnStateCallerScope<T>(run: () => T): T {
@@ -247,5 +293,6 @@ export function redeemOutboundTurnState(init: RequestInit | undefined, binding: 
 export function resetTurnStateHandlesForTests(): void {
   byHandle.clear();
   byBoundValue.clear();
+  byAdvisoryKey.clear();
   lastMismatchNotice = 0;
 }

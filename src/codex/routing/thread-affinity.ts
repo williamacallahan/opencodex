@@ -109,6 +109,8 @@ export type CodexAffinityReason = keyof typeof CODEX_AFFINITY_REASONS;
 export interface CodexAffinityDecision {
   move: CodexAffinityMove;
   reason: CodexAffinityReason;
+  /** Pool account that served this thread on transient detour just before returning home. */
+  returnedFromDetourAccountId?: string;
 }
 
 /** The decision to report once a binding has been released and selection starts over. */
@@ -669,4 +671,30 @@ export function adoptLegacyLineageAffinity(
   adoptLegacyAffinityForScope(threadId, legacyKey, now, threadAffinityScope(quotaScope));
   const detourScope = modelDetourAffinityScope(modelId, quotaScope);
   if (detourScope) adoptLegacyAffinityForScope(threadId, legacyKey, now, detourScope);
+}
+
+/** Consume a cleared transient detour record when the thread returns to its home account. */
+export function takeTransientDetourReturnAccountId(
+  entry: Pick<ThreadAffinityEntry, "accountId" | "transientHoldSince" | "transientDetourAccountId">,
+): string | undefined {
+  const detour = entry.transientDetourAccountId !== undefined && entry.transientDetourAccountId !== entry.accountId
+    ? entry.transientDetourAccountId
+    : undefined;
+  delete entry.transientHoldSince;
+  delete entry.transientDetourAccountId;
+  return detour;
+}
+
+/** Record an active same-request transient detour without arming a hold timer, so returning home preserves provenance. */
+export function noteThreadTransientDetour(
+  threadId: string | undefined,
+  homeAccountId: string,
+  detourAccountId: string,
+  quotaScope?: CodexQuotaScope,
+  modelId?: string,
+): void {
+  if (!threadId || homeAccountId === detourAccountId) return;
+  const entry = (modelId !== undefined ? getModelDetourAffinity(threadId, modelId, quotaScope) : undefined)
+    ?? getThreadAffinity(threadId, quotaScope);
+  if (entry?.accountId === homeAccountId) entry.transientDetourAccountId = detourAccountId;
 }

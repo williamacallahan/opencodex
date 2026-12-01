@@ -21,7 +21,7 @@ import { AnthropicRequestError, isRec, type Rec } from "./inbound-records";
 import { resolveInboundModel, effortForThinkingBudget, effortFromOutputConfig, formatFromOutputConfig } from "./inbound-model-options";
 import { systemToInstructions, toolsToResponses, toolChoiceToResponses } from "./inbound-content-options";
 import { stabilizeClaudeInstructionsForPromptCache } from "./inbound-cache-stabilize";
-import { decodeReasoningEnvelope, encodeReasoningEnvelope, nativeReasoningReplayPlan, OCX_REASONING_PREFIX, type NativeReasoningReplayDecision } from "../responses/reasoning-envelope";
+import { decodeReasoningEnvelope, encodeReasoningEnvelope, nativeReasoningReplayPlan, quantizedNativeReasoningPruneChars, OCX_REASONING_PREFIX, type NativeReasoningReplayDecision } from "../responses/reasoning-envelope";
 import { inlineDocumentMarker } from "../responses/inline-document";
 import { createTranslatorBudget, type TranslatorBudget } from "../lib/translator-budget";
 import { jsonUtf8Bytes } from "../lib/json-byte-size";
@@ -437,12 +437,21 @@ export function fitNativeReasoningReplayToBudget(
   if (replay.size === 0 || !Array.isArray(input)) return replay;
   let shortfall = copies * jsonUtf8Bytes(body) - budget.snapshot().admissionHeadroomBytes;
   if (shortfall <= 0) return replay;
+  // Advance past the cutoff by the same quantized char step used in nativeReasoningReplayPlan so subsequent turns stay cache-stable.
+  const minDropChars = quantizedNativeReasoningPruneChars(Math.max(1, Math.ceil(shortfall / (copies + 3))));
+  const replayedBlob = (item: unknown): string | undefined =>
+    isRec(item) && item.type === "reasoning" && typeof item.encrypted_content === "string" && replay.has(item.encrypted_content)
+      ? item.encrypted_content
+      : undefined;
+  let replayItemsLeft = 0;
+  for (const item of input as unknown[]) {
+    if (replayedBlob(item) !== undefined) replayItemsLeft++;
+  }
   let removedBytes = 0;
   let removedBlobChars = 0;
   let kept = 0;
   for (const item of input as unknown[]) {
-    const blob = shortfall > 0 && isRec(item) && item.type === "reasoning" && typeof item.encrypted_content === "string"
-      && replay.has(item.encrypted_content) ? item.encrypted_content : undefined;
+    const blob = (shortfall > 0 || (removedBlobChars < minDropChars && replayItemsLeft > 1)) ? replayedBlob(item) : undefined;
     if (blob === undefined) {
       input[kept++] = item;
       continue;
@@ -450,6 +459,7 @@ export function fitNativeReasoningReplayToBudget(
     const itemBytes = jsonUtf8Bytes(item) + 1;
     removedBytes += itemBytes;
     removedBlobChars += blob.length;
+    replayItemsLeft--;
     shortfall -= (copies + 1) * itemBytes + 2 * blob.length;
   }
   input.length = kept;

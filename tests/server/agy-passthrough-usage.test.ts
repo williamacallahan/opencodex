@@ -229,4 +229,15 @@ describe("agy generation usage", () => {
     expect(answer.bytes).toEqual(Buffer.from(body));
     expect(answer.row.usage).toBeUndefined();
   });
+
+  test("preserves an earlier cached token count when a trailing SSE chunk omits cachedContentTokenCount", async () => {
+    const firstChunk = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash",
+      usageMetadata: { promptTokenCount: 150_000, candidatesTokenCount: 10, cachedContentTokenCount: 120_000 } } })}\r\n\r\n`;
+    const trailingChunk = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash",
+      usageMetadata: { promptTokenCount: 150_000, candidatesTokenCount: 42 } } })}\r\n\r\n`;
+    reply = () => new Response(firstChunk + trailingChunk, { headers: { "content-type": "text/event-stream" } });
+    const answer = await send("streamGenerateContent");
+    expect(answer.row.usage).toMatchObject({ inputTokens: 150_000, outputTokens: 42, cachedInputTokens: 120_000 });
+    expect(answer.line).toContain("cached_tokens=120000");
+  });
 });

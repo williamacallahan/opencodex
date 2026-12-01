@@ -5,7 +5,8 @@ import { codexQuotaHasFreshUsage } from "./quota-observation-freshness";
 import { saveConfigPreservingClaudeCode } from "../config";
 import { isCodexAccountGenerationLive, registerCodexRefreshGenerationHandoff } from "./account-store";
 import { handOffThreadAffinityGeneration } from "./routing/thread-affinity";
-import { codexAccountLogLabel } from "./account-label";
+import { codexAccountLogLabel, codexPoolAccountLogLabel } from "./account-label";
+import { recordPoolSeatRelease } from "../lib/pool-seat-release";
 import { isCodexAccountPaused } from "./account-pause";
 import { clearCodexAccountPin, pinnedCodexAccountId, codexAccountPriorityFailbackEnabled, CODEX_PRIORITY_FAILBACK_REFRESH_MS } from "./account-priority";
 import { isCodexAccountUsable, type CodexAccountUsabilityOptions } from "./account-usability";
@@ -91,6 +92,7 @@ import {
   isThreadAffinityExpired,
   isThreadAffinityGenerationLive,
   peekPendingReleaseReason,
+  takeTransientDetourReturnAccountId,
   CODEX_THREAD_AFFINITY_REEVAL_INTERVAL_MS,
   CODEX_TRANSIENT_AFFINITY_HOLD_MS,
   type CodexAffinityReason,
@@ -909,14 +911,7 @@ export function resolveCodexAccountForThreadDetailed(
         && !shouldFailover(config, detourEntry.accountId, now);
       if (detourReusable) {
         detourEntry.lastUsedAt = now;
-        // Same as the ordinary lane: serving again ends the hold. Without this the marker
-        // survives recovery, and a later streak reads a hold that started before the account
-        // ever came back -- which is the pin drop this whole branch exists to prevent.
-        if (detourEntry.transientHoldSince !== undefined) delete detourEntry.transientHoldSince;
-        if (detourEntry.transientDetourAccountId !== undefined) delete detourEntry.transientDetourAccountId;
-        // Model detours follow the same affinity policy as ordinary bindings:
-        // RR/fill-first stay sticky, while quota strategy may re-evaluate an
-        // over-threshold account without changing the ordinary lane.
+        const returnedFromDetourAccountId = takeTransientDetourReturnAccountId(detourEntry);
         const cooler = reevaluateAffinityQuota(
           detourEntry,
           config,
@@ -928,7 +923,7 @@ export function resolveCodexAccountForThreadDetailed(
           bindModelDetourAffinity(threadId, cooler, now, modelId, quotaScope);
           return { status: "selected", accountId: cooler, affinity: { move: "rebound", reason: "model_lane" } };
         }
-        return { status: "selected", accountId: detourEntry.accountId, affinity: { move: "reused", reason: "model_lane" } };
+        return { status: "selected", accountId: detourEntry.accountId, affinity: { move: "reused", reason: "model_lane", ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) } };
       }
       // The model lane gets the same transient hold as the ordinary one. Without it a
       // model-scoped request drops its detour pin on three 503s and falls back to an ordinary
@@ -983,21 +978,8 @@ export function resolveCodexAccountForThreadDetailed(
       && !failoverReady
     ) {
       entry.lastUsedAt = now;
-      // Serving again ends any transient hold: the thread is home, so the detour it was
-      // parked on is no longer the answer to anything.
-      if (entry.transientHoldSince !== undefined) delete entry.transientHoldSince;
-      if (entry.transientDetourAccountId !== undefined) delete entry.transientDetourAccountId;
-      // Periodic quota re-eval: a long-lived bound thread must still switch when
-      // it crosses its effective threshold, but only onto an account that has genuine
-      // quota headroom AND is strictly cooler — moving to a destination still over
-      // the threshold just trades the warmed prompt-cache prefix for an equally hot
-      // account, which is the #4546 ping-pong.
-      // Without this the reuse branch returns before applyQuotaAutoSwitch and the
-      // thread stays pinned for the full idle TTL (the WSL "never switches" report).
-      // Over-threshold pins re-eval immediately so a depleted primary does not keep
-      // serving for up to 60s after a secondary with quota is available (#584).
-      // Non-quota strategies (RR / fill-first) keep affinity for ongoing threads —
-      // rotation is new-session-only (affinity policy A).
+      const returnedFromDetourAccountId = takeTransientDetourReturnAccountId(entry);
+      // Periodic quota re-eval: long-lived threads switch only onto strictly cooler headroom (#4546, #584).
       const cooler = reevaluateAffinityQuota(entry, config, now, quotaScope, selectionOptions);
       if (cooler) {
         if (!isIndependentCodexQuotaScope(quotaScope) && sharesActiveSelection(cooler, selectionOptions)) {
@@ -1006,7 +988,7 @@ export function resolveCodexAccountForThreadDetailed(
         bindThreadAffinity(threadId, cooler, now, quotaScope); // rebinds + resets clocks
         return { status: "selected", accountId: cooler, affinity: { move: "rebound", reason: "quota_headroom" } };
       }
-      return { status: "selected", accountId: entry.accountId, affinity: { move: "reused", reason: "healthy" } };
+      return { status: "selected", accountId: entry.accountId, affinity: { move: "reused", reason: "healthy", ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) } };
     }
     // Transient trouble on the bound account is a reason to send elsewhere, not a reason to
     // give up the conversation. Detour this request and KEEP the binding, so recovery is free
@@ -1270,6 +1252,30 @@ export function resolveCodexAccountForThreadDetailed(
   return { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) };
 }
 
+function recordCodexQuotaSeatRelease(config: OcxConfig, accountId: string, now: number): void {
+  const label = codexPoolAccountLogLabel(accountId, config);
+  if (label) recordPoolSeatRelease(label, now);
+}
+
+function releaseQuotaRefusedCodexSeat(
+  config: OcxConfig,
+  accountId: string,
+  now: number,
+  quotaScope: CodexQuotaScope | undefined,
+  meta: CodexUpstreamOutcomeMeta,
+  rotateShared: boolean,
+): void {
+  clearThreadAccountMapForAccount(accountId, "quota_refusal");
+  recordCodexQuotaSeatRelease(config, accountId, now);
+  if (!rotateShared) return;
+  notePoolRotationFailure(POOL_KEY_CODEX, accountId);
+  if (getEffectiveActiveCodexAccountId(config) !== accountId) return;
+  // Same-request 429 retry already picked via excludeAccountId — reuse it so round-robin stays single-step.
+  const reused = meta.promoteAccountId && meta.promoteAccountId !== accountId ? meta.promoteAccountId : null;
+  const fallback = reused ?? pickAlternateCodexAccount(config, accountId, now, quotaScope);
+  if (fallback) promoteActiveCodexAccount(config, fallback);
+}
+
 /** A quota write returns a callback that confirms only this entry when its body supplies capacity evidence. */
 export function recordCodexUpstreamOutcome(
   config: OcxConfig,
@@ -1474,19 +1480,10 @@ export function recordCodexUpstreamOutcome(
       setScopedHealth(accountId, quotaScope, cooldown);
       if (meta.poolReserve && ownsLease && meta.threadId && getThreadAffinity(meta.threadId, quotaScope)?.accountId === accountId) {
         deleteThreadAffinity(meta.threadId, quotaScope);
+        recordCodexQuotaSeatRelease(config, accountId, now);
       }
       if (quotaScope === "shared" && !meta.fixedAccount) {
-        clearThreadAccountMapForAccount(accountId, "quota_refusal");
-        notePoolRotationFailure(POOL_KEY_CODEX, accountId);
-        if (getEffectiveActiveCodexAccountId(config) === accountId) {
-          // Same-request 429 retry already picked via excludeAccountId — reuse it so
-          // round-robin does not advance the ring a second time.
-          const reused = meta.promoteAccountId && meta.promoteAccountId !== accountId
-            ? meta.promoteAccountId
-            : null;
-          const fallback = reused ?? pickAlternateCodexAccount(config, accountId, now, quotaScope);
-          if (fallback) promoteActiveCodexAccount(config, fallback);
-        }
+        releaseQuotaRefusedCodexSeat(config, accountId, now, quotaScope, meta, true);
       }
       return () => { capacityEvidence.confirmed = true; };
     }
@@ -1523,23 +1520,8 @@ export function recordCodexUpstreamOutcome(
     };
     setAccountHealth(accountId, cooldown);
     if (!meta.fixedAccount) {
-      clearThreadAccountMapForAccount(accountId, "quota_refusal");
-      // An independent native quota request may discover an account-wide throttle,
-      // but it still must not advance the shared RR ring or active cursor. The next
-      // shared request observes the cooldown and chooses its own fallback.
-      if (!isIndependentCodexQuotaScope(quotaScope)) {
-        notePoolRotationFailure(POOL_KEY_CODEX, accountId);
-        const effectiveActive = getEffectiveActiveCodexAccountId(config);
-        if (effectiveActive === accountId) {
-          // Same-request 429 retry already picked via excludeAccountId — reuse it so
-          // round-robin does not advance the ring a second time.
-          const reused = meta.promoteAccountId && meta.promoteAccountId !== accountId
-            ? meta.promoteAccountId
-            : null;
-          const fallback = reused ?? pickAlternateCodexAccount(config, accountId, now, quotaScope);
-          if (fallback) promoteActiveCodexAccount(config, fallback);
-        }
-      }
+      // An independent native quota request must not advance the shared RR ring or active cursor.
+      releaseQuotaRefusedCodexSeat(config, accountId, now, quotaScope, meta, !isIndependentCodexQuotaScope(quotaScope));
     }
     return () => { capacityEvidence.confirmed = true; };
   }

@@ -21,7 +21,7 @@ import { resolveProxyRoute, socks5ProxyFromEnv } from "../../lib/proxy-env";
 import type { CodexWsQuotaObserver } from "./codex-ws-metadata";
 import { CODEX_RESPONSES_HTTP_URL, CODEX_RESPONSES_WS_URL, CODEX_WS_FRAME_HEADERS, prepareCodexHttpInit, prepareCodexWsRequest } from "./codex-ws-request";
 import { codexWsExchange } from "./codex-ws-exchange";
-import { CodexTurnStateOwnerUnavailableError, TURN_STATE_OWNER, TURN_STATE_BINDING_INIT, type TurnStateConstrained } from "../turn-state-handles";
+import { CodexTurnStateOwnerUnavailableError, TURN_STATE_OWNER, TURN_STATE_BINDING_INIT, TURN_STATE_OBSERVER_INIT, type TurnStateConstrained } from "../turn-state-handles";
 import { CodexWsSession } from "./codex-ws-session";
 import { codexWsPool, codexWsReuseIdentity } from "./codex-ws-pool";
 import { codexWsCreateFrameExceedsLimit, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
@@ -156,7 +156,10 @@ export function shouldUseCodexWsUpstream(
 /** Select the bounded WS lane or HTTP fallback, forwarding receipts at physical dispatch. */
 export async function codexWsUpstreamFetch(
   url: string,
-  init: RequestInit & TurnStateConstrained & { [TURN_STATE_BINDING_INIT]?: (headers: Headers) => string },
+  init: RequestInit & TurnStateConstrained & {
+    [TURN_STATE_BINDING_INIT]?: (headers: Headers) => string;
+    [TURN_STATE_OBSERVER_INIT]?: (headers: Headers, value: string) => void;
+  },
   sseFallback: typeof globalThis.fetch,
   runtime: BunRuntimeGateInput = currentBunRuntimeIdentity(),
   onQuota?: CodexWsQuotaObserver,
@@ -265,8 +268,12 @@ export async function codexWsUpstreamFetch(
     beforeContinuation, onPhysicalDispatch: () => onPhysicalDispatch?.(frameText), onContinuationDispatch,
     preOutputRefusalHold,
     bunVersion: typeof runtime === "string" ? runtime : runtime.version,
-    metadataContext: { turnStateBinding: init[TURN_STATE_BINDING_INIT]?.(dialHeaders),
-      knownModels: prepared.model ? [prepared.model] : [], provider: "openai-codex" },
+    metadataContext: {
+      turnStateBinding: init[TURN_STATE_BINDING_INIT]?.(dialHeaders),
+      ...(init[TURN_STATE_OBSERVER_INIT] ? { onTurnState: value => init[TURN_STATE_OBSERVER_INIT]!(dialHeaders, value) } : {}),
+      knownModels: prepared.model ? [prepared.model] : [],
+      provider: "openai-codex",
+    },
   });
   return attachCredentialMask(response, mask);
 }

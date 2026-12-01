@@ -194,6 +194,12 @@ function isOversizedNativeEnvelope(signature: string, budget: TranslatorBudget):
   }
 }
 
+export function quantizedNativeReasoningPruneChars(excessChars: number): number {
+  return excessChars <= 0
+    ? 0
+    : Math.ceil(excessChars / NATIVE_REASONING_REPLAY_PRUNE_STEP_CHARS) * NATIVE_REASONING_REPLAY_PRUNE_STEP_CHARS;
+}
+
 /**
  * Decide, per thinking block (by identity), which provider-native blobs one Messages request
  * replays. Blocks absent from the result are not native envelopes and keep the translator's own
@@ -238,7 +244,7 @@ export function nativeReasoningReplayPlan(
   }
   let excess = total - NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS;
   if (excess <= 0) return plan;
-  let drop = Math.ceil(excess / NATIVE_REASONING_REPLAY_PRUNE_STEP_CHARS) * NATIVE_REASONING_REPLAY_PRUNE_STEP_CHARS;
+  let drop = quantizedNativeReasoningPruneChars(excess);
   let next = 0;
   while (drop > 0 && next < candidates.length && candidates[next]!.turn < turn) {
     const completed = candidates[next]!.turn;
@@ -248,9 +254,10 @@ export function nativeReasoningReplayPlan(
       excess -= candidates[next]!.chars;
     }
   }
-  for (; excess > 0 && next < candidates.length; next++) {
+  for (; next < candidates.length && (excess > 0 || (drop > 0 && next < candidates.length - 1)); next++) {
     plan.set(candidates[next]!.block, "omit");
     excess -= candidates[next]!.chars;
+    drop -= candidates[next]!.chars;
   }
   return plan;
 }

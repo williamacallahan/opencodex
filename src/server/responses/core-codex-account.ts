@@ -1,6 +1,6 @@
 import { TURN_STATE_HEADER } from "../turn-state-handles";
 import { isPlainObject } from "../../lib/plain-data";
-import { getThreadAffinity, peekConversationStateIssuer } from "../../codex/routing/thread-affinity";
+import { getThreadAffinity, noteThreadTransientDetour, peekConversationStateIssuer } from "../../codex/routing/thread-affinity";
 import { conversationStateAccountId, releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
 import { captureAccountAutoPauseAttempt, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
@@ -12,6 +12,7 @@ import {
   recordCodexUpstreamOutcome,
   computeQuotaCooldown,
   formatCodexProviderForLog,
+  codexQuotaScopeForModel,
 } from "../../codex/routing";
 import { claimMainQuotaDispatchForWs, isMainQuotaDispatchLive, renewMainQuotaDispatchForAttempt, type MainQuotaDispatch } from "../../codex/main-account-cache";
 import type { CodexWsQuotaObserver } from "./codex-ws-metadata";
@@ -97,6 +98,7 @@ import {
 import {
   recordAdapterReasoning,
   recordAdapterTier,
+  noteAffinityMove,
   noteProviderAttemptSend,
 } from "../request-log";
 import { codexAuthContextLogLabel } from "../../codex/account-label";
@@ -1119,6 +1121,9 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
                 options.onCodexAuthContextResolved?.(retryAuthCtx);
                 route.provider = retryProvider;
                 logCtx.provider = formatCodexProviderForLog(route.providerName, retryAuthCtx.accountId, config);
+                if (retryAuthCtx.accountId !== firstAuthCtx.accountId && isTransientUpstreamStatus(outcomeStatus)) {
+                  noteAffinityMove(logCtx, "detour", "transient");
+                }
               }
               if (!transient && logCtx.activeAttempt && logCtx.activeAttempt.status < 100) logCtx.activeAttempt.status = firstResponse.status;
               return true;
@@ -1256,6 +1261,16 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
     // alternate account returns a successful HTTP response; otherwise the combo may
     // still need the first account for its next target.
     recordFirstOutcome();
+  }
+  if (upstreamResponse.ok && firstAuthCtx.accountId && retryAuthCtx.accountId
+    && retryAuthCtx.accountId !== firstAuthCtx.accountId && isTransientUpstreamStatus(outcomeStatus)) {
+    noteThreadTransientDetour(
+      firstAuthCtx.affinityKey,
+      firstAuthCtx.accountId,
+      retryAuthCtx.accountId,
+      codexQuotaScopeForModel(route.modelId),
+      route.modelId,
+    );
   }
   return {
     kind: "retried",
