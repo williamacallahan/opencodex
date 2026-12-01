@@ -682,9 +682,18 @@ the selected account's credential. No client needs the pool's individual tokens.
 - Existing account selection, pacing, scope checks and quota observation remain active.
   Selection and credential refresh happen before sending. After sending, the first response
   wins: no automatic retry, redirect following, account failover or translation fallback.
+  The gateway still makes one upstream send per request. It replaces one response: when a
+  Claude Code generation request is refused for a spent usage limit and the gateway can show that
+  the refused account stays excluded for that model for the next retry while another account can
+  authenticate, it answers with a short retryable 429 (no Anthropic rate-limit headers) instead
+  of Anthropic's limit message. Claude Code then retries on its own; that retry goes through
+  normal admission, so it is not guaranteed to succeed, and the other account can still reject
+  request metadata bound to the first account. A shared-quota refusal cools the account and
+  releases its sessions; a family-only refusal excludes the account for that model only. Without
+  such an alternate, the upstream refusal is forwarded and Claude Code shows the limit message.
   Passive OAuth refusal handling can mark a revoked token for reauthentication or record a
   cooldown/admission pause for later requests; optional account auto-pause still applies.
-- Responses retain their status and body bytes. Broken streams terminate without appended
+- Except for that one replaced refusal, responses retain their status and body bytes. Broken streams terminate without appended
   error events or repaired SSE delimiters. Token counting calls upstream, not a local estimator.
 - Final send checks refuse changed bodies, destinations or end-to-end headers. This can reject
   configurations that need model rewriting, provider header overrides, custom fetch transports,
@@ -736,7 +745,7 @@ combos that could select Anthropic are refused before an upstream call. Policy r
 nested combo targets are also refused, including after a fast or effort row selects its base route.
 Invalid bodies receive a separate error message; model names echoed in refusals are capped at
 200 characters. Logged refusals before lane selection include `x-opencodex-request-id`, while
-strict responses retain their upstream headers. Native token counts call Anthropic with the original
+strict responses retain their upstream headers, except for the replaced quota refusal described in the strict gateway section. Native token counts call Anthropic with the original
 bytes; routed token counts return the ordinary local estimate. This prefix is public-listener only.
 
 ## Claude Desktop on a connected remote hub
@@ -1468,10 +1477,9 @@ without the opening item the first load re-reads the whole prompt uncached (0 of
 measured) and only later loads are append-only; with it the first load reads 99.1% from cache. A
 selected destination must therefore accept an empty bundle as well as a filled one.
 
-A relay can change the request when it sees the item. codex-lb marks any request that carries
-`additional_tools` as Responses Lite and sets `parallel_tool_calls` to false, so a selected
-`codex-lb` route answers with one tool call per response where the same model on a direct ChatGPT
-route keeps making several. Select such a relay only when serial tool calls are acceptable.
+A relay can change the request when it sees the item. codex-lb treats a request as Responses Lite
+only when it has no top-level `tools`, so a projected Claude Code request, which keeps its top-level
+catalog beside the item, keeps parallel tool calls on a selected `codex-lb` route.
 
 The optimization needs a string `metadata.user_id` and an eager declared `ToolSearch` function.
 Unused deferred definitions stay out of the initial catalog before discovery as well as after it;

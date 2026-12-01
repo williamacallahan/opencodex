@@ -89,7 +89,18 @@ refusal still records its cooldown for subsequent independent requests. OAuth re
 generation-fenced refusal owner with `canRetry: false`: revoked-token reauthentication, account cooldowns,
 rate admission and affinity settlement affect subsequent requests only. No recovery candidate is selected
 or refreshed by that observation. Optional auto-pause retains its existing policy and incarnation fences. The first response retains
-its status and entity bytes, including malformed SSE tails and unknown fields. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
+its status and entity bytes, including malformed SSE tails and unknown fields, with one response-replacement
+exception; every request still makes one physical send. A generation request (never `count_tokens`) from a recognized
+Claude Code client, refused with a shared-quota or recognized family-quota 429, is answered with the hub's retryable hold
+instead of the upstream refusal when `anthropicRetryHasAlternate` proves, read-only after the settlement and against the
+route re-resolved at that moment, that the refused account stays excluded for the route and model past the advertised
+delay plus `ANTHROPIC_RETRY_HINT_MARGIN_MS`, and that another route candidate has an unexpired access token or a refresh
+grant. The hold is a 429 `rate_limit_error`, marked proxy-authored, with `retry-after: 1`, no `anthropic-ratelimit-*`
+header and no `x-should-retry`, logged as `account_quota_retry`. The client's own retry is a new request under fresh
+admission: it is not guaranteed to succeed, and the alternate can still reject account-bound request metadata. A
+shared-quota refusal cools the account and releases its sessions; a family-only refusal excludes the account for that
+model only. In every other case (any condition unproven, a cancelled caller, a changed route, another client,
+`count_tokens`, transient or headerless 429s) the upstream refusal is forwarded unchanged. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
 failure terminates the body without synthetic frames. Bounded usage observation decodes gzip/deflate
 separately from forwarding; unsupported or malformed coding and inspection overflow leave usage
 unresolved rather than inventing it. Counting goes upstream and settles as non-generation work.
@@ -114,3 +125,5 @@ The strict blocks in `tests/claude-integration/messages-native.test.ts` and
 `tests/claude-integration/messages-native-oauth.test.ts` use synthetic credentials and actual loopback
 HTTP boundaries. They compare bytes independently of production serializers and test fail-closed
 mutations, scope, OAuth selection, first-response errors and cancellation.
+
+> Decision record: [ADR-9901](../decisions/ADR-9901-strict-messages-quota-retry.md)

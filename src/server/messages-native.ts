@@ -94,6 +94,7 @@ import {
 import { stampApiKeyAccountLabel } from "../providers/label";
 import { publicOAuthErrorPresentation, OAuthAccountPausedError, OAuthLoginRequiredError, publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { AnthropicAccountCooldownError, formatAnthropicProviderForLog, anthropicRoutingFor } from "../oauth/anthropic-routing";
+import { classifyAnthropic429 } from "../oauth/anthropic-rate-limit-policy";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import { resolveProtocolSettings } from "../protocols/settings";
 import { addProtocolEntryReason, markProtocolBlocked } from "../protocols/trace";
@@ -438,6 +439,9 @@ export function handleNativeMessages(options: HandleNativeMessagesOptions): Prom
   };
   return runNativeMessagesAttempt({ ...options, finishLog }, attemptHandle);
 }
+
+/** The client retry delay a quota hold advertises, and the delay the routing owner proves the refused account stays excluded past. */
+const QUOTA_RETRY_HINT_DELAY_MS = 1_000;
 
 /** Execute on the ingress or combo's existing attempt, never opening a second final-row owner. */
 async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemptHandle: InferenceAttempt): Promise<Response> {
@@ -1101,6 +1105,23 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   dispatchMask ??= responseCredentialMask(response, activeRequest.headers);
   if (options.integrity) {
     settleDistributedFailure();
+    // A quota refusal whose retry is sure to leave the refused account is answered with a retryable hold.
+    // Every condition fails closed to forwarding the upstream refusal: a verified Claude Code client, a
+    // live caller, the route still current and re-resolved, and the routing owner's proof of an alternate.
+    const quotaKind = response.status === 429 && oauthBinding && !options.integrity.countTokens
+      && logCtx.client === "claude_code" && !req.signal.aborted && !upstream.signal.aborted
+      ? classifyAnthropic429(response.headers) : undefined;
+    const freshRoute = (quotaKind === "shared-quota" || quotaKind === "family-quota") && oauthBinding && nativeOAuthRouteIsCurrent(oauthBinding)
+      ? resolveAnthropicModelRouteForInstance(oauthBinding.instance, config, route.modelId) : undefined;
+    if (freshRoute && !freshRoute.error && oauthBinding
+      && anthropicRoutingFor(nativeInstance!).anthropicRetryHasAlternate(Date.now(), freshRoute.decision, route.modelId, oauthBinding.snapshot.accountId, QUOTA_RETRY_HINT_DELAY_MS)) {
+      discard(response);
+      cleanupAbort();
+      logCtx.errorCode = "account_quota_retry";
+      const retryable = markProxyError(fail(429, "The Claude account serving this session reached its usage limit; retry to continue on another account.", "rate_limit_error"));
+      retryable.headers.set("retry-after", formatClientRetryAfter(QUOTA_RETRY_HINT_DELAY_MS / 1000)!);
+      return retainUpstreamMessagesRequestId(retryable, response.headers);
+    }
     response = await publicStrictMessagesResponse(response, dispatchMask, upstream.signal);
     const headers = response.headers;
     const sse = isEventStream(headers);

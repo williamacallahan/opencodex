@@ -17,7 +17,7 @@ import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelPer
  * backoff. Classified entitlement/billing 403s use a ten-minute default cooldown.
  * Token refresh failures retain the existing store needsReauth policy.
  */
-import { clearAllAnthropicRatePauses, anthropicRatePolicyFor, classifyAnthropic429, anthropicRetryAfterMs } from "./anthropic-rate-limit-policy";
+import { ANTHROPIC_RETRY_HINT_MARGIN_MS, clearAllAnthropicRatePauses, anthropicRatePolicyFor, classifyAnthropic429, anthropicRetryAfterMs } from "./anthropic-rate-limit-policy";
 import { REFRESH_SKEW_MS } from "./refresh-policy";
 import { captureOAuthAccountSelection, commitOAuthAccountSelection, credentialGeneration, getAccountSet, getAccountCredential, getAccountCredentialWithStatus } from "./store";
 import type { OAuthAccessSnapshot } from "./index";
@@ -348,6 +348,7 @@ type RoutingFacadeSymbol =
   | "getAnthropicPoolRetryAfterSeconds"
   | "anthropicPoolCooldownError"
   | "anthropicPoolUsageLimitAfterRefusal"
+  | "anthropicRetryHasAlternate"
   | "pickAlternateAnthropicAccount"
   | "resolveAnthropicAccountForSession"
   | "resolveAnthropicDispatchAccountId"
@@ -836,6 +837,28 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   function anthropicPoolUsageLimitAfterRefusal(now = Date.now(), decision: AnthropicRouteDecision | null = null, model?: string): AnthropicAccountCooldownError | null {
     const refusal = anthropicPoolCooldownError(now, decision, model);
     return refusal.usageLimit === null ? null : refusal;
+  }
+
+  /**
+   * True only when a client retry sent `retryDelayMs` from now is sure to leave the refused account:
+   * the account is excluded for this route and model for longer than the delay plus a margin (a hold
+   * deadline, or no deadline at all: paused, needs reauth, unusable credential), and another
+   * admissible account can still authenticate then (unexpired access token or a refresh grant).
+   * Read-only; false whenever either fact is not proven.
+   */
+  function anthropicRetryHasAlternate(now: number, decision: AnthropicRouteDecision | null, model: string, refusedAccountId: string, retryDelayMs: number): boolean {
+    const set = getAccountSet(PROVIDER);
+    if (!set) return false;
+    const horizon = now + retryDelayMs + ANTHROPIC_RETRY_HINT_MARGIN_MS;
+    const candidates = routeCandidates(getEligibleAnthropicAccounts(now, model, set), decision);
+    if (candidates.includes(refusedAccountId)) return false;
+    const refused = set.accounts.find(account => account.id === refusedAccountId);
+    const withoutDeadline = !refused || refused.paused === true || refused.needsReauth === true || !isPoolCredentialUsable(refusedAccountId, now, set);
+    if (!withoutDeadline && (anthropicAccountHold(refusedAccountId, now, model)?.until ?? 0) < horizon) return false;
+    return candidates.some(id => {
+      const credential = set.accounts.find(account => account.id === id)?.credential;
+      return credential !== undefined && (credential.refresh !== "" || credential.expires > horizon);
+    });
   }
 
   function pickLowestUsage(
@@ -1595,7 +1618,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     clearAnthropicAccountCooldown, clearAnthropicAccountCooldownForReset, clearAnthropicAccountCooldownForReading, sweepExpiredAnthropicRoutingHealth, clearAnthropicAccountPoolState,
     anthropicSessionAffinitySizeForTests, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
     forgetAnthropicFailoverQuorum, getAnthropicPoolRetryAfterSeconds, anthropicPoolCooldownError,
-    anthropicPoolUsageLimitAfterRefusal, pickAlternateAnthropicAccount,
+    anthropicPoolUsageLimitAfterRefusal, anthropicRetryHasAlternate, pickAlternateAnthropicAccount,
     resolveAnthropicAccountForSession, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity, moveAnthropicSessionAffinity,
     clearAnthropicSessionAffinityForAccount, rotateAnthropicAccountOn429, rotateAnthropicAccountOnRefusal,
     recordAnthropicAccount429, recordAnthropicAccountRefusal, promoteAnthropicActiveAccount,
@@ -1722,6 +1745,10 @@ export function anthropicPoolCooldownError(now = Date.now(), decision: Anthropic
 
 export function anthropicPoolUsageLimitAfterRefusal(now = Date.now(), decision: AnthropicRouteDecision | null = null, model?: string): AnthropicAccountCooldownError | null {
   return anthropicRoutingFor("anthropic").anthropicPoolUsageLimitAfterRefusal(now, decision, model);
+}
+
+export function anthropicRetryHasAlternate(now: number, decision: AnthropicRouteDecision | null, model: string, refusedAccountId: string, retryDelayMs: number): boolean {
+  return anthropicRoutingFor("anthropic").anthropicRetryHasAlternate(now, decision, model, refusedAccountId, retryDelayMs);
 }
 
 export function pickAlternateAnthropicAccount(
