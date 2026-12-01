@@ -211,12 +211,13 @@ describe("a build that must not write", () => {
       requestId: `wide-${index}`, timestamp: AT + index, provider: `provider-${index % 1000}-${"x".repeat(600)}`, clientHost: `host-${index % 97}`, model: "m", status: 200, durationMs: 1,
       usageStatus: "reported", usage: { inputTokens: 10, outputTokens: 1 },
     })));
-    const published = publishSegment(fixture, fixture.ownerCatalog(binding), { content: wide });
+    const published = publishSegment(fixture, fixture.ownerCatalog(binding), { content: wide, rows: { known: true, firstMs: AT, lastMs: AT + 4_999 } });
     fixture.closeCatalogs();
 
     expect(await runCatalogTotals({ home: fixture.home, segmentId: published.segmentId }, { spawn: testWorker })).toEqual({ kind: "failed", failure: { reason: "build-error" } });
     expect(readdirSync(fixture.storeDir).filter(name => name === `totals-${published.segmentId}.json`)).toEqual([]);
-    expect(records().find(record => record.segmentId === published.segmentId)).toEqual({ segmentId: published.segmentId, phase: "reserved" });
+    expect(records().find(record => record.segmentId === published.segmentId)).toBeUndefined();
+    expect(fixture.durable(binding, catalog => catalog.archiveExpiryCandidate(published.segmentId))).toMatchObject({ raw: { segmentId: published.segmentId }, totals: null });
     expect(CATALOG_TOTALS_MAX_BYTES).toBe(4 * 1024 * 1024);
   });
 

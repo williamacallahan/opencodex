@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { queueCatalogBatch, queueCatalogSegmentTotals, setCatalogBuildClockForTests } from "../../src/usage/archive-catalog-entries";
+import { entryBuildFailure, queueCatalogBatch, queueCatalogSegmentTotals, setCatalogBuildClockForTests } from "../../src/usage/archive-catalog-entries";
 import { readArchiveListing } from "../../src/usage/archive-query";
 import { settleLedgerTrim } from "../../src/usage/ledger-retention";
 import { publishSegment } from "../helpers/published-segment";
@@ -27,6 +27,24 @@ test("failed catalog totals remain outstanding until a delayed retry attaches th
   now += 60_001;
   expect(await queueCatalogBatch((await readArchiveListing(fixture.home)).segments, 4, { spawn: testWorker })).toBe(0);
   expect((await readArchiveListing(fixture.home)).segments.find(entry => entry.catalog?.raw.segmentId === raw.segmentId)?.catalog?.totals).toBeDefined();
+});
+
+test("a timed-out build is reported and waits for its retry delay", async () => {
+  setCatalogBuildClockForTests(() => 1_000_000);
+  const binding = fixture.bound();
+  const raw = publishSegment(fixture, fixture.ownerCatalog(binding), { content: row("timeout") });
+  fixture.closeCatalogs();
+  const silent = (): Worker => {
+    const worker = testWorker();
+    worker.postMessage = (() => {}) as Worker["postMessage"];
+    return worker;
+  };
+  const entries = (await readArchiveListing(fixture.home)).segments;
+  await queueCatalogBatch(entries, 4, { spawn: silent, attemptMs: 25 });
+  const entry = (await readArchiveListing(fixture.home)).segments.find(candidate => candidate.catalog?.raw.segmentId === raw.segmentId)!;
+  expect(entryBuildFailure(entry)).toEqual({ reason: "build-error" });
+  expect(await queueCatalogBatch([entry], 4, { spawn: testWorker })).toBe(1);
+  expect(fixture.durable(binding, catalog => catalog.totalsRecords())).toEqual([]);
 });
 
 test("a segment whose totals build keeps failing stops being counted once its retry delay reaches the cap", async () => {
