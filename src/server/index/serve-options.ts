@@ -778,7 +778,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
         }
         const { serializePersistedCatalog, persistedCodexVersion, MAX_REMOTE_CATALOG_BYTES } = await import("../catalog-download");
-        const serialized = await serializePersistedCatalog();
+        // A scoped key gets only the rows its scope reaches, the same listing /v1/models applies.
+        const catalogListing = scopedModelListing(config, admission, selector => routeConcreteModel(config, selector));
+        const { scopeSerializedCatalog } = await import("../scoped-catalog-rows");
+        const serialized = scopeSerializedCatalog(await serializePersistedCatalog(), config, catalogListing);
         if (serialized.body === null) {
           // Built directly rather than through formatErrorResponse: that helper derives
           // `code` from the status and message via classifyError, and these two need stable,
@@ -889,7 +892,14 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const { oauthLoginSummary } = await import("../../oauth");
         // `true` masks emails, but the projection drops the field entirely; passing the mask
         // anyway means a future refactor that starts copying fields cannot leak a raw address.
-        const body = JSON.stringify(buildHubState(config, oauthLoginSummary(true), VERSION));
+        const hubListing = scopedModelListing(config, admission, selector => routeConcreteModel(config, selector));
+        const { slugListedForScope } = await import("../scoped-catalog-rows");
+        const body = JSON.stringify(buildHubState(
+          config,
+          oauthLoginSummary(true),
+          VERSION,
+          hubListing.desktopAdmit ? { provider: hubListing.providerReachable, slug: slug => slugListedForScope(config, hubListing, slug) } : undefined,
+        ));
         const bytes = Buffer.byteLength(body);
         if (bytes > MAX_HUB_STATE_BYTES) {
           return withCors(

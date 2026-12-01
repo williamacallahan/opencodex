@@ -364,6 +364,15 @@ export function scopedComboTargetRoute<Route extends ScopedRoute>(
   } catch { return undefined; }
 }
 
+/** Could this scope admit some model of this provider? A model entry that names another provider does not count. */
+function providerMayServeUnderScope(scope: AdmissionModelScope | undefined, providerName: string): boolean {
+  if (!scope) return true;
+  if (scope.allOf?.some(part => !providerMayServeUnderScope(part, providerName))) return false;
+  if (!providerAllowedByScope(scope, providerName)) return false;
+  const prefix = normalize(providerName) + "/";
+  return scope.models.length === 0 || scope.models.some(model => !model.includes("/") || model.startsWith(prefix));
+}
+
 /**
  * What the admitted key may see in every model-list format: a row is listed exactly when its
  * DECLARED provider and model id are in the key's scope, as the OpenAI list has always done. This is
@@ -392,12 +401,15 @@ export function scopedModelListing(
     return combo?.targets.some(target => (metered || !target.metered)
       && scopedComboTargetRoute(scope, target, routeConcrete) !== undefined) ?? false;
   };
+  /** Whether the scope can admit any model of this provider; a provider-level fact, never a model id. */
+  const providerReachable = (providerName: string): boolean => providerMayServeUnderScope(scope, providerName);
   const virtualCombos = !preservesPhysicalComboProvider(config);
   const routed = (model: { provider: string; id: string }): boolean => !scope
     || (model.provider === COMBO_NAMESPACE && virtualCombos ? comboListed(model.id) : allows(model.provider, model.id));
   return {
     native,
     routed,
+    providerReachable,
     /** Desktop rows carry their typed destination, so a provider named `native` is never mistaken for OpenAI. */
     desktopAdmit: scope
       ? (destination: { native: boolean; provider: string; id: string }): boolean => destination.native ? native(destination.id) : routed(destination)
