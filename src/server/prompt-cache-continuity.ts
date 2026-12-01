@@ -75,7 +75,16 @@ export interface ContinuityTurn {
 }
 
 export type ContinuityEstimate = Pick<ReuseClassification, "reuse_expectation" | "reuse_reason" | "expected_cached_tokens">
-  & { break_cause?: CacheBreakCause };
+  & {
+    break_cause?: CacheBreakCause;
+    /**
+     * The account the previous turn was served by, when this turn's account differs. Reported
+     * whatever the verdict says, because an expired cache or a rewritten prompt still moved.
+     */
+    account_move_from?: string;
+    /** When that previous turn started; a release after it is what moved the conversation. */
+    account_move_since?: number;
+  };
 
 interface PreviousTurn {
   provider: string;
@@ -132,10 +141,17 @@ export class PromptCacheContinuity {
     if (overlapped) return undefined;
 
     if (!previous) return { reuse_expectation: "fill", reuse_reason: "no_observed_predecessor" };
+    // The account change is reported beside the verdict, not only as `credential_changed`: an
+    // expired cache and a rewritten prompt win the race below, and both still moved the conversation
+    // onto another account. The outcome line labels the move the pool itself caused. A change of
+    // provider family is not an account move; its own verdict (`cache_domain_changed`) reports it.
+    const move = previous.provider === turn.provider && previous.account !== turn.account
+      ? { account_move_from: previous.account, account_move_since: previous.startedAt }
+      : {};
     const horizon = CHATGPT_PROVIDERS.has(turn.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
-    if (turn.startedAt - previous.finishedAt > horizon) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed" };
-    if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed" };
-    if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed" };
+    if (turn.startedAt - previous.finishedAt > horizon) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move };
+    if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...move };
+    if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };
     if (turn.promptTokens < previous.promptTokens * REWRITTEN_SHARE) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
 
     const warm = Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;

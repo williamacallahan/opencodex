@@ -34,6 +34,7 @@ import {
 } from "../codex/pool-rotation";
 import type { OcxAccountPoolQuotaWindow, OcxAccountPoolRotationStrategy, OcxConfig } from "../types";
 import { sweepExpiredOnWrite } from "../lib/state-store-sweeper";
+import { recordPoolSeatRelease } from "../lib/pool-seat-release";
 import { retainedUtf8Bytes } from "../lib/admission";
 import { resolveAnthropicModelRouteForInstance, routeCandidates, type AnthropicRouteDecision } from "./anthropic-model-routes";
 import type { ProviderQuota } from "../providers/quota-types";
@@ -1366,6 +1367,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     console.warn(`[${instance}-pool] ${status === 403 ? "account unavailable (403)" : "usage limit (429)"} on ${formatAnthropicAccountOrdinal(failedAccountId)};`
       + ` held ${Math.max(1, Math.ceil(cooldownMs / 1000))}s, its sessions move on their next turn`);
     clearAnthropicSessionAffinityForAccount(failedAccountId);
+    // Every conversation bound to this seat moves on its next turn because the seat ran out, not
+    // because its account changed for any other reason: the outcome line names that cause.
+    if (status === 429) recordPoolSeatRelease(formatAnthropicProviderForLog(instance, failedAccountId), now);
     notePoolRotationFailure(poolKey, failedAccountId);
     // The refused account changed the eligible roster even when no retry send remains.
     quorumCache = null;

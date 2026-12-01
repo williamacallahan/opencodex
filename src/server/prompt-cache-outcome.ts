@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { poolSeatReleaseAt } from "../lib/pool-seat-release";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
 import { PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, recordPromptCacheBreak } from "./prompt-cache-breaks";
 import type { RequestLogContext } from "./request-log";
@@ -159,6 +160,15 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
       ...(shape ? { shape } : {}),
     })
     : undefined;
+  // Why this turn's conversation moved onto another account, when it did. The verdict can read
+  // `expired` or `prefix_changed` instead of `credential_changed`, so the move is reported on its
+  // own: a release the pool recorded for the previous seat is the pool working as designed, and
+  // anything else is the conversation's own account change.
+  const moveFrom = estimate?.account_move_from;
+  const releasedAt = moveFrom === undefined ? undefined : poolSeatReleaseAt(moveFrom, finishedAt);
+  const accountMoveCause: "pool_usage_limit" | "credential_changed" | undefined = moveFrom === undefined ? undefined
+    : releasedAt !== undefined && estimate?.account_move_since !== undefined && releasedAt >= estimate.account_move_since
+      ? "pool_usage_limit" : "credential_changed";
   const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
@@ -197,6 +207,8 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["lost_cached_tokens", reuse.lost_cached_tokens],
     // Why an estimated turn read less than its predecessor left cached; absent when it held.
     ["break_cause", estimated ? estimate.break_cause : undefined],
+    // Why the conversation's serving account changed on this turn; absent while it held.
+    ["account_move_cause", accountMoveCause],
     // The account that served the turn, for providers whose provider_id does not carry one (the
     // Antigravity pass-through), and the harness session where no conversation id exists: a
     // conversation key served by two accounts lost its prompt cache at the provider.
