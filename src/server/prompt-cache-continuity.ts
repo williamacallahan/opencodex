@@ -95,11 +95,11 @@ interface PreviousTurn {
   /** What this turn left cached at the provider. */
   warmTokens: number;
   /**
-   * Whether any turn of this history has read cached tokens. A route that records no Claude
-   * Messages shape gives the estimate no opening to compare, so token continuity alone does not
-   * show the provider holds this prompt; only a served cached read does.
+   * Whether a turn of this history, on the same provider and account, read at least HELD_SHARE of
+   * what its predecessor left cached. A route that records no Claude Messages shape gives the
+   * estimate no opening to compare, so only a held turn shows the provider serves this prompt.
    */
-  hasReadCache: boolean;
+  hasHeldCache: boolean;
   startedAt: number;
   finishedAt: number;
   tools?: string;
@@ -135,13 +135,19 @@ export class PromptCacheContinuity {
     // Turns finish out of order: one that arrived before the remembered turn must not replace it.
     if (!previous || turn.startedAt >= previous.startedAt) {
       // Re-inserting keeps the map in recency order, so the first key is always the oldest.
+      // A cache proved on one seat does not carry to another, so only the same seat inherits it.
+      const inherited = previous !== undefined && previous.provider === turn.provider && previous.account === turn.account
+        ? previous.hasHeldCache : false;
+      // The held test the verdict uses, so a partial read never arms a whole-prompt expectation.
+      const warmed = previous === undefined ? 0
+        : Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
       this.#previous.delete(key);
       this.#previous.set(key, {
         provider: turn.provider, account: turn.account, promptTokens: turn.promptTokens,
         // Both Anthropic pools cache only up to the client's breakpoints and report what they wrote,
         // so a turn leaves its reads plus its writes cached. Every other provider caches the whole prompt.
         warmTokens: turn.anthropicInstance !== undefined ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
-        hasReadCache: turn.cachedTokens > 0 || previous?.hasReadCache === true,
+        hasHeldCache: inherited || (warmed > 0 && turn.cachedTokens >= warmed * HELD_SHARE),
         startedAt: turn.startedAt, finishedAt: turn.finishedAt,
         ...(turn.shape ? { tools: turn.shape.tools, system: turn.shape.system, firstMessage: turn.shape.firstMessage } : {}),
       });
@@ -162,13 +168,6 @@ export class PromptCacheContinuity {
     if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...move };
     if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };
     if (turn.promptTokens < previous.promptTokens * REWRITTEN_SHARE) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
-    // Without a Claude Messages shape the estimate cannot hash the opening, so token continuity
-    // alone does not show the provider holds this prompt. Expect reuse only after a turn of this
-    // history read cached tokens; a served model that never returns one would otherwise report its
-    // whole prompt as lost on every turn (infra#1581, 2026-12-01).
-    if (turn.shape === undefined && turn.cachedTokens === 0 && !previous.hasReadCache) {
-      return { reuse_expectation: "unknown", reuse_reason: "no_observed_cache_read" };
-    }
 
     const warm = Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
     // The previous turn left nothing cached (an explicit-cache turn with no breakpoint).
@@ -176,6 +175,13 @@ export class PromptCacheContinuity {
     if (turn.cachedTokens >= warm * HELD_SHARE) {
       // A held turn expects what it read, capped at what was cached, so its ordinary shortfall is never loss.
       return { reuse_expectation: "reuse", reuse_reason: "token_continuity", expected_cached_tokens: Math.min(turn.cachedTokens, warm) };
+    }
+    // Without a Claude Messages shape the estimate cannot hash the opening, so token continuity
+    // alone does not show the provider holds this prompt. Report a loss only after a held turn
+    // proved the provider serves this history's cache; a served model that never returns a cached
+    // read would otherwise report its whole prompt as lost on every turn (infra#1581, 2026-12-01).
+    if (turn.shape === undefined && !previous.hasHeldCache) {
+      return { reuse_expectation: "unknown", reuse_reason: "no_observed_cache_read" };
     }
     return { reuse_expectation: "reuse", reuse_reason: "token_continuity", expected_cached_tokens: warm, break_cause: breakCause(previous, turn) };
   }

@@ -282,37 +282,56 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(field(held, "break_streak")).toBe("0");
   });
 
-  test("a route with no request shape expects no reuse until one turn reads cache", () => {
+  test("a route with no request shape reports loss only after a turn held its cache", () => {
     resetPromptCacheBreaks();
     // The Antigravity pass-through records no Claude Messages shape. It names the served model, so
     // its turns are judged; two served models there read no cache for a day, and scoring their whole
     // prompt as lost on every turn paged opencodex-prompt-cache-break (infra#1581).
     const servedModel = "gemini-4-hydrogen-sonar";
-    const agy = { model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o6c7b2f", cacheHistoryModel: servedModel };
-    const agyTurn = (prompt: number, cached: number, startMinute: number) => turn({
+    const agy = (accountLogLabel = "o6c7b2f") => ({ model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel, cacheHistoryModel: servedModel });
+    const agyTurn = (prompt: number, cached: number, startMinute: number, conversationId = "agy-sonar") => turn({
       provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel,
-      prompt, cached, conversationId: "agy-sonar", startMinute,
+      prompt, cached, conversationId, startMinute,
     });
 
-    const first = promptCacheOutcomeLine(agyTurn(200_000, 0, 0), agy);
+    const first = promptCacheOutcomeLine(agyTurn(200_000, 0, 0), agy());
     expect(outcome(first)).toBe("fill/no_observed_predecessor");
-    const cold = promptCacheOutcomeLine(agyTurn(201_000, 0, 1), agy);
+    const cold = promptCacheOutcomeLine(agyTurn(201_000, 0, 1), agy());
     expect(outcome(cold)).toBe("unknown/no_observed_cache_read");
     for (const absent of ["expected_cached_tokens=", "lost_cached_tokens=", "break_cause=", "break_streak="]) {
       expect(cold).not.toContain(absent);
     }
 
-    // One served cached read shows the route caches this history. After it, a turn that reads
-    // nothing is reported as loss again, so a provider drop stays visible.
-    const held = promptCacheOutcomeLine(agyTurn(202_000, 200_000, 2), agy);
+    // A held turn shows the route caches this history. After it, a turn that reads nothing is
+    // reported as loss again, so a provider drop stays visible.
+    const held = promptCacheOutcomeLine(agyTurn(202_000, 200_000, 2), agy());
     expect(outcome(held)).toBe("reuse/token_continuity");
     expect(field(held, "lost_cached_tokens")).toBe("0");
-    const loss = promptCacheOutcomeLine(agyTurn(203_000, 0, 3), agy);
+    const loss = promptCacheOutcomeLine(agyTurn(203_000, 0, 3), agy());
     expect(outcome(loss)).toBe("reuse/token_continuity");
     // 202,000 rounds down to the 128-token cache step.
     expect(field(loss, "lost_cached_tokens")).toBe("201984");
     expect(field(loss, "break_cause")).toBe("opening_unknown");
     expect(field(loss, "break_streak")).toBe("1");
+
+    // A partial read (1,024 of 200,000) does not show the route caches the whole prompt, so the
+    // cold turns after it are not whole-prompt losses and start no streak.
+    promptCacheOutcomeLine(agyTurn(200_000, 0, 0, "agy-partial"), agy());
+    const partial = promptCacheOutcomeLine(agyTurn(201_000, 1_024, 1, "agy-partial"), agy());
+    expect(outcome(partial)).toBe("unknown/no_observed_cache_read");
+    expect(partial).not.toContain("lost_cached_tokens=");
+    const afterPartial = promptCacheOutcomeLine(agyTurn(202_000, 0, 2, "agy-partial"), agy());
+    expect(outcome(afterPartial)).toBe("unknown/no_observed_cache_read");
+    expect(afterPartial).not.toContain("break_streak=");
+
+    // A held turn on one seat does not arm another seat's history: the cache it proved stayed there.
+    promptCacheOutcomeLine(agyTurn(200_000, 0, 0, "agy-move"), agy("o111111"));
+    promptCacheOutcomeLine(agyTurn(201_000, 200_000, 1, "agy-move"), agy("o111111"));
+    const moved = promptCacheOutcomeLine(agyTurn(202_000, 0, 2, "agy-move"), agy("o222222"));
+    expect(outcome(moved)).toBe("moved/credential_changed");
+    const coldOnNewSeat = promptCacheOutcomeLine(agyTurn(203_000, 0, 3, "agy-move"), agy("o222222"));
+    expect(outcome(coldOnNewSeat)).toBe("unknown/no_observed_cache_read");
+    expect(coldOnNewSeat).not.toContain("lost_cached_tokens=");
   });
 });
 
