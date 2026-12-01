@@ -21,7 +21,7 @@ import { VERSION } from "./management-api";
 import { createNativeFinalLog, type NativeFinalLog } from "./native-final-log";
 import { findOllamaRoute, linkRequestSessionLane, listOllamaRoutes, preflightOllamaRoute } from "./ollama-route-policy";
 import { DecompressedBodyTooLargeError, readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
-import { addFinalRequestLog, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, recordRequestBodyRead, type RequestLogContext } from "./request-log";
 
 const SHOW_BODY_LIMIT_BYTES = 64 * 1024;
 // Session and workflow identity only: lineage, session lanes and the workflow root's spend
@@ -185,7 +185,7 @@ export async function handleOllamaGeneration(
   const budget = createTranslatorBudget();
   let chat: Record<string, unknown>;
   try {
-    chat = ollamaToChat(kind, await readJsonRequestBody(req, budget, limit));
+    chat = ollamaToChat(kind, await readJsonRequestBody(req, budget, limit, wireBytes => recordRequestBodyRead(logCtx, wireBytes)));
   } catch (error) {
     if (req.signal.aborted) return failBeforeInner(ids, logCtx, 499, "request cancelled");
     if (error instanceof DecompressedBodyTooLargeError) return failBeforeInner(ids, logCtx, 413, "request body too large");

@@ -567,6 +567,8 @@ export function requestLogEntryFromPersistedUsage(
     provider: entry.provider,
     ...(Object.hasOwn(entry, "client") ? { client: normalizeRecordedClient(entry.client) ?? "unknown" } : {}),
     ...(entry.firstOutputMs !== undefined ? { firstOutputMs: entry.firstOutputMs } : {}),
+    ...(typeof entry.bodyReadMs === "number" && Number.isSafeInteger(entry.bodyReadMs) && entry.bodyReadMs >= 0 ? { bodyReadMs: entry.bodyReadMs } : {}),
+    ...(typeof entry.bodyBytes === "number" && Number.isSafeInteger(entry.bodyBytes) && entry.bodyBytes >= 0 ? { bodyBytes: entry.bodyBytes } : {}),
     ...(entry.genStartMs !== undefined ? { genStartMs: entry.genStartMs } : {}),
     ...(entry.lastOutputMs !== undefined ? { lastOutputMs: entry.lastOutputMs } : {}),
     ...(isKnownUsageSurface(entry.surface) ? { surface: entry.surface } : {}),
