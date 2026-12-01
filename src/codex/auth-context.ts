@@ -7,7 +7,8 @@ export type { OcxRuntimeProviderConfig } from "./auth-context-provider";
 export { stripCodexRuntimeProviderFields } from "./auth-context-provider";
 import { bindPoolCreditPolicy, poolCreditHoldResetAt, poolContextCreditHoldResetAt, poolCreditRecoveryNeeded, poolContextCreditRecoveryNeeded, poolCreditRecoveryRetryAt, poolUnavailableUntilKnownHorizon } from "./pool-credit-policy";
 import { TURN_STATE_OWNER, CodexTurnStateOwnerUnavailableError, type TurnStateConstrained, type TurnStateOwner } from "../server/turn-state-handles";
-import { hasFreshPoolReserve, hasVerifiedPoolReserve, poolLunaReserveSelection, poolReserveRefusalHeld, modelHasPoolReserve, POOL_RESERVE_UNAVAILABLE_MESSAGE, type PoolCapacityIntent } from "./pool-reserve";
+import { hasFreshPoolReserve, hasVerifiedPoolReserve, poolLunaReserveSelection, modelHasPoolReserve, POOL_RESERVE_UNAVAILABLE_MESSAGE, type PoolCapacityIntent } from "./pool-reserve";
+import { reserveRefusalHoldUntil } from "./routing/cooldown-math";
 import { adoptLegacyLineageAffinity } from "./routing/thread-affinity";
 import { nextQuotaQueryDelay } from "./quota-query-backoff";
 import { noteMainAccountActivity } from "./main-account-external-usage";
@@ -767,9 +768,12 @@ export function createCodexAuthDispatchGuard(
         && trial?.probeLeaseId === ctx.probeLeaseId && trial.probeLeaseGeneration === (trial.cooldownGeneration ?? 0);
       if (!isCodexAccountGenerationLive(ctx.accountId, ctx.generation)) throw new CodexPoolAuthenticationError("Selected Codex account credential changed while waiting to send", { refusal: "selected-account-credential-changed" });
       const verified = ctx.fixedAccount ? hasFreshPoolReserve(ctx.accountId, now) : hasVerifiedPoolReserve(ctx.accountId, now);
-      if (hold || poolReserveRefusalHeld(ctx.accountId, now) || (trial?.quotaAvoidUntil ?? 0) > now
+      const refusalHeldUntil = reserveRefusalHoldUntil(ctx.accountId, trial) ?? 0;
+      if (hold || refusalHeldUntil > now || (trial?.quotaAvoidUntil ?? 0) > now
         || (!ownsTrial && (trial?.probeLeaseId !== undefined || !verified))) {
-        throw new CodexAccountCooldownError(ctx.accountId, hold?.cooldownUntil ?? trial?.quotaAvoidUntil ?? 0, hold?.cooldownSource, "reserve", hold?.confirmedCapacity);
+        // A lapsed one-minute cooldown must not be reported as the wait while the six-hour hold is live.
+        const until = Math.max(hold?.cooldownUntil ?? trial?.quotaAvoidUntil ?? 0, refusalHeldUntil > now ? refusalHeldUntil : 0);
+        throw new CodexAccountCooldownError(ctx.accountId, until, hold?.cooldownSource, "reserve", hold?.confirmedCapacity);
       }
       ctx.reserveDispatchGeneration = trial?.cooldownGeneration ?? 0;
     }

@@ -1089,9 +1089,14 @@ test("a refusal holds a previously verified seat until its jittered interval exp
 test("a served seat remains verified five hours later but a later refusal holds it", () => {
   ordinary(A, 40);
   const cfg = config();
-  recordCodexUpstreamOutcome(cfg, B, 200, { modelId: "gpt-reserve", poolReserve: true, reserveServed: true, now });
+  recordCodexUpstreamOutcome(cfg, B, 200, { modelId: "gpt-reserve", poolReserve: true, reserveServed: true, now,
+    reserveDispatchGeneration: 0, failureWindowCredentialGeneration: accountStore.readCodexAccountRecord(B)!.generation });
+  expect(scopedHealthFor(B, "reserve")?.reserveSuccess?.at).toBe(now);
+  expect(flushCodexHealthCooldowns()).toBe(true);
+  reloadCodexHealthCooldownsForTests();
   now += 5 * 60 * 60_000;
-  expect(poolLunaReserveSelection(cfg, "gpt-6-luna", undefined, {}, undefined, undefined, now).reserve).toBe(true);
+  // verifiedOnly: only a recorded success can offer B, so unknown-seat discovery cannot pass this.
+  expect(poolLunaReserveSelection(cfg, "gpt-6-luna", undefined, {}, undefined, undefined, now, undefined, true).reserve).toBe(true);
   recordCodexUpstreamOutcome(cfg, B, 429, { modelId: "gpt-reserve", poolReserve: true, now });
   now += 5 * 60_000;
   expect(createPoolReserveWalk(cfg, now).remaining.has(B)).toBe(false);
@@ -1204,7 +1209,9 @@ describe("sustained Reserve refusal backoff", () => {
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(1);
     updateAccountQuota(B, 14, now + 7 * 86_400_000);
     expect((await build(cfg)).ctx.accountId).toBe(A);
-    expect(scopedHealthFor(B, "reserve")).toBeUndefined();
+    const released = scopedHealthFor(B, "reserve");
+    expect(released?.lastFailureAt).toBeUndefined();
+    expect(released?.cooldownGeneration).toBeGreaterThan(1);
     now += MIN;
     updateAccountQuota(B, 100, now + 86_400_000);
     const next = await build(cfg);

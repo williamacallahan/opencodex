@@ -18,7 +18,7 @@ import {
 } from "../../src/codex/auth-api";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota } from "../../src/codex/quota";
-import { codexReserveRefusalHoldMs } from "../../src/codex/routing/cooldown-math";
+import { codexReserveRefusalHoldMs, isReserveRefusalHeld } from "../../src/codex/routing/cooldown-math";
 import { scopedHealthFor } from "../../src/codex/routing/health-store";
 import {
   CODEX_QUOTA_PROBE_INTERVAL_MS,
@@ -286,6 +286,8 @@ describe("Reserve quota scope", () => {
     expect(flushCodexHealthCooldowns()).toBe(true);
     reloadCodexHealthCooldownsForTests();
     expect(getCodexQuotaHealthSnapshot("reserve-fixture", "reserve", now + 2_000)?.cooldownUntil).toBe(now + 900_000);
+    // The later refusal carried no Retry-After, so it earns the six-hour hold past the explicit 900 s.
+    expect(isReserveRefusalHeld("reserve-fixture", scopedHealthFor("reserve-fixture", "reserve"), now + 901_000)).toBe(true);
     expect(getCodexAccountCooldownUntil("other-seat", now + 2_000)).toBe(now + 600_000);
     expect(clearCodexAccountCooldown("reserve-fixture", now + 4_000)).toBe(true);
     expect(flushCodexHealthCooldowns()).toBe(true);

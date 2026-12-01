@@ -47,10 +47,13 @@ type ReserveRefusalRow = Pick<import("./health-store").CodexUpstreamHealth, "con
  * refusal keeps the seat off Reserve for its six-hour hold. An explicit Retry-After is the upstream's own
  * answer and is enforced by the cooldown it set instead.
  */
-export function isReserveRefusalHeld(accountId: string, health: ReserveRefusalRow | undefined, now: number): boolean {
-  return health?.lastFailureAt !== undefined && health.cooldownSource !== "retry-after"
-    && now - health.lastFailureAt < codexReserveRefusalHoldMs(accountId, health);
+export function reserveRefusalHoldUntil(accountId: string, health: ReserveRefusalRow | undefined): number | undefined {
+  if (health?.lastFailureAt === undefined || health.cooldownSource === "retry-after") return undefined;
+  return health.lastFailureAt + codexReserveRefusalHoldMs(accountId, health);
 }
+
+export const isReserveRefusalHeld = (accountId: string, health: ReserveRefusalRow | undefined, now: number): boolean =>
+  (reserveRefusalHoldUntil(accountId, health) ?? 0) > now;
 
 /** Deterministic per-seat jitter spreads retries after every refusal episode. */
 export function codexReserveRefusalHoldMs(accountId: string, health: ReserveBackoffRow | undefined): number {
@@ -344,11 +347,14 @@ export function quotaAvoidUntilFor(meta: CodexUpstreamOutcomeMeta, now: number, 
   return Math.max(cooldownUntil, announced ?? 0);
 }
 
-/** A plan reset is not Reserve advice; a later default cannot shorten explicit advice. */
+/**
+ * A plan reset is not Reserve advice; a later default cannot shorten explicit advice. The source stays
+ * the new refusal's own, so a refusal without Retry-After still earns the six-hour hold.
+ */
 export function computeReserveRefusalCooldown(meta: CodexUpstreamOutcomeMeta, prior?: Pick<import("./health-store").CodexUpstreamHealth, "cooldownSource" | "cooldownUntil">) {
   const next = computeQuotaCooldown({ now: meta.now, retryAfter: meta.retryAfter });
   return prior?.cooldownSource === "retry-after" && prior.cooldownUntil !== undefined && prior.cooldownUntil > next.until
-    ? { until: prior.cooldownUntil, source: prior.cooldownSource } : next;
+    ? { until: prior.cooldownUntil, source: next.source } : next;
 }
 
 export function computeQuotaCooldownUntil(meta: CodexUpstreamOutcomeMeta = {}): number {
