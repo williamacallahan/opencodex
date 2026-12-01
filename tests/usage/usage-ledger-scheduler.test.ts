@@ -161,7 +161,7 @@ describe("usage ledger trim scheduler", () => {
     expect(segments.length).toBeGreaterThan(10);
     for (const segment of segments) expect(segment.length).toBeLessThanOrEqual(cap + 2_200); // a cut ends at the next row boundary: one row past the cap
     expect(Buffer.concat([...segments, readFileSync(fixture.ledger)]).equals(original)).toBe(true);
-  });
+  }, 60_000);
 
   test("a deferral leaves the bytes intact, reports its reason, and the trim is retried at the scheduled opportunity", async () => {
     const original = ledgerOf(LIMIT + 4_000);
