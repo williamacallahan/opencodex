@@ -14,6 +14,8 @@ import { configuredCredentials, type ConfiguredCredentials } from "./configured-
 import { codexWsWrapperStatus } from "./responses/codex-ws-wire";
 import { REQUEST_FAILURE_CAUSES, type RequestFailureCause } from "../usage/telemetry-contract";
 import type { CodexLocalRefusalNote } from "../codex/local-refusal";
+import { comboWsWarningSuffix } from "./responses/combo-stream-evidence";
+import type { PersistedUsageAttempt } from "../usage/log";
 
 /** First bounded upstream diagnostics shared by request contexts and final rows. */
 export interface UpstreamErrorDiagnostics {
@@ -128,7 +130,8 @@ function oauthLoginField(provider: string | undefined): string {
 
 interface DiagnosticSources { registry: OutboundCredentialRegistry; configured: ConfiguredCredentials }
 
-export interface FailedAttemptView { ordinal: number; provider: string; model: string; status: number; failureCause?: RequestFailureCause | undefined }
+type FailedAttemptView = Pick<PersistedUsageAttempt, "ordinal" | "provider" | "model" | "status" | "codexWsStage">
+  & { failureCause?: RequestFailureCause | undefined };
 
 const FAILURE_CAUSES: ReadonlySet<string> = new Set(REQUEST_FAILURE_CAUSES);
 
@@ -154,7 +157,7 @@ export function warnUpstreamFailures(input: {
 }): void {
   const terminalFailed = input.terminalStatus === "failed" || input.terminalStatus === "incomplete";
   const snapshot: DiagnosticSources = { registry: outboundCredentials(), configured: configuredCredentials() };
-  const attempts = input.attempts?.length
+  const attempts: readonly FailedAttemptView[] = input.attempts?.length
     ? input.attempts
     : [{ ordinal: 0, provider: input.provider, model: input.model, status: input.finalStatus, failureCause: input.failureCause }];
   const lastIndex = attempts.length - 1;
@@ -169,7 +172,7 @@ export function warnUpstreamFailures(input: {
     const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode))
       ? rawCode : undefined;
     const refusal = input.localRefusals?.[index];
-    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}`);
+    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) + comboWsWarningSuffix(attempt.codexWsStage) : ""}`);
   });
 }
 

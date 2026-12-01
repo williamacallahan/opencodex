@@ -229,6 +229,15 @@ nor end inspection. Any other unknown event type still commits. A zero-output
 inspecting (below its byte and chunk caps) therefore advances to the next target;
 `tests/responses/combo-codex-ws-overload-failover.test.ts` covers that hop (#8107).
 
+The final upstream warning can name the first guarded semantic commit on a selected native Codex
+WebSocket child: an empty `response.output_item.added` reasoning shell or a `response.in_progress`
+snapshot declaring `web_search`. The exchange must observe the full prefix through its own bare
+503 overload, empty failed terminal, or empty incomplete terminal. An ambiguous, unknown, dropped,
+or body-bearing frame, or reported output/reasoning usage, suppresses the observation. A bare upstream
+overload remains distinct from the synthetic terminal the client may receive. The warning adds only
+fixed event, item, reason, and terminal labels. It does not change the bytes, route decision, or request
+history schema; caps, timers, held reasoning, and retryable bare refusals are not semantic commits.
+
 The buffered bytes are replayed unchanged before the reader continues. Native passthrough and eager
 relay identity markers are restored on the wrapped response so Windows/Bun stream paths and deferred
 logging retain their existing owners. Each failed child keeps its own usage. When the combo ends in a refusal, the spend ledger settles only the last physical send, using its reported counts even if the client receives a rebuilt error or an earlier quota refusal. Without counts for that send, its spend stays unresolved.

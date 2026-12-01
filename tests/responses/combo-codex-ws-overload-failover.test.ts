@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +14,8 @@ import { clearComboRecallForTests } from "../../src/server/responses/combo-sessi
 import { codexWsPool } from "../../src/server/responses/codex-ws-pool";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { clearPoolRecoveryState } from "../../src/routing/probe-lease";
-import { getRequestLogEntries, type RequestLogContext } from "../../src/server/request-log";
+import { addFinalRequestLog, getRequestLogEntries, type RequestLogContext } from "../../src/server/request-log";
+import { upstreamErrorTailFrame } from "../../src/server/relay";
 import { configureSharedSpendLedger, sharedSpendLedger, spendPolicyFromConfig } from "../../src/lib/spend-reservation-ledger";
 import { createServeOptions } from "../../src/server/index/serve-options";
 import type { OcxConfig } from "../../src/types";
@@ -39,7 +40,7 @@ type Listener = (event: unknown) => void;
 const reasoning = { type: "reasoning", id: "rs_inspected", encrypted_content: "fixture-owner-cipher", summary: [] };
 type TokenCounts = { input_tokens: number; output_tokens: number };
 type FirstFrame = { afterCreated?: boolean; beforeError?: () => void; usage?: TokenCounts; response?: { id: string; usage?: TokenCounts }; status: number; code?: string | number; request?: { innererror: { code: string } }; detail?: string; error?: string | { code?: string; type?: string; message: string; innererror?: { code: string } } };
-type Step = FirstFrame | "generic-hard-failure" | "held-hard-failure" | "issue-reasoning" | "first-quota" | "first-conflict" | "quota-then-refuse" | "quota-output-then-refuse" | "reserve-started-then-refuse"
+type Step = FirstFrame | { frames: readonly unknown[] } | "generic-hard-failure" | "held-hard-failure" | "issue-reasoning" | "first-quota" | "first-conflict" | "quota-then-refuse" | "quota-output-then-refuse" | "reserve-started-then-refuse"
   | "first-model-missing" | "first-model-missing-underscore" | "wrapped-quota" | "conflicting-wrapper" | "foreign-wrapper" | "missing-status" | "unknown-status";
 
 class FakeWebSocket {
@@ -61,6 +62,13 @@ class FakeWebSocket {
     this.emit("open", {});
     const id = `resp_${FakeWebSocket.instances.indexOf(this)}`;
     if (typeof step === "object") {
+      if ("frames" in step) {
+        for (const frame of step.frames) {
+          if (typeof frame === "string") this.emit("message", { data: frame });
+          else this.frame(frame);
+        }
+        return;
+      }
       const { afterCreated, beforeError, ...error } = step;
       if (afterCreated) this.frame({ type: "response.created", response: { id, status: "in_progress", output: [] } });
       beforeError?.();
@@ -240,7 +248,7 @@ function comboConfig(): OcxConfig {
   } as OcxConfig;
 }
 
-async function send(config = comboConfig(), input: unknown = "hello", thread?: string, model = "chain/overload") {
+async function send(config = comboConfig(), input: unknown = "hello", thread?: string, model = "chain/overload", afterHead?: () => void) {
   const logCtx: RequestLogContext = { model: "", provider: "" };
   const request = new Request("http://localhost/v1/responses", {
     method: "POST",
@@ -252,6 +260,7 @@ async function send(config = comboConfig(), input: unknown = "hello", thread?: s
     codexWsRuntimeIdentity: BOUNDED_WS_RUNTIME,
     sendBudget: createRequestExecutionBudget(),
   });
+  afterHead?.();
   const body = await response.text().catch(error => `<body error: ${String(error)}>`);
   return { response, body, logCtx };
 }
@@ -367,6 +376,7 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     expect(logCtx.attempts).toHaveLength(2);
     expect(logCtx.attempts?.[0]?.status).toBe(503);
     expect(logCtx.attempts?.[1]?.provider).toBe("fallback");
+    expect(commitWarning(logCtx, response.status, "completed")).not.toContain("ws_commit_event=");
   });
 
   test("Reserve accepted before an empty quota terminal does not replay through the combo", async () => {
@@ -778,6 +788,74 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     expect(response.status).toBe(200);
     expect(body).toContain("resp_fallback");
     expect(fallbackSends).toBe(1);
+  });
+
+  const commitResponseId = "resp_0";
+  const commitCreated = { type: "response.created", response: { id: commitResponseId, status: "in_progress", output: [] } };
+  const commitReasoning = { type: "response.output_item.added", response_id: commitResponseId, output_index: 0,
+    item: { type: "reasoning", id: "rs_open", summary: [] } };
+  const commitSearch = { type: "response.in_progress", response: { ...commitCreated.response, tools: [{ type: "web_search" }] } };
+  const commitError = { type: "error", status: 503, error: { type: "server_error", code: "server_is_overloaded", message: "Fixture capacity notice" } };
+  const commitFailed = { type: "response.failed", response: { id: commitResponseId, status: "failed", output: [],
+    error: commitError.error, usage: { input_tokens: 2, output_tokens: 0 } } };
+  const commitIncomplete = { type: "response.incomplete", response: { id: commitResponseId, status: "incomplete", output: [],
+    incomplete_details: { reason: "max_output_tokens" } } };
+  const fixtureSse = (frame: { type: string }): string => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`;
+
+  function commitWarning(logCtx: RequestLogContext, status: number, terminalStatus: "completed" | "failed" | "incomplete"): string {
+    const warnings = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      addFinalRequestLog("req-ws-commit-observation", Date.now(), logCtx, status, { terminalStatus, closeReason: "terminal" }, () => {});
+      return warnings.mock.calls.flat().filter(line => typeof line === "string" && line.includes("upstream failure")).join("\n");
+    } finally {
+      warnings.mockRestore();
+    }
+  }
+
+  test.each([
+    [commitReasoning, commitError, "reasoning", "empty_reasoning_item", "failed"],
+    [commitSearch, commitFailed, "none", "hosted_web_search_declaration", "failed"],
+    [commitReasoning, commitIncomplete, "reasoning", "empty_reasoning_item", "incomplete"],
+  ] as const)("WS opener warning identifies the committed prefix and original terminal %#", async (opener, terminal, item, reason, outcome) => {
+    FakeWebSocket.plan = [{ frames: [commitCreated, opener, terminal] }];
+    const { response, body, logCtx } = await send();
+    const bareTail = terminal.type === "error" ? new TextDecoder().decode(upstreamErrorTailFrame(
+      new TextEncoder(), terminal.error.message, undefined, undefined, terminal.error.type, terminal.error.code,
+    )) : "";
+    expect(body).toBe(fixtureSse(commitCreated) + fixtureSse(opener) + fixtureSse(terminal) + bareTail + "data: [DONE]\n\n");
+    expect(response.status).toBe(200);
+    expect(FakeWebSocket.instances.flatMap(ws => ws.sent)).toHaveLength(1);
+    expect(fallbackSends).toBe(0);
+    const warning = commitWarning(logCtx, response.status, outcome);
+    expect(warning).toContain(`ws_commit_event=${opener.type} ws_commit_item=${item} ws_commit_reason=${reason} ws_terminal_event=${terminal.type}`);
+    expect(warning).not.toContain(commitError.error.message);
+    expect(warning).not.toContain(commitResponseId);
+  });
+
+  test.each([
+    ["encrypted reasoning", [{ ...commitReasoning, item: { ...commitReasoning.item, encrypted_content: "private-cipher-fixture" } }, commitError], false],
+    ["text done", [commitReasoning, { type: "response.output_text.done", text: "private-text-fixture" }, commitError], false],
+    ["hosted tool call", [commitSearch, { type: "response.output_item.added", item: { type: "web_search_call", id: "ws_1" } }, commitFailed], false],
+    ["reasoning usage", [commitReasoning, { ...commitFailed, response: { ...commitFailed.response,
+      usage: { ...commitFailed.response.usage, output_tokens_details: { reasoning_tokens: 1 } } } }], false],
+    ["output usage", [commitReasoning, { ...commitFailed, response: { ...commitFailed.response,
+      usage: { ...commitFailed.response.usage, output_tokens: 1 } } }], false],
+    ["unknown Responses event", [commitReasoning, { type: "response.future_extension" }, commitError], false],
+    ["filtered event", [{ type: "fixture.future_event" }, commitReasoning, commitError], false],
+    ["opaque frame", ["not JSON", commitReasoning, commitError], false],
+    ["ambiguous terminal", [commitReasoning, { ...commitFailed, type: "response.done", response: { ...commitFailed.response, status: "future" } }], false],
+    ["transport termination", [commitReasoning], true],
+  ] as const)("WS opener warning omits %s", async (_case, frames, closeAfter) => {
+    FakeWebSocket.plan = [{ frames: [commitCreated, ...frames] }];
+    const closeSocket = closeAfter ? () => FakeWebSocket.instances[0]!.emit("close", { code: 1006 }) : undefined;
+    const { response, body, logCtx } = await send(undefined, undefined, undefined, undefined, closeSocket);
+    expect(response.status).toBe(200);
+    expect(body).toStartWith(fixtureSse(commitCreated));
+    expect(body).toContain("event: response.failed\n");
+    expect(fallbackSends).toBe(0);
+    const warning = commitWarning(logCtx, response.status, "failed");
+    expect(warning).toContain("upstream failure");
+    expect(warning).not.toContain("ws_commit_event=");
   });
 
   test("output after the rate-limit frame still commits the native target", async () => {

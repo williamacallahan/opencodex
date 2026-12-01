@@ -50,7 +50,8 @@ import {
 import { isMainQuotaDispatchLive, isMainQuotaDispatchWsClaimed } from "../../codex/main-account-cache";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../codex/account-id";
 import type { ResponsesTerminalStatus } from "../../bridge";
-import { codexWsCredentialRejected, codexWsPreludeVerdict } from "./codex-ws-wire";
+import { codexWsCredentialRejected, codexWsPreludeVerdict, readCodexWsStage } from "./codex-ws-wire";
+import { selectComboWsEvidence } from "./combo-stream-evidence";
 import { isCodexWsQuotaObservedResponse, isCodexWsUpstreamResponse, isCodexWsPreludeProjection } from "./ws-upstream";
 import { recordSubagentQuotaFailureForThreadSpawn } from "../../codex/subagent-model-fallback";
 import { recordCodexUpstreamOutcome } from "../../codex/routing";
@@ -1241,6 +1242,9 @@ export async function deliverPassthroughResponse(
       const onSyntheticServerStatus = options.inboundTransport === "websocket"
         ? (status: number) => options.onNativePassthroughTerminal?.("failed", status) : undefined;
       if (forceCodexWsEagerRelay || eagerPath?.useEagerRelay || win32EagerRewrite) {
+        if (options.comboAttempt && forceCodexWsEagerRelay && !requiredStreamInspector && !terminalRepairPolicy && !webSearchBridgePlan) {
+          selectComboWsEvidence(logCtx, readCodexWsStage(upstreamResponse));
+        }
         const turnAc = new AbortController();
         linkAbortSignal(upstream, turnAc.signal);
         registerTurn(turnAc, options.turnAdmissionLease);
@@ -1283,18 +1287,13 @@ export async function deliverPassthroughResponse(
             : {}),
           onSynthetic: (kind, reason) => {
             if (!reportNativeTerminal) return;
-            if (kind === "incomplete") {
-              logCtx.terminalSource = "synthetic";
-              reportNativeTerminal("incomplete");
-            } else if (reason === "upstream_error") {
-              logCtx.terminalSource = "synthetic";
-              reportNativeTerminal("failed", logCtx.terminalHttpStatus ?? 502);
-            } else {
+            logCtx.terminalSource = "synthetic";
+            if (kind === "failed" && reason !== "upstream_error") {
               logCtx.transportPhase = "mid_stream";
-              logCtx.terminalSource = "synthetic";
               if (logCtx.activeAttempt) logCtx.activeAttempt.streamAborted = true;
-              reportNativeTerminal("failed", 502);
             }
+            const status = reason === "upstream_error" ? logCtx.terminalHttpStatus ?? 502 : 502;
+            reportNativeTerminal(kind, kind === "failed" ? status : undefined);
           },
           onClientCancel: () => {
             responseEffects.responseCompletionCancelled = true;

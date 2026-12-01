@@ -29,6 +29,10 @@ import { ProtocolPreOutputEof, isNonReplayableResponse } from "../../lib/upstrea
 import { CodexWsMetadata } from "./codex-ws-metadata";
 import { codexWsFrameResponseIds, codexWsWrapperStatus, isCodexWsUpstreamResponse, readCodexWsResponseEvidence, markCodexWsPreOutputRefusal, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import { NATIVE_RESERVE_MODEL } from "../../codex/catalog/native-models";
+import {
+  PRE_OUTPUT_CONTROL_EVENTS, emptyComboLifecycle, isRecord, recordWithOnly, snapshotMetadataIsSafe,
+  comboWsOpener, selectedComboWsEvidence, type ComboWsOpener,
+} from "./combo-stream-evidence";
 
 const COMBO_STREAM_PREFLIGHT_MAX_BYTES = MAX_CLIENT_SSE_FRAME_BYTES;
 // Required-tool reasoning may delay delivery, but never for an unbounded/trickling prelude.
@@ -40,138 +44,6 @@ const COMBO_STREAM_PREFLIGHT_MAX_CHUNKS = Math.max(
   1,
   Math.ceil(COMBO_STREAM_PREFLIGHT_MAX_BYTES / 1024),
 );
-
-const PRE_OUTPUT_CONTROL_EVENTS = new Set([
-  "response.created",
-  "response.in_progress",
-  "response.queued",
-  "response.heartbeat",
-]);
-
-const PRE_OUTPUT_EVENT_FIELDS = new Set([
-  "type", "response", "sequence_number", "replayUnsafe", "error", "last_error",
-  "incomplete_details", "status", "output", "item", "delta", "content", "message", "code",
-]);
-
-// These are response identity and request-configuration fields, not output carriers.
-// Unknown snapshot extensions commit the original instead of guessing whether they hide output.
-const PRE_OUTPUT_SNAPSHOT_FIELDS = new Set([
-  "id", "object", "created_at", "completed_at", "status", "model", "output", "error", "last_error",
-  "incomplete_details", "usage", "background", "instructions", "max_output_tokens", "max_tool_calls",
-  "metadata", "parallel_tool_calls", "previous_response_id", "prompt", "prompt_cache_key",
-  "prompt_cache_retention", "reasoning", "safety_identifier", "service_tier", "store", "temperature",
-  "text", "tool_choice", "tools", "top_p", "top_logprobs", "truncation", "user", "end_turn", "replayUnsafe",
-]);
-
-const PRE_OUTPUT_STRING_FIELDS = [
-  "id", "object", "model", "prompt_cache_key", "prompt_cache_retention", "safety_identifier",
-  "service_tier", "truncation", "user",
-] as const;
-const PRE_OUTPUT_NUMBER_FIELDS = ["created_at", "max_output_tokens", "max_tool_calls", "temperature", "top_p", "top_logprobs"] as const;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function recordWithOnly(value: unknown, fields: readonly string[]): value is Record<string, unknown> {
-  return isRecord(value) && Object.keys(value).every(key => fields.includes(key));
-}
-
-function safeSnapshotTools(value: unknown, budget: { remaining: number }, depth = 0): boolean {
-  if (!Array.isArray(value) || depth > 4) return false;
-  return value.every(tool => {
-    if (--budget.remaining < 0 || !isRecord(tool)) return false;
-    if (tool.type === "function") {
-      return recordWithOnly(tool, ["type", "name", "description", "parameters", "strict"])
-        && typeof tool.name === "string"
-        && (tool.description == null || typeof tool.description === "string")
-        && (tool.parameters == null || isRecord(tool.parameters))
-        && (tool.strict == null || typeof tool.strict === "boolean");
-    }
-    if (tool.type === "custom") {
-      if (!recordWithOnly(tool, ["type", "name", "description", "format"])
-        || typeof tool.name !== "string"
-        || (tool.description != null && typeof tool.description !== "string")) return false;
-      if (tool.format == null) return true;
-      return recordWithOnly(tool.format, ["type", "syntax", "definition"])
-        && (tool.format.type === "text" || tool.format.type === "grammar")
-        && (tool.format.syntax == null || typeof tool.format.syntax === "string")
-        && (tool.format.definition == null || typeof tool.format.definition === "string");
-    }
-    if (tool.type === "tool_search") {
-      return recordWithOnly(tool, ["type", "execution", "description"])
-        && tool.execution === "client" && (tool.description == null || typeof tool.description === "string");
-    }
-    return tool.type === "namespace" && recordWithOnly(tool, ["type", "name", "description", "tools"])
-      && typeof tool.name === "string" && (tool.description == null || typeof tool.description === "string")
-      && safeSnapshotTools(tool.tools, budget, depth + 1);
-  });
-}
-
-export function safeSnapshotUsage(value: unknown): boolean {
-  if (!recordWithOnly(value, ["input_tokens", "output_tokens", "total_tokens", "input_tokens_details", "output_tokens_details"])) return false;
-  for (const key of ["input_tokens", "output_tokens", "total_tokens"]) {
-    if (value[key] != null && !(typeof value[key] === "number" && Number.isFinite(value[key]) && value[key] >= 0)) return false;
-  }
-  for (const [key, fields] of [
-    ["input_tokens_details", ["cached_tokens"]],
-    ["output_tokens_details", ["reasoning_tokens"]],
-  ] as const) {
-    const detail = value[key];
-    if (detail != null && (!recordWithOnly(detail, fields)
-      || Object.values(detail).some(count => !(typeof count === "number" && Number.isFinite(count) && count >= 0)))) return false;
-  }
-  return true;
-}
-
-function snapshotMetadataIsSafe(snapshot: Record<string, unknown>): boolean {
-  if (PRE_OUTPUT_STRING_FIELDS.some(key => snapshot[key] != null && typeof snapshot[key] !== "string")) return false;
-  if (snapshot.object != null && snapshot.object !== "response") return false;
-  if (PRE_OUTPUT_NUMBER_FIELDS.some(key => snapshot[key] != null
-    && !(typeof snapshot[key] === "number" && Number.isFinite(snapshot[key])))) return false;
-  if (snapshot.parallel_tool_calls != null && typeof snapshot.parallel_tool_calls !== "boolean") return false;
-  if (snapshot.tools != null && !safeSnapshotTools(snapshot.tools, { remaining: 4096 })) return false;
-  if (snapshot.instructions != null && typeof snapshot.instructions !== "string") return false;
-  if (snapshot.prompt != null) {
-    if (!recordWithOnly(snapshot.prompt, ["id", "version", "variables"])
-      || typeof snapshot.prompt.id !== "string"
-      || (snapshot.prompt.version != null && typeof snapshot.prompt.version !== "string")
-      || (snapshot.prompt.variables != null && (!isRecord(snapshot.prompt.variables)
-        || Object.values(snapshot.prompt.variables).some(value => typeof value !== "string")))) return false;
-  }
-  if (typeof snapshot.tool_choice === "string" && !["none", "auto", "required"].includes(snapshot.tool_choice)) return false;
-  if (snapshot.tool_choice != null && typeof snapshot.tool_choice !== "string") {
-    if (!recordWithOnly(snapshot.tool_choice, ["type", "name", "namespace", "function"])
-      || !["function", "custom", "tool_search"].includes(String(snapshot.tool_choice.type))
-      || (snapshot.tool_choice.name != null && typeof snapshot.tool_choice.name !== "string")
-      || (snapshot.tool_choice.namespace != null && typeof snapshot.tool_choice.namespace !== "string")) return false;
-    const selected = snapshot.tool_choice.function;
-    if (selected != null && (!recordWithOnly(selected, ["name"]) || typeof selected.name !== "string")) return false;
-  }
-  if (snapshot.usage != null && !safeSnapshotUsage(snapshot.usage)) return false;
-  if (snapshot.metadata != null && (!isRecord(snapshot.metadata)
-    || Object.values(snapshot.metadata).some(value => typeof value !== "string"))) return false;
-  if (snapshot.reasoning != null) {
-    if (!recordWithOnly(snapshot.reasoning, ["effort", "summary", "generate_summary"])
-      || Object.values(snapshot.reasoning).some(value => value != null && typeof value !== "string")) return false;
-    if (snapshot.reasoning.effort != null
-      && !["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(snapshot.reasoning.effort))) return false;
-    if ([snapshot.reasoning.summary, snapshot.reasoning.generate_summary].some(value => value != null
-      && !["auto", "concise", "detailed"].includes(String(value)))) return false;
-  }
-  if (snapshot.text != null) {
-    if (!recordWithOnly(snapshot.text, ["format", "verbosity"])
-      || (snapshot.text.verbosity != null && typeof snapshot.text.verbosity !== "string")) return false;
-    const format = snapshot.text.format;
-    if (format != null && (!recordWithOnly(format, ["type", "name", "description", "schema", "strict"])
-      || !["text", "json_object", "json_schema"].includes(String(format.type))
-      || (format.name != null && typeof format.name !== "string")
-      || (format.description != null && typeof format.description !== "string")
-      || (format.schema != null && !isRecord(format.schema))
-      || (format.strict != null && typeof format.strict !== "boolean"))) return false;
-  }
-  return true;
-}
 
 // The Codex WebSocket metadata channel (`codex-ws-metadata.ts`) writes these into the same SSE
 // body, typically ahead of `response.created`. They are rebuilt field by field from quota and
@@ -424,34 +296,7 @@ export function comboStreamPayloadCommitsOutput(payload: unknown): boolean {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return true;
   const type = (payload as { type?: unknown }).type;
   if (typeof type !== "string") return true;
-  if (PRE_OUTPUT_CONTROL_EVENTS.has(type)) {
-    // Lifecycle snapshots may already carry output or an error. Neither can be discarded
-    // for a replacement, even if the event name otherwise describes only a prelude.
-    const event = payload as Record<string, unknown>;
-    const conflictingStatus = (status: unknown) => status != null && status !== "queued" && status !== "in_progress";
-    if (Object.keys(event).some(key => !PRE_OUTPUT_EVENT_FIELDS.has(key))) return true;
-    if (Object.hasOwn(event, "replayUnsafe") && event.replayUnsafe !== false) return true;
-    if (event.sequence_number !== undefined && !(typeof event.sequence_number === "number"
-      && Number.isSafeInteger(event.sequence_number) && event.sequence_number >= 0)) return true;
-    if (event.error != null || event.last_error != null || event.incomplete_details != null
-      || event.item != null || event.delta != null || event.content != null
-      || event.message != null || event.code != null || conflictingStatus(event.status)) return true;
-    if (event.output !== undefined && (!Array.isArray(event.output) || event.output.length > 0)) return true;
-    const response = event.response;
-    if (response != null && (typeof response !== "object" || Array.isArray(response))) return true;
-    if (response && typeof response === "object" && !Array.isArray(response)) {
-      const snapshot = response as Record<string, unknown>;
-      if (Object.keys(snapshot).some(key => !PRE_OUTPUT_SNAPSHOT_FIELDS.has(key))) return true;
-      if (!snapshotMetadataIsSafe(snapshot)) return true;
-      if (snapshot.output !== undefined && (!Array.isArray(snapshot.output) || snapshot.output.length > 0)) return true;
-      if (Object.hasOwn(snapshot, "replayUnsafe") && snapshot.replayUnsafe !== false) return true;
-      if (snapshot.error != null || snapshot.last_error != null || snapshot.incomplete_details != null
-        || conflictingStatus(snapshot.status)) return true;
-      if (snapshot.completed_at != null || (snapshot.end_turn != null && snapshot.end_turn !== false)
-        || (snapshot.background != null && snapshot.background !== false)
-        || (snapshot.store != null && snapshot.store !== false) || snapshot.previous_response_id != null) return true;
-    }
-  }
+  if (PRE_OUTPUT_CONTROL_EVENTS.has(type)) return !emptyComboLifecycle(payload as Record<string, unknown>);
   if (type === "response.output_text.delta") {
     const delta = (payload as { delta?: unknown }).delta;
     if (delta === undefined || (typeof delta === "string" && delta.length === 0)) return false;
@@ -525,7 +370,7 @@ export function reserveQuotaPrelude() {
     if (!wrapped && (!isRecord(snapshot) || snapshot.status !== "failed" || !Array.isArray(snapshot.output)
       || snapshot.output.length || snapshot.incomplete_details != null || snapshot.last_error != null
       || (snapshot.background != null && snapshot.background !== false) || (snapshot.replayUnsafe !== undefined && snapshot.replayUnsafe !== false)
-      || !snapshotMetadataIsSafe(snapshot) || Object.keys(snapshot).some(key => !PRE_OUTPUT_SNAPSHOT_FIELDS.has(key)))) return undefined;
+      || !snapshotMetadataIsSafe(snapshot))) return undefined;
     const error = wrapped ? frame.error : snapshot?.error;
     if (!recordWithOnly(error, ["type", "code", "message", "param"]) || (error.message != null && typeof error.message !== "string")) return undefined;
     const code = error.code ?? error.type;
@@ -713,6 +558,8 @@ export async function preflightComboStreamResponse(
   const buffered: Uint8Array[] = [];
   let bufferedBytes = 0;
   let outputCommitted = false;
+  const nativeEvidence = selectedComboWsEvidence(logCtx);
+  let semanticCommit: ComboWsOpener | undefined;
   let responseCreated = false;
   let reserveAccepted = false;
   let terminalStatus: ResponsesTerminalStatus | undefined;
@@ -731,12 +578,13 @@ export async function preflightComboStreamResponse(
     logCtx,
     onFrame: frame => {
       if (reserveQuota) quotaFrame = frame;
+      if (semanticCommit !== undefined && ambiguousSseFrame(frame)) semanticCommit = undefined;
       if (terminalStatus === undefined && !outputCommitted && !retryableTerminalPayload
         && ambiguousSseFrame(frame)) outputCommitted = true;
     },
     // A payload the inspector could not parse still reached this proxy, and it may be output.
     // Committing on it is what keeps an unreadable frame from reading as an empty prelude.
-    onOpaquePayload: () => { outputCommitted = true; },
+    onOpaquePayload: () => { outputCommitted = true; semanticCommit = undefined; },
     onParsedPayload: payload => {
       if (terminalStatus !== undefined || outputCommitted || retryableTerminalPayload) return;
       if (reserveQuota) {
@@ -771,7 +619,10 @@ export async function preflightComboStreamResponse(
       if (heldReasoning) holdDeadline ??= new Promise(resolve => {
         holdTimer = setTimeout(() => resolve("hold-expired"), COMBO_REQUIRED_TOOL_REASONING_HOLD_MS);
       });
-      if (comboStreamPayloadCommitsOutput(payload) && !matchedBareError && !heldReasoning) outputCommitted = true;
+      if (comboStreamPayloadCommitsOutput(payload) && !matchedBareError && !heldReasoning) {
+        outputCommitted = true;
+        if (nativeEvidence) semanticCommit = comboWsOpener(payload);
+      }
       if (options?.requiredToolPrelude && payload && typeof payload === "object") {
         const event = payload as { type?: unknown; response?: { output?: unknown; error?: { code?: unknown; retryable?: unknown } } };
         const output = event.response?.output;
@@ -877,7 +728,9 @@ export async function preflightComboStreamResponse(
       if (next.done || terminalStatus !== undefined || outputCommitted
         || bufferedBytes >= COMBO_STREAM_PREFLIGHT_MAX_BYTES
         || buffered.length >= COMBO_STREAM_PREFLIGHT_MAX_CHUNKS) {
-        return { kind: "accepted", response: replayBufferedResponse(response, reader, buffered) };
+        const replay = replayBufferedResponse(response, reader, buffered);
+        if (semanticCommit !== undefined) nativeEvidence?.commit(semanticCommit);
+        return { kind: "accepted", response: replay };
       }
     }
   } finally {

@@ -15,7 +15,8 @@ position in configuration and targets by position plus the validated provider-id
 combo aliases, model ids and URLs. `src/combos/request.ts` effort diagnostics retain the
 validated provider and closed effort/capability fields, with no model field. Operational
 selection and cooldown keys remain internal. `tests/responses/chat-error-body-normalization.test.ts`
-covers failure, wait, last-resort, reprobe and effort diagnostic output.
+covers failure, wait, last-resort, reprobe and effort diagnostic output. The final upstream warning's
+optional WebSocket event labels follow the [combo streaming contract](../transports/responses-combo-boundaries.md#combo-streaming-commit-boundary).
 
 ## Retention
 

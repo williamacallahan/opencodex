@@ -5,7 +5,8 @@ import { envelopeRecordCode } from "../../combos/failover";
 import { isTerminalRefusalCode, recognizedUpstreamError, safetyRefusalCodeFromMessage, terminalPolicyError } from "../../lib/errors";
 import { hasHardRefusalInEnvelope } from "../../lib/hard-refusal";
 import { terminalOwnerCapacityStatus } from "./owner-capacity-refusal";
-import { reserveQuotaPrelude, safeSnapshotUsage } from "./combo-stream-preflight";
+import { reserveQuotaPrelude } from "./combo-stream-preflight";
+import { MAX_COMBO_WS_OBSERVED_FRAMES, NativeComboWsEvidence, safeSnapshotUsage } from "./combo-stream-evidence";
 import { NativeContinuationRefusalError } from "./native-continuation-refusal";
 import { mergeSteeringContinuation } from "./native-steering-settings";
 import { markNativeControlResponse } from "./native-response-control";
@@ -20,7 +21,7 @@ import { UPGRADE_DEADLINE_MS, CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPO
   CODEX_WS_COMMITTED_SILENT_INTERVALS, MAX_CODEX_WS_FRAME_BYTES,
   MAX_CODEX_WS_QUEUE_BYTES, markCodexWsResponse, markCodexWsPreludeProjection, normalizeResponsesWsRelayEvent, closedBeforeTerminalMessage,
   codexWsCreateFrameExceedsLimit, codexWsFailureDetail, codexWsPreResponseFailure, markCodexWsStage, codexWsOcxVersion,
-  markCodexWsSocketDeath, codexWsWrapperStatus, isCodexWsTerminalEvent, type CodexWsFailureStage, type CodexWsStageRecord,
+  markCodexWsSocketDeath, codexWsWrapperStatus, isCodexWsTerminalEvent, type CodexWsStageRecord,
   type CodexWsTerminalEvent, type CodexWsTerminalQuota, codexWsPreOutputRefusalStatus, isEmptyCodexWsLifecycleEvent, codexWsFrameResponseIds,
   markCodexWsPreOutputRefusal, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 
@@ -177,6 +178,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     // success-shaped stage record with the failure-shaped one (#4191).
     let committedResponse: Response | null = null;
     let responseEvidence: ReturnType<typeof markCodexWsResponse> | undefined;
+    const comboEvidence = metadata && !nativeControl ? new NativeComboWsEvidence() : undefined;
     // #6969: the pre-output refusal hold. While it is open, empty lifecycle frames are queued on the
     // not-yet-exposed stream without resolving it. Every settle other than an eligible refusal
     // commits first (deferredCommit), so the outcome is exactly what the exchange produced before.
@@ -217,31 +219,8 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       ws.removeEventListener("pong", onPong);
     };
 
-    /**
-     * Snapshot the stage for a failure message. Measuring the frame is deferred
-     * to here so the happy path never pays for it: a full-replay thread's frame
-     * runs to megabytes, and this is the only place its size is worth knowing.
-     */
-    const failureStage = (): CodexWsFailureStage => ({
-      requestBytes: Buffer.byteLength(frameText, "utf8"),
-      sent,
-      upstreamFrames,
-      controlFrames,
-      relayedEvents,
-      firstFrameMs: sentAt !== null && firstFrameAt !== null ? Math.max(0, firstFrameAt - sentAt) : null,
-      firstResponseMs: sentAt !== null && firstResponseAt !== null ? Math.max(0, firstResponseAt - sentAt) : null,
-      elapsedMs: sentAt !== null ? Math.max(0, Date.now() - sentAt) : null,
-      pings,
-      pongs,
-    });
-
-    /**
-     * The durable twin of failureStage (#4191). `requestBytes` is an explicit
-     * parameter so the committed-success path can pass null instead of paying
-     * the UTF-8 walk of a megabyte replay frame; failure callers pass
-     * `failureStage().requestBytes`, which measures exactly once.
-     */
-    const stageRecord = (requestBytes: number | null): CodexWsStageRecord => ({
+    // Measure the create frame only on failure; the same counters feed messages and the live stage.
+    const stageRecord = <Bytes extends number | null>(requestBytes: Bytes): CodexWsStageRecord & { requestBytes: Bytes } => ({
       requestBytes,
       sent,
       upstreamFrames,
@@ -260,6 +239,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       terminalErrorStatus,
     });
 
+    const failureStage = () => stageRecord(Buffer.byteLength(frameText, "utf8"));
     const commitResponse = () => {
       if (responseCommitted) return;
       responseCommitted = true;
@@ -275,7 +255,9 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       metadata?.commit();
       responseEvidence = markCodexWsResponse(response, Boolean(metadata && onQuota));
       if (nativeControl) markNativeControlResponse(response);
-      markCodexWsStage(response, stageRecord(null));
+      const stage = stageRecord(null);
+      comboEvidence?.bind(stage);
+      markCodexWsStage(response, stage);
       committedResponse = response;
       resolve(response);
       startCommittedLiveness();
@@ -366,7 +348,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         const message = error instanceof Error ? error.message : String(error);
         const failureResponse = codexWsPreResponseFailure(status, message, prelude);
         const stage = failureStage();
-        markCodexWsStage(failureResponse, stageRecord(stage.requestBytes));
+        markCodexWsStage(failureResponse, stage);
         // #4191: a socket that died under the send is the one settle the dispatch may replace,
         // once, and only under the operator's `retryOnReset` grant. Native steering and injection
         // are left out: their channel may already have sent continuation frames on this socket, so
@@ -795,6 +777,10 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         return;
       }
       if (!controlFrame) relayedEvents += 1;
+      comboEvidence?.observe(normalized.payload, controlFrame,
+        refusalEligible && refusalStatus === undefined && !hardStop && !normalized.ambiguousTerminal
+        && upstreamFrames <= MAX_COMBO_WS_OBSERVED_FRAMES && upstreamFrames === relayedEvents + controlFrames
+        && (!controlFrame || relayText === normalized.text));
       if (responseEvidence) {
         if (terminalQuota) responseEvidence.terminalQuota = terminalQuota;
         if (normalized.ambiguousTerminal) responseEvidence.ambiguousTerminal = true;
