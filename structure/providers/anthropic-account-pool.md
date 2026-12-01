@@ -528,7 +528,7 @@ replaces a newer session binding; it only sends if the original account still ow
 The original refusal body is released before awaiting the replacement account. If an explicit
 affinity reset vetoes the retry before a replacement sends, the client or combo still receives the
 original refusal status and retry advice. Output consumption never re-enters account recovery.
-Account changes may start a cold cache. The proxy does not share caches across accounts. The [strict variant](../transports/strict-messages.md) keeps this account authority, replaces authentication only, returns the first response without replay, and settles refusals for subsequent requests only (`canRetry: false`).
+Account changes may start a cold cache. The proxy does not share caches across accounts. The [strict variant](../transports/strict-messages.md) keeps this account authority, replaces authentication only, returns the first response without replay (the one response replacement is the quota retry hold), and settles refusals for subsequent requests only (`canRetry: false`).
 
 ## Native request preference
 

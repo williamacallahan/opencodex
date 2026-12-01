@@ -1512,6 +1512,34 @@ describe("strict Messages OAuth public HTTP transport", () => {
       expect(bearers()).toEqual([bearerOf(0)]);
     });
 
+    test("T9b: a sibling whose token expires inside the refresh skew and has no refresh grant does not count as an alternate", async () => {
+      const ids = await seed(2);
+      await saveAccountCredential("anthropic", ids[1]!, { ...credential(1), refresh: "", expires: Date.now() + 30_000 });
+      forgetAnthropicFailoverQuorum();
+      const headers = quotaHeaders();
+      await launch(() => new Response(refusalBytes, { status: 429, headers }));
+      await forwardedUnchanged(await asSession("fixture-skew-sibling"), refusalBytes, headers);
+      expect(captured).toHaveLength(1);
+    });
+
+    test("T9c: one admissible candidate that cannot authenticate at the retry is enough to forward the refusal", async () => {
+      const ids = await seed(3);
+      await saveAccountCredential("anthropic", ids[1]!, { ...credential(1), refresh: "", expires: Date.now() + 30_000 });
+      forgetAnthropicFailoverQuorum();
+      const headers = quotaHeaders();
+      await launch(() => new Response(refusalBytes, { status: 429, headers }));
+      await forwardedUnchanged(await asSession("fixture-mixed-siblings"), refusalBytes, headers);
+      expect(captured).toHaveLength(1);
+    });
+
+    test("T6b: a family-header refusal for another model family with a Retry-After sets only an account-wide pause and is forwarded", async () => {
+      await seed(2);
+      const headers = { ...familyHeaders(), "retry-after": "60" };
+      await launch(() => new Response(refusalBytes, { status: 429, headers }));
+      await forwardedUnchanged(await asSession("fixture-family-pause"), refusalBytes, headers);
+      expect(captured).toHaveLength(1);
+    });
+
     test("T10: a sibling outside the model route's account list does not count as an alternate", async () => {
       const ids = await seed(3);
       const headers = quotaHeaders();
