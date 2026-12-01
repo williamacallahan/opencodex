@@ -704,7 +704,7 @@ ordering/casing. Authentication is replaced; cookies, gateway headers, hop-by-ho
 framing are removed. Reserved ingress metadata (`Forwarded`, `X-Real-IP`, `X-Forwarded-*`,
 `Tailscale-User-*`, `Tailscale-Headers-Info`) is not forwarded to the provider. Gateway
 CORS/security headers remain gateway-owned. Other end-to-end
-headers, including Anthropic version/betas and upstream request ids, are preserved.
+headers, including Anthropic version/betas and upstream request ids, are preserved, except on the quota retry hold, which is gateway-authored and carries no upstream `request-id`.
 Invalid JSON and existing admission/body limits still produce local refusals.
 
 Usage inspection does not modify delivery. It supports plain, gzip and deflate JSON/SSE;

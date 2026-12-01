@@ -841,9 +841,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
 
   /**
    * True only when a client retry sent `retryDelayMs` from now is sure to leave the refused account:
-   * the account is excluded for this route and model for longer than the delay plus a margin (a hold
-   * deadline, or no deadline at all: paused, needs reauth, unusable credential), and another
-   * admissible account can still authenticate then (unexpired access token or a refresh grant).
+   * the account is excluded for this route and model for longer than the delay plus a margin (a spent-quota
+   * hold, or no deadline at all: paused, needs reauth, unusable credential), and every admissible
+   * account can still authenticate then (a refresh grant, or an access token outlasting the refresh skew).
    * Read-only; false whenever either fact is not proven.
    */
   function anthropicRetryHasAlternate(now: number, decision: AnthropicRouteDecision | null, model: string, refusedAccountId: string, retryDelayMs: number): boolean {
@@ -854,10 +854,14 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (candidates.includes(refusedAccountId)) return false;
     const refused = set.accounts.find(account => account.id === refusedAccountId);
     const withoutDeadline = !refused || refused.paused === true || refused.needsReauth === true || !isPoolCredentialUsable(refusedAccountId, now, set);
-    if (!withoutDeadline && (anthropicAccountHold(refusedAccountId, now, model)?.until ?? 0) < horizon) return false;
-    return candidates.some(id => {
+    if (!withoutDeadline) {
+      const hold = anthropicAccountHold(refusedAccountId, now, model);
+      if (hold?.quota !== true || hold.until < horizon) return false;
+    }
+    // Every candidate must still authenticate at the retry: admission uses a stored token only while it outlasts the refresh skew.
+    return candidates.length > 0 && candidates.every(id => {
       const credential = set.accounts.find(account => account.id === id)?.credential;
-      return credential !== undefined && (credential.refresh !== "" || credential.expires > horizon);
+      return credential !== undefined && (credential.refresh !== "" || credential.expires > horizon + REFRESH_SKEW_MS);
     });
   }
 

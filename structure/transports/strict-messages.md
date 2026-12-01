@@ -93,14 +93,14 @@ its status and entity bytes, including malformed SSE tails and unknown fields, w
 exception; every request still makes one physical send. A generation request (never `count_tokens`) from a recognized
 Claude Code client, refused with a shared-quota or recognized family-quota 429, is answered with the hub's retryable hold
 instead of the upstream refusal when `anthropicRetryHasAlternate` proves, read-only after the settlement and against the
-route re-resolved at that moment, that the refused account stays excluded for the route and model past the advertised
-delay plus `ANTHROPIC_RETRY_HINT_MARGIN_MS`, and that another route candidate has an unexpired access token or a refresh
-grant. The hold is a 429 `rate_limit_error`, marked proxy-authored, with `retry-after: 1`, no `anthropic-ratelimit-*`
+route re-resolved at that moment, that the refused account stays excluded for the route and model by a spent-quota hold that lasts past the advertised
+delay plus `ANTHROPIC_RETRY_HINT_MARGIN_MS` (an account-wide rate pause does not qualify), and that every other route
+candidate has a refresh grant or an access token that outlasts that horizon plus the refresh skew. The hold is a 429 `rate_limit_error`, marked proxy-authored, with `retry-after: 1`, no `anthropic-ratelimit-*`
 header and no `x-should-retry`, logged as `account_quota_retry`. The client's own retry is a new request under fresh
 admission: it is not guaranteed to succeed, and the alternate can still reject account-bound request metadata. A
 shared-quota refusal cools the account and releases its sessions; a family-only refusal excludes the account for that
 model only. In every other case (any condition unproven, a cancelled caller, a changed route, another client,
-`count_tokens`, transient or headerless 429s) the upstream refusal is forwarded unchanged. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
+`count_tokens`, transient or headerless 429s) the upstream refusal is forwarded unchanged. Nothing counts a client's retry chain (Claude Code sends `x-stainless-retry-count: 0` and identical bodies on every attempt). The bound is that each hold is answered at most once per refused account while its hold lasts, so a turn receives at most one hint per account the route can use, and Claude Code stops after its own ten retries. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
 failure terminates the body without synthetic frames. Bounded usage observation decodes gzip/deflate
 separately from forwarding; unsupported or malformed coding and inspection overflow leave usage
 unresolved rather than inventing it. Counting goes upstream and settles as non-generation work.
