@@ -25,7 +25,7 @@ export function setCatalogTotalsAdmitted(admitted: boolean): void {
 }
 
 /**
- * The appender's own back-pressure: true while it is frozen with its held-row journal at three quarters of a cap. Read on every
+ * The appender's own back-pressure: true while it is frozen with its held-row journal at a refusal mark. Read on every
  * turn, so it is a probe the appender installs, never a value anyone polls to keep fresh.
  */
 let pressureProbe: (() => boolean) | null = null;

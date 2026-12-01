@@ -7,14 +7,25 @@
  * the original ones, never a re-encoding.
  */
 import { constants, type BigIntStats, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { MAX_ACTIVE_TURNS } from "../lib/admission";
 import {
   closeLedgerFd, ledgerError, ledgerErrorCode, verifyFile, verifyHome, writeAll,
   type LedgerFileIdentity, type LedgerHome,
 } from "./ledger-append-io";
 
-/** Outstanding rows and bytes a home may hold, across the intake and the batch being applied. */
-export const HELD_ROW_LIMIT = 256;
-export const HELD_BYTE_LIMIT = 8 * 1024 * 1024;
+/**
+ * Outstanding rows and bytes a home may hold, across the intake and the batch being applied.
+ *
+ * New turns are refused once the journal reaches the pressure marks, but every turn admitted before that still finishes and writes its
+ * one row (`writeFinalRequestLog` is the seam every request passes exactly once), so the limit is the marks plus a reserve for every
+ * turn the server can hold open (`MAX_ACTIVE_TURNS`). A row larger than its turn's byte reserve is still accepted while the total fits.
+ */
+export const ROWS_PER_TURN = 1;
+export const TURN_ROW_RESERVE_BYTES = 16 * 1024;
+export const PRESSURE_ROWS = 192;
+export const PRESSURE_BYTES = 4 * 1024 * 1024;
+export const HELD_ROW_LIMIT = PRESSURE_ROWS + MAX_ACTIVE_TURNS * ROWS_PER_TURN;
+export const HELD_BYTE_LIMIT = PRESSURE_BYTES + MAX_ACTIVE_TURNS * TURN_ROW_RESERVE_BYTES;
 /** One journal file: the limit's bytes, the `R ` framing of every row, the header and an anchor record. */
 export const JOURNAL_FILE_MAX_BYTES = HELD_BYTE_LIMIT + HELD_ROW_LIMIT * 2 + 512;
 export const JOURNAL_HEADER = "OCX-HOLD-1";
