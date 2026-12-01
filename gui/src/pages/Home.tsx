@@ -10,6 +10,7 @@ import { recentFailures, type HomeLogRow } from "./home-failures";
 import { startupChecklistStep } from "../startup-health-ui";
 import { useStartupChecklist } from "../hooks/useStartupChecklist";
 import { TelemetryProfileCard } from "../components/telemetry-profile-card";
+import { PromptCacheBreakNotice } from "../components/prompt-cache-break-notice";
 import { readManagementHealth } from "../lib/proxy-health";
 
 /*
@@ -110,6 +111,8 @@ export default function Home({ apiBase, navigate, onReloadCodex, reloadingCodex 
           <Button variant="primary" onClick={() => navigate("logs")}>{t("shellV2.openLogs")}</Button>
         </div>
       </header>
+
+      <PromptCacheBreakNotice apiBase={apiBase} />
 
       <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
         <Stat label={t("shellV2.tileVersion")} value={health.data?.version ? `v${health.data.version}` : "—"} />
