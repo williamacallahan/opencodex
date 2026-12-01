@@ -365,6 +365,30 @@ export function scopedComboTargetRoute<Route extends ScopedRoute>(
 }
 
 /**
+ * Does this scope NAME the provider? A model name alone does not prove that a provider serves it
+ * (the rule `src/quota-pool/client.ts` always applied), so a provider is named only when
+ * `allowedProviders` admits it or an `allowedModels` entry is `<provider>/<model>` for it. A bare
+ * model entry names no provider, and a slash that is not a provider prefix (`anthropic/claude-x`
+ * served by `openrouter`) counts for the provider `allowedProviders` admits, not for `anthropic`.
+ * An unscoped admission names every provider.
+ */
+export function scopeNamesProvider(scope: AdmissionModelScope | undefined, providerName: string): boolean {
+  if (!scope) return true;
+  if (scope.allOf?.some(part => !scopeNamesProvider(part, providerName))) return false;
+  if (scope.providers.length > 0) return providerAllowedByScope(scope, providerName);
+  if (scope.models.length === 0) return true;
+  const prefix = normalize(providerName) + "/";
+  return scope.models.some(model => model.startsWith(prefix));
+}
+
+/** Whether this scope names any provider at all, so a caller can refuse before reading provider state. */
+export function scopeNamesAnyProvider(scope: AdmissionModelScope | undefined): boolean {
+  if (!scope) return true;
+  return (scope.allOf?.every(scopeNamesAnyProvider) ?? true)
+    && (scope.providers.length > 0 || scope.models.length === 0 || scope.models.some(model => model.includes("/")));
+}
+
+/**
  * What the admitted key may see in every model-list format: a row is listed exactly when its
  * DECLARED provider and model id are in the key's scope, as the OpenAI list has always done. This is
  * not a reachability check. It does not model blocked-model redirects, `claudeCode.modelMap`, alias
@@ -392,12 +416,15 @@ export function scopedModelListing(
     return combo?.targets.some(target => (metered || !target.metered)
       && scopedComboTargetRoute(scope, target, routeConcrete) !== undefined) ?? false;
   };
+  /** Whether the scope names this provider; a provider-level fact, never a model id. */
+  const providerReachable = (providerName: string): boolean => scopeNamesProvider(scope, providerName);
   const virtualCombos = !preservesPhysicalComboProvider(config);
   const routed = (model: { provider: string; id: string }): boolean => !scope
     || (model.provider === COMBO_NAMESPACE && virtualCombos ? comboListed(model.id) : allows(model.provider, model.id));
   return {
     native,
     routed,
+    providerReachable,
     /** Desktop rows carry their typed destination, so a provider named `native` is never mistaken for OpenAI. */
     desktopAdmit: scope
       ? (destination: { native: boolean; provider: string; id: string }): boolean => destination.native ? native(destination.id) : routed(destination)

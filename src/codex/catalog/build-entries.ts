@@ -226,6 +226,9 @@ export function buildCatalogEntriesFromObservedState({
     applyNativePriority(native, slug, rank, featured?.length ?? 0, nativeSource);
     nativeEntries.push(native);
     const nativeAlias = nativeAliasesBySlug.get(slug);
+    // A scope-withheld alias still owns its slug: a request for it routes to the combo, so the bare
+    // native row must not stand in for it (the OpenAI list drops it the same way).
+    if (nativeAlias && listed && !listed(nativeAlias)) continue;
     if (!nativeAlias || collisionSkipped.has(nativeAlias)) {
       if (!suppressedBareNativeSlugs.has(slug)) out.push(native);
       continue;

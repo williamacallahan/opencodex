@@ -13,12 +13,20 @@ import {
   admissionModelDeniedResponse,
   admissionModelScopeOf,
   assertRouteAllowedByScope,
+  intersectAdmissionModelScopes,
   MODEL_NOT_ALLOWED_FOR_KEY,
   resolveAdmissionModelScope,
   routeAllowedByScope,
+  scopeNamesAnyProvider,
+  scopeNamesProvider,
 } from "../../src/server/admission-model-scope";
+import { buildCatalogEntriesFromObservedState } from "../../src/codex/catalog/build-entries";
+import { DOCUMENTED_NATIVE_OPENAI_ADDITIONS } from "../../src/codex/catalog/metadata";
+import { COMBO_NAMESPACE } from "../../src/combos/identifiers";
 import { claudeCodeAlias } from "../../src/claude/alias";
 import { desktop3pAlias, displayModelId } from "../../src/claude/desktop-3p";
+import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { SUBAGENT_MODELS_VERSION } from "../../src/config/subagent-models";
 import { clearModelCache } from "../../src/codex/model-cache";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS, NATIVE_OPENAI_MODELS } from "../../src/codex/catalog/native-models";
 import { OPENAI_CODEX_PROVIDER_ID } from "../../src/providers/openai-tiers";
@@ -499,4 +507,161 @@ describe("per-key model and provider scope", () => {
       expect(await rowsFor(openAiKey)).toEqual([]);
     });
   }, { timeout: SERVER_BUDGET_MS });
+
+  test("a withheld native-alias combo does not hand its id to the bare native row in the Codex list", async () => {
+    const openAiKey = "ocx_data_" + "g".repeat(40);
+    // Documented additions are backfilled into every Codex list, so the bare row exists whatever Codex snapshot is installed.
+    const slug = "gpt-5.6-sol";
+    const sibling = "gpt-5.6-terra";
+    expect(DOCUMENTED_NATIVE_OPENAI_ADDITIONS).toContain(slug);
+    expect(DOCUMENTED_NATIVE_OPENAI_ADDITIONS).toContain(sibling);
+    await withListServer({
+      providers: {
+        [OPENAI_CODEX_PROVIDER_ID]: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", liveModels: false },
+        ...ALPHA_BETA_PROVIDERS,
+      },
+      combos: { shadow: { strategy: "failover", alias: slug, nativeAlias: true, displayName: "Shadow", targets: [{ provider: "alpha-host", model: "large" }] } },
+      apiKeys: [
+        { id: "openai", name: "openai", key: openAiKey, createdAt: AT, allowedProviders: [OPENAI_CODEX_PROVIDER_ID] },
+        { id: "open", name: "open", key: OTHER_KEY, createdAt: AT },
+      ],
+    }, async server => {
+      const slugs = async (key: string) => ((await listBody(server, "codex", key)) as { models: Array<{ slug: string }> }).models.map(row => row.slug);
+      // A request for the alias routes to the combo and is refused for this key, so no row may carry the id.
+      expect(await slugs(openAiKey)).not.toContain(slug);
+      // The same key still sees another native slug, so the absence above is not an empty list.
+      expect(await slugs(openAiKey)).toContain(sibling);
+      expect(((await listBody(server, "openai", openAiKey)) as { data: Array<{ id: string }> }).data.map(row => row.id)).not.toContain(slug);
+      expect(await slugs(OTHER_KEY)).toContain(slug);
+    });
+  }, { timeout: SERVER_BUDGET_MS });
+
+  test("GET /v1/catalog lists a scoped key only the persisted rows its scope reaches", async () => {
+    const betaKey = "ocx_data_" + "h".repeat(40);
+    const codexHome = installIsolatedCodexHome("ocx-key-scope-catalog-");
+    try {
+      const row = (slug: string) => ({ slug, display_name: slug, visibility: "list" });
+      writeFileSync(join(codexHome.path, "opencodex-catalog.json"), JSON.stringify({
+        models: [row("alpha-host/large"), row("beta-host/small"), row("combo/duo")],
+      }));
+      await withListServer({
+        providers: ALPHA_BETA_PROVIDERS,
+        combos: { duo: { strategy: "failover", targets: [{ provider: "alpha-host", model: "large" }] } },
+        apiKeys: [
+          { id: "beta", name: "beta", key: betaKey, createdAt: AT, allowedProviders: ["beta-host"] },
+          { id: "open", name: "open", key: OTHER_KEY, createdAt: AT },
+        ],
+      }, async server => {
+        const slugs = async (key: string) => {
+          const response = await fetch(new URL("/v1/catalog", server.url), { headers: { authorization: `Bearer ${key}` } });
+          expect(response.status).toBe(200);
+          return ((await response.json()) as { models: Array<{ slug: string }> }).models.map(entry => entry.slug).sort();
+        };
+        expect(await slugs(betaKey)).toEqual(["beta-host/small"]);
+        expect(await slugs(OTHER_KEY)).toEqual(["alpha-host/large", "beta-host/small", "combo/duo"]);
+      });
+    } finally {
+      codexHome.restore();
+    }
+  }, { timeout: SERVER_BUDGET_MS });
+
+  test("GET /v1/hub-state shows a scoped key only the providers and roster models its scope reaches", async () => {
+    const betaKey = "ocx_data_" + "i".repeat(40);
+    await withListServer({
+      providers: ALPHA_BETA_PROVIDERS,
+      runtimeRole: "hub",
+      subagentModels: ["alpha-host/large", "beta-host/small"],
+      subagentModelsVersion: SUBAGENT_MODELS_VERSION,
+      apiKeys: [
+        { id: "beta", name: "beta", key: betaKey, createdAt: AT, allowedProviders: ["beta-host"] },
+        { id: "open", name: "open", key: OTHER_KEY, createdAt: AT },
+      ],
+    }, async server => {
+      const state = async (key: string) => {
+        const response = await fetch(new URL("/v1/hub-state", server.url), { headers: { authorization: `Bearer ${key}` } });
+        expect(response.status).toBe(200);
+        return (await response.json()) as { providers: Array<{ name: string }>; subagentModels: string[] };
+      };
+      const scoped = await state(betaKey);
+      expect(scoped.providers.map(provider => provider.name)).toEqual(["beta-host"]);
+      expect(scoped.subagentModels).toEqual(["beta-host/small"]);
+      expect(JSON.stringify(scoped)).not.toContain("alpha-host");
+      const open = await state(OTHER_KEY);
+      expect(open.providers.map(provider => provider.name).sort()).toEqual(["alpha-host", "beta-host"]);
+      expect(open.subagentModels).toEqual(["alpha-host/large", "beta-host/small"]);
+    });
+  }, { timeout: SERVER_BUDGET_MS });
+
+  test("GET /v1/hub-state shows a key restricted only by bare model names no provider, and keeps its usable roster models", async () => {
+    const bareKey = "ocx_data_" + "j".repeat(40);
+    await withListServer({
+      providers: ALPHA_BETA_PROVIDERS,
+      runtimeRole: "hub",
+      subagentModels: ["alpha-host/small", "alpha-host/large"],
+      subagentModelsVersion: SUBAGENT_MODELS_VERSION,
+      apiKeys: [{ id: "bare", name: "bare", key: bareKey, createdAt: AT, allowedModels: ["small"] }],
+    }, async server => {
+      const response = await fetch(new URL("/v1/hub-state", server.url), { headers: { authorization: `Bearer ${bareKey}` } });
+      expect(response.status).toBe(200);
+      const state = (await response.json()) as { providers: unknown[]; oauth: unknown[]; subagentModels: string[] };
+      expect(state.providers).toEqual([]);
+      expect(state.oauth).toEqual([]);
+      expect(state.subagentModels).toEqual(["alpha-host/small"]);
+    });
+  }, { timeout: SERVER_BUDGET_MS });
+});
+
+describe("a scope names a provider only by grant or provider-qualified model", () => {
+  test("allowedProviders and provider/model entries name a provider; a bare model name does not", () => {
+    const providers = admissionModelScopeOf({ allowedProviders: ["Alpha-Host"] });
+    expect(scopeNamesProvider(providers, "alpha-host")).toBe(true);
+    expect(scopeNamesProvider(providers, "beta-host")).toBe(false);
+    const qualified = admissionModelScopeOf({ allowedModels: ["Alpha-Host/large"] });
+    expect(scopeNamesProvider(qualified, "alpha-host")).toBe(true);
+    expect(scopeNamesProvider(qualified, "beta-host")).toBe(false);
+    const bare = admissionModelScopeOf({ allowedModels: ["large"] });
+    expect(scopeNamesProvider(bare, "alpha-host")).toBe(false);
+    expect(scopeNamesAnyProvider(bare)).toBe(false);
+    expect(scopeNamesAnyProvider(qualified)).toBe(true);
+    expect(scopeNamesProvider(undefined, "alpha-host")).toBe(true);
+  });
+
+  test("a slash that is not a provider prefix counts for the provider that allowedProviders admits", () => {
+    const scope = admissionModelScopeOf({ allowedProviders: ["openrouter"], allowedModels: ["anthropic/claude-x"] });
+    expect(routeAllowedByScope(scope, { providerName: "openrouter", modelId: "anthropic/claude-x" })).toBe(true);
+    expect(scopeNamesProvider(scope, "openrouter")).toBe(true);
+    expect(scopeNamesProvider(scope, "anthropic")).toBe(false);
+  });
+
+  test("an inherited scope must name the provider in every part", () => {
+    const scope = intersectAdmissionModelScopes(
+      admissionModelScopeOf({ allowedProviders: ["alpha-host"] }),
+      admissionModelScopeOf({ allowedProviders: ["beta-host"] }),
+    );
+    expect(scopeNamesProvider(scope, "alpha-host")).toBe(false);
+    expect(scopeNamesProvider(scope, "beta-host")).toBe(false);
+  });
+});
+
+describe("catalog rows for a scope-withheld native alias", () => {
+  test("the bare native row does not stand in for a combo alias the key may not list", () => {
+    const combo = { provider: COMBO_NAMESPACE, id: "shadow", alias: "gpt-5.5", nativeAlias: true };
+    const slugsWith = (listed?: (model: { provider: string }) => boolean): string[] => buildCatalogEntriesFromObservedState({
+      template: null,
+      gptSlugs: ["gpt-5.5", "gpt-5.4"],
+      goModels: [combo],
+      wsEnabled: false,
+      multiAgentMode: "default",
+      exactComboSlugs: new Set(),
+      accountSelectors: [],
+      suppressedBareNativeSlugs: new Set(),
+      disabledNativeAccountSlugs: new Set(),
+      multiAgentV2Enabled: false,
+      listed,
+    }).map(row => String(row.slug));
+    const withheld = slugsWith(model => model.provider !== COMBO_NAMESPACE);
+    expect(withheld).toContain("gpt-5.4");
+    expect(withheld).not.toContain("gpt-5.5");
+    expect(slugsWith()).toContain("gpt-5.5");
+  });
 });

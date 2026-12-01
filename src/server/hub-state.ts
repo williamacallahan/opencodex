@@ -36,29 +36,39 @@ export interface HubStateLoginRow {
  * means none" rule `buildClaudeAgentDefs` applies, so a client that delegates from this list
  * sees exactly what the hub itself would offer.
  */
-export function hubSubagentRoster(config: Pick<OcxConfig, "subagentModels">): string[] {
-  return uncappedSubagentRoster(config).slice(0, MAX_HUB_STATE_SUBAGENT_MODELS);
+export function hubSubagentRoster(config: Pick<OcxConfig, "subagentModels">, scope?: HubStateScopeView): string[] {
+  return uncappedSubagentRoster(config, scope).slice(0, MAX_HUB_STATE_SUBAGENT_MODELS);
 }
 
 /** The same roster before the cap, so `truncated` can be computed instead of guessed. */
-function uncappedSubagentRoster(config: Pick<OcxConfig, "subagentModels">): string[] {
+function uncappedSubagentRoster(config: Pick<OcxConfig, "subagentModels">, scope?: HubStateScopeView): string[] {
   const roster = config.subagentModels === undefined ? DEFAULT_SUBAGENT_MODELS : config.subagentModels;
   return roster
     .filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
-    .map(entry => entry.trim());
+    .map(entry => entry.trim())
+    .filter(entry => !scope || scope.slug(entry));
+}
+
+/** What a scoped key may learn: only the providers its scope can reach and the roster slugs it may use. */
+export interface HubStateScopeView {
+  provider(name: string): boolean;
+  slug(slug: string): boolean;
 }
 
 export function buildHubState(
   config: HubStateConfigView,
-  logins: readonly HubStateLoginRow[],
+  allLogins: readonly HubStateLoginRow[],
   hubVersion: string,
+  scope?: HubStateScopeView,
 ): HubStateDTO {
+  const logins = scope ? allLogins.filter(entry => scope.provider(entry.provider)) : allLogins;
   // A disabled provider is dropped, not exported with a flag. `/v1/catalog` and `/v1/models`
   // both filter it out (`src/router.ts`, `src/codex/catalog/*`), so exporting it here was the
   // one thing this route told a data-key holder that no other data-plane route does — and a
   // client has no use for it either: it cannot be routed to, so absence IS the truthful report,
   // and `authMode` already explains a present-but-credential-less row without it.
-  const enabledProviders = Object.entries(config.providers ?? {}).filter(([, provider]) => provider.disabled !== true);
+  const enabledProviders = Object.entries(config.providers ?? {})
+    .filter(([name, provider]) => provider.disabled !== true && (!scope || scope.provider(name)));
   const providers: HubStateProvider[] = enabledProviders
     .slice(0, MAX_HUB_STATE_PROVIDERS)
     .map(([name, provider]) => ({
@@ -77,7 +87,7 @@ export function buildHubState(
   const oauth: HubStateOAuthEntry[] = logins
     .slice(0, MAX_HUB_STATE_OAUTH_PROVIDERS)
     .map(entry => ({ provider: entry.provider, loggedIn: entry.loggedIn === true }));
-  const rosterBeforeCap = uncappedSubagentRoster(config).length;
+  const rosterBeforeCap = uncappedSubagentRoster(config, scope).length;
   // Said out loud rather than silently: the caps are a prefix, and a client presenting a prefix
   // as the whole list is the same confident-and-wrong report this route exists to prevent.
   const truncated = enabledProviders.length > MAX_HUB_STATE_PROVIDERS
@@ -90,7 +100,7 @@ export function buildHubState(
     origin: config.hub?.dataPublicOrigin ?? null,
     providers,
     oauth,
-    subagentModels: hubSubagentRoster(config),
+    subagentModels: hubSubagentRoster(config, scope),
     truncated,
     // Same predicate the launch path uses: absence means enabled.
     claudeCode: { enabled: config.claudeCode?.enabled !== false },

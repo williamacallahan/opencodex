@@ -112,6 +112,7 @@ import {
 } from "../auth-cors";
 import { managementSessionIssuance } from "../management-auth";
 import { scopedModelListing } from "../admission-model-scope";
+import { scopedCatalogFor, scopedHubStateFor } from "../scoped-catalog-rows";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import {
   disableResponsesRequestTimeout,
@@ -777,8 +778,8 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (!isAllowedRequestOrigin(req, policy)) {
           return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
         }
-        const { serializePersistedCatalog, persistedCodexVersion, MAX_REMOTE_CATALOG_BYTES } = await import("../catalog-download");
-        const serialized = await serializePersistedCatalog();
+        // A scoped key gets only the rows its scope reaches; the scope is resolved before any await.
+        const { serialized, persistedCodexVersion, MAX_REMOTE_CATALOG_BYTES } = await scopedCatalogFor(config, admission);
         if (serialized.body === null) {
           // Built directly rather than through formatErrorResponse: that helper derives
           // `code` from the status and message via classifyError, and these two need stable,
@@ -884,12 +885,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             policy,
           );
         }
-        const { buildHubState } = await import("../hub-state");
-        const { MAX_HUB_STATE_BYTES } = await import("../../remote/hub-state");
-        const { oauthLoginSummary } = await import("../../oauth");
-        // `true` masks emails, but the projection drops the field entirely; passing the mask
-        // anyway means a future refactor that starts copying fields cannot leak a raw address.
-        const body = JSON.stringify(buildHubState(config, oauthLoginSummary(true), VERSION));
+        const { body, MAX_HUB_STATE_BYTES } = await scopedHubStateFor(config, admission, VERSION);
         const bytes = Buffer.byteLength(body);
         if (bytes > MAX_HUB_STATE_BYTES) {
           return withCors(
