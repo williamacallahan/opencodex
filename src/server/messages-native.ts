@@ -138,6 +138,7 @@ import {
   recordFirstOutput,
   recordKeyAttemptFailure,
   recordKeyWireAttemptUsage,
+  recordRequestBodyRead,
   type RequestLogContext,
 } from "./request-log";
 import { fetchWithHeaderTimeout, physicalSendCommitInit, physicalSendObserverInit, providerFetch, safeHostLabel, sendWithConnectionPolicy } from "./responses/fetch-helpers";
@@ -229,6 +230,7 @@ export async function handleStrictNativeMessages(
     let wire: Uint8Array | undefined = options.preRead?.wire;
     const body = options.preRead ? options.preRead.body : await readBoundedJsonRequestBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
       retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
+      onRead: wireBytes => recordRequestBodyRead(options.logCtx, wireBytes),
     });
     if (!wire || !isRec(body) || typeof body.model !== "string" || !body.model) {
       return refuse(anthropicErrorResponse(400, "Strict Messages requires a JSON object with a model"));

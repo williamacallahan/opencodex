@@ -163,6 +163,9 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   /** Epoch ms of the first output item and of the last output delta; see request-log-generation-window.ts. */
   generationStartedAt?: number;
   lastOutputAt?: number;
+  /** Epoch ms the full body finished arriving and parsing, and its wire byte length; see recordRequestBodyRead. */
+  bodyReadAt?: number;
+  bodyBytes?: number;
   /** Best-effort chat/session correlation for Logs grouping (#330). Opaque; omit when unknown. */
   conversationId?: string;
   /** In-memory only: conversationId holds the log-only Hermes digest, which a native id replaces. */
@@ -327,6 +330,9 @@ export interface RequestLogEntry extends UpstreamErrorDiagnostics, RequestAttrib
   /** Request-relative generation window (#6309): first output item of any kind, then the last output delta. */
   genStartMs?: number;
   lastOutputMs?: number;
+  /** Ms from the request clock to the full body being read and parsed, and that body's wire byte length. Absent when no body was read over HTTP. */
+  bodyReadMs?: number;
+  bodyBytes?: number;
   surface?: "claude" | "claude-desktop" | "grok";
   /** Set when the proxy answered locally and sent nothing upstream, so a zero-send row is not mistaken for a lost request. */
   localTerminalReason?: string;
@@ -775,6 +781,8 @@ export function addRequestLog(entry: RequestLogEntry) {
       ...(entry.firstOutputMs !== undefined ? { firstOutputMs: entry.firstOutputMs } : {}),
       ...(entry.genStartMs !== undefined ? { genStartMs: entry.genStartMs } : {}),
       ...(entry.lastOutputMs !== undefined ? { lastOutputMs: entry.lastOutputMs } : {}),
+      ...(entry.bodyReadMs !== undefined ? { bodyReadMs: entry.bodyReadMs } : {}),
+      ...(entry.bodyBytes !== undefined ? { bodyBytes: entry.bodyBytes } : {}),
       usageStatus: entry.usageStatus,
       ...(entry.usage ? { usage: entry.usage } : {}),
       ...(entry.totalTokens !== undefined ? { totalTokens: entry.totalTokens } : {}),
@@ -822,6 +830,11 @@ export function nextRequestLogId(_timestamp = Date.now()): string {
  * relative to that attempt's start as well. Later calls are no-ops, so both the
  * bridge callback and the deferred SSE tap may fire without double-recording.
  */
+export function recordRequestBodyRead(logCtx: RequestLogContext, wireBytes: number, now = Date.now()): void {
+  logCtx.bodyReadAt ??= now;
+  logCtx.bodyBytes ??= wireBytes;
+}
+
 export function recordFirstOutput(
   logCtx: RequestLogContext,
   requestStartedAt: number,
@@ -1592,6 +1605,8 @@ function writeFinalRequestLog(
     durationMs,
     ...(logCtx.firstOutputMs !== undefined ? { firstOutputMs: logCtx.firstOutputMs } : {}),
     ...generationWindowFields(logCtx, start),
+    ...(logCtx.bodyReadAt !== undefined && logCtx.bodyBytes !== undefined
+      ? { bodyReadMs: Math.max(0, logCtx.bodyReadAt - start), bodyBytes: logCtx.bodyBytes } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     ...(closeReason ? { closeReason } : {}),

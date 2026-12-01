@@ -93,7 +93,7 @@ import { agentServingThreadKey } from "../../oauth/session-affinity-key";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../responses/turn-termination";
-import { noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, requestLogSpeedLabel, readConfiguredCodexServiceTier } from "../request-log";
+import { noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, recordRequestBodyRead, requestLogSpeedLabel, readConfiguredCodexServiceTier } from "../request-log";
 import type { RouteResult } from "../../router";
 import {
   captureRouteStaticPolicy,
@@ -273,7 +273,7 @@ export async function prepareResponsesRequest(
       updateInboundBodyReservation(req, bodyBytes);
       body = options.preParsedBody;
     } else {
-      body = await readJsonRequestBody(req, translatorBudget, maxInboundBytes);
+      body = await readJsonRequestBody(req, translatorBudget, maxInboundBytes, wireBytes => recordRequestBodyRead(logCtx, wireBytes));
     }
   } catch (err) {
     if (options.abortSignal?.aborted || req.signal.aborted) {

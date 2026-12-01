@@ -1416,6 +1416,7 @@
   "server-jev-combo-e2e.test.ts": "server", "server-kiro-completion-e2e.test.ts": "server",
   "combo-requested-effort.test.ts": "server", "server-kiro-structured-output-e2e.test.ts": "server",
   "server-kiro-device-login.test.ts": "server", "server-kiro-oauth-401-replay.test.ts": "server",
+  "server-request-body-read-log.test.ts": "server",
   "server-kiro-refusal-e2e.test.ts": "server", "server-kiro-usage-log-e2e.test.ts": "server", "server-live-existing-call.test.ts": "server",
   "server-live-close.test.ts": "server",
   "server-live-cancel.test.ts": "server",
