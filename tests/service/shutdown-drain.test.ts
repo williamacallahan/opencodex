@@ -523,3 +523,61 @@ describe("recycling exit flag (#563)", () => {
     expect(isRecyclingForExit()).toBe(true);
   });
 });
+
+describe("drain announcement to the holding gate", () => {
+  // The gate in front of a deployed hub learns of a drain by polling /readyz, so the hub must say
+  // pending while it still admits and only start refusing once the gate has stopped admitting.
+  test("announces pending and waits for the gate to stop admitting before refusing", async () => {
+    let polls = 0;
+    const drainStateSeenByGate: boolean[] = [];
+    const gate = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: () => {
+        polls += 1;
+        drainStateSeenByGate.push(isDraining());
+        return Response.json({ state: polls >= 2 ? "HOLD" : "OPEN" });
+      },
+    });
+    process.env.OPENCODEX_GATE_STATUS_URL = `http://127.0.0.1:${gate.port}/status`;
+    try {
+      const fake = fakeServer();
+      await drainAndShutdown(fake.server, 1_000);
+      expect(polls).toBeGreaterThanOrEqual(2);
+      expect(drainStateSeenByGate[0]).toBe(false);
+      expect(isDraining()).toBe(true);
+    } finally {
+      delete process.env.OPENCODEX_GATE_STATUS_URL;
+      await gate.stop(true);
+    }
+  });
+
+  test("starts draining at once when no holding gate answers", async () => {
+    process.env.OPENCODEX_GATE_STATUS_URL = "http://127.0.0.1:1/status";
+    try {
+      const fake = fakeServer();
+      const started = Date.now();
+      await drainAndShutdown(fake.server, 1_000);
+      expect(Date.now() - started).toBeLessThan(1_000);
+      expect(isDraining()).toBe(true);
+    } finally {
+      delete process.env.OPENCODEX_GATE_STATUS_URL;
+    }
+  });
+
+  test("bounds the wait when the gate never stops admitting", async () => {
+    const gate = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ state: "OPEN" }) });
+    process.env.OPENCODEX_GATE_STATUS_URL = `http://127.0.0.1:${gate.port}/status`;
+    try {
+      const fake = fakeServer();
+      const started = Date.now();
+      await drainAndShutdown(fake.server, 1_000);
+      const waited = Date.now() - started;
+      expect(waited).toBeGreaterThanOrEqual(2_500);
+      expect(waited).toBeLessThan(5_000);
+      expect(isDraining()).toBe(true);
+    } finally {
+      delete process.env.OPENCODEX_GATE_STATUS_URL;
+      await gate.stop(true);
+    }
+  });
+});

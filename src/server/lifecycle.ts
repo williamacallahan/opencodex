@@ -57,10 +57,11 @@ const knownTurnControllers = new WeakSet<AbortController>();
 let turnReleaseMisses = 0;
 /**
  * One process-lifetime shutdown state, so every predicate below derives from one value instead of
- * re-reading a latch: `serving` admits inference and reports ready; `draining` refuses it and
- * reports pending.
+ * re-reading a latch: `serving` admits inference and reports ready; `announcing` still admits but
+ * reports pending, which is how the holding gate learns to stop forwarding before `draining`
+ * begins to refuse; `draining` refuses inference and reports pending.
  */
-type ShutdownPhase = "serving" | "draining";
+type ShutdownPhase = "serving" | "announcing" | "draining";
 let shutdownPhase: ShutdownPhase = "serving";
 const temporaryDrainOwners = new Set<symbol>();
 const nativeMainDrainOwners = new Set<symbol>();
@@ -100,7 +101,7 @@ function notifyTemporaryDrainsSettled(): void {
 
 /** Acquire the single owner-scoped global data-plane fence. */
 export function acquireTemporaryDrain(owner: string): AdmissionLease | null {
-  if (shutdownPhase === "draining" || temporaryDrainCount() > 0) return null;
+  if (shutdownPhase !== "serving" || temporaryDrainCount() > 0) return null;
   const token = Symbol(owner);
   temporaryDrainOwners.add(token);
   let active = true;
@@ -116,7 +117,7 @@ export function acquireTemporaryDrain(owner: string): AdmissionLease | null {
 
 /** Fence only turns that select the native Codex `__main__` account. */
 export function acquireNativeMainProfileDrain(owner: string): AdmissionLease | null {
-  if (shutdownPhase === "draining" || temporaryDrainCount() > 0) return null;
+  if (shutdownPhase !== "serving" || temporaryDrainCount() > 0) return null;
   const token = Symbol(owner);
   nativeMainDrainOwners.add(token);
   let active = true;
@@ -131,6 +132,16 @@ export function acquireNativeMainProfileDrain(owner: string): AdmissionLease | n
 }
 
 /** Permanently fence this process for shutdown; scoped lease release cannot clear it. */
+/**
+ * Announce an imminent drain while still admitting inference, so `/readyz` reports pending for the
+ * holding gate and it stops forwarding before the drain begins to refuse.
+ */
+export function beginShutdownAnnouncement(): boolean {
+  if (shutdownPhase !== "serving") return false;
+  shutdownPhase = "announcing";
+  return true;
+}
+
 export function beginShutdownDrain(): boolean {
   if (shutdownPhase === "draining") return false;
   shutdownPhase = "draining";
@@ -182,8 +193,11 @@ export function resetLifecycleDrainStateForTests(): void {
   serverStartupReleaseFlights = new WeakMap<ReturnType<typeof Bun.serve>, Promise<void>>();
   releaseServerStartupLifecycleImpl = releaseNativeMainStartupLifecycle;
 }
-/** What `/readyz` reports before the startup sync's own verdict: `pending` while draining or while the ledger starts, `failed` once the ledger was refused. */
-export function inferenceGateStatus(): "ready" | "pending" | "failed" { return isDraining() || (usageLedgerAdmissionStatus() === "ready" && usageLedgerUnderPressure()) ? "pending" : usageLedgerAdmissionStatus(); }
+/** What `/readyz` reports before the startup sync's own verdict: `pending` from the first shutdown phase or while the ledger starts, `failed` once the ledger was refused. */
+export function inferenceGateStatus(): "ready" | "pending" | "failed" {
+  if (shutdownPhase !== "serving" || isDraining() || (usageLedgerAdmissionStatus() === "ready" && usageLedgerUnderPressure())) return "pending";
+  return usageLedgerAdmissionStatus();
+}
 
 /** Admission of an inference turn: refused while the usage ledger is unproved as well as while draining. */
 export function tryAdmitTurn(sessionLaneId?: string, clientSignal?: AbortSignal, cancellationContext?: { cancellationReason?: unknown }): ActiveTurnLease | null {
@@ -557,6 +571,35 @@ export function trackStreamLifetime(
   return tracked;
 }
 
+/**
+ * A deployed hub sits behind a holding gate (opencodex skill `deploy/gate/`) that answers Envoy's
+ * admission check from its own copy of this process's readiness, which it learns by polling
+ * `/readyz` once a second. Announce the drain first and wait until that gate reports it has stopped
+ * admitting, so a request the gate forwarded before it saw the announcement is served here instead
+ * of refused at admission (infra#1335, 2026-12-01: three such refusals in 200 ms). No gate URL means
+ * no holding gate on this network and the drain starts at once, as before.
+ */
+const GATE_STATUS_POLL_MS = 100;
+const GATE_HOLD_DEADLINE_MS = 3_000;
+async function awaitGateStopAdmitting(): Promise<void> {
+  const url = process.env.OPENCODEX_GATE_STATUS_URL;
+  if (!url) return;
+  const started = Date.now();
+  for (;;) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(500) });
+      const state = (await response.json() as { state?: string }).state;
+      if (typeof state === "string" && state !== "OPEN") {
+        console.log(`[shutdown] gate stopped admitting after ${Date.now() - started}ms (state=${state})`);
+        return;
+      }
+    } catch { return; } // unreachable: no holding gate to wait for
+    if (Date.now() - started >= GATE_HOLD_DEADLINE_MS) break;
+    await Bun.sleep(GATE_STATUS_POLL_MS);
+  }
+  console.warn(`[shutdown] gate still OPEN after ${GATE_HOLD_DEADLINE_MS}ms; draining anyway`);
+}
+
 export async function drainAndShutdown(
   server: ReturnType<typeof Bun.serve> | undefined,
   timeoutMs: number,
@@ -564,6 +607,8 @@ export async function drainAndShutdown(
 ): Promise<boolean> {
   const s = server ?? _serverRef;
   let shutdownSucceeded = true;
+  beginShutdownAnnouncement();
+  await awaitGateStopAdmitting();
   // One absolute budget covers both a pre-existing scoped profile drain and
   // ordinary in-flight turns. A stuck scoped owner must not pin shutdown forever.
   const deadline = Date.now() + Math.max(0, timeoutMs);
