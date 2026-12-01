@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OcxConfig } from "../../src/types";
-import { handleResponses, handleResponsesCompact } from "../../src/server/responses";
+import { handleResponses } from "../../src/server/responses";
 import { CODEX_RESPONSES_HTTP_URL } from "../../src/server/responses/codex-ws-request";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota, setAccountQuotaFromParsed, updateAccountQuota } from "../../src/codex/quota";
@@ -11,8 +11,8 @@ import { clearCodexUpstreamHealth, clearThreadAccountMap, recordCodexUpstreamOut
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
 import { clearAccountNeedsReauth } from "../../src/codex/account-runtime-state";
 import { resetQuotaQueryBackoffForTests } from "../../src/codex/quota-query-backoff";
-import { clearComboSelectionState, clearComboTargetCooldowns, coolComboTarget, isComboTargetInCooldown } from "../../src/combos";
-import { clearComboRecallForTests, reconcileComboRecall } from "../../src/server/responses/combo-session-recall";
+import { clearComboSelectionState, clearComboTargetCooldowns, coolComboTarget } from "../../src/combos";
+import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
@@ -20,7 +20,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import type { DataPlaneAdmission } from "../../src/server/auth-cors";
 import type { RequestLogContext } from "../../src/server/request-log";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
-import { sharedPoolBackpressure, configureSharedPoolBackpressure, DEFAULT_POOL_BACKPRESSURE_POLICY, resetSharedPoolBackpressureForTests } from "../../src/routing/probe-lease";
+import { resetSharedPoolBackpressureForTests } from "../../src/routing/probe-lease";
 
 const A = "luna-order-a";
 const B = "luna-order-b";
