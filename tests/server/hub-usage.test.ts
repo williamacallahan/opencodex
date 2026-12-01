@@ -227,3 +227,13 @@ test("a model-only scope cannot reveal unrelated provider capacity", async () =>
   expect(response.status).toBe(200);
   expect((await response.json()).capacity).toEqual({ available: false, reason: "provider_scope_required" });
 });
+
+test("a provider-qualified model scope without allowedProviders still cannot read capacity", async () => {
+  const current = config();
+  Object.assign(current.apiKeys[0]!, { allowedModels: ["alpha-host/large"] });
+  const response = await settledUsageResponse(() => handleHubUsage(new Request("http://127.0.0.1/v1/usage?include=capacity", {
+    headers: { authorization: `Bearer ${KEYS[0]}` },
+  }), current, current));
+  expect(response.status).toBe(200);
+  expect((await response.json()).capacity).toEqual({ available: false, reason: "provider_scope_required" });
+});

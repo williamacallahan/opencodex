@@ -544,7 +544,7 @@ function runTransactionScenario(
       if (beforeDisconnect.kind === "connected") {
         writeCachedHubState(beforeDisconnect.value, {
           schemaVersion: 1, runtimeRole: "hub", hubVersion: "9.9.9", origin: null,
-          providers: [], oauth: [], subagentModels: [], truncated: false, claudeCode: { enabled: true },
+          providers: [], oauth: [], subagentModels: [], truncated: false, scoped: false, claudeCode: { enabled: true },
         }, "2026-08-28T00:00:00.000Z");
         hubStateCacheBefore = existsSync(hubStateCachePath());
       }

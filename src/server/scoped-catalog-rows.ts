@@ -1,7 +1,7 @@
 import { codexAccountNamespaceEntries } from "../codex/account-namespaces";
 import { CODEX_ACCOUNT_BOUND_CATALOG_KIND } from "../codex/catalog/account-models";
 import { getStaleCached } from "../codex/model-cache";
-import { COMBO_NAMESPACE } from "../combos/identifiers";
+import { COMBO_NAMESPACE, preservesPhysicalComboProvider, resolveComboId } from "../combos/identifiers";
 import { catalogEtag } from "../lib/catalog-etag";
 import { decodeRoutedModelId } from "../providers/slug-codec";
 import { knownModelIdsForProvider, routeConcreteModel } from "../router";
@@ -21,27 +21,28 @@ export function scopedListingFor(config: OcxConfig, admission: DataPlaneAdmissio
 /**
  * Whether a key's scope admits the destination each catalog slug names. The persisted catalog and
  * the hub's featured roster carry slugs, not routes, so a slug is mapped back to the destination
- * dispatch would choose, in the router's order: a combo alias (a request for it routes to the
- * combo), a bare slug as native OpenAI, `<codex account selector>/<model>` as native OpenAI, then
- * `<provider>/<model>` as that provider's model, decoded against the ids the router decodes with.
- * Combo aliases and account selectors are read once here, not per slug.
+ * dispatch would choose, in the router's order: a combo id or alias (`resolveComboId`, unless the
+ * config keeps a physical `combo` provider), a bare slug as native OpenAI,
+ * `<codex account selector>/<model>` as native OpenAI, then `<provider>/<model>` as that
+ * provider's model: the whole slug when the provider knows it as an id, otherwise decoded against
+ * the ids the router decodes with. Account selectors are read once here, not per slug.
  */
 export function slugScopeResolver(config: OcxConfig, listing: Listing): (slug: string, kind?: unknown) => boolean {
-  const comboByAlias = new Map<string, string>();
-  for (const [id, entry] of Object.entries(config.combos ?? {})) {
-    if (entry.alias !== undefined && !comboByAlias.has(entry.alias)) comboByAlias.set(entry.alias, id);
-  }
+  const virtualCombos = !preservesPhysicalComboProvider(config);
   const accountSelectors = new Set(codexAccountNamespaceEntries(config).map(([selector]) => selector));
   return (slug, kind) => {
     if (kind === CODEX_ACCOUNT_BOUND_CATALOG_KIND) return listing.native(slug);
-    const comboId = comboByAlias.get(slug);
-    if (comboId !== undefined) return listing.routed({ provider: COMBO_NAMESPACE, id: comboId });
+    const comboId = virtualCombos ? resolveComboId(config, slug) : null;
+    if (comboId !== null) return listing.routed({ provider: COMBO_NAMESPACE, id: comboId });
     const slash = slug.indexOf("/");
     if (slash < 0) return listing.native(slug);
     const provider = slug.slice(0, slash);
     if (accountSelectors.has(provider)) return listing.native(slug);
     const configured = config.providers?.[provider];
-    const known = new Set(configured ? knownModelIdsForProvider(provider, configured, config) : []);
+    const knownIds = configured ? knownModelIdsForProvider(provider, configured, config) : [];
+    // A self-namespaced native id (`orcarouter/auto`) routes whole, as the router does.
+    if (knownIds.includes(slug)) return listing.routed({ provider, id: slug });
+    const known = new Set(knownIds);
     for (const cached of getStaleCached(provider) ?? []) known.add(cached.id);
     return listing.routed({ provider, id: decodeRoutedModelId(slug.slice(slash + 1), known) });
   };

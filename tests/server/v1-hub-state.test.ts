@@ -136,6 +136,7 @@ describe("GET /v1/hub-state", () => {
       expect(state!.providers.map(p => p.name)).not.toContain("quiet");
       expect(text).not.toContain("quiet");
       expect(state!.truncated).toBe(false);
+      expect(state!.scoped).toBe(false);
       expect(state!.oauth.find(entry => entry.provider === "xai")?.loggedIn).toBe(true);
       expect(state!.subagentModels).toEqual(["xai/grok-4.6", "gpt-5.6-sol"]);
       expect(state!.claudeCode.enabled).toBe(true);

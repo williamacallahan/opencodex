@@ -51,6 +51,7 @@ function hubState(overrides: Partial<HubStateDTO> = {}): HubStateDTO {
     oauth: [{ provider: "xai", loggedIn: true }, { provider: "anthropic", loggedIn: false }],
     subagentModels: ["xai/grok-4.6", "gpt-5.6-sol"],
     truncated: false,
+    scoped: false,
     claudeCode: { enabled: true },
     ...overrides,
   };
@@ -242,6 +243,7 @@ describe("the hub banner and block", () => {
     oauth: hubState().oauth,
     subagentModels: hubState().subagentModels,
     truncated: false,
+    scoped: false,
     claudeCodeEnabled: true,
   };
 
@@ -284,6 +286,14 @@ describe("the hub banner and block", () => {
     expect(lines).toContain("the hub truncated this state to fit its response caps");
     // And the honest case stays quiet: a note on every report would train the reader to skip it.
     expect(remoteHubStatusLines(live).join("\n")).not.toContain("truncated");
+  });
+
+  test("a scoped hub state says its lists are only those visible to this key", () => {
+    const lines = remoteHubStatusLines({ ...live, scoped: true }).join("\n");
+    expect(lines).toContain("OAuth logins (hub https://hub.example.test:8443 visible to this key):");
+    expect(lines).toContain("Providers (hub https://hub.example.test:8443 visible to this key):");
+    expect(lines).toContain("Delegable models (hub https://hub.example.test:8443 visible to this key):");
+    expect(remoteHubStatusLines(live).join("\n")).not.toContain("visible to this key");
   });
 
   test("no hub state means no hub block, rather than an empty one that reads as 'nothing configured'", () => {
@@ -464,6 +474,7 @@ describe("ocx status end to end on a connected client", () => {
         oauth: [],
         subagentModels: [],
         truncated: false,
+        scoped: false,
         claudeCodeEnabled: null,
       });
       const human = await runStatus(home, codexHome, false);
