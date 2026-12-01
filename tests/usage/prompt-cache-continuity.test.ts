@@ -281,6 +281,39 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     const held = promptCacheOutcomeLine(turn({ prompt: 204_000, cached: 202_752, startMinute: 5 }), context(shape("tool-4")));
     expect(field(held, "break_streak")).toBe("0");
   });
+
+  test("a route with no request shape expects no reuse until one turn reads cache", () => {
+    resetPromptCacheBreaks();
+    // The Antigravity pass-through records no Claude Messages shape. It names the served model, so
+    // its turns are judged; two served models there read no cache for a day, and scoring their whole
+    // prompt as lost on every turn paged opencodex-prompt-cache-break (infra#1581).
+    const servedModel = "gemini-4-hydrogen-sonar";
+    const agy = { model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o6c7b2f", cacheHistoryModel: servedModel };
+    const agyTurn = (prompt: number, cached: number, startMinute: number) => turn({
+      provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel,
+      prompt, cached, conversationId: "agy-sonar", startMinute,
+    });
+
+    const first = promptCacheOutcomeLine(agyTurn(200_000, 0, 0), agy);
+    expect(outcome(first)).toBe("fill/no_observed_predecessor");
+    const cold = promptCacheOutcomeLine(agyTurn(201_000, 0, 1), agy);
+    expect(outcome(cold)).toBe("unknown/no_observed_cache_read");
+    for (const absent of ["expected_cached_tokens=", "lost_cached_tokens=", "break_cause=", "break_streak="]) {
+      expect(cold).not.toContain(absent);
+    }
+
+    // One served cached read shows the route caches this history. After it, a turn that reads
+    // nothing is reported as loss again, so a provider drop stays visible.
+    const held = promptCacheOutcomeLine(agyTurn(202_000, 200_000, 2), agy);
+    expect(outcome(held)).toBe("reuse/token_continuity");
+    expect(field(held, "lost_cached_tokens")).toBe("0");
+    const loss = promptCacheOutcomeLine(agyTurn(203_000, 0, 3), agy);
+    expect(outcome(loss)).toBe("reuse/token_continuity");
+    // 202,000 rounds down to the 128-token cache step.
+    expect(field(loss, "lost_cached_tokens")).toBe("201984");
+    expect(field(loss, "break_cause")).toBe("opening_unknown");
+    expect(field(loss, "break_streak")).toBe("1");
+  });
 });
 
 describe("Codex pool routing account_move_cause attribution", () => {

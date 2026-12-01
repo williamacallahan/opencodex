@@ -452,8 +452,12 @@ the smaller of the cached amount and its own prompt, rounded down to 128 tokens;
 under 90% of that reports the difference as `lost_cached_tokens` with a `break_cause`
 (`tools_changed`, `system_changed`, `first_message_changed`, `prompt_shrunk`, `opening_unchanged`
 when tools, system and first message all match, or `opening_unknown` when the request was not
-Claude Messages and recorded no shape). A turn that read 90% or more expects what it read, capped at
-the cached amount, so an ordinary shortfall is never loss. A first turn reports
+Claude Messages and recorded no shape). Where no shape was recorded, reuse is expected only after a
+turn of that history read cached tokens: token continuity alone cannot show the provider holds a
+prompt it has never served from cache, so a served model that never reads one reports
+`unknown/no_observed_cache_read` instead of its whole prompt as lost on every turn. A turn that read
+90% or more expects what it read, capped at the cached amount, so an ordinary shortfall is never loss.
+A first turn reports
 `fill/no_observed_predecessor`, a later arrival `expired/ttl_elapsed`, another provider
 `moved/cache_domain_changed`, another account `moved/credential_changed`, and a prompt under half
 the previous one `fill/prefix_changed`; none of those carries expected or lost tokens. A turn that

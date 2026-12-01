@@ -11,7 +11,9 @@ export type ReuseReason = CoverageReason | PrefixUnsupportedReason | "same_accou
   | "lookback_gap" | "breakpoints_removed" | "prefix_changed" | "hidden_account" | "predecessor_pending"
   | "send_unavailable" | "epoch_changed"
   /** Estimated from token counts by prompt-cache-continuity.ts, not anchored on a hashed prefix. */
-  | "token_continuity";
+  | "token_continuity"
+  /** No Claude request shape and no cached read yet on this history, so reuse is not expected. */
+  | "no_observed_cache_read";
 export interface ReuseClassification {
   readonly reuse_expectation: "reuse" | "moved" | "expired" | "overlap" | "fill" | "unknown";
   readonly reuse_reason: ReuseReason;

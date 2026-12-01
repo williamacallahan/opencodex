@@ -94,6 +94,12 @@ interface PreviousTurn {
   promptTokens: number;
   /** What this turn left cached at the provider. */
   warmTokens: number;
+  /**
+   * Whether any turn of this history has read cached tokens. A route that records no Claude
+   * Messages shape gives the estimate no opening to compare, so token continuity alone does not
+   * show the provider holds this prompt; only a served cached read does.
+   */
+  hasReadCache: boolean;
   startedAt: number;
   finishedAt: number;
   tools?: string;
@@ -135,6 +141,7 @@ export class PromptCacheContinuity {
         // Both Anthropic pools cache only up to the client's breakpoints and report what they wrote,
         // so a turn leaves its reads plus its writes cached. Every other provider caches the whole prompt.
         warmTokens: turn.anthropicInstance !== undefined ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
+        hasReadCache: turn.cachedTokens > 0 || previous?.hasReadCache === true,
         startedAt: turn.startedAt, finishedAt: turn.finishedAt,
         ...(turn.shape ? { tools: turn.shape.tools, system: turn.shape.system, firstMessage: turn.shape.firstMessage } : {}),
       });
@@ -155,6 +162,13 @@ export class PromptCacheContinuity {
     if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...move };
     if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };
     if (turn.promptTokens < previous.promptTokens * REWRITTEN_SHARE) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
+    // Without a Claude Messages shape the estimate cannot hash the opening, so token continuity
+    // alone does not show the provider holds this prompt. Expect reuse only after a turn of this
+    // history read cached tokens; a served model that never returns one would otherwise report its
+    // whole prompt as lost on every turn (infra#1581, 2026-12-01).
+    if (turn.shape === undefined && turn.cachedTokens === 0 && !previous.hasReadCache) {
+      return { reuse_expectation: "unknown", reuse_reason: "no_observed_cache_read" };
+    }
 
     const warm = Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
     // The previous turn left nothing cached (an explicit-cache turn with no breakpoint).
