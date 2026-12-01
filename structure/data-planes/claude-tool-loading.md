@@ -59,10 +59,11 @@ in both opt-in directions, including a fallback onto Chat that retains every ori
 `tests/claude-integration/claude-tool-loading-destinations.test.ts` covers excluded physical
 destinations, an ordinary gateway positive control and provider-ID selector migration.
 
-A relay that rewrites the request on seeing the item changes more than the catalog: codex-lb marks
-any request carrying `additional_tools` as Responses Lite and sets `parallel_tool_calls` to false, so
-a selected `codex-lb` route answers with one tool call per response, where the ChatGPT pool reached
-directly keeps parallel calls.
+A relay that rewrites the request on seeing the item changes more than the catalog. codex-lb treats
+a request carrying `additional_tools` as Responses Lite, with `parallel_tool_calls` set to false,
+only when the request has no top-level `tools` of its own. A projected Claude Code request keeps its
+top-level catalog beside the item, so a selected `codex-lb` route keeps parallel calls, as the
+ChatGPT pool reached directly does.
 
 A Responses destination that accepts the request but silently drops `additional_tools` must not
 be selected either: the loaded definition never reaches the model. DeepSeek's official Responses
