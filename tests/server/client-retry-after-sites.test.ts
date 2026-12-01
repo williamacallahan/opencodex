@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { formatErrorResponse } from "../../src/bridge";
+import { DEFAULT_RETRYABLE_429_RETRY_AFTER_SEC } from "../../src/lib/retry-after";
 import { formatUpstreamFailureResponse, formatUsageLimitReachedResponse } from "../../src/bridge/errors";
 import { comboUnavailableResponse } from "../../src/server/responses/core-errors";
 import { fallbackRefusedResponse, type FallbackEvent } from "../../src/routing/fallback-policy";
@@ -40,6 +41,13 @@ describe("client Retry-After is regenerated at every boundary", () => {
     }
     const empty = formatPassthroughUpstreamError(429, "", { headers: new Headers({ "retry-after": NUMERIC_KEY }), now });
     expect(empty.headers.get("retry-after")).toBe("691200");
+  });
+
+  test("an overloaded 503 with no upstream advice gets the default delay; advice and other 5xx are untouched", () => {
+    const body = JSON.stringify({ error: { type: "api_error", code: "caller_authentication_unavailable", message: "Caller authentication temporarily unavailable" } });
+    expect(formatPassthroughUpstreamError(503, body, { headers: new Headers(), now }).headers.get("retry-after")).toBe(DEFAULT_RETRYABLE_429_RETRY_AFTER_SEC);
+    expect(formatPassthroughUpstreamError(503, body, { headers: new Headers({ "retry-after": "7" }), now }).headers.get("retry-after")).toBe("7");
+    expect(formatPassthroughUpstreamError(500, body, { headers: new Headers(), now }).headers.get("retry-after")).toBeNull();
   });
 
   test("translated error response", () => {

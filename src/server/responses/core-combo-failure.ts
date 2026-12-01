@@ -185,6 +185,7 @@ export async function consumeComboFailure(
     message,
     upstreamRetryAfter: effectiveRetryAfter,
     now,
+    overloadedDefault: true,
   });
   const cooldownRetryAfter = replayRefusal ? undefined : resolveClientRetryAfter({
     status: response.status,

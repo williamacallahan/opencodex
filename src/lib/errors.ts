@@ -404,6 +404,8 @@ function isAuthenticationMessage(text: string, status = 0): boolean {
   );
   return (
     text.includes("authentication failed") ||
+    // LiteLLM answers HTTP 500 "litellm.AuthenticationError: ..." when its own upstream key is missing.
+    text.includes("authenticationerror") ||
     (status < 500 && text.includes("authentication")) ||
     text.includes("invalid_api_key") ||
     text.includes("invalid api key") ||
@@ -714,9 +716,14 @@ export function inferHttpStatusFromAdapterMessage(message: string): number {
   // Local Windows filesystem hardening is infrastructure, not provider authentication.
   // Keep this ahead of auth/permission and timeout keyword inference.
   if (isLocalAclHardeningMessage(lower)) return 503;
+  // A message that says the thing is temporarily unavailable is an outage, so the bare word
+  // "authentication" in it ("Caller authentication temporarily unavailable") is not a 401; the
+  // specific credential phrases still are.
+  const saysUnavailable = lower.includes("unavailable") || lower.includes("overloaded")
+    || lower.includes("temporarily") || lower.includes("server is busy");
   // Strong authentication signals win when a message contains mixed auth and
   // subscription/permission wording.
-  if (isAuthenticationMessage(lower)) return 401;
+  if (isAuthenticationMessage(lower, saysUnavailable ? 503 : 0)) return 401;
   // A location denial is a permission-class rejection; keep it aligned with the
   // `permission_error` envelope status so message-only and classified paths agree.
   if (isLocationUnsupportedMessage(lower)) return 403;
@@ -732,12 +739,7 @@ export function inferHttpStatusFromAdapterMessage(message: string): number {
   // combo can fail over instead of returning a terminal 4xx the caller cannot act on. Scoped to
   // the "malformed upstream" phrase our adapters emit; plain "malformed" keeps its 400 verdict.
   if (lower.includes("malformed upstream")) return 502;
-  if (
-    lower.includes("unavailable") ||
-    lower.includes("overloaded") ||
-    lower.includes("temporarily") ||
-    lower.includes("server is busy")
-  ) return 503;
+  if (saysUnavailable) return 503;
   if (
     lower.includes("invalid") ||
     lower.includes("not found") ||

@@ -180,7 +180,9 @@ export function adapterFailureFromEvent(event: Extract<AdapterEvent, { type: "er
   }
   const fallback = adapterFailureFromMessage(message);
   let httpStatus = event.status ?? fallback.httpStatus;
-  const error = classifyError(httpStatus, event.errorType ?? fallback.error.type, message);
+  // With an explicit status and no upstream type, the message-inferred type must not override
+  // the status ("Caller authentication temporarily unavailable" beside a real 503).
+  const error = classifyError(httpStatus, event.errorType ?? (event.status !== undefined ? "upstream_error" : fallback.error.type), message);
   if (event.errorType !== undefined) error.type = event.errorType;
   if (event.code !== undefined) error.code = event.code;
   // Codex only parses a streamed retry delay for these canonical rate-limit codes.

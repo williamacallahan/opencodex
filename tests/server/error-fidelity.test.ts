@@ -6,6 +6,7 @@ import {
   httpStatusFromTerminalError,
   isLocationUnsupportedMessage,
 } from "../../src/lib/errors";
+import { adapterFailureFromEvent } from "../../src/bridge/internal";
 import { sanitizePassthroughHeaders } from "../../src/server";
 import type { AdapterEvent } from "../../src/types";
 
@@ -268,5 +269,21 @@ describe("overload and transient-429 classification (F3)", () => {
     expect(classifyError(401, "api_error", message).type).toBe("authentication_error");
     expect(classifyError(503, "authentication_error", message).type).toBe("authentication_error");
     expect(classifyError(503, "api_error", "Invalid API key").type).toBe("authentication_error");
+  });
+
+  test("LiteLLM's missing-key error stays a credential failure at HTTP 500", () => {
+    const litellm = "litellm.AuthenticationError: AuthenticationError: OpenAIException - The api_key client option must be set";
+    expect(classifyError(500, "internal_server_error", litellm).type).toBe("authentication_error");
+    expect(classifyError(503, "api_error", "Caller authentication temporarily unavailable").type).not.toBe("authentication_error");
+  });
+
+  test("the gateway outage text is an overload without a status or type, and beside a real 503", () => {
+    const message = "Caller authentication temporarily unavailable";
+    expect(adapterFailureFromMessage(message).error.type).not.toBe("authentication_error");
+    expect(adapterFailureFromMessage("Invalid API key: authentication temporarily unavailable").error.type).toBe("authentication_error");
+    const failure = adapterFailureFromEvent({ type: "error", message, status: 503 });
+    expect(failure.httpStatus).toBe(503);
+    expect(failure.error.type).not.toBe("authentication_error");
+    expect(failure.error.code).not.toBe("invalid_api_key");
   });
 });

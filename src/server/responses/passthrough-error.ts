@@ -139,6 +139,8 @@ export function formatPassthroughUpstreamError(
       message: trimmed || `Provider error ${status}: (empty body)`,
       upstreamRetryAfter,
       now,
+      // An empty-body 503 stays advice-free (#452); only a 503 that carries a body gets the default.
+      overloadedDefault: trimmed !== "",
     });
 
   // The header leaves in this proxy's own format: an integer of seconds, never the upstream bytes.

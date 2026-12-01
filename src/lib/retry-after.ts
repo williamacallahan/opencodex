@@ -39,6 +39,8 @@ export function resolveClientRetryAfter(opts: {
   upstreamRetryAfter?: string | null;
   now?: number;
   includeDefault?: boolean;
+  /** Responses-side client advice: an overloaded 503 with no upstream advice gets the short default. */
+  overloadedDefault?: boolean;
 }): string | undefined {
   const now = opts.now ?? Date.now();
   const fromHeader = validateClientRetryAfterHeader(opts.upstreamRetryAfter, now);
@@ -49,6 +51,11 @@ export function resolveClientRetryAfter(opts: {
   if (fromMessage !== undefined) return String(fromMessage);
 
   if (opts.includeDefault === false) return undefined;
+  // An overloaded 503 with no advice gets the same short default the Messages side applies, so a
+  // Codex client retries it instead of ending the turn.
+  if (opts.overloadedDefault && opts.status === 503 && classifyError(503, "upstream_error", message).code === "server_is_overloaded") {
+    return DEFAULT_RETRYABLE_429_RETRY_AFTER_SEC;
+  }
   if (opts.status !== 429) return undefined;
   const classified = classifyError(429, "rate_limit_error", message || "Too Many Requests");
   if (classified.type === "insufficient_quota" || classified.code === "insufficient_quota") {

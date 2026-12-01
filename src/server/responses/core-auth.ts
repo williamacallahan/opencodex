@@ -462,13 +462,13 @@ export function isTerminalPoolRefreshFailure(error: unknown): boolean {
  * than naming something opaque, because a wrong name is worse than no name.
  *
  * The wording says "sign in to that account again" and deliberately does NOT say
- * "reauthentication". This refusal is served at 503, and since 80386d0bf8 `classifyError` no
- * longer reads the bare substring "authentication" as a credential failure at status 500 and
- * above, so the word would no longer turn it into `authentication_error` / `invalid_api_key`.
- * The wording stays because that match still applies below 500, and Codex applies retry-after
- * backoff only for `server_is_overloaded`: a future change that served this refusal under 500
- * with the word would quietly disable the retry it exists to ask for. `options.code` cannot buy
- * the classification back; only the wording can.
+ * "reauthentication". This refusal is emitted as `503 / server_is_overloaded` with
+ * `Retry-After: 1`, and that status, code, and header are its contract. The bare substring
+ * "authentication" (which "reauthentication" contains) no longer classifies a 5xx as a
+ * credential failure (80386d0bf8) but still does below status 500, so the sentence avoids the
+ * word and stays correct should this refusal ever be served under 500. `options.code` cannot
+ * buy the classification back there; only the wording can. Changing that status, code, or
+ * header changes what Codex is told to do.
  */
 export function poolCredentialRefreshIncompleteResponse(args: {
   authCtx: CodexAuthContext;

@@ -136,13 +136,13 @@ describe("native main refresh refusal", () => {
   });
 
   // The regression this pins is not the sentence, it is the CLASSIFICATION the sentence causes.
-  // Since 80386d0bf8 `isAuthenticationMessage` ignores the bare substring "authentication" (which
-  // "reauthentication" contains) at status 500 and above, so this 503 would no longer become
-  // `authentication_error` / `invalid_api_key` even with the word. Below 500 the match still
-  // applies, and Codex keys its retry-after backoff on `server_is_overloaded`, so the client
-  // would read a transient refresh as a bad API key and stop retrying. The previous version of
-  // the test above asserted only the status and the word, which is why the reclassification
-  // shipped unnoticed; this one pins the overload verdict.
+  // This refusal is emitted as `503 / server_is_overloaded` with `Retry-After: 1`, and the tests
+  // in this block pin that status, code, and header. The bare substring "authentication" (which
+  // "reauthentication" contains) no longer classifies a 5xx as a credential failure (80386d0bf8)
+  // but still does below status 500, so the sentence avoids it. The previous version of the test
+  // above asserted only the status and the word, which is why the reclassification shipped
+  // unnoticed; this one pins the overload verdict, so changing that status, code, or header
+  // must change this test with it.
   test("the retryable refusal is served as an overload, not as a bad key", async () => {
     const response = nativeMainRefreshFailureResponse(new MainAccountTokenRefreshError("transient"));
     const error = ((await response.json()) as { error: { type: string; code: string; message: string } }).error;

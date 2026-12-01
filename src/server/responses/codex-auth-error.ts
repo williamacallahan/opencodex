@@ -67,15 +67,15 @@ export function nativeMainRefreshFailureResponse(error: unknown): Response {
     //
     // It says "sign in to the main Codex account again" and deliberately does NOT say
     // "reauthentication", for the same reason the pool counterpart does not — see
-    // `poolCredentialRefreshIncompleteResponse` in ./core.ts. `classifyError` runs
-    // `isAuthenticationMessage`. This refusal is served at 503, and since 80386d0bf8 that check
-    // no longer matches the bare substring "authentication" (which "reauthentication" contains)
-    // at status 500 and above, so the word would no longer reclassify this body to
-    // `authentication_error` / `invalid_api_key`. The wording stays because the match still
-    // applies below 500, and Codex keys its retry-after backoff on `server_is_overloaded`: a
-    // refusal served under 500 with the word would read as a bad API key and stop the retry. The
-    // pool path documented this trap and this one walked into it anyway, which is why the test
-    // below asserts the classification and not just the sentence.
+    // `poolCredentialRefreshIncompleteResponse` in ./core.ts. This refusal is emitted as
+    // `503 / server_is_overloaded` with `Retry-After: 1`, and the tests pin that status, code, and
+    // header. The bare substring "authentication" (which "reauthentication" contains) no longer
+    // classifies a 5xx as a credential failure (80386d0bf8) but still does below status 500, so
+    // the wording avoids it and stays correct should this refusal ever be served under 500.
+    // The pool path documented this trap and this one walked into it anyway, which is why the
+    // test below asserts the classification and the header, not just the sentence.
+    // Changing that status, code, or header changes what Codex is told to do, so the test
+    // must change with it.
     const response = markProxyError(formatErrorResponse(
       503,
       "server_busy",
