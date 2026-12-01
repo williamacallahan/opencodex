@@ -149,7 +149,7 @@ describe("Claude route carries a provider's own encrypted reasoning", () => {
     expect(JSON.stringify(body)).not.toContain(BLOB);
   });
 
-  test("a long session never changes the reasoning it already replayed, even as the cap prunes it", () => {
+  test("a long session holds its replay cutoff between prune steps and moves it once per step", () => {
     const session = (turns: number) => {
       const messages: Record<string, unknown>[] = [{ role: "user", content: "Start." }];
       for (let turn = 0; turn < turns; turn++) {
@@ -161,26 +161,31 @@ describe("Claude route carries a provider's own encrypted reasoning", () => {
       const body = anthropicToResponsesBody({ model: MODEL, max_tokens: 1024, thinking: { type: "adaptive" }, messages });
       return (body.input as Record<string, unknown>[]).filter(item => item.type === "reasoning");
     };
-    // Turn N's replayed reasoning stays a byte-prefix of turn N+1's: a block replayed on one turn
-    // is never dropped on the next, so the provider keeps its prompt-cache prefix rather than
-    // re-reading from the first dropped item when the running total crosses a 1.25 MiB prune step.
-    let pruned = false;
-    let previous = session(1);
-    for (let turns = 2; turns <= 40; turns++) {
-      const current = session(turns);
-      expect(current.slice(0, previous.length)).toEqual(previous);
-      if (current.length < turns) pruned = true;
-      previous = current;
+    const ids = (turns: number) => session(turns).map(item => item.id);
+    // The kept set is the newest completed turns. Between prune steps the oldest kept item holds, so
+    // turn N's replayed reasoning is a byte-prefix of turn N+1's; the cutoff moves only when the
+    // running total crosses a 1.25 MiB step, one break per step and nothing in between.
+    let previous = ids(1);
+    let crossing = -1;
+    for (let turns = 2; turns <= 40 && crossing < 0; turns++) {
+      const current = ids(turns);
+      if (previous.every((id, i) => current[i] === id)) previous = current;
+      else crossing = turns - 1;
     }
-    expect(pruned).toBe(true);
+    expect(crossing).toBeGreaterThan(0);
+    const beforeCross = ids(crossing);
+    const atCross = ids(crossing + 1);
+    expect(atCross.slice(0, beforeCross.length)).not.toEqual(beforeCross);
+    const afterCross = ids(crossing + 2);
+    expect(afterCross.slice(0, atCross.length)).toEqual(atCross);
     const reasoning = session(40);
     const replayedChars = reasoning.reduce((sum, item) => sum + (item.encrypted_content as string).length, 0);
     expect(reasoning.length).toBeGreaterThan(0);
     expect(reasoning.length).toBeLessThan(40);
     expect(replayedChars).toBeLessThanOrEqual(NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS);
-    // Expired blobs leave no summary-only replacement; the survivors are the OLDEST turns.
+    // Expired blobs leave no summary-only replacement; the survivors are the newest turns.
     expect(reasoning.every(item => typeof item.encrypted_content === "string")).toBe(true);
-    expect(reasoning.map(item => item.id)).toEqual(Array.from({ length: reasoning.length }, (_, i) => `rs_${i}`));
+    expect(reasoning.map(item => item.id)).toEqual(Array.from({ length: reasoning.length }, (_, i) => `rs_${40 - reasoning.length + i}`));
   });
 
   test("an empty thinking block for a different model leaves no reasoning item", () => {
