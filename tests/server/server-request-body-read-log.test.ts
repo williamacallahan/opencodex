@@ -6,7 +6,7 @@ import { saveConfig } from "../../src/config";
 import { encodeMessage } from "../../src/lib/eventstream-decoder";
 import { saveCredential } from "../../src/oauth/store";
 import { startServer } from "../../src/server";
-import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
+import { clearRequestLogsForTests, getRequestLogEntries, requestLogEntryFromPersistedUsage } from "../../src/server/request-log";
 import { readUsageEntries, resetUsageReadCacheForTests } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
@@ -58,6 +58,7 @@ async function startStubbedProxy(): Promise<ReturnType<typeof startServer>> {
   saveConfig({
     port: 0,
     hostname: "127.0.0.1",
+    websockets: true,
     defaultProvider: "kiro",
     providers: { kiro: { adapter: "kiro", baseUrl: CHAT_ENDPOINT.slice(0, -1), authMode: "oauth", models: ["claude-sonnet-4.5"] } },
   } as unknown as OcxConfig);
@@ -77,9 +78,39 @@ const WIRES = [
   { label: "/v1/responses", path: "/v1/responses", body: { model: "kiro/claude-sonnet-4.5", input: PROMPT, stream: true } },
   { label: "/v1/messages", path: "/v1/messages", body: { model: "kiro/claude-sonnet-4.5", max_tokens: 64, stream: false, messages: [{ role: "user", content: PROMPT }] } },
   { label: "/v1/chat/completions", path: "/v1/chat/completions", body: { model: "kiro/claude-sonnet-4.5", stream: false, messages: [{ role: "user", content: PROMPT }] } },
+  { label: "/api/chat", path: "/api/chat", body: { model: "kiro/claude-sonnet-4.5", stream: false, messages: [{ role: "user", content: PROMPT }] } },
 ] as const;
 
 describe("a request's persisted row records how its body arrived", () => {
+  test("a WebSocket turn does not record a synthetic HTTP body", async () => {
+    const proxy = await startStubbedProxy();
+    const url = new URL("/v1/responses", proxy.url); url.protocol = "ws:";
+    const socket = new WebSocket(url);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.addEventListener("open", () => resolve(), { once: true });
+        socket.addEventListener("error", () => reject(new Error("WebSocket connection failed")), { once: true });
+      });
+      const completed = new Promise<void>((resolve, reject) => {
+        socket.addEventListener("message", event => {
+          const frame = JSON.parse(String(event.data));
+          if (frame.type === "response.completed") resolve();
+          if (frame.type === "error" || frame.type === "response.failed") reject(new Error("WebSocket turn failed"));
+        });
+        socket.addEventListener("error", () => reject(new Error("WebSocket turn failed")), { once: true });
+      });
+      socket.send(JSON.stringify({ type: "response.create", model: "kiro/claude-sonnet-4.5", input: PROMPT }));
+      await completed;
+      for (let attempt = 0; attempt < 100 && getRequestLogEntries().length === 0; attempt++) await new Promise(resolve => setTimeout(resolve, 20));
+      const row = getRequestLogEntries().at(-1);
+      if (!row) throw new Error("no request log row was written");
+      expect(row).not.toHaveProperty("bodyReadMs");
+      expect(row).not.toHaveProperty("bodyBytes");
+    } finally {
+      socket.close();
+      await proxy.stop(true);
+    }
+  });
   for (const wire of WIRES) {
     test(`${wire.label} carries bodyReadMs and the sent body's byte length`, async () => {
       const proxy = await startStubbedProxy();
@@ -103,6 +134,12 @@ describe("a request's persisted row records how its body arrived", () => {
         expect(Number.isInteger(row.bodyReadMs)).toBe(true);
         expect(row.bodyReadMs).toBeGreaterThanOrEqual(0);
         expect(row.bodyBytes).toBe(Buffer.byteLength(sent));
+        const projected = requestLogEntryFromPersistedUsage({ ...row, bodyReadMs: 1234, bodyBytes: 5678 });
+        expect(projected.bodyReadMs).toBe(1234);
+        expect(projected.bodyBytes).toBe(5678);
+        const invalid = requestLogEntryFromPersistedUsage(JSON.parse(JSON.stringify({ ...row, bodyReadMs: -1, bodyBytes: "5678" })));
+        expect(invalid).not.toHaveProperty("bodyReadMs");
+        expect(invalid).not.toHaveProperty("bodyBytes");
       } finally {
         await proxy.stop(true);
       }

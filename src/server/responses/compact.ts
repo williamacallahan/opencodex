@@ -210,6 +210,7 @@ import {
   inspectResponseLogJson,
   noteProviderAttemptSend,
   readConfiguredCodexServiceTier,
+  recordRequestBodyRead,
   requestLogSpeedLabel,
   sealRequestAttemptIdentity,
   usageFromResponsesPayload,
@@ -629,7 +630,7 @@ export async function handleResponsesCompact(
   options = { ...options, advisorAdmissionPolicy: options.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, admission) };
   let body: unknown;
   try {
-    body = await readJsonRequestBody(req, undefined, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
+    body = await readJsonRequestBody(req, undefined, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), wireBytes => recordRequestBodyRead(logCtx, wireBytes));
   } catch (err) {
     return decodeRequestErrorResponse(err, "responses-compact");
   }
