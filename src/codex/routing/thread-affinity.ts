@@ -3,6 +3,7 @@ import { MAIN_CODEX_ACCOUNT_ID } from "../account-id";
 import { retainedUtf8Bytes } from "../../lib/admission";
 import { clearAllCodexPoolRefreshFailures } from "../pool-refresh-backoff";
 import type { CodexThreadLineage } from "../lineage";
+import type { CodexLocalRefusalCode } from "../local-refusal";
 import type { CodexQuotaScope } from "./health-store";
 import type { TransientProbeLease } from "../../routing/probe-lease";
 import { clearPoolRecoveryState } from "../../routing/probe-lease";
@@ -112,6 +113,8 @@ export interface CodexAffinityDecision {
   reason: CodexAffinityReason;
   /** Pool account that served this thread on transient detour just before returning home. */
   returnedFromDetourAccountId?: string;
+  /** The local refusal that made the final check replace the selected seat with this one. */
+  seatRefusal?: CodexLocalRefusalCode;
 }
 
 /** The decision to report once a binding has been released and selection starts over. */

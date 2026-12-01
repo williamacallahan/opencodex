@@ -144,3 +144,30 @@ gets no opt-out, so main alone counts as no Codex login under the policy. Paused
 unchanged, and the policy never makes an ineligible stored account usable. Coverage:
 `tests/codex-integration/codex-pool-only-policy.test.ts`; `tests/codex-integration/codex-pool-caller-fallback-policy.test.ts`
 keeps the default-mode fallbacks.
+
+## A seat refused at the final check
+
+`resolveResponsesCodexAuth` (`src/server/responses/core-auth.ts`) runs `codexAuthContextRefusal` on the selected seat after
+materializing its credential. A refusal there sent nothing, so a turn free to change seats selects once more. The refusal
+code decides how:
+
+- An eligibility refusal (`needs-reauthentication`, `validation-pending`, `main-duplicate-excluded`,
+  `selected-account-unavailable`) re-runs selection with the refused seat excluded (`excludeAccountId`, the same exclusion
+  the post-send account move uses) and drops that seat from a Reserve walk's remaining seats. The replacement is judged by
+  the same check and its refusal is final, so one turn never walks the pool. The replacement serves that turn only and never
+  rebinds the thread: the binding may name a seat still eligible for later turns, a model lane, or Reserve, and a
+  completion-time rebind would overwrite it without a compare-and-set. The replacement carries `affinityDecision`
+  `{ move: "detour", reason: "unusable", seatRefusal }`, and the request log copies it to `affinity`, `affinityReason` and
+  `seatRefusal` (the in-memory log ring only; `usage.jsonl` persists `affinity` and `affinityReason`).
+- `selected-account-credential-changed` is not an eligibility refusal: the seat is still eligible and a token refresh moved
+  its credential generation between selection and the check. Affinity follows a refresh
+  (`registerCodexRefreshGenerationHandoff`), so selection re-runs with no exclusion and, for a token refresh, returns the
+  same seat at its fresh generation; the Reserve walk keeps it. An externally replaced credential bumps the generation
+  without that handoff, so selection releases the binding (reason `generation`) as the next turn would have. A thread bound to a still-eligible seat keeps that seat and its prompt cache.
+
+A turn binds to its seat, and keeps the refusal, when the route names an account, the request is caller-owned main, carries a
+turn-state handle or `x-codex-turn-state` (`carriesAccountBoundTurnState`) or an uploaded file, or the context is a
+`main-pool` or fixed seat. When selection finds no replacement, the first seat's refusal code is the answer, so the `local=`
+log token still names the real cause. A replacement whose credential fails to materialize releases its probe lease and is
+not reported to `onCodexAuthContextResolved`. This does not cover the dispatch guard (`createCodexAuthDispatchGuard`), which
+refuses at the physical send after pacing. Coverage: `tests/server/server-pool-refused-seat-reselect.test.ts`.

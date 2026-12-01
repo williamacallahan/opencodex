@@ -24,6 +24,8 @@ import {
   resolveCodexAuthContext,
   CodexReserveUnavailableError,
   CodexMainProfileDrainingError,
+  CodexPoolAuthenticationError,
+  CodexAccountCooldownError,
   materializeCodexUpstreamAuthAsync,
   headersForCodexAuthContext,
   codexAuthContextRefusal,
@@ -40,6 +42,7 @@ import { clientCancelledResponse } from "./core-errors";
 import { formatCodexProviderForLog, handOffThreadAffinityGeneration } from "../../codex/routing";
 import { mapCodexAuthContextErrorToResponse, nativeMainRefreshFailureResponse } from "./codex-auth-error";
 import { markCodexLocalRefusal } from "../../codex/local-refusal";
+import type { CodexAffinityDecision } from "../../codex/routing/thread-affinity";
 import {
   isTerminalCodexPoolRefreshFailure,
   forceRefreshCodexPoolToken,
@@ -235,8 +238,11 @@ export async function resolveResponsesCodexAuth(
   credentialDomainWasRewritten = false,
   retainAccountForUploadedFiles = false,
   owner?: TurnStateOwner,
+  carriesSeatBoundTurnState = false,
 ): Promise<ResponsesAuthResolution> {
   let authCtx: CodexAuthContext | undefined;
+  // Set only for a pool route; re-runs the selection with one refused seat excluded.
+  let selectSeat: ((excludeAccountId?: string) => Promise<CodexAuthContext>) | undefined;
   // Ingress already refuses assertion_only; a later internal hop must not reach a pool or
   // routed credential with it either, because that would be a silent credential swap.
   if (hasAgentAssertionAuthorization(req.headers)) return { ok: false, response: markProxyError(agentAssertionUnsupportedResponse()) };
@@ -310,10 +316,12 @@ export async function resolveResponsesCodexAuth(
         && isRequestExecutionBudget(options.sendBudget)) options.reserveWalk ??= createPoolReserveWalk(config);
       // Only selection sees the Claude bridge pool identity; materialization below keeps the
       // uncompleted headers, so the wire matches the original request.
-      authCtx = await resolveCodexAuthContext(applyClaudeBridgePoolSession(authInputHeaders, route, options), config, route.codexAccountMode, {
+      const accountMode = route.codexAccountMode;
+      selectSeat = excludeAccountId => resolveCodexAuthContext(applyClaudeBridgePoolSession(authInputHeaders, route, options), config, accountMode, {
         admission: options.admission,
         codexAuthPolicy: options.codexAuthPolicy,
         accountId: route.codexAccountId,
+        ...(excludeAccountId === undefined ? {} : { excludeAccountId }),
         modelId: route.modelId,
         substituteMainCredentialForDirect: substituteMainCredential,
         requestScopedMainCredential,
@@ -326,6 +334,7 @@ export async function resolveResponsesCodexAuth(
         poolCapacityIntent: options.poolCapacityIntent,
         remainingReserveSeats: options.reserveWalk?.remaining,
       });
+      authCtx = await selectSeat();
       if (!owner) options.onCodexAuthContextResolved?.(authCtx);
     } else {
       // A custom-named canonical-forward provider has no Codex account mode, but an
@@ -350,19 +359,63 @@ export async function resolveResponsesCodexAuth(
     // (custom-named canonical-forward providers must retain the same protection).
     const mainPolicyConfig = isCanonicalOpenAiForwardProvider(route.provider)
       ? options.codexAuthPolicy ?? config : undefined;
-    const headers = await materializeCodexUpstreamAuthAsync(authInputHeaders, authCtx, {
-      admission: options.admission,
-      config: mainPolicyConfig,
-      modelId: route.modelId,
-      beginCodexAccountSelection: codexAccountSelectionForTurn(options.turnAdmissionLease),
-      substituteMainCredential,
-      signal: options.abortSignal,
-      nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
-    });
-    // Awaiting even a cached materialization yields. Preserve the policy error if the live
-    // quota/config changed during that yield, before usability could mislabel it as reauth.
-    headersForCodexAuthContext(headers, authCtx, mainPolicyConfig, route.modelId, options.admission);
-    const seatRefusal = codexAuthContextRefusal(authCtx, config);
+    const materialize = async (seat: CodexAuthContext): Promise<Headers> => {
+      const materialized = await materializeCodexUpstreamAuthAsync(authInputHeaders, seat, {
+        admission: options.admission,
+        config: mainPolicyConfig,
+        modelId: route.modelId,
+        beginCodexAccountSelection: codexAccountSelectionForTurn(options.turnAdmissionLease),
+        substituteMainCredential,
+        signal: options.abortSignal,
+        nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
+      });
+      // Awaiting even a cached materialization yields. Preserve the policy error if the live
+      // quota/config changed during that yield, before usability could mislabel it as reauth.
+      headersForCodexAuthContext(materialized, seat, mainPolicyConfig, route.modelId, options.admission);
+      return materialized;
+    };
+    let headers = await materialize(authCtx);
+    let seatRefusal = codexAuthContextRefusal(authCtx, config);
+    // A seat refused here sent nothing, so another seat can serve this turn at no send cost. Only a
+    // turn that is free to change seats may try one: a pinned account, a turn-state handle, an upload,
+    // or a stored main copy keeps the refusal, and a refusal on the second seat is final.
+    if (seatRefusal !== undefined && selectSeat && authCtx.kind === "pool" && authCtx.fixedAccount !== true
+      && route.codexAccountId === undefined && !requestScopedMainCredential && !owner
+      && !retainAccountForUploadedFiles && !carriesSeatBoundTurnState) {
+      const refused = authCtx;
+      const refusedCode = seatRefusal;
+      // A refresh between selection and this check retired the generation of a seat that is still
+      // eligible, and affinity follows the refresh, so the same seat is selected again. Only an
+      // eligibility refusal drops the seat from this turn and from a Reserve walk.
+      const refreshed = refusedCode === "selected-account-credential-changed";
+      releaseCodexAuthContextProbeLease(refused);
+      if (!refreshed) options.reserveWalk?.remaining.delete(refused.accountId);
+      try {
+        const alternate = await selectSeat(refreshed ? undefined : refused.accountId);
+        let alternateHeaders: Headers;
+        try {
+          alternateHeaders = await materialize(alternate);
+        } catch (error) {
+          releaseCodexAuthContextProbeLease(alternate);
+          throw error;
+        }
+        // The replacement serves this turn only: the thread's binding stays where it was (it may name a seat still
+        // eligible for later turns, a model lane, or Reserve), and the log names the refusal.
+        if (!refreshed && alternate.kind !== "main") {
+          Object.assign(alternate, {
+            affinityDecision: { move: "detour", reason: "unusable", seatRefusal: refusedCode } satisfies CodexAffinityDecision,
+          });
+        }
+        options.onCodexAuthContextResolved?.(alternate);
+        authCtx = alternate;
+        headers = alternateHeaders;
+        seatRefusal = codexAuthContextRefusal(alternate, config);
+      } catch (error) {
+        // No other seat can serve: the first seat's own refusal is the more useful answer.
+        if (!(error instanceof CodexPoolAuthenticationError || error instanceof CodexAccountCooldownError)) throw error;
+        authCtx = refused;
+      }
+    }
     if (seatRefusal !== undefined) {
       releaseCodexAuthContextProbeLease(authCtx);
       const message = seatRefusal === "needs-reauthentication" ? "Selected Codex account needs reauthentication" : "Selected Codex account is unavailable";

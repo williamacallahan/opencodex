@@ -8,7 +8,7 @@ import { KEY_ACCOUNT_LOG_LABEL_RE, codexPoolAccountLogLabel } from "../codex/acc
 import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log-account-rotation";
 export { sealRequestAttemptIdentity };
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
-import { attemptLocalRefusalOf } from "../codex/local-refusal";
+import { attemptLocalRefusalOf, type CodexLocalRefusalCode } from "../codex/local-refusal";
 import { captureUpstreamTerminalDiagnostics, warnUpstreamFailures, upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics, type UpstreamErrorPayload } from "./request-log-terminal-status";
 export { noteUpstreamRequestId } from "./request-log-terminal-status";
 import { readBoundedResponseBody } from "../lib/bounded-body";
@@ -288,6 +288,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   affinity?: CodexAffinityMove;
   /** Why the binding was kept, moved, or released (#4546). */
   affinityReason?: CodexAffinityReason;
+  /** The first local refusal when the final check replaced the selected seat; the replacement served the turn. */
+  seatRefusal?: CodexLocalRefusalCode;
   /**
    * Set when this request dropped account-bound continuation because the serving
    * Codex pool account was not the issuer. Never an account identifier.
@@ -406,6 +408,8 @@ export interface RequestLogEntry extends UpstreamErrorDiagnostics, RequestAttrib
   affinity?: CodexAffinityMove;
   /** Why that decision was made (#4546): a move is the expensive event, so it names its cause. */
   affinityReason?: CodexAffinityReason;
+  /** The first local refusal when the final check replaced the selected seat; the replacement served the turn. */
+  seatRefusal?: CodexLocalRefusalCode;
   /**
    * Set when this request dropped account-bound continuation after a Codex pool
    * account change. Never an account identifier.
@@ -1314,6 +1318,7 @@ export function noteCodexSelectionAffinity(
   if (!decision) return;
   logCtx.affinity = decision.move;
   logCtx.affinityReason = decision.reason;
+  if (decision.seatRefusal) logCtx.seatRefusal = decision.seatRefusal;
   if (decision.returnedFromDetourAccountId && config) {
     logCtx.returnedFromTransientDetourAccount = codexPoolAccountLogLabel(decision.returnedFromDetourAccountId, config);
   }
@@ -1643,6 +1648,7 @@ function writeFinalRequestLog(
     ...(loggedUsage || cacheProvenance !== "unknown" ? { cacheProvenance } : {}),
     ...(logCtx.affinity ? { affinity: logCtx.affinity } : {}),
     ...(logCtx.affinityReason ? { affinityReason: logCtx.affinityReason } : {}),
+    ...(logCtx.seatRefusal ? { seatRefusal: logCtx.seatRefusal } : {}),
     ...(logCtx.conversationStateScrub === "account-change"
       ? { conversationStateScrub: "account-change" }
       : {}),

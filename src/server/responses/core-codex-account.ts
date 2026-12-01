@@ -178,7 +178,7 @@ export function recordCodexPreOutputRefusalOutcome(
   if (codexWsPreludeVerdict(response) === "confirmed-capacity") confirmCapacity?.();
 }
 
-function carriesAccountBoundTurnState(headers: Headers, body: unknown): boolean {
+export function carriesAccountBoundTurnState(headers: Headers, body: unknown): boolean {
   const metadata = isPlainObject(body) ? body.client_metadata : undefined;
   return headers.has(TURN_STATE_HEADER) || (isPlainObject(metadata) && Object.hasOwn(metadata, TURN_STATE_HEADER));
 }
