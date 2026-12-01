@@ -259,4 +259,14 @@ describe("overload and transient-429 classification (F3)", () => {
       code: "insufficient_quota",
     });
   });
+
+  test("a 5xx that only mentions authentication is not a credential failure", () => {
+    const message = "Caller authentication temporarily unavailable";
+    for (const type of ["api_error", "overloaded_error"]) {
+      expect(classifyError(503, type, message).type).not.toBe("authentication_error");
+    }
+    expect(classifyError(401, "api_error", message).type).toBe("authentication_error");
+    expect(classifyError(503, "authentication_error", message).type).toBe("authentication_error");
+    expect(classifyError(503, "api_error", "Invalid API key").type).toBe("authentication_error");
+  });
 });
