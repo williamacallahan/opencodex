@@ -1041,6 +1041,7 @@
         "src/codex/",
         "src/lib/",
         "src/quota/",
+        "src/usage/adjacent-cut-read.ts",
         "src/routing/history/",
         "src/server/",
         "src/usage/",

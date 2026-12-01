@@ -585,6 +585,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/update/restart-ownership.ts` | [`ops/desktop-supervision.md`](ops/desktop-supervision.md) |
 | `src/update/supervised-recovery.mjs` | [`ops/update-supervised-recovery.md`](ops/update-supervised-recovery.md) |
 | `src/usage/` | [`runtime.md`](runtime.md)<br>[`providers/jev-decision.md`](providers/jev-decision.md)<br>[`gui-and-management-api.md`](gui-and-management-api.md)<br>[`dashboard-and-usage.md`](dashboard-and-usage.md)<br>[`companion.md`](companion.md) |
+| `src/usage/adjacent-cut-read.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/archive-answer.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-binding.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/archive-catalog-entries.ts` | [`usage-archive.md`](usage-archive.md) |

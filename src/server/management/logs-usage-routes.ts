@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { UsageColdReadPendingError } from "../../usage/cold-rebuild-slot";
-import { observedUsageRevision, observeUsageRevision } from "../../usage/revision-observation";
-import { currentLedgerPublication } from "../../usage/ledger-publication";
+import { observedUsageRevision, observeUsageRevision, usageIdentityEpoch } from "../../usage/revision-observation";
+import { cutPredecessorKey, revisionBirthNs } from "../../usage/adjacent-cut-read";
+import { currentLedgerPublication, ledgerCutoverInFlight } from "../../usage/ledger-publication";
 import { USAGE_ARCHIVE_RETENTION_DAYS } from "../../usage/retention-contract";
 import { readFileSync } from "node:fs";
 import type { CatalogModel } from "../../codex/catalog";
@@ -359,16 +360,30 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       const rewritten = cached !== undefined && observeUsageRevision(cached.observed, observed) === "rewritten";
       // A rewritten or shrunk revision retires every summary of it, including the copy held for a
       // retry; budget eviction alone never does.
-      if (cached && rewritten) retireUsageSummaryRevision(cached.revisionKey);
-      const cachedValid = cached !== undefined && !rewritten
+      // One exception: the publication proves this file is one direct cut of the file the summary was
+      // computed from. That summary stays, to be served only as a dated answer until the rebuild publishes.
+      const cut = publication?.adjacentCut;
+      // The summary must also fit inside the file that was cut and predate no destructive change seen on it.
+      const carried = rewritten && cut !== undefined && cached.publication !== publication && cached.birthNs === cut.predecessor.birthNs
+        && publication?.epoch === (cached.publication?.epoch ?? 0) + 1
+        && cached.observed.identityKey === cutPredecessorKey(publication, observed)
+        && cached.observed.size <= cut.archivedBytes + cut.successorBytes
+        && cached.observed.epoch === usageIdentityEpoch(cached.observed.identityKey);
+      // A trim can replace the file before it installs the token that explains the replacement: keep the summary until then.
+      if (rewritten && !carried && ledgerCutoverInFlight(getConfigDir)) throw new UsageColdReadPendingError("running");
+      const cachedValid = cached !== undefined && (carried || !rewritten)
         && cached.maxReadBytes === effectiveReadLimit
         && cached.overlayVersion === userCostOverlayVersion()
         && cached.timeZone === observedTimeZone
         && now < cached.expiresAt;
-      if (cached && cachedValid && now < cached.freshUntil) {
+      // A summary carried across a cut is never a fresh hit: it serves only as the dated answer below.
+      if (cached && cachedValid && !carried && now < cached.freshUntil) {
         return jsonResponse(withRetainedHistory(refreshedUsageSummary(cached.summary, range, now)));
       }
-      if (cached && !cachedValid && !rewritten) discardUsageSummaryCacheEntry(cacheKey);
+      if (cached && !cachedValid) {
+        if (rewritten) retireUsageSummaryRevision(cached.revisionKey);
+        else discardUsageSummaryCacheEntry(cacheKey);
+      }
       if (filterRequested) {
         const filteredAggregate = await getFilteredUsageAggregate(filter, window, "background");
         if (ledgerCrossed()) throw new UsageColdReadPendingError("running");
@@ -417,11 +432,15 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
         if (userCostOverlayVersion() !== aggregate.overlayVersion
           || Intl.DateTimeFormat().resolvedOptions().timeZone !== aggregate.timeZone) return requestedSummary;
         const revisionReadAt = Date.now();
+        const birthNs = revisionBirthNs(aggregate.revision);
+        // A trim replaced the file under this aggregate: answer with it, but keep the entries the cut's token can explain.
+        if (birthNs === undefined && ledgerCutoverInFlight(getConfigDir)) return requestedSummary;
         // Derived from the canonical constants rather than re-listed: a subset literal type-checks
         // perfectly happily, so a range added to the union would never be warmed or invalidated.
         for (const nextRange of USAGE_RANGES as readonly UsageRange[]) {
           for (const nextSurface of USAGE_SURFACES as readonly UsageSurface[]) {
             const entry = {
+              birthNs, publication,
               revisionKey: `${usageLogRevisionKey(aggregate.revision)}\0${effectiveReadLimit}`,
               identityKey: `${usageLogIdentityKey(aggregate.revision)}\0${effectiveReadLimit}`,
               maxReadBytes: effectiveReadLimit,

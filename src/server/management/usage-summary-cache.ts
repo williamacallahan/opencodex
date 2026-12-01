@@ -1,3 +1,4 @@
+import type { LedgerPublication } from "../../usage/ledger-publication";
 import { enforceAppOwnedMemoryBudgetIfNeeded, type RetainedStoreSnapshot } from "../../lib/app-owned-memory";
 import type { ObservedUsageRevision } from "../../usage/revision-observation";
 import type { UsageSummary } from "../../usage/summary";
@@ -14,6 +15,8 @@ export type CachedUsageSummary = UsageSummary & {
 };
 
 export interface UsageSummaryCacheEntry {
+  publication?: LedgerPublication;
+  birthNs?: string;
   revisionKey: string;
   /** path/dev/ino/birthtime only; appends keep this stable. */
   identityKey: string;
@@ -69,6 +72,9 @@ export function setUsageSummaryCacheEntry(
   key: string,
   entry: Omit<UsageSummaryCacheEntry, "sizeBytes">,
 ): void {
+  const held = heldSummaries.get(key);
+  const cut = entry.publication?.adjacentCut;
+  if (cut && held && held.entry.birthNs === cut.predecessor.birthNs && held.entry.publication !== entry.publication) heldSummaries.delete(key);
   deleteUsageSummaryCacheEntry(key);
   const sizeBytes = Buffer.byteLength(JSON.stringify({ key, ...entry }), "utf8");
   usageSummaryCache.set(key, { ...entry, sizeBytes });

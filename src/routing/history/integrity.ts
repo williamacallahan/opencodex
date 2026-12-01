@@ -97,6 +97,10 @@ export class RequestHistoryIntegrityMonitor {
     });
   }
 
+  trusts(handle: object, path: string): boolean {
+    return this.current?.handle === handle && this.current.path === path && this.current.verified && !this.current.corrupt;
+  }
+
   inspect(handle: object, path: string): RequestHistoryIntegrityState {
     if (this.current?.handle !== handle || this.current.path !== path) {
       this.quiesce();

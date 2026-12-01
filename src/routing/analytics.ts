@@ -192,7 +192,10 @@ export async function computeRoutingAnalytics(
   // (priced from its attempts and usage) and a non-429 failure (cooldown from its attempts) need the
   // ledger payload; each is hydrated in bounded batches and reduced to its facts at once.
   const read = () => withHydratedHistoryRead(
-    handle => handle.query(
+    (handle, archivedBytes) => {
+      // A carried index lacks rows written since the cut, and a total cannot say so: wait for the rebuilt index.
+      if (archivedBytes) throw new RequestHistoryIndexBusyError();
+      return handle.query(
       `SELECT provider, model, api_key_id AS apiKeyId, profile_id AS profileId,
               profile_revision AS profileRevision, status,
               duration_ms AS durationMs, first_output_ms AS firstOutputMs,
@@ -202,7 +205,8 @@ export async function computeRoutingAnalytics(
               byte_offset AS byteOffset, byte_length AS byteLength,
               request_id AS requestId, timestamp
        FROM requests${whereSql} ORDER BY timestamp DESC LIMIT ?`,
-    ).all(...values, maxRows + 1) as LocatedRow[],
+      ).all(...values, maxRows + 1) as LocatedRow[];
+    },
     async ({ selected: rows }, hydrate) => {
       const pricingVersion = userCostOverlayVersion();
       const kept = rows.slice(0, maxRows);

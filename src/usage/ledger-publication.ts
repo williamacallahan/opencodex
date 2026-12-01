@@ -10,10 +10,17 @@
  * Installing a cutover swaps pointers only: no file, database or cache is touched here.
  */
 import { resolve } from "node:path";
-import type { PublishedCutover } from "./archive-catalog-trim";
+import type { LiveIdentity, PublishedCutover } from "./archive-catalog-trim";
+
+export type LedgerAdjacentCut = Readonly<{
+  opId: string;
+  predecessor: LiveIdentity;
+  archivedBytes: number;
+  successorBytes: number;
+}>;
 
 /** `trimmedPrefixBytes` is absent only from legacy and test callers; a missing value reads as no cut. */
-export type LedgerPublication = Readonly<Pick<PublishedCutover, "epoch" | "live"> & Partial<Pick<PublishedCutover, "trimmedPrefixBytes">>>;
+export type LedgerPublication = Readonly<Pick<PublishedCutover, "epoch" | "live"> & Partial<Pick<PublishedCutover, "trimmedPrefixBytes">> & { adjacentCut?: LedgerAdjacentCut }>;
 
 export interface LedgerCutover {
   /** The canonical home the trim ran on. */
@@ -55,12 +62,38 @@ export function publishLedgerCutover(change: LedgerCutover): void {
   const home = resolve(change.home);
   registerLedgerHomeSpelling(change.configuredHome, home);
   const current = installed.get(home);
-  if (current && current.epoch >= change.publication.epoch) return;
-  installed.set(home, Object.freeze({ epoch: change.publication.epoch, live: change.publication.live, trimmedPrefixBytes: change.publication.trimmedPrefixBytes }));
+  const { epoch, live, trimmedPrefixBytes, adjacentCut } = change.publication;
+  if (current && current.epoch >= epoch) return;
+  installed.set(home, Object.freeze({ epoch, live, trimmedPrefixBytes, ...(adjacentCut && { adjacentCut: Object.freeze(adjacentCut) }) }));
+}
+
+/**
+ * The homes whose trim is between freezing appends and returning from its cutover. In that span the ledger path can
+ * already name the successor while the token above still describes the predecessor.
+ */
+const cuttingOver = new Set<string>();
+
+/** Marks the span for `home`; `false` ends it. The spelling is registered so a reader's own spelling finds it. */
+export function markLedgerCutoverInFlight(home: string, configuredHome: string, inFlight: boolean): void {
+  const canonical = resolve(home);
+  registerLedgerHomeSpelling(configuredHome, canonical);
+  if (inFlight) cuttingOver.add(canonical);
+  else cuttingOver.delete(canonical);
+}
+
+/**
+ * Whether a replaced ledger file may be a cut whose token is not installed yet. A reader that finds its file replaced
+ * while this holds answers its existing busy or pending outcome and keeps what it derived, so the token can explain it.
+ */
+export function ledgerCutoverInFlight(home: string | (() => string)): boolean {
+  if (cuttingOver.size === 0) return false;
+  const key = resolve(typeof home === "string" ? home : home());
+  return cuttingOver.has(spellings.get(key) ?? key);
 }
 
 /** Test seam: forget every installed token and spelling, as a process that has not yet resolved its home. */
 export function resetLedgerPublicationsForTests(): void {
   installed.clear();
   spellings.clear();
+  cuttingOver.clear();
 }

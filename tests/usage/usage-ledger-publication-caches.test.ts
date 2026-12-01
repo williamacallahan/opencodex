@@ -4,6 +4,9 @@
  * reader counts of rows the ledger no longer holds. Every case here replaces the ledger on disk and installs the
  * cutover in the middle of the read it is about, then reads what a consumer sees.
  */
+import { appendRows, getJson, stageCatalogLedger, trimOnce } from "../helpers/usage-catalog-http";
+import { TrimHome } from "../helpers/trim-home";
+import { deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +35,8 @@ import * as archiveQueryModule from "../../src/usage/archive-query";
 import { resetUsageColdRebuildForTests, settleUsageColdRebuildForTests, UsageColdReadPendingError } from "../../src/usage/cold-rebuild-slot";
 import { resetFailureProjectionCacheForTests, getFailureProjection } from "../../src/usage/failure-projection-cache";
 import * as filterIndexModule from "../../src/usage/filter-index";
-import { publishLedgerCutover } from "../../src/usage/ledger-publication";
+import { markLedgerCutoverInFlight, publishLedgerCutover, type LedgerCutover } from "../../src/usage/ledger-publication";
+import * as publicationModule from "../../src/usage/ledger-publication";
 import * as scannerModule from "../../src/usage/ledger-scanner";
 import * as logModule from "../../src/usage/log";
 import { resetUsageReadCacheForTests, type PersistedUsageEntry } from "../../src/usage/log";
@@ -459,3 +463,57 @@ describe("warm readers stop serving retired rows", () => {
     }
   });
 });
+
+for (const scenario of ["rebuild publication", "another cut", "rebuild publication after a read during the cutover"] as const) test(`a dated bare summary ends at ${scenario}`, async () => {
+  const cutAgain = scenario === "another cut";
+  const fixture = new TrimHome();
+  fixture.setup();
+  const usage = () => getJson<{ summary: { requests: number }; generatedAt: number; snapshotAt?: string; retainedHistory?: { archiveRetentionDays: number } }>("/api/usage");
+  let release = () => {};
+  try {
+    stageCatalogLedger(fixture);
+    // Use recent rows even when this test runs outside the default report window.
+    writeFileSync(fixture.ledger, lines("usage", 1400, { timestamp: Date.now(), model: "m".repeat(900) }));
+    expect((await usage()).status).toBe(503);
+    await settleUsageColdRebuildForTests();
+    const warm = await usage();
+    expect(warm.body.summary.requests).toBe(1400);
+    // The successor is on disk before its token is installed; a read in that span must not cost the summary.
+    const withheld: LedgerCutover[] = [];
+    const publish = scenario.endsWith("cutover")
+      ? spyOn(publicationModule, "publishLedgerCutover").mockImplementationOnce(change => { withheld.push(change); }) : undefined;
+    await trimOnce(fixture);
+    if (publish) {
+      markLedgerCutoverInFlight(fixture.home, fixture.home, true);
+      expect(await usage()).toMatchObject({ status: 503, body: { error: "usage_rebuilding" } });
+      publish.mockRestore();
+      publishLedgerCutover(withheld[0]!);
+      markLedgerCutoverInFlight(fixture.home, fixture.home, false);
+    }
+    const realScan = scannerModule.scanUsageLedgerCooperatively;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    spyOn(scannerModule, "scanUsageLedgerCooperatively").mockImplementationOnce(async options => { await gate; return realScan(options); });
+    const dated = await usage();
+    expect(dated.status).toBe(200);
+    expect(dated.body.snapshotAt).toBeString();
+    expect(dated.body).toEqual({ ...warm.body, generatedAt: dated.body.generatedAt, snapshotAt: dated.body.snapshotAt, retainedHistory: dated.body.retainedHistory });
+    expect((await getJson("/api/usage?provider=openai")).status).toBe(503);
+    if (cutAgain) {
+      await appendRows(2000, 800); await trimOnce(fixture);
+      expect(await usage()).toMatchObject({ status: 503, body: { error: "usage_rebuilding" } });
+    }
+    release();
+    await settleUsageColdRebuildForTests();
+    if (cutAgain) { await usage(); await settleUsageColdRebuildForTests(); }
+    const exact = await usage();
+    expect(exact.status).toBe(200);
+    expect(exact.body.snapshotAt).toBeUndefined();
+    resetUsageAggregateCacheForTests(); resetUsageSummaryCacheForTests();
+    expect((await usage()).status).toBe(503);
+    await settleUsageColdRebuildForTests();
+    const rebuilt = await usage();
+    expect(rebuilt.body).toEqual({ ...exact.body, generatedAt: rebuilt.body.generatedAt });
+  } finally {
+    release(); await settleUsageColdRebuildForTests(); deactivateFencedLedgerAppends(); fixture.teardown();
+  }
+}, 30_000);
