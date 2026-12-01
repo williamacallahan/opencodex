@@ -10,10 +10,11 @@ type ProviderBreaks = { provider: string; turns: number; lostTokens: number; cau
 
 export function PromptCacheBreakNotice({ apiBase, targetKey }: { apiBase: string; targetKey: string }) {
   const { t, locale } = useI18n();
-  const [providers, setProviders] = useState<ProviderBreaks[]>([]);
+  const [snapshot, setSnapshot] = useState<{ apiBase: string; targetKey: string; providers: ProviderBreaks[] }>({ apiBase, targetKey, providers: [] });
+  // Rows belong to the hub that returned them: another hub on the same relay URL starts with none.
+  const providers = snapshot.apiBase === apiBase && snapshot.targetKey === targetKey ? snapshot.providers : [];
   useEffect(() => {
-    // Another hub on the same relay URL must not inherit this hub's rows or its latched refusal.
-    setProviders([]);
+    const setProviders = (next: ProviderBreaks[]) => setSnapshot({ apiBase, targetKey, providers: next });
     let cancelled = false;
     let inFlight = false;
     let refused = false;
@@ -28,8 +29,8 @@ export function PromptCacheBreakNotice({ apiBase, targetKey }: { apiBase: string
         // A linked child hub may not read this hub-wide view; asking again every 30 seconds changes nothing.
         if (response.status === 403) { refused = true; throw new Error("prompt cache diagnostics refused"); }
         if (!response.ok) throw new Error("prompt cache diagnostics unavailable");
-        const snapshot = await response.json() as { providers?: ProviderBreaks[] };
-        if (!cancelled) setProviders(Array.isArray(snapshot.providers) ? snapshot.providers : []);
+        const body = await response.json() as { providers?: ProviderBreaks[] };
+        if (!cancelled) setProviders(Array.isArray(body.providers) ? body.providers : []);
       } catch {
         if (!cancelled) setProviders([]);
       } finally {
