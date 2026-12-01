@@ -89,16 +89,18 @@ refusal still records its cooldown for subsequent independent requests. OAuth re
 generation-fenced refusal owner with `canRetry: false`: revoked-token reauthentication, account cooldowns,
 rate admission and affinity settlement affect subsequent requests only. No recovery candidate is selected
 or refreshed by that observation. Optional auto-pause retains its existing policy and incarnation fences. The first response retains
-its status and entity bytes, including malformed SSE tails and unknown fields, with one exception: a generation
-request (never `count_tokens`) refused with a shared-quota or recognized family-quota 429 while another account can
-serve its route and model is answered with the hub's retryable hold instead of the upstream refusal. The hold is a 429
-`rate_limit_error` that is marked as proxy-authored, carries `retry-after: 1`, no `anthropic-ratelimit-*` header and no
-`x-should-retry`, and is logged with `account_quota_retry`. The client's own retry is an ordinary new request admitted on
-the account the refusal's settlement left eligible, so there is still one physical send per request. "Another account
-can serve" is `anthropicRetryHasAlternate` after the settlement: the refused account is excluded for the route and
-model (it carries a hold) and another account is admissible. When the refusal left the sender admissible (nothing was
-recorded, or a family-quota refusal for a model with no family hold and no Retry-After), or no other account is admissible,
-the upstream refusal is forwarded unchanged, as are transient and headerless 429s. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
+its status and entity bytes, including malformed SSE tails and unknown fields, with one response-replacement
+exception; every request still makes one physical send. A generation request (never `count_tokens`) from a recognized
+Claude Code client, refused with a shared-quota or recognized family-quota 429, is answered with the hub's retryable hold
+instead of the upstream refusal when `anthropicRetryHasAlternate` proves, read-only after the settlement and against the
+route re-resolved at that moment, that the refused account stays excluded for the route and model past the advertised
+delay plus `ANTHROPIC_RETRY_HINT_MARGIN_MS`, and that another route candidate has an unexpired access token or a refresh
+grant. The hold is a 429 `rate_limit_error`, marked proxy-authored, with `retry-after: 1`, no `anthropic-ratelimit-*`
+header and no `x-should-retry`, logged as `account_quota_retry`. The client's own retry is a new request under fresh
+admission: it is not guaranteed to succeed, and the alternate can still reject account-bound request metadata. A
+shared-quota refusal cools the account and releases its sessions; a family-only refusal excludes the account for that
+model only. In every other case (any condition unproven, a cancelled caller, a changed route, another client,
+`count_tokens`, transient or headerless 429s) the upstream refusal is forwarded unchanged. Public headers and refusal bodies withhold reflected credentials. Unchanged encoded refusals keep their wire bytes; a refusal that cannot be inspected within the bounded decoder uses a status-only diagnostic. Transport
 failure terminates the body without synthetic frames. Bounded usage observation decodes gzip/deflate
 separately from forwarding; unsupported or malformed coding and inspection overflow leave usage
 unresolved rather than inventing it. Counting goes upstream and settles as non-generation work.

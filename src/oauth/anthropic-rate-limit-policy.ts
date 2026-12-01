@@ -6,6 +6,8 @@ export type AnthropicRateLimitKind = "shared-quota" | "family-quota" | "transien
 export type RateLimitHeaders = Pick<Headers, "get">;
 export const ANTHROPIC_SHORT_RETRY_MS = 100;
 export const ANTHROPIC_MAX_INLINE_THROTTLE_MS = 1_000;
+/** Slack beyond an advertised client retry delay that a refused account's exclusion and an alternate's token must outlast. */
+export const ANTHROPIC_RETRY_HINT_MARGIN_MS = 10_000;
 /**
  * How long a transient pause keeps marking its account as only detoured from (#7813). A detour
  * awaits the alternate's credential and selection commit after the pause is set; a pause that

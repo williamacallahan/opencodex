@@ -440,7 +440,7 @@ refusals get at most one short same-account
 retry and never cool the roster or invent a client Retry-After. Main, pre-output continuation
 and sidecars share the request-local allowance and physical-send budget. Cancellation,
 ambiguous-send markers, replaced credentials and committed streaming output forbid replay.
-Default single-account users acquire no new retry or admission pause. A strict-lane shared-quota or family-quota refusal that leaves another account admissible is answered with a retryable hold so the client's retry lands on that account ([strict Messages](../transports/strict-messages.md#byte-preserving-transport)).
+Default single-account users acquire no new retry or admission pause. A strict-lane quota refusal is answered with a retryable hold only when the routing owner proves the retry leaves the refused account ([strict Messages](../transports/strict-messages.md#byte-preserving-transport)).
 
 Regression coverage: `tests/adapters/anthropic/anthropic-429-policy.test.ts`.
 
@@ -467,7 +467,7 @@ catches in `adapter-dispatch.ts` and the passthrough catch; the final non-combo 
 `adapter-dispatch.ts` and the first-iteration 429 of a routed web-search loop in `sidecar-execution.ts`
 use `anthropicPoolUsageLimitAfterRefusal` after recovery found no replacement.
 Combo children keep the earlier `rate_limit_error` body and wording, so combo hop and target-cooldown
-classification are unchanged. Native Messages keeps Anthropic's `rate_limit_error` type; the strict lane forwards a pool-exhausted refusal unchanged and answers a non-exhausted quota refusal with the retryable hold ([strict Messages](../transports/strict-messages.md#byte-preserving-transport)). The image
+classification are unchanged. Native Messages keeps Anthropic's `rate_limit_error` type; the strict lane forwards the refusal unchanged except for that proven-alternate hold ([strict Messages](../transports/strict-messages.md#byte-preserving-transport)). The image
 bridge terminal, opt-in empty-completion continuations and Chat Completions translation keep their
 existing rate-limit identity.
 

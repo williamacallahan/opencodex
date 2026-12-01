@@ -1349,27 +1349,51 @@ describe("strict Messages OAuth public HTTP transport", () => {
     const ratelimitHeaderNames = (response: Response) => [...response.headers.keys()].filter(name => name.startsWith("anthropic-ratelimit-"));
     const expectRetryableHold = async (response: Response) => {
       expect(response.status).toBe(429);
-      expect((await response.json() as { error: { type: string } }).error.type).toBe("rate_limit_error");
+      expect(response.headers.get("content-type")).toContain("application/json");
+      expect(response.headers.get("content-encoding")).toBeNull();
       expect(response.headers.get("retry-after")).toBe("1");
+      expect(response.headers.get("x-should-retry")).toBeNull();
       expect(ratelimitHeaderNames(response)).toEqual([]);
-      expect(response.headers.get("x-should-retry")).not.toBe("false");
+      const envelope = await response.json() as { type: string; error: { type: string; message: string } };
+      expect(Object.keys(envelope).sort()).toEqual(["error", "type"]);
+      expect(envelope.type).toBe("error");
+      expect(envelope.error.type).toBe("rate_limit_error");
+      expect(envelope.error.message.length).toBeGreaterThan(0);
+    };
+    const forwardedUnchanged = async (response: Response, bytes: Uint8Array, headers: Record<string, string>) => {
+      expect(response.status).toBe(429);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+      for (const [headerName, value] of Object.entries(headers)) expect(response.headers.get(headerName)).toBe(value);
     };
 
-    test("T1: the refused turn is answered with a retryable hold and the retry is served by another account", async () => {
+    test("T1: a streamed, gzip-refused turn is answered with a clean retryable hold and the retry is served by another account", async () => {
       await seed(2);
-      await launch(entry => entry.headers.get("authorization") === bearerOf(0)
-        ? new Response(refusalBytes, { status: 429, headers: quotaHeaders() }) : served());
+      let refusing = false;
+      const gzipRefusal = gzipSync(refusalBytes);
+      await launch(entry => entry.headers.get("authorization") === bearerOf(0) && refusing
+        ? new Response(gzipRefusal, { status: 429, headers: { ...quotaHeaders(), "content-encoding": "gzip", "request-id": "req_upstream_sentinel",
+          "anthropic-ratelimit-unified-reset": "1790913600", "x-test-upstream": "sentinel" } })
+        : served());
       const session = "fixture-quota-retry";
-      await expectRetryableHold(await asSession(session));
-      expect(bearers()).toEqual([bearerOf(0)]);
+      const streamed = raw.replace('"stream":false', '"stream":true');
+      const warm = await asSession(session, streamed);
+      expect(warm.status).toBe(200); await warm.arrayBuffer();
+      refusing = true;
+      const refused = await asSession(session, streamed);
+      expect(captured).toHaveLength(2);
+      expect(refused.headers.get("request-id")).toBeNull();
+      expect(refused.headers.get("x-test-upstream")).toBeNull();
+      await expectRetryableHold(refused);
+      expect(bearers()).toEqual([bearerOf(0), bearerOf(0)]);
       const key = new Bun.CryptoHasher("sha256").update(session).digest("hex").slice(0, 32);
-      expect(getRequestLogEntries().find(row => row.conversationId === key)).toMatchObject({ status: 429, errorCode: "account_quota_retry" });
-      for (const turn of [2, 3]) {
-        const retry = await asSession(session);
+      expect(getRequestLogEntries().find(row => row.conversationId === key && row.status === 429)).toMatchObject({ errorCode: "account_quota_retry" });
+      for (const turn of [3, 4]) {
+        const retry = await asSession(session, streamed);
         expect(retry.status).toBe(200); await retry.arrayBuffer();
         expect(bearers()[turn - 1]).toBe(bearerOf(1));
       }
-      expect(captured).toHaveLength(3);
+      expect(captured[2]!.bytes).toEqual(captured[1]!.bytes);
+      expect(captured).toHaveLength(4);
     });
 
     for (const [name, pool] of [["the only other account is paused", 2], ["a one-account pool", 1]] as const) {
@@ -1421,8 +1445,10 @@ describe("strict Messages OAuth public HTTP transport", () => {
       for (const session of sessions) { const warm = await asSession(session); expect(warm.status).toBe(200); await warm.arrayBuffer(); }
       expect(new Set(bearers())).toEqual(new Set([bearerOf(0)]));
       refusing = true;
+      const sentBeforeWave = captured.length;
       for (const response of await Promise.all(sessions.map(session => asSession(session)))) await expectRetryableHold(response);
       refusing = false;
+      expect(bearers().slice(sentBeforeWave)).toEqual(Array(10).fill(bearerOf(0)));
       const sentBeforeRetries = captured.length;
       for (const response of await Promise.all(sessions.map(session => asSession(session)))) { expect(response.status).toBe(200); await response.arrayBuffer(); }
       expect(bearers().slice(sentBeforeRetries)).toEqual(Array(10).fill(bearerOf(1)));
@@ -1454,6 +1480,46 @@ describe("strict Messages OAuth public HTTP transport", () => {
       for (const [headerName, value] of Object.entries(headers)) expect(response.headers.get(headerName)).toBe(value);
       expect(captured).toHaveLength(1);
       expect(getAnthropicAccountHealthSnapshot(ids[0]!)).toBeNull();
+    });
+
+    test("T2b: a gzip refusal with no account to serve the retry keeps its compressed bytes", async () => {
+      await seed(1);
+      const gzipRefusal = gzipSync(refusalBytes);
+      await launch(() => new Response(gzipRefusal, { status: 429, headers: { ...quotaHeaders(), "content-encoding": "gzip" } }));
+      const response = await asSession("fixture-gzip-exhausted");
+      expect(response.status).toBe(429);
+      expect(response.headers.get("content-encoding")).toBe("gzip");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(gzipRefusal));
+      expect(captured).toHaveLength(1);
+    });
+
+    test("T8: a sender hold shorter than the retry is not enough to promise a move, so the refusal is forwarded", async () => {
+      await seed(2);
+      const headers = { ...quotaHeaders(), "retry-after": "1" };
+      await launch(() => new Response(refusalBytes, { status: 429, headers }));
+      await forwardedUnchanged(await asSession("fixture-short-hold"), refusalBytes, headers);
+      expect(captured).toHaveLength(1);
+    });
+
+    test("T9: a sibling with an expired token and no refresh grant does not count as an alternate", async () => {
+      const ids = await seed(2);
+      await saveAccountCredential("anthropic", ids[1]!, { ...credential(1), refresh: "", expires: Date.now() - 60_000 });
+      forgetAnthropicFailoverQuorum();
+      const headers = quotaHeaders();
+      await launch(() => new Response(refusalBytes, { status: 429, headers }));
+      await forwardedUnchanged(await asSession("fixture-expired-sibling"), refusalBytes, headers);
+      expect(captured).toHaveLength(1);
+      expect(bearers()).toEqual([bearerOf(0)]);
+    });
+
+    test("T10: a sibling outside the model route's account list does not count as an alternate", async () => {
+      const ids = await seed(3);
+      const headers = quotaHeaders();
+      await launch(() => new Response(refusalBytes, { status: 429, headers }), cfg => {
+        cfg.anthropicAccountPool = { enabled: true, routes: [{ name: "fixture-route", match: "claude-sonnet-*", accounts: [ids[0]!] }] };
+      });
+      await forwardedUnchanged(await asSession("fixture-route-outside"), refusalBytes, headers);
+      expect(captured).toHaveLength(1);
     });
 
     for (const [name, path, headers] of [
