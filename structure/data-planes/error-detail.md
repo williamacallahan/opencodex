@@ -165,6 +165,8 @@ upstream receives the same binding on its init, and the exchange issues handles 
 binding a token is dropped. Handles, tokens and bindings are never logged; a value that is not a handle
 passes unchanged.
 
+Non-Responses routes (`/v1/messages`, `/v1/chat/completions`, etc., when `(options.inboundWire ?? "responses") !== "responses"` and `!options.internalDecisionCall`) cannot rely on client-side echo of `x-codex-turn-state`. `handleResponses` binds the translated transcript key in `withAdvisoryTurnStateKey` (`byAdvisoryKey` in `src/server/turn-state-handles.ts`), `fetch-helpers.ts` / `codex-ws-exchange.ts` record the token only after a committed `200` exchange completes cleanly, and `withAdvisoryTurnState` injects it onto canonical Codex upstream requests only when `(caller, provider, account)` still matches and misses silently otherwise. Native `/v1/responses` keeps `advisoryTurnStateKey` unset.
+
 `codex-ws-metadata.ts` checks the raw byte budget first, then keeps only normalized values. It rebuilds
 the native `codex.rate_limits` frame field by field: known limit ids (`codex`, `codex_bengalfox`), a
 closed set of plan labels, the `allowed`/`limit_reached` flags, quota windows with the percent clamped to

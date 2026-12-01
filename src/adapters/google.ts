@@ -1421,9 +1421,12 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         // candidates guard so a usage-only final chunk is not dropped.
         const usageMeta = root.usageMetadata as Record<string, number> | undefined;
         if (usageMeta) {
-          // Accumulate usage; emit a single terminal `done` post-loop so usage is never
-          // dropped on EOF and the stream never yields two `done` events.
-          pendingUsage = usageFromGemini(usageMeta);
+          // Accumulate usage; preserve cachedContentTokenCount across trailing SSE chunks that omit proto3 zero-default fields.
+          pendingUsage = usageFromGemini(
+            pendingUsage?.cachedInputTokens !== undefined && usageMeta.cachedContentTokenCount === undefined
+              ? { ...usageMeta, cachedContentTokenCount: pendingUsage.cachedInputTokens }
+              : usageMeta,
+          );
           sawTerminalSignal = true;
         }
         const rawCandidates = root.candidates;

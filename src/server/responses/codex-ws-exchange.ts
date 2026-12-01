@@ -69,7 +69,8 @@ function rejectionHeaders(source: Record<string, unknown>, prelude: Headers, con
   // Reuse the metadata owner's count/value/family budgets and window freshness
   // rules, without publishing quota twice. Pool bookkeeping consumes the HTTP
   // projection; plain-main publication belongs only to the WS observer.
-  const projected = new CodexWsMetadata(undefined, context);
+  // Rejections never record advisory turn-state onto healthy session bindings.
+  const projected = new CodexWsMetadata(undefined, { ...context, onTurnState: undefined });
   try {
     for (const values of [Object.fromEntries(prelude), source]) {
       const headers = Object.fromEntries(Object.entries(values).filter(([name, value]) => {
@@ -161,7 +162,12 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     let terminalErrorStatus: number | null = null;
     let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
     const encoder = new TextEncoder();
-    const metadata = url === CODEX_RESPONSES_HTTP_URL ? new CodexWsMetadata(onQuota, metadataContext) : null;
+    // Capture upstream turn-state per exchange and commit only when a 200 stream ends cleanly.
+    let pendingTurnState: string | undefined;
+    const exchangeMetadataContext = metadataContext?.onTurnState
+      ? { ...metadataContext, onTurnState: (value: string) => { pendingTurnState = value; } }
+      : metadataContext;
+    const metadata = url === CODEX_RESPONSES_HTTP_URL ? new CodexWsMetadata(onQuota, exchangeMetadataContext) : null;
     const correlation = session.retainable ? new CodexWsCorrelation(session.reused, id => session.hasCompleted(id)) : null;
     let detachOwner = () => {};
     let detachSteering = () => {};
@@ -488,8 +494,8 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       // same connection signal into a fresh exchange, never its predecessor's frames.
       metadata?.seed(session.upgradeHeaders());
       const upgradeTurnState = metadata ? session.upgradeTurnState() : undefined;
-      if (upgradeTurnState !== undefined) {
-        metadataContext?.onTurnState?.(upgradeTurnState);
+      if (upgradeTurnState !== undefined && metadataContext?.onTurnState) {
+        pendingTurnState = upgradeTurnState;
       }
       sent = true;
       try {
@@ -793,6 +799,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       }
       if (nativeControl ? steeringEnded : (type === "response.completed" || type === "response.failed" || type === "response.incomplete" || type === "error")) {
         const completedId = correlation?.completed(normalized.payload) ?? null;
+        const flushAdvisoryTurnState = committedResponse !== null && !hardStop && type !== "response.failed" && type !== "error";
         terminal = true;
         cleanup();
         try { controller.close(); } catch { /* already closed */ }
@@ -802,6 +809,9 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         // count — the happy path never pays it.
         if (committedResponse) {
           markCodexWsStage(committedResponse, stageRecord(null));
+        }
+        if (flushAdvisoryTurnState && pendingTurnState !== undefined) {
+          metadataContext?.onTurnState?.(pendingTurnState);
         }
         session.release(completedId);
         if (refusalStatus !== undefined && refusalHeaders && refusalPrelude && !responseCommitted) {

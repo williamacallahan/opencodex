@@ -26,8 +26,9 @@ export type ThreadAffinityEntry = {
   // Which account is serving this thread while its own is held under a transient hold.
   // Remembered rather than re-picked per request: under round-robin a fresh pick each turn
   // would walk the ring and start cold on every hop, which is the behaviour the hold exists
-  // to prevent. Cleared with transientHoldSince when the bound account serves again.
+  // to prevent. Cleared with transientHoldSince once the bound account records a completion.
   transientDetourAccountId?: string;
+  transientDetourReturning?: boolean;
 };
 
 /**
@@ -673,16 +674,36 @@ export function adoptLegacyLineageAffinity(
   if (detourScope) adoptLegacyAffinityForScope(threadId, legacyKey, now, detourScope);
 }
 
-/** Consume a cleared transient detour record when the thread returns to its home account. */
-export function takeTransientDetourReturnAccountId(
-  entry: Pick<ThreadAffinityEntry, "accountId" | "transientHoldSince" | "transientDetourAccountId">,
+/** Clear transient hold timing and read any active detour return account without discarding it before the return turn succeeds. */
+export function beginHomeReturnFromTransientDetour(
+  entry: Pick<ThreadAffinityEntry, "accountId" | "transientHoldSince" | "transientDetourAccountId" | "transientDetourReturning">,
 ): string | undefined {
-  const detour = entry.transientDetourAccountId !== undefined && entry.transientDetourAccountId !== entry.accountId
-    ? entry.transientDetourAccountId
-    : undefined;
   delete entry.transientHoldSince;
-  delete entry.transientDetourAccountId;
-  return detour;
+  if (entry.transientDetourAccountId !== undefined && entry.transientDetourAccountId !== entry.accountId) {
+    entry.transientDetourReturning = true;
+    return entry.transientDetourAccountId;
+  }
+  delete entry.transientDetourReturning;
+  return undefined;
+}
+
+/** Consume detour return provenance once the home account records a completed turn after selecting home return. */
+export function clearTransientDetourReturnForAccount(
+  threadId: string | null | undefined,
+  accountId: string,
+  quotaScope?: CodexQuotaScope,
+  modelId?: string,
+): void {
+  if (!threadId) return;
+  for (const entry of [
+    modelId !== undefined ? getModelDetourAffinity(threadId, modelId, quotaScope) : undefined,
+    getThreadAffinity(threadId, quotaScope),
+  ]) {
+    if (entry?.accountId === accountId && entry.transientDetourReturning === true) {
+      delete entry.transientDetourAccountId;
+      delete entry.transientDetourReturning;
+    }
+  }
 }
 
 /** Record an active same-request transient detour without arming a hold timer, so returning home preserves provenance. */
@@ -696,5 +717,8 @@ export function noteThreadTransientDetour(
   if (!threadId || homeAccountId === detourAccountId) return;
   const entry = (modelId !== undefined ? getModelDetourAffinity(threadId, modelId, quotaScope) : undefined)
     ?? getThreadAffinity(threadId, quotaScope);
-  if (entry?.accountId === homeAccountId) entry.transientDetourAccountId = detourAccountId;
+  if (entry?.accountId === homeAccountId) {
+    entry.transientDetourAccountId = detourAccountId;
+    delete entry.transientDetourReturning;
+  }
 }

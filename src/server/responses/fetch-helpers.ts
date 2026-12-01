@@ -517,7 +517,7 @@ export function providerFetch(
           ...withAdvisoryTurnState(wsInit ?? init).init,
           [TURN_STATE_BINDING_INIT]: dialHeaders => turnStateBinding(providerName, dialHeaders),
           ...(advisoryTarget
-            ? { [TURN_STATE_OBSERVER_INIT]: (dialHeaders: Headers, value: string) => rememberAdvisoryTurnState(advisoryKey, turnStateBinding(providerName, dialHeaders), value) }
+            ? { [TURN_STATE_OBSERVER_INIT]: (binding: string, value: string) => rememberAdvisoryTurnState(advisoryKey, binding, value) }
             : {}),
         },
         fallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,

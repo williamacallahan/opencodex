@@ -199,8 +199,9 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const streakKey = eligible && keyHash !== undefined && historyModel !== null
     ? `${family}\0${keyHash}\0${historyModel}\0${shape?.agentId ?? logCtx?.harnessAgentId ?? ""}`
     : undefined;
-  const breakStreak = streakKey !== undefined
-    ? observePromptCacheBreakStreak(streakKey, isBreak ? "break" : reuse.reuse_expectation !== "unknown" ? "reset" : "unknown")
+  const streakOutcome = isBreak ? "break" : reuse.reuse_expectation !== "unknown" ? "reset" : "unknown";
+  const breakStreak = streakKey !== undefined && streakOutcome !== "unknown"
+    ? observePromptCacheBreakStreak(streakKey, streakOutcome)
     : undefined;
   const fields: Array<[string, string | number | boolean | undefined]> = [
     ["event", "prompt_cache.outcome"],

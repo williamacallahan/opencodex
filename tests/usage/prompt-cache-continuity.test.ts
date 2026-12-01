@@ -266,10 +266,11 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     const fill = promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, startMinute: 0 }), context(shape("tool-1")));
     expect(field(fill, "break_streak")).toBe("0");
 
-    // Three consecutive breaks with transient unknown in between increment the streak cleanly.
-    const break1 = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, startMinute: 1 }), context(shape("tool-2")));
+    // Three consecutive breaks with transient overlapped unknown on the same key omit break_streak and keep count.
+    const break1 = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, startMinute: 1, tookMinutes: 0.2 }), context(shape("tool-2")));
     expect(field(break1, "break_streak")).toBe("1");
-    const unjudged = promptCacheOutcomeLine(turn({ prompt: 201_500, cached: 0, startMinute: 2 }), shapeLess);
+    const unjudged = promptCacheOutcomeLine(turn({ prompt: 201_500, cached: 0, startMinute: 1.05, tookMinutes: 0.02 }), context(shape("tool-4")));
+    expect(field(unjudged, "reuse_expectation")).toBe("unknown");
     expect(unjudged).not.toContain("break_streak=");
     const break2 = promptCacheOutcomeLine(turn({ prompt: 202_000, cached: 0, startMinute: 3 }), context(shape("tool-3")));
     expect(field(break2, "break_streak")).toBe("2");
@@ -425,5 +426,53 @@ describe("Codex pool routing account_move_cause attribution", () => {
       provider: providerOf(home2), startMinute: 4, prompt: 84_000, cached: 0, conversationId: "conv-s",
     }), { ...context(shape("a"), labelOf(home2)), affinity: "rebound", affinityReason: "quota_headroom" });
     expect(field(unrelatedLine, "account_move_cause")).toBe("credential_changed");
+  });
+
+  test("preserves detour return provenance across failed return attempts and records non-probe Reserve 429 releases", () => {
+    const bind = resolveCodexAccountForThreadDetailed("thread-retry-home", poolConfig, T0);
+    expect(bind.status).toBe("selected");
+    const homeId = bind.status === "selected" ? bind.accountId : "";
+    const altId = homeId === "acct-a" ? "acct-b" : "acct-a";
+    noteThreadTransientDetour("thread-retry-home", homeId, altId);
+
+    // First selection back home aborts locally before outcome: provenance must survive for the next attempt.
+    const abortedReturn = resolveCodexAccountForThreadDetailed("thread-retry-home", poolConfig, T0 + 2_000);
+    expect(abortedReturn).toMatchObject({ status: "selected", accountId: homeId, affinity: { returnedFromDetourAccountId: altId } });
+    const retriedReturn = resolveCodexAccountForThreadDetailed("thread-retry-home", poolConfig, T0 + 3_000);
+    expect(retriedReturn).toMatchObject({ status: "selected", accountId: homeId, affinity: { returnedFromDetourAccountId: altId } });
+
+    // Once home records a successful completion, return provenance is consumed.
+    recordCodexUpstreamOutcome(poolConfig, homeId, 200, { threadId: "thread-retry-home", now: T0 + 4_000 });
+    const steadyHome = resolveCodexAccountForThreadDetailed("thread-retry-home", poolConfig, T0 + 5_000);
+    expect(steadyHome).toMatchObject({ status: "selected", accountId: homeId });
+    if (steadyHome.status === "selected") expect(steadyHome.affinity.returnedFromDetourAccountId).toBeUndefined();
+
+    // Reserve non-probe 429 (ownsLease false) still records quota seat release for cross-thread moves.
+    const reserveCfg: OcxConfig = {
+      ...poolConfig,
+      codexAccounts: [
+        { id: "acct-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
+        { id: "acct-b", email: "b@example.com", logLabel: "pb22222", addedAt: "2026-11-01T00:00:00.000Z" },
+      ],
+    };
+    const resBind = resolveCodexAccountForThreadDetailed("thread-res-a", reserveCfg, T0, "reserve", { poolCapacity: "reserve" });
+    expect(resBind.status).toBe("selected");
+    const firstRes = resBind.status === "selected" ? resBind.accountId : "";
+    const otherRes = firstRes === "acct-a" ? "acct-b" : "acct-a";
+    const firstLabel = firstRes === "acct-a" ? "pa11111" : "pb22222";
+    const otherLabel = otherRes === "acct-a" ? "pa11111" : "pb22222";
+    promptCacheOutcomeLine(turn({
+      provider: `openai-${firstLabel}`, startMinute: 0, prompt: 70_000, cached: 0, conversationId: "conv-res",
+    }), { ...context(shape("a"), firstLabel) });
+
+    recordCodexUpstreamOutcome(reserveCfg, firstRes, 429, {
+      threadId: "thread-res-other",
+      now: T0 + 20_000,
+      poolReserve: true,
+    });
+    const resMoved = promptCacheOutcomeLine(turn({
+      provider: `openai-${otherLabel}`, startMinute: 1, prompt: 71_000, cached: 0, conversationId: "conv-res",
+    }), { ...context(shape("a"), otherLabel) });
+    expect(field(resMoved, "account_move_cause")).toBe("pool_usage_limit");
   });
 });

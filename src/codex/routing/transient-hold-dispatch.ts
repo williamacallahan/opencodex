@@ -66,6 +66,7 @@ export function resolveTransientHoldDispatch(
 ): CodexThreadResolution {
   if (detour !== null && detour !== entry.accountId) {
     entry.transientDetourAccountId = detour;
+    delete entry.transientDetourReturning;
     // Deliberately no promotion and no rebind: this is one request routing around a blip, not
     // the pool deciding where the conversation now lives.
     return { status: "selected", accountId: detour, affinity: { move: "detour", reason: "transient" } };
@@ -98,6 +99,7 @@ export function resolveTransientHoldDispatch(
   // Unreachable: no detour was handed in, so the resolver has none to hand back. Kept total
   // rather than cast away, because the cost of being wrong here is a send at a failing account.
   entry.transientDetourAccountId = dispatch.accountId;
+  delete entry.transientDetourReturning;
   return { status: "selected", accountId: dispatch.accountId, affinity: { move: "detour", reason: "transient" } };
 }
 

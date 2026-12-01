@@ -158,7 +158,7 @@ export async function codexWsUpstreamFetch(
   url: string,
   init: RequestInit & TurnStateConstrained & {
     [TURN_STATE_BINDING_INIT]?: (headers: Headers) => string;
-    [TURN_STATE_OBSERVER_INIT]?: (headers: Headers, value: string) => void;
+    [TURN_STATE_OBSERVER_INIT]?: (binding: string, value: string) => void;
   },
   sseFallback: typeof globalThis.fetch,
   runtime: BunRuntimeGateInput = currentBunRuntimeIdentity(),
@@ -259,6 +259,7 @@ export async function codexWsUpstreamFetch(
     return sseFallback(url, init);
   }
   const owner = init[TURN_STATE_OWNER];
+  const turnStateBinding = init[TURN_STATE_BINDING_INIT]?.(dialHeaders);
   const response = await codexWsExchange({
     session, url, init, prepared, sseFallback, onQuota, beforeDispatch: owner ? headers => {
       owner.assertHeaders(dialHeaders);
@@ -269,8 +270,10 @@ export async function codexWsUpstreamFetch(
     preOutputRefusalHold,
     bunVersion: typeof runtime === "string" ? runtime : runtime.version,
     metadataContext: {
-      turnStateBinding: init[TURN_STATE_BINDING_INIT]?.(dialHeaders),
-      ...(init[TURN_STATE_OBSERVER_INIT] ? { onTurnState: value => init[TURN_STATE_OBSERVER_INIT]!(dialHeaders, value) } : {}),
+      turnStateBinding,
+      ...(init[TURN_STATE_OBSERVER_INIT] && turnStateBinding !== undefined
+        ? { onTurnState: value => init[TURN_STATE_OBSERVER_INIT]!(turnStateBinding, value) }
+        : {}),
       knownModels: prepared.model ? [prepared.model] : [],
       provider: "openai-codex",
     },

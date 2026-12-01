@@ -80,9 +80,11 @@ import {
   adoptLegacyLineageAffinity,
   affinityAfterRelease,
   affinityOnNoAccount,
+  beginHomeReturnFromTransientDetour,
   bindModelDetourAffinity,
   bindThreadAffinity,
   clearThreadAccountMapForAccount,
+  clearTransientDetourReturnForAccount,
   deleteModelDetourAffinity,
   deleteThreadAffinity,
   deleteThreadAffinitiesForAccount,
@@ -92,7 +94,6 @@ import {
   isThreadAffinityExpired,
   isThreadAffinityGenerationLive,
   peekPendingReleaseReason,
-  takeTransientDetourReturnAccountId,
   CODEX_THREAD_AFFINITY_REEVAL_INTERVAL_MS,
   CODEX_TRANSIENT_AFFINITY_HOLD_MS,
   type CodexAffinityReason,
@@ -911,7 +912,7 @@ export function resolveCodexAccountForThreadDetailed(
         && !shouldFailover(config, detourEntry.accountId, now);
       if (detourReusable) {
         detourEntry.lastUsedAt = now;
-        const returnedFromDetourAccountId = takeTransientDetourReturnAccountId(detourEntry);
+        const returnedFromDetourAccountId = beginHomeReturnFromTransientDetour(detourEntry);
         const cooler = reevaluateAffinityQuota(
           detourEntry,
           config,
@@ -978,7 +979,7 @@ export function resolveCodexAccountForThreadDetailed(
       && !failoverReady
     ) {
       entry.lastUsedAt = now;
-      const returnedFromDetourAccountId = takeTransientDetourReturnAccountId(entry);
+      const returnedFromDetourAccountId = beginHomeReturnFromTransientDetour(entry);
       // Periodic quota re-eval: long-lived threads switch only onto strictly cooler headroom (#4546, #584).
       const cooler = reevaluateAffinityQuota(entry, config, now, quotaScope, selectionOptions);
       if (cooler) {
@@ -1319,6 +1320,7 @@ export function recordCodexUpstreamOutcome(
     // The operator's one-shot is spent by a dispatch that actually worked, and only by that.
     // A failed lookup leaves it unspent so the intent survives the failure.
     consumeManualPreference(accountId, codexPoolKeyForScope(quotaScope));
+    clearTransientDetourReturnForAccount(meta.threadId, accountId, quotaScope, meta.modelId);
     const scopedProbe = meta.probeQuotaScope
       ? scopedHealthFor(accountId, meta.probeQuotaScope)
       : undefined;
@@ -1480,10 +1482,11 @@ export function recordCodexUpstreamOutcome(
       setScopedHealth(accountId, quotaScope, cooldown);
       if (meta.poolReserve && ownsLease && meta.threadId && getThreadAffinity(meta.threadId, quotaScope)?.accountId === accountId) {
         deleteThreadAffinity(meta.threadId, quotaScope);
-        recordCodexQuotaSeatRelease(config, accountId, now);
       }
       if (quotaScope === "shared" && !meta.fixedAccount) {
         releaseQuotaRefusedCodexSeat(config, accountId, now, quotaScope, meta, true);
+      } else if (meta.poolReserve && !meta.fixedAccount) {
+        recordCodexQuotaSeatRelease(config, accountId, now);
       }
       return () => { capacityEvidence.confirmed = true; };
     }

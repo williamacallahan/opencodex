@@ -32,6 +32,7 @@ type Listener = (event: unknown) => void;
 const sentFrames: Array<Record<string, unknown>> = [];
 let nextUpgradeTurnState: string | undefined;
 let suppressMetadataTurnState = false;
+let nextWsMode: "normal" | "error_frame" | "response_failed" = "normal";
 
 /** The Codex backend receives input as a message list, even when the client sends a string. */
 function turnInputText(frame: Record<string, unknown>): string | undefined {
@@ -67,12 +68,26 @@ class FakeCodexSocket {
     const frame = JSON.parse(data) as Record<string, unknown>;
     sentFrames.push(frame);
     const id = `resp_${sentFrames.length}`;
+    const mode = nextWsMode;
     queueMicrotask(() => {
       const text = turnInputText(frame);
+      if (mode === "error_frame") {
+        this.emit("message", { data: JSON.stringify({
+          type: "error",
+          status: 400,
+          headers: { "x-codex-turn-state": `poison-${text}` },
+          error: { type: "invalid_request_error", message: "bad request" },
+        }) });
+        return;
+      }
       this.emit("message", { data: JSON.stringify({ type: "codex.response.metadata",
         headers: text === undefined || suppressMetadataTurnState ? {} : { "x-codex-turn-state": `upstream-turn-${text}` },
       }) });
       this.emit("message", { data: JSON.stringify({ type: "response.created", response: { id, object: "response", status: "in_progress", output: [] } }) });
+      if (mode === "response_failed") {
+        this.emit("message", { data: JSON.stringify({ type: "response.failed", response: { id, object: "response", model: frame.model, status: "failed", error: { type: "server_error", message: "failed upstream" } } }) });
+        return;
+      }
       this.emit("message", { data: JSON.stringify({ type: "response.completed", response: { id, object: "response", model: frame.model, status: "completed", output: [] } }) });
     });
   }
@@ -98,6 +113,7 @@ beforeEach(() => {
   sentFrames.length = 0;
   nextUpgradeTurnState = undefined;
   suppressMetadataTurnState = false;
+  nextWsMode = "normal";
   resetTurnStateHandlesForTests();
   // Only the ChatGPT Codex upstream socket is faked; the test's own client sockets are real.
   globalThis.WebSocket = new Proxy(RealWebSocket, {
@@ -360,9 +376,26 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       await second.text();
       expect(forwardedTurnState(1)).toBe("upgrade-turn-state-1");
 
+      // WS 4xx error frames and failed streams never overwrite an existing healthy advisory token.
+      nextWsMode = "error_frame";
+      const errResp = await claudePost("claude-err-400");
+      await errResp.text();
+      nextWsMode = "response_failed";
+      nextUpgradeTurnState = "poison-upgrade";
+      suppressMetadataTurnState = true;
+      const failedResp = await claudePost("claude-err-failed");
+      await failedResp.text();
+      nextWsMode = "normal";
+      nextUpgradeTurnState = undefined;
+      suppressMetadataTurnState = false;
+      const recovered = await claudePost("claude-turn-3");
+      expect(recovered.status).toBe(200);
+      await recovered.text();
+      expect(forwardedTurnState(4)).toBe("upstream-turn-claude-turn-2");
+
       // Native /v1/responses on the same session headers never borrows the translated advisory token.
       await httpTurn(server, "a", "native-no-echo", undefined, { threadId: "claude-sess-1" });
-      expect(forwardedTurnState(2)).toBeUndefined();
+      expect(forwardedTurnState(5)).toBeUndefined();
 
       // Switching the outbound account on the same translated session misses silently without turn_state_binding_mismatch.
       const pauseResponse = await fetch(new URL("/api/codex-auth/accounts/pause", server.url), {
@@ -378,7 +411,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       const moved = await claudePost("claude-turn-moved");
       expect(moved.status).toBe(200);
       await moved.text();
-      expect(forwardedTurnState(3)).toBeUndefined();
+      expect(forwardedTurnState(6)).toBeUndefined();
       expect(warn.mock.calls.some(call => String(call[0]).includes(TURN_STATE_MISMATCH_NOTICE))).toBe(false);
 
       // Internal decision calls never inherit a parent translated session's advisory key.

@@ -1158,4 +1158,31 @@ describe("google adapter — opening functionCall turn (issue #5008)", () => {
     expect(shape.firstOrderingViolation).toBeNull();
     expect(shape.orderingViolations).toBe(0);
   });
+
+  test("parseStream preserves earlier cachedInputTokens when trailing CCA usageMetadata omits cachedContentTokenCount", async () => {
+    const ccaProvider = {
+      adapter: "google",
+      googleMode: "cloud-code-assist",
+      baseUrl: "https://daily-cloudcode-pa.googleapis.com",
+      apiKey: "fixture-key",
+      project: "fixture-project",
+    } as const;
+    const adapter = withTestTranslatorBudget(createGoogleAdapter(ccaProvider));
+    const parsed = parsedWith([{ role: "user", content: "hi" }]);
+    parsed.modelId = "gemini-3.8-flash";
+    await adapter.buildRequest(parsed);
+    const sse = [
+      `data: ${JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: "hello" }] } }], usageMetadata: { promptTokenCount: 150000, cachedContentTokenCount: 120000, candidatesTokenCount: 10 } } })}\n\n`,
+      `data: ${JSON.stringify({ response: { candidates: [{ content: { parts: [] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 150000, candidatesTokenCount: 25 } } })}\n\n`,
+    ].join("");
+    const events: AdapterEvent[] = [];
+    for await (const event of adapter.parseStream(new Response(sse, { headers: { "content-type": "text/event-stream" } }))) {
+      events.push(event);
+    }
+    const done = events.find(event => event.type === "done");
+    expect(done).toMatchObject({
+      type: "done",
+      usage: { inputTokens: 150000, outputTokens: 25, cachedInputTokens: 120000 },
+    });
+  });
 });
