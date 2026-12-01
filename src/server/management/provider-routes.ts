@@ -919,6 +919,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       forwardAdvisorTool: p.forwardAdvisorTool,
       liveModels: p.liveModels !== false,
       requestPacing: p.requestPacing,
+      // The PATCH mask stores these; without a read-back a saved policy looked dropped.
+      retryOn429: p.retryOn429, transientRetryOn5xx: p.transientRetryOn5xx, retryOnReset: p.retryOnReset,
       models: p.models ?? [],
       contextWindow: p.contextWindow,
       inferContextWindow: p.inferContextWindow,

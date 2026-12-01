@@ -79,6 +79,12 @@ function send(url: URL, path: string, method: "PATCH" | "POST", body: unknown): 
   });
 }
 
+/** The `relay` row as `GET /api/providers` reports it, which is where an operator reads a saved policy back. */
+async function listedRelay(url: URL): Promise<Record<string, unknown>> {
+  const rows = await (await fetch(new URL("/api/providers", url))).json() as Array<{ name: string } & Record<string, unknown>>;
+  return rows.find(row => row.name === "relay") ?? {};
+}
+
 function nativeBody(provider: OcxProviderConfig, raw: Record<string, unknown>): Record<string, unknown> {
   return JSON.parse(buildOpenAIChatPassthroughRequest(provider, { ...raw, model: MODEL }, MODEL, false).body) as Record<string, unknown>;
 }
@@ -473,6 +479,7 @@ describe("PATCH and POST validate the settings they name", () => {
         const set = await send(url, "/api/providers?name=relay", "PATCH", { [field]: value });
         expect(set.status).toBe(200);
         expect(loadConfig().providers.relay?.[field]).toEqual(value);
+        expect((await listedRelay(url))[field]).toEqual(value);
       }
 
       // A cleared policy leaves the row entirely: the load-time schema reads an absent block as
@@ -482,6 +489,7 @@ describe("PATCH and POST validate the settings they name", () => {
         const clear = await send(url, "/api/providers?name=relay", "PATCH", { [field]: null });
         expect(clear.status).toBe(200);
         expect(loadConfig().providers.relay).not.toHaveProperty(field);
+        expect(await listedRelay(url)).not.toHaveProperty(field);
       }
     });
   });
