@@ -311,15 +311,19 @@ test("reset-only rejects malformed bodies and unrelated providers without select
   expect(getAccountSet("anthropic")!.accounts.map(row => row.id)).toEqual([a, b]);
 });
 
-test("normal transient detour returns to the original and refreshes idle lifetime", async () => {
+// A detoured turn was not served by the bound account, so the binding keeps its original idle deadline.
+test.each([
+  { idleMs: 1_000, returns: true },
+  { idleMs: 24 * 60 * 60_000 - 5, returns: false },
+])("normal transient detour returns to the original without extending its idle lifetime (idle $idleMs ms)", async ({ idleMs, returns }) => {
   const { a, b } = await seed();
   let now = Date.now(); clock = spyOn(Date, "now").mockImplementation(() => now);
-  bindAnthropicSessionAffinity(session, a, now - 24 * 60 * 60_000 + 5);
+  bindAnthropicSessionAffinity(session, a, now - idleMs);
   recordAnthropicAccount429(config, a, "0.1", now);
   expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
   await promoteAnthropicActiveAccount(b, captureOAuthAccountSelection("anthropic"), { config, sessionKey: session });
   now += 200;
-  expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(a);
+  expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(returns ? a : b);
 });
 test("shared-quota rejection rebinds even after a short Retry-After expires", async () => {
   const { a, b } = await seed();
