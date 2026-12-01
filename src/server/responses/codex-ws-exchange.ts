@@ -487,6 +487,10 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       // New sockets have just validated their upgrade; retained sockets carry the
       // same connection signal into a fresh exchange, never its predecessor's frames.
       metadata?.seed(session.upgradeHeaders());
+      const upgradeTurnState = metadata ? session.upgradeTurnState() : undefined;
+      if (upgradeTurnState !== undefined) {
+        metadataContext?.onTurnState?.(upgradeTurnState);
+      }
       sent = true;
       try {
         if (nativeControl) {

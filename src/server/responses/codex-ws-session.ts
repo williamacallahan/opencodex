@@ -1,4 +1,4 @@
-import { readCodexWsUpgradeHeaders } from "./codex-ws-metadata";
+import { parseCodexWsUpgradeHeaders, type CodexWsUpgradeHeaders } from "./codex-ws-metadata";
 
 export const MAX_CODEX_WS_SESSION_EXCHANGES = 32;
 export const CODEX_WS_SESSION_CLOSE_GRACE_MS = 1_000;
@@ -47,8 +47,8 @@ export class CodexWsSession {
   busy = false;
   private owner?: (reason: Error) => void;
   private readonly completedIds = new Set<string>();
-  private pendingUpgradeHeaders?: Headers;
-  private connectionHeaders?: Headers;
+  private pendingUpgrade?: CodexWsUpgradeHeaders;
+  private connectionUpgrade?: CodexWsUpgradeHeaders;
 
   constructor(url: string, headers: Record<string, string>, readonly retainable = false,
     private readonly changed: () => void = () => {}, proxy?: string) {
@@ -62,7 +62,8 @@ export class CodexWsSession {
 
   get reused(): boolean { return this.completedIds.size > 0; }
   hasCompleted(id: string): boolean { return this.completedIds.has(id); }
-  upgradeHeaders(): Headers { return new Headers(this.opened && !this.closed ? this.connectionHeaders : undefined); }
+  upgradeHeaders(): Headers { return new Headers(this.opened && !this.closed ? this.connectionUpgrade?.reasoningIncluded : undefined); }
+  upgradeTurnState(): string | undefined { return this.opened && !this.closed && !this.reused ? this.connectionUpgrade?.turnState : undefined; }
 
   reserve(): boolean {
     if (this.closed || this.busy || (this.opened && this.socket.readyState !== undefined && this.socket.readyState !== 1)) return false;
@@ -113,13 +114,13 @@ export class CodexWsSession {
 
   private onHandshake = (event: Event): void => {
     if (this.opened || this.closed) return;
-    this.pendingUpgradeHeaders = readCodexWsUpgradeHeaders((event as MessageEvent<unknown>).data);
+    this.pendingUpgrade = parseCodexWsUpgradeHeaders((event as MessageEvent<unknown>).data);
   };
   private onOpen = (): void => {
     if (this.closed) return;
     // A 101 payload alone is not proof that Bun accepted the handshake.
-    this.connectionHeaders = this.pendingUpgradeHeaders;
-    this.pendingUpgradeHeaders = undefined;
+    this.connectionUpgrade = this.pendingUpgrade;
+    this.pendingUpgrade = undefined;
     this.socket.removeEventListener("handshake", this.onHandshake);
     this.opened = true;
   };
@@ -136,8 +137,8 @@ export class CodexWsSession {
     // The active exchange's close listener retains pre-send fallback semantics.
   };
   private detach(): void {
-    this.pendingUpgradeHeaders = undefined;
-    this.connectionHeaders = undefined;
+    this.pendingUpgrade = undefined;
+    this.connectionUpgrade = undefined;
     this.socket.removeEventListener("handshake", this.onHandshake);
     this.socket.removeEventListener("open", this.onOpen);
     this.socket.removeEventListener("message", this.onIdleMessage);

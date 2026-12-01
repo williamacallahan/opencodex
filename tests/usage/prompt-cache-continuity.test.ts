@@ -1,8 +1,25 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { clearAccountNeedsReauth } from "../../src/codex/auth-api";
+import { clearPoolRotationState } from "../../src/codex/pool-rotation";
+import { clearAccountQuota } from "../../src/codex/quota";
+import {
+  clearCodexUpstreamHealth,
+  recordCodexUpstreamOutcome,
+  resolveCodexAccountForThreadDetailed,
+} from "../../src/codex/routing";
+import { clearThreadAccountMap, noteThreadTransientDetour } from "../../src/codex/routing/thread-affinity";
 import { clearPoolSeatReleases, recordPoolSeatRelease } from "../../src/lib/pool-seat-release";
+import { resetPromptCacheBreaks } from "../../src/server/prompt-cache-breaks";
 import { stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
 import { promptCacheOutcomeLine, type PromptCacheOutcomeInput } from "../../src/server/prompt-cache-outcome";
+import { noteAffinityMove, noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
 import type { ClaudeRequestShape } from "../../src/server/claude-request-shape";
+import type { OcxConfig } from "../../src/types";
+import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 /**
  * Turns on routes the prefix ledger does not hash (the ChatGPT pool, codex-lb) used to log
@@ -242,5 +259,171 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     // A relay reporting a negative read must not turn into more lost tokens than were cached.
     const negative = promptCacheOutcomeLine(turn({ prompt: 200_600, cached: -128, startMinute: 2 }), context());
     expect(field(negative, "reuse_expectation")).toBe("unknown");
+  });
+
+  test("tracks consecutive break streaks on outcomes, preserves on unknown, and resets on non-break turns", () => {
+    resetPromptCacheBreaks();
+    const fill = promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, startMinute: 0 }), context(shape("tool-1")));
+    expect(field(fill, "break_streak")).toBe("0");
+
+    // Three consecutive breaks with transient unknown in between increment the streak cleanly.
+    const break1 = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, startMinute: 1 }), context(shape("tool-2")));
+    expect(field(break1, "break_streak")).toBe("1");
+    const unjudged = promptCacheOutcomeLine(turn({ prompt: 201_500, cached: 0, startMinute: 2 }), shapeLess);
+    expect(unjudged).not.toContain("break_streak=");
+    const break2 = promptCacheOutcomeLine(turn({ prompt: 202_000, cached: 0, startMinute: 3 }), context(shape("tool-3")));
+    expect(field(break2, "break_streak")).toBe("2");
+    const break3 = promptCacheOutcomeLine(turn({ prompt: 203_000, cached: 0, startMinute: 4 }), context(shape("tool-4")));
+    expect(field(break3, "break_streak")).toBe("3");
+
+    // A held turn resets the streak back to zero.
+    const held = promptCacheOutcomeLine(turn({ prompt: 204_000, cached: 202_752, startMinute: 5 }), context(shape("tool-4")));
+    expect(field(held, "break_streak")).toBe("0");
+  });
+});
+
+describe("Codex pool routing account_move_cause attribution", () => {
+  let home = "";
+  let prevHome: string | undefined;
+  const poolConfig: OcxConfig = {
+    port: 0,
+    defaultProvider: "openai",
+    codexRoutingStrategy: "round-robin",
+    upstreamFailoverThreshold: 1,
+    codexAccounts: [
+      { id: "acct-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
+      { id: "acct-b", email: "b@example.com", logLabel: "pb22222", addedAt: "2026-11-01T00:00:00.000Z" },
+    ],
+    providers: { openai: { adapter: "openai-responses", authMode: "pool" } },
+  } as unknown as OcxConfig;
+
+  const saveCred = (id: string) => saveCodexAccountCredential(id, {
+    accessToken: `access-${id}`, refreshToken: `refresh-${id}`, expiresAt: Date.now() + 60 * 60_000, chatgptAccountId: `org-${id}`,
+  });
+
+  beforeEach(() => {
+    stopNativePromptCacheObservations();
+    clearPoolSeatReleases();
+    resetPromptCacheBreaks();
+    prevHome = process.env.OPENCODEX_HOME;
+    home = mkdtempSync(join(tmpdir(), "ocx-cache-move-cause-"));
+    process.env.OPENCODEX_HOME = home;
+    clearThreadAccountMap();
+    clearCodexUpstreamHealth();
+    clearPoolRotationState();
+    clearAccountQuota();
+    clearAccountNeedsReauth("acct-a");
+    clearAccountNeedsReauth("acct-b");
+    saveCred("acct-a");
+    saveCred("acct-b");
+  });
+
+  afterEach(async () => {
+    clearThreadAccountMap();
+    clearCodexUpstreamHealth();
+    clearPoolRotationState();
+    clearAccountQuota();
+    clearAccountNeedsReauth("acct-a");
+    clearAccountNeedsReauth("acct-b");
+    if (prevHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = prevHome;
+    await removeTreeWithRetry(home);
+  });
+
+  test("Codex 429 release logs pool_usage_limit while 401 reauth keeps credential_changed", () => {
+    const first = resolveCodexAccountForThreadDetailed("thread-q", poolConfig, T0);
+    expect(first).toMatchObject({ status: "selected", accountId: "acct-a" });
+    promptCacheOutcomeLine(turn({
+      provider: "openai-pa11111", startMinute: 0, prompt: 60_000, cached: 0, conversationId: "conv-q",
+    }), { ...context(shape("a"), "pa11111") });
+
+    recordCodexUpstreamOutcome(poolConfig, "acct-a", 429, { threadId: "thread-q", now: T0 + 10_000 });
+    const quotaMoved = promptCacheOutcomeLine(turn({
+      provider: "openai-pb22222", startMinute: 1, prompt: 61_000, cached: 0, conversationId: "conv-q",
+    }), { ...context(shape("a"), "pb22222") });
+    expect(field(quotaMoved, "account_move_cause")).toBe("pool_usage_limit");
+
+    // 401 reauth must never be misclassified as pool_usage_limit.
+    promptCacheOutcomeLine(turn({
+      provider: "openai-pb22222", startMinute: 2, prompt: 60_000, cached: 0, conversationId: "conv-r",
+    }), { ...context(shape("a"), "pb22222") });
+    recordCodexUpstreamOutcome(poolConfig, "acct-b", 401, { threadId: "thread-r", now: T0 + 130_000 });
+    const reauthMoved = promptCacheOutcomeLine(turn({
+      provider: "openai-pa11111", startMinute: 3, prompt: 61_000, cached: 0, conversationId: "conv-r",
+    }), { ...context(shape("a"), "pa11111") });
+    expect(field(reauthMoved, "account_move_cause")).toBe("credential_changed");
+  });
+
+  test("transient hold detour, return home, transient_hold_expired, and single-502 retry report pool_transient_detour", () => {
+    // 1) Transient hold outbound detour -> return home.
+    const bind = resolveCodexAccountForThreadDetailed("thread-t", poolConfig, T0);
+    expect(bind.status).toBe("selected");
+    const homeId = bind.status === "selected" ? bind.accountId : "";
+    const altId = homeId === "acct-a" ? "acct-b" : "acct-a";
+    const labelOf = (id: string) => id === "acct-a" ? "pa11111" : "pb22222";
+    const providerOf = (id: string) => `openai-${labelOf(id)}`;
+    promptCacheOutcomeLine(turn({
+      provider: providerOf(homeId), startMinute: 0, prompt: 80_000, cached: 0, conversationId: "conv-t",
+    }), { ...context(shape("a"), labelOf(homeId)) });
+
+    recordCodexUpstreamOutcome(poolConfig, homeId, 502, { threadId: "thread-t", now: T0 + 1_000 });
+    const detour = resolveCodexAccountForThreadDetailed("thread-t", poolConfig, T0 + 2_000);
+    expect(detour).toMatchObject({ status: "selected", accountId: altId, affinity: { move: "detour", reason: "transient" } });
+    const detourCtx: RequestLogContext = { ...context(shape("a"), labelOf(altId)) };
+    if (detour.status === "selected") noteCodexSelectionAffinity(detourCtx, { kind: "pool", accountId: detour.accountId, affinityDecision: detour.affinity } as never, poolConfig);
+    const detourLine = promptCacheOutcomeLine(turn({
+      provider: providerOf(altId), startMinute: 1, prompt: 81_000, cached: 0, conversationId: "conv-t",
+    }), detourCtx);
+    expect(field(detourLine, "account_move_cause")).toBe("pool_transient_detour");
+
+    // Home account recovers within hold window and thread returns home with provenance.
+    recordCodexUpstreamOutcome(poolConfig, homeId, 200, { threadId: "thread-t", now: T0 + 10_000 });
+    const backHome = resolveCodexAccountForThreadDetailed("thread-t", poolConfig, T0 + 15_000);
+    expect(backHome).toMatchObject({ status: "selected", accountId: homeId, affinity: { move: "reused", reason: "healthy", returnedFromDetourAccountId: altId } });
+    const backCtx: RequestLogContext = { ...context(shape("a"), labelOf(homeId)) };
+    if (backHome.status === "selected") noteCodexSelectionAffinity(backCtx, { kind: "pool", accountId: backHome.accountId, affinityDecision: backHome.affinity } as never, poolConfig);
+    const backLine = promptCacheOutcomeLine(turn({
+      provider: providerOf(homeId), startMinute: 2, prompt: 82_000, cached: 80_000, conversationId: "conv-t",
+    }), backCtx);
+    expect(field(backLine, "account_move_cause")).toBe("pool_transient_detour");
+
+    // 2) Single-502 same-request retry + return home without holding.
+    clearThreadAccountMap();
+    clearCodexUpstreamHealth();
+    const bind2 = resolveCodexAccountForThreadDetailed("thread-s", poolConfig, T0);
+    expect(bind2.status).toBe("selected");
+    const home2 = bind2.status === "selected" ? bind2.accountId : "";
+    const alt2 = home2 === "acct-a" ? "acct-b" : "acct-a";
+    promptCacheOutcomeLine(turn({
+      provider: providerOf(home2), startMinute: 0, prompt: 80_000, cached: 0, conversationId: "conv-s",
+    }), { ...context(shape("a"), labelOf(home2)) });
+    const retryCtx: RequestLogContext = { ...context(shape("a"), labelOf(alt2)) };
+    noteAffinityMove(retryCtx, "detour", "transient");
+    noteThreadTransientDetour("thread-s", home2, alt2);
+    const retryLine = promptCacheOutcomeLine(turn({
+      provider: providerOf(alt2), startMinute: 1, prompt: 81_000, cached: 0, conversationId: "conv-s",
+    }), retryCtx);
+    expect(field(retryLine, "account_move_cause")).toBe("pool_transient_detour");
+
+    const singleReturn = resolveCodexAccountForThreadDetailed("thread-s", poolConfig, T0 + 5_000);
+    expect(singleReturn).toMatchObject({ status: "selected", accountId: home2, affinity: { move: "reused", reason: "healthy", returnedFromDetourAccountId: alt2 } });
+    const singleReturnCtx: RequestLogContext = { ...context(shape("a"), labelOf(home2)) };
+    if (singleReturn.status === "selected") noteCodexSelectionAffinity(singleReturnCtx, { kind: "pool", accountId: singleReturn.accountId, affinityDecision: singleReturn.affinity } as never, poolConfig);
+    const singleReturnLine = promptCacheOutcomeLine(turn({
+      provider: providerOf(home2), startMinute: 2, prompt: 82_000, cached: 80_000, conversationId: "conv-s",
+    }), singleReturnCtx);
+    expect(field(singleReturnLine, "account_move_cause")).toBe("pool_transient_detour");
+
+    // 3) transient_hold_expired promotion also reports pool_transient_detour.
+    const expiredCtx: RequestLogContext = { ...context(shape("a"), labelOf(alt2)), affinity: "rebound", affinityReason: "transient_hold_expired" };
+    const expiredLine = promptCacheOutcomeLine(turn({
+      provider: providerOf(alt2), startMinute: 3, prompt: 83_000, cached: 0, conversationId: "conv-s",
+    }), expiredCtx);
+    expect(field(expiredLine, "account_move_cause")).toBe("pool_transient_detour");
+
+    // 4) Unrelated account switch still reports credential_changed.
+    const unrelatedLine = promptCacheOutcomeLine(turn({
+      provider: providerOf(home2), startMinute: 4, prompt: 84_000, cached: 0, conversationId: "conv-s",
+    }), { ...context(shape("a"), labelOf(home2)), affinity: "rebound", affinityReason: "quota_headroom" });
+    expect(field(unrelatedLine, "account_move_cause")).toBe("credential_changed");
   });
 });

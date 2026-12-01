@@ -1744,7 +1744,7 @@ export async function prepareResponsesRequest(
   // A move is the expensive event: it discards the prefix warmed on the previous account. Record
   // it as an event with its cause, so the operator reads it off one line instead of inferring it
   // from account labels across many (#4546).
-  noteCodexSelectionAffinity(logCtx, admissionState.authCtx);
+  noteCodexSelectionAffinity(logCtx, admissionState.authCtx, config);
   {
     const binding = conversationStateBindingFromAuth(admissionState.authCtx, poolAffinityKey);
     if (binding) {

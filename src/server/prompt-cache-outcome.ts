@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { poolSeatReleaseAt } from "../lib/pool-seat-release";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
-import { PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, recordPromptCacheBreak } from "./prompt-cache-breaks";
+import { observePromptCacheBreakStreak, PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, recordPromptCacheBreak } from "./prompt-cache-breaks";
 import type { RequestLogContext } from "./request-log";
 import { ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { baseProviderLabel } from "../providers/label";
@@ -172,21 +172,36 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const moveFrom = estimate?.account_move_from ?? ledgerReuse.account_move_from;
   const moveSince = estimate?.account_move_since ?? ledgerReuse.account_move_since;
   const releasedAt = moveFrom === undefined ? undefined : poolSeatReleaseAt(moveFrom, finishedAt);
-  const accountMoveCause: "pool_usage_limit" | "credential_changed" | undefined = moveFrom === undefined ? undefined
+  const transientDetourMove = (logCtx?.affinity === "detour" && logCtx.affinityReason === "transient")
+    || (logCtx?.affinity === "rebound" && logCtx.affinityReason === "transient_hold_expired")
+    || logCtx?.returnedFromTransientDetourAccount === moveFrom;
+  const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "credential_changed" | undefined = moveFrom === undefined ? undefined
     : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince
-      ? "pool_usage_limit" : "credential_changed";
+      ? "pool_usage_limit"
+      : transientDetourMove ? "pool_transient_detour" : "credential_changed";
   const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
       expected_cached_tokens: estimate.expected_cached_tokens,
       lost_cached_tokens: estimate.expected_cached_tokens === undefined ? undefined : Math.max(0, estimate.expected_cached_tokens - read) }
     : ledgerReuse;
-  if (reuse.reuse_expectation === "reuse" && reuse.lost_cached_tokens !== undefined
-    && reuse.lost_cached_tokens >= PROMPT_CACHE_BREAK_MIN_LOST_TOKENS && reuse.expected_cached_tokens !== undefined && keyHash !== undefined) {
+  const expectedTokens = reuse.expected_cached_tokens;
+  const lostTokens = reuse.lost_cached_tokens;
+  const isBreak = reuse.reuse_expectation === "reuse"
+    && lostTokens !== undefined
+    && lostTokens >= PROMPT_CACHE_BREAK_MIN_LOST_TOKENS
+    && expectedTokens !== undefined;
+  if (isBreak && keyHash !== undefined) {
     recordPromptCacheBreak({ at: finishedAt, provider: family, providerId: input.provider, model: input.requestedModel,
-      conversation: keyHash, expectedTokens: reuse.expected_cached_tokens, lostTokens: reuse.lost_cached_tokens,
+      conversation: keyHash, expectedTokens, lostTokens,
       ...(estimated && estimate.break_cause ? { cause: estimate.break_cause } : {}) });
   }
+  const streakKey = eligible && keyHash !== undefined && historyModel !== null
+    ? `${family}\0${keyHash}\0${historyModel}\0${shape?.agentId ?? logCtx?.harnessAgentId ?? ""}`
+    : undefined;
+  const breakStreak = streakKey !== undefined
+    ? observePromptCacheBreakStreak(streakKey, isBreak ? "break" : reuse.reuse_expectation !== "unknown" ? "reset" : "unknown")
+    : undefined;
   const fields: Array<[string, string | number | boolean | undefined]> = [
     ["event", "prompt_cache.outcome"],
     ["provider_name", family],
@@ -213,6 +228,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["lost_cached_tokens", reuse.lost_cached_tokens],
     // Why an estimated turn read less than its predecessor left cached; absent when it held.
     ["break_cause", estimated ? estimate.break_cause : undefined],
+    ["break_streak", breakStreak],
     // Why the conversation's serving account changed on this turn; absent while it held.
     ["account_move_cause", accountMoveCause],
     // The account that served the turn, for providers whose provider_id does not carry one (the

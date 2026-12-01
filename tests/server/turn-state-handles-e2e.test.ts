@@ -6,11 +6,14 @@ import { isPlainObject } from "../../src/lib/plain-data";
 import { resolveResponsesApiAuth, contextPrincipalIdOf } from "../../src/server/auth-cors";
 import { resolveClaudeBridgePoolSession } from "../../src/server/claude-bridge-pool-session";
 import { recallComboTargetForLane } from "../../src/server/responses/combo-session-recall";
+import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { clearThreadAccountMap } from "../../src/codex/routing/thread-affinity";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { resetTurnStateHandlesForTests } from "../../src/server/turn-state-handles";
+import { handleResponses } from "../../src/server/responses/core";
+import { currentAdvisoryTurnStateKey, resetTurnStateHandlesForTests, TURN_STATE_MISMATCH_NOTICE, withAdvisoryTurnStateKey } from "../../src/server/turn-state-handles";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
@@ -27,6 +30,8 @@ const inspectNativeCodexOwnership = ownedServiceHomeInspection("turn-state handl
 
 type Listener = (event: unknown) => void;
 const sentFrames: Array<Record<string, unknown>> = [];
+let nextUpgradeTurnState: string | undefined;
+let suppressMetadataTurnState = false;
 
 /** The Codex backend receives input as a message list, even when the client sends a string. */
 function turnInputText(frame: Record<string, unknown>): string | undefined {
@@ -40,7 +45,14 @@ class FakeCodexSocket {
   readyState = 0;
   private readonly listeners = new Map<string, Listener[]>();
   constructor(_url: string, _options?: unknown) {
-    queueMicrotask(() => { this.readyState = 1; this.emit("open", {}); });
+    const upgradeTurnState = nextUpgradeTurnState;
+    queueMicrotask(() => {
+      if (upgradeTurnState !== undefined) {
+        this.emit("handshake", { data: { statusCode: 101, rawHeaders: ["x-codex-turn-state", upgradeTurnState] } });
+      }
+      this.readyState = 1;
+      this.emit("open", {});
+    });
   }
   addEventListener(type: string, listener: Listener) {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
@@ -58,7 +70,7 @@ class FakeCodexSocket {
     queueMicrotask(() => {
       const text = turnInputText(frame);
       this.emit("message", { data: JSON.stringify({ type: "codex.response.metadata",
-        headers: text === undefined ? {} : { "x-codex-turn-state": `upstream-turn-${text}` },
+        headers: text === undefined || suppressMetadataTurnState ? {} : { "x-codex-turn-state": `upstream-turn-${text}` },
       }) });
       this.emit("message", { data: JSON.stringify({ type: "response.created", response: { id, object: "response", status: "in_progress", output: [] } }) });
       this.emit("message", { data: JSON.stringify({ type: "response.completed", response: { id, object: "response", model: frame.model, status: "completed", output: [] } }) });
@@ -84,6 +96,8 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "ocx-turn-state-e2e-"));
   process.env.OPENCODEX_HOME = home;
   sentFrames.length = 0;
+  nextUpgradeTurnState = undefined;
+  suppressMetadataTurnState = false;
   resetTurnStateHandlesForTests();
   // Only the ChatGPT Codex upstream socket is faked; the test's own client sockets are real.
   globalThis.WebSocket = new Proxy(RealWebSocket, {
@@ -292,6 +306,158 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       expect(byInput.get("foreign-handle")).toBeUndefined();
     } finally {
       await server.stop(true);
+    }
+  });
+
+  test("translated Claude /v1/messages retains WS 101 and HTTP x-codex-turn-state per session, misses silently across accounts, and leaves native /v1/responses untouched", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const poolCfg = loadConfig();
+    poolCfg.codexRoutingStrategy = "manual";
+    poolCfg.activeCodexAccountId = "seat-a";
+    poolCfg.codexAccounts = [
+      { id: "seat-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
+      { id: "seat-b", email: "b@example.com", logLabel: "pb22222", addedAt: "2026-11-01T00:00:00.000Z" },
+    ];
+    poolCfg.claudeCode = { ...(poolCfg.claudeCode ?? {}), modelMap: { "claude-sonnet-4-6": "openai/gpt-5.5" } };
+    poolCfg.providers.openai = { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool", models: ["gpt-5.5"] };
+    saveConfig(poolCfg);
+    saveCodexAccountCredential("seat-a", {
+      accessToken: fakeChatGptJwt({ chatgpt_account_id: "acct-a", exp }), refreshToken: "ra", expiresAt: exp * 1000, chatgptAccountId: "acct-a",
+    });
+    saveCodexAccountCredential("seat-b", {
+      accessToken: fakeChatGptJwt({ chatgpt_account_id: "acct-b", exp }), refreshToken: "rb", expiresAt: exp * 1000, chatgptAccountId: "acct-b",
+    });
+    clearThreadAccountMap();
+    const warn = spyOn(console, "warn");
+    const prevAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+    process.env.OPENCODEX_ADMIN_AUTH_TOKEN = "turn-state-test-admin";
+    const server = startServer(0, { inspectNativeCodexOwnership });
+    const claudePost = (text: string, sessionId = "claude-sess-1") => fetch(new URL("/v1/messages", server.url), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": KEYS.a,
+        "x-opencodex-api-key": KEYS.a,
+        "session-id": sessionId,
+        "thread-id": sessionId,
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 64, stream: true, messages: [{ role: "user", content: text }] }),
+    });
+    try {
+      // Turn 1 over WS captures x-codex-turn-state from the 101 upgrade handshake when metadata frames carry none.
+      nextUpgradeTurnState = "upgrade-turn-state-1";
+      suppressMetadataTurnState = true;
+      const first = await claudePost("claude-turn-1");
+      expect(first.status).toBe(200);
+      await first.text();
+      expect(forwardedTurnState(0)).toBeUndefined();
+
+      // Turn 2 on the same session and account echoes the retained token; per-response metadata refreshes it.
+      nextUpgradeTurnState = undefined;
+      suppressMetadataTurnState = false;
+      const second = await claudePost("claude-turn-2");
+      expect(second.status).toBe(200);
+      await second.text();
+      expect(forwardedTurnState(1)).toBe("upgrade-turn-state-1");
+
+      // Native /v1/responses on the same session headers never borrows the translated advisory token.
+      await httpTurn(server, "a", "native-no-echo", undefined, { threadId: "claude-sess-1" });
+      expect(forwardedTurnState(2)).toBeUndefined();
+
+      // Switching the outbound account on the same translated session misses silently without turn_state_binding_mismatch.
+      const pauseResponse = await fetch(new URL("/api/codex-auth/accounts/pause", server.url), {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          origin: server.url.origin,
+          authorization: "Bearer turn-state-test-admin",
+        },
+        body: JSON.stringify({ id: "seat-a", paused: true }),
+      });
+      expect(pauseResponse.status, await pauseResponse.text()).toBe(200);
+      const moved = await claudePost("claude-turn-moved");
+      expect(moved.status).toBe(200);
+      await moved.text();
+      expect(forwardedTurnState(3)).toBeUndefined();
+      expect(warn.mock.calls.some(call => String(call[0]).includes(TURN_STATE_MISMATCH_NOTICE))).toBe(false);
+
+      // Internal decision calls never inherit a parent translated session's advisory key.
+      let seenInsideDecision: string | undefined = "not-cleared";
+      await withAdvisoryTurnStateKey("parent-advisory", async () => {
+        await handleResponses(new Request(new URL("/v1/responses", server.url), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "gpt-5.5", input: "check" }),
+        }), poolCfg, { model: "", provider: "" }, {
+          inboundWire: "anthropic",
+          internalDecisionCall: true,
+          preParsedBody: { model: "gpt-5.5", input: "check" },
+          onRequestBodyRead: () => { seenInsideDecision = currentAdvisoryTurnStateKey(); },
+        }).catch(() => undefined);
+      });
+      expect(seenInsideDecision).toBeUndefined();
+    } finally {
+      if (prevAdminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+      else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = prevAdminToken;
+      clearThreadAccountMap();
+      warn.mockRestore();
+      await server.stop(true);
+    }
+
+    // HTTP SSE transport fallback/response headers also retain and replay x-codex-turn-state.
+    saveFixtureConfig();
+    const httpCfg = loadConfig();
+    httpCfg.websockets = false;
+    httpCfg.codexRoutingStrategy = "manual";
+    httpCfg.activeCodexAccountId = "seat-a";
+    httpCfg.codexAccounts = [
+      { id: "seat-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
+    ];
+    httpCfg.claudeCode = { ...(httpCfg.claudeCode ?? {}), modelMap: { "claude-sonnet-4-6": "openai/gpt-5.5" } };
+    httpCfg.providers.openai = {
+      adapter: "openai-responses",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      authMode: "forward",
+      codexAccountMode: "pool",
+      models: ["gpt-5.5"],
+      upstreamWebsocket: false,
+    };
+    saveConfig(httpCfg);
+    globalThis.WebSocket = RealWebSocket;
+    const originalFetch = globalThis.fetch;
+    const seenHeaders: Array<{ url: string; turnState: string | null }> = [];
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(input instanceof Request ? input.url : input);
+      if (target.startsWith("http://")) return originalFetch(input, init);
+      const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+      seenHeaders.push({ url: target, turnState: headers.get("x-codex-turn-state") });
+      const sse = [
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_http","object":"response","status":"in_progress","output":[]}}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_http","object":"response","model":"gpt-5.5","status":"completed","output":[]}}\n\n',
+      ].join("");
+      return new Response(sse, { headers: { "content-type": "text/event-stream", "x-codex-turn-state": `http-ts-${seenHeaders.length}` } });
+    }, { preconnect() {} });
+    const httpServer = startServer(0, { inspectNativeCodexOwnership });
+    try {
+      const postHttp = (content: string) => originalFetch(new URL("/v1/messages", httpServer.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": KEYS.a, "x-opencodex-api-key": KEYS.a, "session-id": "claude-http-1" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 64, stream: true, messages: [{ role: "user", content }] }),
+      });
+      const r1 = await postHttp("first");
+      expect(r1.status).toBe(200);
+      await r1.text();
+      const r2 = await postHttp("second");
+      expect(r2.status).toBe(200);
+      await r2.text();
+      expect(seenHeaders).toEqual([
+        { url: "https://chatgpt.com/backend-api/codex/responses", turnState: null },
+        { url: "https://chatgpt.com/backend-api/codex/responses", turnState: "http-ts-1" },
+      ]);
+    } finally {
+      clearThreadAccountMap();
+      globalThis.fetch = originalFetch;
+      await httpServer.stop(true);
     }
   });
 });

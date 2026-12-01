@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { promptCacheBreakSnapshot, recordPromptCacheBreak } from "../../src/server/prompt-cache-breaks";
+import {
+  observePromptCacheBreakStreak,
+  promptCacheBreakSnapshot,
+  recordPromptCacheBreak,
+  resetPromptCacheBreaks,
+} from "../../src/server/prompt-cache-breaks";
 import { stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
 import { promptCacheOutcomeLine, type PromptCacheOutcomeInput } from "../../src/server/prompt-cache-outcome";
 import type { ClaudeRequestShape } from "../../src/server/claude-request-shape";
@@ -35,5 +40,17 @@ describe("recent prompt cache breaks", () => {
     expect(snapshot.providers).toEqual([{ provider: "openai", turns: 200, lostTokens: 20_000_000, causes: { ledger: 200 } }]);
     expect(snapshot.breaks).toHaveLength(50);
     expect(snapshot.breaks[0]!.at).toBe(now + 209);
+  });
+  test("tracks consecutive break streaks, preserves unknown turns, and clears on reset", () => {
+    expect(observePromptCacheBreakStreak("conv-1", "unknown")).toBeUndefined();
+    expect(observePromptCacheBreakStreak("conv-1", "break")).toBe(1);
+    expect(observePromptCacheBreakStreak("conv-1", "unknown")).toBe(1);
+    expect(observePromptCacheBreakStreak("conv-1", "break")).toBe(2);
+    expect(observePromptCacheBreakStreak("conv-1", "break")).toBe(3);
+    expect(observePromptCacheBreakStreak("conv-1", "reset")).toBe(0);
+    expect(observePromptCacheBreakStreak("conv-1", "unknown")).toBeUndefined();
+    expect(observePromptCacheBreakStreak("conv-1", "break")).toBe(1);
+    resetPromptCacheBreaks();
+    expect(observePromptCacheBreakStreak("conv-1", "unknown")).toBeUndefined();
   });
 });

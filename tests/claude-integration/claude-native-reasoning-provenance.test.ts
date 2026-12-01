@@ -434,6 +434,18 @@ describe("Claude native reasoning replay through the Messages bridge", () => {
     expect(kept).toEqual(blobs.slice(blobs.length - kept.length).map(enc => enc.slice(0, 8)));
   });
 
+  test("oversized admission trims native reasoning in a quantized 1.25 MiB step while preserving the newest blob", async () => {
+    const blobs = Array.from({ length: 18 }, (_, i) => blob(`step${String(i).padStart(4, "0")}`, 100 * 1024));
+    // Push slightly over headroom so the old 1-by-1 loop dropped only a few blobs while quantization drops >= 1.25 MiB.
+    const messages: Record<string, unknown>[] = [{ role: "user", content: `Trim step. ${"y".repeat(13.0 * 1024 * 1024)}` }];
+    for (const enc of blobs) messages.push(native(enc), { role: "user", content: "Continue." });
+    const { wires } = await send(config(), { model: MODEL, max_tokens: 128, thinking: { type: "adaptive" }, messages });
+    const kept = replayed(wires[0]!);
+    expect(kept.length).toBeGreaterThanOrEqual(1);
+    expect(blobs.length - kept.length).toBeGreaterThanOrEqual(12);
+    expect(kept).toEqual(blobs.slice(blobs.length - kept.length).map(enc => enc.slice(0, 8)));
+  });
+
   test("an older blob of the requested model is kept when newer blobs of another model fill the cap", async () => {
     const older = blob("oldsol00", 64);
     const foreign = Array.from({ length: 3 }, (_, i) => blob(`foreign${i}`, 1024 * 1024));

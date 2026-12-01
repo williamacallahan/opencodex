@@ -34,7 +34,19 @@ import {
 import { redactSecretString } from "../../lib/redact";
 import { attachCredentialMask, outboundCredentials, physicalCredentialMasks } from "../../lib/outbound-credential-registry";
 import { compressUpstreamRequestBody, isCanonicalCodexResponsesUrl } from "./request-compression";
-import { requiredComboSendOwner, redeemOutboundTurnState, TURN_STATE_BINDING_INIT, TURN_STATE_OWNER, type TurnStateConstrained, turnStateBinding } from "../turn-state-handles";
+import {
+  currentAdvisoryTurnStateKey,
+  lookupAdvisoryTurnState,
+  rememberAdvisoryTurnState,
+  requiredComboSendOwner,
+  redeemOutboundTurnState,
+  TURN_STATE_BINDING_INIT,
+  TURN_STATE_HEADER,
+  TURN_STATE_OBSERVER_INIT,
+  TURN_STATE_OWNER,
+  type TurnStateConstrained,
+  turnStateBinding,
+} from "../turn-state-handles";
 
 export { withUpstreamHttpVersion };
 registerProviderResponseProvenance(physicalCredentialMasks);
@@ -426,6 +438,37 @@ export function providerFetch(
       init = { ...init, [TURN_STATE_OWNER]: owner };
     }
     init = redeemOutboundTurnState(init, () => turnStateBinding(providerName, sendHeaders(init)));
+    const targetUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const advisoryKey = currentAdvisoryTurnStateKey();
+    const advisoryTarget = advisoryKey !== undefined && isCanonicalCodexResponsesUrl(targetUrl);
+    const withAdvisoryTurnState = <T extends RequestInit | undefined>(targetInit: T): { init: T; binding: string | undefined } => {
+      if (!advisoryTarget || !targetInit) return { init: targetInit, binding: undefined };
+      const outboundHeaders = sendHeaders(targetInit);
+      const binding = turnStateBinding(providerName, outboundHeaders);
+      if (outboundHeaders.has(TURN_STATE_HEADER)) return { init: targetInit, binding };
+      const remembered = lookupAdvisoryTurnState(advisoryKey, binding);
+      if (remembered === undefined) return { init: targetInit, binding };
+      if (typeof targetInit.body === "string" && targetInit.body.includes(`"${TURN_STATE_HEADER}"`)) {
+        return { init: targetInit, binding };
+      }
+      outboundHeaders.set(TURN_STATE_HEADER, remembered);
+      return { init: { ...targetInit, headers: outboundHeaders } as T, binding };
+    };
+    const sendHttp = async (
+      url: Parameters<typeof globalThis.fetch>[0],
+      httpInit?: RequestInit,
+      override: ProviderFetchOptions["dispatchOverride"] | null = options.dispatchOverride,
+    ): Promise<Response> => {
+      const { init: sentInit, binding } = withAdvisoryTurnState(httpInit);
+      const response = await httpFetch(url, sentInit, reacquirePacing, override);
+      if (advisoryTarget && response.ok) {
+        const returned = response.headers.get(TURN_STATE_HEADER);
+        if (returned !== null) {
+          rememberAdvisoryTurnState(advisoryKey, binding ?? turnStateBinding(providerName, sendHeaders(sentInit)), returned);
+        }
+      }
+      return response;
+    };
     const upstreamWebsocket = provider.upstreamWebsocket;
     if (!options.httpOnly && typeof input === "string" && init
       && shouldUseCodexWsUpstream(input, init, runtime, upstreamWebsocket)) {
@@ -437,12 +480,12 @@ export function providerFetch(
           pacingWebsocketDowngradeWarned.add(providerName);
           console.warn(`[opencodex] provider ${JSON.stringify(redactSecretString(providerName))} requires guarded request pacing; serving over HTTP/SSE.`);
         }
-        return httpFetch(input, init, reacquirePacing);
+        return sendHttp(input, init);
       }
       const egress = egressFor(input);
       if (providerEgressIsExplicit(egress)) {
         warnEgressWebsocketDowngradeOnce(providerName, describeProviderEgressForLog(egress));
-        return httpFetch(input, init, reacquirePacing);
+        return sendHttp(input, init);
       }
       // The fallback has to be the same HTTP fetch the non-WS branch would have
       // used, protocol pin included: a WS turn that falls back is serving the
@@ -467,10 +510,16 @@ export function providerFetch(
         notified = true;
       };
       const fallback = ((url: Parameters<typeof globalThis.fetch>[0], fallbackInit?: RequestInit) =>
-        httpFetch(url, { ...fallbackInit, [WS_FALLBACK_RECEIPT]: notifyOnce } as RequestInit, reacquirePacing, null)) as typeof globalThis.fetch;
+        sendHttp(url, { ...fallbackInit, [WS_FALLBACK_RECEIPT]: notifyOnce } as RequestInit, null)) as typeof globalThis.fetch;
       const binding: CodexWsExecutor = { provider, http: markEgressTransparentExecutor(fallback) };
       const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => codexWsUpstreamFetch(String(url),
-        { ...(wsInit ?? init), [TURN_STATE_BINDING_INIT]: dialHeaders => turnStateBinding(providerName, dialHeaders) },
+        {
+          ...withAdvisoryTurnState(wsInit ?? init).init,
+          [TURN_STATE_BINDING_INIT]: dialHeaders => turnStateBinding(providerName, dialHeaders),
+          ...(advisoryTarget
+            ? { [TURN_STATE_OBSERVER_INIT]: (dialHeaders: Headers, value: string) => rememberAdvisoryTurnState(advisoryKey, turnStateBinding(providerName, dialHeaders), value) }
+            : {}),
+        },
         fallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,
         async () => { (await waitForPacing(init.signal ?? undefined))?.release(); }, notifyOnce, options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers),
         binding);
@@ -479,7 +528,7 @@ export function providerFetch(
       // credential that left. Without it a key-auth WS turn logged `sendCount: 0`.
       return options.dispatchOverride ? options.dispatchOverride(input, init, wsSend, reacquirePacing) : wsSend(input, init);
     }
-    return httpFetch(input, init, reacquirePacing);
+    return sendHttp(input, init);
   };
   const unpaced = async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit,
     reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>) => {

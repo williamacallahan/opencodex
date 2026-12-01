@@ -2,7 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { sanitizeReasoningInputContent } from "../../src/adapters/openai-responses/reasoning";
 import { anthropicToResponsesBody } from "../../src/claude/inbound";
 import { responsesJsonToAnthropicMessage, responsesSseToAnthropicSse } from "../../src/claude/outbound";
-import { decodeReasoningEnvelope, encodeReasoningEnvelope, NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS, OCX_REASONING_PREFIX } from "../../src/responses/reasoning-envelope";
+import {
+  decodeReasoningEnvelope,
+  encodeReasoningEnvelope,
+  NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS,
+  nativeReasoningReplayPlan,
+  OCX_REASONING_PREFIX,
+  quantizedNativeReasoningPruneChars,
+} from "../../src/responses/reasoning-envelope";
 import { responsesRequestSchema } from "../../src/responses/schema";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
 
@@ -206,5 +213,31 @@ describe("Claude route carries a provider's own encrypted reasoning", () => {
     expect(decodeReasoningEnvelope(malformed)).toEqual({ txt: "t" });
     const noModel = OCX_REASONING_PREFIX + Buffer.from(JSON.stringify({ nat: { enc: BLOB } })).toString("base64");
     expect(decodeReasoningEnvelope(noModel)).toBeNull();
+  });
+
+  test("single-user-turn subagents prune native reasoning in quantized 1.25 MiB steps instead of one block per turn", () => {
+    const budget = createTestTranslatorBudget({ maxTurnBytes: 256 * 1024 * 1024 });
+    const signatureFor = (i: number) => encodeReasoningEnvelope(
+      { txt: `step ${i}`, nat: { enc: `${i}`.padEnd(320_000, "z"), model: MODEL, id: `rs_${i}`, tag: TAG } },
+      budget,
+    );
+    const messages: Record<string, unknown>[] = [{ role: "user", content: "Run single-turn tool loop." }];
+    const blocks: { type: "thinking"; thinking: string; signature: string }[] = [];
+    for (let i = 0; i < 10; i++) {
+      const signature = signatureFor(i);
+      const block = { type: "thinking" as const, thinking: `step ${i}`, signature };
+      blocks.push(block);
+      messages.push({ role: "assistant", content: [block] });
+      messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: `call_${i}`, content: "ok" }] });
+    }
+    const totalChars = blocks.reduce((sum, block) => sum + block.signature.length, 0);
+    expect(totalChars).toBeGreaterThan(NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS);
+    const plan = nativeReasoningReplayPlan(messages, MODEL, budget);
+    const dropped = blocks.filter(block => plan.get(block) === "omit");
+    const droppedChars = dropped.reduce((sum, block) => sum + block.signature.length, 0);
+    const kept = blocks.filter(block => plan.get(block) === "replay");
+    expect(droppedChars).toBeGreaterThanOrEqual(quantizedNativeReasoningPruneChars(totalChars - NATIVE_REASONING_REPLAY_MAX_SIGNATURE_CHARS));
+    expect(kept.length).toBeGreaterThanOrEqual(1);
+    expect(blocks.slice(dropped.length).every(block => plan.get(block) === "replay")).toBe(true);
   });
 });

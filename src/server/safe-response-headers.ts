@@ -1,6 +1,6 @@
 import { formatClientRetryAfter } from "../lib/client-retry-after";
 import { knownModelIdentity } from "../lib/model-identity";
-import { isLiveTurnStateHandle, issueTurnStateHandle } from "./turn-state-handles";
+import { isLiveTurnStateHandle, issueTurnStateHandle, TURN_STATE_VALUE } from "./turn-state-handles";
 
 /**
  * Upstream response headers a client may receive as response metadata (WebSocket frames, the
@@ -13,6 +13,8 @@ import { isLiveTurnStateHandle, issueTurnStateHandle } from "./turn-state-handle
 export type ResponseMetadataContext = {
   /** Binding of the send that produced these headers; without one, a turn-state token is dropped. */
   turnStateBinding?: string;
+  /** Optional observer invoked with the raw upstream turn-state token after binding verification. */
+  onTurnState?: (value: string) => void;
   /** Model ids the request already names (requested and routed); the bundled catalog also counts. */
   knownModels?: readonly string[];
   /** Provider (or metadata vendor) whose bundled model catalog also counts as known. */
@@ -20,7 +22,6 @@ export type ResponseMetadataContext = {
 };
 type Normalize = (value: string, context: ResponseMetadataContext) => string | undefined;
 
-const OPAQUE_TOKEN = /^[A-Za-z0-9._~+/=:-]{1,8192}$/;
 const NUMBER = /^\d{1,15}(?:\.\d{1,6})?$/;
 
 function bool(value: string): string | undefined {
@@ -99,9 +100,13 @@ const EXACT: ReadonlyMap<string, Normalize> = new Map<string, Normalize>([
   ["retry-after", value => formatClientRetryAfter(value)],
   // Codex echoes the turn-state token on later requests of the turn; it receives a handle bound to
   // this send, which src/server/turn-state-handles.ts maps back only for a send with the same binding.
-  ["x-codex-turn-state", (value, context) => !OPAQUE_TOKEN.test(value) ? undefined
-    : isLiveTurnStateHandle(value) ? value
-    : context.turnStateBinding ? issueTurnStateHandle(value, context.turnStateBinding) : undefined],
+  ["x-codex-turn-state", (value, context) => {
+    if (!TURN_STATE_VALUE.test(value)) return undefined;
+    if (isLiveTurnStateHandle(value)) return value;
+    if (!context.turnStateBinding) return undefined;
+    context.onTurnState?.(value);
+    return issueTurnStateHandle(value, context.turnStateBinding);
+  }],
   ["openai-model", (value, context) => knownModelIdentity(value, context.knownModels, context.provider)],
   ["x-codex-safety-buffering-faster-model", (value, context) => knownModelIdentity(value, context.knownModels, context.provider)],
   ["x-reasoning-included", bool],
