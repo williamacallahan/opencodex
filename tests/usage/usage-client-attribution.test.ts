@@ -171,6 +171,10 @@ describe("usage client attribution", () => {
     expect(classifyUsageClient(new Headers({ originator: "Codex Desktop" }))).toBe("codex_desktop");
     expect(classifyUsageClient(new Headers({ originator: "codex_desktop", "user-agent": "codex_cli_rs/0.154.0" }))).toBe("codex_desktop");
     expect(classifyUsageClient(new Headers({ "user-agent": "codex_cli_rs/0.154.0" }))).toBe("codex_cli");
+    expect(classifyUsageClient(new Headers({ "user-agent": "codex_exec/0.171.0 (Mac OS 27.0.1; arm64) kitty (codex_exec; 0.171.0)" }))).toBe("codex_cli");
+    expect(classifyUsageClient(new Headers({ originator: "codex_exec", "user-agent": "codex_exec/0.171.0 (Mac OS 27.0.1; arm64) kitty (codex_exec; 0.171.0)" }))).toBe("codex_cli");
+    expect(classifyUsageClient(new Headers({ originator: "codex_exec" }))).toBe("codex_cli");
+    expect(classifyUsageClient(new Headers({ "user-agent": "codex_execs/1.0" }))).toBe("unknown");
     expect(classifyUsageClient(new Headers({ originator: "codex_vscode" }))).toBe("codex_ide");
     expect(classifyUsageClient(new Headers({ "user-agent": "claude-code/2.1.207" }))).toBe("claude_code");
     expect(classifyUsageClient(new Headers({ "user-agent": "claude-cli/2.1.282 (external, cli)" }))).toBe("claude_code");

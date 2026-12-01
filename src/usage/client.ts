@@ -27,7 +27,7 @@ export function classifyUsageClient(headers: Headers, pathname?: string): UsageC
   if (originator.length > MAX_HEADER_LENGTH || userAgent.length > MAX_HEADER_LENGTH) return "unknown";
 
   let originClient: UsageClient | undefined;
-  if (originator === "codex_cli_rs" || originator === "codex-tui") originClient = "codex_cli";
+  if (originator === "codex_cli_rs" || originator === "codex-tui" || originator === "codex_exec") originClient = "codex_cli";
   else if (originator === "Codex Desktop" || originator === "codex_desktop") originClient = "codex_desktop";
   else if (originator === "codex_vscode") originClient = "codex_ide";
   else if (originator === "opencode") originClient = "opencode";
@@ -38,7 +38,7 @@ export function classifyUsageClient(headers: Headers, pathname?: string): UsageC
   else if (claudeEntrypoint === "claude-desktop" || claudeEntrypoint === "claude-desktop-3p" || claudeEntrypoint === "local-agent") agentClient = "claude_desktop";
   else if (/^claude-code\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "claude_code";
   else if (/^opencode\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "opencode";
-  else if (/^codex_cli_rs\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "codex_cli";
+  else if (/^(?:codex_cli_rs|codex_exec)\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "codex_cli";
   else if (/^pi\/[0-9][A-Za-z0-9._+-]*(?:\s|$)/.test(userAgent)) agentClient = "pi";
   // Amp's servers call through the OpenAI JS SDK; only its thread header separates it from any other SDK caller.
   else if (/^OpenAI\/JS [0-9]/.test(userAgent) && headers.has("x-amp-thread-id")) agentClient = "amp";

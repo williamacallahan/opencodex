@@ -224,7 +224,7 @@ open; reopening it restores these defaults.
 
 With **All apps** selected, **Apps** appears after Models and Providers. It shows each app's
 share of total tokens, token count, estimated API list-price cost, request count, and measured
-request count for the selected devices and time range. Codex CLI, desktop, and IDE usage is
+request count for the selected devices and time range. Codex CLI (including `codex exec`), desktop, and IDE usage is
 grouped under Codex. Historical records without client attribution appear as **Unclassified**,
 separately from **Unknown** and **Other**. Selecting one app hides this breakdown. A proxy
 that does not supply the breakdown shows it as unavailable; an empty breakdown means no app
