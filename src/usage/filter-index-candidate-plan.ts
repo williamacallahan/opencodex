@@ -1,4 +1,4 @@
-import type { UsageFilterIndexQuery } from "./filter-index";
+import type { UsageFilterIndexQuery, UsageFilterIndexSnapshot } from "./filter-index";
 import { LINKED_CLIENT_FOLDED_CLIENTS, USAGE_CODEX_CLIENT_LABELS } from "./source-filter";
 
 interface CandidateBranch {
@@ -21,9 +21,27 @@ interface CandidateBranch {
  */
 export function usageCandidateStatements(
   query: UsageFilterIndexQuery,
-  snapshot: { generationId: number; indexedOffset: number },
+  snapshot: Pick<UsageFilterIndexSnapshot, "indexedOffset" | "minTimestamp" | "maxTimestamp">,
+  generationId: number,
   paged: boolean,
-): CandidateBranch[] {
+): { branches: CandidateBranch[]; windowProbe: CandidateBranch | undefined } {
+  let windowProbe: CandidateBranch | undefined;
+  if (query.window) {
+    const { since, until } = query.window;
+    const { minTimestamp, maxTimestamp, indexedOffset } = snapshot;
+    if ((maxTimestamp !== null && since > maxTimestamp) || (minTimestamp !== null && until < minTimestamp)) {
+      return { branches: [], windowProbe: undefined };
+    }
+    // Only a window containing neither published endpoint can fall in a gap. Seek by time once;
+    // paging a non-empty time range by that index would sort its offsets on every page.
+    if ((minTimestamp === null || minTimestamp < since) && (maxTimestamp === null || maxTimestamp > until)) {
+      windowProbe = {
+        label: "window existence",
+        sql: "SELECT 1 FROM usage_rows INDEXED BY idx_usage_rows_timestamp WHERE generation_id = ? AND timestamp BETWEEN ? AND ? AND byte_offset < ? LIMIT 1",
+        values: [generationId, since, until, indexedOffset],
+      };
+    }
+  }
   const pageOrder = paged ? " ORDER BY byteOffset LIMIT ?" : "";
   const attrClauses: string[] = [];
   const attrValues: Array<string | number> = [];
@@ -109,15 +127,16 @@ export function usageCandidateStatements(
     // one API key or client matches a handful.
     const baseIndex = rowAccessIndexWithoutClient(query);
     const cursor = paged ? " AND r.byte_offset > ?" : "";
-    return clientAlternatives.map((alternative, ordinal) => {
+    const branches = clientAlternatives.map((alternative, ordinal) => {
       const index = alternative.clauses.length > 0 ? "idx_usage_rows_client" : baseIndex;
       const clauses = [...rowClauses, ...alternative.clauses];
       return {
         label: `row[${ordinal}]${index ? ` ${index}` : " primary key"}`,
         sql: `SELECT r.byte_offset AS byteOffset FROM usage_rows r${index ? ` INDEXED BY ${index}` : ""} WHERE r.generation_id = ? AND ${clauses.join(" AND ")}${cursor}${pageOrder}`,
-        values: [snapshot.generationId, ...rowValues, ...alternative.values],
+        values: [generationId, ...rowValues, ...alternative.values],
       };
     });
+    return { branches, windowProbe };
   }
   // Drive from the attribution index rather than scanning the row range: SQLite's default
   // estimate otherwise prefers the row primary key, which examines every row in the ledger.
@@ -131,12 +150,12 @@ export function usageCandidateStatements(
   // Rows with no usable attribution are selected too: the accumulator is what decides, and a
   // hand-edited row with a missing model must fail a provider/model filter exactly as the
   // streaming read does rather than disappear from the result.
-  return [
+  const branches = [
     {
       label: `attribution ${attrIndex}`,
       sql: `SELECT DISTINCT a.byte_offset AS byteOffset FROM usage_attributions a INDEXED BY ${attrIndex} WHERE a.generation_id = ? AND ${attrClauses.join(" AND ")} AND a.byte_offset < ? AND EXISTS (SELECT 1 FROM usage_rows r WHERE r.generation_id = a.generation_id AND r.byte_offset = a.byte_offset AND ${rowSql})${paged ? " AND a.byte_offset > ?" : ""}${pageOrder}`,
       values: [
-        snapshot.generationId,
+        generationId,
         ...attrValues,
         snapshot.indexedOffset,
         ...rowValues,
@@ -147,12 +166,13 @@ export function usageCandidateStatements(
       label: "unattributable",
       sql: `SELECT r.byte_offset AS byteOffset FROM usage_rows r INDEXED BY idx_usage_rows_unattributable WHERE r.generation_id = ? AND r.unattributable = 1 AND ${rowSql}${paged ? " AND r.byte_offset > ?" : ""}${pageOrder}`,
       values: [
-        snapshot.generationId,
+        generationId,
         ...rowValues,
         ...clientAlternatives.flatMap(alternative => alternative.values),
       ],
     },
   ];
+  return { branches, windowProbe };
 }
 
 /** The index that answers the non-client part of a row-only filter. */

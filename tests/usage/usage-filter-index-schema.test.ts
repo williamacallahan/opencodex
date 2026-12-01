@@ -11,6 +11,9 @@ import {
   readUsageFilterCandidatesPassive,
   requestUsageFilterIndexRebuild,
   USAGE_FILTER_INDEX_INSERT_BATCH,
+  USAGE_FILTER_INDEX_SCHEMA_VERSION,
+  usageFilterCandidatePlan,
+  UsageFilterIndexPageError,
   UsageFilterIndexRebuildNeededError,
   settleUsageFilterIndexReclaimForTests,
   setUsageFilterIndexTestHooksForTests,
@@ -25,8 +28,8 @@ import { resetUsageReadCacheForTests } from "../../src/usage/log";
 let testDir = "";
 let previousHome: string | undefined;
 
-function ledgerRow(requestId: string, apiKeyId: string): string {
-  return `${JSON.stringify({ requestId, timestamp: Date.now() - 60_000, provider: "anthropic", model: "m", status: 200, durationMs: 1,
+function ledgerRow(requestId: string, apiKeyId: string, timestamp = Date.now() - 60_000): string {
+  return `${JSON.stringify({ requestId, timestamp, provider: "anthropic", model: "m", status: 200, durationMs: 1,
     usageStatus: "reported", usage: { inputTokens: 1, outputTokens: 1 }, admissionKind: "configured", apiKeyId })}\n`;
 }
 
@@ -160,7 +163,8 @@ afterEach(async () => {
 });
 
 describe("usage filter index schema version", () => {
-  test.each([["older (6)", 6], ["newer (8)", 8], ["not the exact string (\"07\")", "07"], ["missing while tables exist", null]] as const)(
+  test.each([["older", USAGE_FILTER_INDEX_SCHEMA_VERSION - 1], ["newer", USAGE_FILTER_INDEX_SCHEMA_VERSION + 1],
+    ["not the exact string", `0${USAGE_FILTER_INDEX_SCHEMA_VERSION}`], ["missing while tables exist", null]] as const)(
     "a file at the current name stamped %s is refused and its stamp, tables and rows are unchanged", async (_label, stamp) => {
       writeFileSync(join(testDir, "usage.jsonl"), ledgerRow("a", "key-a") + ledgerRow("b", "key-b"));
       expect(await requestsFor("key-b")).toBe(1);
@@ -203,7 +207,7 @@ describe("usage filter index schema version", () => {
     expect(candidateOffsets(read!)).toEqual(ledgerOffsets().slice(1));
   });
 
-  test("a fresh index has integer generation keys, incremental vacuum and the eight indexes, and answers like a full scan", async () => {
+  test("a fresh index has integer generation keys, incremental vacuum and the candidate indexes, and answers like a full scan", async () => {
     writeFileSync(join(testDir, "usage.jsonl"), ledgerRow("a", "key-a") + ledgerRow("b", "key-b") + ledgerRow("c", "key-b"));
     const read = await readUsageFilterCandidates({ provider: null, model: null, apiKeyId: "key-b" });
     expect(candidateOffsets(read!)).toEqual(ledgerOffsets().slice(1));
@@ -218,12 +222,57 @@ describe("usage filter index schema version", () => {
         .map(row => row.name);
       expect(indexes).toEqual([
         "idx_usage_attr_model_offset", "idx_usage_attr_provider", "idx_usage_attr_provider_offset",
-        "idx_usage_rows_admission", "idx_usage_rows_client", "idx_usage_rows_key", "idx_usage_rows_unattributable", "idx_usage_rows_window",
+        "idx_usage_rows_admission", "idx_usage_rows_client", "idx_usage_rows_key", "idx_usage_rows_timestamp", "idx_usage_rows_unattributable", "idx_usage_rows_window",
       ]);
-      expect((db.query("SELECT value FROM usage_filter_index_meta WHERE key = 'schema_version'").get() as { value: string }).value).toBe("7");
+      expect((db.query("SELECT value FROM usage_filter_index_meta WHERE key = 'schema_version'").get() as { value: string }).value).toBe(String(USAGE_FILTER_INDEX_SCHEMA_VERSION));
     } finally {
       db.close();
     }
+  });
+
+  test("disjoint windows need no branch, gaps seek by timestamp, and either timestamp boundary is inclusive", async () => {
+    writeFileSync(join(testDir, "usage.jsonl"), ledgerRow("late", "key-a", 300) + ledgerRow("early", "key-a", 100));
+    const query = { provider: "anthropic", model: null, apiKeyId: "key-a" };
+    expect(candidateOffsets((await readUsageFilterCandidates(query))!)).toEqual(ledgerOffsets());
+    for (const timestamp of [99, 200, 301]) {
+      const empty = { ...query, window: { since: timestamp, until: timestamp } };
+      const plan = usageFilterCandidatePlan(empty, { paged: true });
+      if (timestamp === 200) expect(plan.join("\n")).toMatch(/SEARCH .*generation_id=\? AND timestamp>\? AND timestamp<\?/);
+      else expect(plan).toEqual([]);
+      expect(candidateOffsets((await readUsageFilterCandidatesPassive(empty))!)).toEqual([]);
+    }
+    const offsets = ledgerOffsets();
+    for (const [index, timestamp] of [300, 100].entries()) {
+      expect(candidateOffsets((await readUsageFilterCandidates({ ...query, window: { since: timestamp, until: timestamp } }))!)).toEqual([offsets[index]!]);
+    }
+    const held = (await readUsageFilterCandidatesPassive({ ...query, window: { since: 301, until: 302 } }))!;
+    const db = new Database(currentPath());
+    try {
+      db.exec("DROP TABLE usage_attributions");
+      expect(() => held.nextPage()).toThrow(UsageFilterIndexPageError);
+    } finally { db.close(); held.close(); }
+  });
+
+  test.each(["usage_rows", "usage_attributions"] as const)("losing %s retires the published generation without erasing its surviving data", async missing => {
+    writeFileSync(join(testDir, "usage.jsonl"), ledgerRow("a", "key-a") + ledgerRow("b", "key-b"));
+    const query = { provider: "anthropic", model: null, apiKeyId: null };
+    const original = (await readUsageFilterCandidates(query))!;
+    const offsets = candidateOffsets(original);
+    expect(offsets).toEqual(ledgerOffsets());
+    await settleUsageFilterIndexReclaimForTests();
+    const { ensureSchema } = await import("../../src/usage/filter-index-schema");
+    const db = new Database(currentPath());
+    try {
+      const survivor = missing === "usage_rows" ? "usage_attributions" : "usage_rows";
+      db.exec(`DROP TABLE ${missing}`);
+      ensureSchema(db, "ours");
+      const retained = db.query(`SELECT byte_offset FROM ${survivor} JOIN usage_filter_index_generations USING (generation_id) WHERE generation = ? ORDER BY byte_offset`);
+      expect(retained.values(original.snapshot.generation)).toEqual(offsets.map(offset => [offset]));
+    } finally { db.close(); }
+    expect(await readUsageFilterCandidatesPassive(query)).toBeNull();
+    const rebuilt = (await readUsageFilterCandidates(query))!;
+    expect(rebuilt.snapshot.generation).not.toBe(original.snapshot.generation);
+    expect(candidateOffsets(rebuilt)).toEqual(offsets);
   });
 
   test("a pre-v7 file at its old name is never opened or removed", async () => {
@@ -322,14 +371,15 @@ describe("usage filter index schema version", () => {
     expect(await requestsFor("key-b")).toBe(2);
   });
 
-  test("a file stamped 8 that lost its sidecars is refused and its stamp, tables and rows are unchanged", async () => {
+  test("a newer file that lost its sidecars is refused and its stamp, tables and rows are unchanged", async () => {
     writeFileSync(join(testDir, "usage.jsonl"), ledgerRow("a", "key-a") + ledgerRow("b", "key-b"));
     expect(await requestsFor("key-b")).toBe(1);
     await settleUsageFilterIndexReclaimForTests();
-    stampSchemaVersion(currentPath(), 8);
+    const newer = USAGE_FILTER_INDEX_SCHEMA_VERSION + 1;
+    stampSchemaVersion(currentPath(), newer);
     dropSidecars();
     const before = indexState(currentPath());
-    expect(before.stamp).toBe("8");
+    expect(before.stamp).toBe(String(newer));
     dropSidecars();
 
     expect(await readUsageFilterCandidates({ provider: null, model: null, apiKeyId: "key-b" })).toBeNull();

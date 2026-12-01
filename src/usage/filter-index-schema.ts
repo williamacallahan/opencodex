@@ -21,9 +21,10 @@ import type { UsageLogRevision } from "./log";
  * the index is a projection of `usage.jsonl`. The filename therefore carries this number: a new
  * version is a new file, built by the ordinary fresh-create path. This build never opens, reads or
  * deletes the file a previous version used; leaving it is the operator's to clean up.
+ * Version 8 builds the timestamp index during ordinary ingest rather than blocking on a populated v7 file.
  */
-export const USAGE_FILTER_INDEX_SCHEMA_VERSION = 7;
-/** The stamp is compared as the exact string: "07" or "7.0" is another build's, not this one's. */
+export const USAGE_FILTER_INDEX_SCHEMA_VERSION = 8;
+/** The stamp is compared as the exact string: "08" or "8.0" is not the current stamp. */
 export const USAGE_FILTER_INDEX_SCHEMA_STAMP = String(USAGE_FILTER_INDEX_SCHEMA_VERSION);
 export const META_TABLE = "usage_filter_index_meta";
 
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS usage_rows (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_usage_rows_window ON usage_rows(generation_id, byte_offset, timestamp);
+CREATE INDEX IF NOT EXISTS idx_usage_rows_timestamp ON usage_rows(generation_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_usage_rows_key ON usage_rows(generation_id, api_key_id, byte_offset);
 CREATE INDEX IF NOT EXISTS idx_usage_rows_client ON usage_rows(generation_id, client, byte_offset, surface);
 CREATE INDEX IF NOT EXISTS idx_usage_rows_admission ON usage_rows(generation_id, admission_kind, byte_offset, api_key_id);
@@ -364,26 +366,31 @@ function createSchema(db: Database): void {
 }
 
 /**
- * Recreate the projection's own tables inside the file. Only called for a database already
- * classified as ours, so a file this module did not create is never dropped.
- *
- * `onlyIfStale` re-reads the schema under the write lock first: two processes that both saw an
- * outdated schema must not have the second drop the tables (and any staged rows) the first just
- * recreated.
+ * Rows and attributions describe one ledger prefix: a missing table requires a full ledger rebuild,
+ * not publishing an empty replacement beside the surviving rows. A new token fences out the old
+ * publication. With the registry and leases intact, keep its rows for bounded reclamation; without
+ * them we cannot identify every retired generation and distinguish it from a live staging writer.
  */
-export function recreateSchema(db: Database, options: { onlyIfStale?: boolean } = {}): void {
+export function resetForFullIndexRebuild(db: Database, reason: "missing-table" | "corruption"): void {
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (options.onlyIfStale && schemaIsCurrent(db)) {
-      db.exec("COMMIT");
-      return;
+    const tables = reason === "missing-table" ? tableNames(db) : [];
+    if (reason === "missing-table") {
+      if (!hasCurrentStamp(db)) throw new UsageFilterIndexSchemaRefusedError();
+      if (hasProjectionTables(tables)) { // A peer finished the rebuild before we acquired the lock.
+        db.exec("COMMIT");
+        return;
+      }
     }
-    const sequenceFloor = registrySequence(db);
-    db.exec("DROP TABLE IF EXISTS usage_rows");
-    db.exec("DROP TABLE IF EXISTS usage_attributions");
-    db.exec("DROP TABLE IF EXISTS usage_filter_index_writers");
-    db.exec("DROP TABLE IF EXISTS usage_filter_index_generations");
-    db.exec(`DROP TABLE IF EXISTS ${META_TABLE}`);
+    let sequenceFloor = 0;
+    if (!tables.includes("usage_filter_index_generations") || !tables.includes("usage_filter_index_writers")) {
+      sequenceFloor = registrySequence(db);
+      db.exec("DROP TABLE IF EXISTS usage_rows");
+      db.exec("DROP TABLE IF EXISTS usage_attributions");
+      db.exec("DROP TABLE IF EXISTS usage_filter_index_writers");
+      db.exec("DROP TABLE IF EXISTS usage_filter_index_generations");
+      db.exec(`DROP TABLE IF EXISTS ${META_TABLE}`);
+    }
     installSchema(db, sequenceFloor);
     db.exec("COMMIT");
   } catch (error) {
@@ -402,13 +409,13 @@ function registrySequence(db: Database): number {
   }
 }
 
+function hasProjectionTables(tables: readonly string[]): boolean {
+  return tables.includes("usage_rows") && tables.includes("usage_attributions")
+    && tables.includes("usage_filter_index_writers") && tables.includes("usage_filter_index_generations");
+}
+
 export function schemaIsCurrent(db: Database): boolean {
-  const tables = new Set(tableNames(db));
-  return hasCurrentStamp(db)
-    && tables.has("usage_rows")
-    && tables.has("usage_attributions")
-    && tables.has("usage_filter_index_writers")
-    && tables.has("usage_filter_index_generations");
+  return hasCurrentStamp(db) && hasProjectionTables(tableNames(db));
 }
 
 export function ensureSchema(db: Database, classification: "fresh" | "ours"): void {
@@ -417,8 +424,5 @@ export function ensureSchema(db: Database, classification: "fresh" | "ours"): vo
     // Another process may have created the schema first; verify it like any existing one.
   }
   if (schemaIsCurrent(db)) return;
-  // Reached only for a file stamped with this version that lost a table: the derived tables are
-  // recreated rather than repaired, and the next refresh rebuilds from the ledger. A file with any
-  // other stamp never gets here; the writer open refuses it.
-  recreateSchema(db, { onlyIfStale: true });
+  resetForFullIndexRebuild(db, "missing-table");
 }

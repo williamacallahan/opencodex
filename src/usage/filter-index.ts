@@ -7,12 +7,6 @@
  * labels, and one row per provider/model attribution the row can match. A filtered query
  * asks the index which rows qualify, then re-reads and normalizes only those rows.
  *
- * The alternative was a per-filter full scan: 143k rows cost roughly 25 seconds each time a
- * new provider/model/key/window combination is requested, and the work was repeated for
- * every distinct filter. Here the expensive pass happens once -- the initial build, and
- * again only when the ledger is replaced -- and every later query, including a brand-new
- * filter, reads a bounded candidate set.
- *
  * Crash and multi-process contract:
  * - Rows belong to a generation. Meta names the one published generation; readers only ever
  *   select rows of that generation, bounded by the published byte offset.
@@ -94,7 +88,7 @@ import {
   metaText,
   publishedGenerationId,
   readMeta,
-  recreateSchema,
+  resetForFullIndexRebuild,
   hasCurrentStamp,
   schemaIsCurrent,
   tableNames,
@@ -239,15 +233,7 @@ export interface UsageFilterCandidateRead {
   close(): void;
 }
 
-
-
-/**
- * Counts a caller can assert on.
- *
- * `candidateRows` is the number of ledger rows this query selected and normalized -- not the
- * number of SQL index entries SQLite examined. For a selective filter it is far below
- * `totalRows`; for a nonselective one it is every row in scope, which is inherent.
- */
+/** `candidateRows` counts selected ledger rows, not SQLite index entries examined. */
 export interface UsageFilterQueryStats {
   totalRows: number;
   /** Rows selected for this call; an append selects only the rows after its retained cursor. */
@@ -1230,7 +1216,7 @@ async function refreshWithRetry(
       }
       if (isCorruptError(error) && attempt === 0) {
         try {
-          recreateSchema(db);
+          resetForFullIndexRebuild(db, "corruption");
           continue;
         } catch {
           throw error;
@@ -1357,7 +1343,9 @@ function candidatePager(
 ): Pick<UsageFilterCandidateRead, "candidateRows" | "nextPage"> {
   // An append read starts at its offset; the cursor is exclusive, so start one byte before it.
   const startCursor = (query.afterOffset ?? 0) - 1;
-  const branches = usageCandidateStatements(query, { generationId, indexedOffset: snapshot.indexedOffset }, true).map(branch => ({
+  const plan = usageCandidateStatements(query, snapshot, generationId, true);
+  let windowProbe = plan.windowProbe;
+  const branches = plan.branches.map(branch => ({
     sql: branch.sql,
     values: branch.values,
     /** Ascending matches fetched after `fetchCursor` but not yet returned. */
@@ -1371,6 +1359,15 @@ function candidatePager(
   let cursor = startCursor;
   const fillPage = (db: Database): number[] => {
     assertPageReadable(db, path, snapshot.generation);
+    if (windowProbe) {
+      if (!db.query(windowProbe.sql).get(...windowProbe.values)) branches.length = 0;
+      windowProbe = undefined;
+    }
+    if (branches.length === 0) {
+      // No branch will touch the tables: damage since open must not look like a verified zero.
+      if (!schemaIsCurrent(db)) throw new Error("usage filter index schema changed during a candidate read");
+      return [];
+    }
     const offsets: number[] = [];
     while (offsets.length < CANDIDATE_PAGE_SIZE) {
       // Refill only a branch that ran dry, so a candidate fetched once is never fetched again.
@@ -1836,9 +1833,9 @@ export function usageFilterCandidatePlan(
     const meta = readMeta(db);
     const generationId = generationIdOf(db, meta.generation);
     if (generationId === null) throw new Error("usage filter index has no registered published generation");
-    const statements = usageCandidateStatements(query, { generationId, indexedOffset: meta.indexedOffset }, options.paged ?? false);
-    return statements.flatMap(statement => {
-      const params = options.paged
+    const { branches, windowProbe } = usageCandidateStatements(query, meta, generationId, options.paged ?? false);
+    return (windowProbe ? [windowProbe, ...branches] : branches).flatMap(statement => {
+      const params = options.paged && statement !== windowProbe
         ? [...statement.values, 0, CANDIDATE_PAGE_SIZE]
         : statement.values;
       const rows = db.query(`EXPLAIN QUERY PLAN ${statement.sql}`).all(...params) as
