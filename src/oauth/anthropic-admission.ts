@@ -81,9 +81,20 @@ export function anthropicAdmission(
   return { kind: "ok", recoverable };
 }
 
+/**
+ * Who is asking for candidates: `placement` chooses an account for a new session, a peek or an
+ * alternate; `own` re-checks the account a session already holds, which placement-only exclusions
+ * must never withdraw.
+ */
+export type AnthropicCandidateAudience = "placement" | "own";
+
+export function anthropicCooled(admission: AnthropicAdmission): boolean {
+  return admission.kind === "held" && admission.reason === "cooled";
+}
+
 /** A bound session keeps its account through a rate pause or family exclusion, but not a cooldown. */
 export function anthropicBindingSurvives(admission: AnthropicAdmission): boolean {
-  return admission.recoverable && !(admission.kind === "held" && admission.reason === "cooled");
+  return admission.recoverable && !anthropicCooled(admission);
 }
 
 /**

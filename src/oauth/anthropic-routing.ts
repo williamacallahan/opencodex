@@ -48,7 +48,7 @@ import { resolveAnthropicAccountPoolConfig } from "./anthropic-pool-config";
 import { anthropicPoolKey } from "./pool-kernel";
 import type { GenerationContext } from "../lib/state-store-sweeper";
 import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS } from "./anthropic-session-affinity-store";
-import { anthropicAdmission, anthropicBindingSurvives, anthropicPausedOrHeld, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery } from "./anthropic-admission";
+import { anthropicAdmission, anthropicBindingSurvives, anthropicCooled, anthropicPausedOrHeld, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery, type AnthropicCandidateAudience } from "./anthropic-admission";
 
 /**
  * The read side of a `Headers` object, so a caller can pass the live upstream response's
@@ -679,8 +679,16 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       .map(account => account.id);
   }
 
-  // Own audience: a verdict-ok account inside the route, never filtered by placement steering, so a re-check cannot withdraw a session's own account.
-  const isAnthropicAccountAdmitted = (accountId: string, { model, decision, now = Date.now() }: AnthropicAdmissionQuery): boolean => routeCandidates(getEligibleAnthropicAccounts(now, model), decision).includes(accountId);
+  // The one candidate list for every pick, peek, alternate and commit. `placement` is where steering will
+  // drop accounts (all of them when `widen` and none would remain) and `own` never drops one, so a re-check
+  // cannot withdraw a session's account; nothing steers yet. The route filter runs last so a fallback route can widen.
+  function admittedCandidates(set: ReturnType<typeof getAccountSet>, now: number, model: string | undefined, decision: AnthropicRouteDecision | null,
+    audience: AnthropicCandidateAudience, { widen }: { widen: boolean }): string[] {
+    return routeCandidates(getEligibleAnthropicAccounts(now, model, set), decision);
+  }
+
+  const isAnthropicAccountAdmitted = (accountId: string, { model, decision, now = Date.now() }: AnthropicAdmissionQuery): boolean =>
+    admittedCandidates(getAccountSet(PROVIDER), now, model, decision, "own", { widen: true }).includes(accountId);
 
   /**
    * How long a quorum answer may be reused before the store is consulted again.
@@ -703,7 +711,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    *
    * That window is harmless in both directions, which is why it is left rather than plumbed
    * through the store. A stale `true` only lets the caller ASK for an alternate;
-   * `pickAlternateAnthropicAccount` re-reads the roster through `getEligibleAnthropicAccounts`,
+   * `pickAlternateAnthropicAccount` re-reads the roster through `admittedCandidates`,
    * skips the reauth-flagged account and returns `null`, so the 429 surfaces exactly as it would
    * have. A stale `false` costs one un-rotated 429 and self-corrects on the next read. Neither
    * can dispatch on an unusable credential, which is the only outcome worth adding a store hook
@@ -728,8 +736,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    * account as absent would switch the feature off for the length of the cooldown -- precisely
    * when it is needed.
    *
-   * `isPoolCredentialUsable` is still applied, so the fail-closed background `local-cli` rule
-   * holds: an expired background slot is not a quorum and cannot be adopted.
+   * The verdict's `recoverable` is the count (holds ignored), so the fail-closed background
+   * `local-cli` rule holds: an expired background slot is not a quorum and cannot be adopted.
    */
   function hasAnthropicFailoverQuorum(now = Date.now()): boolean {
     // Monotonic guard: a caller-supplied `now` that predates the cached read (tests pass explicit
@@ -742,8 +750,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (set) {
       let usable = 0;
       for (const account of set.accounts) {
-        if (account.paused === true || account.needsReauth === true) continue;
-        if (!isPoolCredentialUsable(account.id, now, set)) continue;
+        if (!anthropicAdmissionFor(account.id, now, undefined, set).recoverable) continue;
         if (++usable >= 2) { value = true; break; }
       }
     }
@@ -857,7 +864,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const set = getAccountSet(PROVIDER);
     if (!set) return false;
     const horizon = now + retryDelayMs + ANTHROPIC_RETRY_HINT_MARGIN_MS;
-    const candidates = routeCandidates(getEligibleAnthropicAccounts(now, model, set), decision);
+    const candidates = admittedCandidates(set, now, model, decision, "placement", { widen: false });
     if (candidates.includes(refusedAccountId)) return false;
     const refused = anthropicAdmissionFor(refusedAccountId, now, model, set);
     if (refused.recoverable) {
@@ -874,14 +881,13 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   function pickLowestUsage(
     config: OcxConfig,
     excludeId: string | undefined,
-    now: number,
-    decision: AnthropicRouteDecision | null = null,
+    candidates: readonly string[],
     model?: string,
     excludedAccountIds?: ReadonlySet<string>,
     set: ReturnType<typeof getAccountSet> = getAccountSet(PROVIDER),
   ): string | null {
     const window = anthropicQuotaWindow(anthropicAccountPoolConfig(config));
-    const unfiltered = routeCandidates(getEligibleAnthropicAccounts(now, model, set), decision).filter(id => id !== excludeId && !excludedAccountIds?.has(id));
+    const unfiltered = candidates.filter(id => id !== excludeId && !excludedAccountIds?.has(id));
     const available = window === "weekly" ? unfiltered.filter(id => !exhausted5h(id)
       || isAnthropicAccountPoolEnabled(config) && anthropicAccountAutoSwitchThreshold(config, id) === 0) : unfiltered;
     const modelAvailable = model ? available.filter(id => !anthropicModelExhausted(id, model)) : available;
@@ -972,14 +978,14 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   ): string | null {
     if (!admitted(config)) return null;
     const strategy = isAnthropicAccountPoolEnabled(config) ? anthropicPoolStrategy(config) : "quota";
-    const eligible = routeCandidates(getEligibleAnthropicAccounts(now, model), decision).filter(id => id !== excludeId && !excludedAccountIds?.has(id));
+    const eligible = admittedCandidates(getAccountSet(PROVIDER), now, model, decision, "placement", { widen: false }).filter(id => id !== excludeId && !excludedAccountIds?.has(id));
     if (strategy === "round-robin") {
       return peekRoundRobinAccount(poolKey, roundRobinCandidates(config, eligible, model), stickyLimitForPool(config));
     }
     if (strategy === "fill-first") {
       return pickNextFillFirstAnthropicAccount(config, excludeId, eligible, decision, model);
     }
-    return pickLowestUsage(config, excludeId, now, decision, model, excludedAccountIds);
+    return pickLowestUsage(config, excludeId, eligible, model, excludedAccountIds);
   }
 
   /**
@@ -1019,11 +1025,10 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    */
   function pickFillFirstAnthropicAccount(
     config: OcxConfig,
-    now: number,
     decision: AnthropicRouteDecision | null,
-    model?: string,
-    set: ReturnType<typeof getAccountSet> = getAccountSet(PROVIDER),
-    eligible = routeCandidates(getEligibleAnthropicAccounts(now, model, set), decision),
+    model: string | undefined,
+    set: ReturnType<typeof getAccountSet>,
+    eligible: string[],
   ): string | null {
     if (eligible.length === 0) return null;
 
@@ -1049,11 +1054,10 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    */
   function pickUnboundStrategyAccount(
     config: OcxConfig,
-    now: number,
     decision: AnthropicRouteDecision | null,
-    model?: string,
-    set: ReturnType<typeof getAccountSet> = getAccountSet(PROVIDER),
-    eligible = routeCandidates(getEligibleAnthropicAccounts(now, model, set), decision),
+    model: string | undefined,
+    set: ReturnType<typeof getAccountSet>,
+    eligible: string[],
   ): { accountId: string; reason: "round-robin" | "fill-first" } | null {
     const strategy = anthropicPoolStrategy(config);
     if (strategy === "quota") return null;
@@ -1066,7 +1070,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
 
     if (strategy === "fill-first") {
-      const picked = pickFillFirstAnthropicAccount(config, now, decision, model, set, eligible);
+      const picked = pickFillFirstAnthropicAccount(config, decision, model, set, eligible);
       if (!picked) return null;
       return { accountId: picked, reason: "fill-first" };
     }
@@ -1100,7 +1104,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         : null;
     }
 
-    const eligible = routeCandidates(getEligibleAnthropicAccounts(now, model, set), decision);
+    const eligible = admittedCandidates(set, now, model, decision, "placement", { widen: true });
     if (eligible.length === 0) {
       // Pause, removal and reauthentication are not cooldown evidence. Classify only
       // usable members of this strict route (or the ordinary pool after fallback widens).
@@ -1161,20 +1165,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     // No session identity (Desktop turns without a sticky key): hold the current
     // active under RR/fill-first instead of treating every turn as a new session.
     // Round-robin only when there is a real new-session key (or active is unusable).
-    if (!key && (strategy === "round-robin" || strategy === "fill-first")) {
-      const activeOk = eligible.includes(set.activeAccountId) && (!model || !anthropicModelExhausted(set.activeAccountId, model));
-      if (activeOk) {
-        return { accountId: set.activeAccountId, reason: "active", routePosition: decision?.position };
-      }
-    }
+    const activeOk = eligible.includes(set.activeAccountId) && (!model || !anthropicModelExhausted(set.activeAccountId, model));
+    if (!key && (strategy === "round-robin" || strategy === "fill-first") && activeOk) return { accountId: set.activeAccountId, reason: "active", routePosition: decision?.position };
 
-    const strategyPick = pickUnboundStrategyAccount(config, now, decision, model, set, eligible);
+    const strategyPick = pickUnboundStrategyAccount(config, decision, model, set, eligible);
     if (strategyPick) {
       return { accountId: strategyPick.accountId, reason: strategyPick.reason, routePosition: decision?.position };
     }
 
     const threshold = anthropicAccountAutoSwitchThreshold(config, set.activeAccountId);
-    const activeOk = eligible.includes(set.activeAccountId) && (!model || !anthropicModelExhausted(set.activeAccountId, model));
 
     let accountId: string | null = null;
     let reason: AnthropicAccountSelectionReason = "none";
@@ -1188,7 +1187,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         accountId = set.activeAccountId;
         reason = "active";
       } else {
-        const picked = pickLowestUsage(config, undefined, now, decision, model, undefined, set);
+        const picked = pickLowestUsage(config, undefined, eligible, model, undefined, set);
         if (picked) {
           accountId = picked;
           reason = activeOk && picked === set.activeAccountId ? "active" : "lowest-usage";
@@ -1201,7 +1200,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       accountId = set.activeAccountId;
       reason = "active";
     } else {
-      const picked = pickLowestUsage(config, set.activeAccountId, now, decision, model, undefined, set);
+      const picked = pickLowestUsage(config, set.activeAccountId, eligible, model, undefined, set);
       if (picked) {
         accountId = picked;
         reason = "only-eligible";
@@ -1209,7 +1208,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
 
     if (!accountId) {
-      const anyCooled = set.accounts.some(a => !a.paused && (!decision || decision.accounts.includes(a.id)) && isCooled(a.id, now));
+      const anyCooled = set.accounts.some(a => (!decision || decision.accounts.includes(a.id)) && anthropicCooled(anthropicAdmissionFor(a.id, now, model, set)));
       return { accountId: null, reason: anyCooled ? "all-cooled" : "none", routePosition: decision?.position };
     }
 
@@ -1311,7 +1310,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     // recovery policy already used by the default strategy.
     const next = isAnthropicAccountPoolEnabled(config)
       ? pickAlternateAnthropicAccount(config, failedAccountId, now, decision, model, excludedAccountIds)
-      : pickLowestUsage(config, failedAccountId, now, null, model, excludedAccountIds);
+      : pickLowestUsage(config, failedAccountId, admittedCandidates(getAccountSet(PROVIDER), now, model, null, "placement", { widen: false }), model, excludedAccountIds);
     if (!next) {
       console.warn(`[${instance}-pool] ${decision ? `route:#${decision.position} ` : ""}no eligible replacement; returning ${status}`);
       return null;
@@ -1430,9 +1429,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const now = Date.now();
     const set = getAccountSet(PROVIDER);
     const targetAccount = set?.accounts.find(account => account.id === accountId);
-    const eligibleNow = getEligibleAnthropicAccounts(now, options.model, set);
     if (!set || targetAccount?.paused || committed.accountId !== accountId || (options.routeDecision
-      && !routeCandidates(eligibleNow, options.routeDecision).includes(accountId))) return false;
+      && !admittedCandidates(set, now, options.model, options.routeDecision, "own", { widen: true }).includes(accountId))) return false;
     if (set.activeAccountId !== committed.accountId || set.selectionRevision !== committed.revision) return false;
     if (isAnthropicAccountPoolEnabled(options.config)) {
       // Only a placement the ring made, or an operator's pick, advances it. A keyless turn on the active
@@ -1442,7 +1440,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       if (anthropicPoolStrategy(options.config) === "round-robin" && (options.reason === "round-robin" || options.reason === "manual")) {
         const limit = stickyLimitForPool(options.config);
         const picked = pickRoundRobinAccount(poolKey,
-          roundRobinCandidates(options.config, routeCandidates(eligibleNow, options.routeDecision ?? null), options.model), limit);
+          roundRobinCandidates(options.config, admittedCandidates(set, now, options.model, options.routeDecision ?? null, "placement", { widen: true }), options.model), limit);
         if (picked !== accountId && options.reason === "manual") seedPoolRotationAccount(poolKey, accountId);
         notePoolRotationSuccess(poolKey, accountId, limit);
       }
