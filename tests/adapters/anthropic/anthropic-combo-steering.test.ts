@@ -320,5 +320,93 @@ describe("Anthropic combo target cooldowns and shared strike counting", () => {
       expect(totalHitsOnA).toBe(aBeforeTurn3);
       expect(totalHitsOnB).toBeGreaterThan(bBeforeTurn3);
     });
+
+    test(`${wire}: a strict combo leg lacking a sibling does not consume the later leg's session move credit`, async () => {
+      const [a, b] = await seed(2);
+      const sessionId = `${wire}-strict-then-fallback-move`;
+      let aAnswers = true;
+      let bAnswers = false;
+      let totalHitsOnA = 0;
+      let totalHitsOnB = 0;
+      const sonnetTarget = { provider: "anthropic", model: SONNET };
+      const haikuTarget = { provider: "anthropic", model: HAIKU };
+      const baseConfig = makeConfig({
+        managedMessagesNative: wire === "messages",
+        routes: [
+          { name: "strict-sonnet", match: SONNET, accounts: [a!] },
+        ],
+        targets: [sonnetTarget, haikuTarget],
+        onAnthropic: () => Response.json({ error: { message: "unused" } }, { status: 500 }),
+      });
+      const anthropicFetch = (async (_input: unknown, init?: RequestInit) => {
+        const index = accountIndexFromAuth(init);
+        if (index === 0) {
+          totalHitsOnA += 1;
+          return aAnswers
+            ? Response.json({
+              id: "msg_a", type: "message", role: "assistant", model: SONNET,
+              content: [{ type: "text", text: "ok-a" }], stop_reason: "end_turn", stop_sequence: null,
+              usage: { input_tokens: 3, output_tokens: 1 },
+            })
+            : headerless429();
+        }
+        totalHitsOnB += 1;
+        return bAnswers
+          ? Response.json({
+            id: "msg_b", type: "message", role: "assistant", model: HAIKU,
+            content: [{ type: "text", text: "ok-b" }], stop_reason: "end_turn", stop_sequence: null,
+            usage: { input_tokens: 3, output_tokens: 1 },
+          })
+          : Response.json({ error: { type: "overloaded_error", message: "synthetic b unavailable" } }, { status: 503 });
+      }) as typeof fetch;
+      const config: OcxConfig = {
+        ...baseConfig,
+        providers: {
+          ...baseConfig.providers,
+          anthropic: { ...baseConfig.providers.anthropic!, fetch: anthropicFetch } as OcxProviderConfig,
+        },
+      };
+
+      expect((await sendCombo(wire, config, sessionId)).status).toBe(200);
+      aAnswers = false;
+      // Turn 1: Target 1 (strict Sonnet) takes the request's single strike without an alternate (`alternate = null`).
+      // Target 2 (Haiku with fallback) has an alternate (`b`), so it must still record this request's first move count.
+      expect((await sendCombo(wire, config, sessionId)).status).toBeGreaterThanOrEqual(400);
+      // Turn 2: Second refused request reaches two move tallies on Target 2; `b` answers 200 and claims the session.
+      clearComboTargetCooldowns();
+      bAnswers = true;
+      expect((await sendCombo(wire, config, sessionId)).status).toBe(200);
+      // Turn 3: `a` recovers, yet `sessionId` stays moved onto `b` on the unrouted Haiku target with zero new hits on `a`.
+      aAnswers = true;
+      const aBeforeTurn3 = totalHitsOnA;
+      const bBeforeTurn3 = totalHitsOnB;
+      expect(resolveAnthropicAccountForSession(sessionId, config, Date.now(), null, HAIKU).accountId).toBe(b!);
+      expect((await sendCombo(wire, config, sessionId, HAIKU)).status).toBe(200);
+      expect(totalHitsOnA).toBe(aBeforeTurn3);
+      expect(totalHitsOnB).toBeGreaterThan(bBeforeTurn3);
+    });
   }
+
+  test("responses + web_search sidecar: Strike-1 headerless 429 carries refusal ownership across LoopError and never cools the combo target", async () => {
+    const [a] = await seed(2);
+    const target = { provider: "anthropic", model: SONNET };
+    const base = makeConfig({
+      routes: [{ name: "strict-a", match: SONNET, accounts: [a!] }],
+      targets: [target, { provider: "backup", model: BACKUP_MODEL }],
+      onAnthropic: () => headerless429(),
+    });
+    const config: OcxConfig = {
+      ...base,
+      webSearchSidecar: { backend: "exa", exaApiKey: "fixture-search-key" },
+    };
+    const response = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", session_id: "ws-sidecar-strike-1" },
+      body: JSON.stringify({ model: "combo/waterfall", input: "Answer briefly", tools: [{ type: "web_search" }], stream: false }),
+    }), config, { model: "", provider: "" });
+    await response.text();
+    expect(response.status).toBe(200);
+    expect(anthropicRatePolicyFor("anthropic").anthropicSteerUntil(a!)).toBeUndefined();
+    expect(isComboTargetInCooldown("waterfall", target)).toBe(false);
+  });
 });

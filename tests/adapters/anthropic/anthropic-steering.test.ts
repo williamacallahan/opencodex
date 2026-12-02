@@ -9,12 +9,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
-import { bindAnthropicSessionAffinity, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, pickAlternateAnthropicAccount, resetAnthropicRoutingForManualSelection, resolveAnthropicAccountForSession } from "../../../src/oauth/anthropic-routing";
+import { bindAnthropicSessionAffinity, clearAnthropicAccountPoolState, commitAnthropicSelectionRouting, forgetAnthropicFailoverQuorum, pickAlternateAnthropicAccount, resetAnthropicRoutingForManualSelection, resolveAnthropicAccountForSession } from "../../../src/oauth/anthropic-routing";
 import { flushAnthropicSessionAffinity } from "../../../src/oauth/anthropic-session-affinity-store";
 import { bindAnthropicRefusalCredential, rotateAnthropicAccountOnResponse } from "../../../src/oauth/anthropic-account-refusal";
-import { anthropicRatePauseUntil } from "../../../src/oauth/anthropic-rate-limit-policy";
+import { anthropicRatePauseUntil, pauseAnthropicRateAdmission } from "../../../src/oauth/anthropic-rate-limit-policy";
 import { clearGenericFailoverHealth } from "../../../src/oauth/generic-account-failover";
-import { credentialGeneration, getAccountCredential, getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
+import { captureOAuthAccountSelection, credentialGeneration, getAccountCredential, getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
 import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests } from "../../../src/providers/quota";
 import { clearResponseStateForTests } from "../../../src/responses/state";
 import { handleResponses } from "../../../src/server/responses";
@@ -232,4 +232,45 @@ test("a steer ends with the credential generation it was recorded against", asyn
   await setActiveAccount("anthropic", a!);
   expect((await post(config, "after-login")).status).toBe(200);
   expect(sent.at(-1)).toBe(0);
+});
+
+test("serving a bound session while a manual pick is steered preserves the manual pick until the steer ends", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig();
+  let currentNow = Date.now();
+  const nowSpy = spyOn(Date, "now").mockImplementation(() => currentNow);
+  try {
+    bindAnthropicSessionAffinity("bound-b", b!);
+    resetAnthropicRoutingForManualSelection(a!);
+    await repeat(config, a!);
+    expect((await post(config, "bound-b")).status).toBe(200);
+    expect(sent).toEqual([1]);
+    currentNow += 130_000;
+    expect(resolveAnthropicAccountForSession("after-serve", config, currentNow)).toMatchObject({ accountId: a!, reason: "manual" });
+    expect((await post(config, "after-serve")).status).toBe(200);
+    expect(sent).toEqual([1, 0]);
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test("an aborted placement of another account preserves an existing manual pick", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig();
+  resetAnthropicRoutingForManualSelection(a!);
+  const expected = captureOAuthAccountSelection("anthropic")!;
+  await setActiveAccount("anthropic", b!);
+  const committed = captureOAuthAccountSelection("anthropic")!;
+  expect(
+    commitAnthropicSelectionRouting(b!, expected, committed, {
+      config,
+      intent: "place",
+      reason: "round-robin",
+      sessionKey: "aborted-session",
+      routeDecision: { position: 1, accounts: [a!], fallback: false },
+    }),
+  ).toBe(false);
+  expect(resolveAnthropicAccountForSession("after-abort", config)).toMatchObject({ accountId: a!, reason: "manual" });
+  expect((await post(config, "after-abort")).status).toBe(200);
+  expect(sent).toEqual([0]);
 });

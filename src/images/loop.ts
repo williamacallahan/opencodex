@@ -1,5 +1,6 @@
 import { NativeHarnessRefusal } from "../lib/native-harness";
 import { carryProxyError } from "../lib/client-error-body";
+import { carryAnthropicRefusalCredential } from "../oauth/anthropic-account-refusal";
 import type { createAnthropicThinkingRecovery } from "../server/responses/anthropic-thinking-recovery";
 import { markSidecarContextOverflow, sidecarLoopTerminalEvent, upstreamErrorCode, type SidecarLoopFailure } from "../server/responses/context-overflow";
 import { markVerifiedModelNotInPlanResponse, MODEL_NOT_IN_PLAN_CODE, verifiedPlanRefusalMessage } from "../lib/errors";
@@ -297,6 +298,7 @@ class LoopError extends Error {
     message: string,
     readonly event?: Extract<AdapterEvent, { type: "error" }>,
     readonly detail?: Pick<SidecarLoopFailure, "upstreamCode" | "nonReplayable" | "verifiedPlanRefusal">,
+    readonly sourceResponse?: Response,
   ) {
     super(message);
     this.name = "LoopError";
@@ -784,7 +786,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       if (!prepared.response.ok) {
         if (deps.thinkingRecovery && prepared.responseAdapter.name === "anthropic") {
           const event = await deps.thinkingRecovery.projectHttpFailure(prepared.response, signal);
-          throw new LoopError(event.status ?? prepared.response.status, event.message, event);
+          throw new LoopError(event.status ?? prepared.response.status, event.message, event, undefined, prepared.response);
         }
         let body: Awaited<ReturnType<typeof readBoundedResponseBody>>;
         try {
@@ -792,7 +794,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
         } catch {
           if (signal.aborted) throw new LoopError(499, "client closed request during image-bridge");
           throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}`, undefined,
-            { nonReplayable: isNonReplayableResponse(prepared.response) });
+            { nonReplayable: isNonReplayableResponse(prepared.response) }, prepared.response);
         }
         let formatted = "";
         let upstreamCode: string | undefined;
@@ -812,11 +814,12 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
         if (planMessage !== undefined) {
           throw new LoopError(400, `Provider error 400: ${planMessage}`,
             { type: "error", status: 400, message: planMessage, errorType: "invalid_request_error", code: MODEL_NOT_IN_PLAN_CODE },
-            { upstreamCode: MODEL_NOT_IN_PLAN_CODE, nonReplayable: isNonReplayableResponse(prepared.response), verifiedPlanRefusal: true });
+            { upstreamCode: MODEL_NOT_IN_PLAN_CODE, nonReplayable: isNonReplayableResponse(prepared.response), verifiedPlanRefusal: true },
+            prepared.response);
         }
         const suffix = formatted ? `: ${formatted.slice(0, 400)}` : "";
         throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}${suffix}`, undefined,
-          { upstreamCode, nonReplayable: isNonReplayableResponse(prepared.response) });
+          { upstreamCode, nonReplayable: isNonReplayableResponse(prepared.response) }, prepared.response);
       }
       return { ...prepared, retryThinking: async () => {
         cachedRequest = undefined;
@@ -939,6 +942,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       if (e instanceof LoopError) {
         const failure = loopFailure(e);
         const failed = carryProxyError(e, markSidecarContextOverflow(jsonError(e.status, e.message, e.event), failure));
+        if (e.sourceResponse) carryAnthropicRefusalCredential(e.sourceResponse, failed);
         if (failure.verifiedPlanRefusal) markVerifiedModelNotInPlanResponse(failed);
         return failed;
       }
