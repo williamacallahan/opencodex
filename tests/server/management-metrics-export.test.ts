@@ -1610,6 +1610,69 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       await stopMetricsServer(server);
     }
   });
+
+  test("strict and hybrid /v1/messages/count_tokens increment messages metrics matching usage.jsonl", async () => {
+    installUpstream(originalFetch, () => Response.json({ input_tokens: 42 }));
+    saveConfig({
+      port: 0,
+      codexAutoStart: false,
+      metricsExport: { enabled: true },
+      defaultProvider: "anth",
+      providers: {
+        anth: {
+          adapter: "anthropic",
+          baseUrl: `https://${METRICS_UPSTREAM}/v1`,
+          apiKey: "sk-ant-metrics-fixture",
+          authMode: "key",
+          models: ["claude-sonnet-4-5"],
+        },
+      },
+      protocols: { rollout: { managedMessagesNative: true } },
+    } as OcxConfig);
+    const server = startMetricsServer();
+    try {
+      for (const path of ["/strict/v1/messages/count_tokens", "/hybrid/v1/messages/count_tokens"]) {
+        const res = await fetch(new URL(path, server.url), {
+          method: "POST",
+          headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+          body: JSON.stringify({ model: "claude-sonnet-4-5", messages: [{ role: "user", content: "hello" }] }),
+        });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ input_tokens: 42 });
+      }
+      expect(readUsageEntries().filter(entry => entry.status === 200)).toHaveLength(2);
+      const metrics = await scrapeServer(server);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="messages",result="completed"}')).toBe(2);
+    } finally {
+      await stopMetricsServer(server);
+    }
+  });
+
+  test("active-turn capacity refusal on /v1/messages/count_tokens records messages failure metric", async () => {
+    saveConfig(runtimeConfig("openai-responses"));
+    const server = startMetricsServer();
+    const leases: Array<{ release(): void }> = [];
+    try {
+      for (let index = 0; index < MAX_ACTIVE_SESSION_LANES; index += 1) {
+        const lease = tryAdmitTurn(`metrics-count-capacity-${index}`);
+        if (!lease) throw new Error(`failed to reserve capacity lane ${index}`);
+        leases.push(lease);
+      }
+      const response = await fetch(new URL("/v1/messages/count_tokens", server.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", "session-id": "metrics-count-capacity-overflow" },
+        body: JSON.stringify({ model: "fixture/metrics-model", messages: [{ role: "user", content: "hello" }] }),
+      });
+      expect(response.status).toBe(503);
+      await response.text();
+      const metrics = await scrapeServer(server);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="messages",result="failed"}')).toBe(1);
+      expect(sampleValue(metrics, 'opencodex_request_failures_total{protocol="messages",cause="local-refusal"}')).toBe(1);
+    } finally {
+      for (const lease of leases.reverse()) lease.release();
+      await stopMetricsServer(server);
+    }
+  });
 });
 
 describe("metricsExport config admission", () => {

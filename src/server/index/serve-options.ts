@@ -1556,11 +1556,12 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (!isAllowedRequestOrigin(req, policy)) {
           return withCors(anthropicErrorResponse(403, "cross-origin data-plane request blocked", "permission_error"), req, policy);
         }
+        const start = Date.now(), requestId = nextRequestLogId(start), logCtx: RequestLogContext = { model: "unknown", provider: "unknown", ...requestMetricsLogContext, ...admissionFields(admission), inboundProtocol: "messages" };
         return runAdmittedHttpTurn(messagesReq, policy, async (turnAdmissionLease) => withCors(
-          await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, admission, turnAdmissionLease }),
+          await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext }),
           req,
           policy,
-        ));
+        ), { requestId, start, logCtx });
       }
 
       if (messagesPath === "/v1/messages" && req.method === "POST") {

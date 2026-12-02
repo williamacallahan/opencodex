@@ -542,8 +542,9 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
       expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(afterFirstWrite);
 
       const headers = new Headers({
-        "anthropic-ratelimit-unified-fable-utilization": "0.18",
-        "anthropic-ratelimit-unified-fable-reset": String(resetAt),
+        "anthropic-ratelimit-unified-7d_oi-utilization": "0.18",
+        "anthropic-ratelimit-unified-7d_oi-status": "allowed",
+        "anthropic-ratelimit-unified-7d_oi-reset": String(Math.floor(resetAt / 1000)),
       });
       await saveCredential("anthropic", {
         access: "tok-anth",
@@ -553,9 +554,11 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
       });
       const anthId = getAccountSet("anthropic")!.accounts[0]!.id;
       const anthGeneration = captureConfigGeneration();
+      const beforeFirstAnthropic = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
       recordAnthropicAccountQuotaFromHeadersForInstance("anthropic", anthId, headers, anthGeneration, 200);
       await flushAccountQuotaPersistence();
       const beforeSecondAnthropic = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+      expect(beforeSecondAnthropic).toBe(beforeFirstAnthropic + 1);
       recordAnthropicAccountQuotaFromHeadersForInstance("anthropic", anthId, headers, anthGeneration, 200);
       await flushAccountQuotaPersistence();
       expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(beforeSecondAnthropic);

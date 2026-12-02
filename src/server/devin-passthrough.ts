@@ -396,7 +396,14 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
   if (devinUploadsInFlight >= devinMaxConcurrentUploads) {
     return refuseLocal(503, "too many Devin uploads are in flight; retry");
   }
-  const lease = tryAdmitTurn(undefined, req.signal);
+  const logCtx: RequestLogContext = {
+    model: parts.rpcPath.slice(parts.rpcPath.lastIndexOf("/") + 1),
+    provider: DEVIN_PROVIDER,
+    ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
+    metricsProtocol: "devin",
+    ...admissionFields(admission),
+  };
+  const lease = tryAdmitTurn(undefined, req.signal, logCtx);
   if (!lease) return refuseLocal(503, "hub is at its active-turn limit or restarting");
   devinUploadsInFlight += 1;
   let uploadSlotHeld = true;
@@ -469,14 +476,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     const responseMask = createPassthroughMask(headers, choice.apiKey);
 
     const start = Date.now(), requestId = nextRequestLogId(start);
-    const logCtx: RequestLogContext = {
-      model: parts.rpcPath.slice(parts.rpcPath.lastIndexOf("/") + 1),
-      provider: DEVIN_PROVIDER,
-      accountLogLabel: oauthAccountLogLabel(choice.accountId, DEVIN_PROVIDER),
-      ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
-      metricsProtocol: "devin",
-      ...admissionFields(admission),
-    };
+    logCtx.accountLogLabel = oauthAccountLogLabel(choice.accountId, DEVIN_PROVIDER);
 
     const controller = new AbortController();
     const onClientAbort = () => controller.abort(req.signal.reason);
@@ -545,10 +545,10 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       if (inferenceAttempt.attempt.sendCount > 0) {
         inferenceAttempt.attempt.failureCause = "transport-ambiguous";
         logCtx.causeHint = "transport-ambiguous";
-        if (!cancelled) logCtx.terminalSource = "synthetic";
+        if (!cancelled || isDraining()) logCtx.terminalSource = "synthetic";
       }
       failLog("unknown", error);
-      settle(cancelled ? 499 : 502);
+      settle(isDraining() ? 503 : cancelled ? 499 : 502);
       if (isDraining()) return refuse(503, "hub is restarting");
       return cancelled ? refuse(499, "request cancelled") : refuse(503, "could not reach Devin upstream");
     }
@@ -602,10 +602,13 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       );
       handedOff = true;
       return response;
-    } catch {
-      settle(502);
+    } catch (error) {
+      const cancelled = req.signal.aborted || controller.signal.aborted;
+      failLog("body", error, upstream.reusedSocket);
+      settle(isDraining() ? 503 : cancelled ? 499 : 502);
       void upstream.body.cancel().catch(() => {});
-      return refuse(502, "failed to relay Devin response");
+      if (isDraining()) return refuse(503, "hub is restarting");
+      return cancelled ? refuse(499, "request cancelled") : refuse(502, "failed to relay Devin response");
     }
   } finally {
     releaseUploadSlot();

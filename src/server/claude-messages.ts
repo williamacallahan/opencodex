@@ -101,6 +101,7 @@ import { readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedB
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
 import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
+import type { RequestMetricsRecorder } from "./request-metrics";
 import { requestWorkload } from "./request-attribution";
 import { admissionFields } from "./auth-cors";
 import { createFinalRequestLog } from "./inference/final-log";
@@ -166,6 +167,7 @@ export interface ClaudeIngressOptions {
   claudeIntercept?: boolean;
   admission?: DataPlaneAdmission;
   turnAdmissionLease?: AdmissionLease;
+  requestMetricsRecorder?: RequestMetricsRecorder;
   hybridMessages?: boolean;
   onHybridLane?: (lane: "strict" | "bridge", req: Request) => Response | void;
   /** A hybrid count reuses the body already read under the Messages budget. */
@@ -1910,7 +1912,7 @@ async function handleClaudeCountTokensInner(
   if ((ingress.hybridMessages && !ingress.parsedBody) || (!ingress.hybridMessages && config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false)) {
     const start = Date.now();
     return handleClaudeMessages(req, config, {
-      model: "unknown", provider: "unknown", inboundProtocol: "messages", ...(ingress.admission ? admissionFields(ingress.admission) : {}),
+      model: "unknown", provider: "unknown", inboundProtocol: "messages", ...(ingress.admission ? admissionFields(ingress.admission) : {}), ...(ingress.requestMetricsRecorder ? { requestMetricsRecorder: ingress.requestMetricsRecorder } : {}),
     }, { requestId: nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
   }
   const cc = claudeCodeForIngress(config.claudeCode, ingress.claudeIntercept === true);
