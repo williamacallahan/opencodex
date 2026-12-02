@@ -571,6 +571,8 @@ export function observeActiveOAuthAccessToken(
   };
 }
 
+const BACKGROUND_REFRESH_MIN_REMAINING_MS = 15_000;
+
 async function resolveAccessSnapshotForAccount(
   provider: string,
   accountId: string,
@@ -593,7 +595,11 @@ async function resolveAccessSnapshotForAccount(
   const cred = row.credential;
   const current = accessSnapshot(provider, accountId, cred, oauthProvider);
   if (rejectedGeneration !== undefined && current.generation !== rejectedGeneration) return current;
-  if (rejectedGeneration === undefined && cred.expires > Date.now() + REFRESH_SKEW_MS) return current;
+  const now = Date.now();
+  if (rejectedGeneration === undefined && cred.expires > now + REFRESH_SKEW_MS) return current;
+  const canServeStaleWhileRevalidating = rejectedGeneration === undefined
+    && authorityCurrent === undefined
+    && cred.expires > now + BACKGROUND_REFRESH_MIN_REMAINING_MS;
 
   const key = `${provider}\u0000${accountId}`;
   let existing = tokenRefreshes.get(key);
@@ -603,11 +609,18 @@ async function resolveAccessSnapshotForAccount(
     replacedStaleFlight = { flightId: existing.flightId, dispatched: existing.dispatched };
     existing.abort.abort(new OAuthTokenRefreshStaleError());
   }
+  if (canServeStaleWhileRevalidating && existing && !replacedStaleFlight) {
+    return current;
+  }
   // Count every consumer, including same-flight joins, until its promise settles. Cancelling
   // a client cannot recycle this permit. Stale-flight abort above still runs under pressure;
   // no replacement starts until the old consumers have actually released enough capacity.
   const waiter = tokenRefreshWaiters.tryAcquire();
-  if (!waiter) throw new OAuthTokenRefreshBusyError();
+  if (!waiter) {
+    if (canServeStaleWhileRevalidating) return current;
+    throw new OAuthTokenRefreshBusyError();
+  }
+  let waiterTransferred = false;
   let unrestrictedRetry = false;
   try {
     if (existing && replacedStaleFlight) {
@@ -622,6 +635,7 @@ async function resolveAccessSnapshotForAccount(
       existing = tokenRefreshes.get(key);
     }
     if (existing) {
+      if (canServeStaleWhileRevalidating) return current;
       logOAuthEvent("OAuth refresh joined existing operation", { provider, accountId });
       const joined = await existing.promise;
       // The owner may not have required usability; a mark that landed meanwhile still rejects us.
@@ -632,7 +646,10 @@ async function resolveAccessSnapshotForAccount(
       for (const [staleKey, stale] of tokenRefreshes) {
         if (stale.abort.signal.reason instanceof OAuthTokenRefreshStaleError) retireSettledOAuthRefreshFlight(tokenRefreshes, staleKey, stale);
       }
-      if (tokenRefreshes.size >= MAX_OAUTH_TOKEN_REFRESH_FLIGHTS) throw new OAuthTokenRefreshBusyError();
+      if (tokenRefreshes.size >= MAX_OAUTH_TOKEN_REFRESH_FLIGHTS) {
+        if (canServeStaleWhileRevalidating) return current;
+        throw new OAuthTokenRefreshBusyError();
+      }
     }
 
     const abort = new AbortController();
@@ -660,6 +677,7 @@ async function resolveAccessSnapshotForAccount(
       throw error;
     }).finally(() => {
       flight.settled = true;
+      if (waiterTransferred) waiter.release();
       if (tokenRefreshes.get(key) !== flight) return;
       if (abort.signal.reason instanceof OAuthTokenRefreshStaleError) {
         retireSettledOAuthRefreshFlight(tokenRefreshes, key, flight);
@@ -667,12 +685,19 @@ async function resolveAccessSnapshotForAccount(
     });
     flight.promise = refresh;
     tokenRefreshes.set(key, flight);
+    if (canServeStaleWhileRevalidating) {
+      waiterTransferred = true;
+      void refresh.catch(() => {});
+      return current;
+    }
     return await refresh;
   } catch (error) {
     // An unrestricted caller that joined a usable-only owner is not bound by that owner's rejection.
     if (!requireUsableAccount && error instanceof OAuthAccountUnusableError) unrestrictedRetry = true;
     else if (authorityCurrent || !retryCancelledDiscovery || !(error instanceof OAuthDiscoveryRefreshCancelledError)) throw error;
-  } finally { waiter.release(); }
+  } finally {
+    if (!waiterTransferred) waiter.release();
+  }
   if (unrestrictedRetry) return resolveAccessSnapshotForAccount(provider, accountId, rejectedGeneration, false, oauthProvider, authorityCurrent, retryCancelledDiscovery);
   return resolveAccessSnapshotForAccount(provider, accountId, rejectedGeneration, requireUsableAccount, oauthProvider, undefined, false);
 }

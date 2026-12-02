@@ -848,6 +848,7 @@ async function handleClaudeMessagesWithBudget(
   const advisorAdmissionPolicy = logIds?.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, logIds?.admission);
   try {
     anthropicBody = hybridBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), sizes, wireBytes => recordRequestBodyRead(logCtx, wireBytes));
+    hybridBody = undefined;
     if (isRec(anthropicBody)) {
       const shape = claudeRequestShape(req.headers, anthropicBody);
       const headerSession = alias ?? safeCallerSessionId(req.headers.get("x-claude-code-session-id"));
@@ -1053,17 +1054,22 @@ async function handleClaudeMessagesWithBudget(
     // fields only, so the caller intent is applied to the TRANSLATED body rather than the
     // inbound one.
     if (fastRow) internalBody.service_tier = "priority";
-    internalBodyBytes = jsonUtf8Bytes(internalBody, undefined, sizes);
-    translatorBudget.chargeRetained(internalBodyBytes, { kind: "request_copies" });
-    if (directPlan) directSettingsBodyBytes = internalBodyBytes;
     cacheKeySource = translation.cacheKeySource;
     nativeReasoningReplay = translation.nativeReasoningReplay;
+    translation = undefined;
   } catch (err) {
     return translationFailure(err, logCtx, logIds, req.signal.aborted);
   }
 
   if (!requestedModel) requestedModel = (anthropicBody as Rec).model as string;
   const stream = internalBody.stream === true;
+  // Routed adapters only support streamed turns; always stream internally and fold
+  // the translated Anthropic SSE into a message JSON for non-streaming clients.
+  // Normalize before measuring UTF-8 size so non-streaming ingress avoids a duplicate walk.
+  if (internalBody.stream !== true) internalBody.stream = true;
+  internalBodyBytes = jsonUtf8Bytes(internalBody, undefined, sizes);
+  translatorBudget.chargeRetained(internalBodyBytes, { kind: "request_copies" });
+  if (directPlan) directSettingsBodyBytes = internalBodyBytes;
   /**
    * This proxy's count of the prompt it is about to forward, computed at most once per wire.
    *
@@ -1085,12 +1091,6 @@ async function handleClaudeMessagesWithBudget(
    * the key collapses every repeat of the same answer.
    */
   let requestTokenFloorKey: string | undefined;
-  // Routed adapters only support streamed turns; always stream internally and fold
-  // the translated Anthropic SSE into a message JSON for non-streaming clients.
-  if (internalBody.stream !== true) {
-    internalBody.stream = true;
-    internalBodyMutated = true;
-  }
 
   let clientEncoder: ClientEncoderOption | undefined;
   // Native ChatGPT passthrough (openai-responses forward) accepts only Codex-shaped
@@ -1704,6 +1704,11 @@ async function handleClaudeMessagesWithBudget(
       // authoritative count either way (#4857).
       inputTokenFloor: claudeRequestTokenFloor(),
     });
+    // All synchronous request readers have finished once response streaming begins.
+    anthropicBody = undefined;
+    internalBody = undefined as unknown as Rec;
+    envelope = undefined;
+    directPlan = undefined;
     if (stream) {
       return new Response(anthropicSse, {
         status: 200,

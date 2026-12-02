@@ -56,21 +56,11 @@ export function isClaudeRequestShapeHash(value: unknown): value is string {
   return typeof value === "string" && DIGEST.test(value);
 }
 
-/**
- * The value without any `cache_control` key at any depth. Claude Code moves its cache breakpoints
- * between turns and the translated lanes drop them, so they must not change a content hash.
- */
-function withoutCacheControl(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(withoutCacheControl);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "cache_control").map(([key, item]) => [key, withoutCacheControl(item)]));
-  }
-  return value;
-}
-
 function contentDigest(value: unknown): ClaudeRequestShapeDigest {
   if (value === undefined || value === null) return "absent";
-  return createHash("sha256").update(JSON.stringify(withoutCacheControl(value))).digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
+  // Claude Code moves `cache_control` breakpoints between turns; strip them in one stringify pass.
+  const normalized = JSON.stringify(value, (key, item) => (key === "cache_control" ? undefined : item));
+  return createHash("sha256").update(normalized).digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
 }
 
 function textDigest(text: string): ClaudeRequestShapeDigest {

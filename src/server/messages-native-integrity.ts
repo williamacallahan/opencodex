@@ -242,7 +242,7 @@ export type NativeMessagesRequest = Omit<AnthropicMessagesPassthroughRequest, "b
 
 export class NativeMessagesIntegrity {
   readonly countTokens: boolean;
-  readonly #wire: Buffer;
+  #wire: Buffer | null;
   readonly #headers: Headers;
   /** The caller's own headers and admitted attribution, read only for the provider's opted-in gateway metadata. */
   readonly #callerHeaders: Headers;
@@ -298,7 +298,13 @@ export class NativeMessagesIntegrity {
     return { url: this.urlFor(resolveAnthropicMessagesUrl(provider)), headers };
   }
 
+  /** Release retained ingress wire bytes once outbound upload commits or aborts. */
+  releaseWire(): void {
+    this.#wire = null;
+  }
+
   build(provider: OcxProviderConfig, model: string, body: Record<string, unknown>): NativeMessagesRequest {
+    if (!this.#wire) throw new MessagesIntegrityError();
     return {
       ...this.target(provider, model, body), body: new Uint8Array(this.#wire),
       wireBody: body, droppedBetas: false, droppedBetaNames: [], droppedUnrecognizedBetas: 0, strippedOpaqueState: false,
@@ -306,6 +312,8 @@ export class NativeMessagesIntegrity {
   }
 
   sendInit(provider: OcxProviderConfig, model: string, body: Record<string, unknown>, assertCurrent: () => void): RequestInit {
+    const wire = this.#wire;
+    if (!wire) throw new MessagesIntegrityError();
     // Build the expectation from the private ingress snapshot and the current selected credential,
     // never from the outbound request that the invariant is supposed to check.
     const expected = this.target(provider, model, body);
@@ -322,7 +330,7 @@ export class NativeMessagesIntegrity {
         const proxy = (init as RequestInit & { proxy?: string | false }).proxy;
         if (url !== expected.url || init.method !== "POST" || init.redirect !== "manual"
           || (init as RequestInit & { decompress?: boolean }).decompress !== false
-          || !(bytes instanceof Uint8Array) || !this.#wire.equals(bytes)
+          || !(bytes instanceof Uint8Array) || !wire.equals(bytes)
           || [...headers].length !== [...expectedHeaders].length
           || [...expectedHeaders].some(([key, value]) => headers.get(key) !== value)
           || (typeof proxy === "string" && !/^https?:\/\//i.test(proxy))

@@ -850,7 +850,17 @@ export function createSpendReservationLedger(options: {
   const maxTrackedSends = (): number => policy.maxTrackedSends ?? DEFAULT_MAX_TRACKED_SENDS;
   const compactAfterRecords = (): number => policy.compactAfterRecords ?? DEFAULT_COMPACT_AFTER_RECORDS;
   const scopes = new Map<string, ScopeState>();
+  const poolScopes = new Map<string, ScopeState>();
+  const setScopeEntry = (scope: SpendScope, alias: string, state: ScopeState): void => {
+    scopes.set(scopeKey(scope, alias), state);
+    if (scope === "pool") poolScopes.set(alias, state);
+  };
+  const deleteScopeEntry = (scope: SpendScope, alias: string, key = scopeKey(scope, alias)): void => {
+    scopes.delete(key);
+    if (scope === "pool") poolScopes.delete(alias);
+  };
   const reservations = new Map<string, Reservation>();
+  const liveReservations = new Map<string, Reservation>();
   // Insertion-ordered index of non-live sends so ordinary retention eviction is O(evicted)
   // rather than scanning up to 16,384 reservations on every request.
   const resolvedSends = new Map<string, number>();
@@ -907,22 +917,20 @@ export function createSpendReservationLedger(options: {
     let state = scopes.get(key);
     if (!state) {
       state = { settled: 0, reserved: 0, unresolved: 0, lastSeenAt: 0 };
-      scopes.set(key, state);
+      setScopeEntry(scope, alias, state);
     }
     return state;
   };
 
-  const historicalPools = (): Set<string> => new Set([...scopes].filter(([key, state]) =>
-    key.startsWith("pool\0") && state.settled + state.reserved + state.unresolved > 0,
-  ).map(([key]) => key.slice(5)));
+  const historicalPools = (): Set<string> => new Set([...poolScopes].filter(([, state]) =>
+    state.settled + state.reserved + state.unresolved > 0,
+  ).map(([alias]) => alias));
   const hasUnboundPositivePoolHistory = (): boolean => [...historicalPools()].some(alias => !poolContinuity.known(alias));
   const poolState = (alias: string): { totals: ScopeState; includesUnboundHistory: boolean } | undefined => {
     const group = poolContinuity.resolve(alias);
     let total: ScopeState | undefined;
     let includesUnboundHistory = false;
-    for (const [key, state] of scopes) {
-      if (!key.startsWith("pool\0")) continue;
-      const member = key.slice(5);
+    for (const [member, state] of poolScopes) {
       const unbound = !poolContinuity.known(member);
       if (unbound) {
         // Configured provider buckets bind at read time. Only unmapped historical labels
@@ -1003,7 +1011,9 @@ export function createSpendReservationLedger(options: {
 
   const applyReserve = (send: string, targets: readonly ScopeRef[], tokens: number, at: number): void => {
     if (reservations.has(send)) return;
-    reservations.set(send, { targets, tokens, status: "open", at, resolvedAt: at });
+    const entry: Reservation = { targets, tokens, status: "open", at, resolvedAt: at };
+    reservations.set(send, entry);
+    liveReservations.set(send, entry);
     for (const ref of targets) {
       const state = scopeState(ref.scope, ref.alias);
       state.reserved += tokens;
@@ -1021,6 +1031,7 @@ export function createSpendReservationLedger(options: {
   const applyResolve = (send: string, outcome: "settled" | "lost" | "abandoned", tokens: number, at: number): void => {
     const reservation = reservations.get(send);
     if (!reservation || !isLive(reservation.status)) return;
+    liveReservations.delete(send);
     nondurableReserves.delete(send);
     retainedOrdinary.delete(send);
     reservation.status = outcome;
@@ -1056,21 +1067,24 @@ export function createSpendReservationLedger(options: {
   };
 
   const applyDrop = (scope: SpendScope, alias: string): void => {
-    const state = scopes.get(scopeKey(scope, alias));
+    const key = scopeKey(scope, alias);
+    const state = scopes.get(key);
     if (!state || state.reserved > 0) return;
-    scopes.delete(scopeKey(scope, alias));
+    deleteScopeEntry(scope, alias, key);
   };
 
   const applyCheckpoint = (record: Extract<JournalRecord, { kind: "checkpoint" }>): void => {
     scopes.clear();
+    poolScopes.clear();
     reservations.clear();
+    liveReservations.clear();
     resolvedSends.clear();
     lastResolvedAt = -Infinity;
     resolvedOrderMonotonic = true;
     lastScopeSweepAt = -Infinity;
     nextScopeExpiryAt = -Infinity;
     for (const entry of record.scopes) {
-      scopes.set(scopeKey(entry.scope, entry.alias), {
+      setScopeEntry(entry.scope, entry.alias, {
         settled: entry.settled,
         reserved: 0,
         unresolved: entry.unresolved,
@@ -1165,7 +1179,7 @@ export function createSpendReservationLedger(options: {
   const evictScopes = (at: number, force: boolean): number => {
     const cutoff = at - policy.retentionMs;
     const activeKeys = new Set<string>();
-    for (const reservation of reservations.values()) if (isLive(reservation.status)) {
+    for (const reservation of liveReservations.values()) {
       for (const ref of reservation.targets) activeKeys.add(scopeKey(ref.scope, ref.alias));
     }
     const idle = (key: string, state: ScopeState): boolean => state.reserved === 0
@@ -1173,11 +1187,11 @@ export function createSpendReservationLedger(options: {
     let removed = 0;
     // Unknown original buckets expire at their own cutoff, even when the overlay is exhausted.
     // This pass precedes group selection so a removed overlay cannot keep unrelated groups alive.
-    for (const [key, state] of scopes) {
-      if (!key.startsWith("pool\0") || poolContinuity.known(key.slice(5))
-        || !idle(key, state) || state.lastSeenAt >= cutoff) continue;
-      if (!flushPending() || !append({ v: 1, kind: "drop", scope: "pool", alias: key.slice(5), at })) continue;
-      scopes.delete(key);
+    for (const [alias, state] of poolScopes) {
+      const key = scopeKey("pool", alias);
+      if (poolContinuity.known(alias) || !idle(key, state) || state.lastSeenAt >= cutoff) continue;
+      if (!flushPending() || !append({ v: 1, kind: "drop", scope: "pool", alias, at })) continue;
+      deleteScopeEntry("pool", alias, key);
       removed += 1;
     }
     // Aggregate once per pass; resolving each candidate by scanning every scope is quadratic.
@@ -1188,9 +1202,7 @@ export function createSpendReservationLedger(options: {
     }
     const groups = new Map<string, ScopeState>();
     const overlay: ScopeState = { settled: 0, reserved: 0, unresolved: 0, lastSeenAt: 0 };
-    for (const [key, state] of scopes) {
-      if (!key.startsWith("pool\0")) continue;
-      const alias = key.slice(5);
+    for (const [alias, state] of poolScopes) {
       const known = poolContinuity.known(alias);
       let total = overlay;
       if (known) {
@@ -1237,7 +1249,7 @@ export function createSpendReservationLedger(options: {
     }
     for (const candidate of candidates) {
       if (!flushPending() || !append({ v: 1, kind: "drop", scope: candidate.scope, alias: candidate.alias, at })) continue;
-      scopes.delete(candidate.key);
+      deleteScopeEntry(candidate.scope, candidate.alias, candidate.key);
       removed += 1;
     }
     if (!force) {

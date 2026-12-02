@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { parseClaudeRequestShape } from "../../src/server/claude-request-shape";
+import { claudeRequestShape, parseClaudeRequestShape } from "../../src/server/claude-request-shape";
 import { readRecentUsageEntries } from "../../src/usage/log";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
@@ -125,4 +125,31 @@ test("a stored shape accepts only the three fork values", () => {
   const base = { agentId: "absent", parentAgentId: "absent", system: "absent", tools: "absent", messageCount: 1, firstMessage: "absent" };
   for (const fork of ["true", "false", "absent"] as const) expect(parseClaudeRequestShape({ ...base, fork })).toEqual({ ...base, fork });
   for (const fork of [true, "maybe", "", null]) expect(parseClaudeRequestShape({ ...base, fork })).toBeUndefined();
+});
+
+test("claudeRequestShape ignores nested cache_control keys across system, tools, and messages", () => {
+  const hdrs = new Headers();
+  const baseBody = {
+    system: [
+      { type: "text", text: "sys-1" },
+      { type: "tool_result", content: [{ type: "text", text: "nested" }] },
+    ],
+    tools: [{ name: "t1", input_schema: { type: "object", properties: { q: { type: "string" } } } }],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+      { role: "assistant", content: [{ type: "text", text: "world" }] },
+    ],
+  };
+  const withCacheControl = {
+    system: [
+      { type: "text", text: "sys-1", cache_control: { type: "ephemeral" } },
+      { type: "tool_result", cache_control: { type: "ephemeral", ttl: "1h" }, content: [{ type: "text", text: "nested", cache_control: { type: "ephemeral" } }] },
+    ],
+    tools: [{ name: "t1", cache_control: { type: "ephemeral" }, input_schema: { type: "object", properties: { q: { type: "string" } } } }],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "hello", cache_control: { type: "ephemeral" } }] },
+      { role: "assistant", content: [{ type: "text", text: "world", cache_control: { type: "ephemeral" } }] },
+    ],
+  };
+  expect(claudeRequestShape(hdrs, withCacheControl)).toEqual(claudeRequestShape(hdrs, baseBody));
 });

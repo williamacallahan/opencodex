@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getValidAccessToken, getValidAccessTokenForAccount, OAuthLoginRequiredError, OAuthTokenRefreshBusyError, OAuthTokenRefreshStaleError, OAUTH_PROVIDERS, refreshAnthropicAccountWithLock, seedOAuthTokenRefreshFlightsForTests } from "../../src/oauth";
+import { getValidAccessToken, getValidAccessTokenForAccount, getValidAccessTokenSnapshot, OAuthLoginRequiredError, OAuthTokenRefreshBusyError, OAuthTokenRefreshStaleError, OAUTH_PROVIDERS, refreshAnthropicAccountWithLock, seedOAuthTokenRefreshFlightsForTests } from "../../src/oauth";
 import { RefreshIntentIOError, nousRefreshIntentBlocksReplay } from "../../src/oauth/nous";
 import * as nousModule from "../../src/oauth/nous";
 import { AnthropicTokenError } from "../../src/oauth/anthropic";
@@ -1788,6 +1788,49 @@ describe("oauth refresh hardening", () => {
       expect(nousRefreshIntentBlocksReplay("rt-old")).toBe(true);
     } finally {
       cleanupSpy.mockRestore();
+    }
+  });
+});
+
+describe("OAuth access snapshot stale-while-revalidate", () => {
+  test("returns current token immediately when more than 15s remain and refreshes once in background", async () => {
+    await saveCredential("anthropic", {
+      access: "still-usable-token",
+      refresh: "rt-swr",
+      expires: Date.now() + 30_000,
+      accountId: "acct-swr",
+    });
+    const origRefresh = OAUTH_PROVIDERS.anthropic!.refresh;
+    let calls = 0;
+    const refreshGate = Promise.withResolvers<{ access: string; refresh: string; expires: number }>();
+    const refreshStarted = Promise.withResolvers<void>();
+    OAUTH_PROVIDERS.anthropic!.refresh = async () => {
+      calls += 1;
+      refreshStarted.resolve();
+      return refreshGate.promise;
+    };
+    try {
+      const first = await getValidAccessTokenSnapshot("anthropic");
+      const second = await getValidAccessTokenSnapshot("anthropic");
+      await refreshStarted.promise;
+      expect(first.accessToken).toBe("still-usable-token");
+      expect(second.accessToken).toBe("still-usable-token");
+      expect(calls).toBe(1);
+
+      refreshGate.resolve({
+        access: "fresh-swr-token",
+        refresh: "rt-swr-2",
+        expires: Date.now() + 3_600_000,
+      });
+      const deadline = Date.now() + 2_000;
+      while (getCredential("anthropic")?.access !== "fresh-swr-token" && Date.now() < deadline) {
+        await Bun.sleep(5);
+      }
+      const third = await getValidAccessTokenSnapshot("anthropic");
+      expect(third.accessToken).toBe("fresh-swr-token");
+      expect(calls).toBe(1);
+    } finally {
+      OAUTH_PROVIDERS.anthropic!.refresh = origRefresh;
     }
   });
 });

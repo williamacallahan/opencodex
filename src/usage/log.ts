@@ -1429,8 +1429,10 @@ function usageRegionDigest(fd: number, from: number, to: number): string | null 
   return `${from}:${to}:${hash.digest("hex")}`;
 }
 
-function retainedUsageSnapshotBytes(entries: PersistedUsageEntry[]): number {
-  return entries.length * RETAINED_USAGE_ENTRY_BYTES;
+function retainedUsageSnapshotBytes(entries: PersistedUsageEntry[], entryLengths: readonly number[]): number {
+  let rawBytes = 0;
+  for (let i = 0; i < entryLengths.length; i += 1) rawBytes += entryLengths[i]!;
+  return Math.max(entries.length * RETAINED_USAGE_ENTRY_BYTES, rawBytes * 2);
 }
 
 export function discardRetainedUsageSnapshot(): number {
@@ -1892,7 +1894,7 @@ export async function readUsageSnapshotForManagement(maxReadBytes = MANAGEMENT_U
       entriesDropped: snapshot.entriesDropped,
       revision: snapshot.revision,
       retainedAt: Date.now(),
-      approxBytes: retainedUsageSnapshotBytes(snapshot.entries),
+      approxBytes: retainedUsageSnapshotBytes(snapshot.entries, snapshot.entryLengths),
     };
     enforceAppOwnedMemoryBudgetIfNeeded();
     return { ...snapshot, entries: snapshot.entries.slice() };

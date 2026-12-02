@@ -60,7 +60,7 @@ interface ObservedSend {
 }
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 
-const handoffLimits = { binaryChunkBytes: 262144, stringChunkUnits: 32768, chunkOverheadBytes: 256 };
+const handoffLimits = { binaryChunkBytes: 1048576, stringChunkUnits: 262144, chunkOverheadBytes: 256 };
 // A worker faults only after deadlineMs without a completion while the main loop stays responsive:
 // a check more than maxTimerLagMs late restarts the window, because a stalled main thread (CPU quota,
 // GC) is not evidence against the worker. Lag never extends a window past maxNoProgressMs of wall time,

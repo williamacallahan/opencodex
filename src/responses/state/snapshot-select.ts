@@ -51,6 +51,8 @@ export function selectSnapshotEntries(
   }
   for (const [id, state] of ordered) {
     if (state.kind !== "resident") continue;
+    // `sizeBytes` mirrors the resident JSON wrapper (roughly 10B wider than the snapshot entry).
+    if (state.sizeBytes > residentEntryMaxBytes + 128) continue;
     const { entry, size } = serializeSnapshotEntry(id, state);
     if (size > residentEntryMaxBytes) continue;
     if (total + size > totalMaxBytes) break;

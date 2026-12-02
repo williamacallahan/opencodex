@@ -25,6 +25,9 @@ import { configureSharedSpendLedger, sharedSpendLedger, spendPolicyFromConfig, w
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
 import { activeRegistryMetrics } from "../../src/server/lifecycle";
+import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { routeModel } from "../../src/router";
+import { handleNativeMessages, handleStrictNativeMessages } from "../../src/server/messages-native";
 
 interface Seen {
   path: string;
@@ -1354,4 +1357,113 @@ describe("a strict refusal inspection ends when the caller cancels during its de
     expect(await outcome).toBe(reason);
     await blocker;
   });
+});
+
+describe("native messages payload release once upstream SSE commits", () => {
+  const sseStart = new TextEncoder().encode(
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"m_gc","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
+  );
+  const sseDone = new TextEncoder().encode(
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+  );
+
+  async function collectUntilDerefed(refs: WeakRef<object>[], timeoutMs = 1500): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (refs.some(ref => ref.deref() !== undefined) && Date.now() < deadline) {
+      Bun.gc(true);
+      await Bun.sleep(10);
+    }
+    for (const ref of refs) expect(ref.deref()).toBeUndefined();
+  }
+
+  for (const lane of ["strict", "managed"] as const) {
+    test(`${lane} passthrough releases retained request body and wire buffer before streaming completes`, async () => {
+      const upstreamHold = Promise.withResolvers<void>();
+      let server: ReturnType<typeof Bun.serve> | undefined;
+      try {
+        server = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch() {
+            return new Response(new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(sseStart);
+                await upstreamHold.promise;
+                controller.enqueue(sseDone);
+                controller.close();
+              },
+            }), { status: 200, headers: { "content-type": "text/event-stream" } });
+          },
+        });
+        const config: OcxConfig = {
+          defaultProvider: "anth",
+          providers: {
+            anth: {
+              adapter: "anthropic",
+              authMode: "key",
+              apiKey: "fixture-anth-key",
+              baseUrl: `http://127.0.0.1:${server.port}`,
+              allowPrivateNetwork: true,
+              models: ["claude-sonnet-4-6"],
+            },
+          },
+          protocols: { rollout: { managedMessagesNative: true } },
+          claudeCode: lane === "strict" ? { strictPassthrough: true } : undefined,
+        };
+        releaseSpendHome ??= acquireOwnedSpendHome();
+        saveConfig(config);
+
+        const dispatch = async (): Promise<{
+          response: Response;
+          refs: WeakRef<object>[];
+        }> => {
+          const padding = "x".repeat(64 * 1024);
+          const body: Record<string, unknown> = {
+            model: "claude-sonnet-4-6",
+            max_tokens: 16,
+            stream: true,
+            messages: [{ role: "user", content: padding }],
+          };
+          const jsonText = JSON.stringify(body);
+          const wire = new TextEncoder().encode(jsonText);
+          const refs = [new WeakRef(body)];
+          const translatorBudget = createTranslatorBudget();
+          const logCtx = { model: "claude-sonnet-4-6", provider: "anth" };
+          if (lane === "strict") {
+            refs.push(new WeakRef(wire));
+            translatorBudget.chargeRetained(wire.byteLength, { kind: "request_copies" });
+            const req = new Request("http://localhost/v1/messages", {
+              method: "POST",
+              headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+            });
+            const response = await handleStrictNativeMessages({
+              req, config, logCtx, translatorBudget, preRead: { wire, body },
+            });
+            return { response, refs };
+          }
+          const req = new Request("http://localhost/v1/messages", {
+            method: "POST",
+            headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+          });
+          const route = routeModel(config, "claude-sonnet-4-6");
+          const response = await handleNativeMessages({
+            req, config, logCtx, route, body, requestedModel: "claude-sonnet-4-6", translatorBudget,
+          });
+          return { response, refs };
+        };
+
+        const { response, refs } = await dispatch();
+        expect(response.status).toBe(200);
+        const reader = response.body!.getReader();
+        const firstChunk = await reader.read();
+        expect(firstChunk.done).toBe(false);
+        await collectUntilDerefed(refs);
+        upstreamHold.resolve();
+        while (!(await reader.read()).done) { /* drain SSE stream */ }
+      } finally {
+        upstreamHold.resolve();
+        await server?.stop(true);
+      }
+    });
+  }
 });

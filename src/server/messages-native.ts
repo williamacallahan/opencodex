@@ -235,7 +235,7 @@ export async function handleStrictNativeMessages(
   try {
     if (config.claudeCode?.strictPassthrough !== true) throw new MessagesIntegrityError();
     let wire: Uint8Array | undefined = options.preRead?.wire;
-    const body = options.preRead ? options.preRead.body : await readBoundedJsonRequestBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
+    let body: unknown = options.preRead ? options.preRead.body : await readBoundedJsonRequestBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
       retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
       onRead: wireBytes => recordRequestBodyRead(options.logCtx, wireBytes),
       offThread: true,
@@ -263,7 +263,13 @@ export async function handleStrictNativeMessages(
       || null;
     const sessionKey = oauthSessionKeyFromParts({ sessionIdHeader: rawSessionId });
     options.logCtx.conversationId ??= normalizeLogConversationId(rawSessionId);
-    return await handleNativeMessages({ ...options, route, body, requestedModel: body.model, selector, integrity, sessionKey, strictWireBytes: wire.byteLength });
+    const strictWireBytes = wire.byteLength;
+    wire = undefined;
+    const { preRead: _droppedPreRead, ...passOptions } = options;
+    const nextOptions: HandleNativeMessagesOptions = { ...passOptions, route, body, requestedModel: body.model, selector, integrity, sessionKey, strictWireBytes };
+    body = undefined;
+    options = undefined as unknown as typeof options;
+    return await handleNativeMessages(nextOptions);
   } catch (error) {
     if (error instanceof AdmissionModelDeniedError) return refuse(admissionModelDeniedResponse(error));
     if (error instanceof DisabledModelError) return refuse(ownedDisabledModelResponse(error.message));
@@ -420,29 +426,46 @@ async function prepareNativeBody(body: Rec, signal: AbortSignal): Promise<void> 
  */
 export function handleNativeMessages(options: HandleNativeMessagesOptions): Promise<Response> {
   const { logCtx, logIds, route } = options;
+  const isCountTokens = options.integrity?.countTokens === true;
   const attemptHandle = beginInferenceAttempt(logCtx, { provider: route.providerName, model: route.modelId, adapter: "anthropic" });
   const finalLog = createFinalRequestLog(logIds, logCtx);
   const finishLog: NativeMessagesFinishLog = (status, message, meta = { closeReason: "non_stream" }) => {
     if (finalLog.finished()) return;
     if (message) logCtx.upstreamError = redactSecretString(message).slice(0, 500);
     // Counting consumes rate-limit capacity, not billed generation tokens, on every outcome.
-    if (options.integrity?.countTokens) logCtx.spendTracker?.settle({ inputTokens: 0, outputTokens: 0 });
+    if (isCountTokens) logCtx.spendTracker?.settle({ inputTokens: 0, outputTokens: 0 });
     finalLog.finish(status, meta);
   };
-  return runNativeMessagesAttempt({ ...options, finishLog }, attemptHandle);
+  const execution: NativeMessagesExecution = { ...options, finishLog };
+  options = undefined as unknown as HandleNativeMessagesOptions;
+  return runNativeMessagesAttempt(execution, attemptHandle);
 }
 
 /** The client retry delay a quota hold advertises, and the delay the routing owner proves the refused account stays excluded past. */
 const QUOTA_RETRY_HINT_DELAY_MS = 1_000;
 
 /** Execute on the ingress or combo's existing attempt, never opening a second final-row owner. */
-async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemptHandle: InferenceAttempt): Promise<Response> {
-  const { req, config, logCtx, logIds, route, body, requestedModel, translatorBudget, finishLog: finishNative } = options;
+async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecution, attemptHandle: InferenceAttempt): Promise<Response> {
+  const {
+    req, config, logCtx, logIds, route, requestedModel, translatorBudget, finishLog: finishNative,
+    modelScope, callerAnthropicBeta, clientIdentity, sessionKey, sendBudget, comboDispatchPermit,
+    anthropicStrikeKey, echoModel, sizes,
+  } = executionOptions;
+  const turnAdmissionLease = executionOptions.turnAdmissionLease ?? logIds?.turnAdmissionLease;
+  const selector: NativeMessagesSelector = executionOptions.selector ?? {};
+  let strictWireBytes = executionOptions.strictWireBytes ?? 0;
+  let integrity: NativeMessagesIntegrity | undefined = executionOptions.integrity;
+  const isStrictIntegrity = Boolean(integrity);
+  const isCountTokens = integrity?.countTokens === true;
+  const retainedRequest: { body?: Rec; request?: NativeMessagesRequest } = { body: executionOptions.body };
+  let initialBody: Rec | undefined = executionOptions.body;
   const finishLog = observeNativePromptCacheFinish(logCtx, finishNative);
-  const onFirstOutput = options.onFirstOutput ?? (logIds ? () => recordFirstOutput(logCtx, logIds.start) : undefined);
+  const onFirstOutput = executionOptions.onFirstOutput ?? (logIds ? () => recordFirstOutput(logCtx, logIds.start) : undefined);
+  executionOptions = undefined as unknown as NativeMessagesExecution;
   const nativeInstance = configuredAnthropicInstance(config, route.providerName);
-  const requestedStream = body.stream === true;
-  const declaredInlineTools = Array.isArray(body.tools) && body.tools.length === 0 ? nativeMessagesInlineToolNames(body) : undefined;
+  const requestedStream = initialBody.stream === true;
+  const declaredInlineTools = Array.isArray(initialBody.tools) && initialBody.tools.length === 0
+    ? nativeMessagesInlineToolNames(initialBody) : undefined;
   logCtx.inboundProtocol = "messages";
   logCtx.model = route.modelId;
   logCtx.provider = route.providerName;
@@ -451,11 +474,11 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   logCtx.providerAdapter = route.provider.adapter;
   logCtx.requestedModel = requestedModel;
   if (route.routeReason === "model-alias" || route.modelId !== requestedModel) logCtx.requestedAlias = requestedModel;
-  if (!options.integrity?.countTokens) logCtx.claudeRequestShape ??= claudeRequestShape(req.headers, body);
-  logCtx.requestedServiceTier = typeof body.service_tier === "string" ? body.service_tier : undefined;
+  if (!isCountTokens) logCtx.claudeRequestShape ??= claudeRequestShape(req.headers, initialBody);
+  logCtx.requestedServiceTier = typeof initialBody.service_tier === "string" ? initialBody.service_tier : undefined;
   if (logCtx.requestedEffort === undefined) {
-    const effort = effortFromOutputConfig(body.output_config);
-    const thinking = isRec(body.thinking) ? body.thinking : undefined;
+    const effort = effortFromOutputConfig(initialBody.output_config);
+    const thinking = isRec(initialBody.thinking) ? initialBody.thinking : undefined;
     const budget = thinking?.budget_tokens;
     if (effort !== undefined) logCtx.requestedEffort = effort;
     else if (thinking?.type === "disabled") logCtx.requestedEffort = "none";
@@ -464,11 +487,11 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   }
   // Reserve spend the way native Chat does: an input estimate that never enters usage, and the
   // caller's own output ceiling.
-  if (!options.integrity?.countTokens && logCtx.usageLogInputTokens === undefined) {
-    logCtx.spendInputEstimateTokens = estimateClaudeRequestTokens(body, requestedModel, undefined, options.sizes ?? TurnStringSizes.of(translatorBudget));
+  if (!isCountTokens && logCtx.usageLogInputTokens === undefined) {
+    logCtx.spendInputEstimateTokens = estimateClaudeRequestTokens(initialBody, requestedModel, undefined, sizes ?? TurnStringSizes.of(translatorBudget));
   }
-  if (!options.integrity?.countTokens && typeof body.max_tokens === "number" && body.max_tokens > 0) {
-    logCtx.spendOutputCeilingTokens = Math.trunc(body.max_tokens);
+  if (!isCountTokens && typeof initialBody.max_tokens === "number" && initialBody.max_tokens > 0) {
+    logCtx.spendOutputCeilingTokens = Math.trunc(initialBody.max_tokens);
   }
 
   attemptHandle.seal(logCtx.accountLogLabel);
@@ -539,7 +562,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     return fail(401, "Configured Anthropic OAuth instance is unavailable", "authentication_error");
   }
 
-  const toolScopeDenial = nativeMessagesToolScopeDenial(options.modelScope, route.providerName, requestedModel, body);
+  const toolScopeDenial = nativeMessagesToolScopeDenial(modelScope, route.providerName, requestedModel, initialBody);
   if (toolScopeDenial) {
     projectAdmissionModelDeniedLog(toolScopeDenial, logCtx);
     finishLog(403, toolScopeDenial.message);
@@ -550,7 +573,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   catch { return fail(400, "Invalid Anthropic Messages destination", "invalid_request_error"); }
 
   try {
-    if (!options.integrity) await prepareNativeBody(body, req.signal);
+    if (!isStrictIntegrity) await prepareNativeBody(initialBody, req.signal);
   } catch (error) {
     if (req.signal.aborted) return fail(499, "Client cancelled request", "api_error");
     if (isTranslatorBudgetExceededError(error)) {
@@ -559,12 +582,13 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     // An AnthropicRequestError (empty tool id) or an image the guard cannot carry.
     return preparationFailure(error);
   }
+  initialBody = undefined;
 
   const upstream = new AbortController();
   const cleanupAbort = linkAbortSignal(upstream, req.signal);
   let streamTurnRegistered = false;
   const transferTurnToStream = () => {
-    const lease = options.turnAdmissionLease ?? logIds?.turnAdmissionLease;
+    const lease = turnAdmissionLease;
     if (!lease || typeof (lease as { bindAbortController?: unknown }).bindAbortController !== "function") return;
     registerTurn(upstream, lease);
     streamTurnRegistered = true;
@@ -578,14 +602,13 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   let localUpstream = false;
   // An OAuth route is served by the account the existing OAuth selection commits now, at
   // dispatch; the token lives on this lane's provider copy only, never on the shared route.
-  const isCountTokens = options.integrity?.countTokens === true;
   const isSubagent = claudeCodeAgentId(req.headers) !== undefined;
   const readOnlyAffinity = isCountTokens || isSubagent;
   let oauthBinding: NativeOAuthBinding | undefined;
   const oauthProvider = (binding: NativeOAuthBinding): OcxProviderConfig => ({ ...route.provider, apiKey: binding.snapshot.accessToken });
   if (route.provider.authMode === "oauth") {
     try {
-      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey: options.sessionKey, model: route.modelId, readOnlyAffinity });
+      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, readOnlyAffinity });
     } catch (error) {
       cleanupAbort();
       upstream.abort();
@@ -620,14 +643,12 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
     if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
   }
-  const spendTracker = options.sendBudget ? undefined : attachRequestSpendTracker(req, logCtx);
-  const physicalBudget = options.sendBudget ?? createInferenceSendBudget(req, logCtx);
+  const spendTracker = sendBudget ? undefined : attachRequestSpendTracker(req, logCtx);
+  const physicalBudget = sendBudget ?? createInferenceSendBudget(req, logCtx);
   // Observe-only spend is already booked by the tracker; count billing sends without booking again.
   let physicalSendsUsed = 0;
-  let activeRequest: NativeMessagesRequest;
   let retainedRequestBytes = 0;
-  let strictWireBytes = options.strictWireBytes ?? 0;
-  const releaseRetainedRequest = () => {
+  const releaseRetainedRequestAccounting = () => {
     if (retainedRequestBytes > 0) {
       translatorBudget.releaseRetained(retainedRequestBytes, { kind: "request_copies" });
       retainedRequestBytes = 0;
@@ -638,25 +659,34 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     }
     translatorBudget.releaseObservedRequestCopies();
   };
+  const releaseRetainedRequest = () => {
+    releaseRetainedRequestAccounting();
+    retainedRequest.request = undefined;
+    retainedRequest.body = undefined;
+    integrity?.releaseWire();
+    integrity = undefined;
+  };
   const retainRequest = (request: NativeMessagesRequest) => {
     const bytes = Buffer.byteLength(request.body);
     translatorBudget.chargeRetained(bytes, { kind: "request_copies" });
     retainedRequestBytes = bytes;
   };
-  // Every rebuild reads the same `body`; the builder copies and never mutates it, so no
+  // Every rebuild reads `retainedRequest.body`; the builder copies and never mutates it, so no
   // credential, header or stripped block from an earlier build reaches the next one, and a build
   // for another credential domain decides opaque state from the full source again.
   const rejectUnrepresentable = resolveProtocolSettings(config).unrepresentable === "reject";
   const buildActiveRequest = () => {
+    const requestBody = retainedRequest.body;
+    if (!requestBody) throw new MessagesIntegrityError();
     recordAttemptCredentialSource(attempt, route.providerName, activeProvider, "anthropic");
-    if (options.integrity) return options.integrity.build(activeProvider, route.modelId, body);
+    if (integrity) return integrity.build(activeProvider, route.modelId, requestBody);
     // Exact combo replay preserves TTL-less breakpoints; an explicit operator TTL still wins.
-    const wireConfig = options.sendBudget && config.cacheRetention === undefined ? { ...config, cacheRetention: "short" as const } : config;
-    const built = buildAnthropicMessagesPassthroughRequest(activeProvider, route.modelId, body, wireConfig, {
-      callerAnthropicBeta: options.callerAnthropicBeta,
+    const wireConfig = sendBudget && config.cacheRetention === undefined ? { ...config, cacheRetention: "short" as const } : config;
+    const built = buildAnthropicMessagesPassthroughRequest(activeProvider, route.modelId, requestBody, wireConfig, {
+      callerAnthropicBeta,
       providerAccountUuid: oauthBinding?.providerAccountUuid,
-      clientIdentity: options.clientIdentity,
-      sessionKey: oauthBinding?.sessionKey ?? options.sessionKey,
+      clientIdentity,
+      sessionKey: oauthBinding?.sessionKey ?? sessionKey,
       callerHeaders: req.headers, attribution: requestAttributionLogFields(logCtx),
     });
     if (built.strippedOpaqueState && rejectUnrepresentable) throw new NativeOpaqueStateRefusal();
@@ -670,13 +700,16 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   const rebuildFor = (provider: OcxProviderConfig) => {
     activeProvider = provider;
     stampApiKeyAccountLabel(logCtx, route.providerName, activeProvider);
-    releaseRetainedRequest();
-    activeRequest = buildActiveRequest();
-    retainRequest(activeRequest);
+    releaseRetainedRequestAccounting();
+    retainedRequest.request = undefined;
+    const rebuilt = buildActiveRequest();
+    retainedRequest.request = rebuilt;
+    retainRequest(rebuilt);
   };
   try {
-    activeRequest = buildActiveRequest();
-    retainRequest(activeRequest);
+    const initialRequest = buildActiveRequest();
+    retainedRequest.request = initialRequest;
+    retainRequest(initialRequest);
   } catch (error) {
     releaseRetainedRequest();
     cleanupAbort();
@@ -694,17 +727,16 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   }
 
   // One inbound request owns one transient send allowance, captured before any key rotation.
-  const requestTransientPolicy = options.integrity ? undefined : transientRetryPolicyFor(activeProvider);
+  const requestTransientPolicy = isStrictIntegrity ? undefined : transientRetryPolicyFor(activeProvider);
   let transientSendsUsed = 0;
   const sharedSendCap = requestTransientPolicy?.attempts ?? TRANSIENT_RETRY_MAX_ATTEMPTS;
   let initialSendStarted = false;
   const remainingTransientSends = (): number => Math.min(
     requestTransientPolicy ? Math.max(0, requestTransientPolicy.attempts - transientSendsUsed) : Number.POSITIVE_INFINITY,
-    options.sendBudget ? Math.min(sharedSendCap, options.sendBudget.remainingBaseSends(sharedSendCap)
-      + (!initialSendStarted && options.comboDispatchPermit ? 1 : 0)) : Number.POSITIVE_INFINITY,
+    sendBudget ? Math.min(sharedSendCap, sendBudget.remainingBaseSends(sharedSendCap)
+      + (!initialSendStarted && comboDispatchPermit ? 1 : 0)) : Number.POSITIVE_INFINITY,
   );
   const transientSendAvailable = (): boolean => remainingTransientSends() > 0;
-  const selector: NativeMessagesSelector = options.selector ?? {};
   const nativeOAuthRouteIsCurrent = (binding: NativeOAuthBinding): boolean => {
     const provider = config.providers[binding.instance];
     if (configuredAnthropicInstance(config, binding.instance) !== binding.instance || !provider) return false;
@@ -712,7 +744,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     let routed: OcxProviderConfig;
     try { routed = routedProviderConfig(binding.instance, provider); } catch { return false; }
     return resolveAnthropicMessagesUrl(routed) === routeTarget
-      && nativeMessagesDeclineReason({ ...route, provider: routed }, body, config, selector) === undefined;
+      && nativeMessagesDeclineReason({ ...route, provider: routed }, retainedRequest.body ?? {}, config, selector) === undefined;
   };
 
   // Keep the actual failed wire identity if a later recovery is refused before sending.
@@ -727,26 +759,26 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   /** Send the native Messages request under the transient retry policy, re-validating the selected OAuth account or API key at the dispatch boundary. */
   const send = async (recovery?: "rate-limit-429" | "oauth-401" | "oauth-account-403" | "key-429" | "key-401" | "transient-5xx"): Promise<Response> => {
     const remaining = remainingTransientSends();
-    if (options.sendBudget && remaining <= 0) throw new SendBudgetExhaustedError();
+    if (sendBudget && remaining <= 0) throw new SendBudgetExhaustedError();
     if (requestTransientPolicy && remaining <= 0) {
       throw markProxyError(new Error("native Messages transient send budget exhausted before recovery dispatch"));
     }
     const fetchWithPolicy = requestTransientPolicy ? fetchWithTransientRetry : fetchWithResetRetry;
-    const request = activeRequest;
+    const request = retainedRequest.request!;
     return await fetchWithPolicy(
       (transportRecovery?: UpstreamSendRecovery) => fetchWithHeaderTimeout(
         request.url,
         applyUpstreamRecoveryInit({ method: "POST", headers: request.headers, body: request.body }, transportRecovery),
         upstream.signal,
         0, // Final physical send owns the header clock after queued credential/destination refresh.
-        requestedStream && !options.integrity,
+        requestedStream && !isStrictIntegrity,
         providerFetch(activeProvider, undefined, {
           providerName: route.providerName,
           modelId: route.modelId,
-          onPhysicalDispatch: options.sendBudget && options.comboDispatchPermit ? () => {
+          onPhysicalDispatch: sendBudget && comboDispatchPermit ? () => {
             if (!physicalBudget.spendEnforced) {
               // As native Chat: an observe-only start was already claimed before the send.
-              reportDispatchSends(options.sendBudget!, 1, options.comboDispatchPermit, true);
+              reportDispatchSends(sendBudget, 1, comboDispatchPermit, true);
               initialSendStarted = true;
             }
           } : undefined,
@@ -758,7 +790,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
               for (let attempt = 0; !nativeOAuthBindingIsCurrent(oauthBinding); attempt++) {
                 if (attempt >= 3 || (oauthBinding.sameAccountRetry && oauthBinding.manualSelectionGeneration === anthropicRoutingFor(oauthBinding.instance).captureAnthropicManualSelectionGeneration())) throw new NativeOAuthSelectionChangedError();
                 try {
-                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey: options.sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, readOnlyAffinity });
+                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, readOnlyAffinity });
                 } catch (error) {
                   if (error instanceof OAuthAccountPausedError || error instanceof OAuthLoginRequiredError
                     || error instanceof AnthropicAccountCooldownError || error instanceof NativeOAuthModelRouteError) throw error;
@@ -778,7 +810,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
                   const fresh = resolveCurrentProviderApiKeyTransport(config, route.providerName, { ...activeProvider, _apiKeyAttempt: undefined });
                   if (fresh) current = selectProactiveApiKeyTransport(config, route.providerName, fresh) ?? fresh;
                 }
-                if (!current || nativeMessagesDeclineReason({ ...route, provider: current }, body, config, selector) !== undefined) {
+                if (!current || !retainedRequest.body || nativeMessagesDeclineReason({ ...route, provider: current }, retainedRequest.body, config, selector) !== undefined) {
                   if (!current && isProviderApiKeyPaused(config.providers[route.providerName])) throw new ProviderApiKeyPausedError();
                   throw markProxyError(new Error("Provider key selection is no longer available for native Messages"));
                 }
@@ -791,68 +823,68 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
               }
             }
             // The retry closure may hold a pre-reselection request: send the current one whole.
-            const wire = activeRequest;
+            const wire = retainedRequest.request!;
             const headers = new Headers(wire.headers);
             const encoding = new Headers(init.headers).get("accept-encoding");
-            if (!options.integrity && !headers.has("accept-encoding") && encoding) headers.set("accept-encoding", encoding);
+            if (!isStrictIntegrity && !headers.has("accept-encoding") && encoding) headers.set("accept-encoding", encoding);
             const sendingBinding = oauthBinding;
             const snapshot = sendingBinding?.snapshot;
             const providerAccountUuid = sendingBinding?.providerAccountUuid;
             const writerGeneration = snapshot ? captureConfigGeneration() : 0;
             const ownsBearer = snapshot && snapshot.provider === nativeInstance
               && headers.get("authorization") === `Bearer ${snapshot.accessToken}` && !headers.has("x-api-key");
-            if (oauthBinding && (!ownsBearer || wire.url !== (options.integrity?.urlFor(oauthBinding.routeTarget) ?? oauthBinding.routeTarget)
+            if (oauthBinding && (!ownsBearer || wire.url !== (integrity?.urlFor(oauthBinding.routeTarget) ?? oauthBinding.routeTarget)
               || !nativeOAuthRouteIsCurrent(oauthBinding) || !nativeOAuthBindingIsCurrent(oauthBinding))) {
               throw new NativeOAuthSelectionChangedError();
             }
             const releaseFamily = snapshot && oauthBinding ? anthropicModelQuotaFor(oauthBinding.instance).claimAnthropicFamilyRevalidation(snapshot.accountId, route.modelId) : () => {};
             if (!releaseFamily) throw new AnthropicAccountCooldownError(1);
             const observeAutoPause = captureAccountAutoPauseAttempt(route.providerName, activeProvider, { config, oauth: sendingBinding?.snapshot,
-              decodeBody: options.integrity ? decodeRequestBody : undefined }, headers);
+              decodeBody: isStrictIntegrity ? decodeRequestBody : undefined }, headers);
             const selection = activeProvider._apiKeyAttempt;
             let dispatched: Response;
             const spendReport = createPhysicalSendReporter(physicalBudget, () => ({
               poolId: logCtx.spendPoolId ?? route.providerName, identityId: logCtx.accountLogLabel,
-            }), options.comboDispatchPermit);
+            }), comboDispatchPermit);
             let sendOwner: AnthropicPhysicalSendOwnership | null = null;
             let sent = false;
             const commitSend = () => {
               if (init.signal?.aborted) throw init.signal.reason;
-              sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot, readOnlyAffinity ? null : options.sessionKey) : null;
+              sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot, readOnlyAffinity ? null : sessionKey) : null;
               if (snapshot && !sendOwner) throw new NativeOAuthSelectionChangedError();
               // Capture before either accounting path so this request retains its start policy.
               if (spendReport.beforeSend && !spendReport.beforeSend()) {
                 if ((logCtx.spendTracker as { refusals?: number } | undefined)?.refusals) throw new NativeMessagesSpendRefusal();
                 throw new SendBudgetExhaustedError();
               }
-              if (options.sendBudget) {
+              if (sendBudget) {
                 // A combo child shares the request's send budget; a tracker of its own would book twice.
                 if (physicalBudget.spendEnforced) initialSendStarted = true;
-                else if (initialSendStarted && options.sendBudget.remainingBaseSends(sharedSendCap) <= 0) throw new SendBudgetExhaustedError();
+                else if (initialSendStarted && sendBudget.remainingBaseSends(sharedSendCap) <= 0) throw new SendBudgetExhaustedError();
               } else if (spendTracker) {
                 if (!physicalBudget.spendEnforced && !spendTracker.charge({ workflowAlreadyCounted: true })) throw new NativeMessagesSpendRefusal();
               }
               noteProviderAttemptSend(logCtx, route.providerName, activeProvider, logCtx.usageLogInputTokens, transportRecovery ?? recovery);
-              observeNativePromptCacheSend(logCtx, { wire, provider: activeProvider, account: snapshot, providerAccountUuid, strict: !!options.integrity,
-                bodyBytes: retainedRequestBytes, countTokens: options.integrity?.countTokens, sessionKey: options.sessionKey, comboChild: options.sendBudget !== undefined });
+              observeNativePromptCacheSend(logCtx, { wire, provider: activeProvider, account: snapshot, providerAccountUuid, strict: isStrictIntegrity,
+                bodyBytes: retainedRequestBytes, countTokens: isCountTokens, sessionKey, comboChild: sendBudget !== undefined });
               physicalSendsUsed++;
               sent = true;
             };
             try {
-              if (!options.integrity) commitSend();
+              if (!isStrictIntegrity) commitSend();
               const physicalFetch = ((input, physicalInit) => sendWithConnectionPolicy(
                 distributedKeyPhysicalFetch(
                   anthropicBillingPhysicalFetch((activeProvider as OcxProviderTransport).fetch ?? execute, route.providerName, activeProvider),
                   route.providerName, activeProvider, wire.url, activeProvider.apiKeyTransport === "bearer" ? "authorization" : "x-api-key"),
-                String(input), physicalInit, { providerName: route.providerName, provider: activeProvider }, !!options.integrity,
+                String(input), physicalInit, { providerName: route.providerName, provider: activeProvider }, isStrictIntegrity,
               )) as typeof fetch;
               localUpstream = isLocalUpstream(wire.url);
               dispatched = await fetchWithHeaderTimeout(
                 wire.url,
                 applyUpstreamRecoveryInit({ ...init, method: "POST", headers, body: wire.body,
                   ...physicalSendObserverInit(observeAutoPause, wire.url),
-                  ...(options.integrity ? physicalSendCommitInit(commitSend) : {}),
-                  ...options.integrity?.sendInit(activeProvider, route.modelId, body, () => {
+                  ...(isStrictIntegrity ? physicalSendCommitInit(commitSend) : {}),
+                  ...integrity?.sendInit(activeProvider, route.modelId, retainedRequest.body ?? {}, () => {
                     if (sendingBinding) {
                       if (!nativeOAuthRouteIsCurrent(sendingBinding) || !nativeOAuthBindingIsCurrent(sendingBinding)) {
                         throw new NativeOAuthSelectionChangedError();
@@ -863,7 +895,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
                   }) }, transportRecovery),
                 init.signal ?? upstream.signal,
                 resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream }),
-                requestedStream && !options.integrity, physicalFetch,
+                requestedStream && !isStrictIntegrity, physicalFetch,
               );
             } finally {
               try { if (sent && physicalBudget.spendEnforced) spendReport(1); }
@@ -892,7 +924,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
               && !isNonReplayableResponse(dispatched)
               ? () => { recordDistributedResponseFailure(dispatched, config, route.providerName, req.signal); }
               : undefined;
-            if (!options.integrity && !dispatched.ok) await recordKeyAttemptFailure(logCtx, dispatched, init.signal ?? upstream.signal);
+            if (!isStrictIntegrity && !dispatched.ok) await recordKeyAttemptFailure(logCtx, dispatched, init.signal ?? upstream.signal);
             return observeAutoPause ? observeAutoPause(dispatched) : dispatched;
           },
         }),
@@ -900,7 +932,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       {
         abortSignal: upstream.signal,
         label: safeHostLabel(request.url),
-        ...(options.integrity ? { attempts: 1 } : {}),
+        ...(isStrictIntegrity ? { attempts: 1 } : {}),
         ...(requestTransientPolicy
           ? {
             attempts: remaining,
@@ -918,7 +950,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   let response: Response;
   try {
     response = await send();
-    if (options.integrity && oauthBinding) {
+    if (isStrictIntegrity && oauthBinding) {
       // Settle the actual send for future turns only: no refresh, selection or resend.
       try {
         const binding = oauthBinding;
@@ -929,7 +961,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
           config, accountId: binding.snapshot.accountId, model: route.modelId,
           sessionKey: readOnlyAffinity ? null : binding.sessionKey, decision: binding.routeDecision,
           signal: upstream.signal, canRetry: false, decodeBody: decodeRequestBody,
-          strikeRequestKey: options.anthropicStrikeKey,
+          strikeRequestKey: anthropicStrikeKey,
           currentDecision: () => {
             if (!nativeOAuthRouteIsCurrent(binding)) throw new NativeOAuthSelectionChangedError();
             const resolved = resolveAnthropicModelRouteForInstance(binding.instance, config, route.modelId);
@@ -939,7 +971,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         });
       } catch { /* Passive settlement must preserve the first upstream response. */ }
     }
-    if (!options.integrity) {
+    if (!isStrictIntegrity) {
     let retryPolicy: ReturnType<typeof rateLimitRetryPolicyFor> | undefined;
     let retries = 0;
     let billingRecoveryActive = false;
@@ -1052,20 +1084,20 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
             if (resolved.error) throw new NativeOAuthModelRouteError(`Invalid Anthropic model routes: ${resolved.error}`);
             return resolved.decision;
           },
-          signal: upstream.signal, requestKey: oauthRetryKey, strikeRequestKey: options.anthropicStrikeKey,
+          signal: upstream.signal, requestKey: oauthRetryKey, strikeRequestKey: anthropicStrikeKey,
           canRetry: transientSendAvailable() && oauthFailovers < ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
         });
       }
       if (!nextAccountId || sendingBinding.affinityResetGeneration !== anthropicRoutingFor(sendingBinding.instance).affinityResetGeneration()) break;
       const recovery = response.status === 401 ? "oauth-401" : response.status === 403 ? "oauth-account-403" : response.status === 529 ? "transient-5xx" : "rate-limit-429";
-      const refusedHeaders = activeRequest.headers;
+      const refusedHeaders = retainedRequest.request!.headers;
       const refusedProvider = activeProvider;
       const refusedLogProvider = logCtx.provider;
       const sendsBeforeRetry = physicalSendsUsed;
       discard(response); // Release the old transport before awaiting a replacement credential.
       try {
         oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget,
-          sessionKey: options.sessionKey, model: route.modelId, candidateAccountId: nextAccountId,
+          sessionKey, model: route.modelId, candidateAccountId: nextAccountId,
           previousAccountId: sendingBinding.snapshot.accountId, expectedRecoverySelection: sendingBinding.selection,
           expectedRecoveryRouteDecision: sendingBinding.routeDecision, expectedAffinityResetGeneration: sendingBinding.affinityResetGeneration,
           readOnlyAffinity,
@@ -1137,19 +1169,21 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     if (sendError instanceof Error && isProxyError(sendError)) return fail(502, sendError.message, "api_error");
     return failEvidence(502, error instanceof Error ? error.message : String(error), "api_error", "transport_failed");
   }
+  const commitHeaders = retainedRequest.request!.headers;
+  const oauthToolNames = retainedRequest.request!.oauthToolNames;
+  const quotaKind = isStrictIntegrity && response.status === 429 && oauthBinding && !isCountTokens
+    && logCtx.client === "claude_code" && !req.signal.aborted && !upstream.signal.aborted
+    ? classifyAnthropic429(response.headers) : undefined;
+  const freshRoute = (quotaKind === "shared-quota" || quotaKind === "family-quota") && oauthBinding && nativeOAuthRouteIsCurrent(oauthBinding)
+    ? resolveAnthropicModelRouteForInstance(oauthBinding.instance, config, route.modelId) : undefined;
   releaseRetainedRequest();
 
-  dispatchMask ??= responseCredentialMask(response, activeRequest.headers);
-  if (options.integrity) {
+  dispatchMask ??= responseCredentialMask(response, commitHeaders);
+  if (isStrictIntegrity) {
     settleDistributedFailure();
     // A quota refusal whose retry is sure to leave the refused account is answered with a retryable hold.
     // Every condition fails closed to forwarding the upstream refusal: a verified Claude Code client, a
     // live caller, the route still current and re-resolved, and the routing owner's proof of an alternate.
-    const quotaKind = response.status === 429 && oauthBinding && !options.integrity.countTokens
-      && logCtx.client === "claude_code" && !req.signal.aborted && !upstream.signal.aborted
-      ? classifyAnthropic429(response.headers) : undefined;
-    const freshRoute = (quotaKind === "shared-quota" || quotaKind === "family-quota") && oauthBinding && nativeOAuthRouteIsCurrent(oauthBinding)
-      ? resolveAnthropicModelRouteForInstance(oauthBinding.instance, config, route.modelId) : undefined;
     if (freshRoute && !freshRoute.error && oauthBinding
       && anthropicRoutingFor(nativeInstance!).anthropicRetryHasAlternate(Date.now(), freshRoute.decision, route.modelId, oauthBinding.snapshot.accountId, QUOTA_RETRY_HINT_DELAY_MS)) {
       discard(response);
@@ -1163,7 +1197,6 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     response = await publicStrictMessagesResponse(response, dispatchMask, upstream.signal);
     const headers = response.headers;
     const sse = isEventStream(headers);
-    const isCountTokens = options.integrity.countTokens === true;
     const guard = resolvePassthroughBodyGuard(config, upstream.signal);
     transferTurnToStream();
     if (!sse && response.ok && !isCountTokens) onFirstOutput?.();
@@ -1220,13 +1253,13 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       ...(activeProvider.anthropicEofTolerance === true ? { eofTolerant: true } : {}),
     };
     const replay = { committed: false, pending: false };
-    const raw = options.sendBudget ? observeNativeMessagesReplayBoundary(response.body, logCtx, replay) : response.body;
+    const raw = sendBudget ? observeNativeMessagesReplayBoundary(response.body, logCtx, replay) : response.body;
     const observed = observeNativePromptCacheResponse(logIds && onFirstOutput ? observeFirstChunk(raw, onFirstOutput) : raw, logCtx);
-    const renamed = activeRequest.oauthToolNames
-      ? restoreOAuthToolNamesInSse(observed, activeRequest.oauthToolNames, translatorBudget)
+    const renamed = oauthToolNames
+      ? restoreOAuthToolNamesInSse(observed, oauthToolNames, translatorBudget)
       : observed;
     const frames = new MessagesSseFrameContext();
-    const echoed = echoRequestedModel(renamed, options.echoModel ?? requestedModel, frames);
+    const echoed = echoRequestedModel(renamed, echoModel ?? requestedModel, frames);
     let toolRefusal: string | undefined;
     const source = declaredInlineTools !== undefined
       ? guardNativeMessagesEmptyToolCatalog(echoed, translatorBudget, message => {
@@ -1258,7 +1291,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         status: 200,
         headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", Connection: "keep-alive" },
       }), response.headers);
-      if (options.sendBudget) {
+      if (sendBudget) {
         try {
           const preflight = await preflightNativeMessagesResponse(attachCredentialMask(delivered, dispatchMask), logCtx, translatorBudget, replay);
           if (preflight.kind === "failed") { bindUsage(logCtx.usage); return preflight.response; }
@@ -1281,7 +1314,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     }, bodyGuard);
     const collectorVerdictSink: MessagesFailureVerdictSink = {};
     try {
-      if (options.sendBudget) {
+      if (sendBudget) {
         const preflight = await preflightNativeMessagesResponse(attachCredentialMask(new Response(tapped, { headers: response.headers }), dispatchMask), logCtx, translatorBudget, replay);
         if (preflight.kind === "failed") {
           cleanupAbort(); upstream.abort(); bindUsage(logCtx.usage);
@@ -1291,7 +1324,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         committed = true;
         tapped = watchFirstOutput(preflight.response.body!);
       }
-      const message = await collectAnthropicMessage(tapped, options.echoModel ?? requestedModel, translatorBudget, collectorVerdictSink);
+      const message = await collectAnthropicMessage(tapped, echoModel ?? requestedModel, translatorBudget, collectorVerdictSink);
       cleanupAbort();
       bindUsage(logCtx.usage);
       if (tapState.closeReason === "client_cancel" || req.signal.aborted) {
@@ -1385,8 +1418,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     return fail(502, "upstream response was not a Messages result", "api_error");
   }
   confirmNativePromptCachePrefill(logCtx, parsedMessage);
-  const message = activeRequest.oauthToolNames
-    ? restoreOAuthToolNamesInMessage(parsedMessage, activeRequest.oauthToolNames)
+  const message = oauthToolNames
+    ? restoreOAuthToolNamesInMessage(parsedMessage, oauthToolNames)
     : parsedMessage;
   const undeclaredTool = declaredInlineTools !== undefined ? nativeMessagesClientToolName(message, declaredInlineTools) : undefined;
   if (undeclaredTool !== undefined) {
@@ -1404,7 +1437,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     throw error;
   }
   // The client's selector, not the wire id, as the translated lane answers.
-  message.model = options.echoModel ?? requestedModel;
+  message.model = echoModel ?? requestedModel;
   const serialized = JSON.stringify(message);
   finishLog(200);
   if (requestedStream) {

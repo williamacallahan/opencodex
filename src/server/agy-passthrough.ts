@@ -238,44 +238,46 @@ function skipWs(bytes: Uint8Array, pos: number): number {
   return pos;
 }
 
-function scanStr(bytes: Uint8Array, start: number): { end: number; escaped: boolean } | null {
-  if (bytes[start] !== 0x22) return null;
-  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+/** Advance from an opening quote to its matching unescaped closing quote, or -1 if unterminated. */
+function skipStr(buf: Buffer, start: number): number {
+  if (buf[start] !== 0x22) return -1;
   let pos = start + 1;
   while (pos < buf.length) {
     const quote = buf.indexOf(0x22, pos);
-    if (quote < 0) return null;
+    if (quote < 0) return -1;
     let backslashes = 0;
     for (let i = quote - 1; i >= pos && buf[i] === 0x5C; i -= 1) backslashes += 1;
-    if ((backslashes & 1) === 0) {
-      let escaped = pos > start + 1;
-      if (!escaped) {
-        const firstSlash = buf.indexOf(0x5C, start + 1);
-        escaped = firstSlash !== -1 && firstSlash < quote;
-      }
-      return { end: quote, escaped };
-    }
+    if ((backslashes & 1) === 0) return quote;
     pos = quote + 1;
   }
-  return null;
+  return -1;
+}
+
+function scanStr(bytes: Uint8Array, start: number): { end: number; escaped: boolean } | null {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const end = skipStr(buf, start);
+  if (end < 0) return null;
+  const firstSlash = buf.indexOf(0x5C, start + 1);
+  return { end, escaped: firstSlash !== -1 && firstSlash < end };
 }
 
 function skipVal(bytes: Uint8Array, start: number): number {
-  const b = bytes[start];
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const b = buf[start];
   if (b === undefined) return -1;
   if (b === 0x22) {
-    const str = scanStr(bytes, start);
-    return str ? str.end + 1 : -1;
+    const end = skipStr(buf, start);
+    return end >= 0 ? end + 1 : -1;
   }
   if (b === 0x7B || b === 0x5B) {
     let depth = 1;
     let pos = start + 1;
-    while (pos < bytes.length && depth > 0) {
-      const ch = bytes[pos]!;
+    while (pos < buf.length && depth > 0) {
+      const ch = buf[pos]!;
       if (ch === 0x22) {
-        const str = scanStr(bytes, pos);
-        if (!str) return -1;
-        pos = str.end + 1;
+        const end = skipStr(buf, pos);
+        if (end < 0) return -1;
+        pos = end + 1;
         continue;
       }
       if (ch === 0x7B || ch === 0x5B) depth += 1;
@@ -285,8 +287,8 @@ function skipVal(bytes: Uint8Array, start: number): number {
     return depth === 0 ? pos : -1;
   }
   let pos = start;
-  while (pos < bytes.length) {
-    const ch = bytes[pos]!;
+  while (pos < buf.length) {
+    const ch = buf[pos]!;
     if (ch === 0x20 || ch === 0x09 || ch === 0x0A || ch === 0x0D || ch === 0x2C || ch === 0x7D || ch === 0x5D) break;
     // A quote, bracket or colon inside a bare value is malformed JSON; a member walk must not take it for a value end.
     if (ch === 0x22 || ch === 0x7B || ch === 0x5B || ch === 0x3A) return -1;
@@ -447,10 +449,14 @@ const REQUEST_TYPE_KEY = wantKeys("requestType");
  * session fields is never walked for it. Nothing else is copied out of the body.
  */
 export function scanAgyBody(
-  plain: Uint8Array,
+  plainInput: Uint8Array,
   method: string,
   options?: { extractModel?: boolean },
 ): { project?: string; session?: string; agent?: string; monitoring?: true; model?: string; duplicateModel?: true } {
+  // Normalize once at entry so inner string/value scans avoid wrapping `Uint8Array` views per token.
+  const plain = Buffer.isBuffer(plainInput)
+    ? plainInput
+    : Buffer.from(plainInput.buffer, plainInput.byteOffset, plainInput.byteLength);
   const acl = method === "/v1internal:writeTrajectoryAcls";
   const wantModel = options?.extractModel === true && !acl;
   let model: string | undefined;
