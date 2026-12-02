@@ -1086,8 +1086,8 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
             expect(observedRow.status).toBe(101);
             expect(factoryCalls).toBe(1);
             const metrics = await scrapeServer(server);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="completed"}')).toBe(1);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="failed"}')).toBe(0);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="completed"}')).toBe(1);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="failed"}')).toBe(0);
           } finally {
             socket?.close();
           }
@@ -1123,10 +1123,10 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(observedRow.closeReason).toBe("client_cancel");
       expect(rows.map(entry => entry.status)).toEqual([499]);
       const metrics = await scrapeServer(server);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="aborted"}')).toBe(1);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="failed"}')).toBe(0);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="incomplete"}')).toBe(0);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="completed"}')).toBe(0);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="aborted"}')).toBe(1);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="failed"}')).toBe(0);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="incomplete"}')).toBe(0);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="completed"}')).toBe(0);
     } finally {
       disposeRows();
       finalized.dispose();
@@ -1163,10 +1163,10 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
             expect(rows.map(entry => entry.status)).toEqual([499]);
             await awaitBounded(clientOutcome, "cancelled acquisition client did not settle");
             const metrics = await scrapeServer(server);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="aborted"}')).toBe(1);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="failed"}')).toBe(0);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="incomplete"}')).toBe(0);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="completed"}')).toBe(0);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="aborted"}')).toBe(1);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="failed"}')).toBe(0);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="incomplete"}')).toBe(0);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="completed"}')).toBe(0);
           } finally {
             clientAbort.abort();
           }
@@ -1222,10 +1222,10 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
             expect(observedRow.status).toBe(504);
             expect(rows.map(entry => entry.status)).toEqual([504]);
             const metrics = await scrapeServer(server);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="failed"}')).toBe(1);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="aborted"}')).toBe(0);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="incomplete"}')).toBe(0);
-            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="completed"}')).toBe(0);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="failed"}')).toBe(1);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="aborted"}')).toBe(0);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="incomplete"}')).toBe(0);
+            expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="completed"}')).toBe(0);
           } finally {
             disposeRows();
             finalized.dispose();
@@ -1265,12 +1265,15 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(observedRow).not.toBe(OBSERVATION_TIMEOUT);
       if (observedRow === OBSERVATION_TIMEOUT) throw new Error("capacity refusal was not finalized");
       expect(observedRow.status).toBe(503);
+      expect(observedRow.errorCode).toBe("server_busy");
       expect(rows.map(entry => entry.status)).toEqual([503]);
       const metrics = await scrapeServer(server);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="failed"}')).toBe(1);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="aborted"}')).toBe(0);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="incomplete"}')).toBe(0);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="completed"}')).toBe(0);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="failed"}')).toBe(1);
+      expect(sampleValue(metrics, 'opencodex_request_failures_total{protocol="live",cause="local-refusal"}')).toBe(1);
+      expect(sampleValue(metrics, 'opencodex_request_failures_total{protocol="live",cause="upstream-declined"}')).toBe(0);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="aborted"}')).toBe(0);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="incomplete"}')).toBe(0);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="completed"}')).toBe(0);
     } finally {
       for (const lease of leases.reverse()) lease.release();
       disposeRows();
@@ -1305,10 +1308,10 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
           expect(observedErrors).toEqual([fixtureError]);
           expect(unexpectedErrors).toEqual([]);
           const metrics = await scrapeServer(server);
-          expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="failed"}')).toBe(1);
-          expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="aborted"}')).toBe(0);
-          expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="incomplete"}')).toBe(0);
-          expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="completed"}')).toBe(0);
+          expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="failed"}')).toBe(1);
+          expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="aborted"}')).toBe(0);
+          expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="incomplete"}')).toBe(0);
+          expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="completed"}')).toBe(0);
         } finally {
           disposeRows();
           finalized.dispose();
@@ -1353,10 +1356,10 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
         expect(rows.map(entry => entry.status)).toEqual([expectedStatus]);
         expect(factoryCalls).toBe(1);
         const metrics = await scrapeServer(server);
-        expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="failed"}')).toBe(1);
-        expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="completed"}')).toBe(0);
-        expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="aborted"}')).toBe(0);
-        expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="unknown",result="incomplete"}')).toBe(0);
+        expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="failed"}')).toBe(1);
+        expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="completed"}')).toBe(0);
+        expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="aborted"}')).toBe(0);
+        expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="live",result="incomplete"}')).toBe(0);
       } finally {
         disposeRows();
         finalized.dispose();

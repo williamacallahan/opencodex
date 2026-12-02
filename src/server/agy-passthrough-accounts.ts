@@ -19,7 +19,9 @@
  */
 import { createHash, randomInt } from "node:crypto";
 import { unlinkSync } from "node:fs";
+import { oauthAccountLogLabel } from "../codex/account-label";
 import { getConfigDir } from "../config/paths";
+import { recordPoolSeatRelease } from "../lib/pool-seat-release";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
 import { credentialGeneration, getAccountSet, listAccounts, mergeAccountCredential } from "../oauth/store";
 import { eligibleFailoverAccounts, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
@@ -301,6 +303,15 @@ export function chooseAgy503RetryAccount(
   return leastUsed(candidates, now, rosterById);
 }
 
+/** Pick an alternate healthy eligible owner when pre-send token refresh fails on the chosen seat. */
+export function chooseAlternateAgyOwnerOnRefreshFailure(
+  failedAccountId: string,
+  project: string | undefined,
+  now = Date.now(),
+): string | undefined {
+  return chooseAgy503RetryAccount(failedAccountId, project, now);
+}
+
 /** The project a roster row owns: what Google told its current sign-in, else its stored project. */
 function projectOf(row: ReturnType<typeof listAccounts>[number]): string | undefined {
   const learned = learnedProjects.get(row.id);
@@ -387,6 +398,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     // Cache-expired bound sessions (30m–24h) rebalance only by the 10pp rule and never spend manual active-account picks.
     if (pinned && eligibleOwnerSet.has(pinned.accountId)) {
       const accountId = rebalancedAccount(pinned.accountId, eligibleOwners.filter(id => id !== pinned.accountId), now, rosterById);
+      if (accountId !== pinned.accountId) recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
       sessionAffinity.set(digest!, accountId, accountSet, now);
       return { kind: "account", accountId };
     }
@@ -416,6 +428,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && eligibleSet.has(pinned.accountId)) {
       const sameProject = sameProjectEligible(pinned.accountId, rosterById, eligible);
       const accountId = rebalancedAccount(pinned.accountId, sameProject, now, rosterById);
+      if (accountId !== pinned.accountId) recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
       sessionAffinity.set(digest, accountId, accountSet, now);
       return { kind: "account", accountId };
     }
@@ -452,6 +465,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     const accountId = request.mayRotate && !previous.steered
       ? rebalancedAccount(previous.accountId, sameProject, now, rosterById)
       : previous.accountId;
+    if (accountId !== previous.accountId) recordPoolSeatRelease(oauthAccountLogLabel(previous.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
     rememberCaller(request.callerKey, accountId, now, Boolean(previous.steered && accountId === previous.accountId));
     return { kind: "account", accountId };
   }

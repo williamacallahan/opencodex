@@ -34,11 +34,12 @@ import type { RequestMetricsRecorder } from "./request-metrics";
 import { attributePhysicalAttempt } from "./request-log-failure-attribution";
 import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import {
-  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
+  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
   type AgyAccountChoice,
 } from "./agy-passthrough-accounts";
 import {
   createSettledPassthroughBody,
+  DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
   logPassthroughUpstreamFailure,
   sendExactly,
   type ExactResponse,
@@ -235,17 +236,22 @@ function skipWs(bytes: Uint8Array, pos: number): number {
 
 function scanStr(bytes: Uint8Array, start: number): { end: number; escaped: boolean } | null {
   if (bytes[start] !== 0x22) return null;
-  let escaped = false;
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let pos = start + 1;
-  while (pos < bytes.length) {
-    const b = bytes[pos]!;
-    if (b === 0x5C) {
-      escaped = true;
-      pos += 2;
-      continue;
+  while (pos < buf.length) {
+    const quote = buf.indexOf(0x22, pos);
+    if (quote < 0) return null;
+    let backslashes = 0;
+    for (let i = quote - 1; i >= pos && buf[i] === 0x5C; i -= 1) backslashes += 1;
+    if ((backslashes & 1) === 0) {
+      let escaped = pos > start + 1;
+      if (!escaped) {
+        const firstSlash = buf.indexOf(0x5C, start + 1);
+        escaped = firstSlash !== -1 && firstSlash < quote;
+      }
+      return { end: quote, escaped };
     }
-    if (b === 0x22) return { end: pos, escaped };
-    pos += 1;
+    pos = quote + 1;
   }
   return null;
 }
@@ -418,6 +424,7 @@ const DECIMAL_SESSION = /^-?([0-9]{1,32})$/;
 const matching = (pattern: RegExp, raw: string | undefined): string | undefined => raw !== undefined && pattern.test(raw) ? raw : undefined;
 
 const TOP_KEYS = wantKeys("project", "request", "requestType");
+const TOP_MODEL_KEYS = wantKeys("project", "request", "requestType", "model");
 const TOP_ACL_KEYS = wantKeys("project", "request", "requestType", "trajectoryId");
 const REQUEST_KEYS = wantKeys("labels", "sessionId");
 const LABEL_KEYS = wantKeys("trajectory_id", "cascade_id", "root_cascade_id");
@@ -435,8 +442,15 @@ const REQUEST_TYPE_KEY = wantKeys("requestType");
  * the walk reads at most `REQUEST_TYPE_SEARCH_BYTES` further for `requestType`, so a large `contents` after the
  * session fields is never walked for it. Nothing else is copied out of the body.
  */
-export function scanAgyBody(plain: Uint8Array, method: string): { project?: string; session?: string; agent?: string; monitoring?: true } {
+export function scanAgyBody(
+  plain: Uint8Array,
+  method: string,
+  options?: { extractModel?: boolean },
+): { project?: string; session?: string; agent?: string; monitoring?: true; model?: string; duplicateModel?: true } {
   const acl = method === "/v1internal:writeTrajectoryAcls";
+  const wantModel = options?.extractModel === true && !acl;
+  let model: string | undefined;
+  let modelMatches = 0;
   let project: string | undefined;
   let projectSeen = false;
   let requestSeen = false;
@@ -504,7 +518,7 @@ export function scanAgyBody(plain: Uint8Array, method: string): { project?: stri
     if (end < 0) return -1;
     if (labelsSeen && (sessionIdSeen || matching(CANONICAL_UUID, labelValues[0]))) {
       requestDone = true;
-      if (satisfied() || pauseForRequestType(end, true)) {
+      if (!wantModel && (satisfied() || pauseForRequestType(end, true))) {
         halted = true;
         return -1;
       }
@@ -539,6 +553,12 @@ export function scanAgyBody(plain: Uint8Array, method: string): { project?: stri
       }
     } else if (index === 2 && !requestTypeSeen) {
       end = readRequestType(plain, valueStart);
+    } else if (index === 3 && wantModel) {
+      modelMatches += 1;
+      const captured = captureString(plain, valueStart);
+      if (captured.end < 0) return -1;
+      if (modelMatches === 1) model = captured.value;
+      end = captured.end;
     } else if (index === 3 && !aclSeen) {
       aclSeen = true;
       const captured = captureString(plain, valueStart);
@@ -547,9 +567,9 @@ export function scanAgyBody(plain: Uint8Array, method: string): { project?: stri
     } else {
       end = skipVal(plain, valueStart);
     }
-    return end < 0 || satisfied() || pauseForRequestType(end, false) ? -1 : end;
+    return end < 0 || (!wantModel && (satisfied() || pauseForRequestType(end, false))) ? -1 : end;
   };
-  walkMembers(plain, skipWs(plain, 0), acl ? TOP_ACL_KEYS : TOP_KEYS, visitTop);
+  const topEnd = walkMembers(plain, skipWs(plain, 0), acl ? TOP_ACL_KEYS : wantModel ? TOP_MODEL_KEYS : TOP_KEYS, visitTop);
   if (resumeAt >= 0) {
     // The rest of the body is read only through this bounded view, which ends the search for `requestType`.
     const bounded = plain.subarray(0, Math.min(plain.length, resumeAt + REQUEST_TYPE_SEARCH_BYTES));
@@ -570,6 +590,11 @@ export function scanAgyBody(plain: Uint8Array, method: string): { project?: stri
     ...(session ? { session } : {}),
     ...(cascade && root && cascade.toLowerCase() !== root.toLowerCase() ? { agent: cascade } : {}),
     ...(!session && requestType === MONITORING_REQUEST_TYPE ? { monitoring: true as const } : {}),
+    ...(wantModel && modelMatches > 1
+      ? { duplicateModel: true as const }
+      : wantModel && topEnd >= 0 && model !== undefined
+        ? { model }
+        : {}),
   };
 }
 
@@ -598,20 +623,17 @@ async function agyBodyView(
   bytes: Uint8Array,
   contentEncoding: string | null,
   method: string,
-): Promise<(ReturnType<typeof scanAgyBody> & { model?: string; duplicateModel?: true }) | null> {
+): Promise<ReturnType<typeof scanAgyBody> | null> {
   const plain = await decodeBoundedPayload(bytes, contentEncoding);
   if (plain === null) return null;
   if (plain.byteLength === 0) return {};
-  const scanned = scanAgyBody(plain, method);
-  const modelCheck = GENERATE_METHOD.test(method) || method === "/v1internal:countTokens"
-    ? extractUniqueTopLevelJsonStringField(plain, "model")
-    : undefined;
-  if (modelCheck?.kind === "duplicate") return { ...scanned, duplicateModel: true };
-  const model = modelCheck?.value;
+  const wantModel = GENERATE_METHOD.test(method) || method === "/v1internal:countTokens";
+  const scanned = scanAgyBody(plain, method, wantModel ? { extractModel: true } : undefined);
+  if (scanned.duplicateModel) return { ...scanned };
   // The shape diagnostic walks the body again, so it runs only for a generate call that names no session and
   // is not a monitoring call, whose shape is known.
   if (GENERATE_METHOD.test(method) && scanned.session === undefined && !scanned.monitoring) logUnlabelledGenerateShape(plain, AGY_JSON_SCANNERS);
-  return model !== undefined ? { ...scanned, model } : scanned;
+  return scanned;
 }
 
 /** The fixed workload operation of a call that names no session, or undefined to keep the hub's own label. */
@@ -906,13 +928,27 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     let activeAccountId = choice.accountId;
     const quotaWriterGeneration = captureConfigGeneration();
     let quotaLogin = agyLogin(activeAccountId);
+    const refreshOwner = (accountId: string) =>
+      getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, { requireUsableAccount: true });
     let snapshot: Awaited<ReturnType<typeof getValidAccessSnapshotForAccount>>;
     try {
-      snapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, activeAccountId, { requireUsableAccount: true });
+      snapshot = await refreshOwner(activeAccountId);
     } catch {
       // A client that left during the refresh is a cancellation, not a pool failure.
       if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
-      return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
+      const alternateId = parts.recheckRun === undefined
+        ? chooseAlternateAgyOwnerOnRefreshFailure(activeAccountId, project)
+        : undefined;
+      if (!alternateId) return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
+      try {
+        snapshot = await refreshOwner(alternateId);
+        activeAccountId = alternateId;
+        quotaLogin = agyLogin(activeAccountId);
+        agyDecision = { detour: true };
+      } catch {
+        if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+        return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
+      }
     }
     if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
 
@@ -982,14 +1018,14 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
     }
     const targetUrl = new URL(origin + parts.method + url.search);
-    let pinnedAddress: { address: string; family: number } | undefined;
+    let resolvedAddresses: readonly { address: string; family: number }[] = [];
     try {
       const resolved = await resolvePublicAddresses(targetUrl.toString(), {
         context: "Antigravity upstream",
         allowPrivateNetwork: config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.allowPrivateNetwork === true,
         cacheTtlMs: 60_000,
       });
-      pinnedAddress = resolved.addresses[0];
+      resolvedAddresses = resolved.addresses;
     } catch {
       settle(502);
       return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
@@ -1005,13 +1041,16 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         adapter: "google",
       });
       inferenceAttempt.seal(logCtx.accountLogLabel);
+      const pinnedAddress = resolvedAddresses.length > 0
+        ? resolvedAddresses[attempt % resolvedAddresses.length]
+        : undefined;
       try {
         upstream = await sendExactly(
           targetUrl,
           headers,
           bytes,
           controller.signal,
-          undefined,
+          GENERATE_METHOD.test(parts.method) ? undefined : DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
           undefined,
           "POST",
           () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),

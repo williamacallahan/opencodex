@@ -368,7 +368,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
       ? await extractModelReadOnly(requestBytes, req.headers.get("content-encoding"))
       : undefined;
     if (modelCheck?.kind === "duplicate") {
-      return refuse(400, "request body must not contain duplicate top-level model fields");
+      return refuseLocal(400, "request body must not contain duplicate top-level model fields");
     }
     const extractedModel = modelCheck?.model;
     if (route.isInference) {
@@ -376,7 +376,15 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         providerName: VIBE_PROVIDER_ID,
         modelId: extractedModel,
       });
-      if (denial) return denial;
+      if (denial) {
+        ctx.requestMetrics?.recordFinalRequest({
+          protocol: "vibe",
+          status: denial.status,
+          durationMs: Math.max(0, Date.now() - arrivedAt),
+          failureCause: "local-refusal",
+        });
+        return denial;
+      }
     }
     const inferredModel = extractedModel ?? route.logModel;
 

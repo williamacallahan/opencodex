@@ -135,7 +135,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       const entries = [...scope.rows].filter(([, row]) => row.loginFence).map(([sessionDigest, row]) => ({ sessionDigest, ...row }));
       const path = anthropicAffinityPath(scope.home, this.instance);
       const payload = JSON.stringify({ version: 1, entries });
-      await (this.write ? this.write(path, payload) : atomicWriteFileNoFollowAsync(path, payload, scope.home));
+      await (this.write ? this.write(path, payload) : atomicWriteFileNoFollowAsync(path, payload, scope.home, { durable: false }));
       if (scope.revision === snapshotRevision) scope.dirty = false;
     } catch { warn(); }
   }

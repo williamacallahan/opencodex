@@ -11,7 +11,8 @@ import { readBoundedRequestBytes } from "./index/bounded-request";
 import { isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
-import { addFinalRequestLog, nextRequestLogId, recordFirstOutput, type RequestLogContext } from "./request-log";
+import { beginInferenceAttempt } from "./inference/attempt";
+import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, recordFirstOutput, type RequestLogContext } from "./request-log";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import {
   createSettledPassthroughBody,
@@ -519,11 +520,33 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       return refuse(502, "Devin upstream destination blocked by policy");
     }
 
+    const inferenceAttempt = beginInferenceAttempt(logCtx, {
+      provider: DEVIN_PROVIDER,
+      model: logCtx.model,
+      adapter: "devin",
+    });
+    inferenceAttempt.seal(logCtx.accountLogLabel);
+
     let upstream: ExactResponse;
     try {
-      upstream = await sendExactly(targetUrl, headers, outgoingBody, controller.signal, undefined, undefined, "POST", undefined, pinnedAddress);
+      upstream = await sendExactly(
+        targetUrl,
+        headers,
+        outgoingBody,
+        controller.signal,
+        undefined,
+        undefined,
+        "POST",
+        () => noteAttemptSend(inferenceAttempt.attempt, undefined),
+        pinnedAddress,
+      );
     } catch (error) {
       const cancelled = req.signal.aborted || controller.signal.aborted;
+      if (inferenceAttempt.attempt.sendCount > 0) {
+        inferenceAttempt.attempt.failureCause = "transport-ambiguous";
+        logCtx.causeHint = "transport-ambiguous";
+        if (!cancelled) logCtx.terminalSource = "synthetic";
+      }
       failLog("unknown", error);
       settle(cancelled ? 499 : 502);
       if (isDraining()) return refuse(503, "hub is restarting");

@@ -21,7 +21,7 @@ import { REDACTED_SECRET, SENSITIVE_KEY_PATTERN } from "./redact";
 /** Containment only for credentials long enough that a diagnostic cannot contain one by chance. */
 export const CREDENTIAL_SUBSTRING_MIN_LENGTH = 8;
 const CREDENTIAL_HEADER_NAME = /api[-_]?key|secret|passw|credential|auth|(?:^|[-_])token$/i;
-const CORRELATION_HEADER_NAME = /^(?:x-(?:client-)?request-id|request-id|traceparent|tracestate)$/i;
+const CORRELATION_HEADER_NAME = /^(?:x-(?:client-)?request-id|request-id|traceparent|tracestate|x-codex-routing-hint)$/i;
 const AUTH_SCHEMES = new Set(["bearer", "basic", "token", "digest", "apikey", "api-key", "key", "sso-key", "negotiate", "dpop"]);
 const TOKEN_CHAR = /[!#$%&'*+.^_`|~0-9A-Za-z-]/;
 const BASIC_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;

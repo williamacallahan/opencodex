@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
 import { withConfigDirHardeningSettled } from "../config/paths";
 import { boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
+import { redactSecretString } from "../lib/redact";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import type { ProviderQuota, ProviderQuotaWindow } from "./quota-types";
 import type { KiroPersistedQuota, KiroPersistedVerdict } from "./kiro-account-state-disk";
@@ -190,14 +191,17 @@ export function schedulePersistAccountQuotas(
       return atomicWriteFileAsync(path, content, undefined, undefined, {
         atomicSyncRename: true,
         ownershipRoot: dir,
-        renameHooks: { validateBeforeRename: () => { if (generation !== persistGeneration) throw new Error("Quota persistence cancelled"); } },
+        shouldCommit: () => generation === persistGeneration,
       });
     }).then(() => undefined);
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
       const write = queuedPersist;
       queuedPersist = undefined;
       return write?.();
-    }).catch(() => { /* Best-effort persistence only. */ });
+    }).catch((error) => {
+      const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
+      console.warn(`[quota-disk] provider quota snapshot persist failed: ${detail}`);
+    });
   };
   pendingPersistFire = fire;
   persistTimer = setTimeout(fire, delay);

@@ -136,8 +136,9 @@ const lastPersistedAnthropicHeaderQuota = new Map<string, { signature: string; u
 
 function anthropicHeaderPersistSignature(quota: ProviderQuota | null, generation: string | null | undefined): string {
   if (!quota) return "";
-  const { updatedAt: _updatedAt, ...rest } = quota;
-  return JSON.stringify([generation ?? "", rest]);
+  const { updatedAt: _updatedAt, customWindows, ...rest } = quota;
+  const normalizedWindows = customWindows?.map(({ passiveObservedAt: _passiveObservedAt, ...window }) => window);
+  return JSON.stringify([generation ?? "", rest, normalizedWindows ?? null]);
 }
 /** Instance-owned cache clears do not revoke an unrelated account's probe. */
 export function captureProviderAccountQuotaEpoch(provider: string): number {
@@ -507,10 +508,27 @@ export function recordPassiveAccountQuota(
   // them. A probe writer cannot hit this because its own read hydrates first; an
   // observation arrives unprompted, so it must hydrate itself.
   hydrateAccountQuotaCache();
-  accountQuotaCache.set(key, { ts: Date.now(), quota, ...(identity ? { identity } : {}) });
+  const observedAt = Date.now();
+  const previous = accountQuotaCache.get(key);
+  const nextEntry: AccountQuotaCacheEntry = { ts: observedAt, quota, ...(identity ? { identity } : {}) };
+  accountQuotaCache.set(key, nextEntry);
+  const previousPersisted = lastPersistedAnthropicHeaderQuota.get(key);
+  const signature = anthropicHeaderPersistSignature(quota, identity ?? "");
+  const previousSignature = previous
+    ? anthropicHeaderPersistSignature(previous.quota, previous.identity ?? "")
+    : "";
+  const withinTouchCooldown = previous !== undefined
+    && previousSignature === signature
+    && previousPersisted !== undefined
+    && previousPersisted.signature === signature
+    && observedAt >= previousPersisted.updatedAt
+    && observedAt - previousPersisted.updatedAt < ANTHROPIC_HEADER_PERSIST_TOUCH_INTERVAL_MS;
   // Persisted so a restart keeps the last observation: with no probe to re-establish it,
   // a forgotten row stays forgotten until the user happens to run another streaming turn.
-  persistAccountQuotaCache();
+  if (!withinTouchCooldown) {
+    lastPersistedAnthropicHeaderQuota.set(key, { signature, updatedAt: observedAt });
+    persistAccountQuotaCache();
+  }
   // sweepExpiredOnWrite is deliberately NOT called. Existing probe writers call it
   // because they run on a poll; this runs on the request path, where a state sweep does
   // not belong. Passive rows are still reclaimed by generation reconciliation

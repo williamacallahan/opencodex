@@ -188,9 +188,11 @@ export function deleteScopedHealth(accountId: string, scope: CodexQuotaScope): v
   ensureLoaded();
   const scopes = quotaScopedHealth.get(accountId);
   if (!scopes) return;
-  scopes.delete(scope);
+  const hadLive = scopes.delete(scope);
   if (scopes.size === 0) quotaScopedHealth.delete(accountId);
-  codexHealthCooldownStore.markScopedDeleted(accountId, scope);
+  if (hadLive || codexHealthCooldownStore.hasAnyPersistedRows()) {
+    codexHealthCooldownStore.markScopedDeleted(accountId, scope);
+  }
 }
 
 /** Live quota-refusal avoidance for an account, including the lane the request belongs to. */
@@ -413,8 +415,10 @@ export function setAccountHealth(accountId: string, health: CodexUpstreamHealth)
 
 export function deleteAccountHealth(accountId: string): void {
   ensureLoaded();
-  upstreamHealth.delete(accountId);
-  codexHealthCooldownStore.markAccountDeleted(accountId);
+  const hadLive = upstreamHealth.delete(accountId);
+  if (hadLive || codexHealthCooldownStore.hasAnyPersistedRows()) {
+    codexHealthCooldownStore.markAccountDeleted(accountId);
+  }
 }
 
 export function carriesQuotaRefusal(health: CodexUpstreamHealth | undefined): boolean {
@@ -569,7 +573,9 @@ export function resetHealthReconcileState(): void {
 
 export function deleteAllHealthForAccount(accountId: string): void {
   ensureLoaded();
-  upstreamHealth.delete(accountId);
-  quotaScopedHealth.delete(accountId);
-  codexHealthCooldownStore.markAllForAccountDeleted(accountId);
+  const hadAccount = upstreamHealth.delete(accountId);
+  const hadScoped = quotaScopedHealth.delete(accountId);
+  if (hadAccount || hadScoped || codexHealthCooldownStore.hasAnyPersistedRows()) {
+    codexHealthCooldownStore.markAllForAccountDeleted(accountId);
+  }
 }
