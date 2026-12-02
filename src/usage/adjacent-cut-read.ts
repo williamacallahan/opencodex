@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import type { LedgerPublication } from "./ledger-publication";
 import { USAGE_LEDGER_BOUNDARY_DIGEST_BYTES } from "./ledger-scanner";
 import { usageLogIdentityKey, type UsageLogRevision } from "./log";
+import { usageIdentityEpoch, type ObservedUsageRevision } from "./revision-observation";
 
 // Match the numeric stat used by usage revisions without first rounding a nanosecond epoch to a double.
 function birthMs(ns: bigint): number {
@@ -41,6 +42,25 @@ export function filterIndexCutProof(
     || indexed.indexedOffset - cut.archivedBytes < USAGE_LEDGER_BOUNDARY_DIGEST_BYTES
     || usageLogIdentityKey(indexed.revision) !== cutPredecessorKey(publication, live)) return undefined;
   return cut.archivedBytes;
+}
+
+/**
+ * Whether an answer built from the file `held` describes is the direct predecessor of the live file: the publication
+ * advanced by exactly one adjacent cut, the answer was built from the file that cut replaced, fits inside it and
+ * predates no destructive change seen on it. Such an answer may be served dated until its rebuild publishes.
+ */
+export function carriedAcrossAdjacentCut(
+  publication: LedgerPublication | undefined,
+  live: UsageLogRevision | null,
+  held: { publication?: LedgerPublication | undefined; birthNs?: string | undefined; observed: ObservedUsageRevision },
+): boolean {
+  const cut = publication?.adjacentCut;
+  return publication !== undefined && cut !== undefined && held.publication !== publication
+    && held.birthNs === cut.predecessor.birthNs
+    && publication.epoch === (held.publication?.epoch ?? 0) + 1
+    && held.observed.identityKey === cutPredecessorKey(publication, live)
+    && held.observed.size <= cut.archivedBytes + cut.successorBytes
+    && held.observed.epoch === usageIdentityEpoch(held.observed.identityKey);
 }
 
 /** The rename stays on one device at one path. Neither is persisted in the catalog identity. */

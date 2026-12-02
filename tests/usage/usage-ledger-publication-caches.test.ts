@@ -634,7 +634,40 @@ describe("the filter index carried across a real trim", () => {
     expect(carriedExact).toEqual(exact((await fresh(fixture)).aggregate, fixture));
   }), 60_000);
 
-  test("a filtered read refused while the base rebuild holds the slot carries the index outside the slot", () => withTrimHome(async fixture => {
+  test("a filtered read after one adjacent cut answers dated from the retained answer, then exactly as a fresh rebuild", () => withTrimHome(async fixture => {
+    await filtered();
+    const warm = await getJson<{ summary: unknown }>(FILTERED);
+    expect(warm.status).toBe(200);
+    const beforeCut = Date.now();
+    await trimOnce(fixture);
+    const dated = await getJson<{ summary: unknown; snapshotAt?: string }>(FILTERED);
+    expect(dated.status).toBe(200);
+    expect(Date.parse(dated.body.snapshotAt ?? "")).toBeLessThanOrEqual(beforeCut);
+    expect(dated.body.summary).toEqual(warm.body.summary);
+    await settleUsageColdRebuildForTests();
+    const settled = await getJson<{ summary: unknown; snapshotAt?: string; generatedAt: number }>(FILTERED);
+    expect(settled.status).toBe(200);
+    expect(settled.body.snapshotAt).toBeUndefined();
+    expect(settled.body.summary).not.toEqual(warm.body.summary);
+    const settledExact = exact(await filtered(), fixture);
+    const rebuilt = await fresh(fixture);
+    expect(settledExact).toEqual(exact(rebuilt.aggregate, fixture));
+    expect(settled.body).toEqual({ ...rebuilt.body, generatedAt: settled.body.generatedAt });
+  }), 60_000);
+
+  test("a filtered read after two cuts is not carried: it still answers usage_rebuilding until the rebuild publishes", () => withTrimHome(async fixture => {
+    await filtered();
+    await trimOnce(fixture);
+    await appendRows(1300, 380);
+    await trimOnce(fixture);
+    expect(await getJson(FILTERED)).toMatchObject({ status: 503, body: { error: "usage_rebuilding" } });
+    await settleUsageColdRebuildForTests();
+    const rebuilt = await getJson<{ snapshotAt?: string }>(FILTERED);
+    expect(rebuilt.status).toBe(200);
+    expect(rebuilt.body.snapshotAt).toBeUndefined();
+  }), 60_000);
+
+  test("a filtered read answered dated while the base rebuild holds the slot carries the index outside the slot", () => withTrimHome(async fixture => {
     await filtered();
     await trimOnce(fixture);
     await appendRows(1300, 20);
@@ -650,7 +683,9 @@ describe("the filter index carried across a real trim", () => {
     try {
       expect((await getJson("/api/usage")).status).toBe(503);
       await Bun.sleep(20);
-      expect((await getJson(FILTERED)).status).toBe(503);
+      const dated = await getJson<{ snapshotAt?: string }>(FILTERED);
+      expect(dated.status).toBe(200);
+      expect(dated.body.snapshotAt).toBeString();
       let carried = before;
       for (let waited = 0; waited < 5_000 && carried === before; waited += 20) {
         await Bun.sleep(20);
@@ -663,6 +698,8 @@ describe("the filter index carried across a real trim", () => {
       spyOn(scannerModule, "scanUsageLedgerCooperatively").mockRestore();
     }
     await settleUsageColdRebuildForTests();
+    // The dated answer's own rebuild never ran behind the base's slot: build it here, then read it exactly.
+    await filtered();
     const body = (await answered()).body;
     const rebuilt = await fresh(fixture);
     expect(body).toEqual({ ...rebuilt.body, generatedAt: body.generatedAt });

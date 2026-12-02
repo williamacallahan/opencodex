@@ -271,7 +271,7 @@ yet installed its cutover, a refresh that sees the new identity answers `UsageFi
 stored bound to the generation and watermark it was written with, so a publish by a build that does not
 maintain it leaves it unknown, except that a generation whose invalid and oversized counters are both 0 has
 none. A full rebuild whose publication changes mid-ingest stops at its next batch.
-A filtered build refused because another build holds the cold-rebuild slot schedules the carry outside the
+A filtered build started, or refused because another build holds the cold-rebuild slot, schedules the carry outside the
 slot (`scheduleUsageFilterIndexRefresh("restage")`, only once a cut with `adjacentCut` is installed, and only
 when the successor's unindexed tail is at most 8 MiB, and not again for a publication it already settled), so
 the build that runs later re-reads candidates only. A full refresh that finds such a narrower flight running

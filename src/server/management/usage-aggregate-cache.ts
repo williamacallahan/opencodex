@@ -25,6 +25,7 @@ import {
   type UsageFilterIndexSnapshot,
   type UsageFilterQueryStats,
 } from "../../usage/filter-index";
+import { carriedAcrossAdjacentCut, revisionBirthNs } from "../../usage/adjacent-cut-read";
 import { isPassiveRead } from "../../lib/passive-read";
 import { getConfigDir } from "../../config/paths";
 import { currentLedgerPublication, type LedgerPublication } from "../../usage/ledger-publication";
@@ -471,7 +472,9 @@ type NormalizedUsageFilter = {
 type RetainedFilteredAggregate = RetainedUsageAggregate & {
   indexGeneration: string | null;
   /** The ledger revision last seen by a read of this result; a shrink or non-growing change below it drops it. */
-  lastObserved: ObservedUsageRevision;
+  observed: ObservedUsageRevision;
+  /** The built file's birth time, which only the file itself can still tell once a cut has replaced it. */
+  birthNs: string | undefined;
   /** A background build's result is kept from trimming and memory eviction until its retry can read it. */
   protectedUntil?: number;
 };
@@ -602,7 +605,8 @@ function filteredStateFrom(
     timeZone,
     retainedAt: Date.now(),
     indexGeneration: snapshot.generation,
-    lastObserved: observedUsageRevision(snapshot.revision, epoch),
+    observed: observedUsageRevision(snapshot.revision, epoch),
+    birthNs: revisionBirthNs(snapshot.revision),
   };
 }
 
@@ -630,7 +634,8 @@ function streamingStateFrom(
     timeZone,
     retainedAt: Date.now(),
     indexGeneration: null,
-    lastObserved: observedUsageRevision(scan.revision, epoch),
+    observed: observedUsageRevision(scan.revision, epoch),
+    birthNs: revisionBirthNs(scan.revision),
   };
 }
 
@@ -793,10 +798,20 @@ function admitFilteredBuild(
   const failure = usageColdRebuildFailure(`filtered:${key}`, ledgerPublication());
   if (failure !== undefined) throw failure;
   // Every slot holding an undelivered answer is busy, without starting a scan whose result has no room.
-  const state = startFilteredBuild(key, () => buildFilteredInBackground(key, filter, window, onBuilt));
-  // Another build holds the slot: carry the index across a published cut meanwhile, so this build only re-reads rows.
-  if (state === "busy") scheduleUsageFilterIndexRefresh("restage");
+  const state = startFilteredBuildCarryingIndex(key, filter, window, onBuilt);
   throw new UsageColdReadPendingError(state === "full" ? "busy" : state);
+}
+
+/** Starts `key`'s background build; the index is carried across a published cut meanwhile, so the build only re-reads rows. */
+function startFilteredBuildCarryingIndex(
+  key: string,
+  filter: NormalizedUsageFilter,
+  window: UsageTimeWindow | undefined,
+  onBuilt?: UsageAggregateOptions["onBuilt"],
+): ReturnType<typeof startFilteredBuild> {
+  const state = startFilteredBuild(key, () => buildFilteredInBackground(key, filter, window, onBuilt));
+  if (state === "busy" || state === "started") scheduleUsageFilterIndexRefresh("restage");
+  return state;
 }
 
 async function buildFilteredInBackground(
@@ -829,7 +844,8 @@ async function buildFilteredInBackground(
 
 /**
  * Background mode's decision before any ledger or index read: an exact revision match is unchanged;
- * a different file, a shrink or a non-growing change drops the result and admits a rebuild; growth
+ * a different file, a shrink or a non-growing change drops the result and admits a rebuild, except the
+ * file one adjacent cut replaced, whose result is served dated while the rebuild runs; growth
  * extends an indexed result by its appended rows (`null`: continue the ordinary refresh), and refreshes
  * a streaming result in the slot while serving it dated.
  */
@@ -844,8 +860,16 @@ function backgroundFilteredAnswer(
     return admitFilteredBuild(key, filter, window, onBuilt);
   }
   const current = currentUsageLogRevision();
+  const publication = ledgerPublication();
   // The last observation only detects a destructive change; it never makes a result exact.
-  if (observeUsageRevision(state.lastObserved, current) === "rewritten" || state.publication !== ledgerPublication()) {
+  if (observeUsageRevision(state.observed, current) === "rewritten" || state.publication !== publication) {
+    // The result describes the file one adjacent cut replaced: it stays, dated, while its rebuild runs,
+    // unless this key's last rebuild failed: that failure is reported rather than serving the stale answer.
+    if (carriedAcrossAdjacentCut(publication, current, state)
+      && usageColdRebuildFailure(`filtered:${key}`, publication) === undefined) {
+      startFilteredBuildCarryingIndex(key, filter, window, onBuilt);
+      return { ...resultFrom(state, "dated"), snapshotAt: state.retainedAt };
+    }
     retainedFilteredAggregates.delete(key);
     releaseDeliverySlot(key);
     return admitFilteredBuild(key, filter, window, onBuilt);
