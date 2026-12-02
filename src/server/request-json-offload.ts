@@ -212,8 +212,8 @@ export async function parseJsonBodyOffThread(
   request: JsonBodyParseRequest,
   signal?: AbortSignal,
 ): Promise<JsonBodyParseResult | undefined> {
-  if (!ensureWorker()) { stats.inline++; return undefined; }
   signal?.throwIfAborted();
+  if (!ensureWorker()) { stats.inline++; return undefined; }
   let onAbort: (() => void) | undefined;
   try {
     const reply = await new Promise<JsonParseReply>((resolve, reject) => {

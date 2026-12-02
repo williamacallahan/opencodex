@@ -1183,6 +1183,32 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         body: '{"project":"proj-shared"}',
       }), { config, draining: false });
       expect(bulkOverflow.status).toBe(503);
+
+      const gzippedRpc = gzipSync("{}");
+      const compressedRpcOverflow = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:loadCodeAssist`, {
+        method: "POST",
+        headers: {
+          "user-agent": agyAgent,
+          authorization: "Bearer synthetic-client-secret",
+          "content-type": "application/json",
+          "content-length": String(gzippedRpc.byteLength),
+          [RELAY_BODY_ENCODING_HEADER]: "gzip",
+        },
+        body: gzippedRpc,
+      }), { config, draining: false });
+      expect(compressedRpcOverflow.status).toBe(503);
+
+      const declaredOversized = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: {
+          "user-agent": agyAgent,
+          authorization: "Bearer synthetic-client-secret",
+          "content-type": "application/json",
+          "content-length": "50000000",
+        },
+        body: "{}",
+      }), { config, draining: false });
+      expect(declaredOversized.status).toBe(413);
     } finally {
       finish?.();
       const heldRes = await heldPending;

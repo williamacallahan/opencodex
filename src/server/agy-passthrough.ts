@@ -24,7 +24,7 @@ import { resolvePublicAddresses } from "../lib/destination-policy";
 import { logUnlabelledGenerateShape, type JsonScanners } from "./agy-unlabelled-shape";
 import { observeAgyUsage } from "./agy-passthrough-usage";
 import { withBodyHarnessSession, withHubWorkloadOperation } from "./request-attribution";
-import { decodeRelayTransportBody, readBoundedRequestBytes } from "./index/bounded-request";
+import { decodeRelayTransportBody, readBoundedRequestBytes, RELAY_BODY_ENCODING_HEADER } from "./index/bounded-request";
 import { inboundBodyBudget, type InboundBodyLease } from "./inbound-body-budget";
 import { inferenceRefused, isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
@@ -844,13 +844,20 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   const rawContentLength = req.headers.get("content-length");
   let declaredBytes: number | undefined;
   if (rawContentLength !== null) {
-    const parsedLength = Number(rawContentLength.trim());
-    if (Number.isInteger(parsedLength) && parsedLength >= 0) declaredBytes = parsedLength;
+    const trimmedLength = rawContentLength.trim();
+    if (/^\d+$/.test(trimmedLength)) {
+      const parsedLength = Number(trimmedLength);
+      if (Number.isSafeInteger(parsedLength)) declaredBytes = parsedLength;
+    }
   }
+  const relayEncoding = (req.headers.get(RELAY_BODY_ENCODING_HEADER) ?? "").trim().toLowerCase();
+  const hasRelayEncoding = relayEncoding.length > 0 && relayEncoding !== "identity";
   const bulkUpload = PROJECT_REQUIRED.test(parts.method)
+    || hasRelayEncoding
     || declaredBytes === undefined
     || declaredBytes > AGY_CONTROL_RPC_MAX_DECLARED_BYTES;
-  if (bulkUpload && agyUploadsInFlight >= agyMaxConcurrentUploads) {
+  const withinMaxBodyLimit = declaredBytes === undefined || declaredBytes <= MAX_AGY_REQUEST_BYTES;
+  if (bulkUpload && withinMaxBodyLimit && agyUploadsInFlight >= agyMaxConcurrentUploads) {
     return refuseLocal(503, "too many Antigravity uploads are in flight; retry", "upload-capacity");
   }
   // The turn is taken before the body read, so a request that is already uploading when a hub drain
@@ -902,7 +909,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }, agyUploadDeadlineMs);
     let bytes: Uint8Array<ArrayBuffer> | null = null;
     try {
-      if (bulkUpload) {
+      if (bulkUpload && withinMaxBodyLimit) {
         const reserveBytes = Math.min(
           Math.max(1, declaredBytes ?? AGY_DEFAULT_UPLOAD_RESERVE_BYTES),
           MAX_AGY_REQUEST_BYTES,

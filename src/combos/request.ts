@@ -72,9 +72,15 @@ function clonePlainJson(value: unknown, depth = 0): unknown {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return structuredClone(value);
   const src = value as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = proto === null ? Object.create(null) : {};
   for (const key in src) {
-    if (Object.prototype.hasOwnProperty.call(src, key)) out[key] = clonePlainJson(src[key], depth + 1);
+    if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+    const cloned = clonePlainJson(src[key], depth + 1);
+    if (key === "__proto__") {
+      Object.defineProperty(out, key, { value: cloned, enumerable: true, writable: true, configurable: true });
+    } else {
+      out[key] = cloned;
+    }
   }
   return out;
 }

@@ -497,6 +497,14 @@ describe("combo request cloning", () => {
     });
     debug.mockRestore();
   });
+
+  test("preserves literal __proto__ JSON key as an own data property without polluting clone prototype", () => {
+    const parsed = JSON.parse('{"model":"combo/x","__proto__":{"reasoning":{"effort":"high"}}}') as Record<string, unknown>;
+    const concrete = concreteComboRequestBody(parsed, target, "medium", ["low", "medium", "high"]);
+    expect(Object.getPrototypeOf(concrete)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(concrete, "__proto__")).toBe(true);
+    expect(concrete.reasoning).toEqual({ effort: "medium", summary: "auto" });
+  });
 });
 
 describe("combo target cooldowns", () => {
