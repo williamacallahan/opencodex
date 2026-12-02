@@ -152,12 +152,19 @@ export function bindRouteReasoningReplayScope(args: {
   else delete parsed._nativeReasoningBoundOwner;
   if (parsed._nativeReasoningReplay?.size) {
     const rejected = new Set<string>();
+    const owned = new Set<string>();
     for (const [blob, tag] of parsed._nativeReasoningReplay) {
       if (!nativeReasoningTagMatches(nativeReasoningTag(owner, blob), tag)) {
         rejected.add(blob);
+      } else {
+        owned.add(blob);
       }
     }
+    if (owned.size) parsed._ownedNativeReasoningBlobs = owned;
+    else delete parsed._ownedNativeReasoningBlobs;
     if (rejected.size) stripNativeReasoningBlobs(parsed, rejected);
+  } else {
+    delete parsed._ownedNativeReasoningBlobs;
   }
   const continuationDestinationIdentity = providerContinuationDestinationIdentity(parsed, provider);
   const continuationOwner = providerContinuationOwnerFromReplayIdentity(
@@ -209,7 +216,10 @@ export function bindRouteReasoningReplayScope(args: {
   const rejectionMemo = getReasoningReplayOpaqueBlobRejection(parsed._reasoningReplayScope);
   bindAnthropicRejectionPolicy(parsed, adapterName === "anthropic" ? rejectionMemo : undefined);
   if (reasoningReplayOpaqueBlobRejectionMemoized(parsed._reasoningReplayScope)) {
-    if (adapterName !== "anthropic" || rejectionMemo?.mode !== "selective") parsed._stripReasoningEncryptedContent = true;
+    if (adapterName !== "anthropic" || rejectionMemo?.mode !== "selective") {
+      parsed._stripReasoningEncryptedContent = true;
+      delete parsed._ownedNativeReasoningBlobs;
+    }
     parsed._stripNativeCompactionEncryptedContent = true;
     parsed._dropForeignReasoningItemIds = true;
   }

@@ -11,6 +11,7 @@ import { handleClaudeMessages } from "../../src/server/claude-messages";
 import {
   MAX_CLAUDE_FORK_PAIRS, MAX_CLAUDE_FORK_SESSIONS, claudeForkSessionCountForTests, clearClaudeForkSessionsForTests, resolveClaudeFork,
 } from "../../src/server/claude-fork-session";
+import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
 import { tryAdmitTurn } from "../../src/server/lifecycle";
 import type { DataPlaneAdmission } from "../../src/server/auth-cors";
@@ -39,7 +40,7 @@ beforeEach(() => {
   isolated = installIsolatedCodexHome("ocx-fork-rule-codex-");
   release = acquireOwnedSpendHome();
   clearThreadAccountMap(); clearCodexUpstreamHealth(); clearAccountQuota(); clearCodexThreadLineageForTests(); clearConversationStateIssuerMap();
-  clearClaudeForkSessionsForTests(); clearRequestLogsForTests();
+  clearClaudeForkSessionsForTests(); clearRequestLogsForTests(); clearComboRecallForTests();
   for (const id of ["fixture-a", "fixture-b"]) {
     saveCodexAccountCredential(id, { accessToken: `test-access-${id}`, refreshToken: `test-refresh-${id}`, expiresAt: Date.now() + 3_600_000, chatgptAccountId: id });
     updateAccountQuota(id, 10, 10);
@@ -209,4 +210,45 @@ test("markers and a missing session never remember or match", () => {
   expect(claudeForkSessionCountForTests()).toBe(0);
   for (const bad of [{ firstMessageDigest: "absent" }, { toolsDigest: "absent" }, { sessionKey: undefined }])
     expect(resolveClaudeFork({ ...input, ...bad, kind: "agent" })).toBe("false");
+});
+
+test("a recognized fork inherits its parent's combo target on Turn 1 while a fresh subagent rotates", async () => {
+  const seenUrls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    seenUrls.push(String(input));
+    return Response.json({ id: "resp_combo", object: "response", model: "gpt-5.4", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } });
+  }) as typeof fetch;
+  const comboConfig = {
+    defaultProvider: "leg-a",
+    providers: {
+      "leg-a": { adapter: "openai-responses", baseUrl: "https://leg-a.example/v1", authMode: "key", apiKey: "key-a" },
+      "leg-b": { adapter: "openai-responses", baseUrl: "https://leg-b.example/v1", authMode: "key", apiKey: "key-b" },
+    },
+    combos: {
+      "dual-rr": {
+        strategy: "round-robin",
+        stickyLimit: 1,
+        targets: [{ provider: "leg-a", model: "gpt-5.4" }, { provider: "leg-b", model: "gpt-5.4" }],
+      },
+    },
+  } as unknown as OcxConfig;
+  const sendCombo = async (opts: { agentId?: string; firstMessage: string }) => {
+    const lease = tryAdmitTurn();
+    expect(lease).not.toBeNull();
+    try {
+      const res = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(opts.agentId ? { "x-claude-code-agent-id": opts.agentId } : {}) },
+        body: JSON.stringify({ model: "combo/dual-rr", max_tokens: 32, stream: false, metadata: { user_id: SESSION }, tools: TOOLS, messages: [{ role: "user", content: opts.firstMessage }] }),
+      }), comboConfig, { model: "", provider: "" }, { requestId: `combo-${crypto.randomUUID()}`, start: Date.now(), turnAdmissionLease: lease!, admission: { kind: "loopback", source: "loopback" } });
+      await res.text();
+      expect(res.status).toBe(200);
+    } finally { lease?.release(); }
+    return seenUrls.at(-1);
+  };
+  const parentUrl = await sendCombo({ firstMessage: "the task" });
+  const forkUrl = await sendCombo({ agentId: AGENT, firstMessage: "the task" });
+  const freshUrl = await sendCombo({ agentId: "fresh-sub", firstMessage: "different task" });
+  expect(forkUrl).toBe(parentUrl);
+  expect(freshUrl).not.toBe(parentUrl);
 });

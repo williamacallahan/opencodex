@@ -233,8 +233,13 @@ export function hoistCanonicalForwardInstructions(raw: unknown, normalize: (body
 export function hoistRelayInstructionsBehindToolBundle(raw: unknown): unknown {
   if (!isPlainObject(raw) || !Array.isArray(raw.input)) return raw;
   const first: unknown = raw.input[0];
-  if (!isPlainObject(first) || first.type !== "additional_tools") return raw;
-  const moved = hoistCanonicalForwardInstructions(raw, body => body);
+  let target: Record<string, unknown> = raw;
+  if (!isPlainObject(first) || first.type !== "additional_tools") {
+    if (!Array.isArray(raw.tools) || raw.tools.length === 0) return raw;
+    if (typeof raw.instructions !== "string" || raw.instructions.trim() === "") return raw;
+    target = { ...raw, input: [{ type: "additional_tools", role: "developer", tools: [] }, ...raw.input] };
+  }
+  const moved = hoistCanonicalForwardInstructions(target, body => body);
   return isPlainObject(moved) && moved.instructions === undefined ? { ...moved, instructions: "" } : moved;
 }
 

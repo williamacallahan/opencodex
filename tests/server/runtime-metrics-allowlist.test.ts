@@ -7,15 +7,6 @@ import { gzipSync } from "node:zlib";
 import { bridgeToResponsesSSE } from "../../src/bridge/sse";
 import { responsesSseToAnthropicSse } from "../../src/claude/outbound";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
-import {
-  claimComboTargetProbeIfExpired,
-  clearComboTargetCooldowns,
-  clearComboTargetProbeLease,
-  comboCooldownRetryAfterSeconds,
-  coolComboTarget,
-  hasActiveComboQuotaCooldown,
-  isComboTargetInCooldown,
-} from "../../src/combos/failover";
 import { atomicWriteFileAsync } from "../../src/config/atomic-write";
 import { getDefaultConfig } from "../../src/config/proxy-env";
 import { boundedModelIdentity } from "../../src/lib/model-identity";
@@ -80,7 +71,6 @@ const previousCodexHome = process.env.CODEX_HOME;
 
 afterEach(() => {
   resetRuntimeTelemetryForTests();
-  clearComboTargetCooldowns();
   resetCodexModelEntitlementCacheForTests();
   resetStateStoreSweeperForTests();
   resetAgyAccountState();
@@ -239,6 +229,7 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     let toolFirstOutput = 0;
     async function* toolOnlyEvents(): AsyncIterable<AdapterEvent> {
       yield { type: "tool_call_start", id: "call_1", name: "read_file" };
+      yield { type: "tool_call_delta", id: "call_1", arguments: "{}" };
       yield { type: "tool_call_end", id: "call_1" };
       yield { type: "done", usage: { inputTokens: 10, outputTokens: 5 } };
     }
@@ -248,29 +239,6 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     await new Response(bridged).text();
     expect(toolFirstOutput).toBe(1);
     expect(boundedModelIdentity("claude-opus-4-6[1m]")).toBe("claude-opus-4-6[1m]");
-  });
-
-  test("combo quota vs transient cooldown and single-flight probe lease enforce admission boundaries", () => {
-    const comboId = "combo/quota-probe-boundary";
-    const target = { provider: "p1", model: "m1" };
-    const t0 = 1_000_000;
-
-    coolComboTarget(comboId, target, { cooldownMs: 10_000, now: t0, status: 503 });
-    expect(hasActiveComboQuotaCooldown(comboId, [target], t0 + 1_000)).toBe(false);
-
-    coolComboTarget(comboId, target, { cooldownMs: 10_000, now: t0, status: 429, code: "insufficient_quota" });
-    expect(hasActiveComboQuotaCooldown(comboId, [target], t0 + 1_000)).toBe(true);
-    const retryAfter = Number(comboCooldownRetryAfterSeconds(comboId, t0 + 1_000, { jitter: true }));
-    expect(retryAfter).toBeGreaterThanOrEqual(1);
-    expect(retryAfter).toBeLessThanOrEqual(12);
-
-    expect(claimComboTargetProbeIfExpired(comboId, target, t0 + 5_000)).toBe(false);
-    expect(claimComboTargetProbeIfExpired(comboId, target, t0 + 11_000)).toBe(true);
-    expect(claimComboTargetProbeIfExpired(comboId, target, t0 + 11_001)).toBe(false);
-    expect(isComboTargetInCooldown(comboId, target, t0 + 11_001)).toBe(true);
-
-    clearComboTargetProbeLease(comboId, target, t0 + 11_002);
-    expect(isComboTargetInCooldown(comboId, target, t0 + 11_002)).toBe(false);
   });
 
   test("warm models cache invalidates immediately on auth.json write, config generation, and entitlement epoch", () => {

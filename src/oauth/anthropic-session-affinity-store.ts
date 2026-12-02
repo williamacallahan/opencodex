@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { atomicWriteFileNoFollowAsync } from "../config/atomic-write";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
-import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
+import { boundedSettle, registerOptionalAsyncFlushHook, registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { trackBackgroundWork } from "../lib/background-work";
 import { getAccountSet } from "./store";
 import { readBoundedRegularFileSync } from "../lib/bounded-file-read";
@@ -66,6 +66,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     this.scope = scope;
     // Starts synchronously; retained ACL children are joined by the tracked writer.
     registerOptionalShutdownHook(`anthropic-affinity:${this.instance}`, () => { void this.flush(); });
+    registerOptionalAsyncFlushHook(`anthropic-affinity:${this.instance}`, () => boundedSettle(this.flush(), 2_000));
     try {
       const bytes = readBoundedRegularFileSync(anthropicAffinityPath(home, this.instance), MAX_AFFINITY_FILE_BYTES);
       const snapshot = JSON.parse(bytes.toString("utf8"));

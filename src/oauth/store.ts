@@ -1383,7 +1383,10 @@ export async function upsertCredentialByIdentity(
         ?? set?.accounts.find(matchesEmailOnly)
       : set?.accounts.find(matchesEmailOnly);
     if (existing && set) {
+      const identityChanged = (existing.credential.accountId && safe.accountId && existing.credential.accountId !== safe.accountId)
+        || (existing.credential.email && safe.email && existing.credential.email.trim().toLowerCase() !== safe.email.trim().toLowerCase());
       existing.credential = safe;
+      existing.loginId = identityChanged ? randomUUID() : existing.loginId ?? randomUUID();
       delete existing.needsReauth;
       delete existing.needsReauthReason;
       delete existing.refreshAttentionGeneration;
@@ -1391,7 +1394,7 @@ export async function upsertCredentialByIdentity(
       return "updated";
     }
     const id = distinctAccountId(safe, set?.accounts ?? []);
-    const account: ProviderAccount = { id, credential: safe, addedAt: Date.now() };
+    const account: ProviderAccount = { id, credential: safe, addedAt: Date.now(), loginId: randomUUID() };
     if (set) {
       set.accounts.push(account);
       set.activeAccountId ??= id;
@@ -1428,17 +1431,19 @@ export async function upsertCredentialByEmailSlot(
     const slot = slots[0];
     if (!slot) {
       const id = distinctAccountId(safe, set?.accounts ?? []);
+      const account: ProviderAccount = { id, credential: safe, addedAt: Date.now(), loginId: randomUUID() };
       if (set) {
-        set.accounts.push({ id, credential: safe, addedAt: Date.now() });
+        set.accounts.push(account);
         set.activeAccountId ??= id;
       } else {
-        store[provider] = { activeAccountId: id, accounts: [{ id, credential: safe, addedAt: Date.now() }] };
+        store[provider] = { activeAccountId: id, accounts: [account] };
       }
       return "inserted";
     }
     if (!replaceable(slot)) return "login-kept";
     const { accountId, plan } = slot.credential;
     slot.credential = { ...safe, ...(accountId ? { accountId } : {}), ...(plan !== undefined ? { plan } : {}) };
+    slot.loginId ??= randomUUID();
     delete slot.needsReauth;
     delete slot.needsReauthReason;
     delete slot.refreshAttentionGeneration;

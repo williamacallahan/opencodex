@@ -128,7 +128,7 @@ export function createRuntimeMetricsCollector(
       activeSessionLanesLimit: MAX_ACTIVE_SESSION_LANES,
       bodyAdmissionInUseBytes: bodyBudget.reservedBytes,
       bodyAdmissionLimitBytes: inboundBodyBudget.capacity(),
-      bodyAdmissionRejectionsTotal: bodyBudget.rejectedRequests,
+      bodyAdmissionRejectionsTotal: inboundBodyBudget.rejectedCount(),
       memoryBytes: {
         rss: mem.rss,
         heap_used: mem.heapUsed,

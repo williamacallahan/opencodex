@@ -12,7 +12,9 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import type { ProviderAdapter } from "../../src/adapters/base";
 import type { AdapterEvent, OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { agentServingThreadKey } from "../../src/oauth/session-affinity-key";
-import { clearReasoningReplayCacheForTests, commitReasoningReplayServingIdentity } from "../../src/responses/reasoning-replay-cache";
+import { clearReasoningReplayCacheForTests, commitReasoningReplayServingIdentity, nativeReasoningTag } from "../../src/responses/reasoning-replay-cache";
+import { bindRouteReasoningReplayScope } from "../../src/server/responses/core-replay";
+import { sanitizeReasoningInputContent } from "../../src/adapters/openai-responses/reasoning";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 const actualResolver = await import("../../src/server/adapter-resolve");
@@ -204,5 +206,59 @@ describe("Claude Code Anthropic inbound reasoning-replay scope", () => {
     expect(a).not.toBe(b);
     expect(a).toBe("session-a");
     expect(b).toBe("session-b");
+  });
+
+  test("A->B->A return preserves Seat A owned native reasoning blobs while stripping foreign blobs on Seat B", async () => {
+    const prevHome = process.env.OPENCODEX_HOME;
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { removeTreeWithRetry } = await import("../helpers/remove-tree");
+    const home = mkdtempSync(join(tmpdir(), "ocx-aba-reasoning-"));
+    process.env.OPENCODEX_HOME = home;
+    try {
+      const seatA: OcxProviderConfig = { adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", authMode: "key", apiKey: "key-seat-a" };
+      const seatB: OcxProviderConfig = { adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", authMode: "key", apiKey: "key-seat-b" };
+      const blobA = "encrypted-blob-minted-by-seat-a";
+      const makeParsed = (nativeReasoningReplay?: ReadonlyMap<string, string>): OcxParsedRequest => ({
+        modelId: "gpt-5.4",
+        context: { messages: [] },
+        stream: false,
+        options: {},
+        _reasoningReplayScope: { clientThreadId: "thread-aba", servingThreadId: "thread-aba" },
+        _rawBody: { input: [{ type: "reasoning", id: "rs_seat_a", summary: [], encrypted_content: blobA }] },
+        ...(nativeReasoningReplay ? { _nativeReasoningReplay: nativeReasoningReplay } : {}),
+      });
+      // Turn 1 on Seat A establishes owner & mints HMAC tag for blobA.
+      const turn1 = makeParsed();
+      bindRouteReasoningReplayScope({ parsed: turn1, providerName: "openai", provider: seatA, adapterName: "openai-responses" });
+      commitReasoningReplayServingIdentity(turn1._reasoningReplayScope);
+      const tagA = nativeReasoningTag(turn1._nativeReasoningBoundOwner, blobA);
+      expect(tagA).toBeDefined();
+      const replayMap = new Map([[blobA, tagA!]]);
+
+      // Turn 2 detours to Seat B: Seat A blob is NOT owned by Seat B and must be stripped.
+      const turn2 = makeParsed(replayMap);
+      bindRouteReasoningReplayScope({ parsed: turn2, providerName: "openai", provider: seatB, adapterName: "openai-responses" });
+      expect(turn2._ownedNativeReasoningBlobs).toBeUndefined();
+      expect(turn2._stripReasoningEncryptedContent).toBe(true);
+      commitReasoningReplayServingIdentity(turn2._reasoningReplayScope);
+
+      // Turn 3 returns to Seat A: identityChange triggers strip, but Seat A's verified blob & id survive.
+      const turn3 = makeParsed(replayMap);
+      bindRouteReasoningReplayScope({ parsed: turn3, providerName: "openai", provider: seatA, adapterName: "openai-responses" });
+      expect(turn3._stripReasoningEncryptedContent).toBe(true);
+      expect(turn3._ownedNativeReasoningBlobs?.has(blobA)).toBe(true);
+      const sanitized = sanitizeReasoningInputContent(turn3._rawBody, {
+        stripEncryptedContent: turn3._stripReasoningEncryptedContent,
+        dropForeignItemId: turn3._dropForeignReasoningItemIds,
+        ownedEncryptedBlobs: turn3._ownedNativeReasoningBlobs,
+      }) as { input: Array<{ id?: string; encrypted_content?: string }> };
+      expect(sanitized.input[0]?.encrypted_content).toBe(blobA);
+      expect(sanitized.input[0]?.id).toBe("rs_seat_a");
+    } finally {
+      if (prevHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = prevHome;
+      removeTreeWithRetry(home);
+    }
   });
 });

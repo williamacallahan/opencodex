@@ -111,8 +111,8 @@ export const ADAPTER_REGISTRY = {
   "openai-responses": {
     wire: "openai-responses",
     mutation: "codex-owned",
-    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) =>
-      createResponsesPassthroughAdapter(provider),
+    create: (provider: OcxProviderConfig, context: AdapterFactoryContext) =>
+      createResponsesPassthroughAdapter(provider, context.cacheRetention),
   },
   google: {
     wire: "google",

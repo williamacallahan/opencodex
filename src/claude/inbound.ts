@@ -506,10 +506,11 @@ export function anthropicToResponsesTranslation(
   cc?: OcxClaudeCodeConfig,
   budget?: TranslatorBudget,
   claudeAgentId?: string,
+  headerSessionCacheKey?: string,
 ): ClaudeInboundTranslation {
   const activeBudget = budget ?? createTranslatorBudget();
   try {
-    return translateAnthropicRequest(raw, cc, activeBudget, claudeAgentId);
+    return translateAnthropicRequest(raw, cc, activeBudget, claudeAgentId, headerSessionCacheKey);
   } finally {
     if (!budget) activeBudget.dispose();
   }
@@ -550,6 +551,7 @@ function translateAnthropicRequest(
   cc: OcxClaudeCodeConfig | undefined,
   budget: TranslatorBudget,
   claudeAgentId: string | undefined,
+  headerSessionCacheKey?: string,
 ): ClaudeInboundTranslation {
   assertAnthropicRequestShape(raw);
 
@@ -600,7 +602,7 @@ function translateAnthropicRequest(
 
   const tools = toolsToResponses(raw.tools);
   if (tools) body.tools = tools;
-  const cacheKeySource = applyAnthropicSettings(raw, body, system.cacheSystem, tools, claudeAgentId);
+  const cacheKeySource = applyAnthropicSettings(raw, body, system.cacheSystem, tools, claudeAgentId, headerSessionCacheKey);
   return { body, cacheKeySource, nativeReasoningReplay };
 }
 
@@ -682,6 +684,7 @@ function applyAnthropicSettings(
   cacheSystem: string | string[],
   tools: Rec[] | undefined,
   claudeAgentId?: string,
+  headerSessionCacheKey?: string,
 ): ClaudeCacheKeySource {
   toolChoiceToResponses(raw.tool_choice, body);
 
@@ -701,6 +704,11 @@ function applyAnthropicSettings(
     // is a JSON blob well past that; send its 64-char hash instead of the raw value.
     body.user = userId.length <= 64 ? userId : createHash("sha256").update(userId).digest("hex");
     body.prompt_cache_key = claudeCacheGroupKey(claudeSessionKeyHash(userId), claudeAgentId);
+    cacheKeySource = "metadata";
+  } else if (headerSessionCacheKey !== undefined) {
+    // Modern Claude Code clients identify conversations via `x-claude-code-session-id` header
+    // without `metadata.user_id`; preserve per-session cache grouping and tool-loading opt-ins.
+    body.prompt_cache_key = headerSessionCacheKey;
     cacheKeySource = "metadata";
   } else if (typeof cacheSystem === "string" || cacheSystem.length > 0) {
     // Claude Desktop sends no metadata.user_id (H1, devlog 130): without any key the

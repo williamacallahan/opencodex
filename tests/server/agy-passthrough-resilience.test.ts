@@ -632,6 +632,68 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     }
   });
 
+  test("handleAgyPassthrough retries the SAME credential for a warm pinned session on headers-only upstream 503", async () => {
+    clearRequestLogsForTests();
+    const received: Array<{ auth: string | null }> = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        received.push({ auth: req.headers.get("authorization") });
+        if (received.length === 2) {
+          return new Response('{"error":{"code":503,"status":"UNAVAILABLE"}}', {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response('data: {"ok":true}\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const payload = JSON.stringify({
+        project: "proj-shared",
+        model: "gemini-4-hydrogen",
+        request: { labels: { trajectory_id: "55555555-5555-4555-8555-555555555555" } },
+      });
+      const sendTurn = () => handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer client-warm-503", "content-type": "application/json" },
+        body: payload,
+      }), { config, draining: false });
+
+      // Turn 1 warms and pins the session to seat A.
+      const t1 = await sendTurn();
+      expect(t1.status).toBe(200);
+      await t1.text();
+      // Turn 2 hits a pre-header 503 on seat A; retry must stay on seat A to preserve its implicit prompt cache.
+      const t2 = await sendTurn();
+      expect(t2.status).toBe(200);
+      await t2.text();
+      expect(received).toHaveLength(3);
+      expect(received[1]!.auth).toBe(received[0]!.auth);
+      expect(received[2]!.auth).toBe(received[0]!.auth);
+    } finally {
+      warnSpy.mockRestore();
+      clearRequestLogsForTests();
+      await upstream.stop(true);
+    }
+  });
+
   test("handleAgyPassthrough caps 503 resends at one retry and respects non-retryable boundaries", async () => {
     clearRequestLogsForTests();
     let mode: "always-503" | "no-retry-header" | "long-retry-after" | "short-retry-after" | "abort-during-wait" | "status-500" | "status-502" = "always-503";

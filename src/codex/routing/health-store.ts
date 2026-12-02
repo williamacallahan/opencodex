@@ -418,7 +418,11 @@ export function deleteAccountHealth(accountId: string): void {
 }
 
 export function carriesQuotaRefusal(health: CodexUpstreamHealth | undefined): boolean {
-  return health?.lastFailureStatus === 429 || health?.lastFailureStatus === 402;
+  if (health?.lastFailureStatus === 402) return true;
+  if (health?.lastFailureStatus !== 429) return false;
+  if (health.cooldownSource === "retry-after" && health.cooldownSince !== undefined && health.cooldownUntil !== undefined
+    && health.cooldownUntil > health.cooldownSince && health.cooldownUntil - health.cooldownSince <= 30_000) return false;
+  return true;
 }
 
 export function noteScopedCodexSuccess(
