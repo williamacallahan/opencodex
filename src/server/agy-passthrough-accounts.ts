@@ -23,6 +23,7 @@ import { getConfigDir } from "../config/paths";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
 import { credentialGeneration, getAccountSet, listAccounts, mergeAccountCredential } from "../oauth/store";
 import { eligibleFailoverAccounts, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
+import { classifyModelFamilyForQuota } from "../oauth/account-quota-rank";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
 import { isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
 import { DISK_MAX_AGE_MS } from "../providers/account-quota-disk";
@@ -108,6 +109,11 @@ export type AgyAccountChoice =
   | { kind: "pool-exhausted"; retryAfterSeconds: number | null }
   | { kind: "recheck-idle" };
 
+export interface AgyAccountDecisionMeta {
+  readonly warmPinned?: boolean;
+  readonly detour?: boolean;
+}
+
 export interface AgyAccountRequest {
   readonly project: string | undefined;
   readonly callerKey: string;
@@ -115,6 +121,10 @@ export interface AgyAccountRequest {
   readonly mayRotate: boolean;
   /** Conversation id (`trajectory_id` / `sessionId` / top-level `trajectoryId`) from `agyBodyView`. */
   readonly session?: string | undefined;
+  /** Parsed request model id for family-scoped transient 429 cooldown checks. */
+  readonly model?: string | undefined;
+  /** Optional out-of-band callback for warm-pin / transient-detour attribution without altering `AgyAccountChoice`. */
+  readonly onDecision?: (meta: AgyAccountDecisionMeta) => void;
 }
 
 function rememberCaller(callerKey: string, accountId: string, now: number, steered = false): void {
@@ -167,7 +177,9 @@ function bindingUsage(
   const age = now - quota.updatedAt;
   return (quota.customWindows ?? []).reduce((most, window) => liveGeminiWindow(window, now)
     && (spentGeminiFamily(window, now) || age <= DISK_MAX_AGE_MS)
-    ? Math.max(most, window.percent) : most, 0);
+    // A single spent model window (e.g. Argon 100%) still ranks higher for balancing,
+    // but only whole-family buckets (`modelId === undefined`) may reach 100 (spent).
+    ? Math.max(most, window.modelId !== undefined ? Math.min(window.percent, 99) : window.percent) : most, 0);
 }
 
 /** A quota refusal that still stands: its stated delay has not passed and no reading has come in since. */
@@ -276,10 +288,14 @@ export function chooseAgy503RetryAccount(
   const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, set ?? { activeAccountId: roster[0]!.id, accounts: roster })
     .filter(id => id !== currentAccountId);
   if (eligible.length === 0) return undefined;
-  const candidates = project !== undefined
+  const targetProject = project ?? (() => {
+    const currentRow = rosterById.get(currentAccountId);
+    return currentRow !== undefined ? projectOf(currentRow) : undefined;
+  })();
+  const candidates = targetProject !== undefined
     ? eligible.filter(id => {
       const row = rosterById.get(id);
-      return row !== undefined && projectOf(row) === project;
+      return row !== undefined && projectOf(row) === targetProject;
     })
     : eligible;
   return leastUsed(candidates, now, rosterById);
@@ -329,7 +345,8 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     row !== undefined && row.paused !== true && row.needsReauth !== true;
   const usable = (accountId: string) => usableRow(rosterById.get(accountId));
   const accountSet = set ?? { activeAccountId: roster[0]!.id, accounts: roster };
-  const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, accountSet);
+  const family = request.model ? classifyModelFamilyForQuota(ANTIGRAVITY_OAUTH_STORE_KEY, request.model) : undefined;
+  const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, family, accountSet);
   const eligibleSet = new Set(eligible);
   const digest = request.session ? agySessionDigest(request.session) : undefined;
   const pinned = digest ? sessionAffinity.get(digest, accountSet, now) : undefined;
@@ -347,7 +364,17 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && warmPinned
       && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
       sessionAffinity.set(digest!, pinned.accountId, accountSet, now);
+      request.onDecision?.({ warmPinned: true });
       return { kind: "account", accountId: pinned.accountId };
+    }
+    // A short transient RPM cooldown (no long hold, not spent) detours one turn without evicting the warm pin.
+    if (pinned && warmPinned && ownerIds.has(pinned.accountId) && usable(pinned.accountId)
+      && eligibleOwners.length > 0 && remainingAgyHoldSeconds(pinned.accountId, now) === undefined && !isSpent(pinned.accountId)) {
+      const detourId = leastUsed(eligibleOwners, now, rosterById);
+      if (detourId !== undefined) {
+        request.onDecision?.({ detour: true });
+        return { kind: "account", accountId: detourId };
+      }
     }
     const callerEntry = callerAccounts.get(request.callerKey);
     const callerAccount = callerEntry?.accountId;
@@ -383,6 +410,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && (warmPinned || !request.mayRotate)
       && (request.mayRotate ? eligibleSet.has(pinned.accountId) : usable(pinned.accountId))) {
       sessionAffinity.set(digest, pinned.accountId, accountSet, now);
+      if (warmPinned) request.onDecision?.({ warmPinned: true });
       return { kind: "account", accountId: pinned.accountId };
     }
     if (pinned && eligibleSet.has(pinned.accountId)) {

@@ -29,12 +29,18 @@ const HELD_SHARE = 0.9;
 /** A prompt under this share of the previous one is a compaction: a new prefix, not a loss. */
 const REWRITTEN_SHARE = 0.5;
 /**
- * The ChatGPT backend, reached directly or through codex-lb, reports its cache writes in two
- * classes, `ttl_30m_tokens` and `ttl_12h_tokens`, and 53 of 57 measured turns still read 97% after
- * 5 to 30 idle minutes.
+ * Providers whose implicit prompt caches survive up to 30 idle minutes: ChatGPT backend
+ * (`ttl_30m_tokens` / `ttl_12h_tokens` on `openai` / `codex-lb`) and Google Gemini / Antigravity
+ * (`AGY_CACHE_LIFETIME_MS`).
  */
-const CHATGPT_PROVIDERS: ReadonlySet<string> = new Set(["openai", "codex-lb"]);
-const CHATGPT_REUSE_HORIZON_MS = 30 * 60_000;
+const THIRTY_MINUTE_HORIZON_PROVIDERS: ReadonlySet<string> = new Set([
+  "openai",
+  "codex-lb",
+  "google-antigravity",
+  "google",
+  "google-vertex",
+]);
+const THIRTY_MINUTE_REUSE_HORIZON_MS = 30 * 60_000;
 /** The shortest lifetime elsewhere: a 5-minute Anthropic breakpoint. A later miss is not counted. */
 const DEFAULT_REUSE_HORIZON_MS = 5 * 60_000;
 /** Histories remembered, oldest evicted first: about 3 MB, the ledger's own record limit. */
@@ -163,7 +169,7 @@ export class PromptCacheContinuity {
     const move = previous.provider === turn.provider && previous.account !== turn.account
       ? { account_move_from: previous.account, account_move_since: previous.startedAt }
       : {};
-    const horizon = CHATGPT_PROVIDERS.has(turn.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
+    const horizon = THIRTY_MINUTE_HORIZON_PROVIDERS.has(turn.provider) ? THIRTY_MINUTE_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
     if (turn.startedAt - previous.finishedAt > horizon) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move };
     if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...move };
     if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };

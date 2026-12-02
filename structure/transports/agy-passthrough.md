@@ -25,13 +25,16 @@ prefix on the public listener only, through one dynamic-import line in
   included, and the request bytes go to agy's default origin
   (`https://daily-cloudcode-pa.googleapis.com`, from the registry) unchanged. Google's status,
   headers and body return unchanged except for hop-by-hop framing; SSE streams pass through as bytes.
-- **Single bounded 503 resend, no failover.** No translation and no failover to another account
-  inside a request. An unstarted headers-only upstream HTTP 503 (`upstream-declined`, authorized by
-  `authorizeResend("headers-only", …)` and not carrying `x-should-retry: false`) gets at most one
-  same-account resend after bounded jittered backoff (`RETRY_AFTER_CEILING_MS` cap honoring
-  `Retry-After`), while transport throws, non-503 statuses, client aborts, and draining stop
-  without resending. A 429 cools the account in the generic OAuth pool (`rotateGenericOAuthAccountOn429`) at once, for
-  `Retry-After` or the pool's default minute, so agy's next `loadCodeAssist` moves the caller. A bounded copy of the
+- **Single bounded 503 resend.** No translation. An unstarted headers-only upstream HTTP 503
+  (`upstream-declined`, authorized by `authorizeResend("headers-only", …)` and not carrying
+  `x-should-retry: false`) gets at most one bounded jittered resend (`RETRY_AFTER_CEILING_MS` cap
+  honoring `Retry-After`), while transport throws, non-503 statuses, client aborts, and draining stop
+  without resending. Warm pinned sessions resend to the **same** account because Google scopes Gemini
+  implicit prompt caches per credential; cold or sessionless calls rotate to another healthy
+  same-project seat (tagged as a transient detour). A 429 cools the account in the generic OAuth pool
+  (`rotateGenericOAuthAccountOn429`) at once, scoped by model family for short (`<= 60 s`) transient
+  rate limits and account-wide for longer or spent holds; warm pinned sessions detour for a single
+  turn across a short transient cooldown without losing their persisted pin. A bounded copy of the
   429 is then read: a quota-exhausted body (`isQuotaExhaustedBody`), or a kept reading of any age that shows a whole
   Gemini bucket spent, lengthens the hold (`agySpentHoldSeconds`) until that bucket resets, else for Google's stated
   delay, at most `SPENT_RECHECK_MS` (8 hours) less a fixed per-account stagger of up to an hour, so accounts held
@@ -125,10 +128,10 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   otherwise it keeps its pinned account. A session leaves its account early only if that account cools
   (HTTP 429 or spent hold), is paused or marked for reauth, or no longer owns `request.project` (with
   `writeTrajectoryAcls` staying on the pinned/usable account even while cooling). Calling
-  `coolAgyAccount` on a native account-wide, non-immediate hold records the seat release so
-  `prompt_cache.outcome` can attribute the move to `pool_usage_limit`. An immediate `Retry-After`,
-  including another spelling of zero, does not record a release; translated family cooldowns do not
-  update the account-wide record.
+  `coolAgyAccount` on a long (`> 60 s`) or spent hold records the seat release so
+  `prompt_cache.outcome` can attribute the move to `pool_usage_limit`. Short (`<= 60 s`) transient
+  rate limits and immediate `Retry-After` values do not record a release or evict warm session pins;
+  translated family cooldowns do not update the account-wide record.
 - **One-shot active-account steering (`PUT /api/oauth/accounts/active`).** Setting the active
   `google-antigravity` account commits `commitOAuthAccountSelection` and records a one-shot
   `noteAgyManualSelection` consumed (`takeAgyManualSelection`) by the next unbound conversation or truly

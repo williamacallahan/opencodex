@@ -412,7 +412,8 @@ function eligibleIdsIn(
   return set.accounts
     .filter(account => account.paused !== true
       && (providerName === "kiro" ? kiroAutoSelection(account, now).autoSelectable
-        : account.needsReauth !== true && !isCooled(providerName, account.id, now, family)))
+        : account.needsReauth !== true && !isCooled(providerName, account.id, now)
+          && (!family || !isCooled(providerName, account.id, now, family))))
     .map(account => account.id);
 }
 

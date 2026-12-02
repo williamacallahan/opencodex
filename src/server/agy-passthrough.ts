@@ -716,13 +716,20 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
 }
 
 /** Cool an account in the generic OAuth pool; it needs no translatable provider row, only the OAuth row it keys on. */
-function coolAgyAccount(config: OcxConfig, accountId: string, retryAfterSeconds: number | null): void {
+function coolAgyAccount(
+  config: OcxConfig,
+  accountId: string,
+  retryAfterSeconds: number | null,
+  requestedModelId: string | null = null,
+): void {
   const poolRow: OcxProviderConfig = { adapter: "google", authMode: "oauth", baseUrl: REGISTRY_ORIGIN };
   const poolView: OcxConfig = { ...config, providers: { ...config.providers, [ANTIGRAVITY_OAUTH_STORE_KEY]: poolRow } };
   const now = Date.now();
-  if (retryAfterSeconds !== 0) recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+  const longHold = retryAfterSeconds !== null && retryAfterSeconds > 60;
+  if (longHold) recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
   const retryAfter = retryAfterSeconds === null ? null : String(retryAfterSeconds);
-  rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfter, now, null, false);
+  const scopedModel = longHold ? null : requestedModelId;
+  rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfter, now, scopedModel, false);
 }
 
 /**
@@ -889,8 +896,10 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }
     if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
 
+    let agyDecision: { readonly warmPinned?: boolean; readonly detour?: boolean } = {};
     const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
-      project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist", session: body.session,
+      project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist", session: body.session, model: body.model,
+      onDecision: meta => { agyDecision = meta; },
     });
     if (choice.kind !== "account") return abandonLocal(choiceRefusal(choice), choice.kind);
     // Captured with the account choice: a roster change or another sign-in in the slot fences the quota write.
@@ -922,6 +931,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       provider: ANTIGRAVITY_OAUTH_STORE_KEY,
       cacheHistoryModel: null,
       accountLogLabel: oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY),
+      ...(agyDecision.detour ? { affinity: "detour" as const, affinityReason: "transient" as const } : {}),
       ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
       metricsProtocol,
       ...admissionFields(admission),
@@ -1046,9 +1056,10 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
             settle(503);
             return refuseLocal(503, "hub is restarting", "draining", {}, true);
           }
-          // When another healthy seat can serve this call (same project owner, or project-less loadCodeAssist),
-          // rotate off the 503 seat for the bounded pre-header retry.
-          if (parts.recheckRun === undefined) {
+          // Warm pinned conversations keep their credential on a headers-only 503 resend because Google
+          // scopes Gemini implicit prompt caches per credential. Cold or sessionless calls rotate to another
+          // healthy same-project seat when one is available.
+          if (parts.recheckRun === undefined && !agyDecision.warmPinned) {
             const alternateId = chooseAgy503RetryAccount(activeAccountId, project);
             if (alternateId) {
               try {
@@ -1059,6 +1070,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
                 headers.set("authorization", `Bearer ${snapshot.accessToken}`);
                 responseMask = createPassthroughMask(headers, snapshot.accessToken);
                 logCtx.accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
+                logCtx.affinity = "detour";
+                logCtx.affinityReason = "transient";
               } catch { /* fall back to retrying the current seat */ }
             }
           }
@@ -1079,10 +1092,17 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       const header = upstream.headers.get("retry-after");
       const now = Date.now();
       const statedMs = parseRetryAfterMs(header, now, { preserveServerDelay: true });
-      const seconds = statedMs === undefined ? remainingAgyHoldSeconds(activeAccountId, now)
-        : extendAgyHold(activeAccountId, Math.ceil(statedMs / 1000), now);
+      const statedSeconds = statedMs === undefined ? undefined : Math.ceil(statedMs / 1000);
+      const seconds = statedSeconds === undefined ? remainingAgyHoldSeconds(activeAccountId, now)
+        : statedSeconds > 60 ? extendAgyHold(activeAccountId, statedSeconds, now)
+        : Math.max(statedSeconds, remainingAgyHoldSeconds(activeAccountId, now) ?? 0);
       // A parsed immediate delay (zero or a past HTTP date) is not a seat release.
-      coolAgyAccount(config, activeAccountId, seconds ?? (parseRetryAfterMs(header, now, { preserveImmediate: true }) !== undefined ? 0 : null));
+      coolAgyAccount(
+        config,
+        activeAccountId,
+        seconds ?? (parseRetryAfterMs(header, now, { preserveImmediate: true }) !== undefined ? 0 : null),
+        body.model ?? null,
+      );
     }
     // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
     if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});
