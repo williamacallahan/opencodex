@@ -1,4 +1,4 @@
-import { resolveEnvValue, saveConfigPreservingClaudeCode } from "../config";
+import { saveConfigPreservingClaudeCode } from "../config";
 import type { OcxConfig, OcxProviderConfig } from "../types";
 import type { ProviderRegistryEntry } from "./registry";
 import { isGcpCredentialMaterial } from "../lib/gcp-adc";
@@ -11,6 +11,7 @@ import {
   keychainReferenceBelongsToProvider,
   probeProviderKeychain,
   providerKeychainEntry,
+  resolveProviderApiKey,
 } from "./api-key-resolve";
 
 // The read-path (reference predicates, the OS entry factory, resolveProviderApiKey, the probe
@@ -87,7 +88,7 @@ export function storeProviderKeyInKeychain(config: OcxConfig, name: string): { o
   try {
     for (const entry of pool) {
       if (entry.key.startsWith(GCP_CREDENTIAL_MARKER_PREFIX) || isKeychainReference(entry.key)) continue;
-      const secret = resolveEnvValue(entry.key);
+      const secret = resolveProviderApiKey(entry.key, name);
       if (!secret) continue; // unresolved env reference stays as-is
       const account = `${name}/${entry.id}`;
       writeVerified(account, secret);
@@ -96,7 +97,7 @@ export function storeProviderKeyInKeychain(config: OcxConfig, name: string): { o
     }
     if (provider.apiKey && !provider.apiKey.startsWith(GCP_CREDENTIAL_MARKER_PREFIX) && !isKeychainReference(provider.apiKey)) {
       const active = pool.find(e => e.key === provider.apiKey || (isKeychainReference(e.key) && false));
-      const secret = resolveEnvValue(provider.apiKey);
+      const secret = resolveProviderApiKey(provider.apiKey, name);
       if (secret) {
         if (active) {
           // Mirror the pool reference so failover keeps comparing equal strings.

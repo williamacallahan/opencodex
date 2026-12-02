@@ -15,7 +15,8 @@
  */
 
 import { signalWithTimeout } from "../lib/abort";
-import { assertUrlResolvesPublic } from "../lib/destination-policy";
+import { resolvePublicAddresses } from "../lib/destination-policy";
+import { PinnedHttpError, pinnedHttpPost } from "../lib/pinned-http";
 import { cancelResponseBodyBestEffort } from "../lib/upstream-retry";
 import type { QuotaResetEvent } from "./reset-detector";
 import type { ResolvedQuotaResetNotify } from "./reset-notify-config";
@@ -93,28 +94,28 @@ async function deliverWebhook(
   if (url === undefined) return { sink: "webhook", ok: true };
 
   // An operator-supplied URL is an SSRF surface: this process can reach loopback services and
-  // cloud metadata endpoints that the operator's browser cannot. The repository already owns
-  // this policy, so the check is reused rather than reinvented. Self-hosted receivers opt in.
-  if (!config.allowPrivateNetwork) {
-    try {
-      await assertUrlResolvesPublic(url);
-    } catch {
-      return { sink: "webhook", ok: false, reason: "blocked-destination" };
-    }
+  // cloud metadata endpoints that the operator's browser cannot. Resolve and pin addresses here
+  // unconditionally so DNS rebinding cannot redirect after validation; even with
+  // allowPrivateNetwork enabled, metadata/link-local/unspecified targets remain refused.
+  let pinned: { address: string; family: number };
+  try {
+    const resolved = await resolvePublicAddresses(url, {
+      context: "webhook URL",
+      allowPrivateNetwork: config.allowPrivateNetwork,
+    });
+    pinned = resolved.addresses.find(answer => answer.family === 4) ?? resolved.addresses[0]!;
+  } catch {
+    return { sink: "webhook", ok: false, reason: "blocked-destination" };
   }
 
   const timeout = signalWithTimeout(config.timeoutMs);
   try {
-    const response = await fetch(url, {
-      method: "POST",
+    const response = await pinnedHttpPost(url, pinned, json, timeout.signal, {
       headers: { "content-type": "application/json" },
-      body: json,
-      // The destination check above validated THIS url. Following a redirect would send the
-      // payload somewhere unvalidated, so a hop is refused rather than re-validated: the
-      // operator can configure the final URL directly, which is the stance
-      // providerRedirectError already takes for provider traffic.
-      redirect: "manual",
-      signal: timeout.signal,
+      connectTimeoutMs: config.timeoutMs,
+      firstByteTimeoutMs: config.timeoutMs,
+      inactivityTimeoutMs: config.timeoutMs,
+      context: "webhook URL",
     });
     // Nothing reads the body, and an undrained response holds the connection open.
     cancelResponseBodyBestEffort(response);
@@ -124,8 +125,15 @@ async function deliverWebhook(
     if (!response.ok) return { sink: "webhook", ok: false, reason: "http-error" };
     return { sink: "webhook", ok: true };
   } catch (error) {
-    const aborted = error instanceof Error
-      && (error.name === "TimeoutError" || error.name === "AbortError");
+    const aborted = error instanceof Error && (
+      error.name === "TimeoutError"
+      || error.name === "AbortError"
+      || (error instanceof PinnedHttpError && (
+        error.code === "connect_timeout"
+        || error.code === "first_byte_timeout"
+        || error.code === "inactivity_timeout"
+      ))
+    );
     return { sink: "webhook", ok: false, reason: aborted ? "timeout" : "http-error" };
   } finally {
     // Without this the timer keeps the event loop alive for up to timeoutMs after a fast

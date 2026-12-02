@@ -676,6 +676,11 @@ export async function liveCallCreateModel(body: ArrayBuffer, contentType: string
  * so a native join is undefined here and the external path in `audio-live.ts`
  * supplies the model its binding stored.
  */
+export function hasDuplicateLiveQueryModel(target: LiveSidebandTarget): boolean {
+  if (target.style !== "realtime-standalone" && target.style !== "frameless-standalone") return false;
+  return new URLSearchParams(target.query).getAll("model").length > 1;
+}
+
 export function liveSidebandModel(target: LiveSidebandTarget): string | undefined {
   if (target.style === "realtime-standalone" || target.style === "frameless-standalone") {
     return new URLSearchParams(target.query).get("model")?.trim() || undefined;
@@ -831,6 +836,9 @@ export async function handleLive(
   turnAdmissionLease?: AdmissionLease,
   admission?: DataPlaneAdmission,
 ): Promise<Response> {
+  if (codexCompatibleUrl(req.url).searchParams.getAll("model").length > 1) {
+    return formatErrorResponse(400, "invalid_request_error", "Duplicate model query parameter");
+  }
   const inboundContentType = req.headers.get("content-type") ?? "application/octet-stream";
   const inboundBodyOrError = await readRequestBodyCapped(req, LIVE_REQUEST_MAX_BYTES);
   if (inboundBodyOrError instanceof Response) return inboundBodyOrError;
@@ -966,6 +974,9 @@ export async function resolveLiveSidebandUpgrade(
   turnAdmissionLease?: AdmissionLease,
   admission?: DataPlaneAdmission,
 ): Promise<{ headers: Record<string, string>; upstreamWsUrl: string; authContext?: CodexAuthContext; recordOutcome?: LiveRelayTarget["recordOutcome"] } | Response> {
+  if (hasDuplicateLiveQueryModel(target)) {
+    return formatErrorResponse(400, "invalid_request_error", "Duplicate model query parameter");
+  }
   const relay = await resolveLiveRelay(req, config, logCtx, turnAdmissionLease, {
     admission,
     model: liveSidebandModel(target),

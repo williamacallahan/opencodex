@@ -182,7 +182,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${deadPort}` },
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${deadPort}`, allowPrivateNetwork: true },
       },
     };
     saveConfig(config);
@@ -234,7 +234,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin },
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
       },
     };
     saveConfig(config);
@@ -426,7 +426,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${port}` },
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${port}`, allowPrivateNetwork: true },
       },
     };
     saveConfig(config);
@@ -583,7 +583,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin },
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
       },
     };
     saveConfig(config);
@@ -666,7 +666,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin },
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
       },
     };
     saveConfig(config);
@@ -759,7 +759,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}` },
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
       },
     };
     saveConfig(config);
@@ -809,7 +809,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       defaultProvider: "google-antigravity",
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
-      providers: { "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: "http://127.0.0.1:1" } },
+      providers: { "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: "http://127.0.0.1:1", allowPrivateNetwork: true } },
     };
     saveConfig(config);
     bindNativeHarnessConfig(config);
@@ -852,7 +852,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}` },
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
       },
     };
     saveConfig(config);
@@ -904,7 +904,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       apiKeys: [{ id: "k1", key: hubKey }],
       nativeHarnessOnly: true,
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}` },
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
       },
     };
     saveConfig(config);

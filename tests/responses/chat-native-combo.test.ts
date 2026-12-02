@@ -240,6 +240,10 @@ describe("native Chat candidates in a combo", () => {
       [{ provider: "a", model: "deepseek-v4.1-flash" }],
       NATIVE_ON,
     );
+    config.apiKeys = [
+      { id: "fixture-owner", name: "fixture-owner", key: "ocx_data_fixture_owner", createdAt: "2026-01-01T00:00:00.000Z" },
+      { id: "fixture-foreign", name: "fixture-foreign", key: "ocx_data_fixture_foreign", createdAt: "2026-01-01T00:00:00.000Z" },
+    ];
     const owner: DataPlaneAdmission = {
       kind: "configured", keyId: "fixture-owner", source: "dedicated", contextPrincipalId: "principal-owner",
     };

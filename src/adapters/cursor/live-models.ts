@@ -20,6 +20,12 @@ import { fromBinary } from "@bufbuild/protobuf";
 import type { UpstreamHttpVersion } from "../../types";
 import { readBoundedResponseBytes } from "../../lib/bounded-body";
 import {
+  DestinationDnsResolutionError,
+  providerDestinationConfigError,
+  resolvePublicAddresses,
+} from "../../lib/destination-policy";
+import { ProviderOutboundPolicyError, providerOutboundPost } from "../../lib/provider-outbound";
+import {
   isPinnedHttp1,
   UpstreamHttpVersionTargetError,
   withUpstreamHttpVersionValue,
@@ -39,6 +45,7 @@ export interface CursorUsableModelsOptions {
   clientVersion?: string;
   timeoutMs?: number;
   upstreamHttpVersion?: UpstreamHttpVersion;
+  allowPrivateNetwork?: boolean;
   /** Test/embedding seam. Production discovery uses Bun's global fetch in HTTP/1.1 mode. */
   fetch?: typeof globalThis.fetch;
 }
@@ -77,6 +84,19 @@ export async function fetchCursorUsableModels(opts: CursorUsableModelsOptions): 
   });
 }
 
+function isLoopbackDiscoveryLiteral(url: URL): boolean {
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return host === "127.0.0.1" || host === "::1" || host === "localhost" || host.endsWith(".localhost");
+}
+
+function isCanonicalCursorOrigin(rawUrl: string): boolean {
+  try {
+    return new URL(rawUrl).origin === "https://api2.cursor.sh";
+  } catch {
+    return false;
+  }
+}
+
 function resolveCursorDiscoveryBaseUrl(raw: string): { ok: true; baseUrl: string } | Extract<CursorUsableModelsResult, { ok: false }> {
   const baseUrl = raw.replace(/\/+$/, "");
   let parsed: URL;
@@ -88,11 +108,8 @@ function resolveCursorDiscoveryBaseUrl(raw: string): { ok: true; baseUrl: string
   if (parsed.protocol === "https:") return { ok: true, baseUrl };
   // Local h2c fixtures (and an operator loopback proxy) never leave the machine.
   // Anything else with a Bearer token must be HTTPS, matching providerOutbound POST.
-  if (parsed.protocol === "http:") {
-    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    if (host === "127.0.0.1" || host === "::1" || host === "localhost" || host.endsWith(".localhost")) {
-      return { ok: true, baseUrl };
-    }
+  if (parsed.protocol === "http:" && isLoopbackDiscoveryLiteral(parsed)) {
+    return { ok: true, baseUrl };
   }
   return { ok: false, error: "transport", detail: "Cursor discovery URL must use HTTPS" };
 }
@@ -152,6 +169,13 @@ async function fetchCursorUsableModelsHttp1Once(opts: CursorUsableModelsOptions)
   } catch {
     return { ok: false, error: "transport", detail: "Cursor HTTP/1.1 discovery base URL is invalid" };
   }
+  const syncDestinationError = providerDestinationConfigError("cursor", {
+    baseUrl: requestUrl,
+    allowPrivateNetwork: opts.allowPrivateNetwork,
+  });
+  if (syncDestinationError) {
+    return { ok: false, error: "policy", detail: syncDestinationError };
+  }
   const timeoutMs = opts.timeoutMs ?? 8000;
   const controller = new AbortController();
   let timedOut = false;
@@ -160,13 +184,23 @@ async function fetchCursorUsableModelsHttp1Once(opts: CursorUsableModelsOptions)
     controller.abort(new DOMException(`No response within ${timeoutMs}ms`, "TimeoutError"));
   }, timeoutMs);
   try {
-    const init = withUpstreamHttpVersionValue(requestUrl, {
-      method: "POST",
-      headers: cursorDiscoveryHeaders(opts),
-      redirect: "manual",
-      signal: controller.signal,
-    }, opts.upstreamHttpVersion);
-    const response = await (opts.fetch ?? globalThis.fetch)(requestUrl, init);
+    const response = opts.fetch
+      ? await opts.fetch(requestUrl, withUpstreamHttpVersionValue(requestUrl, {
+          method: "POST",
+          headers: cursorDiscoveryHeaders(opts),
+          redirect: "manual",
+          signal: controller.signal,
+        }, opts.upstreamHttpVersion))
+      : await providerOutboundPost("cursor", {
+          baseUrl: requestUrl,
+          allowPrivateNetwork: opts.allowPrivateNetwork,
+        }, requestUrl, {
+          headers: cursorDiscoveryHeaders(opts),
+          body: "",
+          signal: controller.signal,
+        }, {
+          isCanonicalUrl: () => isCanonicalCursorOrigin(requestUrl),
+        });
     if (response.status === 401 || response.status === 403) {
       void response.body?.cancel().catch(() => undefined);
       return { ok: false, error: "auth", detail: `HTTP ${response.status}` };
@@ -189,7 +223,11 @@ async function fetchCursorUsableModelsHttp1Once(opts: CursorUsableModelsOptions)
     }
     return decodeCursorUsableModels(body.bytes);
   } catch (error) {
-    if (error instanceof UpstreamHttpVersionTargetError) {
+    if (
+      error instanceof UpstreamHttpVersionTargetError
+      || error instanceof ProviderOutboundPolicyError
+      || error instanceof DestinationDnsResolutionError
+    ) {
       return { ok: false, error: "policy", detail: error.message };
     }
     return timedOut
@@ -202,6 +240,30 @@ async function fetchCursorUsableModelsHttp1Once(opts: CursorUsableModelsOptions)
 
 async function fetchCursorUsableModelsHttp2Once(opts: CursorUsableModelsOptions): Promise<CursorUsableModelsResult> {
   const baseUrl = (opts.baseUrl ?? "https://api2.cursor.sh").replace(/\/+$/, "");
+  let parsedBase: URL;
+  try {
+    parsedBase = new URL(baseUrl);
+  } catch {
+    return { ok: false, error: "transport", detail: "Cursor discovery URL is invalid" };
+  }
+  const allowPrivateNetwork = opts.allowPrivateNetwork ?? isLoopbackDiscoveryLiteral(parsedBase);
+  const canonical = isCanonicalCursorOrigin(baseUrl);
+  let pinned: { address: string; family: number };
+  try {
+    const resolved = await resolvePublicAddresses(baseUrl, {
+      context: "Cursor discovery URL",
+      allowPrivateNetwork,
+      allowBenchmarkAddresses: canonical,
+      allowMihomoIpv6FakeIp: canonical,
+    });
+    pinned = resolved.addresses.find(answer => answer.family === 4) ?? resolved.addresses[0]!;
+  } catch (error) {
+    return {
+      ok: false,
+      error: "policy",
+      detail: error instanceof Error ? error.message : "Cursor discovery destination was blocked",
+    };
+  }
   const timeoutMs = opts.timeoutMs ?? 8000;
 
   return new Promise<CursorUsableModelsResult>(resolve => {
@@ -232,7 +294,7 @@ async function fetchCursorUsableModelsHttp2Once(opts: CursorUsableModelsOptions)
        ":method": "POST",
        ":path": CURSOR_GET_USABLE_MODELS_PATH,
        ...cursorDiscoveryHeaders(opts),
-    }, credentialScope);
+    }, credentialScope, pinned);
    } catch {
      return close({ ok: false, error: "transport", detail: "HTTP/2 request setup failed" });
    }

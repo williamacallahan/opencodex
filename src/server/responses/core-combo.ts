@@ -477,7 +477,7 @@ export async function executeComboResponses(
     const member = combo.targets.find(target => legacyResponseOwnerMatches(owner, config, targetKey(target), req.headers));
     legacyTarget = member && targetKey(member);
     return legacyTarget !== undefined;
-  });
+  }, replayPrincipal.clientPrincipalId);
   const localExpansion = isLegacyResponseExpansion(body);
   const replayFailure = previousResponseReplayFailure(body);
   if (replayFailure?.reason === "scope_mismatch") {
@@ -519,7 +519,7 @@ export async function executeComboResponses(
     previousResponseInputExpanded: body !== rawBody
       && typeof (body as { previous_response_id?: unknown }).previous_response_id === "string",
     providerContinuation: body !== rawBody && requestedPreviousId
-      ? previousResponseProviderState(requestedPreviousId)
+      ? previousResponseProviderState(requestedPreviousId, replayPrincipal.clientPrincipalId)
       : undefined,
     recoveredPlaintext: false,
   };

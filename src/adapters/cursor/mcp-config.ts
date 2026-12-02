@@ -1,4 +1,5 @@
 import type { OcxProviderConfig } from "../../types";
+import type { OcxRuntimeRole } from "../../types/config";
 
 /**
  * One MCP server opencodex starts/connects and exposes to the Cursor agent as callable tools.
@@ -32,7 +33,8 @@ export interface ResolvedMcpServer extends CursorMcpServerConfig {
  * Resolve the enabled, connectable MCP servers from a provider config. A server is
  * connectable only if it declares either a `command` (stdio) or a `url` (http).
  */
-export function resolveMcpServers(provider: OcxProviderConfig): ResolvedMcpServer[] {
+export function resolveMcpServers(provider: OcxProviderConfig, runtimeRole?: OcxRuntimeRole): ResolvedMcpServer[] {
+  if (runtimeRole === "hub") return [];
   const raw = provider.mcpServers;
   if (!raw) return [];
   return Object.entries(raw)

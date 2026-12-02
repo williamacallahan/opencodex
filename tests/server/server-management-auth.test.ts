@@ -1156,7 +1156,7 @@ describe("management and data-plane credential separation", () => {
     const headers = { Host: "hub.example.test", "Tailscale-User-Login": "alice@example.test" };
     try {
       const spoofedPublic = await fetch(new URL("/opencodex-session", server.url), { headers });
-      expect(spoofedPublic.status).toBe(401);
+      expect(spoofedPublic.status).toBe(404);
 
       const wrongUser = await fetch(`http://127.0.0.1:${managementPort}/opencodex-session`, {
         headers: { ...headers, "Tailscale-User-Login": "mallory@example.test" },
@@ -1169,7 +1169,7 @@ describe("management and data-plane credential separation", () => {
         expect(issued.status).toBe(401);
         const rememberHeaders = { Host: "hub.example.test", Origin: "https://hub.example.test", "x-opencodex-api-key": "admin-secret" };
         const publicRefusal = await fetch(new URL("/api/session/remember", server.url), { method: "POST", headers: rememberHeaders });
-        expect(publicRefusal.status).toBe(403);
+        expect(publicRefusal.status).toBe(404);
         const wrongOrigin = await fetch(`http://127.0.0.1:${managementPort}/api/session/remember`, {
           method: "POST", headers: { ...rememberHeaders, Origin: "https://attacker.example.test" },
         });
@@ -1453,7 +1453,7 @@ describe("management and data-plane credential separation", () => {
         headers,
         body: JSON.stringify({ grant: created.grant }),
       });
-      expect(publicAttempt.status).toBe(401);
+      expect(publicAttempt.status).toBe(404);
       expect(publicAttempt.headers.get("access-control-allow-origin")).not.toBe("https://hub.example.test");
       expect(state.pairingGrants.size).toBe(1);
 

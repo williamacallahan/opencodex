@@ -698,7 +698,7 @@ export async function prepareResponsesTransport(
   /** Bind the negotiated wire adapter and its built requests to the serving credential's authority. */
   const resolveSelectionAdapter = (provider: OcxProviderConfig, retention = config.cacheRetention): ProviderAdapter => {
     if (copilotAutoAdapter) provider = { ...provider, adapter: copilotAutoAdapter };
-    const resolved = resolveAdapter(provider, retention, route.providerName);
+    const resolved = resolveAdapter(provider, retention, route.providerName, config.runtimeRole);
     bindClaudeToolLoading(resolved, provider);
     bindSharedCodexWireIdentity(resolved, provider, req.headers, options.admission, admissionState.authCtx.kind, options.claudeCodexWire);
     if (route.provider.authMode === "forward") return resolved;

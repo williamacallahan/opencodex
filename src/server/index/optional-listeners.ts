@@ -19,6 +19,7 @@ import { linkManagementRouteAllowed } from "../../link/management-routes";
 import { linkChildParityRouteAllowed } from "../../link/child-parity";
 import { saveConfigPreservingClaudeCode } from "../../config/live-reconcile";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
+import { closeRevokedKeyWebSockets } from "../ws-revocation";
 import { startJevQuotaActivation } from "../../combos/jev-quota-activation";
 import { createLocalControlListener } from "./local-control-listener";
 import { createCatalogPullRecorder, type CatalogPull, type CatalogPullRecorder } from "../../link/child-catalog-freshness";
@@ -99,6 +100,7 @@ export function createOptionalListenerSet<T>(linkDeps: LinkListenerDeps = {},
       try {
         saveConfigPreservingClaudeCode(activeConfig);
         reconcileLiveStateStores();
+        closeRevokedKeyWebSockets(id);
       } catch (error) {
         activeConfig.apiKeys = before;
         throw error;

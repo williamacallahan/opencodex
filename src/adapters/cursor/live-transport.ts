@@ -560,13 +560,17 @@ class LiveCursorTransport implements CursorTransport {
     this.activeClientToolFinalizeGraceMs = this.clientToolFinalizeGraceMs;
     this.streamHealthClock = input.streamHealthClock ?? REAL_STREAM_HEALTH_CLOCK;
     // Desktop (computer-use / record-screen) executors are available even with no MCP servers.
-    this.desktopDeps = desktopDepsFromConfig(input.provider.desktopExecutor);
+    this.desktopDeps = desktopDepsFromConfig(input.provider.desktopExecutor, input.runtimeRole);
     this.execContext = {
       ...this.desktopDeps,
       sessionId: this.shellOwnerId,
-      unsafeAllowNativeLocalExec: effectiveCursorNativeExecAllow(input.provider, input.requestDeclaresFullAccess === true),
+      unsafeAllowNativeLocalExec: effectiveCursorNativeExecAllow(
+        input.provider,
+        input.requestDeclaresFullAccess === true,
+        input.runtimeRole,
+      ),
     };
-    const servers = resolveMcpServers(input.provider);
+    const servers = resolveMcpServers(input.provider, input.runtimeRole);
     if (servers.length > 0) {
       this.mcpManager = new CursorMcpManager(servers, {
         log: message => console.warn(message),
@@ -599,7 +603,11 @@ class LiveCursorTransport implements CursorTransport {
             ...mcpDepsFromManager(this.mcpManager!),
             mcpToolDefs,
             sessionId: this.shellOwnerId,
-            unsafeAllowNativeLocalExec: effectiveCursorNativeExecAllow(this.input.provider, this.input.requestDeclaresFullAccess === true),
+            unsafeAllowNativeLocalExec: effectiveCursorNativeExecAllow(
+              this.input.provider,
+              this.input.requestDeclaresFullAccess === true,
+              this.input.runtimeRole,
+            ),
           };
         } catch (err) {
           throw new Error(`Cursor MCP preparation failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });

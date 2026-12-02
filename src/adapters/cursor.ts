@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AdapterEvent, OcxProviderConfig } from "../types";
+import type { OcxRuntimeRole } from "../types/config";
 import type { ProviderAdapter } from "./base";
 import { decodeCursorJwtPayload } from "../oauth/cursor";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
@@ -86,6 +87,7 @@ export interface CursorAdapterDeps {
   kv?: CursorKvStore;
   /** Test seam: observe/replace context-usage rekeying on conversation-id rotation. */
   rekeyContextUsage?: (fromConversationId: string, toConversationId: string) => void;
+  runtimeRole?: OcxRuntimeRole;
 }
 
 function safeCursorTransportError(err: unknown, sizeContext?: CursorSizeContext): string {
@@ -401,6 +403,7 @@ export function createCursorAdapter(provider: OcxProviderConfig, deps: CursorAda
               translatorBudget: incoming.translatorBudget,
               requestDeclaresFullAccess: cursorRequestDeclaresFullAccess(activeRequest),
               sessionId: activeRequest.conversationId,
+              ...(deps.runtimeRole ? { runtimeRole: deps.runtimeRole } : {}),
               ...(incoming.providerFetch ? { fetch: incoming.providerFetch } : {}),
             },
             activeRequest,

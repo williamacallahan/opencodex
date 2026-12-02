@@ -5,7 +5,8 @@ import type { SidecarSettings } from "./executor";
 import type { CodexAuthPolicyConfig } from "../codex/auth-context";
 import { isCodexReserveRequestEligible } from "../codex/loopback-target";
 import type { DataPlaneAdmission } from "../server/auth-cors";
-import type { ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
+import { resolveAdmissionModelScope, routeAllowedByScope, scopeAllowsProvider, type AdmissionModelScope } from "../server/admission-model-scope";
+import { listOpenAiForwardSidecarCandidates, type ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
 import { resolveSidecarAuth, resolveAnthropicHelperInstance, withAnthropicHelperRefusal } from "../sidecar/auth";
 import { validateXaiSearchOptions, type XaiSearchOptions } from "./xai-executor";
 import type { OcxWebSearchSidecarConfig } from "../types";
@@ -128,15 +129,33 @@ export interface SidecarPlan {
   streamRoutedModelOutput: boolean;
 }
 
+function effectiveWebSearchScope(
+  config: OcxConfig,
+  options?: { admission?: Pick<DataPlaneAdmission, "source"> | DataPlaneAdmission; admissionScope?: AdmissionModelScope },
+): AdmissionModelScope | undefined {
+  if (options?.admissionScope) return options.admissionScope;
+  if (options?.admission && "kind" in options.admission) {
+    return resolveAdmissionModelScope(config, options.admission);
+  }
+  return undefined;
+}
+
 export function shouldResolveOpenAiWebSearchSidecar(
   config: OcxConfig,
   parsed: OcxParsedRequest,
   isPassthrough: boolean,
+  options?: { admission?: Pick<DataPlaneAdmission, "source"> | DataPlaneAdmission; admissionScope?: AdmissionModelScope },
 ): boolean {
   if (!parsed._webSearch || isPassthrough) return false;
   if (!toolChoiceToolPredicate(parsed.options.toolChoice)(buildWebSearchTool())) return false;
   const cfg = config.webSearchSidecar ?? {};
-  return cfg.enabled !== false && resolveSidecarBackend(cfg.backend) === "openai";
+  if (cfg.enabled === false || resolveSidecarBackend(cfg.backend) !== "openai") return false;
+  const scope = effectiveWebSearchScope(config, options);
+  if (!scope) return true;
+  if (scope.denyAll) return false;
+  const sidecarModel = cfg.model ?? DEFAULT_SIDECAR_MODEL;
+  const candidates = listOpenAiForwardSidecarCandidates(config);
+  return candidates.some(candidate => routeAllowedByScope(scope, { providerName: candidate.providerName, modelId: sidecarModel }));
 }
 
 /**
@@ -153,7 +172,8 @@ export function planWebSearch(
   modelId: string,
   openAiSidecar?: ResolvedOpenAiForwardSidecar,
   options: {
-    admission?: Pick<DataPlaneAdmission, "source">;
+    admission?: Pick<DataPlaneAdmission, "source"> | DataPlaneAdmission;
+    admissionScope?: AdmissionModelScope;
     codexAuthPolicy?: CodexAuthPolicyConfig;
     providerName?: string;
   } = {},
@@ -162,6 +182,8 @@ export function planWebSearch(
   if (!toolChoiceToolPredicate(parsed.options.toolChoice)(buildWebSearchTool())) return undefined;
   const cfg = config.webSearchSidecar ?? {};
   if (cfg.enabled === false) return undefined;
+  const admissionScope = effectiveWebSearchScope(config, options);
+  if (admissionScope?.denyAll) return undefined;
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const routedModelStallTimeoutMs = resolveRoutedModelStallTimeoutMs(cfg.routedModelStallTimeoutMs);
   // Same `?? 200_000` default the server applies when threading connectTimeoutMs into the loop.
@@ -195,12 +217,15 @@ export function planWebSearch(
   // exists; an EXPLICIT anthropic choice with no usable credential FAILS CLOSED (no plan) rather than
   // silently borrowing ChatGPT credentials (audit round-2 F1).
   if (backend === "anthropic") {
-    if (!anthropicSidecar) return undefined;
+    const sidecarModel = cfg.model ?? DEFAULT_ANTHROPIC_SIDECAR_MODEL;
+    if (!anthropicSidecar || !routeAllowedByScope(admissionScope, { providerName: anthropicSidecar.providerName, modelId: sidecarModel })) {
+      return undefined;
+    }
     return {
       backend: "anthropic",
       anthropicSidecar,
       hostedTool: parsed._webSearch,
-      settings: { model: cfg.model ?? DEFAULT_ANTHROPIC_SIDECAR_MODEL, reasoning, timeoutMs, describeImages },
+      settings: { model: sidecarModel, reasoning, timeoutMs, describeImages },
       maxSearches,
       routedModelStallTimeoutMs,
       stallTimeoutSec,
@@ -212,8 +237,11 @@ export function planWebSearch(
   // Same fail-closed stance as anthropic — an explicit choice with no usable credential
   // produces no plan instead of borrowing another login.
   if (backend === "xai") {
-    const xaiSidecar = findXaiSidecarProvider(config);
-    if (!xaiSidecar) return undefined;
+    const xaiSidecar = findXaiSidecarProvider(config, admissionScope);
+    const sidecarModel = cfg.model ?? DEFAULT_XAI_SIDECAR_MODEL;
+    if (!xaiSidecar || !routeAllowedByScope(admissionScope, { providerName: xaiSidecar.providerName, modelId: sidecarModel })) {
+      return undefined;
+    }
     const xaiOptions = xaiSearchOptionsFromConfig(cfg);
     if (validateXaiSearchOptions(xaiOptions)) return undefined;
     return {
@@ -221,7 +249,7 @@ export function planWebSearch(
       xaiSidecar,
       xaiSearchOptions: xaiOptions,
       hostedTool: parsed._webSearch,
-      settings: { model: cfg.model ?? DEFAULT_XAI_SIDECAR_MODEL, reasoning, timeoutMs, describeImages },
+      settings: { model: sidecarModel, reasoning, timeoutMs, describeImages },
       maxSearches,
       routedModelStallTimeoutMs,
       stallTimeoutSec,
@@ -232,13 +260,16 @@ export function planWebSearch(
   // Gemini backend (L8): explicit-only, authenticated by the stored Antigravity CCA
   // OAuth credential; requires the discovered projectId. Fail-closed like the others.
   if (backend === "gemini") {
-    const geminiSidecar = findGeminiSidecarProvider(config);
-    if (!geminiSidecar) return undefined;
+    const geminiSidecar = findGeminiSidecarProvider(config, admissionScope);
+    const sidecarModel = cfg.model ?? DEFAULT_GEMINI_SIDECAR_MODEL;
+    if (!geminiSidecar || !routeAllowedByScope(admissionScope, { providerName: geminiSidecar.providerName, modelId: sidecarModel })) {
+      return undefined;
+    }
     return {
       backend: "gemini",
       geminiSidecar,
       hostedTool: parsed._webSearch,
-      settings: { model: cfg.model ?? DEFAULT_GEMINI_SIDECAR_MODEL, reasoning, timeoutMs, describeImages },
+      settings: { model: sidecarModel, reasoning, timeoutMs, describeImages },
       maxSearches,
       routedModelStallTimeoutMs,
       stallTimeoutSec,
@@ -250,12 +281,15 @@ export function planWebSearch(
   // rides the plan object — core.ts reads it from config at unpack time; the plan
   // carries only a presence marker. Fail-closed without a key.
   if (backend === "exa") {
-    if (!cfg.exaApiKey) return undefined;
+    const sidecarModel = cfg.model ?? DEFAULT_SIDECAR_MODEL;
+    if (!cfg.exaApiKey || !scopeAllowsProvider(admissionScope, "exa") || !routeAllowedByScope(admissionScope, { providerName: "exa", modelId: sidecarModel })) {
+      return undefined;
+    }
     return {
       backend: "exa",
       exaConfigured: true,
       hostedTool: parsed._webSearch,
-      settings: { model: cfg.model ?? DEFAULT_SIDECAR_MODEL, reasoning, timeoutMs, describeImages },
+      settings: { model: sidecarModel, reasoning, timeoutMs, describeImages },
       maxSearches,
       routedModelStallTimeoutMs,
       stallTimeoutSec,
@@ -264,13 +298,16 @@ export function planWebSearch(
   }
 
   // OpenAI backend: needs a ChatGPT login (main) and a forward provider to reach server-side web_search.
-  if (!openAiSidecar) return undefined;
+  const sidecarModel = cfg.model ?? DEFAULT_SIDECAR_MODEL;
+  if (!openAiSidecar || !routeAllowedByScope(admissionScope, { providerName: openAiSidecar.providerName, modelId: sidecarModel })) {
+    return undefined;
+  }
   return {
     backend: "openai",
     forwardSidecar: openAiSidecar,
     hostedTool: parsed._webSearch,
     settings: {
-      model: cfg.model ?? DEFAULT_SIDECAR_MODEL, reasoning, timeoutMs, describeImages,
+      model: sidecarModel, reasoning, timeoutMs, describeImages,
       ...(isCodexReserveRequestEligible(options.codexAuthPolicy ?? config, options.admission) ? { reserveCompatibility: true } : {}),
     },
     maxSearches,

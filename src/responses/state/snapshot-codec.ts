@@ -20,6 +20,7 @@ export interface SnapshotLoadStore {
 interface LegacySnapshotState {
   createdAt?: unknown;
   clientThreadId?: unknown;
+  clientPrincipalId?: unknown;
   items?: unknown;
   providers?: OcxProviderContinuationState;
   conversationId?: unknown;
@@ -45,6 +46,9 @@ export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoa
   const clientThreadId = typeof rec.clientThreadId === "string" && rec.clientThreadId.trim().length > 0
     ? rec.clientThreadId.trim()
     : undefined;
+  const clientPrincipalId = typeof rec.clientPrincipalId === "string" && rec.clientPrincipalId.trim().length > 0
+    ? rec.clientPrincipalId.trim()
+    : undefined;
   // A malformed boundary degrades to "never skip" rather than to a bad index: an untrusted
   // snapshot must not be able to authorize dropping conversation history.
   const anchorFor = (itemCount: number): number | undefined => {
@@ -62,6 +66,7 @@ export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoa
       kind: "spill",
       createdAt: rec.createdAt,
       ...(clientThreadId ? { clientThreadId } : {}),
+      ...(clientPrincipalId ? { clientPrincipalId } : {}),
       // Item count is unknown until materialization, so accept any non-negative integer
       // here; the spill payload validator re-checks it against the real array.
       ...(anchorFor(Number.MAX_SAFE_INTEGER) !== undefined ? { providerOutputStart: anchorFor(Number.MAX_SAFE_INTEGER) } : {}),
@@ -92,6 +97,7 @@ export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoa
   const resident = store.measureResidentEntry(id, {
     createdAt: rec.createdAt,
     ...(clientThreadId ? { clientThreadId } : {}),
+    ...(clientPrincipalId ? { clientPrincipalId } : {}),
     items: rec.items,
     ...(anchorFor(rec.items.length) !== undefined ? { providerOutputStart: anchorFor(rec.items.length) } : {}),
     ...(providers ? { providers } : {}),

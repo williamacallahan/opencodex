@@ -189,6 +189,7 @@ describe("a caller-owned request waits out the startup policy binding", () => {
       cfg.codexMainAccountHardLockFallback = { model: "rescue/rescue-model" };
       cfg.providers.rescue = { adapter: "openai-responses", authMode: "key", apiKey: "fixture-rescue",
         baseUrl: "https://fallback.example/v1" };
+      if (source === "dedicated") cfg.apiKeys = [{ id: "fixture-admission", name: "fixture-admission", key: "ocx_data_fixture_admission", createdAt: "2026-01-01T00:00:00.000Z" }];
       let sends = 0;
       globalThis.fetch = (async () => { sends++; throw new Error("missing caller must not send"); }) as typeof fetch;
       const request = handleResponses(new Request("http://localhost/v1/responses", {

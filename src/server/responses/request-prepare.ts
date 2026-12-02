@@ -496,13 +496,16 @@ export async function prepareResponsesRequest(
   // for the same reason, and a surface that must tell siblings apart needs it too (#5033).
   const inboundOwnThreadId = req.headers.get("thread-id")?.trim() || undefined;
   const cursorClientThreadId = codexPoolAffinityKey(req.headers);
+  const inboundClientPrincipalId = options.replayPrincipal
+    ? options.replayPrincipal.clientPrincipalId
+    : resolveContextPrincipal(req, config, options.admission);
   const originalBody = body;
   if (options.comboReplaySnapshot) {
     copyPreviousResponseReplayProvenance(options.comboReplaySnapshot.sourceBody, body);
   } else {
     body = expandPreviousResponseInput(body, inboundClientThreadId, owner =>
       !options.policyFallbackCandidate && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride
-      && legacyResponseOwnerMatches(owner, config, originalSelector, req.headers));
+      && legacyResponseOwnerMatches(owner, config, originalSelector, req.headers), inboundClientPrincipalId);
     const replayFailure = previousResponseReplayFailure(body);
     if (replayFailure?.reason === "scope_mismatch") {
       // Bounded and content-free: no task scope and nothing about the retained entry.
@@ -635,7 +638,7 @@ export async function prepareResponsesRequest(
     if (previousResponseInputExpanded) parsed._previousResponseInputExpanded = true;
     const providerContinuationCandidate = options.comboReplaySnapshot
       ? options.comboReplaySnapshot.providerContinuation
-      : previousResponseProviderState(parsed.previousResponseId);
+      : previousResponseProviderState(parsed.previousResponseId, inboundClientPrincipalId);
     if (providerContinuationCandidate) parsed._providerContinuationCandidate = providerContinuationCandidate;
     if (inboundOwnThreadId) parsed._codexOwnThreadId = inboundOwnThreadId;
     if (inboundClientThreadId) {
@@ -688,9 +691,10 @@ export async function prepareResponsesRequest(
     return formatErrorResponse(400, "invalid_request_error", err instanceof Error ? err.message : String(err));
   }
   options.onRequestBodyRead?.();
-  const responseStateOptions = (force = false): { force?: boolean; clientThreadId?: string } => ({
+  const responseStateOptions = (force = false): { force?: boolean; clientThreadId?: string; clientPrincipalId?: string } => ({
     ...(force ? { force: true } : {}),
     ...(parsed._clientThreadId ? { clientThreadId: parsed._clientThreadId } : {}),
+    ...(inboundClientPrincipalId ? { clientPrincipalId: inboundClientPrincipalId } : {}),
   });
   const resolvedConversationId = conversationIdFromResponsesRequest({
     clientThreadId: parsed._clientThreadId,
@@ -725,10 +729,7 @@ export async function prepareResponsesRequest(
     // would become enough to read another caller's retained search result. Without a principal
     // bridgeSearchReplayScope yields no scope, so nothing is recorded or restored for it. The
     // field is always rewritten so an absent principal also clears one a reused holder carried.
-    const clientPrincipalId = options.replayPrincipal
-      ? options.replayPrincipal.clientPrincipalId
-      : resolveContextPrincipal(req, config, options.admission);
-    parsed._reasoningReplayScope = { ...parsed._reasoningReplayScope, clientPrincipalId };
+    parsed._reasoningReplayScope = { ...parsed._reasoningReplayScope, clientPrincipalId: inboundClientPrincipalId };
   }
   // Prefer a pre-populated id (routed Claude) over Responses headers that may be
   // absent or synthetically injected (session_id from prompt_cache_key). A Hermes-only id

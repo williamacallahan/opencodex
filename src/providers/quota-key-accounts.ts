@@ -64,7 +64,7 @@ export function cachedApiKeyQuota(
   let resolved: string | undefined;
   // resolveProviderApiKey swallows its own failures; the catch is belt-and-braces because this
   // runs on the dispatch path and must not throw there under any future change.
-  try { resolved = resolveProviderApiKey(key)?.trim(); } catch { return null; }
+  try { resolved = resolveProviderApiKey(key, name)?.trim(); } catch { return null; }
   if (!resolved) return null;
   const entry = cache.get(identity(name, provider, keyId, resolved));
   if (!entry || entry.unavailable || !entry.quota || entry.source === CODEX_LB_USAGE_SOURCE) return null;
@@ -83,7 +83,7 @@ export function setCachedProviderApiKeyQuotaForTests(
   quota: ProviderQuota | null,
   unavailable?: true,
 ): void {
-  const resolved = resolveProviderApiKey(key)?.trim();
+  const resolved = resolveProviderApiKey(key, name)?.trim();
   if (!resolved) return;
   remember(identity(name, provider, keyId, resolved), { ts: Date.now(), quota, ...(unavailable ? { unavailable } : {}) });
 }
@@ -172,7 +172,7 @@ export async function readProviderApiKeyQuotas(
   const generation = epoch;
   return mapQuotaRoster(rows, async row => {
     let resolved: string | undefined;
-    try { resolved = resolveProviderApiKey(row.key)?.trim(); } catch { /* unavailable */ }
+    try { resolved = resolveProviderApiKey(row.key, name)?.trim(); } catch { /* unavailable */ }
     const key = resolved ? identity(name, providerSnapshot, row.id, resolved) : null;
     const isCurrent = () => {
       if (epoch !== generation || !key) return false;
@@ -181,7 +181,7 @@ export async function readProviderApiKeyQuotas(
       const entry = roster(current).find(candidate => candidate.id === row.id);
       if (!entry) return false;
       try {
-        const currentKey = resolveProviderApiKey(entry.key)?.trim();
+        const currentKey = resolveProviderApiKey(entry.key, name)?.trim();
         return !!currentKey && identity(name, current, row.id, currentKey) === key;
       } catch { return false; }
     };

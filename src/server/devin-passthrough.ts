@@ -6,6 +6,7 @@
 import { createHash, randomInt } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { admissionFields, resolveDataPlaneAdmissionSecret, withRequestAttribution, type DataPlaneAdmission } from "./auth-cors";
+import { admissionScopeDenial } from "./admission-model-scope";
 import { readBoundedRequestBytes } from "./index/bounded-request";
 import { isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
@@ -17,6 +18,15 @@ import {
   sendExactly,
   type ExactResponse,
 } from "./agy-passthrough-send";
+import { assessUrlDestination, resolvePublicAddresses } from "../lib/destination-policy";
+import { classifyContentCoding, publicHeaderValue } from "../lib/http-response-semantics";
+import { combineCredentialMasks, createOutboundCredentialMask, type CredentialMask } from "../lib/outbound-credential-registry";
+import { readBoundedResponseBytes } from "../lib/bounded-body";
+import {
+  createPassthroughMask,
+  maskNonOkPassthroughBody,
+  scrubbedPassthroughHeaders,
+} from "./passthrough-response-scrub";
 import { getAccountCredential, listAccounts } from "../oauth/store";
 import { forceRefreshOAuthAccessSnapshot, getValidAccessSnapshotForAccount } from "../oauth";
 import { eligibleFailoverAccounts, genericFailoverRetryAfterSeconds, rotateGenericOAuthAccountOn429 } from "../oauth/generic-account-failover";
@@ -28,13 +38,42 @@ import type { OcxConfig, OcxProviderConfig } from "../types";
 
 const DEVIN_PROVIDER = "devin";
 const MAX_DEVIN_REQUEST_BYTES = 32 * 1024 * 1024;
+const DEVIN_UPLOAD_DEADLINE_MS = 120_000;
+let devinUploadDeadlineMs = DEVIN_UPLOAD_DEADLINE_MS;
+export function setDevinUploadDeadlineMsForTests(value: number | undefined): void {
+  devinUploadDeadlineMs = value ?? DEVIN_UPLOAD_DEADLINE_MS;
+}
+const MAX_CONCURRENT_DEVIN_UPLOADS = 64;
+let devinMaxConcurrentUploads = MAX_CONCURRENT_DEVIN_UPLOADS;
+let devinUploadsInFlight = 0;
+export function setDevinMaxConcurrentUploadsForTests(value: number | undefined): void {
+  devinMaxConcurrentUploads = value ?? MAX_CONCURRENT_DEVIN_UPLOADS;
+}
 const MAX_CONNECT_FRAMES = 64;
 const MAX_OBSERVED_TRAILER_BYTES = 64 * 1024;
+const MAX_MASKED_ERROR_BYTES = 512 * 1024;
 const MAX_VARINT_BYTES = 10;
 const CALLER_AFFINITY_LIMIT = 1024;
 const CALLER_AFFINITY_TTL_MS = 6 * 60 * 60_000;
-const DEVIN_RPC_PATH = /^\/exa\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+\/[A-Za-z0-9_]+$/;
+const DEVIN_SENSITIVE_METHOD_RE = /Auth|Jwt|Token|Key|Secret|Password|Credential|Register/i;
+const DEVIN_CORTEX_OR_CHAT_RE = /^\/exa\.(?:cortex_pb|chat_pb)\.[A-Za-z0-9_]+\/([A-Za-z0-9_]+)$/;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+/** Explicit Connect-RPC method allowlist; credential/auth/signup RPCs stay blocked. */
+export function isAllowedDevinRpcPath(rpcPath: string): boolean {
+  if (rpcPath.startsWith("/exa.auth_pb.")) return false;
+  if (rpcPath === "/exa.seat_management_pb.SeatManagementService/GetUserStatus"
+    || rpcPath === "/exa.seat_management_pb.SeatManagementService/GetPlanStatus") {
+    return true;
+  }
+  const apiMatch = /^\/exa\.api_server_pb\.ApiServerService\/([A-Za-z0-9_]+)$/.exec(rpcPath);
+  if (apiMatch) return !DEVIN_SENSITIVE_METHOD_RE.test(apiMatch[1]!);
+  const analyticsMatch = /^\/exa\.product_analytics_pb\.ProductAnalyticsService\/([A-Za-z0-9_]+)$/.exec(rpcPath);
+  if (analyticsMatch) return !DEVIN_SENSITIVE_METHOD_RE.test(analyticsMatch[1]!);
+  const chatOrCortexMatch = DEVIN_CORTEX_OR_CHAT_RE.exec(rpcPath);
+  if (chatOrCortexMatch) return !DEVIN_SENSITIVE_METHOD_RE.test(chatOrCortexMatch[1]!);
+  return false;
+}
 const CONNECT_CODE: Record<number, string> = {
   400: "invalid_argument", 401: "unauthenticated", 403: "permission_denied", 404: "not_found",
   405: "unimplemented", 413: "resource_exhausted", 415: "invalid_argument", 429: "resource_exhausted",
@@ -56,8 +95,11 @@ function refuse(status: number, message: string, headers: Record<string, string>
   });
 }
 
-function splitDevinPath(pathname: string): { key: string; rpcPath: string } | undefined {
+function splitDevinPath(pathname: string): { key: string | undefined; rpcPath: string } | undefined {
   const rest = pathname.slice("/devin/".length);
+  if (rest.startsWith("exa.")) {
+    return { key: undefined, rpcPath: `/${rest}` };
+  }
   const slash = rest.indexOf("/");
   if (slash <= 0) return undefined;
   try {
@@ -261,7 +303,12 @@ export function resolveDevinPassthroughBaseUrl(config: OcxConfig, accountBaseUrl
     try {
       const url = new URL(row.baseUrl);
       const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
-      if (!url.username && !url.password && (url.protocol === "https:" || (url.protocol === "http:" && loopback))) {
+      const assessment = assessUrlDestination(row.baseUrl);
+      const forbiddenDestination = assessment?.kind === "metadata"
+        || assessment?.kind === "link-local"
+        || assessment?.kind === "unspecified";
+      if (!forbiddenDestination && !url.username && !url.password
+        && (url.protocol === "https:" || (url.protocol === "http:" && loopback))) {
         return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
       }
     } catch { /* fall through to Cognition allowlist */ }
@@ -317,13 +364,13 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
   const { config } = ctx;
   const url = new URL(req.url);
   const parts = splitDevinPath(url.pathname);
-  if (!parts || !DEVIN_RPC_PATH.test(parts.rpcPath)) return refuse(404, "unknown Devin pass-through RPC path");
+  if (!parts || !isAllowedDevinRpcPath(parts.rpcPath)) return refuse(404, "unknown Devin pass-through RPC path");
   if (ctx.draining) return refuse(503, "hub is restarting");
 
-  const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(parts.key, config, "dedicated"));
-  if (!admission) return refuse(401, "opencodex API key required in WINDSURF_API_SERVER_URL (/devin/<key>)");
-  const keyEntry = admission.kind === "configured" ? config.apiKeys?.find(e => e.id === admission.keyId) : undefined;
-  if (keyEntry?.allowedProviders?.length && !keyEntry.allowedProviders.includes(DEVIN_PROVIDER)) {
+  const keySecret = parts.key ?? (req.headers.get("x-opencodex-api-key")?.trim() ?? "");
+  const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(keySecret, config, "dedicated"));
+  if (!admission) return refuse(401, "opencodex API key required");
+  if (admissionScopeDenial(config, admission, undefined, { providerName: DEVIN_PROVIDER, modelId: undefined })) {
     return refuse(403, "this opencodex key may not use the Devin pool");
   }
   if (req.headers.has("origin") || [...req.headers.keys()].some(name => name.startsWith("sec-fetch-"))) {
@@ -331,122 +378,184 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
   }
   if (req.method !== "POST") return refuse(405, "Devin Connect-RPC calls are POST");
 
-  disableResponsesRequestTimeout(req, ctx.server);
-  const bytes = await readBoundedRequestBytes(req, MAX_DEVIN_REQUEST_BYTES);
-  if (bytes === null) return refuse(413, "request body exceeds the pass-through limit");
-
-  const incomingAuth = req.headers.get("authorization") ?? "";
-  const authenticated = incomingAuth.length > 0;
-  const cKey = callerKey(admission, incomingAuth);
-  const choice = chooseDevinAccount(cKey);
-  if (choice.kind === "pool-empty") return refuse(503, "no Devin account is signed in to this hub");
-  if (choice.kind === "pool-unavailable") return refuse(503, "every pooled Devin account is paused or needs sign-in");
-  if (choice.kind === "pool-exhausted") {
-    return refuse(429, "every pooled Devin account is cooling down", { "retry-after": String(choice.retryAfterSeconds) });
+  if (devinUploadsInFlight >= devinMaxConcurrentUploads) {
+    return refuse(503, "too many Devin uploads are in flight; retry");
   }
-
-  let outgoingBody: Uint8Array = bytes;
-  if (authenticated) {
-    const rewritten = rewriteRequestBody(
-      bytes, req.headers.get("content-type"), req.headers.get("content-encoding"),
-      req.headers.get("connect-content-encoding"), choice.apiKey,
-    );
-    if (rewritten === null) return refuse(415, "unsupported or malformed Devin Connect-RPC request body");
-    outgoingBody = rewritten;
-  }
-
   const lease = tryAdmitTurn(undefined, req.signal);
   if (!lease) return refuse(503, "hub is at its active-turn limit or restarting");
-
-  const headers = messagesEndToEndHeaders(req.headers, true);
-  for (const name of [...headers.keys()]) {
-    if (name === "authorization" || name === "cookie" || name === "x-api-key" || name === "referer" || name.startsWith("x-opencodex-")) {
-      headers.delete(name);
-    }
-  }
-  if (authenticated) headers.set("authorization", `Basic ${choice.apiKey}-${choice.apiKey}`);
-
-  const start = Date.now(), requestId = nextRequestLogId(start);
-  const logCtx: RequestLogContext = {
-    model: parts.rpcPath.slice(parts.rpcPath.lastIndexOf("/") + 1),
-    provider: DEVIN_PROVIDER,
-    accountLogLabel: oauthAccountLogLabel(choice.accountId, DEVIN_PROVIDER),
-    ...admissionFields(admission),
+  devinUploadsInFlight += 1;
+  let uploadSlotHeld = true;
+  const releaseUploadSlot = () => {
+    if (!uploadSlotHeld) return;
+    uploadSlotHeld = false;
+    devinUploadsInFlight -= 1;
   };
-
-  const controller = new AbortController();
-  const onClientAbort = () => controller.abort(req.signal.reason);
-  req.signal.addEventListener("abort", onClientAbort, { once: true });
-  lease.bindAbortController(controller);
-  let settled = false, upstreamStatus = 0;
-  const settle = (status: number | "complete") => {
-    if (settled) return;
-    settled = true;
-    req.signal.removeEventListener("abort", onClientAbort);
-    lease.unbindAbortController(controller);
-    lease.release();
-    addFinalRequestLog(requestId, start, logCtx, status === "complete" ? upstreamStatus : status);
-  };
-
-  const failLog = (defaultPhase: "unknown" | "body", error: unknown, reusedSocket?: boolean) => logPassthroughUpstreamFailure({
-    prefix: "[devin-passthrough]",
-    targetKey: "rpcPath",
-    target: parts.rpcPath,
-    account: logCtx.accountLogLabel,
-    defaultPhase,
-    startedAt: start,
-    cancelled: req.signal.aborted || controller.signal.aborted,
-    draining: isDraining(),
-    reusedSocket,
-  }, error);
-
-  let upstream: ExactResponse;
+  let handedOff = false;
+  let settled = false;
   try {
-    const targetUrl = new URL(resolveDevinPassthroughBaseUrl(config, choice.apiBaseUrl) + parts.rpcPath + url.search);
-    upstream = await sendExactly(targetUrl, headers, outgoingBody, controller.signal);
-  } catch (error) {
-    const cancelled = req.signal.aborted || controller.signal.aborted;
-    failLog("unknown", error);
-    settle(cancelled ? 499 : 502);
-    if (isDraining()) return refuse(503, "hub is restarting");
-    return cancelled ? refuse(499, "request cancelled") : refuse(503, "could not reach Devin upstream");
-  }
-
-  try {
-    upstreamStatus = upstream.status;
-    if (upstream.status === 429) {
-      cooldownDevinAccount(config, choice.accountId, upstream.headers.get("retry-after"));
-    } else if (upstream.status === 401) {
-      callerAccounts.delete(cKey);
-      void getValidAccessSnapshotForAccount(DEVIN_PROVIDER, choice.accountId, { requireUsableAccount: true })
-        .then(snap => forceRefreshOAuthAccessSnapshot(snap)).catch(() => {});
+    disableResponsesRequestTimeout(req, ctx.server);
+    const uploadAbort = new AbortController();
+    let uploadTerminal: "timeout" | "client-abort" | undefined;
+    const abortUploadOnClientAbort = () => {
+      uploadTerminal ??= "client-abort";
+      uploadAbort.abort(req.signal.reason);
+    };
+    if (req.signal.aborted) abortUploadOnClientAbort();
+    else req.signal.addEventListener("abort", abortUploadOnClientAbort, { once: true });
+    const uploadDeadline = setTimeout(() => {
+      uploadTerminal ??= "timeout";
+      uploadAbort.abort(new Error("devin upload deadline"));
+    }, devinUploadDeadlineMs);
+    let bytes: Uint8Array<ArrayBuffer> | null;
+    try {
+      bytes = await readBoundedRequestBytes(req, MAX_DEVIN_REQUEST_BYTES, uploadAbort.signal);
+    } finally {
+      clearTimeout(uploadDeadline);
+      req.signal.removeEventListener("abort", abortUploadOnClientAbort);
+      releaseUploadSlot();
     }
-    const respHeaders = messagesEndToEndHeaders(upstream.headers);
-    if (NULL_BODY_STATUSES.has(upstream.status)) {
-      settle("complete");
+    if (bytes === null) {
+      if (uploadTerminal === "client-abort") return refuse(499, "request cancelled");
+      if (uploadTerminal === "timeout") return refuse(408, "the request body did not finish uploading before the pass-through deadline");
+      return refuse(413, "request body exceeds the pass-through limit");
+    }
+    if (req.signal.aborted) return refuse(499, "request cancelled");
+
+    const incomingAuth = req.headers.get("authorization") ?? "";
+    const authenticated = incomingAuth.length > 0;
+    const cKey = callerKey(admission, incomingAuth);
+    const choice = chooseDevinAccount(cKey);
+    if (choice.kind === "pool-empty") return refuse(503, "no Devin account is signed in to this hub");
+    if (choice.kind === "pool-unavailable") return refuse(503, "every pooled Devin account is paused or needs sign-in");
+    if (choice.kind === "pool-exhausted") {
+      return refuse(429, "every pooled Devin account is cooling down", { "retry-after": String(choice.retryAfterSeconds) });
+    }
+
+    let outgoingBody: Uint8Array = bytes;
+    if (authenticated) {
+      const rewritten = rewriteRequestBody(
+        bytes, req.headers.get("content-type"), req.headers.get("content-encoding"),
+        req.headers.get("connect-content-encoding"), choice.apiKey,
+      );
+      if (rewritten === null) return refuse(415, "unsupported or malformed Devin Connect-RPC request body");
+      outgoingBody = rewritten;
+    }
+
+    const headers = messagesEndToEndHeaders(req.headers, true);
+    for (const name of [...headers.keys()]) {
+      if (name === "authorization" || name === "cookie" || name === "x-api-key" || name === "referer" || name.startsWith("x-opencodex-")) {
+        headers.delete(name);
+      }
+    }
+    if (authenticated) headers.set("authorization", `Basic ${choice.apiKey}-${choice.apiKey}`);
+    const responseMask = createPassthroughMask(headers, choice.apiKey);
+
+    const start = Date.now(), requestId = nextRequestLogId(start);
+    const logCtx: RequestLogContext = {
+      model: parts.rpcPath.slice(parts.rpcPath.lastIndexOf("/") + 1),
+      provider: DEVIN_PROVIDER,
+      accountLogLabel: oauthAccountLogLabel(choice.accountId, DEVIN_PROVIDER),
+      ...admissionFields(admission),
+    };
+
+    const controller = new AbortController();
+    const onClientAbort = () => controller.abort(req.signal.reason);
+    req.signal.addEventListener("abort", onClientAbort, { once: true });
+    lease.bindAbortController(controller);
+    let upstreamStatus = 0;
+    const settle = (status: number | "complete") => {
+      if (settled) return;
+      settled = true;
+      req.signal.removeEventListener("abort", onClientAbort);
+      lease.unbindAbortController(controller);
+      lease.release();
+      addFinalRequestLog(requestId, start, logCtx, status === "complete" ? upstreamStatus : status);
+    };
+
+    const failLog = (defaultPhase: "unknown" | "body", error: unknown, reusedSocket?: boolean) => logPassthroughUpstreamFailure({
+      prefix: "[devin-passthrough]",
+      targetKey: "rpcPath",
+      target: parts.rpcPath,
+      account: logCtx.accountLogLabel,
+      defaultPhase,
+      startedAt: start,
+      cancelled: req.signal.aborted || controller.signal.aborted,
+      draining: isDraining(),
+      reusedSocket,
+    }, error);
+
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(resolveDevinPassthroughBaseUrl(config, choice.apiBaseUrl) + parts.rpcPath + url.search);
+      await resolvePublicAddresses(targetUrl.toString(), {
+        context: "Devin upstream",
+        allowPrivateNetwork: config.providers[DEVIN_PROVIDER]?.allowPrivateNetwork === true,
+      });
+    } catch (error) {
+      failLog("unknown", error);
+      settle(502);
+      return refuse(502, "Devin upstream destination blocked by policy");
+    }
+
+    let upstream: ExactResponse;
+    try {
+      upstream = await sendExactly(targetUrl, headers, outgoingBody, controller.signal);
+    } catch (error) {
+      const cancelled = req.signal.aborted || controller.signal.aborted;
+      failLog("unknown", error);
+      settle(cancelled ? 499 : 502);
+      if (isDraining()) return refuse(503, "hub is restarting");
+      return cancelled ? refuse(499, "request cancelled") : refuse(503, "could not reach Devin upstream");
+    }
+
+    try {
+      upstreamStatus = upstream.status;
+      if (upstream.status === 429) {
+        cooldownDevinAccount(config, choice.accountId, upstream.headers.get("retry-after"));
+      } else if (upstream.status === 401) {
+        callerAccounts.delete(cKey);
+        void getValidAccessSnapshotForAccount(DEVIN_PROVIDER, choice.accountId, { requireUsableAccount: true })
+          .then(snap => forceRefreshOAuthAccessSnapshot(snap)).catch(() => {});
+      }
+      const respHeaders = scrubbedPassthroughHeaders(upstream.headers, responseMask);
+      if (NULL_BODY_STATUSES.has(upstream.status)) {
+        settle("complete");
+        void upstream.body.cancel().catch(() => {});
+        return new Response(null, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders });
+      }
+      let clientBody = upstream.body;
+      const respCt = (upstream.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+      if (upstream.status === 200 && respCt === "application/connect+proto") {
+        const [forClient, forObserver] = upstream.body.tee();
+        clientBody = forClient;
+        void observeConnectStreamTrailers(forObserver, config, choice.accountId);
+      } else if (upstream.status < 200 || upstream.status >= 300) {
+        const scrubbed = await maskNonOkPassthroughBody(clientBody, upstream.headers, respHeaders, responseMask, controller.signal);
+        if (scrubbed.buffered !== undefined) {
+          settle("complete");
+          return new Response(scrubbed.buffered, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders });
+        }
+        clientBody = scrubbed.stream;
+      }
+      const response = new Response(
+        createSettledPassthroughBody({
+          source: clientBody,
+          settle,
+          abort: () => controller.abort(),
+          isAborted: () => req.signal.aborted,
+          onError: error => failLog("body", error, upstream.reusedSocket),
+        }),
+        { status: upstream.status, statusText: upstream.statusText, headers: respHeaders },
+      );
+      handedOff = true;
+      return response;
+    } catch {
+      settle(502);
       void upstream.body.cancel().catch(() => {});
-      return new Response(null, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders });
+      return refuse(502, "failed to relay Devin response");
     }
-    let clientBody = upstream.body;
-    const respCt = (upstream.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-    if (upstream.status === 200 && respCt === "application/connect+proto") {
-      const [forClient, forObserver] = upstream.body.tee();
-      clientBody = forClient;
-      void observeConnectStreamTrailers(forObserver, config, choice.accountId);
-    }
-    return new Response(
-      createSettledPassthroughBody({
-        source: clientBody,
-        settle,
-        abort: () => controller.abort(),
-        isAborted: () => req.signal.aborted,
-        onError: error => failLog("body", error, upstream.reusedSocket),
-      }),
-      { status: upstream.status, statusText: upstream.statusText, headers: respHeaders },
-    );
-  } catch {
-    settle(502);
-    void upstream.body.cancel().catch(() => {});
-    return refuse(502, "failed to relay Devin response");
+  } finally {
+    releaseUploadSlot();
+    if (!handedOff && !settled) lease.release();
   }
 }

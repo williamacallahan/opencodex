@@ -1,4 +1,5 @@
 import { clientFacingModelText } from "../../lib/error-destination";
+import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
 import { markProxyError, rememberProxyErrorMessage, carryProxyError, OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES } from "../../lib/client-error-body";
@@ -403,7 +404,7 @@ export async function deliverPassthroughResponse(
     | "clientRequestedStream"
     | "translatorBudget"
     | "inboundWire"
-  >,
+  > & Partial<Pick<PreparedResponsesRequest, "admissionScope">>,
   transportState: Pick<ResponsesTransport, "requestBindings">,
   sidecarState: Pick<ResponsesSidecarAuth, "openAiSidecar">,
   responseEffects: Pick<
@@ -748,17 +749,23 @@ export async function deliverPassthroughResponse(
       // conversation upstream, and hands back ordinary Responses SSE — so every rewrite below,
       // including the guard itself, still inspects the client-facing stream. Default OFF: without
       // the opt-in this is one planner call and the relay is byte-identical to before.
+      const passthroughScope = requestState.admissionScope
+        ?? options.admissionScope
+        ?? resolveAdmissionModelScope(config, options.admission);
       const webSearchBridgeAuth = resolvePassthroughWebSearchBridgeAuth(
         route.provider.webSearchBridge?.backend,
         config,
         openAiSidecar,
         route.providerName,
+        passthroughScope,
       );
       const webSearchBridgePlan = planPassthroughWebSearchBridge(parsed, route.provider, {
         providerName: route.providerName,
         isPassthrough: true,
         stream: parsed.stream === true,
         auth: webSearchBridgeAuth,
+        admissionScope: passthroughScope,
+        sidecarConfig: config.webSearchSidecar,
       });
       // Capture the binding that actually served the first leg, after its permitted reselection.
       const webSearchBridgeBinding = requestBindings.get(nativeExchange.request);

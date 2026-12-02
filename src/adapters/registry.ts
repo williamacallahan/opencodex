@@ -19,6 +19,7 @@ import { createOllamaNativeAdapter } from "./ollama-native";
 import { createResponsesPassthroughAdapter } from "./openai-responses";
 import { createZedAdapter } from "./zed";
 import type { OcxProviderConfig } from "../types";
+import type { OcxRuntimeRole } from "../types/config";
 import { createAdapterTierMetadata } from "../providers/fastwire";
 import { withInputMediaGuard } from "./input-media-guard";
 
@@ -36,6 +37,7 @@ export interface AdapterFactoryContext {
    * every other adapter ignores it.
    */
   providerId?: string;
+  runtimeRole?: OcxRuntimeRole;
 }
 
 export type AdapterWire =
@@ -133,7 +135,8 @@ export const ADAPTER_REGISTRY = {
   cursor: {
     wire: "cursor",
     mutation: "codex-owned-with-gated-native-fallback",
-    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createCursorAdapter(provider),
+    create: (provider: OcxProviderConfig, context: AdapterFactoryContext) =>
+      createCursorAdapter(provider, context.runtimeRole ? { runtimeRole: context.runtimeRole } : {}),
   },
   devin: {
     wire: "devin",

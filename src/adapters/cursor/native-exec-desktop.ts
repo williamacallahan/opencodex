@@ -19,6 +19,7 @@ import {
 import { errorText } from "./native-exec-common";
 import type { CursorNativeToolDeps } from "./native-exec-tools";
 import type { DesktopExecutorConfig } from "./desktop-executor-contract";
+import type { OcxRuntimeRole } from "../../types/config";
 
 const DEFAULT_DESKTOP_TIMEOUT_MS = 30_000;
 
@@ -30,7 +31,11 @@ export type { DesktopExecutorConfig } from "./desktop-executor-contract";
  * Every method maps results to protobuf and NEVER throws — a throw would propagate into the
  * stream loop and fail the conversation.
  */
-export function desktopDepsFromConfig(config?: DesktopExecutorConfig): CursorNativeToolDeps {
+export function desktopDepsFromConfig(
+  config?: DesktopExecutorConfig,
+  runtimeRole?: OcxRuntimeRole,
+): CursorNativeToolDeps {
+  if (runtimeRole === "hub") return {};
   if (!config?.computerUseCommand && !config?.recordScreenCommand) return {};
   const deps: CursorNativeToolDeps = {};
   if (config.computerUseCommand) {

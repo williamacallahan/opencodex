@@ -143,7 +143,7 @@ function collectEnabledPoolKeys(provider: OcxProviderConfig | undefined): { tota
     const enabled: VibePooledKey[] = [];
     for (const entry of pool) {
       if (entry.disabled) continue;
-      const resolved = resolveProviderApiKey(entry.key)?.trim();
+      const resolved = resolveProviderApiKey(entry.key, VIBE_PROVIDER_ID)?.trim();
       if (!resolved || seen.has(resolved)) continue;
       seen.add(resolved);
       enabled.push({
@@ -158,7 +158,7 @@ function collectEnabledPoolKeys(provider: OcxProviderConfig | undefined): { tota
   if (!provider.apiKey || isProviderApiKeyPaused(provider)) {
     return { totalConfigured: provider.apiKey ? 1 : 0, enabled: [] };
   }
-  const resolved = resolveProviderApiKey(provider.apiKey)?.trim();
+  const resolved = resolveProviderApiKey(provider.apiKey, VIBE_PROVIDER_ID)?.trim();
   if (!resolved) return { totalConfigured: 0, enabled: [] };
   return {
     totalConfigured: 1,

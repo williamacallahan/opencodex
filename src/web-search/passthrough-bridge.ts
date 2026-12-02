@@ -77,6 +77,7 @@ import {
 import { providerDestinationConfigError } from "../lib/destination-policy";
 import { redactSecretString } from "../lib/redact";
 import { rememberBridgeSearchReplay } from "../responses/bridge-search-replay-cache";
+import { routeAllowedByScope, scopeAllowsProvider, type AdmissionModelScope } from "../server/admission-model-scope";
 import { withAnthropicHelperRefusal } from "../sidecar/auth";
 
 /** Canonical Ollama Cloud origin. The only origin the "ollama" backend derives on its own. */
@@ -249,30 +250,47 @@ export function resolvePassthroughWebSearchBridgeAuth(
   config: OcxConfig,
   openAiSidecar?: ResolvedOpenAiForwardSidecar,
   parentProviderName?: string,
+  admissionScope?: AdmissionModelScope,
 ): PassthroughWebSearchBridgeAuth {
+  if (admissionScope?.denyAll) return {};
+  const sidecarModel = backend ? modelForBridgeBackend(backend, config.webSearchSidecar ?? {}) : undefined;
   switch (backend) {
     case "openai":
-      return openAiSidecar ? { openAiSidecar } : {};
+      return openAiSidecar && sidecarModel && routeAllowedByScope(admissionScope, {
+        providerName: openAiSidecar.providerName,
+        modelId: sidecarModel,
+      }) ? { openAiSidecar } : {};
     case "anthropic": {
       // An unavailable selected pool leaves the bridge disarmed; it never fails the passthrough turn.
-      const anthropic = withAnthropicHelperRefusal("web-search", () => findAnthropicSidecarProvider(config, parentProviderName));
-      return anthropic ? { anthropic } : {};
+      const anthropic = withAnthropicHelperRefusal("web-search", () =>
+        findAnthropicSidecarProvider(config, parentProviderName, admissionScope));
+      return anthropic && sidecarModel && routeAllowedByScope(admissionScope, {
+        providerName: anthropic.providerName,
+        modelId: sidecarModel,
+      }) ? { anthropic } : {};
     }
     case "xai": {
-      const xai = findXaiSidecarProvider(config);
-      if (!xai) return {};
+      const xai = findXaiSidecarProvider(config, admissionScope);
+      if (!xai || !sidecarModel || !routeAllowedByScope(admissionScope, { providerName: xai.providerName, modelId: sidecarModel })) {
+        return {};
+      }
       if (validateXaiSearchOptions(xaiSearchOptionsFromConfig(config.webSearchSidecar ?? {}))) {
         return {};
       }
       return { xai };
     }
     case "gemini": {
-      const gemini = findGeminiSidecarProvider(config);
-      return gemini ? { gemini } : {};
+      const gemini = findGeminiSidecarProvider(config, admissionScope);
+      return gemini && sidecarModel && routeAllowedByScope(admissionScope, {
+        providerName: gemini.providerName,
+        modelId: sidecarModel,
+      }) ? { gemini } : {};
     }
     case "exa": {
       const exaApiKey = config.webSearchSidecar?.exaApiKey;
-      return typeof exaApiKey === "string" && exaApiKey.length > 0 ? { exaApiKey } : {};
+      return typeof exaApiKey === "string" && exaApiKey.length > 0
+        && sidecarModel && routeAllowedByScope(admissionScope, { providerName: "exa", modelId: sidecarModel })
+        ? { exaApiKey } : {};
     }
     default:
       return {};
@@ -317,9 +335,12 @@ export function planPassthroughWebSearchBridge(
     isPassthrough: boolean;
     stream: boolean;
     auth?: PassthroughWebSearchBridgeAuth;
+    admissionScope?: AdmissionModelScope;
+    sidecarConfig?: Pick<OcxWebSearchSidecarConfig, "backend" | "model">;
   },
 ): PassthroughWebSearchBridgePlan | undefined {
   if (!options.isPassthrough || !options.stream) return undefined;
+  if (options.admissionScope?.denyAll) return undefined;
   if (!parsed._webSearch) return undefined;
   // Never spend a forwarded ChatGPT credential on a proxy-run search, and never pre-empt a
   // provider that executes the hosted tool itself.
@@ -342,16 +363,33 @@ export function planPassthroughWebSearchBridge(
     ? bridge.timeoutMs!
     : DEFAULT_BRIDGE_TIMEOUT_MS;
   if (backend === "ollama") {
+    if (!scopeAllowsProvider(options.admissionScope, options.providerName)) return undefined;
     const endpoint = resolveOllamaWebSearchEndpoint(options.providerName, provider);
     if (!endpoint) return undefined;
     return { backend, endpoint, maxSearches, timeoutMs };
   }
   const auth = options.auth;
-  if (backend === "openai" && auth?.openAiSidecar) return { backend, maxSearches, timeoutMs };
-  if (backend === "anthropic" && auth?.anthropic) return { backend, maxSearches, timeoutMs };
-  if (backend === "xai" && auth?.xai) return { backend, maxSearches, timeoutMs };
-  if (backend === "gemini" && auth?.gemini) return { backend, maxSearches, timeoutMs };
-  if (backend === "exa" && auth?.exaApiKey) return { backend, maxSearches, timeoutMs };
+  const sidecarModel = modelForBridgeBackend(backend, options.sidecarConfig ?? {});
+  if (backend === "openai" && auth?.openAiSidecar
+    && routeAllowedByScope(options.admissionScope, { providerName: auth.openAiSidecar.providerName, modelId: sidecarModel })) {
+    return { backend, maxSearches, timeoutMs };
+  }
+  if (backend === "anthropic" && auth?.anthropic
+    && routeAllowedByScope(options.admissionScope, { providerName: auth.anthropic.providerName, modelId: sidecarModel })) {
+    return { backend, maxSearches, timeoutMs };
+  }
+  if (backend === "xai" && auth?.xai
+    && routeAllowedByScope(options.admissionScope, { providerName: auth.xai.providerName, modelId: sidecarModel })) {
+    return { backend, maxSearches, timeoutMs };
+  }
+  if (backend === "gemini" && auth?.gemini
+    && routeAllowedByScope(options.admissionScope, { providerName: auth.gemini.providerName, modelId: sidecarModel })) {
+    return { backend, maxSearches, timeoutMs };
+  }
+  if (backend === "exa" && auth?.exaApiKey
+    && routeAllowedByScope(options.admissionScope, { providerName: "exa", modelId: sidecarModel })) {
+    return { backend, maxSearches, timeoutMs };
+  }
   return undefined;
 }
 

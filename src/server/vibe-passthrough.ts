@@ -15,6 +15,9 @@ import {
   type DataPlaneAdmission,
   type RequestPolicyView,
 } from "./auth-cors";
+import { admissionScopeDenial, resolveAdmissionModelScope, scopeAllowsProvider } from "./admission-model-scope";
+import { createPassthroughMask, maskNonOkPassthroughBody, scrubbedPassthroughHeaders } from "./passthrough-response-scrub";
+import { resolvePublicAddresses } from "../lib/destination-policy";
 import { readBoundedRequestBytes } from "./index/bounded-request";
 import { readBoundedPrefix } from "./ws-bridge";
 import { withRequestLogId } from "./index/startup-warnings";
@@ -46,6 +49,19 @@ import { sanitizeLogMetadataString } from "../lib/redact";
 import type { OcxConfig, OcxUsage } from "../types";
 
 const MAX_VIBE_REQUEST_BYTES = 32 * 1024 * 1024;
+const VIBE_UPLOAD_DEADLINE_MS = 60_000;
+let vibeUploadDeadlineMs = VIBE_UPLOAD_DEADLINE_MS;
+/** Test-only: shrink the upload deadline so a stalled-upload case does not wait a full minute. */
+export function setVibeUploadDeadlineMsForTests(value: number | undefined): void {
+  vibeUploadDeadlineMs = value ?? VIBE_UPLOAD_DEADLINE_MS;
+}
+const MAX_CONCURRENT_VIBE_UPLOADS = 16;
+let vibeMaxConcurrentUploads = MAX_CONCURRENT_VIBE_UPLOADS;
+let vibeUploadsInFlight = 0;
+/** Test-only: shrink the concurrent-upload bound for capacity refusal tests. */
+export function setVibeMaxConcurrentUploadsForTests(value: number | undefined): void {
+  vibeMaxConcurrentUploads = value ?? MAX_CONCURRENT_VIBE_UPLOADS;
+}
 const MAX_MODEL_SNIFF_DECODE_BYTES = 4 * 1024 * 1024;
 const MAX_RETRY_ERROR_PEEK_BYTES = 64 * 1024;
 const MAX_OBSERVED_JSON_USAGE_BYTES = 512 * 1024;
@@ -248,7 +264,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
   }
 
   const keyEntry = admission.kind === "configured" ? config.apiKeys?.find(entry => entry.id === admission.keyId) : undefined;
-  if (keyEntry?.allowedProviders?.length && !keyEntry.allowedProviders.includes(VIBE_PROVIDER_ID)) {
+  if (!scopeAllowsProvider(resolveAdmissionModelScope(config, admission), VIBE_PROVIDER_ID)) {
     return refuse(403, "this opencodex key may not use the Mistral Vibe pool");
   }
   if (req.headers.has("origin") || [...req.headers.keys()].some(name => name.startsWith("sec-fetch-"))) {
@@ -262,69 +278,128 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     return refuse(503, "the /vibe pass-through requires nativeHarnessOnly on this hub");
   }
 
-  disableResponsesRequestTimeout(req, ctx.server);
-  const requestBytes = route.method === "POST"
-    ? await readBoundedRequestBytes(req, MAX_VIBE_REQUEST_BYTES)
-    : new Uint8Array(0);
-  if (requestBytes === null) return refuse(413, "request body exceeds the pass-through limit");
-
-  const affinityHeader = req.headers.get("x-affinity");
-  const providerRow = config.providers[VIBE_PROVIDER_ID];
-  const initialChoice = chooseVibeKey(providerRow, affinityHeader);
-  if (initialChoice.kind !== "key") return keyChoiceRefusal(initialChoice);
-
-  const inferredModel = route.isInference
-    ? (await extractModelReadOnly(requestBytes, req.headers.get("content-encoding"))) ?? route.logModel
-    : route.logModel;
-
+  if (route.method === "POST" && vibeUploadsInFlight >= vibeMaxConcurrentUploads) {
+    return refuse(503, "too many Mistral Vibe uploads are in flight; retry");
+  }
   const lease = tryAdmitTurn(undefined, req.signal);
   if (!lease) return refuse(503, "hub is at its active-turn limit or restarting");
-
-  const start = Date.now();
-  const requestId = nextRequestLogId(start);
-  const logCtx: RequestLogContext = {
-    model: inferredModel,
-    provider: VIBE_PROVIDER_ID,
-    accountLogLabel: initialChoice.accountLogLabel,
-    ...admissionFields(admission),
+  let uploadSlotHeld = false;
+  if (route.method === "POST") {
+    vibeUploadsInFlight += 1;
+    uploadSlotHeld = true;
+  }
+  const releaseUploadSlot = () => {
+    if (!uploadSlotHeld) return;
+    uploadSlotHeld = false;
+    vibeUploadsInFlight -= 1;
   };
-
-  const controller = new AbortController();
-  const onClientAbort = () => controller.abort(req.signal.reason);
-  req.signal.addEventListener("abort", onClientAbort, { once: true });
-  lease.bindAbortController(controller);
-
+  let handedOff = false;
   let settled = false;
-  let upstreamStatus = 0;
-  const settle = (status: number | "complete") => {
-    if (settled) return;
-    settled = true;
-    if (status !== "complete" && upstreamStatus >= 200 && upstreamStatus < 300 && logCtx.activeAttempt) {
-      logCtx.activeAttempt.streamAborted = true;
+  try {
+    disableResponsesRequestTimeout(req, ctx.server);
+    let requestBytes: Uint8Array<ArrayBuffer> = new Uint8Array(0);
+    if (route.method === "POST") {
+      const uploadAbort = new AbortController();
+      let uploadTerminal: "timeout" | "client-abort" | undefined;
+      const abortUploadOnClientAbort = () => {
+        uploadTerminal ??= "client-abort";
+        uploadAbort.abort(req.signal.reason);
+      };
+      if (req.signal.aborted) abortUploadOnClientAbort();
+      else req.signal.addEventListener("abort", abortUploadOnClientAbort, { once: true });
+      const uploadDeadline = setTimeout(() => {
+        uploadTerminal ??= "timeout";
+        uploadAbort.abort(new Error("vibe upload deadline"));
+      }, vibeUploadDeadlineMs);
+      let bytes: Uint8Array<ArrayBuffer> | null;
+      try {
+        bytes = await readBoundedRequestBytes(req, MAX_VIBE_REQUEST_BYTES, uploadAbort.signal);
+      } finally {
+        clearTimeout(uploadDeadline);
+        req.signal.removeEventListener("abort", abortUploadOnClientAbort);
+        releaseUploadSlot();
+      }
+      if (bytes === null) {
+        if (uploadTerminal === "client-abort") return refuse(499, "request cancelled");
+        if (uploadTerminal === "timeout") return refuse(408, "the request body did not finish uploading before the pass-through deadline");
+        return refuse(413, "request body exceeds the pass-through limit");
+      }
+      if (req.signal.aborted) return refuse(499, "request cancelled");
+      requestBytes = bytes;
     }
-    req.signal.removeEventListener("abort", onClientAbort);
-    lease.unbindAbortController(controller);
-    lease.release();
-    addFinalRequestLog(requestId, start, logCtx, status === "complete" ? upstreamStatus : status);
-  };
 
-  const failLog = (defaultPhase: "unknown" | "body", error: unknown, reusedSocket?: boolean) => logPassthroughUpstreamFailure({
-    prefix: "[vibe-passthrough]",
-    targetKey: "path",
-    target: route.subPath,
-    account: logCtx.accountLogLabel,
-    defaultPhase,
-    startedAt: start,
-    cancelled: req.signal.aborted || controller.signal.aborted,
-    draining: isDraining(),
-    reusedSocket,
-  }, error);
+    const affinityHeader = req.headers.get("x-affinity");
+    const providerRow = config.providers[VIBE_PROVIDER_ID];
+    const initialChoice = chooseVibeKey(providerRow, affinityHeader);
+    if (initialChoice.kind !== "key") return keyChoiceRefusal(initialChoice);
 
-  const responseFor = (response: Response) => route.isInference ? withRequestLogId(response, requestId) : response;
+    const extractedModel = route.isInference
+      ? await extractModelReadOnly(requestBytes, req.headers.get("content-encoding"))
+      : undefined;
+    if (route.isInference) {
+      const denial = admissionScopeDenial(config, admission, extractedModel, {
+        providerName: VIBE_PROVIDER_ID,
+        modelId: extractedModel,
+      });
+      if (denial) return denial;
+    }
+    const inferredModel = extractedModel ?? route.logModel;
+
+    const start = Date.now();
+    const requestId = nextRequestLogId(start);
+    const logCtx: RequestLogContext = {
+      model: inferredModel,
+      provider: VIBE_PROVIDER_ID,
+      accountLogLabel: initialChoice.accountLogLabel,
+      ...admissionFields(admission),
+    };
+
+    const controller = new AbortController();
+    const onClientAbort = () => controller.abort(req.signal.reason);
+    req.signal.addEventListener("abort", onClientAbort, { once: true });
+    lease.bindAbortController(controller);
+
+    let upstreamStatus = 0;
+    const settle = (status: number | "complete") => {
+      if (settled) return;
+      settled = true;
+      if (status !== "complete" && upstreamStatus >= 200 && upstreamStatus < 300 && logCtx.activeAttempt) {
+        logCtx.activeAttempt.streamAborted = true;
+      }
+      req.signal.removeEventListener("abort", onClientAbort);
+      lease.unbindAbortController(controller);
+      lease.release();
+      addFinalRequestLog(requestId, start, logCtx, status === "complete" ? upstreamStatus : status);
+    };
+
+    const failLog = (defaultPhase: "unknown" | "body", error: unknown, reusedSocket?: boolean) => logPassthroughUpstreamFailure({
+      prefix: "[vibe-passthrough]",
+      targetKey: "path",
+      target: route.subPath,
+      account: logCtx.accountLogLabel,
+      defaultPhase,
+      startedAt: start,
+      cancelled: req.signal.aborted || controller.signal.aborted,
+      draining: isDraining(),
+      reusedSocket,
+    }, error);
+
+    const responseFor = (response: Response) => route.isInference ? withRequestLogId(response, requestId) : response;
+    try {
+      await resolvePublicAddresses(route.targetUrl.toString(), {
+        context: "Mistral Vibe upstream",
+        allowPrivateNetwork: providerRow?.allowPrivateNetwork === true,
+      });
+    } catch (error) {
+      failLog("unknown", error);
+      settle(502);
+      return responseFor(refuse(502, "Mistral upstream destination blocked by policy"));
+    }
   const maxSends = route.isInference && keyEntry?.allowedProviders?.length
     && keyEntry.allowedProviders.every(provider => provider === VIBE_PROVIDER_ID) && req.headers.get("x-opencodex-max-sends") === "1" ? 1 : 2;
   const triedKeyIds = new Set<string>();
   let activeChoice: Extract<VibeKeyChoice, { kind: "key" }> = initialChoice;
+  let finalOutgoingHeaders: Headers | undefined;
   let nextChoice: Extract<VibeKeyChoice, { kind: "key" }> | undefined;
   let upstream: ExactResponse | undefined;
   let bufferedTerminalBody: Uint8Array<ArrayBuffer> | undefined;
@@ -338,6 +413,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     triedKeyIds.add(activeChoice.key.id);
     logCtx.accountLogLabel = activeChoice.accountLogLabel;
     const outgoingHeaders = buildOutgoingHeaders(req.headers, activeChoice.key.apiKey);
+    finalOutgoingHeaders = outgoingHeaders;
 
     const inferenceAttempt = route.isInference
       ? beginInferenceAttempt(logCtx, { provider: VIBE_PROVIDER_ID, model: inferredModel, adapter: "openai-chat" })
@@ -450,11 +526,31 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     rememberVibeAffinity(affinityHeader, activeChoice.key.id);
   }
 
-  const respHeaders = messagesEndToEndHeaders(upstream.headers);
-  if (NULL_BODY_STATUSES.has(upstream.status) || bufferedTerminalBody !== undefined) {
+  const responseMask = createPassthroughMask(
+    finalOutgoingHeaders ?? buildOutgoingHeaders(req.headers, activeChoice.key.apiKey),
+    activeChoice.key.apiKey,
+  );
+  const respHeaders = scrubbedPassthroughHeaders(upstream.headers, responseMask);
+  if (NULL_BODY_STATUSES.has(upstream.status)) {
     settle("complete");
-    if (NULL_BODY_STATUSES.has(upstream.status)) void upstream.body.cancel().catch(() => {});
-    return responseFor(new Response(bufferedTerminalBody ?? null, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders }));
+    void upstream.body.cancel().catch(() => {});
+    return responseFor(new Response(null, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders }));
+  }
+  if (bufferedTerminalBody !== undefined) {
+    let terminalBody: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> = bufferedTerminalBody;
+    if (upstream.status < 200 || upstream.status >= 300) {
+      const captured = bufferedTerminalBody;
+      const singleChunk = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(captured);
+          c.close();
+        },
+      });
+      const scrubbed = await maskNonOkPassthroughBody(singleChunk, upstream.headers, respHeaders, responseMask, controller.signal);
+      terminalBody = scrubbed.buffered ?? scrubbed.stream;
+    }
+    settle("complete");
+    return responseFor(new Response(terminalBody, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders }));
   }
 
   const observer = route.isInference && upstream.status >= 200 && upstream.status < 300
@@ -468,7 +564,15 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     )
     : null;
 
-  const baseStream = overflowTerminalStream ?? upstream.body;
+  let baseStream = overflowTerminalStream ?? upstream.body;
+  if (upstream.status < 200 || upstream.status >= 300) {
+    const scrubbed = await maskNonOkPassthroughBody(baseStream, upstream.headers, respHeaders, responseMask, controller.signal);
+    if (scrubbed.buffered !== undefined) {
+      settle("complete");
+      return responseFor(new Response(scrubbed.buffered, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders }));
+    }
+    baseStream = scrubbed.stream;
+  }
   const source = observer
     ? baseStream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, transformController) {
@@ -482,7 +586,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     : baseStream;
 
   const reusedSocket = upstream.reusedSocket;
-  return responseFor(new Response(
+  const response = responseFor(new Response(
     createSettledPassthroughBody({
       source,
       settle,
@@ -492,4 +596,10 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     }),
     { status: upstream.status, statusText: upstream.statusText, headers: respHeaders },
   ));
+  handedOff = true;
+  return response;
+  } finally {
+    releaseUploadSlot();
+    if (!handedOff && !settled) lease.release();
+  }
 }

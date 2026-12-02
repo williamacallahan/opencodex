@@ -135,6 +135,10 @@ describe("combo fallback off", () => {
   test("a device set to off refuses even when the route allows it", async () => {
     const hosts = upstream();
     const cfg = config({ routes: { "combo/fan": { provider: true } }, devices: { key_hub: { provider: false } } });
+    cfg.apiKeys = [
+      { id: "key_hub", name: "key_hub", key: "ocx_data_key_hub", createdAt: "2026-01-01T00:00:00.000Z" },
+      { id: "key_other", name: "key_other", key: "ocx_data_key_other", createdAt: "2026-01-01T00:00:00.000Z" },
+    ];
     const response = await run(cfg, { kind: "configured", keyId: "key_hub", source: "header" });
     expect(response.status).toBe(429);
     expect(((await response.json()) as { error: { fallback: { scope: string } } }).error.fallback.scope).toBe("device");

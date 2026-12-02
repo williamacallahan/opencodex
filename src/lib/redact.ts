@@ -307,6 +307,9 @@ const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
   [/\bdevin-session-token\$[A-Za-z0-9._~+/=-]{8,}/g, REDACTED_SECRET],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g, REDACTED_SECRET],
   [/\b(arn:aws:[A-Za-z0-9_-]+:[A-Za-z0-9-]*:\d{12}:[A-Za-z0-9_/:+=,.@-]+)\b/g, REDACTED_SECRET],
+  [/\bocx_(?:data|admin|session|catalog|device|proof|pair)_[A-Za-z0-9._~+/=-]{6,}/g, REDACTED_SECRET],
+  [/(\/agy\/)(?!v1internal:|recheck\/|\[REDACTED\])([^/?#\s"']+)(\/(?:v1internal:|recheck\/))/gi, `$1${REDACTED_SECRET}$3`],
+  [/(\/devin\/)(?!exa\.|\[REDACTED\])([^/?#\s"']+)(\/exa\.)/gi, `$1${REDACTED_SECRET}$3`],
 ];
 
 type HeaderRecord = Record<string, string | string[] | undefined>;
@@ -374,7 +377,7 @@ export function redactUrlForLog(url: string): string {
     parsed.password = "";
     parsed.search = "";
     parsed.hash = "";
-    return parsed.toString();
+    return redactSecretString(parsed.toString());
   } catch {
     return redactSecretString(url.split("?")[0] ?? url);
   }

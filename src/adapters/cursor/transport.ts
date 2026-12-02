@@ -1,4 +1,5 @@
 import type { OcxProviderConfig } from "../../types";
+import type { OcxRuntimeRole } from "../../types/config";
 import type { CursorClientMessage, CursorRunRequest, CursorServerMessage } from "./types";
 import type { TranslatorBudget } from "../../lib/translator-budget";
 
@@ -55,6 +56,7 @@ export interface CursorTransportFactoryInput {
    * client thread. Distinct from the per-transport native-exec/shell owner.
    */
   sessionId?: string;
+  runtimeRole?: OcxRuntimeRole;
   /**
    * Test-only clock for the T04 inbound stream-health watchdog. Production omits it and the
    * transport uses the global timers; injecting here must not change scheduling semantics.

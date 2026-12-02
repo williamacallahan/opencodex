@@ -987,7 +987,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
     return { kind: "transport", error, authCtx: retryAuthCtx };
   }
   const wireProvider = resolveWireProtocolOverride(route.providerName, route.modelId, retryProvider, inboundWire, route.staticPolicy);
-  const retryAdapter = resolveAdapter(wireProvider, config.cacheRetention, route.providerName);
+  const retryAdapter = resolveAdapter(wireProvider, config.cacheRetention, route.providerName, config.runtimeRole);
   args.bindClaudeToolLoading?.(retryAdapter, wireProvider);
   bindSharedCodexWireIdentity(retryAdapter, wireProvider, callerAuthHeaders, options.admission, retryAuthCtx.kind, options.claudeCodexWire);
   bindRouteReasoningReplayScope({

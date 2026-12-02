@@ -35,6 +35,8 @@ import { markResponseNonReplayable } from "../lib/upstream-retry";
 export interface AdmissionModelScope {
   /** Every inherited scope must also admit the final destination. */
   readonly allOf?: readonly AdmissionModelScope[];
+  /** True when the configured API key record has been revoked or removed. */
+  readonly denyAll?: true;
   /** Resolved provider names this key may reach. Empty means every provider. */
   readonly providers: readonly string[];
   /** Resolved destinations this key may reach. Empty means every model. */
@@ -51,10 +53,20 @@ const normalize = (value: string): string => value.trim().toLowerCase();
 
 /** Does this scope admit this provider on its own terms? */
 function providerAllowedByScope(scope: AdmissionModelScope, providerName: string): boolean {
+  if (scope.denyAll) return false;
   return scope.providers.length === 0 || scope.providers.includes(normalize(providerName));
 }
 
+/** Whether the admission scope permits `providerName` at all (ignoring model restrictions). */
+export function scopeAllowsProvider(scope: AdmissionModelScope | undefined, providerName: string): boolean {
+  if (!scope) return true;
+  if (scope.denyAll) return false;
+  return providerAllowedByScope(scope, providerName)
+    && (scope.allOf?.every(part => scopeAllowsProvider(part, providerName)) ?? true);
+}
+
 function unnamedDestinationAllowedByScope(scope: AdmissionModelScope, providerName: string): boolean {
+  if (scope.denyAll) return false;
   return providerAllowedByScope(scope, providerName) && scope.models.length === 0
     && (scope.allOf?.every(part => unnamedDestinationAllowedByScope(part, providerName)) ?? true);
 }
@@ -88,12 +100,16 @@ export function resolveAdmissionModelScope(
   config: Pick<OcxConfig, "apiKeys">,
   admission: DataPlaneAdmission | undefined,
 ): AdmissionModelScope | undefined {
-  const entry = admission?.kind === "configured"
-    ? (config.apiKeys ?? []).find(key => key.id === admission.keyId) : undefined;
-  return intersectAdmissionModelScopes(entry ? admissionModelScopeOf(entry) : undefined, admission?.callerPolicy?.modelScope);
+  if (admission?.kind === "configured") {
+    const entry = (config.apiKeys ?? []).find(key => key.id === admission.keyId);
+    if (!entry) return { providers: [], models: [], denyAll: true };
+    return intersectAdmissionModelScopes(admissionModelScopeOf(entry), admission.callerPolicy?.modelScope);
+  }
+  return admission?.callerPolicy?.modelScope;
 }
 
 export function intersectAdmissionModelScopes(a: AdmissionModelScope | undefined, b: AdmissionModelScope | undefined): AdmissionModelScope | undefined {
+  if (a?.denyAll || b?.denyAll) return { providers: [], models: [], denyAll: true };
   return a && b ? { providers: [], models: [], allOf: [a, b] } : a ?? b;
 }
 
@@ -135,6 +151,7 @@ export function routeAllowedByScope(
   route: ScopedRoute,
 ): boolean {
   if (!scope) return true;
+  if (scope.denyAll) return false;
   if (scope.allOf?.some(part => !routeAllowedByScope(part, route))) return false;
   const model = normalize(route.modelId);
   if (!providerAllowedByScope(scope, route.providerName)) return false;
@@ -374,6 +391,7 @@ export function scopedComboTargetRoute<Route extends ScopedRoute>(
  */
 export function scopeNamesProvider(scope: AdmissionModelScope | undefined, providerName: string): boolean {
   if (!scope) return true;
+  if (scope.denyAll) return false;
   if (scope.allOf?.some(part => !scopeNamesProvider(part, providerName))) return false;
   if (scope.providers.length > 0) return providerAllowedByScope(scope, providerName);
   if (scope.models.length === 0) return true;

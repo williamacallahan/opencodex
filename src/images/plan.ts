@@ -4,6 +4,7 @@ import type { ImageBridgePlan, VideoBridgePlan } from "./types";
 import { resolveProviderApiKey } from "../providers/key-store";
 import { getValidAccessToken } from "../oauth/index";
 import { getProviderRegistryEntry } from "../providers/registry";
+import { routeAllowedByScope, scopeAllowsProvider, type AdmissionModelScope } from "../server/admission-model-scope";
 import { IMAGE_GEN_TOOL_NAME, VIDEO_GEN_TOOL_NAME, isVideoGenName } from "./synthetic-tool";
 
 const DEFAULT_MODEL = "grok-imagine-image-quality";
@@ -15,13 +16,18 @@ function clampImageTimeoutMs(value: unknown): number | undefined {
   return Math.max(1, Math.min(MAX_IMAGE_TIMEOUT_MS, Math.floor(value)));
 }
 
-export function findXaiProvider(config: OcxConfig): { name: string; provider: OcxProviderConfig } | undefined {
+export function findXaiProvider(
+  config: OcxConfig,
+  admissionScope?: AdmissionModelScope,
+): { name: string; provider: OcxProviderConfig } | undefined {
   // Primary: well-known name "xai"
   const xai = config.providers["xai"];
-  if (xai && xai.disabled !== true) return { name: "xai", provider: xai };
+  if (xai && xai.disabled !== true && scopeAllowsProvider(admissionScope, "xai")) {
+    return { name: "xai", provider: xai };
+  }
   // Fallback: hostname match for custom-named xAI configs
   for (const [name, p] of Object.entries(config.providers)) {
-    if (p.disabled) continue;
+    if (p.disabled || !scopeAllowsProvider(admissionScope, name)) continue;
     try {
       const host = new URL(p.baseUrl).hostname;
       if (host === "api.x.ai" || host === "cli-chat-proxy.grok.com") return { name, provider: p };
@@ -58,9 +64,11 @@ export async function planImageBridge(
   config: OcxConfig,
   parsed: OcxParsedRequest,
   routedProvider: OcxProviderConfig,
+  options?: { admissionScope?: AdmissionModelScope },
 ): Promise<ImageBridgePlan | undefined> {
   if (config.images?.bridgeEnabled !== true) return undefined;
   if (!parsed._imageGeneration) return undefined;
+  if (options?.admissionScope?.denyAll) return undefined;
   const toolAllowed = toolChoiceToolPredicate(parsed.options.toolChoice);
   const toolNames = new Set([...parsed._imageGeneration.toolNames].filter(name => toolAllowed({ name })));
   if (toolAllowed({ name: IMAGE_GEN_TOOL_NAME })) toolNames.add(IMAGE_GEN_TOOL_NAME);
@@ -71,8 +79,10 @@ export async function planImageBridge(
   // Don't intercept for OpenAI native passthrough
   const host = (() => { try { return new URL(routedProvider.baseUrl).hostname; } catch { return ""; } })();
   if (host === "api.openai.com") return undefined;
-  const found = findXaiProvider(config);
+  const found = findXaiProvider(config, options?.admissionScope);
   if (!found) return undefined;
+  const model = config.images?.bridgeModel ?? DEFAULT_MODEL;
+  if (!routeAllowedByScope(options?.admissionScope, { providerName: found.name, modelId: model })) return undefined;
   const token = resolveXaiImageApiKey(found.provider);
   if (!token) return undefined;
   // Pin the baseUrl to the registry entry, ignoring any config-level baseUrl override.
@@ -90,7 +100,7 @@ export async function planImageBridge(
   return {
     provider: found.provider,
     auth: { baseUrl: pinnedBaseUrl, token, egress: { providerName: found.name, provider: found.provider } },
-    model: config.images?.bridgeModel ?? DEFAULT_MODEL,
+    model,
     toolNames,
     ...(hostedSize ? { defaultSize: hostedSize } : {}),
     ...(hostedQuality ? { defaultQuality: hostedQuality } : {}),
@@ -113,8 +123,10 @@ export async function planVideoBridge(
   config: OcxConfig,
   parsed: OcxParsedRequest,
   routedProvider: OcxProviderConfig,
+  options?: { admissionScope?: AdmissionModelScope },
 ): Promise<VideoBridgePlan | undefined> {
   if (config.images?.videoBridgeEnabled !== true) return undefined;
+  if (options?.admissionScope?.denyAll) return undefined;
   const toolNames = new Set<string>();
   toolNames.add(VIDEO_GEN_TOOL_NAME);
   // Collect any existing function tools whose name matches a video_gen alias
@@ -136,8 +148,10 @@ export async function planVideoBridge(
   // Don't intercept for OpenAI native passthrough
   const host = (() => { try { return new URL(routedProvider.baseUrl).hostname; } catch { return ""; } })();
   if (host === "api.openai.com") return undefined;
-  const found = findXaiProvider(config);
+  const found = findXaiProvider(config, options?.admissionScope);
   if (!found) return undefined;
+  const model = config.images?.videoBridgeModel ?? DEFAULT_VIDEO_MODEL;
+  if (!routeAllowedByScope(options?.admissionScope, { providerName: found.name, modelId: model })) return undefined;
   const token = resolveXaiImageApiKey(found.provider);
   if (!token) return undefined;
   // Pin the baseUrl to the registry entry, ignoring any config-level baseUrl override.
@@ -150,7 +164,7 @@ export async function planVideoBridge(
   return {
     provider: found.provider,
     auth: { baseUrl: pinnedBaseUrl, token, egress: { providerName: found.name, provider: found.provider } },
-    model: config.images?.videoBridgeModel ?? DEFAULT_VIDEO_MODEL,
+    model,
     toolNames,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(artifactsKeepCount !== undefined ? { artifactsKeepCount } : {}),

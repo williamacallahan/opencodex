@@ -256,6 +256,10 @@ describe("combo tool-loop continuation safety (#7298)", () => {
     const targets = [{ provider: "primary", model: "primary" }, { provider: "backup", model: "backup" }];
     const config = combo({ primary: provider("openai-responses", baseUrl(primary)), backup: provider("openai-responses", baseUrl(backup)) }, targets);
     config.combos!.other = { targets };
+    config.apiKeys = [
+      { id: "alice", name: "alice", key: "ocx_data_alice", createdAt: "2026-01-01T00:00:00.000Z" },
+      { id: "bob", name: "bob", key: "ocx_data_bob", createdAt: "2026-01-01T00:00:00.000Z" },
+    ];
     const lane = { "thread-id": "same-thread" };
     const turn = async (principal: string, selector = "combo/auto") => {
       const admission: DataPlaneAdmission = { kind: "configured", keyId: principal, contextPrincipalId: principal, source: "dedicated" };

@@ -1,5 +1,6 @@
 import { createRegisteredAdapter } from "../adapters/registry";
 import type { OcxProviderConfig } from "../types";
+import type { OcxRuntimeRole } from "../types/config";
 import { isWirePinnedModel, MODEL_ADAPTER_OVERRIDE_ALLOWED, pinnedWireAdapter } from "../types";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
 import { type InboundWire, providerModelWireDefault } from "../providers/registry";
@@ -86,6 +87,11 @@ export function resolveAdapter(
   providerConfig: OcxProviderConfig,
   cacheRetention?: "none" | "short" | "long",
   providerId?: string,
+  runtimeRole?: OcxRuntimeRole,
 ) {
-  return createRegisteredAdapter(providerConfig, { cacheRetention, ...(providerId ? { providerId } : {}) });
+  return createRegisteredAdapter(providerConfig, {
+    cacheRetention,
+    ...(providerId ? { providerId } : {}),
+    ...(runtimeRole ? { runtimeRole } : {}),
+  });
 }

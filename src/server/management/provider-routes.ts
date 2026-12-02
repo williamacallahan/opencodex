@@ -11,41 +11,20 @@ import type { CatalogModel } from "../../codex/catalog";
 import { catalogModelSlug, invalidateCodexModelsCache, nativeModelRows, uniqueCatalogModelsForPublicList } from "../../codex/catalog";
 import { clearGatherRoutedModelsInflight } from "../../codex/catalog/provider-fetch";
 import {
-  DEFAULT_SUBAGENT_MODELS,
-  adoptPersistedProviderIntoLiveConfig,
-  codexAutoStartEnabled,
-  hasOwnProvider,
-  isValidProviderName,
-  modelDisplayNamesConfigError,
-  multiAgentGuidanceEnabled,
-  mutatePersistedConfig,
-  nonBlankStringArrayConfigError,
-  normalizeNonBlankStringArray,
-  normalizeAutoReviewModelOverrides,
-  providerBaseUrlConfigError,
-  providerHeadersConfigError,
-  requestPacingConfigError,
-  readConfigAdmissionSnapshot,
-  saveConfigPreservingClaudeCode,
-  upstreamHttpVersionConfigError,
-  validateConfigCandidate,
-  withConfigMutationLockSync,
+  DEFAULT_SUBAGENT_MODELS, adoptPersistedProviderIntoLiveConfig, codexAutoStartEnabled, hasOwnProvider,
+  isValidProviderName, modelDisplayNamesConfigError, multiAgentGuidanceEnabled, mutatePersistedConfig,
+  nonBlankStringArrayConfigError, normalizeNonBlankStringArray, normalizeAutoReviewModelOverrides,
+  providerBaseUrlConfigError, providerHeadersConfigError, requestPacingConfigError, readConfigAdmissionSnapshot,
+  saveConfigPreservingClaudeCode, upstreamHttpVersionConfigError, validateConfigCandidate, withConfigMutationLockSync,
 } from "../../config";
-import {
-  clearLoginState,
-  getLoginStatus,
-  isPublicOAuthProvider,
-  listOAuthProviders,
-  startLoginFlow,
-  submitManualLoginCode,
-  upsertOAuthProvider,
-} from "../../oauth";
+import { clearLoginState, getLoginStatus, isPublicOAuthProvider, listOAuthProviders, modelDiscoveryTransportSeed, startLoginFlow, submitManualLoginCode, upsertOAuthProvider } from "../../oauth";
+import { providerHttpWriteSecurityError } from "./provider-security-guards";
 import { commitProviderPatch } from "./provider-patch-transaction";
 import { captureConfigTopLevelRollback } from "../../config/rebase-provenance";
 import { canonicalAutoReviewModelKey, mergeModelPinnedEfforts, modelPinnedEffortsConfigError, pinnedReasoningEffortConfigError } from "../../config/provider-validation";
 import { replaceProviderAccountSet } from "../../oauth/store";
 import { captureModelsOAuthTarget, mayResolveModelsOAuth, modelsOAuthTargetMatches } from "../../oauth/model-discovery-auth";
-import { providerDestinationResolvedError } from "../../lib/destination-policy";
+import { providerAllowsPrivateNetwork, providerDestinationResolvedError } from "../../lib/destination-policy";
 import { providerProxyForDisplay } from "../../lib/provider-egress";
 import { nativeHarnessFor, nativeHarnessOnly, VIBE_PROVIDER_ID } from "../../lib/native-harness";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
@@ -109,6 +88,7 @@ import {
   type DebugFlag,
 } from "../../lib/debug-settings";
 import type { OcxClaudeCodeConfig, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../../types";
+import type { OcxRuntimeRole } from "../../types/config";
 import { drainAndShutdown } from "../lifecycle";
 import { filterRequestLogs, getRequestLogEntries, type RequestLogEntry } from "../request-log";
 import { estimateComboCost, estimateRequestCost, normalizeCostTokens, tokensPerSecond } from "../../usage/cost";
@@ -127,10 +107,7 @@ import { providerCatalogCapabilityConfigError } from "./provider-capability-conf
 import { providerEmptyToolOutputConfigError } from "../../config/provider-validation";
 import { applyThinkingDisplayPatchFields } from "./provider-thinking-display-patch";
 import { applySystemEnvToggle } from "../system-env";
-import {
-  LOCAL_PROVIDER_RELOAD_NAME_HEADER,
-  LOCAL_PROVIDER_RELOAD_PATH,
-} from "../../lib/local-provider-reload-contract";
+import { LOCAL_PROVIDER_RELOAD_NAME_HEADER, LOCAL_PROVIDER_RELOAD_PATH } from "../../lib/local-provider-reload-contract";
 import { refreshConfigDerivedRegistries } from "../../config/derived-registries";
 import { redactSecretString } from "../../lib/redact";
 import {
@@ -226,6 +203,7 @@ function providerEditorCandidate(
   persisted: OcxConfig,
   baseline: ProviderEditorConfigDTO,
   next: ProviderEditorConfigDTO,
+  liveRuntimeRole?: OcxRuntimeRole,
 ): ProviderEditorCandidateResult {
   const candidate = structuredClone(persisted);
   const removedProviders = Object.keys(persisted.providers)
@@ -259,6 +237,8 @@ function providerEditorCandidate(
     const namespaceCollision = codexAccountNamespaceProviderCollisionError(candidate.codexAccountNamespaces, name);
     if (namespaceCollision) return { ok: false, status: 409, error: namespaceCollision, code: "provider_namespace_conflict" };
     const merged = mergeProviderEditorRow(persisted.providers[name], baseline.providers[name], publicProvider);
+    const securityError = providerHttpWriteSecurityError({ method: "PUT", name, config: persisted, runtimeRoleOverride: liveRuntimeRole, next: merged, existing: persisted.providers[name] });
+    if (securityError) return { ok: false, status: 400, error: securityError, code: "invalid_provider" };
     const markerCollision = anthropicInstancePublicationError(name, merged, persisted.providers[name]);
     if (markerCollision) return { ok: false, status: 409, error: markerCollision, code: "anthropic_instance_collision" };
     const transportCandidate = providerTransportValidationCandidate(merged as unknown as Record<string, unknown>);
@@ -1067,7 +1047,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     if (!isDeepStrictEqual(providerEditorConfigDTO(observed.diagnostics.config), baselineResult.value)) {
       return jsonResponse({ error: "provider editor baseline is stale", code: "stale_provider_editor_baseline" }, 409);
     }
-    const preview = providerEditorCandidate(observed.diagnostics.config, baselineResult.value, nextResult.value);
+    const preview = providerEditorCandidate(observed.diagnostics.config, baselineResult.value, nextResult.value, config.runtimeRole);
     if (!preview.ok) return jsonResponse({ error: preview.error, code: preview.code }, preview.status);
 
     // DNS/SSRF validation happens before the persistence callback. The callback repeats every
@@ -1092,7 +1072,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
           },
         };
       }
-      const candidate = providerEditorCandidate(persisted, baselineResult.value, nextResult.value);
+      const candidate = providerEditorCandidate(persisted, baselineResult.value, nextResult.value, config.runtimeRole);
       if (!candidate.ok) return { changed: false, value: candidate };
       const changed = !isDeepStrictEqual(providerEditorConfigDTO(persisted), nextResult.value);
       if (!changed) return { changed: false, value: candidate };
@@ -1185,6 +1165,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     if (!name || !prov?.adapter || !prov?.baseUrl) {
       return jsonResponse({ error: "name, provider.adapter and provider.baseUrl are required" }, 400);
     }
+    const postSecurityError = providerHttpWriteSecurityError({ method: "POST", name, config, raw: rawProvider, next: prov, existing });
+    if (postSecurityError) return jsonResponse({ error: postSecurityError }, 400);
     const displayNamesError = modelDisplayNamesConfigError(prov.modelDisplayNames);
     if (displayNamesError) return jsonResponse({ error: displayNamesError }, 400);
     if (!isValidProviderName(name)) {
@@ -1367,7 +1349,9 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const rollback = pinsOwned ? captureConfigTopLevelRollback(config, ["defaultProvider", "modelDiscovery", "disabledModels"]) : undefined;
     let validationError: string | undefined, removedCredentials: string[] = [];
     withConfigMutationLockSync(() => {
-      validationError = anthropicInstancePublicationError(name, candidate, config.providers[name]);
+      validationError = anthropicInstancePublicationError(name, candidate, config.providers[name])
+        ?? providerHttpWriteSecurityError({ method: "POST", name, config, raw: rawProvider, next: candidate, existing: config.providers[name] })
+        ?? undefined;
       if (validationError) return;
       const liveTiers = config.providers[name]?.modelContextTiers;
       if (submittedModelContextTiers && liveTiers) candidate.modelContextTiers = Object.assign(Object.create(null), liveTiers, candidate.modelContextTiers ?? {});
@@ -1501,6 +1485,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const applied = applyProviderPatchFields(name, config.providers[name]!, rawBody, keys, config);
     if ("error" in applied) return jsonResponse({ error: applied.error }, 400);
     const next = applied.next;
+    const patchSecurityError = providerHttpWriteSecurityError({ method: "PATCH", name, config, raw: rawBody, next, existing: config.providers[name] });
+    if (patchSecurityError) return jsonResponse({ error: patchSecurityError }, 400);
 
     const pacingOnly = keys.every(key => key === "requestPacing");
     // A combo naming this row as its decisionProvider is only as valid as the row: an adapter
@@ -1567,6 +1553,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         replayError = replay.error;
         return;
       }
+      replayError = providerHttpWriteSecurityError({ method: "PATCH", name, config, raw: rawBody, next: replay.next, existing: config.providers[name] }) ?? undefined;
+      if (replayError) return;
       if (replay.editorTouched && !pacingOnly) {
         const syncError = canonicalBudgetOnly
           ? canonicalOpenAiBudgetPatchError(replay.next, rawBody, keys, config)
@@ -1677,11 +1665,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     }
     if (prov.adapter === "zed") return (await import("./zed-provider-probe")).probeZedProvider(prov, apiKey, snapshot?.providerUserId);
     if (prov.adapter === "cursor") {
-      const started = Date.now();
-      const live = await fetchCursorUsableModels({
-        apiKey: apiKey ?? "",
-        baseUrl: prov.baseUrl,
-      });
+      const started = Date.now(), cursorSeed = modelDiscoveryTransportSeed(name, prov);
+      const live = await fetchCursorUsableModels({ apiKey: apiKey ?? "", baseUrl: cursorSeed.baseUrl, upstreamHttpVersion: cursorSeed.upstreamHttpVersion, allowPrivateNetwork: providerAllowsPrivateNetwork(name, cursorSeed) });
       const latencyMs = Date.now() - started;
       if (!live.ok) {
         return jsonResponse({

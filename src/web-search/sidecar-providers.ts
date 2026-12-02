@@ -8,6 +8,7 @@ import type { OcxConfig, OcxProviderConfig, OcxWebSearchSidecarConfig } from "..
 import { resolveSidecarAuth, resolveAnthropicHelperInstance } from "../sidecar/auth";
 import { getAccountSet } from "../oauth/store";
 import { nativeHarnessOnly } from "../lib/native-harness";
+import { scopeAllowsProvider, type AdmissionModelScope } from "../server/admission-model-scope";
 import type { XaiSearchOptions } from "./xai-executor";
 
 /** Every backend id the config union admits. New ids are explicit-only and inert until their executor ships. */
@@ -47,10 +48,15 @@ export interface AnthropicSidecarProvider {
  * Delegates to the shared sidecar auth module (#2188) so web-search and vision
  * cannot drift on what "Anthropic auth present" means.
  */
-export function findAnthropicSidecarProvider(config: OcxConfig, parentProviderName?: string): AnthropicSidecarProvider | undefined {
+export function findAnthropicSidecarProvider(
+  config: OcxConfig,
+  parentProviderName?: string,
+  admissionScope?: AdmissionModelScope,
+): AnthropicSidecarProvider | undefined {
   const instance = resolveAnthropicHelperInstance(config, { backendFamily: "anthropic", anthropicInstance: config.webSearchSidecar?.anthropicInstance, parentProviderName });
   const auth = resolveSidecarAuth(config, instance);
   if (!auth.isAnthropicAuth || !auth.anthropicProviderName || !auth.anthropicProvider) return undefined;
+  if (!scopeAllowsProvider(admissionScope, auth.anthropicProviderName)) return undefined;
   return { providerName: auth.anthropicProviderName, provider: auth.anthropicProvider, config };
 }
 
@@ -59,7 +65,11 @@ export function findAnthropicSidecarProvider(config: OcxConfig, parentProviderNa
  * operator and not marked for reauth — the only credential the xai web-search executor may
  * spend. Same account-set predicate the shared sidecar auth module applies to Anthropic.
  */
-export function findXaiSidecarProvider(config: OcxConfig): { providerName: string; provider: OcxProviderConfig } | undefined {
+export function findXaiSidecarProvider(
+  config: OcxConfig,
+  admissionScope?: AdmissionModelScope,
+): { providerName: string; provider: OcxProviderConfig } | undefined {
+  if (!scopeAllowsProvider(admissionScope, "xai")) return undefined;
   // The stored Grok credential lives under the provider named "xai" (registry id);
   // OAuth account sets are keyed by provider name, so the name IS the credential key.
   const provider = config.providers["xai"];
@@ -76,7 +86,11 @@ export function findXaiSidecarProvider(config: OcxConfig): { providerName: strin
  * active stored account is healthy AND carries a discovered CCA projectId — the
  * executor cannot form the envelope without it.
  */
-export function findGeminiSidecarProvider(config: OcxConfig): { providerName: string; provider: OcxProviderConfig } | undefined {
+export function findGeminiSidecarProvider(
+  config: OcxConfig,
+  admissionScope?: AdmissionModelScope,
+): { providerName: string; provider: OcxProviderConfig } | undefined {
+  if (!scopeAllowsProvider(admissionScope, "google-antigravity")) return undefined;
   const provider = config.providers["google-antigravity"];
   if (nativeHarnessOnly() || !provider || provider.disabled === true || provider.authMode !== "oauth") return undefined;
   const set = getAccountSet("google-antigravity");

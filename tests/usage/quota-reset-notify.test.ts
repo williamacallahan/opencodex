@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as destinationPolicy from "../../src/lib/destination-policy";
+import * as pinnedHttp from "../../src/lib/pinned-http";
 import { INTERNAL_DEADLINE_MS, SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { handleConfigCommand } from "../../src/cli/config-command";
 import { validateConfigCandidate } from "../../src/config";
@@ -153,31 +155,37 @@ describe("webhook sink", () => {
     }
   });
 
-  test("a webhook that redirects to loopback is refused", async () => {
-    // The initial URL is validated; the redirect target is not. A public HTTPS endpoint can
-    // 302 the POST to loopback or a metadata address, which would re-open the SSRF hole the
-    // destination check just closed. Stubbed rather than served: this asserts the request
-    // mode itself, and a real listener is unavailable under the sandbox.
-    const seen: Array<RequestInit | undefined> = [];
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-      seen.push(init);
-      return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:9/" } });
-    }) as unknown as typeof globalThis.fetch;
+  test("a webhook that redirects is refused without following and metadata targets stay blocked", async () => {
+    let requests = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => {
+        requests += 1;
+        return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data" } });
+      },
+    });
     try {
       const config = resolveQuotaResetNotify({
         enabled: true,
-        webhookUrl: "https://hooks.example.test/hook",
+        webhookUrl: `http://127.0.0.1:${server.port}/hook`,
         allowPrivateNetwork: true,
       });
       expect(await deliverQuotaResetEvent(event(), config)).toEqual([
         { sink: "webhook", ok: false, reason: "blocked-destination" },
       ]);
-      // The refusal must come from not following, not from a followed request that failed.
-      expect(seen).toHaveLength(1);
-      expect(seen[0]?.redirect).toBe("manual");
+      expect(requests).toBe(1);
+
+      const metadataConfig = resolveQuotaResetNotify({
+        enabled: true,
+        webhookUrl: "http://169.254.169.254/hook",
+        allowPrivateNetwork: true,
+      });
+      expect(await deliverQuotaResetEvent(event(), metadataConfig)).toEqual([
+        { sink: "webhook", ok: false, reason: "blocked-destination" },
+      ]);
     } finally {
-      globalThis.fetch = realFetch;
+      server.stop(true);
     }
   });
 
@@ -509,12 +517,13 @@ describe("activation is the single switch", () => {
       },
     });
 
-    // Config requires HTTPS. Map only this reserved fixture URL at the transport
+    // Config requires HTTPS. Map only this reserved fixture URL at the pinned transport
     // seam; keep the real HTTP receiver without disabling certificate checks.
     // This proves activation/delivery, not TLS integration.
     const webhookUrl = "https://hooks.example.test/activation";
     const receiverUrl = `http://127.0.0.1:${server.port}/hook`;
-    const realFetch = globalThis.fetch;
+    const realResolve = destinationPolicy.resolvePublicAddresses;
+    const realPinnedPost = pinnedHttp.pinnedHttpPost;
     const dispatched: string[] = [];
     let receiveTimeout: ReturnType<typeof setTimeout> | undefined;
 
@@ -536,14 +545,18 @@ describe("activation is the single switch", () => {
 
     const previousHome = process.env["OPENCODEX_HOME"];
     process.env["OPENCODEX_HOME"] = home;
+    const resolveSpy = spyOn(destinationPolicy, "resolvePublicAddresses").mockImplementation((target, opts) => {
+      if (target === webhookUrl) return Promise.resolve({ hostname: "127.0.0.1", addresses: [{ address: "127.0.0.1", family: 4 }], privateNetwork: true });
+      return realResolve(target, opts);
+    });
+    const postSpy = spyOn(pinnedHttp, "pinnedHttpPost").mockImplementation((target, pinned, body, signal, opts) => {
+      if (target === webhookUrl) {
+        dispatched.push(target);
+        return realPinnedPost(receiverUrl, pinned, body, signal, opts);
+      }
+      return realPinnedPost(target, pinned, body, signal, opts);
+    });
     try {
-      globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        if (input === webhookUrl) {
-          dispatched.push(input);
-          return realFetch(receiverUrl, init);
-        }
-        return realFetch(input, init);
-      }, realFetch);
       resetQuotaResetNotifyCacheForTests();
       resetQuotaResetStoreForTests();
       resetQuotaResetActivationForTests();
@@ -583,7 +596,8 @@ describe("activation is the single switch", () => {
       expect(payload).not.toHaveProperty("key");
     } finally {
       if (receiveTimeout !== undefined) clearTimeout(receiveTimeout);
-      globalThis.fetch = realFetch;
+      resolveSpy.mockRestore();
+      postSpy.mockRestore();
       setQuotaResetSink(null);
       resetQuotaResetActivationForTests();
       resetQuotaResetNotifyCacheForTests();

@@ -81,7 +81,8 @@ ENV NODE_ENV=production \
     OCX_SERVICE=1 \
     OPENCODEX_HOME=/home/bun/.opencodex \
     CODEX_HOME=/home/bun/.codex \
-    OCX_API_TOKEN_FILE=/home/bun/.opencodex/service-api-token
+    OCX_API_TOKEN_FILE=/home/bun/.opencodex/service-api-token \
+    OCX_PLUGINS=0
 
 # These homes have incompatible auth.json formats; persist them without combining them.
 # The derived index and the response spills are rebuildable, so a deployment may mount each on its

@@ -1,4 +1,5 @@
 import http2 from "node:http2";
+import type { PinnedAddress } from "../../lib/pinned-http";
 import { registerOptionalShutdownHook } from "../../lib/optional-shutdown-hooks";
 
 const DEFAULT_MAX_SESSIONS = 8;
@@ -39,12 +40,14 @@ export class CursorH2SessionPool {
     url: string,
     headers: http2.OutgoingHttpHeaders,
     credentialScope?: string,
+    pinned?: PinnedAddress,
   ): http2.ClientHttp2Stream {
     if (this.closed) throw new Error("Cursor H2 session pool is closed");
     this.armShutdownHook?.();
     const origin = new URL(url).origin;
-    const poolKey = credentialScope ? `${origin}\0${credentialScope}` : origin;
-    const entry = this.usableEntry(poolKey) ?? this.createEntry(origin, poolKey);
+    const pinnedSuffix = pinned ? `\0${pinned.address}:${pinned.family}` : "";
+    const poolKey = `${credentialScope ? `${origin}\0${credentialScope}` : origin}${pinnedSuffix}`;
+    const entry = this.usableEntry(poolKey) ?? this.createEntry(origin, poolKey, pinned);
     try {
       const stream = entry.session.request(headers);
       entry.streams.add(stream);
@@ -84,8 +87,28 @@ export class CursorH2SessionPool {
     return undefined;
   }
 
-  private createEntry(origin: string, poolKey = origin): PoolEntry {
-    const session = http2.connect(origin);
+  private createEntry(origin: string, poolKey = origin, pinned?: PinnedAddress): PoolEntry {
+    const session = pinned
+      ? http2.connect(origin, {
+          lookup(_hostname, lookupOptions, callback) {
+            const opts = typeof lookupOptions === "function" ? undefined : lookupOptions;
+            const cb = typeof lookupOptions === "function" ? lookupOptions : callback;
+            if (!cb) return;
+            if (opts && typeof opts === "object" && "all" in opts && opts.all) {
+              (cb as (error: NodeJS.ErrnoException | null, addresses: PinnedAddress[]) => void)(
+                null,
+                [{ address: pinned.address, family: pinned.family }],
+              );
+              return;
+            }
+            (cb as (error: NodeJS.ErrnoException | null, address: string, family: 4 | 6) => void)(
+              null,
+              pinned.address,
+              pinned.family as 4 | 6,
+            );
+          },
+        })
+      : http2.connect(origin);
     const entry: PoolEntry = {
       session,
       streams: new Set(),
