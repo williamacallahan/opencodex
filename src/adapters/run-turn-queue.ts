@@ -256,6 +256,9 @@ export async function preflightAdapterEvents(
   try {
     while (true) {
       const pendingNext = iterator.next();
+      // Losing an abort/timeout race leaves pendingNext unsettled until the underlying
+      // iterator tears down; attach a no-op rejection handler so AbortError never goes unhandled.
+      void pendingNext.catch(() => undefined);
       const raceCandidates: Promise<IteratorResult<AdapterEvent> | "timeout" | "reasoning-hold-expired">[] = [pendingNext];
       if (timeoutPromise) raceCandidates.push(timeoutPromise);
       if (reasoningPromise) raceCandidates.push(reasoningPromise);

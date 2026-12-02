@@ -54,20 +54,50 @@ export async function readBoundedRequestText(req: Request, limit: number): Promi
  * the caller for as long as the peer keeps the socket open, which is exactly the bound the abort
  * exists to impose.
  */
-export async function readBoundedRequestBytes(req: Request, limit: number, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null> {
+export async function readBoundedRequestBytes(
+  req: Request,
+  limit: number,
+  signal?: AbortSignal,
+  options?: { chunkIdleTimeoutMs?: number; onChunkIdleTimeout?: () => void },
+): Promise<Uint8Array<ArrayBuffer> | null> {
   const contentLengthHeader = req.headers.get("content-length");
+  let declaredExact: number | undefined;
   if (contentLengthHeader !== null) {
     const declared = Number(contentLengthHeader.trim());
     if (Number.isInteger(declared) && declared > limit) {
       void req.body?.cancel().catch(() => {});
       return null;
     }
+    if (Number.isInteger(declared) && declared > 0) declaredExact = declared;
   }
   const body = req.body;
   if (!body) return new Uint8Array(0);
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
+  let preallocated: Uint8Array<ArrayBuffer> | null = declaredExact !== undefined && declaredExact <= 16 * 1024 * 1024
+    ? new Uint8Array(declaredExact)
+    : null;
   let total = 0;
+  let idleTimedOut = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const chunkIdleTimeoutMs = options?.chunkIdleTimeoutMs !== undefined && options.chunkIdleTimeoutMs > 0
+    ? options.chunkIdleTimeoutMs
+    : 0;
+  const clearIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+  const armIdleTimer = () => {
+    clearIdleTimer();
+    if (chunkIdleTimeoutMs <= 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimedOut = true;
+      options?.onChunkIdleTimeout?.();
+      void reader.cancel(new Error("request upload chunk idle timeout")).catch(() => {});
+    }, chunkIdleTimeoutMs);
+  };
   // A pending read returns only when the peer sends or disconnects, so the abort must cancel the
   // stream; otherwise a stalled upload would hold the caller for as long as the peer keeps the
   // socket open.
@@ -78,21 +108,38 @@ export async function readBoundedRequestBytes(req: Request, limit: number, signa
   }
   try {
     for (;;) {
-      if (signal?.aborted) return null;
+      if (signal?.aborted || idleTimedOut) return null;
+      armIdleTimer();
       const { done, value } = await reader.read();
-      if (signal?.aborted) return null;
+      clearIdleTimer();
+      if (signal?.aborted || idleTimedOut) return null;
       if (done) break;
       if (!value || value.byteLength === 0) continue;
-      total += value.byteLength;
-      if (total > limit) return null;
+      const nextTotal = total + value.byteLength;
+      if (nextTotal > limit) return null;
+      if (preallocated !== null) {
+        if (nextTotal <= preallocated.byteLength) {
+          preallocated.set(value, total);
+          total = nextTotal;
+          continue;
+        }
+        // Peer sent more bytes than its Content-Length claim (still <= limit): spill cleanly to chunks.
+        chunks.push(preallocated.subarray(0, total));
+        preallocated = null;
+      }
+      total = nextTotal;
       chunks.push(value);
     }
   } finally {
+    clearIdleTimer();
     if (onAbort !== undefined && signal !== undefined) signal.removeEventListener("abort", onAbort);
     // Cancel rather than only releasing the lock: on the reject path the peer may still be
     // sending, and an uncancelled body keeps that transfer alive. The return does not wait for
     // the cancellation to settle, so a peer cannot extend the read past its abort.
     void reader.cancel().catch(() => {});
+  }
+  if (preallocated !== null) {
+    return total === preallocated.byteLength ? preallocated : preallocated.slice(0, total);
   }
   if (chunks.length === 0) return new Uint8Array(0);
   if (chunks.length === 1) {

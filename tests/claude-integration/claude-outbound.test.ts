@@ -516,6 +516,7 @@ describe("claude outbound SSE", () => {
         if (scope.kind === "reasoning") reasoningReleased += bytes;
       },
       observeAcceptedRequestCopy: bytes => budget.observeAcceptedRequestCopy(bytes),
+      releaseObservedRequestCopies: () => budget.releaseObservedRequestCopies(),
       observeExternallyCapped: (kind, bytes) => budget.observeExternallyCapped(kind, bytes),
       snapshot: () => budget.snapshot(),
       dispose: () => budget.dispose(),
@@ -579,6 +580,7 @@ describe("claude outbound SSE", () => {
             budget.releaseRetained(bytes, scope);
           },
           observeAcceptedRequestCopy: bytes => budget.observeAcceptedRequestCopy(bytes),
+          releaseObservedRequestCopies: () => budget.releaseObservedRequestCopies(),
           observeExternallyCapped: (kind, bytes) => budget.observeExternallyCapped(kind, bytes),
           snapshot: () => budget.snapshot(),
           dispose: () => budget.dispose(),

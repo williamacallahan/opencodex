@@ -514,16 +514,39 @@ export function responsesSseToAnthropicSse(
   // terminal frame. Only a delivered terminal forbids the bounded overflow error.
   let terminalDelivered = false;
   let cancelled = false;
+  let closed = false;
   let blockIndex = 0;
   let open: OpenBlock | null = null;
   let sawToolUse = false;
   let webSearchRequests = 0;
   let earlyAnthropicUsage: Rec | undefined;
   let pingTimer: ReturnType<typeof setInterval> | undefined;
+  const MAX_QUEUED_OUTPUT_FRAMES = 16;
+  const MAX_QUEUED_OUTPUT_BYTES = 64 * 1024;
   const queuedLiveFrameBytes: number[] = [];
+  let queuedLiveBytes = 0;
+  let resumeRead: (() => void) | null = null;
+  const wakeReader = () => {
+    const resume = resumeRead;
+    resumeRead = null;
+    resume?.();
+  };
+  const waitForDrain = (): Promise<void> => {
+    if (cancelled || closed) return Promise.resolve();
+    if (queuedLiveFrameBytes.length < MAX_QUEUED_OUTPUT_FRAMES && queuedLiveBytes < MAX_QUEUED_OUTPUT_BYTES) {
+      return Promise.resolve();
+    }
+    return new Promise<void>(resolve => { resumeRead = resolve; });
+  };
   const releaseDeliveredFrame = () => {
     const bytes = queuedLiveFrameBytes.shift();
-    if (bytes !== undefined) translatorBudget.releaseRetained(bytes, { kind: "live_transient" });
+    if (bytes !== undefined) {
+      queuedLiveBytes = Math.max(0, queuedLiveBytes - bytes);
+      translatorBudget.releaseRetained(bytes, { kind: "live_transient" });
+    }
+    if (queuedLiveFrameBytes.length < MAX_QUEUED_OUTPUT_FRAMES && queuedLiveBytes < MAX_QUEUED_OUTPUT_BYTES) {
+      wakeReader();
+    }
   };
   const releaseThinkingBuffer = (block: OpenBlock | null | undefined) => {
     if (block?.kind !== "thinking") return;
@@ -531,15 +554,26 @@ export function responsesSseToAnthropicSse(
     block.thinkingBufBytes = 0;
   };
 
+  let frames: ReturnType<typeof frameBuffer> | undefined;
+
   return new ReadableStream<Uint8Array>({
     start(controller) {
       const emit = (name: string, data: Rec, admissionData: Rec = data) => {
+        if (cancelled || closed) return;
         const frame = encoder.encode(sseFrame(name, data));
         const admittedBytes = admissionData === data ? frame.byteLength : Buffer.byteLength(sseFrame(name, admissionData));
         const reservation = translatorBudget.reserveTransient(admittedBytes, { kind: "live_transient" });
-        controller.enqueue(frame);
+        try {
+          controller.enqueue(frame);
+        } catch {
+          reservation.release();
+          closed = true;
+          wakeReader();
+          return;
+        }
         reservation.commitRetained();
         queuedLiveFrameBytes.push(admittedBytes);
+        queuedLiveBytes += admittedBytes;
       };
       const ensureStarted = () => {
         if (started) return;
@@ -974,7 +1008,7 @@ export function responsesSseToAnthropicSse(
         }
       };
 
-      const frames = frameBuffer(translatorBudget, "responses", frame => {
+      frames = frameBuffer(translatorBudget, "responses", frame => {
         let name = "", payload = "", bytes = 0;
         try {
           for (let start = 0; start < frame.length;) {
@@ -1009,31 +1043,40 @@ export function responsesSseToAnthropicSse(
         let readingUpstream = false;
         try {
           for (;;) {
+            await waitForDrain();
+            if (cancelled || closed) return;
             readingUpstream = true;
             const { value, done } = await reader.read();
             readingUpstream = false;
+            if (cancelled || closed) return;
             if (done) break;
             const decoded = translatorBudget.reserveTransient(value.byteLength, live);
-            try { frames.push(decoder.decode(value, { stream: true })); }
+            try { frames!.push(decoder.decode(value, { stream: true })); }
             finally { decoded.release(); }
           }
           // EOF without a terminal frame is a TRUNCATION, not success (devlog 100:
           // gateways that close such streams politely hand Claude Code an empty/partial
           // turn with no retryable error — CLIProxyAPI#2189 failure pattern). Fail closed
           // with a mid-stream Anthropic error event so the client can retry.
-          if (!cancelled) fail(502, "upstream stream ended before a terminal frame (truncated response)", true, undefined, true);
+          if (!cancelled && !closed) fail(502, "upstream stream ended before a terminal frame (truncated response)", true, undefined, true);
         } catch (err) {
-          if (cancelled) return;
+          if (cancelled || closed) return;
           if (isTranslatorBudgetExceededError(err)) {
             try { await reader.cancel(err); } catch { /* already closed */ }
             fail(413, "upstream translation buffer exceeded the safe limit", false, "translation_buffer_limit", true);
           } else fail(500, err instanceof Error ? err.message : String(err), false, undefined, false, readingUpstream ? "transport_failed" : undefined);
         } finally {
           releaseThinkingBuffer(open);
-          frames.clear();
-          reader.releaseLock();
-          if (pingTimer !== undefined) clearInterval(pingTimer);
-          if (!cancelled) controller.close();
+          frames?.clear();
+          try { reader.releaseLock(); } catch { /* ignore */ }
+          if (pingTimer !== undefined) {
+            clearInterval(pingTimer);
+            pingTimer = undefined;
+          }
+          if (!cancelled && !closed) {
+            closed = true;
+            try { controller.close(); } catch { /* already closed */ }
+          }
         }
       })();
     },
@@ -1042,10 +1085,16 @@ export function responsesSseToAnthropicSse(
     },
     cancel(reason) {
       cancelled = true;
+      closed = true;
+      wakeReader();
       while (queuedLiveFrameBytes.length > 0) releaseDeliveredFrame();
       releaseThinkingBuffer(open);
+      frames?.clear();
       if (open?.callId) translatorBudget.closeCall(open.callId);
-      if (pingTimer !== undefined) clearInterval(pingTimer);
+      if (pingTimer !== undefined) {
+        clearInterval(pingTimer);
+        pingTimer = undefined;
+      }
       return reader.cancel(reason);
     },
   });

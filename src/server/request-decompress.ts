@@ -272,16 +272,31 @@ async function inflateDeflateBody(compressed: Uint8Array<ArrayBuffer>, opts: { m
 }
 
 /**
- * Decode jobs run one at a time. The decoders are asynchronous so the serving thread stays free,
- * but that lets concurrent uploads each hold a decoded buffer at once; chaining them keeps at most
- * one decoded output in production, the bound the synchronous decoders had. A failed or skipped job
- * is swallowed on the chain only, so it never stalls the next one.
- *
- * A job keeps its input only until its turn comes. When its signal has aborted by then, the job is
- * skipped undecoded, and a caller whose signal aborts while the job waits or decodes settles at once
- * with the signal's reason; the job's late result is dropped.
+ * Bounded async decompression concurrency semaphore. Allows parallel zstd/gzip/br uploads across
+ * Bun's threadpool without unbounded concurrent decoded buffers, and skips jobs aborted while queued.
  */
-let decodeChain: Promise<unknown> = Promise.resolve();
+const MAX_CONCURRENT_DECODES = 6;
+let activeDecodeJobs = 0;
+const pendingDecodeQueue: Array<() => void> = [];
+
+function acquireDecodeSlot(): Promise<void> {
+  if (activeDecodeJobs < MAX_CONCURRENT_DECODES) {
+    activeDecodeJobs += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>(resolve => {
+    pendingDecodeQueue.push(resolve);
+  });
+}
+
+function releaseDecodeSlot(): void {
+  const next = pendingDecodeQueue.shift();
+  if (next) {
+    next();
+  } else {
+    activeDecodeJobs = Math.max(0, activeDecodeJobs - 1);
+  }
+}
 
 function runDecodeJob(
   raw: Uint8Array,
@@ -290,14 +305,17 @@ function runDecodeJob(
 ): Promise<Uint8Array> {
   signal?.throwIfAborted();
   let waiting: Uint8Array | undefined = raw;
-  const run = decodeChain.then(async (): Promise<Uint8Array> => {
-    const input = waiting;
-    waiting = undefined;
-    // An abort empties `waiting`; the check also covers an abort that landed just before this turn.
-    if (input === undefined || signal?.aborted) throw signal?.reason;
-    return decode(input);
-  });
-  decodeChain = run.then(() => undefined, () => undefined);
+  const run = (async (): Promise<Uint8Array> => {
+    await acquireDecodeSlot();
+    try {
+      const input = waiting;
+      waiting = undefined;
+      if (input === undefined || signal?.aborted) throw signal?.reason;
+      return await decode(input);
+    } finally {
+      releaseDecodeSlot();
+    }
+  })();
   if (!signal) return run;
   return new Promise<Uint8Array>((resolve, reject) => {
     const onAbort = (): void => {

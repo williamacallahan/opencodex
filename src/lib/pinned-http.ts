@@ -1,6 +1,35 @@
 import http, { type ClientRequest, type IncomingMessage, type RequestOptions } from "node:http";
 import https from "node:https";
+import type { Socket } from "node:net";
 import { classifyContentCoding, isNullBodyStatus } from "./http-response-semantics";
+
+const PINNED_IDLE_SOCKET_TIMEOUT_MS = 10_000;
+function destroyPinnedIdleSocket(this: Socket): void {
+  this.destroy();
+}
+function createPinnedAgent<T extends http.Agent | https.Agent>(agent: T): T {
+  agent.on("free", (socket: Socket) => {
+    socket.removeListener("timeout", destroyPinnedIdleSocket);
+    if (socket.destroyed) return;
+    socket.once("timeout", destroyPinnedIdleSocket);
+    socket.setTimeout(PINNED_IDLE_SOCKET_TIMEOUT_MS);
+  });
+  return agent;
+}
+const pinnedHttpsAgent = createPinnedAgent(new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: PINNED_IDLE_SOCKET_TIMEOUT_MS,
+  maxSockets: 256,
+  maxFreeSockets: 32,
+  scheduling: "lifo",
+}));
+const pinnedHttpAgent = createPinnedAgent(new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: PINNED_IDLE_SOCKET_TIMEOUT_MS,
+  maxSockets: 256,
+  maxFreeSockets: 32,
+  scheduling: "lifo",
+}));
 
 export type PinnedAddress = { address: string; family: number };
 
@@ -207,6 +236,9 @@ function pinnedHttpRequest(
       path: `${parsed.pathname}${parsed.search}`,
       method,
       headers: requestHeaders,
+      agent: parsed.protocol === "https:"
+        ? (options?.rejectUnauthorized === false ? false : pinnedHttpsAgent)
+        : pinnedHttpAgent,
       ...(parsed.protocol === "https:"
         ? {
           servername: parsed.hostname,
@@ -372,6 +404,9 @@ function pinnedHttpRequest(
     if (usesLegacyIdleTimeout) startFirstByteTimer();
     const onAbort = () => fail(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
     req.on("socket", (socket) => {
+      socket.removeListener("timeout", destroyPinnedIdleSocket);
+      socket.setTimeout(0);
+      try { socket.setNoDelay(true); } catch { /* ignore */ }
       const connectedEvent = parsed.protocol === "https:" ? "secureConnect" : "connect";
       if (!socket.connecting) {
         if (!usesLegacyIdleTimeout) startFirstByteTimer();

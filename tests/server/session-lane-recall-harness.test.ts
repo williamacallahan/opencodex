@@ -236,18 +236,22 @@ describe("#820 concurrent tool-recall session harness", () => {
     expect(measured.lanePeakBytes).toBe(1024);
   });
 
-  test("64 burst independent sessions preserve protocol isolation at the lane cap", async () => {
+  test("64 burst independent sessions preserve protocol isolation within the lane cap", async () => {
     const measured = await runRecallWave(64);
-    expect(MAX_ACTIVE_SESSION_LANES).toBe(64);
+    expect(MAX_ACTIVE_SESSION_LANES).toBe(256);
     expect(measured.lanePeakBytes).toBe(2048);
   });
 
-  test("the 65th identified lane is rejected without allocating lane memory", () => {
+  test("a lane past MAX_ACTIVE_SESSION_LANES is rejected without allocating lane memory", () => {
     resetLifecycleDrainStateForTests();
-    const leases = Array.from({ length: 64 }, (_, index) => tryAdmitTurn(`capacity-${index}`));
+    const leases = Array.from({ length: MAX_ACTIVE_SESSION_LANES }, (_, index) => tryAdmitTurn(`capacity-${index}`));
     expect(leases.every(Boolean)).toBe(true);
     expect(tryAdmitTurn("capacity-overflow")).toBeNull();
-    expect(sessionLaneMetrics()).toMatchObject({ active: 64, retainedBytes: 2048, rejected: 1 });
+    expect(sessionLaneMetrics()).toMatchObject({
+      active: MAX_ACTIVE_SESSION_LANES,
+      retainedBytes: MAX_ACTIVE_SESSION_LANES * SESSION_LANE_ID_BYTES,
+      rejected: 1,
+    });
     for (const lease of leases) lease?.release();
     expect(sessionLaneMetrics().retainedBytes).toBe(0);
   });

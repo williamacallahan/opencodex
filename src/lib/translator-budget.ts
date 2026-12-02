@@ -68,6 +68,7 @@ export interface TranslatorBudget {
   chargeRetained(delta: number, scope: { kind: TranslatorBufferKind; callId?: string }): void;
   releaseRetained(bytes: number, scope: { kind: TranslatorBufferKind; callId?: string }): void;
   observeAcceptedRequestCopy(bytes: number): () => void;
+  releaseObservedRequestCopies(): void;
   observeExternallyCapped(kind: ExternallyCappedKind, bytes: number): () => void;
   snapshot(): TranslatorBudgetSnapshot;
   dispose(): void;
@@ -154,6 +155,7 @@ function observeAggregate(): void {
 class Budget implements TranslatorBudget {
   private readonly calls = new Map<string, { logicalBytes: number; physicalBytes: number }>();
   private readonly charged = new Map<TranslatorBufferKind, number>();
+  private readonly acceptedCopyReleases = new Set<() => void>();
   private hardChargedBytes = 0;
   private observedBytes = 0;
   private currentBytes = 0;
@@ -302,7 +304,18 @@ class Budget implements TranslatorBudget {
   }
 
   observeAcceptedRequestCopy(bytes: number): () => void {
-    return this.observe(bytes);
+    const releaseBase = this.observe(bytes);
+    const release = () => {
+      this.acceptedCopyReleases.delete(release);
+      releaseBase();
+    };
+    if (!this.disposed) this.acceptedCopyReleases.add(release);
+    return release;
+  }
+
+  releaseObservedRequestCopies(): void {
+    if (this.acceptedCopyReleases.size === 0) return;
+    for (const release of [...this.acceptedCopyReleases]) release();
   }
 
   observeExternallyCapped(_kind: ExternallyCappedKind, bytes: number): () => void {
@@ -326,6 +339,7 @@ class Budget implements TranslatorBudget {
     aggregateCurrentBytes = Math.max(0, aggregateCurrentBytes - this.currentBytes);
     this.calls.clear();
     this.charged.clear();
+    this.acceptedCopyReleases.clear();
     this.hardChargedBytes = 0;
     this.observedBytes = 0;
     this.currentBytes = 0;

@@ -32,7 +32,7 @@ export function payloadRewriteAsBlockRewrite(rewrite: SsePayloadRewrite): SseBlo
     const payload = sseDataPayload(block);
     if (payload === null) return [block];
     const rewritten = rewrite(payload);
-    return rewritten !== payload ? [replaceSseDataPayload(block, rewritten)] : [block];
+    return rewritten !== payload ? [replaceSseDataPayload(block, rewritten, payload)] : [block];
   };
 }
 
@@ -238,8 +238,8 @@ export function splitSseBlock(block: string): { newline: string; lines: string[]
 }
 
 /** Replace an SSE event's data field while preserving non-data fields and newline style. */
-export function replaceSseDataPayload(block: string, payload: string): string {
-  if (sseDataPayload(block) === payload) return block;
+export function replaceSseDataPayload(block: string, payload: string, currentPayload?: string): string {
+  if ((currentPayload ?? sseDataPayload(block)) === payload) return block;
   const { newline, lines } = splitSseBlock(block);
   const rewritten: string[] = [];
   let replaced = false;

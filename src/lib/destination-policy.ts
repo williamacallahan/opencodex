@@ -444,6 +444,51 @@ export function assessUrlDestination(url: string): UrlDestinationAssessment | nu
  * that include any other non-public address still fail. Callers that do not pass it
  * (image and Lab fetch) keep rejecting benchmark space.
  */
+const MAX_POSITIVE_DNS_CACHE_ENTRIES = 256;
+const positiveDnsCache = new Map<string, { expiresAt: number; addresses: readonly { address: string; family: number }[] }>();
+const inFlightDnsLookups = new Map<string, Promise<{ address: string; family: number }[]>>();
+
+/** Test-only: clear cached positive DNS lookups. */
+export function resetDestinationDnsCacheForTests(): void {
+  positiveDnsCache.clear();
+  inFlightDnsLookups.clear();
+}
+
+async function lookupHostnameAddresses(
+  hostname: string,
+  cacheTtlMs: number,
+): Promise<{ address: string; family: number }[]> {
+  const now = Date.now();
+  if (cacheTtlMs > 0) {
+    const cached = positiveDnsCache.get(hostname);
+    if (cached && cached.expiresAt > now) {
+      return cached.addresses.map(entry => ({ address: entry.address, family: entry.family }));
+    }
+    if (cached) positiveDnsCache.delete(hostname);
+  }
+  const existing = inFlightDnsLookups.get(hostname);
+  if (existing) {
+    const shared = await existing;
+    return shared.map(entry => ({ address: entry.address, family: entry.family }));
+  }
+  const pending = lookup(hostname, { all: true, verbatim: true }).then(results => {
+    const normalized = results.map(entry => ({ address: entry.address, family: entry.family }));
+    if (cacheTtlMs > 0 && normalized.length > 0) {
+      if (positiveDnsCache.size >= MAX_POSITIVE_DNS_CACHE_ENTRIES) {
+        const oldest = positiveDnsCache.keys().next().value;
+        if (oldest !== undefined) positiveDnsCache.delete(oldest);
+      }
+      positiveDnsCache.set(hostname, { expiresAt: Date.now() + cacheTtlMs, addresses: normalized });
+    }
+    return normalized;
+  }).finally(() => {
+    inFlightDnsLookups.delete(hostname);
+  });
+  inFlightDnsLookups.set(hostname, pending);
+  const resolved = await pending;
+  return resolved.map(entry => ({ address: entry.address, family: entry.family }));
+}
+
 export async function resolvePublicAddresses(
   url: string,
   options?: string | {
@@ -452,6 +497,8 @@ export async function resolvePublicAddresses(
     allowBenchmarkAddresses?: boolean;
     /** Mihomo IPv6 fake-IP (`fdfe:dcba:9876::/48`) DNS answers; see `isMihomoIpv6FakeIpAnswer`. */
     allowMihomoIpv6FakeIp?: boolean;
+    /** Positive DNS answer cache TTL in ms for high-QPS passthrough lanes; negative lookups are never cached. */
+    cacheTtlMs?: number;
   },
 ): Promise<{
   hostname: string;
@@ -464,6 +511,9 @@ export async function resolvePublicAddresses(
   const privateNetworkAllowed = typeof options === "object" && options?.allowPrivateNetwork === true;
   const benchmarkAllowed = typeof options === "object" && options?.allowBenchmarkAddresses === true;
   const mihomoIpv6Allowed = typeof options === "object" && options?.allowMihomoIpv6FakeIp === true;
+  const cacheTtlMs = typeof options === "object" && typeof options?.cacheTtlMs === "number" && options.cacheTtlMs > 0
+    ? Math.min(options.cacheTtlMs, 300_000)
+    : 0;
   let hostname: string;
   try {
     hostname = normalizeHostname(new URL(url.trim()).hostname);
@@ -488,7 +538,7 @@ export async function resolvePublicAddresses(
   }
   let addresses: { address: string; family: number }[];
   try {
-    addresses = await lookup(hostname, { all: true, verbatim: true });
+    addresses = await lookupHostnameAddresses(hostname, cacheTtlMs);
   } catch {
     // If DNS fails, we can't verify — fail-closed (unlike provider config-time validation,
     // this is a runtime fetch to an untrusted URL, so be conservative).
