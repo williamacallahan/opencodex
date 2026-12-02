@@ -2,7 +2,7 @@
 import type { DataPlaneAdmission } from "./auth-cors";
 
 const SESSION_HEADERS = ["session_id", "session-id", "thread-id"] as const;
-const EXTERNAL_SESSION_HEADERS = ["x-session-id", "x-opencode-session", "conversation_id", "conversation-id"] as const;
+export const EXTERNAL_SESSION_HEADERS = ["x-session-id", "x-opencode-session", "conversation_id", "conversation-id"] as const;
 const SAFE_CALLER_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export function safeCallerSessionId(raw: string | null): string | undefined {

@@ -80,6 +80,7 @@ const RUNTURN_WS_ROUTE_STATE_KEYS = [
   "_stripNativeCompactionEncryptedContent",
   "_nativeReasoningRetention",
   "_nativeReasoningRetainedAcrossRoute",
+  "_ownedNativeReasoningBlobs",
   "_dropForeignReasoningItemIds",
   "_reasoningReplayScope",
 ] as const;

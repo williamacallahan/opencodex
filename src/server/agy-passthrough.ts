@@ -1060,7 +1060,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           // scopes Gemini implicit prompt caches per credential. Cold or sessionless calls rotate to another
           // healthy same-project seat when one is available.
           if (parts.recheckRun === undefined && !agyDecision.warmPinned) {
-            const alternateId = chooseAgy503RetryAccount(activeAccountId, project);
+            const alternateId = chooseAgy503RetryAccount(activeAccountId, project, body.model);
             if (alternateId) {
               try {
                 const altSnapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, alternateId, { requireUsableAccount: true });

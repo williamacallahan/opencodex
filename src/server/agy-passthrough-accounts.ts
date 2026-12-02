@@ -279,13 +279,15 @@ function leastUsed(
 export function chooseAgy503RetryAccount(
   currentAccountId: string,
   project: string | undefined,
+  model?: string,
   now = Date.now(),
 ): string | undefined {
   const set = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY);
   const roster = set?.accounts ?? [];
   if (roster.length <= 1) return undefined;
   const rosterById = new Map(roster.map(row => [row.id, row]));
-  const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, set ?? { activeAccountId: roster[0]!.id, accounts: roster })
+  const family = model ? classifyModelFamilyForQuota(ANTIGRAVITY_OAUTH_STORE_KEY, model) : undefined;
+  const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, family, set ?? { activeAccountId: roster[0]!.id, accounts: roster })
     .filter(id => id !== currentAccountId);
   if (eligible.length === 0) return undefined;
   const targetProject = project ?? (() => {

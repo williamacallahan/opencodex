@@ -911,6 +911,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
   };
 
+  const initialOAuthAccountId = oauthBinding?.snapshot.accountId;
   let response: Response;
   try {
     response = await send();
@@ -1031,9 +1032,6 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       let nextAccountId: string | null = null;
       if (response.status === 529) {
         const routing = anthropicRoutingFor(sendingBinding.instance);
-        if (!readOnlyAffinity && sendingBinding.sessionKey) {
-          routing.releaseUnconfirmedAnthropicSessionAffinity(sendingBinding.sessionKey, sendingBinding.snapshot.accountId);
-        }
         if (transientSendAvailable()) {
           const alternate = routing.pickAlternateAnthropicAccount(
             config, sendingBinding.snapshot.accountId, Date.now(), sendingBinding.routeDecision, route.modelId, triedAccountIds,
@@ -1092,7 +1090,13 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       }
     }
     }
+    if (!response.ok && !readOnlyAffinity && initialOAuthAccountId && oauthBinding?.sessionKey) {
+      anthropicRoutingFor(oauthBinding.instance).releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
+    }
   } catch (error) {
+    if (!readOnlyAffinity && initialOAuthAccountId && oauthBinding?.sessionKey) {
+      anthropicRoutingFor(oauthBinding.instance).releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
+    }
     releaseRetainedRequest();
     cleanupAbort();
     upstream.abort();

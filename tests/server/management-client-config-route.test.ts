@@ -121,6 +121,7 @@ async function clientConfigApi(config: OcxConfig, query: string, port = 10100): 
     url,
     config,
     { saveConfigPreservingClaudeCode: () => {}, createManagementConvergeCodex: catalogConvergenceFactory() },
+    "admin-token",
   );
   expect(response).not.toBeNull();
   return response!;
@@ -133,6 +134,7 @@ async function modelRows(config: OcxConfig): Promise<ModelRow[]> {
     url,
     config,
     { saveConfigPreservingClaudeCode: () => {}, createManagementConvergeCodex: catalogConvergenceFactory() },
+    "admin-token",
   );
   return await response!.json() as ModelRow[];
 }

@@ -99,7 +99,7 @@ import { resolveWireProtocolOverride } from "./adapter-resolve";
 import type { OcxConfig } from "../types";
 import { readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
-import { callerSessionAlias, claudeTranscriptQualifier, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
+import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
 import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
 import { requestWorkload } from "./request-attribution";
 import { admissionFields } from "./auth-cors";
@@ -1506,9 +1506,9 @@ async function handleClaudeMessagesWithBudget(
   const callerOwnsMain = trustedClaudeMainAuth !== undefined && trustedClaudeMainAuth.authorization === req.headers.get("authorization");
   // A third-party marker cannot replace a verified Direct caller's explicit native session.
   // Two conflicting native spellings still produce no alias, even for that caller.
-  if (alias === null && callerOwnsMain && !metadataConversationId && req.headers.has("x-session-id")) {
+  if (alias === null && callerOwnsMain && !metadataConversationId && EXTERNAL_SESSION_HEADERS.some(name => req.headers.has(name))) {
     const nativeHeaders = new Headers(req.headers);
-    nativeHeaders.delete("x-session-id");
+    for (const name of EXTERNAL_SESSION_HEADERS) nativeHeaders.delete(name);
     admittedDirectSessionId = callerSessionAlias(nativeHeaders) ?? undefined;
   }
   const upstream = await handleResponses(internalReq, {

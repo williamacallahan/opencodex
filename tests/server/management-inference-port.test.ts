@@ -35,16 +35,21 @@ function config(): OcxConfig {
     providers: { fixture: { adapter: "openai-chat", baseUrl: "https://fixture.invalid/v1", liveModels: false, models: ["m"] } },
   } as unknown as OcxConfig;
 }
-async function route(cfg: OcxConfig, path: string, ingress: number, livePort?: number, init: RequestInit = {}) {
+async function route(cfg: OcxConfig, path: string, ingress: number, livePort?: number, init: RequestInit = {}, principal: "admin-token" | null = "admin-token") {
   const url = new URL(`http://127.0.0.1:${ingress}${path}`);
   const response = await handleManagementAPI(new Request(url, { ...init, headers: { Host: url.host, ...init.headers } }), url, cfg, {
     saveConfigPreservingClaudeCode: () => {},
     createManagementConvergeCodex: catalogConvergenceFactory(),
     ...(livePort === undefined ? {} : { liveListenPort: () => livePort }),
-  });
+  }, principal ?? undefined);
   expect(response).not.toBeNull();
   return response!;
 }
+
+test("unauthenticated spoofed loopback Host on hub with unauthenticatedLoopbackListener is rejected with 403", async () => {
+  const response = await route(config(), "/api/client-config?client=opencode", 10101, 23456, {}, null);
+  expect(response.status).toBe(403);
+});
 
 test.each([10100, 10101])("OpenCode export uses runtime port, not ingress %s", async ingress => {
   const response = await route(config(), "/api/client-config?client=opencode", ingress, 23456);

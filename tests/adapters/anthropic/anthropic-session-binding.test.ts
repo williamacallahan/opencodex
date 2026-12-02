@@ -182,4 +182,13 @@ test("readOnly resolution follows warm parent affinity without touching or mutat
   routing.confirmAnthropicSessionAffinity(SESSION, b!);
   expect(routing.releaseUnconfirmedAnthropicSessionAffinity(SESSION, b!)).toBe(false);
   expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b!, reason: "affinity" });
+
+  // A Turn-1 detour (e.g. 529 retry from a -> b) rebinds to the seat that answered 200.
+  const detourSession = `${SESSION}-detour-rebind`;
+  expect(await promoteAnthropicActiveAccount(a!, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: detourSession, intent: "place",
+  })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(detourSession, b!);
+  expect(resolveAnthropicAccountForSession(detourSession, config)).toMatchObject({ accountId: b!, reason: "affinity" });
+  expect(routing.releaseUnconfirmedAnthropicSessionAffinity(detourSession, a!)).toBe(false);
 });

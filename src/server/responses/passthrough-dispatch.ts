@@ -1767,6 +1767,7 @@ export async function preparePassthroughExchange(
               parsed._rawBody = fresh;
               parsed._claudeRelayRetryThread = crypto.randomUUID();
               parsed._stripReasoningEncryptedContent = true;
+              delete parsed._ownedNativeReasoningBlobs;
               parsed._dropForeignReasoningItemIds = true;
               replayGuard.authorize();
               const result = await rebuildAndRefetch("relay-owner-spent", upstreamResponse);

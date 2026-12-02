@@ -266,8 +266,7 @@ export function managementRequestOrigin(req: Request, config: OcxConfig): string
     }
   }
   if (config.runtimeRole === "hub") {
-    if ((linkManagementRelayRequests.has(req) || config.unauthenticatedLoopbackListener?.enabled === true)
-      && isLoopbackHostname(parsedHost.hostname)) {
+    if (linkManagementRelayRequests.has(req) && isLoopbackHostname(parsedHost.hostname)) {
       try {
         const protocol = new URL(req.url).protocol;
         if (protocol === "http:" || protocol === "https:") return new URL(`${protocol}//${host}`).origin;

@@ -384,7 +384,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   /** The credential each account held when upstream last refused it; a replaced credential starts clean. */
   const refusedCredential = new Map<string, string>();
   const sessionAffinity = new AnthropicSessionAffinityStore(instance);
-  const unconfirmedNewBinds = new Map<string, string>();
+  const MAX_UNCONFIRMED_BINDS = 2_000, UNCONFIRMED_BIND_TTL_MS = 10 * 60_000;
+  const unconfirmedNewBinds = new Map<string, { accountId: string; at: number }>();
   const sessionMoves = anthropicSessionMovesFor(instance);
   const affinityKey = (key: string | null | undefined) => anthropicAffinityDigest(instance, normalizeAffinityComponent(key));
   // Undefined means this runtime has not admitted a selection yet; null means consumed.
@@ -1280,19 +1281,19 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   /** Confirm a fresh Turn-1 binding on its first 2xx; if a detour served Turn 1, rebind to it. */
   function confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now()): void {
     const key = affinityKey(sessionKey);
-    if (!key) return;
-    const pending = unconfirmedNewBinds.get(key);
-    if (pending === undefined) return;
+    const pending = key ? unconfirmedNewBinds.get(key) : undefined;
+    if (!key || !pending) return;
     unconfirmedNewBinds.delete(key);
-    if (pending !== accountId) bindAnthropicSessionAffinity(sessionKey, accountId, now);
+    if (now - pending.at <= UNCONFIRMED_BIND_TTL_MS && pending.accountId !== accountId) bindAnthropicSessionAffinity(sessionKey, accountId, now);
   }
 
   /** Drop an unconfirmed Turn-1 cold binding when its first attempt is refused before any 2xx. */
   function releaseUnconfirmedAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string): boolean {
     const key = affinityKey(sessionKey);
-    if (!key || unconfirmedNewBinds.get(key) !== accountId) return false;
+    const pending = key ? unconfirmedNewBinds.get(key) : undefined;
+    if (!key || !pending || pending.accountId !== accountId) return false;
     unconfirmedNewBinds.delete(key);
-    sessionAffinity.delete(key);
+    if (sessionAffinity.get(key)?.accountId === pending.accountId) sessionAffinity.delete(key);
     return true;
   }
 
@@ -1305,7 +1306,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   }
 
   function clearAnthropicSessionAffinityForAccount(accountId: string): void {
-    for (const [key, id] of unconfirmedNewBinds) if (id === accountId) unconfirmedNewBinds.delete(key);
+    for (const [key, row] of unconfirmedNewBinds) if (row.accountId === accountId) unconfirmedNewBinds.delete(key);
     sessionAffinity.invalidate(getAccountSet(PROVIDER), id => id !== accountId);
     // The roster just lost or changed a member. This is the account-removal path, so the next
     // activation question must re-read rather than answer from a count taken while the account
@@ -1498,7 +1499,10 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       if (!keepsBinding) {
         bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
         if (options.intent === "place" && key && (!bound || bound.accountId !== accountId)) {
-          unconfirmedNewBinds.set(key, accountId);
+          for (const [k, row] of unconfirmedNewBinds) { if (now - row.at > UNCONFIRMED_BIND_TTL_MS) unconfirmedNewBinds.delete(k); else break; }
+          unconfirmedNewBinds.delete(key);
+          unconfirmedNewBinds.set(key, { accountId, at: now });
+          for (const oldest of unconfirmedNewBinds.keys()) { if (unconfirmedNewBinds.size <= MAX_UNCONFIRMED_BINDS) break; unconfirmedNewBinds.delete(oldest); }
         }
       }
     }

@@ -327,14 +327,18 @@ describe("canonical forward user metadata boundary", () => {
     expect(Object.hasOwn(outboundBody(provider, without), "user")).toBe(false);
     expect(without).toEqual({ model: raw.model, input: raw.input });
   });
-  test("injects prompt_cache_retention: 24h on first-party api.openai.com when cacheRetention is long except gpt-5.6", () => {
+  test("injects prompt_cache_retention: 24h on first-party api.openai.com only for verified 24h models when cacheRetention is long", () => {
     const openaiKey: OcxProviderConfig = { adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", authMode: "key", apiKey: "test-key" };
-    const kept = outboundBody(openaiKey, { model: "gpt-5.4", input: "hello" }, false, "long");
-    expect(kept.prompt_cache_retention).toBe("24h");
+    for (const model of ["gpt-5.4", "gpt-5.5", "gpt-4.1"]) {
+      expect(outboundBody(openaiKey, { model, input: "hello" }, false, "long").prompt_cache_retention).toBe("24h");
+    }
     const explicit = outboundBody(openaiKey, { model: "gpt-5.4", prompt_cache_retention: "in_memory", input: "hello" }, false, "long");
     expect(explicit.prompt_cache_retention).toBe("in_memory");
-    const gpt56 = outboundBody(openaiKey, { model: "gpt-5.6-luna", input: "hello" }, false, "long");
-    expect(gpt56.prompt_cache_retention).toBeUndefined();
+    const withOptions = outboundBody(openaiKey, { model: "gpt-5.4", prompt_cache_options: { ttl: "30m" }, input: "hello" }, false, "long");
+    expect(withOptions.prompt_cache_retention).toBeUndefined();
+    for (const model of ["gpt-5.6-luna", "gpt-6.2-sol", "gpt-6-astra", "gpt-4.1-mini", "gpt-5.4-nano", "gpt-4o", "o3"]) {
+      expect(outboundBody(openaiKey, { model, input: "hello" }, false, "long").prompt_cache_retention).toBeUndefined();
+    }
     const shortRet = outboundBody(openaiKey, { model: "gpt-5.4", input: "hello" }, false, "short");
     expect(shortRet.prompt_cache_retention).toBeUndefined();
     const customGateway = outboundBody({ ...openaiKey, baseUrl: "https://gateway.example/v1" }, { model: "gpt-5.4", input: "hello" }, false, "long");

@@ -240,6 +240,7 @@ export function hoistRelayInstructionsBehindToolBundle(raw: unknown): unknown {
     target = { ...raw, input: [{ type: "additional_tools", role: "developer", tools: [] }, ...raw.input] };
   }
   const moved = hoistCanonicalForwardInstructions(target, body => body);
+  if (moved === target && target !== raw) return raw;
   return isPlainObject(moved) && moved.instructions === undefined ? { ...moved, instructions: "" } : moved;
 }
 
