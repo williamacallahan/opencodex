@@ -30,7 +30,7 @@ import { createInferenceSendBudget } from "./inference/context";
  * Loaded lazily by `claude-messages.ts` only when the switch is on and a route is eligible.
  */
 import { resolveAnthropicModelRouteForInstance } from "../oauth/anthropic-model-routes";
-import { bindAnthropicRefusalCredentialForSend, rotateAnthropicAccountOnResponseForInstance } from "../oauth/anthropic-account-refusal";
+import { bindAnthropicRefusalCredentialForSend, carryAnthropicRefusalCredential, rotateAnthropicAccountOnResponseForInstance } from "../oauth/anthropic-account-refusal";
 import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIsCurrent,
   type AnthropicPhysicalSendOwnership } from "../oauth/anthropic-send-ownership";
 import { anthropicModelQuotaFor } from "../oauth/anthropic-model-quota";
@@ -275,6 +275,7 @@ interface NativeMessagesExecution extends HandleNativeMessagesOptions {
   sendBudget?: RequestExecutionBudget;
   comboDispatchPermit?: SingleUseDispatchPermit;
   turnAdmissionLease?: AdmissionLease;
+  anthropicStrikeKey?: object;
   onFirstOutput?: () => void;
 }
 
@@ -292,6 +293,7 @@ export function createNativeMessagesComboSource(input: Omit<HandleNativeMessages
       selector: { ...input.selector, routeSelector: String(child.body.model ?? "") },
       finishLog: child.finishLog, sendBudget: child.sendBudget,
       comboDispatchPermit: child.comboDispatchPermit, turnAdmissionLease: child.turnAdmissionLease,
+      anthropicStrikeKey: child.anthropicStrikeKey,
       onFirstOutput: child.onFirstOutput,
     }, child.attemptHandle),
   };
@@ -912,6 +914,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
           config, accountId: binding.snapshot.accountId, model: route.modelId,
           sessionKey: binding.sessionKey, decision: binding.routeDecision,
           signal: upstream.signal, canRetry: false, decodeBody: decodeRequestBody,
+          strikeRequestKey: options.anthropicStrikeKey,
           currentDecision: () => {
             if (!nativeOAuthRouteIsCurrent(binding)) throw new NativeOAuthSelectionChangedError();
             const resolved = resolveAnthropicModelRouteForInstance(binding.instance, config, route.modelId);
@@ -1034,7 +1037,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
             if (resolved.error) throw new NativeOAuthModelRouteError(`Invalid Anthropic model routes: ${resolved.error}`);
             return resolved.decision;
           },
-          signal: upstream.signal, requestKey: oauthRetryKey,
+          signal: upstream.signal, requestKey: oauthRetryKey, strikeRequestKey: options.anthropicStrikeKey,
           canRetry: transientSendAvailable() && oauthFailovers < ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
         });
       }
@@ -1064,7 +1067,9 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
           oauthBinding = sendingBinding;
           activeProvider = refusedProvider;
           logCtx.provider = refusedLogProvider;
-          response = new Response(null, { status: response.status, headers: response.headers });
+          const fallback = new Response(null, { status: response.status, headers: response.headers });
+          carryAnthropicRefusalCredential(response, fallback);
+          response = fallback;
           dispatchMask = responseCredentialMask(response, refusedHeaders);
           break;
         }
@@ -1132,6 +1137,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       retryable.headers.set("retry-after", formatClientRetryAfter(QUOTA_RETRY_HINT_DELAY_MS / 1000)!);
       return retainUpstreamMessagesRequestId(retryable, response.headers);
     }
+    const strictSource = response;
     response = await publicStrictMessagesResponse(response, dispatchMask, upstream.signal);
     const headers = response.headers;
     const sse = isEventStream(headers);
@@ -1152,7 +1158,9 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       verbatim: { status: response.status, inspectSse: sse, contentEncoding: headers.get("content-encoding") } });
     if (!relayed) { cleanupAbort(); releaseStreamTurn(); finishLog(response.status); }
     // Records first output once the tap has seen a content frame; the chunks pass on untouched.
-    return new Response(relayed && sse ? watchFirstOutput(relayed) : relayed, { status: response.status, headers });
+    const strictOut = new Response(relayed && sse ? watchFirstOutput(relayed) : relayed, { status: response.status, headers });
+    carryAnthropicRefusalCredential(strictSource, strictOut);
+    return strictOut;
   }
 
   // The last pool account refused on spent quota and rotation found no replacement: answer the
@@ -1478,6 +1486,7 @@ function nativeMessagesErrorResponse(response: Response, bodyText: string, finis
     ...(clientZenMessage === undefined ? {} : { localError: markProxyError({ message: clientZenMessage }) }),
   })), { status, headers });
   attachComboFailureEvidence(out, JSON.stringify(legacy));
+  carryAnthropicRefusalCredential(response, out);
   return replayRefusal ? retainReplayRefusal(out) : out;
 }
 

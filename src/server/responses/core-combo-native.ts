@@ -97,6 +97,7 @@ export interface NativeComboChildRun {
   sendBudget: RequestExecutionBudget;
   comboDispatchPermit?: SingleUseDispatchPermit;
   turnAdmissionLease?: AdmissionLease;
+  anthropicStrikeKey?: object;
   onFirstOutput: () => void;
   /** Reports to the combo's child callbacks; it never writes the parent's final row itself. */
   finishLog: NativeChatFinishLog;
@@ -393,6 +394,7 @@ export async function dispatchNativeComboChild(input: {
   attempt: PersistedUsageAttempt;
   startedAt: number;
   turnAdmissionLease?: AdmissionLease;
+  anthropicStrikeKey?: object;
   onFirstOutput: () => void;
   callbacks: ComboChildCallbacks;
 }): Promise<Response> {
@@ -436,6 +438,7 @@ export async function dispatchNativeComboChild(input: {
     sendBudget: plan.sendBudget,
     comboDispatchPermit: input.comboDispatchPermit,
     ...(input.turnAdmissionLease ? { turnAdmissionLease: input.turnAdmissionLease } : {}),
+    ...(input.anthropicStrikeKey ? { anthropicStrikeKey: input.anthropicStrikeKey } : {}),
     onFirstOutput: () => {
       outputSeen = true;
       input.onFirstOutput();

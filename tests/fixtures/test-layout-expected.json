@@ -365,6 +365,7 @@
   "anthropic-affinity-restart.test.ts": "adapters/anthropic", "anthropic-affinity-store.test.ts": "adapters/anthropic",
   "anthropic-session-binding.test.ts": "adapters/anthropic",
   "anthropic-session-moves.test.ts": "adapters/anthropic",
+  "anthropic-combo-steering.test.ts": "adapters/anthropic",
   "anthropic-steering.test.ts": "adapters/anthropic",
   "anthropic-account-pause-outbound.test.ts": "adapters/anthropic",
   "anthropic-account-pause.test.ts": "adapters/anthropic", "anthropic-account-threshold.test.ts": "adapters/anthropic",

@@ -373,6 +373,8 @@ export interface HandleResponsesOptions {
   responsesFileImage?: boolean;
   /** Set only by the Chat or Messages ingress on an eligible Antigravity route; see {@link DirectRequestOption}. */
   directRequest?: DirectRequestOption;
+  /** Shared across one combo request's targets so one logical turn adds at most one Anthropic refusal strike per account. */
+  anthropicStrikeKey?: object;
 }
 
 /** Values shared by the call, not a bag of mutable pipeline state. */
