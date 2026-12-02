@@ -33,13 +33,26 @@ function hasStoredOAuthGrant(name: string): boolean {
   return getCredential(name) !== null || (getAccountSet(name)?.accounts.length ?? 0) > 0;
 }
 
+function hasRetainedCustomHeaders(name: string, headers: OcxProviderConfig["headers"]): boolean {
+  if (!headers) return false;
+  const staticEntries = new Map(
+    Object.entries(getProviderRegistryEntry(name)?.staticHeaders ?? {}).map(([key, value]) => [key.toLowerCase(), value]),
+  );
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value !== "string" || value.trim().length === 0) continue;
+    if (staticEntries.get(key.toLowerCase()) !== value) return true;
+  }
+  return false;
+}
+
 function retainsProviderCredentials(
   name: string,
-  next: Pick<OcxProviderConfig, "apiKey" | "apiKeyPool" | "authMode">,
-  existing: Pick<OcxProviderConfig, "authMode">,
+  next: Pick<OcxProviderConfig, "apiKey" | "apiKeyPool" | "authMode" | "headers">,
+  existing: Pick<OcxProviderConfig, "authMode" | "headers">,
 ): boolean {
   if (typeof next.apiKey === "string" && next.apiKey.trim().length > 0) return true;
   if (Array.isArray(next.apiKeyPool) && next.apiKeyPool.length > 0) return true;
+  if (hasRetainedCustomHeaders(name, next.headers)) return true;
   return (next.authMode === "oauth" || existing.authMode === "oauth") && hasStoredOAuthGrant(name);
 }
 
@@ -53,8 +66,8 @@ export function providerHttpWriteSecurityError(args: {
   config: Pick<OcxConfig, "runtimeRole">;
   runtimeRoleOverride?: OcxRuntimeRole;
   raw?: Record<string, unknown>;
-  next: Pick<OcxProviderConfig, "baseUrl" | "allowPrivateNetwork" | "apiKey" | "apiKeyPool" | "authMode">;
-  existing?: Pick<OcxProviderConfig, "baseUrl" | "allowPrivateNetwork" | "apiKey" | "apiKeyPool" | "authMode">;
+  next: Pick<OcxProviderConfig, "baseUrl" | "allowPrivateNetwork" | "apiKey" | "apiKeyPool" | "authMode" | "headers">;
+  existing?: Pick<OcxProviderConfig, "baseUrl" | "allowPrivateNetwork" | "apiKey" | "apiKeyPool" | "authMode" | "headers">;
 }): string | null {
   const { method, name, config, runtimeRoleOverride, raw, next, existing } = args;
   if (raw) {

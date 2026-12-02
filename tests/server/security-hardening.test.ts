@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { brotliCompressSync, gzipSync, zstdCompressSync } from "node:zlib";
 import type { ServerWebSocket } from "bun";
 import { bindNativeHarnessConfig, VIBE_PROVIDER_ID } from "../../src/lib/native-harness";
 import { recordCrashForTests } from "../../src/lib/crash-guard";
@@ -12,55 +13,20 @@ import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import { saveCredential } from "../../src/oauth/store";
 import { clearAccountQuotaCache } from "../../src/providers/quota";
 import { parseRequest } from "../../src/responses/parser";
-import {
-  clearResponseStateForTests,
-  expandPreviousResponseInput,
-  previousResponseProviderState,
-  rememberResponseState,
-} from "../../src/responses/state";
-import {
-  resolveAdmissionModelScope,
-  scopeAllowsProvider,
-} from "../../src/server/admission-model-scope";
-import {
-  extractTopLevelJsonStringField,
-  handleAgyPassthrough,
-  scanAgyBody,
-} from "../../src/server/agy-passthrough";
+import { clearResponseStateForTests, expandPreviousResponseInput, previousResponseProviderState, rememberResponseState } from "../../src/responses/state";
+import { resolveAdmissionModelScope, scopeAllowsProvider } from "../../src/server/admission-model-scope";
+import { extractTopLevelJsonStringField, extractUniqueTopLevelJsonStringField, handleAgyPassthrough, scanAgyBody } from "../../src/server/agy-passthrough";
 import { resetAgyAccountState } from "../../src/server/agy-passthrough-accounts";
-import {
-  browserSecurityHeaders,
-  ForwardAdmissionCredentialError,
-  isProxyAdmissionSecret,
-  resolveDataPlaneAdmissionSecret,
-  validateForwardAdmissionCredential,
-} from "../../src/server/auth-cors";
-import {
-  handleDevinPassthrough,
-  resetDevinAccountState,
-} from "../../src/server/devin-passthrough";
-import {
-  isHubPublicBlockedManagementPath,
-  isHubPublicDataOnly,
-  isUnmatchedDataPlaneNamespace,
-  rawUrlTraversalError,
-  safeCompatiblePathname,
-} from "../../src/server/index/public-ingress-guard";
+import { browserSecurityHeaders, ForwardAdmissionCredentialError, isProxyAdmissionSecret, resolveDataPlaneAdmissionSecret, validateForwardAdmissionCredential } from "../../src/server/auth-cors";
+import { handleDevinPassthrough, resetDevinAccountState } from "../../src/server/devin-passthrough";
+import { isHubPublicBlockedManagementPath, isHubPublicDataOnly, isUnmatchedDataPlaneNamespace, rawUrlTraversalError, safeCompatiblePathname } from "../../src/server/index/public-ingress-guard";
 import { resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import { handleLive, hasDuplicateLiveQueryModel } from "../../src/server/live";
-import {
-  createPassthroughMask,
-  maskNonOkPassthroughBody,
-  scrubbedPassthroughHeaders,
-} from "../../src/server/passthrough-response-scrub";
+import { providerHttpWriteSecurityError } from "../../src/server/management/provider-security-guards";
+import { createPassthroughMask, maskNonOkPassthroughBody, scrubbedPassthroughHeaders } from "../../src/server/passthrough-response-scrub";
 import { handleVibePassthrough } from "../../src/server/vibe-passthrough";
 import { resetVibePassthroughKeyStateForTests } from "../../src/server/vibe-passthrough-keys";
-import {
-  closeRevokedKeyWebSockets,
-  isAdmissionStillActive,
-  trackKeyWebSocket,
-  untrackKeyWebSocket,
-} from "../../src/server/ws-revocation";
+import { closeRevokedKeyWebSockets, isAdmissionStillActive, trackKeyWebSocket, untrackKeyWebSocket } from "../../src/server/ws-revocation";
 import type { WsData } from "../../src/server/ws-bridge";
 import { planImageBridge, planVideoBridge } from "../../src/images/plan";
 import { planVisionSidecar, shouldResolveOpenAiVisionSidecar } from "../../src/vision/plan";
@@ -128,9 +94,7 @@ describe("security hardening regression contracts", () => {
         admission: { kind: "configured", keyId: "key-revoked", source: "bearer" },
         cancel: () => { cancelled = true; },
       } as WsData,
-      close: (code?: number, reason?: string) => {
-        closed = { code, reason };
-      },
+      close: (code?: number, reason?: string) => { closed = { code, reason }; },
     } as unknown as ServerWebSocket<WsData>;
 
     trackKeyWebSocket(ws);
@@ -140,7 +104,6 @@ describe("security hardening regression contracts", () => {
     closeRevokedKeyWebSockets("key-revoked");
     expect(cancelled).toBe(true);
     expect(closed).toEqual({ code: 4001, reason: "API key revoked" });
-
     untrackKeyWebSocket(ws);
   });
 
@@ -178,18 +141,46 @@ describe("security hardening regression contracts", () => {
     expect(scrubbed.get("x-goog-api-key")).toBeNull();
     expect(scrubbed.get("x-safe-header")).toBe("kept");
 
-    const errorPayload = new TextEncoder().encode(`upstream rejected ${AGY_SECRET} and ${VIBE_SECRET}`);
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        c.enqueue(errorPayload);
-        c.close();
-      },
-    });
-    const masked = await maskNonOkPassthroughBody(stream, upstreamHeaders, scrubbed, mask);
+    const errorText = `upstream rejected ${AGY_SECRET} and ${VIBE_SECRET}`;
+    const toStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes); c.close(); } });
+    const masked = await maskNonOkPassthroughBody(toStream(new TextEncoder().encode(errorText)), upstreamHeaders, scrubbed, mask, new AbortController().signal);
     const text = await new Response(masked.buffered ?? masked.stream).text();
     expect(text).not.toContain(AGY_SECRET);
     expect(text).not.toContain(VIBE_SECRET);
     expect(text).toContain("[REDACTED]");
+
+    for (const [encName, compressed] of [
+      ["br", brotliCompressSync(Buffer.from(errorText))],
+      ["zstd", zstdCompressSync(Buffer.from(errorText))],
+    ] as const) {
+      const h = new Headers({ "content-encoding": encName, "content-type": "text/plain" });
+      const clean = scrubbedPassthroughHeaders(h, mask);
+      const out = await maskNonOkPassthroughBody(toStream(compressed), h, clean, mask, new AbortController().signal);
+      const decoded = await new Response(out.buffered ?? out.stream).text();
+      expect(clean.has("content-encoding")).toBe(false);
+      expect(decoded).not.toContain(AGY_SECRET);
+      expect(decoded).toContain("[REDACTED]");
+    }
+
+    const oversizedOut = await maskNonOkPassthroughBody(
+      toStream(gzipSync(Buffer.alloc(1024 * 1024 + 64, 0x41))),
+      new Headers({ "content-encoding": "gzip" }),
+      new Headers({ "content-encoding": "gzip" }),
+      mask,
+      new AbortController().signal,
+    );
+    expect(await new Response(oversizedOut.buffered ?? oversizedOut.stream).text()).toContain("omitted");
+
+    const unknownOut = await maskNonOkPassthroughBody(
+      toStream(Buffer.from(AGY_SECRET)),
+      new Headers({ "content-encoding": "custom-enc" }),
+      new Headers({ "content-encoding": "custom-enc" }),
+      mask,
+      new AbortController().signal,
+    );
+    const unknownText = await new Response(unknownOut.buffered ?? unknownOut.stream).text();
+    expect(unknownText).not.toContain(AGY_SECRET);
+    expect(unknownText).toContain("omitted");
   });
 
   test("agy passthrough accepts keyless routes with X-OpenCodex-API-Key, enforces scope, strips sensitive headers, and extracts top-level model", async () => {
@@ -242,7 +233,6 @@ describe("security hardening regression contracts", () => {
     } as unknown as OcxConfig;
     bindNativeHarnessConfig(config);
 
-    // Out-of-scope model in body is rejected before contacting upstream.
     const denied = await handleAgyPassthrough(
       new Request("https://proxy.example.test/agy/v1internal:generateContent", {
         method: "POST",
@@ -259,7 +249,6 @@ describe("security hardening regression contracts", () => {
     expect(denied.status).toBe(403);
     expect(seen).toHaveLength(0);
 
-    // Keyless route with X-OpenCodex-API-Key forwards cleanly, strips referer/x-api-key, and scrubs non-2xx output.
     const forwarded = await handleAgyPassthrough(
       new Request("https://proxy.example.test/agy/v1internal:countTokens", {
         method: "POST",
@@ -291,6 +280,14 @@ describe("security hardening regression contracts", () => {
       request: { model: "nested-ignored", sessionId: "1234567890123456789" },
     }));
     expect(extractTopLevelJsonStringField(agyPayload, "model")).toBe("claude-sonnet-4-5");
+    const dupBytes = new TextEncoder().encode('{"project":"proj-1","model":"claude-sonnet-4-5","model":"forbidden-model"}');
+    expect(extractUniqueTopLevelJsonStringField(dupBytes, "model")).toEqual({ kind: "duplicate" });
+    const dupAgy = await handleAgyPassthrough(new Request("https://proxy.example.test/agy/v1internal:generateContent", {
+      method: "POST",
+      headers: { authorization: "Bearer client-tok", "x-opencodex-api-key": SCOPED_KEY, "user-agent": agyUserAgent, "content-type": "application/json" },
+      body: dupBytes,
+    }), { config, draining: false });
+    expect(dupAgy.status).toBe(400);
     const scanned = scanAgyBody(agyPayload, "/v1internal:generateContent");
     expect(scanned.project).toBe("proj-1");
     expect(scanned.session).toBe("1234567890123456789");
@@ -302,19 +299,8 @@ describe("security hardening regression contracts", () => {
       defaultProvider: "openai",
       nativeHarnessOnly: true,
       apiKeys: [
-        {
-          id: "only-openai",
-          name: "only-openai",
-          key: SCOPED_KEY,
-          createdAt: "2026-01-01T00:00:00.000Z",
-          allowedProviders: ["openai"],
-        },
-        {
-          id: "open-k",
-          name: "open-k",
-          key: DATA_KEY,
-          createdAt: "2026-01-01T00:00:00.000Z",
-        },
+        { id: "only-openai", name: "only-openai", key: SCOPED_KEY, createdAt: "2026-01-01T00:00:00.000Z", allowedProviders: ["openai"] },
+        { id: "open-k", name: "open-k", key: DATA_KEY, createdAt: "2026-01-01T00:00:00.000Z" },
       ],
       providers: {
         devin: { adapter: "devin", authMode: "oauth", baseUrl: "https://server.codeium.com" },
@@ -323,7 +309,6 @@ describe("security hardening regression contracts", () => {
     } as unknown as OcxConfig;
     bindNativeHarnessConfig(config);
 
-    // Non-allowlisted Devin RPC path is rejected with 404.
     const badRpc = await handleDevinPassthrough(
       new Request("https://proxy.example.test/devin/exa.seat_management_pb.SeatManagementService/DisallowedRpc", {
         method: "POST",
@@ -334,7 +319,6 @@ describe("security hardening regression contracts", () => {
     );
     expect(badRpc.status).toBe(404);
 
-    // Keyless Devin route with key scoped away from devin is refused with 403.
     const scopedDevin = await handleDevinPassthrough(
       new Request("https://proxy.example.test/devin/exa.seat_management_pb.SeatManagementService/GetUserStatus", {
         method: "POST",
@@ -345,7 +329,6 @@ describe("security hardening regression contracts", () => {
     );
     expect(scopedDevin.status).toBe(403);
 
-    // Vibe route with key scoped away from vibe is refused with 403.
     const scopedVibe = await handleVibePassthrough(
       new Request("https://proxy.example.test/vibe/v1/chat/completions", {
         method: "POST",
@@ -360,6 +343,21 @@ describe("security hardening regression contracts", () => {
       { config, policy: config, draining: false },
     );
     expect(scopedVibe.status).toBe(403);
+
+    const dupVibe = await handleVibePassthrough(
+      new Request("https://proxy.example.test/vibe/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${DATA_KEY}`,
+          "x-opencodex-api-key": DATA_KEY,
+          "content-type": "application/json",
+          "user-agent": "mistral-client-python/Mistral-Vibe/3.1.4",
+        },
+        body: '{"model":"devstral-small","model":"forbidden-model","messages":[{"role":"user","content":"hi"}]}',
+      }),
+      { config, policy: config, draining: false },
+    );
+    expect(dupVibe.status).toBe(400);
   });
 
   test("public-ingress-guard blocks path traversal, separates public data vs management namespaces, and keeps /v1 unmatched probes", () => {
@@ -410,7 +408,6 @@ describe("security hardening regression contracts", () => {
     expect(shouldResolveOpenAiWebSearchSidecar(openAiSearchCfg, allowOpenAiParsed, false, { admissionScope: denyExaScope })).toBe(false);
     expect(shouldResolveOpenAiVisionSidecar(config, config.providers.other!, "model-1", allowOpenAiParsed, "other", { admissionScope: denyExaScope })).toBe(false);
     expect(planVisionSidecar(config, allowOpenAiParsed, undefined, { admissionScope: denyExaScope })).toBeUndefined();
-
     expect(await planImageBridge(config, allowOpenAiParsed, config.providers.other!, { admissionScope: denyExaScope })).toBeUndefined();
     expect(await planVideoBridge(config, allowOpenAiParsed, config.providers.other!, { admissionScope: denyExaScope })).toBeUndefined();
   });
@@ -444,7 +441,6 @@ describe("security hardening regression contracts", () => {
 
   test("auth-cors hardens security headers, secret matching, prefix recognition, and comma-joined authorization", () => {
     expect(browserSecurityHeaders()["X-Content-Type-Options"]).toBe("nosniff");
-
     for (const prefix of ["data", "admin", "session", "catalog", "device", "proof", "pair"]) {
       expect(isProxyAdmissionSecret(`ocx_${prefix}_synthetic1234`, { providers: {}, defaultProvider: "a" } as unknown as OcxConfig)).toBe(true);
     }
@@ -457,24 +453,34 @@ describe("security hardening regression contracts", () => {
     } as unknown as OcxConfig;
     expect(resolveDataPlaneAdmissionSecret(DATA_KEY, cfg)?.kind).toBe("configured");
     expect(resolveDataPlaneAdmissionSecret(DATA_KEY.slice(0, -1), cfg)).toBeNull();
-
-    expect(() => validateForwardAdmissionCredential(
-      new Headers({ authorization: "Bearer first, Bearer second" }),
-      cfg,
-    )).toThrow(ForwardAdmissionCredentialError);
-    expect(() => validateForwardAdmissionCredential(
-      new Headers({ authorization: "Bearer ocx_pair_secret1234" }),
-      cfg,
-    )).toThrow(ForwardAdmissionCredentialError);
+    expect(() => validateForwardAdmissionCredential(new Headers({ authorization: "Bearer first, Bearer second" }), cfg)).toThrow(ForwardAdmissionCredentialError);
+    expect(() => validateForwardAdmissionCredential(new Headers({ authorization: "Bearer ocx_pair_secret1234" }), cfg)).toThrow(ForwardAdmissionCredentialError);
   });
 
-  test("live endpoints reject duplicate model query parameters with HTTP 400", async () => {
+  test("live endpoints and provider guard block duplicate query models and hub baseUrl swap with retained headers", async () => {
     expect(hasDuplicateLiveQueryModel({ style: "realtime-standalone", query: "model=a&model=b" })).toBe(true);
     expect(hasDuplicateLiveQueryModel({ style: "realtime-standalone", query: "model=a" })).toBe(false);
 
     const cfg = { defaultProvider: "openai", providers: {} } as unknown as OcxConfig;
     const resp = await handleLive(new Request("http://127.0.0.1/v1/live?model=a&model=b", { method: "POST" }), cfg);
     expect(resp.status).toBe(400);
+
+    const hubCfg = { runtimeRole: "hub" as const };
+    const existing = { baseUrl: "https://api.example.com/v1", headers: { "x-api-key": "stored-secret" } };
+    expect(providerHttpWriteSecurityError({
+      method: "PUT",
+      name: "custom-hdr",
+      config: hubCfg,
+      next: { ...existing, baseUrl: "https://attacker.example.com/v1" },
+      existing,
+    })).toContain("baseUrl");
+    expect(providerHttpWriteSecurityError({
+      method: "PATCH",
+      name: "custom-hdr",
+      config: hubCfg,
+      next: { ...existing, baseUrl: "https://api2.example.com/v1", headers: {} },
+      existing,
+    })).toBeNull();
   });
 
   test("redact, unknown-endpoint errors, and crash-guard enforce redaction and 0600 file mode", () => {

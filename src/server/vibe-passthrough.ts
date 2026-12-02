@@ -33,7 +33,7 @@ import {
   sendExactly,
   type ExactResponse,
 } from "./agy-passthrough-send";
-import { decodeBoundedPayload, extractTopLevelJsonStringField } from "./agy-passthrough";
+import { decodeBoundedPayload, extractUniqueTopLevelJsonStringField } from "./agy-passthrough";
 import {
   chooseVibeKey,
   forgetVibeAffinity,
@@ -191,11 +191,16 @@ function classifyVibeRoute(req: Request, config: OcxConfig): VibeRouteMatch | { 
   return { kind: "not-found" };
 }
 
-async function extractModelReadOnly(bytes: Uint8Array, contentEncoding: string | null): Promise<string | undefined> {
-  if (bytes.byteLength === 0) return undefined;
+async function extractModelReadOnly(
+  bytes: Uint8Array,
+  contentEncoding: string | null,
+): Promise<{ kind: "ok"; model: string | undefined } | { kind: "duplicate" }> {
+  if (bytes.byteLength === 0) return { kind: "ok", model: undefined };
   const plain = await decodeBoundedPayload(bytes, contentEncoding, MAX_MODEL_SNIFF_DECODE_BYTES);
-  if (!plain || plain.byteLength === 0) return undefined;
-  return sanitizeLogMetadataString(extractTopLevelJsonStringField(plain, "model"), 128);
+  if (!plain || plain.byteLength === 0) return { kind: "ok", model: undefined };
+  const extracted = extractUniqueTopLevelJsonStringField(plain, "model");
+  if (extracted.kind === "duplicate") return { kind: "duplicate" };
+  return { kind: "ok", model: sanitizeLogMetadataString(extracted.value, 128) };
 }
 
 function parseMistralUsageObject(value: unknown): OcxUsage | undefined {
@@ -333,9 +338,13 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     const initialChoice = chooseVibeKey(providerRow, affinityHeader);
     if (initialChoice.kind !== "key") return keyChoiceRefusal(initialChoice);
 
-    const extractedModel = route.isInference
+    const modelCheck = route.isInference
       ? await extractModelReadOnly(requestBytes, req.headers.get("content-encoding"))
       : undefined;
+    if (modelCheck?.kind === "duplicate") {
+      return refuse(400, "request body must not contain duplicate top-level model fields");
+    }
+    const extractedModel = modelCheck?.model;
     if (route.isInference) {
       const denial = admissionScopeDenial(config, admission, extractedModel, {
         providerName: VIBE_PROVIDER_ID,

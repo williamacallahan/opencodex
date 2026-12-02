@@ -1,6 +1,6 @@
-import { gunzipSync, inflateSync } from "node:zlib";
+import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
-import { classifyContentCoding, publicHeaderValue } from "../lib/http-response-semantics";
+import { publicHeaderValue } from "../lib/http-response-semantics";
 import { combineCredentialMasks, createOutboundCredentialMask, type CredentialMask } from "../lib/outbound-credential-registry";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 
@@ -25,9 +25,19 @@ export function scrubbedPassthroughHeaders(upstreamHeaders: Headers, mask: Crede
   return clean;
 }
 
+function failClosedErrorBody(
+  cleanHeaders: Headers,
+  message: string,
+): { stream: ReadableStream<Uint8Array>; buffered: Uint8Array<ArrayBuffer> } {
+  cleanHeaders.set("content-type", "application/json; charset=UTF-8");
+  const encoded = new TextEncoder().encode(JSON.stringify({ error: { message } }));
+  return { buffered: encoded, stream: new ReadableStream({ start(c) { c.enqueue(encoded); c.close(); } }) };
+}
+
 /**
  * Scrub non-2xx upstream error bodies so provider credentials never reach callers.
- * Decodes bounded gzip/deflate error payloads before masking; streams identity bodies through `mask.redirectBody`.
+ * Bounded-decodes gzip/deflate/br/zstd error payloads before masking, and fails closed
+ * when compressed error bodies exceed limits or cannot be decoded safely.
  */
 export async function maskNonOkPassthroughBody(
   body: ReadableStream<Uint8Array>,
@@ -36,29 +46,30 @@ export async function maskNonOkPassthroughBody(
   mask: CredentialMask,
   signal: AbortSignal,
 ): Promise<{ stream: ReadableStream<Uint8Array>; buffered?: Uint8Array<ArrayBuffer> }> {
-  const coding = classifyContentCoding(upstreamHeaders);
-  if (coding.kind === "decodable") {
-    const read = await readBoundedResponseBytes(new Response(body), {
-      maxBytes: MAX_DECOMPRESSED_ERROR_BYTES,
-      signal,
-    });
-    const raw = Buffer.from(read.bytes);
-    let text: string;
-    try {
-      const plain = coding.format === "gzip"
-        ? gunzipSync(raw, { maxOutputLength: MAX_DECOMPRESSED_ERROR_BYTES })
-        : inflateSync(raw, { maxOutputLength: MAX_DECOMPRESSED_ERROR_BYTES });
-      text = mask(plain.toString("utf8"));
-      cleanHeaders.delete("content-encoding");
-      cleanHeaders.delete("content-length");
-    } catch {
-      // Malformed compressed error body cannot safely be forwarded unmasked.
-      text = mask(raw.toString("utf8"));
-      cleanHeaders.delete("content-encoding");
-      cleanHeaders.delete("content-length");
-    }
-    const encoded = new TextEncoder().encode(text);
-    return { buffered: encoded, stream: new ReadableStream({ start(c) { c.enqueue(encoded); c.close(); } }) };
+  const encoding = (upstreamHeaders.get("content-encoding") ?? "").trim().toLowerCase();
+  if (encoding === "" || encoding === "identity") {
+    return { stream: mask.redirectBody(body) };
   }
-  return { stream: mask.redirectBody(body) };
+  cleanHeaders.delete("content-encoding");
+  cleanHeaders.delete("content-length");
+  const read = await readBoundedResponseBytes(new Response(body), {
+    maxBytes: MAX_DECOMPRESSED_ERROR_BYTES,
+    signal,
+  });
+  if (read.oversized) {
+    return failClosedErrorBody(cleanHeaders, "Upstream error response omitted after exceeding safe redaction limit.");
+  }
+  const raw = Buffer.from(read.bytes);
+  try {
+    let plain: Buffer;
+    if (encoding === "gzip" || encoding === "x-gzip") plain = gunzipSync(raw, { maxOutputLength: MAX_DECOMPRESSED_ERROR_BYTES });
+    else if (encoding === "deflate") plain = inflateSync(raw, { maxOutputLength: MAX_DECOMPRESSED_ERROR_BYTES });
+    else if (encoding === "br") plain = brotliDecompressSync(raw, { maxOutputLength: MAX_DECOMPRESSED_ERROR_BYTES });
+    else if (encoding === "zstd") plain = zstdDecompressSync(raw, { maxOutputLength: MAX_DECOMPRESSED_ERROR_BYTES });
+    else return failClosedErrorBody(cleanHeaders, "Upstream error response omitted because compressed error body could not be safely decoded.");
+    const encoded = new TextEncoder().encode(mask(plain.toString("utf8")));
+    return { buffered: encoded, stream: new ReadableStream({ start(c) { c.enqueue(encoded); c.close(); } }) };
+  } catch {
+    return failClosedErrorBody(cleanHeaders, "Upstream error response omitted because compressed error body could not be safely decoded.");
+  }
 }

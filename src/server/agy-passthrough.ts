@@ -381,16 +381,32 @@ function decodeStringToken(bytes: Uint8Array, start: number, token: { end: numbe
 
 /**
  * Extract one top-level string field from raw UTF-8 JSON bytes without constructing
- * an AST or decoding the whole request buffer into UTF-16.
+ * an AST or decoding the whole request buffer into UTF-16, flagging duplicate keys.
+ */
+export function extractUniqueTopLevelJsonStringField(
+  bytes: Uint8Array,
+  field: string,
+): { kind: "ok"; value: string | undefined } | { kind: "duplicate" } {
+  let found: string | undefined;
+  let matches = 0;
+  const end = walkMembers(bytes, skipWs(bytes, 0), wantKeys(field), (_, valueStart) => {
+    matches += 1;
+    const captured = captureString(bytes, valueStart);
+    if (captured.end < 0) return -1;
+    if (matches === 1) found = captured.value;
+    return captured.end;
+  });
+  if (matches > 1) return { kind: "duplicate" };
+  if (end < 0) return { kind: "ok", value: undefined };
+  return { kind: "ok", value: found };
+}
+
+/**
+ * Extract one top-level string field from raw UTF-8 JSON bytes, returning undefined when absent or duplicated.
  */
 export function extractTopLevelJsonStringField(bytes: Uint8Array, field: string): string | undefined {
-  let found: string | undefined;
-  walkMembers(bytes, skipWs(bytes, 0), wantKeys(field), (_, valueStart) => {
-    const captured = captureString(bytes, valueStart);
-    found = captured.value;
-    return -1;
-  });
-  return found;
+  const result = extractUniqueTopLevelJsonStringField(bytes, field);
+  return result.kind === "ok" ? result.value : undefined;
 }
 
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -579,14 +595,16 @@ async function agyBodyView(
   bytes: Uint8Array,
   contentEncoding: string | null,
   method: string,
-): Promise<(ReturnType<typeof scanAgyBody> & { model?: string }) | null> {
+): Promise<(ReturnType<typeof scanAgyBody> & { model?: string; duplicateModel?: true }) | null> {
   const plain = await decodeBoundedPayload(bytes, contentEncoding);
   if (plain === null) return null;
   if (plain.byteLength === 0) return {};
   const scanned = scanAgyBody(plain, method);
-  const model = GENERATE_METHOD.test(method) || method === "/v1internal:countTokens"
-    ? extractTopLevelJsonStringField(plain, "model")
+  const modelCheck = GENERATE_METHOD.test(method) || method === "/v1internal:countTokens"
+    ? extractUniqueTopLevelJsonStringField(plain, "model")
     : undefined;
+  if (modelCheck?.kind === "duplicate") return { ...scanned, duplicateModel: true };
+  const model = modelCheck?.value;
   // The shape diagnostic walks the body again, so it runs only for a generate call that names no session and
   // is not a monitoring call, whose shape is known.
   if (GENERATE_METHOD.test(method) && scanned.session === undefined && !scanned.monitoring) logUnlabelledGenerateShape(plain, AGY_JSON_SCANNERS);
@@ -831,6 +849,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     const caller = callerKey(admission, authorization);
     const body = await agyBodyView(bytes, req.headers.get("content-encoding"), parts.method);
     if (body === null) return abandon(415, "unsupported request content-encoding", "content-encoding");
+    if (body.duplicateModel) return abandon(400, "request body must not contain duplicate top-level model fields", "duplicate-model");
     if (GENERATE_METHOD.test(parts.method) || body.model !== undefined) {
       const denial = admissionScopeDenial(config, admission, body.model, {
         providerName: ANTIGRAVITY_OAUTH_STORE_KEY,
