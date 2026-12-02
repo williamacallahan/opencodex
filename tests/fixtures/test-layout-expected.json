@@ -364,6 +364,7 @@
   "anthropic-account-metadata.test.ts": "adapters/anthropic", "anthropic-account-pool.test.ts": "adapters/anthropic",
   "anthropic-affinity-restart.test.ts": "adapters/anthropic", "anthropic-affinity-store.test.ts": "adapters/anthropic",
   "anthropic-session-binding.test.ts": "adapters/anthropic",
+  "anthropic-session-moves.test.ts": "adapters/anthropic",
   "anthropic-account-pause-outbound.test.ts": "adapters/anthropic",
   "anthropic-account-pause.test.ts": "adapters/anthropic", "anthropic-account-threshold.test.ts": "adapters/anthropic",
   "anthropic-combo-account-cooldown.test.ts": "adapters/anthropic", "cli-alias-json.test.ts": "cli",

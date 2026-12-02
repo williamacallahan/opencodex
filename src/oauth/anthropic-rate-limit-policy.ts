@@ -8,7 +8,7 @@ export const ANTHROPIC_SHORT_RETRY_MS = 100;
 export const ANTHROPIC_MAX_INLINE_THROTTLE_MS = 1_000;
 /** Slack beyond an advertised client retry delay that a refused account's exclusion and an alternate's token must outlast. */
 export const ANTHROPIC_RETRY_HINT_MARGIN_MS = 10_000;
-/** How long a refusal counts toward the same account's repeat escalation and a session's twice-refused move. */
+/** How long a refusal counts toward the same account's repeat escalation and a session's twice-refused move (anthropic-session-moves.ts). */
 export const ANTHROPIC_DETOUR_GRACE_MS = 5 * 60_000;
 
 export function anthropicRetryAfterMs(value: string | null | undefined, now: number): number | undefined {
@@ -32,7 +32,6 @@ export function classifyAnthropic429(headers: RateLimitHeaders, now = Date.now()
 function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
   let pauses: Map<string, { until: number; generation: string }> | undefined;
   let strikes: Map<string, { count: number; lastAt: number; generation: string }> | undefined;
-  let sessionRefusals: Map<string, { count: number; lastAt: number }> | undefined;
   function pauseAnthropicRateAdmission(accountId: string, until: number): void {
     const credential = getAccountCredential(instance, accountId);
     if (!credential) return;
@@ -72,26 +71,6 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
   function noteAnthropicRateSuccess(accountId: string): void {
     strikes?.delete(accountId);
   }
-  /**
-   * Count one session's refused requests on one account inside the detour grace window. `count: false`
-   * reads the tally for a request that was already counted. The row stays until the session's move is
-   * applied (`forgetAnthropicSessionRefusals`) or the window lapses, so a move earned on a send that
-   * could not act on it is still owed on the next one.
-   * ponytail: counted by time alone, because a session's own success is not visible here; a session
-   * refused twice in the window moves even if it succeeded in between. Reset on its 2xx if that matters.
-   */
-  function recordAnthropicSessionRefusal(accountId: string, sessionKey: string, now: number, count = true): number {
-    const table = sessionRefusals ??= new Map();
-    for (const [key, row] of table) if (now - row.lastAt > ANTHROPIC_DETOUR_GRACE_MS) table.delete(key);
-    const key = `${accountId}\0${sessionKey}`;
-    const seen = table.get(key)?.count ?? 0;
-    if (!count) return seen;
-    table.set(key, { count: seen + 1, lastAt: now });
-    return seen + 1;
-  }
-  function forgetAnthropicSessionRefusals(accountId: string, sessionKey: string): void {
-    sessionRefusals?.delete(`${accountId}\0${sessionKey}`);
-  }
   function anthropicRatePauseUntil(accountId: string, now = Date.now()): number | undefined {
     const pause = pauses?.get(accountId);
     if (!pause) return undefined;
@@ -101,7 +80,7 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
     }
     return pause.until;
   }
-  function clearAnthropicRatePauses(): void { pauses = undefined; strikes = undefined; sessionRefusals = undefined; }
+  function clearAnthropicRatePauses(): void { pauses = undefined; strikes = undefined; }
   function reconcileAnthropicRatePauses(context: GenerationContext): number {
     let removed = 0;
     for (const id of pauses?.keys() ?? []) {
@@ -118,7 +97,6 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
     return removed;
   }
   return Object.freeze({ instance, pauseAnthropicRateAdmission, recordAnthropicRateRefusal, noteAnthropicRateSuccess,
-    recordAnthropicSessionRefusal, forgetAnthropicSessionRefusals,
     anthropicRatePauseUntil,
     clearAnthropicRatePauses, reconcileAnthropicRatePauses, sweepExpiredAnthropicRatePauses });
 }

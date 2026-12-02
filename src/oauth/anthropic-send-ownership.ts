@@ -14,10 +14,12 @@ export type AnthropicPhysicalSendOwnership = Readonly<{
   loginId?: string;
   addedAt?: number;
   quotaEpoch: number;
+  /** The chat this send serves; a 2xx settles that chat's proposed account move. */
+  sessionKey?: string;
 }>;
 
 /** Namespace API: config/target admission remains with the config-aware physical caller. */
-export function captureAnthropicPhysicalSendOwnership(snapshot: OAuthAccessSnapshot): AnthropicPhysicalSendOwnership | null {
+export function captureAnthropicPhysicalSendOwnership(snapshot: OAuthAccessSnapshot, sessionKey?: string | null): AnthropicPhysicalSendOwnership | null {
   if (!isAnthropicInstanceId(snapshot.provider)) return null;
   const row = getAccountSet(snapshot.provider)?.accounts.find(account => account.id === snapshot.accountId);
   if (!row || row.paused || row.needsReauth || row.credential.access !== snapshot.accessToken
@@ -28,6 +30,7 @@ export function captureAnthropicPhysicalSendOwnership(snapshot: OAuthAccessSnaps
     accountIncarnation: anthropicCooldownRecoveryFor(snapshot.provider).reserveAnthropicAccountIncarnation(snapshot.accountId),
     loginId: row.loginId, addedAt: row.addedAt,
     quotaEpoch: captureProviderAccountQuotaEpoch(snapshot.provider),
+    ...(sessionKey ? { sessionKey } : {}),
   });
 }
 

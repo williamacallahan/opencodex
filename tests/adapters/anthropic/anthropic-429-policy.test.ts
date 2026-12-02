@@ -152,7 +152,9 @@ function deferred<T>() {
 
 
 import { classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePauseUntil, anthropicRatePolicyFor } from "../../../src/oauth/anthropic-rate-limit-policy";
-import { bindAnthropicRefusalCredential, rotateAnthropicAccountOnResponse } from "../../../src/oauth/anthropic-account-refusal";
+import { bindAnthropicRefusalCredential, bindAnthropicRefusalCredentialForSend, rotateAnthropicAccountOnResponse } from "../../../src/oauth/anthropic-account-refusal";
+import { captureAnthropicPhysicalSendOwnership } from "../../../src/oauth/anthropic-send-ownership";
+import { anthropicSessionMovesFor } from "../../../src/oauth/anthropic-session-moves";
 import { credentialGeneration, getAccountCredential } from "../../../src/oauth/store";
 import { bindAnthropicSessionAffinity, recordAnthropicAccount429, resolveAnthropicAccountForSession } from "../../../src/oauth/anthropic-routing";
 
@@ -318,21 +320,26 @@ test("a request whose one detour is spent still moves its twice-refused session,
   // Each session already has one refused request on B.
   for (const sessionKey of ["moves-to-third", "stays-put"]) {
     bindAnthropicSessionAffinity(sessionKey, b!);
-    policy.recordAnthropicSessionRefusal(b!, sessionKey, Date.now());
+    anthropicSessionMovesFor("anthropic").refused({ sessionKey, accountId: b!, now: Date.now(), counted: true, resetGeneration: 0 });
   }
   // A request that began on A and detoured to B is refused there: its detour is spent.
   const viaA = {};
   await refuse(a!, viaA, "stays-put");
   await refuse(a!, viaA, "stays-put");
   policy.pauseAnthropicRateAdmission(b!, Date.now() + 5_000);
-  expect(await refuse(b!, viaA, "stays-put", new Set([c!]))).toBeNull();
-  // The only sibling left is A, which refused this same request, so the binding is left alone.
-  expect(resolveAnthropicAccountForSession("stays-put", config, Date.now() + 200_000).accountId).toBe(b!);
+  expect(await refuse(b!, viaA, "stays-put", new Set([a!, c!]))).toBeNull();
+  // The only sibling left is A, which refused this same request and so is excluded: nothing is proposed.
+  expect(resolveAnthropicAccountForSession("stays-put", config, Date.now() + 10_000).accountId).toBe(b!);
   const viaC = {};
   await refuse(c!, viaC, "moves-to-third");
   await refuse(c!, viaC, "moves-to-third");
   expect(await refuse(b!, viaC, "moves-to-third", new Set([c!]))).toBeNull();
-  expect(resolveAnthropicAccountForSession("moves-to-third", config, Date.now() + 200_000).accountId).toBe(a!);
+  expect(resolveAnthropicAccountForSession("moves-to-third", config, Date.now() + 10_000)).toMatchObject({ accountId: a!, reason: "only-eligible" });
+  // The binding moves when A answers the session with a 2xx.
+  const aCred = getAccountCredential("anthropic", a!)!;
+  bindAnthropicRefusalCredentialForSend(new Response("{}"), captureAnthropicPhysicalSendOwnership(
+    { provider: "anthropic", accountId: a!, accessToken: aCred.access, generation: credentialGeneration(aCred) }, "moves-to-third")!);
+  expect(resolveAnthropicAccountForSession("moves-to-third", config, Date.now() + 10_000)).toMatchObject({ accountId: a!, reason: "affinity" });
 });
 
 test("a detour commit that lands after a repeat's pause has expired leaves the session bound", async () => {

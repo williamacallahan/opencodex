@@ -1,0 +1,257 @@
+/**
+ * A chat refused twice on its account is proposed a move to a sibling; the move is applied only when the
+ * sibling answers the chat with a 2xx while the chat is still bound to the refused account. Each case reads
+ * the account that serves the chat's NEXT request. The two cases that dispatch through handleResponses
+ * cover the resend path; the rest call the refusal and 2xx entry points directly because a request with no
+ * resend left (`canRetry: false`) is not reachable through handleResponses.
+ */
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
+import { removeTreeWithRetry } from "../../helpers/remove-tree";
+import { clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, bindAnthropicSessionAffinity, resetAnthropicSessionAffinityConfirmed, resolveAnthropicAccountForSession } from "../../../src/oauth/anthropic-routing";
+import { flushAnthropicSessionAffinity } from "../../../src/oauth/anthropic-session-affinity-store";
+import { bindAnthropicRefusalCredential, bindAnthropicRefusalCredentialForSend, rotateAnthropicAccountOnResponse } from "../../../src/oauth/anthropic-account-refusal";
+import { anthropicRatePolicyFor } from "../../../src/oauth/anthropic-rate-limit-policy";
+import { captureAnthropicPhysicalSendOwnership } from "../../../src/oauth/anthropic-send-ownership";
+import { clearGenericFailoverHealth } from "../../../src/oauth/generic-account-failover";
+import { credentialGeneration, getAccountCredential, getAccountSet, saveCredential, setAccountPaused, setActiveAccount } from "../../../src/oauth/store";
+import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests } from "../../../src/providers/quota";
+import { clearResponseStateForTests } from "../../../src/responses/state";
+import { handleResponses } from "../../../src/server/responses";
+import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
+
+const originalHome = process.env.OPENCODEX_HOME;
+const originalFetch = globalThis.fetch;
+const SESSION = "session-moves-chat";
+let home: string;
+let releaseSpendHome: (() => void) | undefined;
+/** The index of the account (0 = first seeded) each physical send used, in order. */
+let sent: number[];
+
+beforeEach(() => {
+  globalThis.fetch = (async () => { throw new Error("Unexpected global fetch in session-moves test"); }) as typeof fetch;
+  home = mkdtempSync(join(tmpdir(), "ocx-anthropic-session-moves-"));
+  process.env.OPENCODEX_HOME = home;
+  sent = [];
+  clearAnthropicAccountPoolState();
+  forgetAnthropicFailoverQuorum();
+  clearGenericFailoverHealth();
+  clearAccountQuotaCache();
+  resetProviderQuotaReconcileStateForTests();
+  clearResponseStateForTests();
+  releaseSpendHome = acquireOwnedSpendHome();
+});
+
+afterEach(async () => {
+  releaseSpendHome?.();
+  releaseSpendHome = undefined;
+  try {
+    await flushAnthropicSessionAffinity();
+    clearAccountQuotaCache();
+    clearAnthropicAccountPoolState();
+    forgetAnthropicFailoverQuorum();
+    clearGenericFailoverHealth();
+    resetProviderQuotaReconcileStateForTests();
+    clearResponseStateForTests();
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalHome === undefined) delete process.env.OPENCODEX_HOME;
+    else process.env.OPENCODEX_HOME = originalHome;
+    removeTreeWithRetry(home);
+  }
+});
+
+async function seed(count: number): Promise<string[]> {
+  for (let index = 0; index < count; index++) {
+    await saveCredential("anthropic", {
+      access: `moves-access-${index}`, refresh: `moves-refresh-${index}`,
+      expires: Date.now() + 3_600_000, accountId: `moves-account-${index}`,
+    });
+  }
+  const ids = getAccountSet("anthropic")!.accounts.map(account => account.id);
+  await setActiveAccount("anthropic", ids[0]!);
+  return ids;
+}
+
+/** A headerless 429: a refusal of this request only, never a quota verdict on the account. */
+function refused(): Response {
+  return Response.json({ error: { type: "rate_limit_error", message: "synthetic request refusal" } }, { status: 429 });
+}
+
+function answer(): Response {
+  return Response.json({
+    id: "msg_synthetic", type: "message", role: "assistant", model: "claude-sonnet-4-5",
+    content: [{ type: "text", text: "The answer is complete." }], stop_reason: "end_turn",
+    usage: { input_tokens: 8, output_tokens: 6 },
+  }, { headers: { "anthropic-ratelimit-unified-5h-utilization": "0.23", "anthropic-ratelimit-unified-7d-utilization": "0.47" } });
+}
+
+/** A pooled config whose upstream answers by account index and by how many sends that account has had. */
+function poolConfig(reply: (account: number, call: number) => Response | Promise<Response> = () => answer()): OcxConfig {
+  const calls = new Map<number, number>();
+  const transport = (async (_input, init) => {
+    const account = Number(/access-(\d+)$/.exec(new Headers(init?.headers).get("authorization") ?? "")?.[1]);
+    sent.push(account);
+    const call = (calls.get(account) ?? 0) + 1;
+    calls.set(account, call);
+    return reply(account, call);
+  }) as typeof fetch;
+  const provider: OcxProviderConfig & { fetch: typeof fetch } = {
+    adapter: "anthropic", baseUrl: "https://anthropic-moves.test", authMode: "oauth",
+    models: ["claude-sonnet-4-5"], fetch: transport,
+  };
+  return { port: 0, defaultProvider: "anthropic", anthropicAccountPool: { enabled: true }, providers: { anthropic: provider } };
+}
+
+function post(config: OcxConfig): Promise<Response> {
+  return handleResponses(new Request("http://localhost/v1/responses", {
+    method: "POST", headers: { "content-type": "application/json", session_id: SESSION },
+    body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "Answer briefly", stream: false }),
+  }), config, { model: "", provider: "" });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 500 && !condition(); attempt++) await Bun.sleep(10);
+  expect(condition()).toBe(true);
+}
+
+function refuse(config: OcxConfig, accountId: string, excludedAccountIds?: Set<string>): Promise<string | null> {
+  const cred = getAccountCredential("anthropic", accountId)!;
+  const response = refused();
+  bindAnthropicRefusalCredential(response, { provider: "anthropic", accountId, accessToken: cred.access, generation: credentialGeneration(cred) });
+  return rotateAnthropicAccountOnResponse(response, { config, accountId, canRetry: false, sessionKey: SESSION, excludedAccountIds });
+}
+
+/**
+ * Two refused requests of the chat on one account, with another chat's success between them so the
+ * account's own repeat escalation never pauses it: only the chat's own tally reaches two.
+ */
+async function refuseTwice(config: OcxConfig, accountId: string, excludedAccountIds?: Set<string>): Promise<void> {
+  await refuse(config, accountId, excludedAccountIds);
+  anthropicRatePolicyFor("anthropic").noteAnthropicRateSuccess(accountId);
+  await refuse(config, accountId, excludedAccountIds);
+}
+
+/** `accountId` answers one of the chat's sends with a 2xx. */
+function serve(accountId: string): void {
+  const cred = getAccountCredential("anthropic", accountId)!;
+  const owner = captureAnthropicPhysicalSendOwnership(
+    { provider: "anthropic", accountId, accessToken: cred.access, generation: credentialGeneration(cred) }, SESSION)!;
+  bindAnthropicRefusalCredentialForSend(new Response("{}"), owner);
+}
+
+test("a twice-refused chat is sent to the sibling while its binding stays, and moves once the sibling's 2xx arrives", async () => {
+  const [a, b] = await seed(2);
+  const gate = deferred<Response>();
+  const config = poolConfig((account, call) => account === 0 ? refused() : call === 1 ? gate.promise : answer());
+  bindAnthropicSessionAffinity(SESSION, a!);
+  expect((await post(config)).status).toBe(429);
+  anthropicRatePolicyFor("anthropic").noteAnthropicRateSuccess(a!);
+  const second = post(config);
+  await until(() => sent.includes(1));
+  // The sibling has not answered: the next request goes to it as a detour and the binding is still A.
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b!, detour: true });
+  gate.resolve(answer());
+  expect((await second).status).toBe(200);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b!, reason: "affinity" });
+  expect((await post(config)).status).toBe(200);
+  expect(sent.at(-1)).toBe(1);
+});
+
+test("when the sibling refuses the chat too, its next request goes back to the account it is bound to", async () => {
+  const [a] = await seed(2);
+  const config = poolConfig((account, call) => account === 0 ? (call <= 4 ? refused() : answer()) : call === 1 ? refused() : answer());
+  bindAnthropicSessionAffinity(SESSION, a!);
+  expect((await post(config)).status).toBe(429);
+  anthropicRatePolicyFor("anthropic").noteAnthropicRateSuccess(a!);
+  expect((await post(config)).status).toBe(429);
+  expect(sent).toEqual([0, 0, 0, 0, 1]);
+  expect((await post(config)).status).toBe(200);
+  expect(sent.at(-1)).toBe(0);
+});
+
+test("with no resend left, the next request goes to the sibling as a detour and the binding moves after its 2xx", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  await refuseTwice(config, a!);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b!, detour: true });
+  serve(b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b!, reason: "affinity" });
+});
+
+test("a 429 from the sibling cancels the proposal and the chat stays on its account", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  await refuseTwice(config, a!);
+  await refuse(config, b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: a!, reason: "affinity" });
+});
+
+test("a 2xx from the account the chat is bound to voids the proposal", async () => {
+  const [a] = await seed(2);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  await refuseTwice(config, a!);
+  serve(a!);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: a!, reason: "affinity" });
+});
+
+test("a proposal lapses after a minute without a newer refusal", async () => {
+  const [a] = await seed(2);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  await refuseTwice(config, a!);
+  expect(resolveAnthropicAccountForSession(SESSION, config, Date.now() + 61_000)).toMatchObject({ accountId: a!, reason: "affinity" });
+});
+
+test("an unbound chat's refusals settle nothing", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig();
+  await refuseTwice(config, a!);
+  serve(b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config).reason).not.toBe("affinity");
+});
+
+test("an account pause between the refusal and the sibling's 2xx means the settle binds nothing", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  await refuseTwice(config, a!);
+  await setAccountPaused("anthropic", a!, true);
+  serve(b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b! });
+  expect(resolveAnthropicAccountForSession(SESSION, config).reason).not.toBe("affinity");
+});
+
+// A chat placed on A again after the reset must not be moved by the old proposal's late 2xx.
+test("a session reset between the refusal and the sibling's 2xx means the late settle moves nothing", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  await refuseTwice(config, a!);
+  await resetAnthropicSessionAffinityConfirmed();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  serve(b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: a!, reason: "affinity" });
+});
+
+// The chat's prompt cache is on C, which never refused it.
+test("a chat bound to a third account is not moved by refusals it drew passing through", async () => {
+  const [a, b, c] = await seed(3);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, c!);
+  await refuseTwice(config, a!, new Set([c!]));
+  serve(b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: c!, reason: "affinity" });
+});

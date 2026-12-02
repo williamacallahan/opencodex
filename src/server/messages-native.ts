@@ -810,7 +810,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
             let sent = false;
             const commitSend = () => {
               if (init.signal?.aborted) throw init.signal.reason;
-              sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot) : null;
+              sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot, options.sessionKey) : null;
               if (snapshot && !sendOwner) throw new NativeOAuthSelectionChangedError();
               // Capture before either accounting path so this request retains its start policy.
               if (spendReport.beforeSend && !spendReport.beforeSend()) {

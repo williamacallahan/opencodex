@@ -1010,7 +1010,7 @@ export async function prepareResponsesTransport(
             if (!rebindPhysicalSend(options.sendBudget, responsesSpendTarget(logCtx, route.providerName))) throw new SendBudgetExhaustedError();
             if (snapshot) {
               // Reserve the incarnation at this synchronous send boundary, never on return.
-              physicalOwner = captureAnthropicPhysicalSendOwnership(snapshot);
+              physicalOwner = captureAnthropicPhysicalSendOwnership(snapshot, anthropicSessionKey);
               if (!physicalOwner || !anthropicPhysicalSendOwnershipIsCurrent(physicalOwner)) {
                 throw new OAuthLoginRequiredError(anthropicInstance!);
               }
