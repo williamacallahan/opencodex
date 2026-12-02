@@ -1,7 +1,7 @@
 import { windowsInstallerConfig, windowsInstallerVersion } from "../../desktop/scripts/windows-installer-config";
 import { describe, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign as ed25519Sign } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { bundlesByTarget, collectReleaseAssets } from "../../desktop/scripts/collect-release-assets";
@@ -595,6 +595,346 @@ describe("widget extension signing", () => {
     expect(script.indexOf("refusing to ad-hoc sign a release widget"))
       .toBeLessThan(script.indexOf("swift build"));
   });
+});
+
+describe("widget extension build", () => {
+  function setupWidgetFixture(root: string): {
+    scriptPath: string;
+    binDir: string;
+    callsLog: string;
+    appexDir: string;
+    tmpRoot: string;
+  } {
+    const binDir = join(root, "bin");
+    const appDir = join(root, "app");
+    const tauriDir = join(root, "desktop", "src-tauri");
+    const scriptsDir = join(root, "desktop", "scripts");
+    const tmpRoot = join(root, "tmp");
+    const callsLog = join(root, "calls.log");
+
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(appDir, { recursive: true });
+    mkdirSync(tauriDir, { recursive: true });
+    mkdirSync(scriptsDir, { recursive: true });
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const scriptPath = join(scriptsDir, "build-widget.sh");
+    copyFileSync(repoPath("desktop", "scripts", "build-widget.sh"), scriptPath);
+    copyFileSync(repoPath("app", "Widget-Info.plist"), join(appDir, "Widget-Info.plist"));
+    copyFileSync(repoPath("app", "Widget.entitlements"), join(appDir, "Widget.entitlements"));
+    writeFileSync(
+      join(tauriDir, "tauri.conf.json"),
+      JSON.stringify({ version: "2.100.0-preview.1", identifier: "com.opencodex.desktop" }, null, 2),
+    );
+    writeFileSync(callsLog, "");
+
+    writeFileSync(
+      join(binDir, "uname"),
+      [
+        "#!/usr/bin/env bash",
+        'case "${1:-}" in',
+        '  -s) echo "Darwin" ;;',
+        '  -m) echo "${TEST_HOST_ARCH:-arm64}" ;;',
+        '  *) echo "Darwin" ;;',
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    writeFileSync(
+      join(binDir, "swift"),
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'subcmd="${1:-}"',
+        'shift || true',
+        'scratch="" cache="" manifest="" config="" arch="" show_bin=0',
+        'while [[ $# -gt 0 ]]; do',
+        '  case "$1" in',
+        '    --scratch-path) scratch="$2"; shift 2 ;;',
+        '    --cache-path) cache="$2"; shift 2 ;;',
+        '    --manifest-cache) manifest="$2"; shift 2 ;;',
+        '    -c) config="$2"; shift 2 ;;',
+        '    --arch) arch="$2"; shift 2 ;;',
+        '    --show-bin-path) show_bin=1; shift ;;',
+        '    --package-path|--product) shift 2 ;;',
+        '    *) shift ;;',
+        "  esac",
+        "done",
+        'if [[ "$subcmd" != "build" ]]; then exit 1; fi',
+        'if [[ "$show_bin" == "1" ]]; then',
+        '  printf "show-bin-path|%s|%s\\n" "$arch" "$scratch" >> "$TEST_CALLS_LOG"',
+        '  if [[ -n "${TEST_CUSTOM_BIN_DIR:-}" ]]; then',
+        '    printf "%s/%s\\n" "$TEST_CUSTOM_BIN_DIR" "$arch"',
+        "  else",
+        '    printf "%s/%s-apple-macosx/%s\\n" "$scratch" "$arch" "$config"',
+        "  fi",
+        "  exit 0",
+        "fi",
+        'printf "build|%s|%s|%s|%s|%s\\n" "$arch" "$scratch" "$cache" "$manifest" "$config" >> "$TEST_CALLS_LOG"',
+        'if [[ -n "${TEST_CONCURRENCY_DIR:-}" ]]; then',
+        '  touch "$TEST_CONCURRENCY_DIR/$arch.started"',
+        '  other="x86_64"',
+        '  [[ "$arch" == "x86_64" ]] && other="arm64"',
+        "  tries=0",
+        '  while [[ ! -f "$TEST_CONCURRENCY_DIR/$other.started" ]]; do',
+        '    tries=$((tries + 1))',
+        '    if [[ "$tries" -gt 150 ]]; then',
+        '      echo "concurrent sibling $other did not start" >&2',
+        "      exit 1",
+        "    fi",
+        "    sleep 0.02",
+        "  done",
+        "fi",
+        'if [[ "${TEST_FAIL_ARCH:-}" == "$arch" ]]; then',
+        '  echo "simulated $arch compiler error" >&2',
+        "  exit 2",
+        "fi",
+        'if [[ -n "${TEST_SLOW_ARCH:-}" && "${TEST_SLOW_ARCH}" == "$arch" ]]; then',
+        "  sleep 0.2",
+        "fi",
+        'if [[ -n "${TEST_CUSTOM_BIN_DIR:-}" ]]; then',
+        '  bin_dir="$TEST_CUSTOM_BIN_DIR/$arch"',
+        "else",
+        '  bin_dir="$scratch/${arch}-apple-macosx/$config"',
+        "fi",
+        'mkdir -p "$bin_dir"',
+        'printf "#!/bin/sh\\necho %s\\n" "$arch" > "$bin_dir/OpenCodexWidget"',
+        'chmod +x "$bin_dir/OpenCodexWidget"',
+        'if [[ -n "${TEST_CONCURRENCY_DIR:-}" ]]; then',
+        '  touch "$TEST_CONCURRENCY_DIR/$arch.finished"',
+        "fi",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    writeFileSync(
+      join(binDir, "lipo"),
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'printf "lipo|%s\\n" "$*" >> "$TEST_CALLS_LOG"',
+        'out=""',
+        'while [[ $# -gt 0 ]]; do',
+        '  if [[ "$1" == "-output" ]]; then out="$2"; shift 2; else shift; fi',
+        "done",
+        'printf "#!/bin/sh\\necho universal\\n" > "$out"',
+        'chmod +x "$out"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    writeFileSync(
+      join(binDir, "file"),
+      [
+        "#!/usr/bin/env bash",
+        'echo "Mach-O 64-bit executable"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    writeFileSync(
+      join(binDir, "plutil"),
+      [
+        "#!/usr/bin/env bash",
+        'printf "plutil|%s\\n" "$*" >> "$TEST_CALLS_LOG"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    writeFileSync(
+      join(binDir, "codesign"),
+      [
+        "#!/usr/bin/env bash",
+        'case "$*" in',
+        '  *"--display --verbose=4"*)',
+        '    echo "flags=0x10000(runtime)"',
+        "    ;;",
+        '  *"--verify"*)',
+        '    printf "codesign-verify|%s\\n" "$*" >> "$TEST_CALLS_LOG"',
+        "    ;;",
+        "  *)",
+        '    printf "codesign-sign|%s\\n" "$*" >> "$TEST_CALLS_LOG"',
+        "    ;;",
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    return {
+      scriptPath,
+      binDir,
+      callsLog,
+      appexDir: join(tauriDir, "widget", "OpenCodexWidget.appex"),
+      tmpRoot,
+    };
+  }
+
+  test.skipIf(process.platform === "win32")(
+    "builds universal slices concurrently into persistent per-arch caches without extra --show-bin-path calls",
+    () => {
+      const root = temporaryDirectory();
+      try {
+        const fixture = setupWidgetFixture(root);
+        const concurrencyDir = join(root, "concurrency");
+        mkdirSync(concurrencyDir, { recursive: true });
+
+        const env = {
+          ...process.env,
+          PATH: `${fixture.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          TMPDIR: `${fixture.tmpRoot}/`,
+          TEST_CALLS_LOG: fixture.callsLog,
+          TEST_CONCURRENCY_DIR: concurrencyDir,
+        };
+
+        const first = Bun.spawnSync(["bash", fixture.scriptPath], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
+        expect(first.exitCode, first.stderr.toString()).toBe(0);
+        expect(first.stdout.toString().trim()).toBe(fixture.appexDir);
+        expect(existsSync(join(fixture.appexDir, "Contents", "MacOS", "OpenCodexWidget"))).toBe(true);
+
+        const calls = readFileSync(fixture.callsLog, "utf8").trim().split("\n");
+        expect(calls.some(line => line.startsWith("show-bin-path|"))).toBe(false);
+        expect(calls).toContain(
+          `build|arm64|${join(root, "app/.build/widget-cache/release/arm64")}|${join(root, "app/.build/widget-cache/release/arm64/cache")}|local|release`,
+        );
+        expect(calls).toContain(
+          `build|x86_64|${join(root, "app/.build/widget-cache/release/x86_64")}|${join(root, "app/.build/widget-cache/release/x86_64/cache")}|local|release`,
+        );
+        expect(calls.some(line => line.startsWith("lipo|-create "))).toBe(true);
+        expect(calls.some(line => line.includes("-replace CFBundleShortVersionString -string 2.100.0"))).toBe(true);
+        expect(calls.some(line => line.includes("-replace CFBundleVersion -string 2.100.0"))).toBe(true);
+        expect(calls.some(line => line.startsWith("codesign-verify|"))).toBe(true);
+
+        // Persistent cache stays intact across runs so incremental builds remain warm.
+        const sentinel = join(root, "app/.build/widget-cache/release/arm64/sentinel");
+        writeFileSync(sentinel, "warm");
+        const second = Bun.spawnSync(["bash", fixture.scriptPath], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
+        expect(second.exitCode, second.stderr.toString()).toBe(0);
+        expect(readFileSync(sentinel, "utf8")).toBe("warm");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "falls back to --show-bin-path when needed and supports single-arch debug builds",
+    () => {
+      const root = temporaryDirectory();
+      try {
+        const fixture = setupWidgetFixture(root);
+        const customBinDir = join(root, "custom-bins");
+        const result = Bun.spawnSync(["bash", fixture.scriptPath], {
+          cwd: root,
+          env: {
+            ...process.env,
+            PATH: `${fixture.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            TMPDIR: fixture.tmpRoot,
+            UNIVERSAL: "0",
+            CONFIGURATION: "debug",
+            MACOS_SIGN_IDENTITY: "Developer ID Application: Example (TEAM123)",
+            TEST_CALLS_LOG: fixture.callsLog,
+            TEST_CUSTOM_BIN_DIR: customBinDir,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        const calls = readFileSync(fixture.callsLog, "utf8").trim().split("\n");
+        expect(calls).toContain(
+          `build|arm64|${join(root, "app/.build/widget-cache/debug/arm64")}|${join(root, "app/.build/widget-cache/debug/arm64/cache")}|local|debug`,
+        );
+        expect(calls).toContain(`show-bin-path|arm64|${join(root, "app/.build/widget-cache/debug/arm64")}`);
+        expect(calls.some(line => line.startsWith("lipo|"))).toBe(false);
+        expect(calls.some(line => line.includes("Developer ID Application: Example (TEAM123)"))).toBe(true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "waits for sibling arch completion on failure and leaves existing bundle untouched",
+    () => {
+      const root = temporaryDirectory();
+      try {
+        const fixture = setupWidgetFixture(root);
+        const concurrencyDir = join(root, "concurrency");
+        mkdirSync(concurrencyDir, { recursive: true });
+        mkdirSync(fixture.appexDir, { recursive: true });
+        const existingSentinel = join(fixture.appexDir, "previous-bundle.txt");
+        writeFileSync(existingSentinel, "intact");
+
+        const result = Bun.spawnSync(["bash", fixture.scriptPath], {
+          cwd: root,
+          env: {
+            ...process.env,
+            PATH: `${fixture.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            TMPDIR: fixture.tmpRoot,
+            TEST_CALLS_LOG: fixture.callsLog,
+            TEST_CONCURRENCY_DIR: concurrencyDir,
+            TEST_FAIL_ARCH: "x86_64",
+            TEST_SLOW_ARCH: "arm64",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+
+        expect(result.exitCode).not.toBe(0);
+        const stderr = result.stderr.toString();
+        expect(stderr).toContain("x86_64 Swift build failed");
+        expect(stderr).toContain("simulated x86_64 compiler error");
+        expect(existsSync(join(concurrencyDir, "arm64.finished"))).toBe(true);
+        expect(readFileSync(existingSentinel, "utf8")).toBe("intact");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "rejects invalid CONFIGURATION and unsigned release configuration before invoking swift",
+    () => {
+      const root = temporaryDirectory();
+      try {
+        const fixture = setupWidgetFixture(root);
+        const baseEnv = {
+          ...process.env,
+          PATH: `${fixture.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          TMPDIR: fixture.tmpRoot,
+          TEST_CALLS_LOG: fixture.callsLog,
+        };
+
+        const badConfig = Bun.spawnSync(["bash", fixture.scriptPath], {
+          cwd: root,
+          env: { ...baseEnv, CONFIGURATION: "../escape" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(badConfig.exitCode).not.toBe(0);
+        expect(badConfig.stderr.toString()).toContain("CONFIGURATION must be debug or release");
+
+        const missingIdentity = Bun.spawnSync(["bash", fixture.scriptPath], {
+          cwd: root,
+          env: { ...baseEnv, WIDGET_SIGN_REQUIRED: "1", MACOS_SIGN_IDENTITY: "" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(missingIdentity.exitCode).not.toBe(0);
+        expect(missingIdentity.stderr.toString()).toContain("refusing to ad-hoc sign a release widget");
+        expect(readFileSync(fixture.callsLog, "utf8")).toBe("");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 /**
