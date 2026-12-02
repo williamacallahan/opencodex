@@ -410,7 +410,7 @@ Per-account summaries still key on `accountLogLabel` and ignore the tag
 
 ## Prompt cache reuse
 
-`GET /api/diagnostics/prompt-cache` reports turns that expected reuse and lost at least 100,000 cached tokens in the last 15 minutes. `src/server/prompt-cache-breaks.ts` holds the newest 200 breaks in memory, cleared when the hub restarts. `tests/server/prompt-cache-breaks.test.ts` covers the threshold and retention; `tests/server/link-management-relay.test.ts` covers the authenticated endpoint.
+`GET /api/diagnostics/prompt-cache` reports turns that expected reuse, lost at least 100,000 cached tokens, and were their conversation's third or later consecutive such turn (`PROMPT_CACHE_BREAK_MIN_STREAK`, the streak `opencodex-prompt-cache-break` pages on) in the last 15 minutes. A single miss is left out: Antigravity's provider evicts an idle prefix on about 1% of turns, so a per-turn notice never cleared. `src/server/prompt-cache-breaks.ts` holds the newest 200 breaks in memory, cleared when the hub restarts. `tests/server/prompt-cache-breaks.test.ts` covers the threshold and retention; `tests/server/link-management-relay.test.ts` covers the authenticated endpoint.
 
 `src/server/prompt-cache-outcome.ts` emits `reuse_schema=1` with a process epoch, expectation,
 reason and coverage alongside the usage fields. `succeeded` reports the finalized request outcome;

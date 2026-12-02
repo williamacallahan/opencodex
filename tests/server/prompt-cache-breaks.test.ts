@@ -19,12 +19,16 @@ const context = (tools: string) => ({ model: "example-model", provider: "openai-
 
 describe("recent prompt cache breaks", () => {
   beforeEach(() => stopNativePromptCacheObservations());
-  test("records a changed tool list with a hashed conversation and provider total", () => {
+  test("records a conversation's third consecutive changed tool list with a hashed conversation and provider total", () => {
     promptCacheOutcomeLine(turn(108_997, 58_112), context("a".repeat(16)));
     promptCacheOutcomeLine(turn(136_167, 0), context("b".repeat(16)));
+    // One miss that the next turn could recover from is the provider evicting an idle prefix: not listed.
+    expect(promptCacheBreakSnapshot(Date.now()).providers).toEqual([]);
+    promptCacheOutcomeLine(turn(137_000, 0), context("c".repeat(16)));
+    promptCacheOutcomeLine(turn(138_000, 0), context("d".repeat(16)));
     const snapshot = promptCacheBreakSnapshot(Date.now());
-    expect(snapshot.providers).toEqual([{ provider: "openai-seat", turns: 1, lostTokens: 108_928, causes: { tools_changed: 1 } }]);
-    expect(snapshot.breaks[0]).toMatchObject({ providerId: "openai-seat", model: "example-model", expectedTokens: 108_928, lostTokens: 108_928, cause: "tools_changed" });
+    expect(snapshot.providers).toEqual([{ provider: "openai-seat", turns: 1, lostTokens: 136_960, causes: { tools_changed: 1 } }]);
+    expect(snapshot.breaks[0]).toMatchObject({ providerId: "openai-seat", model: "example-model", expectedTokens: 136_960, lostTokens: 136_960, cause: "tools_changed" });
     expect(snapshot.breaks[0]!.conversation).toMatch(/^[0-9a-f]{16}$/);
     expect(promptCacheBreakSnapshot(Date.now() + 900_001).breaks).toEqual([]);
   });

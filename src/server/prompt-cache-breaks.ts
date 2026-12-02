@@ -2,6 +2,8 @@ import type { CacheBreakCause } from "./prompt-cache-continuity";
 
 // The Grafana rule opencodex-prompt-cache-break uses the same threshold.
 export const PROMPT_CACHE_BREAK_MIN_LOST_TOKENS = 100_000;
+// Consecutive breaks in one conversation before the dashboard notice lists it; the rule pages at the same streak.
+export const PROMPT_CACHE_BREAK_MIN_STREAK = 3;
 const WINDOW_MS = 15 * 60_000;
 const CAPACITY = 200;
 

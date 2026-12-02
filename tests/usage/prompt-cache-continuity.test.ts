@@ -13,7 +13,7 @@ import {
 } from "../../src/codex/routing";
 import { clearThreadAccountMap, noteThreadTransientDetour } from "../../src/codex/routing/thread-affinity";
 import { clearPoolSeatReleases, recordPoolSeatRelease } from "../../src/lib/pool-seat-release";
-import { resetPromptCacheBreaks } from "../../src/server/prompt-cache-breaks";
+import { promptCacheBreakSnapshot, resetPromptCacheBreaks } from "../../src/server/prompt-cache-breaks";
 import { stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
 import { promptCacheOutcomeLine, type PromptCacheOutcomeInput } from "../../src/server/prompt-cache-outcome";
 import { noteAffinityMove, noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
@@ -274,8 +274,11 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(unjudged).not.toContain("break_streak=");
     const break2 = promptCacheOutcomeLine(turn({ prompt: 202_000, cached: 0, startMinute: 3 }), context(shape("tool-3")));
     expect(field(break2, "break_streak")).toBe("2");
+    // The dashboard notice waits for the streak the page uses: two misses list nothing.
+    expect(promptCacheBreakSnapshot(T0 + 5 * MINUTE).providers).toEqual([]);
     const break3 = promptCacheOutcomeLine(turn({ prompt: 203_000, cached: 0, startMinute: 4 }), context(shape("tool-4")));
     expect(field(break3, "break_streak")).toBe("3");
+    expect(promptCacheBreakSnapshot(T0 + 5 * MINUTE).breaks.length).toBe(1);
 
     // A held turn resets the streak back to zero.
     const held = promptCacheOutcomeLine(turn({ prompt: 204_000, cached: 202_752, startMinute: 5 }), context(shape("tool-4")));

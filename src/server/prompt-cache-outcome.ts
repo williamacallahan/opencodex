@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { poolSeatReleaseAt } from "../lib/pool-seat-release";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
-import { observePromptCacheBreakStreak, PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, recordPromptCacheBreak } from "./prompt-cache-breaks";
+import {
+  observePromptCacheBreakStreak, PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, PROMPT_CACHE_BREAK_MIN_STREAK, recordPromptCacheBreak,
+} from "./prompt-cache-breaks";
 import type { RequestLogContext } from "./request-log";
 import { ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { baseProviderLabel } from "../providers/label";
@@ -191,11 +193,6 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     && lostTokens !== undefined
     && lostTokens >= PROMPT_CACHE_BREAK_MIN_LOST_TOKENS
     && expectedTokens !== undefined;
-  if (isBreak && keyHash !== undefined) {
-    recordPromptCacheBreak({ at: finishedAt, provider: family, providerId: input.provider, model: input.requestedModel,
-      conversation: keyHash, expectedTokens, lostTokens,
-      ...(estimated && estimate.break_cause ? { cause: estimate.break_cause } : {}) });
-  }
   const streakKey = eligible && keyHash !== undefined && historyModel !== null
     ? `${family}\0${keyHash}\0${historyModel}\0${shape?.agentId ?? logCtx?.harnessAgentId ?? ""}`
     : undefined;
@@ -203,6 +200,14 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const breakStreak = streakKey !== undefined && streakOutcome !== "unknown"
     ? observePromptCacheBreakStreak(streakKey, streakOutcome)
     : undefined;
+  // The dashboard notice lists a conversation at the streak opencodex-prompt-cache-break pages on: a
+  // single miss that recovers next turn is the provider evicting an idle prefix (Antigravity misses
+  // about 1% of turns that way, 15% after 2 to 5 idle minutes), which nobody can act on.
+  if (isBreak && keyHash !== undefined && (breakStreak ?? 0) >= PROMPT_CACHE_BREAK_MIN_STREAK) {
+    recordPromptCacheBreak({ at: finishedAt, provider: family, providerId: input.provider, model: input.requestedModel,
+      conversation: keyHash, expectedTokens, lostTokens,
+      ...(estimated && estimate.break_cause ? { cause: estimate.break_cause } : {}) });
+  }
   const fields: Array<[string, string | number | boolean | undefined]> = [
     ["event", "prompt_cache.outcome"],
     ["provider_name", family],
