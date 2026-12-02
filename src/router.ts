@@ -742,8 +742,12 @@ export function routeModel(
 }
 
 /** Resolve a route for capability inspection without creating combo selection state. */
-export function previewRouteModel(config: OcxConfig, modelId: string): RouteResult {
-  return routeWithDecisionTrace(config, modelId, routeModelInternal(config, modelId, false, undefined, false, true));
+export function previewRouteModel(
+  config: OcxConfig,
+  modelId: string,
+  policyEvidence?: PolicyRequestEvidence,
+): RouteResult {
+  return routeWithDecisionTrace(config, modelId, routeModelInternal(config, modelId, false, policyEvidence, false, true));
 }
 
 /**

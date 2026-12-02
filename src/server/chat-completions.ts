@@ -661,6 +661,12 @@ async function handleChatCompletionsWithBudget(
       : directEncodersApply(config, settledRoute)
         ? { clientEncoder: { protocol: "chat" as const, stream, model: requestedModel } }
         : {}),
+  }).finally(() => {
+    if (internalBodyBytes > 0) {
+      translatorBudget.releaseRetained(internalBodyBytes, { kind: "request_copies" });
+      internalBodyBytes = 0;
+    }
+    translatorBudget.releaseObservedRequestCopies();
   });
   // Already in the Chat wire: no conversion. A direct-encoder body (PF-09) reports its own log
   // facts to the deferred request log. A native combo child (PF-07) carries none: its row is

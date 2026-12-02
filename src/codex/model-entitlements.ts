@@ -17,7 +17,12 @@ import {
 import { withNativeMainCredentialAdmission } from "./native-main-admission";
 import {
   ACCOUNT_GATED_NATIVE_OPENAI_MODELS,
+  NATIVE_GPT6_ASTRA_MINOR_MODEL,
   NATIVE_GPT6_ASTRA_MODEL,
+  NATIVE_GPT6_LUNA_MODEL,
+  NATIVE_GPT6_SOL_MODEL,
+  NATIVE_GPT61_SOL_MODEL,
+  NATIVE_GPT61_TERRA_MODEL,
 } from "./catalog/native-models";
 import { loadPersistedCodexRuntime } from "./runtime";
 import { codexRuntimeStateEpoch } from "./runtime";
@@ -477,6 +482,11 @@ export interface CodexEntitlementFreshnessOptions extends Pick<
 
 const accountModelsCache = new Map<string, CachedAccountModels>();
 const accountModelsFlights = new Map<string, Promise<CachedAccountModels>>();
+let entitlementCacheEpoch = 0;
+
+export function codexEntitlementCacheEpoch(): number {
+  return entitlementCacheEpoch;
+}
 
 interface NegativeCredentialMemo {
   readonly credentialIdentity: string | null;
@@ -544,6 +554,7 @@ function boundedCacheSet(accountId: string, value: CachedAccountModels): void {
   const key = cacheKeyFor(accountId, value.clientVersion);
   accountModelsCache.delete(key);
   accountModelsCache.set(key, value);
+  entitlementCacheEpoch += 1;
   const isDirect = (candidate: string): boolean =>
     accountIdOfCacheKey(candidate).startsWith(DIRECT_CALLER_ACCOUNT_PREFIX);
 
@@ -1486,6 +1497,11 @@ export const ENTITLEMENT_PREFERRED_NATIVE_OPENAI_MODELS: ReadonlySet<string> = n
   "gpt-5.6-terra",
   "gpt-5.6-luna",
   NATIVE_GPT6_ASTRA_MODEL,
+  NATIVE_GPT6_ASTRA_MINOR_MODEL,
+  NATIVE_GPT6_SOL_MODEL,
+  NATIVE_GPT6_LUNA_MODEL,
+  NATIVE_GPT61_SOL_MODEL,
+  NATIVE_GPT61_TERRA_MODEL,
 ]);
 
 /**
@@ -1670,11 +1686,13 @@ export function invalidateCodexModelEntitlementsForAccount(accountId: string | n
   for (const key of [...accountModelsCache.keys()]) {
     if (accountIdOfCacheKey(key) === accountId) accountModelsCache.delete(key);
   }
+  entitlementCacheEpoch += 1;
   accountModelsMisses.delete(accountId);
 }
 
 export function resetCodexModelEntitlementCacheForTests(): void {
   accountModelsCache.clear();
+  entitlementCacheEpoch += 1;
   accountModelsFlights.clear();
   accountModelsMisses.clear();
   negativeCredentialMemo.clear();

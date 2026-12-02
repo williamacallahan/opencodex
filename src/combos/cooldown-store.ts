@@ -36,8 +36,11 @@ export interface PersistableCooldown {
   revision: number;
   status?: number;
   scope?: "target" | "provider";
+  kind?: "quota" | "transient";
+  /** Process-local single-flight probe lease after cooldownUntil elapses; never persisted. */
+  probeInFlightUntil?: number;
 }
-type StoredRow = Omit<PersistableCooldown, "revision">;
+type StoredRow = Omit<PersistableCooldown, "revision" | "probeInFlightUntil">;
 
 export const MAX_RELAY_COOLDOWN_MS = 5 * 60_000;
 const FILE = "combo-cooldowns.json";
@@ -71,6 +74,7 @@ function readStoredRows(path: string): Record<string, StoredRow> {
       cooldownUntil: value.cooldownUntil,
       ...("status" in value && typeof value.status === "number" ? { status: value.status } : {}),
       ...("scope" in value && (value.scope === "target" || value.scope === "provider") ? { scope: value.scope } : {}),
+      ...("kind" in value && (value.kind === "quota" || value.kind === "transient") ? { kind: value.kind } : {}),
     };
   }
   return rows;
@@ -173,7 +177,7 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
           const own = super.get(key);
           if (!own || own.cooldownUntil <= now) continue;
           const other = out[key];
-          const { revision: _revision, ...row } = own;
+          const { revision: _revision, probeInFlightUntil: _probe, ...row } = own;
           out[key] = other && other.cooldownUntil > row.cooldownUntil ? other : row;
         }
         mkdirSync(dir, { recursive: true });

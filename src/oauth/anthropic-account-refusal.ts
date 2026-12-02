@@ -273,8 +273,9 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         options.currentDecision?.();
         return sent.accountId;
       }
-      // A session on its own second refused request leaves even when other sessions' successes reset the account's strikes.
-      if ((kind === "transient-rate" || repeated || steered || moveOwed) && !state.detour) {
+      // A session on its own second refused request (or one that already spent its same-account throttle wait)
+      // leaves even when other sessions' successes reset the account's strikes.
+      if ((kind === "transient-rate" || repeated || steered || moveOwed || state.sameAccount) && !state.detour) {
         state.detour = true;
         const detour = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), routeNow(), options.model, options.excludedAccountIds);
         // The session's own second refusal proposes its move; any other detour keeps its binding for the next turn.

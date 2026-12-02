@@ -37,6 +37,7 @@ interface NativeSendOptions {
   bodyBytes: number;
   provider: OcxProviderConfig;
   account?: NativeOAuthBinding["snapshot"];
+  providerAccountUuid?: string;
   countTokens?: boolean;
   comboChild?: boolean;
   sessionKey?: string | null;
@@ -109,7 +110,7 @@ class NativeCacheObserver {
     if (performance.now() < this.workerRetryAt) { send.failure = "worker_failed"; return; }
     const headers = new Headers(options.wire.headers);
     const credential = options.account
-      ? `oauth:${options.account.provider}:${options.account.accountId}:${options.account.generation}`
+      ? `oauth:${options.account.provider}:${options.account.accountId}:${options.providerAccountUuid ?? options.account.generation}`
       : options.provider.apiKey ? `key:${digest(options.provider.apiKey)}` : null;
     const cacheDomain = classifyCredential({ provider: "anthropic", credentialId: credential ?? "" }).cacheDomain;
     const conversation = options.sessionKey ?? logCtx.conversationId;

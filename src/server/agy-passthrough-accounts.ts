@@ -83,8 +83,22 @@ const callerAccounts = new Map<string, { accountId: string; at: number; steered?
 /** Persisted conversation (`body.session`) -> serving account affinity while its Gemini cache is warm. */
 const sessionAffinity = new AgySessionAffinityStore();
 /** When each slot last sent an agy request to Google, with the pooled sign-in whose token it sent. */
-const lastServed = new Map<string, { at: number; login: string | undefined }>();// A random start spreads callers after a restart instead of sending the first one to account zero.
+const lastServed = new Map<string, { at: number; login: string | undefined }>();
+const agyInFlightByAccountId = new Map<string, number>();
+// A random start spreads callers after a restart instead of sending the first one to account zero.
 let rotationCursor = randomInt(1_000_000);
+
+export function beginAgyAccountInFlight(accountId: string): () => void {
+  agyInFlightByAccountId.set(accountId, (agyInFlightByAccountId.get(accountId) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (agyInFlightByAccountId.get(accountId) ?? 0) - 1;
+    if (next <= 0) agyInFlightByAccountId.delete(accountId);
+    else agyInFlightByAccountId.set(accountId, next);
+  };
+}
 
 export type AgyAccountChoice =
   | { kind: "account"; accountId: string }
@@ -241,10 +255,34 @@ function leastUsed(
   if (candidates.length === 0) return undefined;
   const usage = new Map(candidates.map(id => [id, bindingUsage(id, now, rosterById)]));
   const lowest = Math.min(...usage.values());
-  const tied = candidates.filter(id => usage.get(id) === lowest);
+  const tiedByUsage = candidates.filter(id => usage.get(id) === lowest);
+  const minInFlight = Math.min(...tiedByUsage.map(id => agyInFlightByAccountId.get(id) ?? 0));
+  const tied = tiedByUsage.filter(id => (agyInFlightByAccountId.get(id) ?? 0) === minInFlight);
   const id = tied[rotationCursor % tied.length];
   rotationCursor = (rotationCursor + 1) % Number.MAX_SAFE_INTEGER;
   return id;
+}
+
+/** Pick an alternate healthy eligible owner for a pre-header 503 retry without moving project ownership. */
+export function chooseAgy503RetryAccount(
+  currentAccountId: string,
+  project: string | undefined,
+  now = Date.now(),
+): string | undefined {
+  const set = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY);
+  const roster = set?.accounts ?? [];
+  if (roster.length <= 1) return undefined;
+  const rosterById = new Map(roster.map(row => [row.id, row]));
+  const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, undefined, set ?? { activeAccountId: roster[0]!.id, accounts: roster })
+    .filter(id => id !== currentAccountId);
+  if (eligible.length === 0) return undefined;
+  const candidates = project !== undefined
+    ? eligible.filter(id => {
+      const row = rosterById.get(id);
+      return row !== undefined && projectOf(row) === project;
+    })
+    : eligible;
+  return leastUsed(candidates, now, rosterById);
 }
 
 /** The project a roster row owns: what Google told its current sign-in, else its stored project. */
@@ -478,6 +516,7 @@ export function resetAgyAccountState(options?: { readonly preservePersisted?: bo
   learnedProjects.clear();
   callerAccounts.clear();
   lastServed.clear();
+  agyInFlightByAccountId.clear();
   quotaRefusals.clear();
   heldUntil.clear();
   recheckRuns.clear();

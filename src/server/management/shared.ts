@@ -1,68 +1,29 @@
-import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
+import { join } from "node:path";
+import { getConfigDir } from "../../config/paths";
+import { resolveCodexHomeDir } from "../../codex/home";
+import { captureConfigGeneration } from "../../lib/state-store-sweeper";
+import { captureModelCacheGeneration } from "../../codex/model-cache";
+import { codexCredentialMutationEpoch } from "../../codex/credential-mutation-epoch";
+import { codexEntitlementCacheEpoch } from "../../codex/model-entitlements";
 import { captureInitialSelectionBaseline, finalizeInitialModelSelection } from "../../providers/initial-model-selection-runtime";
 import { captureModelDiscoveryBaseline, finalizeModelDiscovery } from "../../providers/new-model-policy-runtime";
 import { CatalogGatherBusyError } from "../../codex/catalog/routed-gather";
 import { initialModelSelectionPending } from "../../providers/initial-model-selection";
 import { isPassiveRead } from "../../lib/passive-read";
-import { readFileSync } from "node:fs";
 import type { CatalogModel } from "../../codex/catalog";
-import { catalogModelSlug, invalidateCodexModelsCache, nativeModelRows, uniqueCatalogModelsForPublicList } from "../../codex/catalog";
-import {
-  DEFAULT_SUBAGENT_MODELS,
-  codexAutoStartEnabled,
-  hasOwnProvider,
-  isValidProviderName,
-  multiAgentGuidanceEnabled,
-  providerBaseUrlConfigError,
-  providerHeadersConfigError,
-  saveConfigPreservingClaudeCode,
-} from "../../config";
-import {
-  clearLoginState,
-  getLoginStatus,
-  isPublicOAuthProvider,
-  listOAuthProviders,
-  startLoginFlow,
-  submitManualLoginCode,
-  upsertOAuthProvider,
-} from "../../oauth";
-import { removeCredential } from "../../oauth/store";
-import { providerDestinationResolvedError } from "../../lib/destination-policy";
-import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
-import { deriveProviderPresets } from "../../providers/derive";
-import { providerCodexAccountMode } from "../../providers/registry";
-import { routedSlug, slugEquals } from "../../providers/slug-codec";
-import { clearProviderQuotaCache, fetchProviderQuotaReports } from "../../providers/quota";
-import { isCanonicalOpenAiForwardProvider, OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
-import { clearThreadAccountMap } from "../../codex/routing";
-import { primeCodexPoolQuotas } from "../../codex/auth-api";
-import { DEFAULT_PROVIDER_CONTEXT_CAP, globalContextCapValue, providerContextCap, providerContextCaps, setAllProviderContextCaps, setGlobalContextCapValue, setProviderContextCap } from "../../providers/context-cap";
-import { resolveCodexHomeDir } from "../../codex/home";
-import { isKnownRequestFailureCause, isKnownRequestFailureStage, readUsageEntries } from "../../usage/log";
-import { getUsageDebugLogEntries } from "../../usage/debug";
-import { cacheObservationFromUsage, parseRange, parseUsageSurface, summarizeUsage } from "../../usage/summary";
-import { stripCodexRuntimeProviderFields } from "../../codex/auth-context";
+import { uniqueCatalogModelsForPublicList } from "../../codex/catalog";
+import { isKnownRequestFailureCause, isKnownRequestFailureStage } from "../../usage/log";
+import { cacheObservationFromUsage } from "../../usage/summary";
 import { getProviderRegistryEntry, providerMatchesRegistryTransport } from "../../providers/registry";
-import { getDebugLogEntries } from "../../lib/debug-log-buffer";
 import { resendPermission } from "../../lib/request-failure-model";
-import { getInjectionDebugLogEntries } from "../../lib/injection-debug-log";
-import {
-  clearDebugSettings,
-  clearDebugSetting,
-  getDebugSettings,
-  setDebugSettings,
-  type DebugFlag,
-} from "../../lib/debug-settings";
-import type { OcxClaudeCodeConfig, OcxClaudeDesktopProfile, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../../types";
+import type { OcxClaudeDesktopProfile, OcxConfig, OcxProviderConfig } from "../../types";
 import type { DesktopProfileModel } from "../../claude/desktop-profile";
-import { drainAndShutdown } from "../lifecycle";
-import { filterRequestLogs, getRequestLogEntries, type RequestLogEntry } from "../request-log";
+import type { RequestLogEntry } from "../request-log";
 import { upstreamDiagnosticLogFields } from "../request-log-terminal-status";
 import { estimateComboCost, estimateRequestCost, serviceTierContext, normalizeCostTokens, tokensPerSecond } from "../../usage/cost";
 import type { PersistedUsageAttempt } from "../../usage/log";
 import { usageModelPriceOptions } from "../../usage/model-identity";
-import { isAllowedRequestOrigin, jsonResponse, providerManagementConfigError, publicProviderBaseUrl, safeConfigDTO } from "../auth-cors";
-import { applySystemEnvToggle } from "../system-env";
 
 
 export function isPlainRecord(v: unknown): v is Record<string, unknown> {
@@ -294,6 +255,82 @@ export function requestLogDto(
  * share the same fetch, the same per-provider cache (dedups Codex's frequent /v1/models polling),
  * and the same stale fallback when a provider blips, instead of a parallel uncached copy.
  */
+const WARM_MODELS_CACHE_TTL_MS = 15_000;
+const WARM_MODELS_CACHE_MAX_ENTRIES = 16;
+const warmModelsPayloadCache = new Map<string, { expiresAt: number; payloadBytes: Uint8Array<ArrayBuffer> }>();
+
+function fileStamp(path: string): string {
+  try {
+    const s = statSync(path);
+    return `${s.mtimeMs}:${s.size}`;
+  } catch {
+    return "";
+  }
+}
+
+function warmModelsCacheKey(config: OcxConfig, variantKey: string): string | null {
+  if (isPassiveRead()) return null;
+  const providerNames = Object.keys(config.providers ?? {}).sort();
+  for (const name of providerNames) {
+    const provider = config.providers[name];
+    if (typeof (provider as { fetch?: unknown } | undefined)?.fetch === "function") return null;
+    if (initialModelSelectionPending(provider)) return null;
+  }
+  let configHash: string;
+  try {
+    configHash = Bun.hash(JSON.stringify(config)).toString(36);
+  } catch {
+    return null;
+  }
+  const configDir = getConfigDir();
+  const codexHome = resolveCodexHomeDir();
+  const cacheGen = providerNames.map(name => `${name}:${captureModelCacheGeneration(name)}`).join(",");
+  return `${configDir}\0${codexHome}\0${fileStamp(join(configDir, "auth.json"))}\0${fileStamp(join(codexHome, "auth.json"))}\0${captureConfigGeneration()}\0${cacheGen}\0${codexCredentialMutationEpoch()}\0${codexEntitlementCacheEpoch()}\0${configHash}\0${variantKey}`;
+}
+
+export function getWarmModelsPayloadBytes(config: OcxConfig, variantKey: string, now = Date.now()): Uint8Array<ArrayBuffer> | null {
+  const key = warmModelsCacheKey(config, variantKey);
+  if (!key) return null;
+  const entry = warmModelsPayloadCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) { warmModelsPayloadCache.delete(key); return null; }
+  warmModelsPayloadCache.delete(key);
+  warmModelsPayloadCache.set(key, entry);
+  return entry.payloadBytes;
+}
+
+export function setWarmModelsPayloadBytes(config: OcxConfig, variantKey: string, payloadBytes: Uint8Array<ArrayBuffer>, now = Date.now()): void {
+  const key = warmModelsCacheKey(config, variantKey);
+  if (!key) return;
+  warmModelsPayloadCache.delete(key);
+  warmModelsPayloadCache.set(key, { expiresAt: now + WARM_MODELS_CACHE_TTL_MS, payloadBytes });
+  while (warmModelsPayloadCache.size > WARM_MODELS_CACHE_MAX_ENTRIES) {
+    const oldest = warmModelsPayloadCache.keys().next().value;
+    if (oldest === undefined) break;
+    warmModelsPayloadCache.delete(oldest);
+  }
+}
+
+export function cachedWarmModelsResponse(
+  config: OcxConfig,
+  variantKey: string | null,
+  headers: Record<string, string>,
+): Response | null {
+  const cached = variantKey ? getWarmModelsPayloadBytes(config, variantKey) : null;
+  return cached ? new Response(cached, { status: 200, headers: { "Content-Type": "application/json", ...headers } }) : null;
+}
+
+export function warmModelsResponse(
+  config: OcxConfig,
+  variantKey: string | null,
+  headers: Record<string, string>,
+  payload: unknown,
+): Response {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  if (variantKey) setWarmModelsPayloadBytes(config, variantKey, bytes);
+  return new Response(bytes, { status: 200, headers: { "Content-Type": "application/json", ...headers } });
+}
+
 export async function fetchAllModels(
   config: OcxConfig,
   /** Filled with each provider's content revision as of the moment its rows were chosen. */

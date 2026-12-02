@@ -72,6 +72,7 @@ function recordingBudget(budget: TranslatorBudget): { budget: TranslatorBudget; 
       charged.set(scope.kind, (charged.get(scope.kind) ?? 0) - bytes);
     },
     observeAcceptedRequestCopy: bytes => budget.observeAcceptedRequestCopy(bytes),
+    releaseObservedRequestCopies: () => budget.releaseObservedRequestCopies(),
     observeExternallyCapped: (kind, bytes) => budget.observeExternallyCapped(kind, bytes),
     snapshot: () => budget.snapshot(),
     dispose: () => budget.dispose(),

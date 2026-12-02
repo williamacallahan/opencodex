@@ -257,7 +257,10 @@ export async function handleManagementAPI(
   sessionControl?: ManagementSessionControl,
   requestIngress: ManagementRequestIngress = { trustedLoopback: false },
 ): Promise<Response | null> {
-  if (!isAllowedManagementOrigin(req, config)) {
+  // Authenticated non-browser bearer admin-token calls without an Origin header (e.g. internal
+  // container Prometheus scrapes or CLI tooling) cannot be browser CSRF and bypass Host/Origin
+  // equality; any Origin-bearing or non-admin-token request remains gated by isAllowedManagementOrigin.
+  if (!(principal === "admin-token" && !req.headers.has("Origin")) && !isAllowedManagementOrigin(req, config)) {
     // A proxied dashboard reaches Remember through this gate first; name the reason (#8338).
     const remember = url.pathname === SESSION_REMEMBER_PATH ? { code: "remember_requires_direct_origin" } : {};
     return jsonResponse({ error: "cross-origin request blocked", ...remember }, 403, req, config);

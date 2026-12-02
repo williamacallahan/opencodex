@@ -22,6 +22,8 @@ import {
 const DEFAULT_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 10 * 60_000;
 const MAX_SERVER_DELAY_MS = 24 * 60 * 60_000;
+/** Single-flight lease held while one request probes a target whose cooldown just elapsed. */
+const COMBO_PROBE_LEASE_MS = 10_000;
 /** Short cooldown for request-rate 429s (for example provider code 1302) that omit Retry-After. */
 export const COMBO_REQUEST_RATE_COOLDOWN_MS = 5_000;
 
@@ -174,11 +176,51 @@ export function isComboTargetInCooldown(
   const key = cooldownMapKey(comboId, target);
   const entry = targetCooldowns.get(key);
   if (!entry) return false;
-  if (entry.cooldownUntil <= now) {
+  if (entry.cooldownUntil > now) return true;
+  if (entry.probeInFlightUntil !== undefined) {
+    if (entry.probeInFlightUntil > now) return true;
     targetCooldowns.dropLocal(key);
-    return false;
   }
+  return false;
+}
+
+/** Claim a single-flight probe lease when selecting a target whose cooldown just elapsed. */
+export function claimComboTargetProbeIfExpired(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  now = Date.now(),
+): boolean {
+  const key = cooldownMapKey(comboId, target);
+  const entry = targetCooldowns.get(key);
+  if (!entry || entry.cooldownUntil > now) return false;
+  if (entry.probeInFlightUntil !== undefined && entry.probeInFlightUntil > now) return false;
+  entry.probeInFlightUntil = now + COMBO_PROBE_LEASE_MS;
   return true;
+}
+
+/** Release a probe lease after an expired-cooldown target succeeded. */
+export function clearComboTargetProbeLease(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  now = Date.now(),
+): void {
+  const key = cooldownMapKey(comboId, target);
+  const entry = targetCooldowns.get(key);
+  if (entry && entry.cooldownUntil <= now) targetCooldowns.dropLocal(key);
+}
+
+/** True when at least one listed target is currently held in an active quota cooldown. */
+export function hasActiveComboQuotaCooldown(
+  comboId: string,
+  targets: Iterable<Pick<OcxComboTarget, "provider" | "model">>,
+  now = Date.now(),
+): boolean {
+  for (const target of targets) {
+    const entry = targetCooldowns.get(cooldownMapKey(comboId, target));
+    if (!entry || entry.cooldownUntil <= now) continue;
+    if (entry.kind === "quota" || entry.status === 402) return true;
+  }
+  return false;
 }
 
 /** The live cooldown expiry for one target, or undefined once it is absent or elapsed. */
@@ -191,6 +233,7 @@ export function comboTargetCooldownExpiry(
   const entry = targetCooldowns.get(key);
   if (!entry) return undefined;
   if (entry.cooldownUntil <= now) {
+    if (entry.probeInFlightUntil !== undefined && entry.probeInFlightUntil > now) return entry.probeInFlightUntil;
     targetCooldowns.dropLocal(key);
     return undefined;
   }
@@ -255,6 +298,11 @@ export function remainingComboCooldownMs(comboId: string, now = Date.now()): num
     if (!key.startsWith(prefix)) continue;
     const remaining = cooldown.cooldownUntil - now;
     if (remaining <= 0) {
+      const probeRemaining = (cooldown.probeInFlightUntil ?? 0) - now;
+      if (probeRemaining > 0) {
+        if (soonest === undefined || probeRemaining < soonest) soonest = probeRemaining;
+        continue;
+      }
       targetCooldowns.dropLocal(key);
       continue;
     }
@@ -280,10 +328,16 @@ export function snapshotComboQuotaCooldowns<T extends Pick<OcxComboTarget, "prov
   return snapshot;
 }
 
-export function comboCooldownRetryAfterSeconds(comboId: string, now = Date.now()): string | undefined {
+export function comboCooldownRetryAfterSeconds(
+  comboId: string,
+  now = Date.now(),
+  options?: { jitter?: boolean },
+): string | undefined {
   const remainingMs = remainingComboCooldownMs(comboId, now);
   if (remainingMs === undefined) return undefined;
-  return String(Math.max(1, Math.ceil(remainingMs / 1000)));
+  const baseSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  const jitterSeconds = options?.jitter ? Math.floor(Math.random() * 3) : 0;
+  return String(baseSeconds + jitterSeconds);
 }
 
 export function comboTargetContinuousSince(comboId: string, key: string, generation: number): boolean {
@@ -317,14 +371,23 @@ export function coolComboTarget(
     preserveImmediate: true,
     preserveServerDelay: true,
   });
+  const resetCooldownMs = parseResetCooldownMs(options?.resetAt, now);
+  const normalizedCode = normalizedFailureCode(options?.code);
+  const accountWindowExhausted = isAccountWindowExhausted(options?.message ?? "", options?.code, options?.status);
+  const providerScopedFailure = PROVIDER_SCOPED_FAILURE_CODES.has(normalizedCode);
+  const isQuotaCooldown = options?.status === 402
+    || resetCooldownMs !== undefined
+    || QUOTA_LIMIT_CODES.has(normalizedCode)
+    || accountWindowExhausted
+    || providerScopedFailure;
   const cooldownMs = serverDelayMs
-    ?? parseResetCooldownMs(options?.resetAt, now)
+    ?? resetCooldownMs
     ?? options?.cooldownMs
     // A spent account window or an unpaid/rejected credential does not turn over in a minute,
     // so the 60s default would re-offer a target that cannot succeed. Only the duration
     // changes; the scope and hop decisions are untouched.
-    ?? (isAccountWindowExhausted(options?.message ?? "", options?.code, options?.status)
-      || PROVIDER_SCOPED_FAILURE_CODES.has(normalizedFailureCode(options?.code))
+    ?? (accountWindowExhausted
+      || providerScopedFailure
       ? MAX_COOLDOWN_MS
       : isTransientRequestRateLimit({
         status: options?.status,
@@ -338,6 +401,7 @@ export function coolComboTarget(
     revision: ++nextCooldownRevision,
     cooldownUntil,
     status: options?.status,
+    kind: isQuotaCooldown ? "quota" : "transient",
     ...(options?.status === 429 ? { scope: options.scope ?? "target" } : {}),
   });
   sweepExpiredOnWrite(now);
@@ -384,7 +448,7 @@ export function reconcileComboTargetCooldowns(context: GenerationContext): numbe
 export function sweepExpiredComboTargetCooldowns(now = Date.now()): number {
   let removed = 0;
   for (const [key, cooldown] of targetCooldowns) {
-    if (cooldown.cooldownUntil > now) continue;
+    if (cooldown.cooldownUntil > now || (cooldown.probeInFlightUntil ?? 0) > now) continue;
     targetCooldowns.dropLocal(key);
     removed += 1;
   }

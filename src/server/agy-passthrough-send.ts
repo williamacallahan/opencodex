@@ -64,14 +64,15 @@ export function createPassthroughPayloadObserver(
 
 const AGENT_OPTIONS = {
   keepAlive: true,
-  keepAliveMsecs: 15_000,
+  keepAliveMsecs: 10_000,
   maxSockets: 256,
   maxFreeSockets: 32,
   scheduling: "lifo" as const,
 };
 export const DEFAULT_AGY_CONNECT_TIMEOUT_MS = 15_000;
 export const DEFAULT_AGY_HEADER_TIMEOUT_MS = 200_000;
-const DEFAULT_AGY_IDLE_SOCKET_TIMEOUT_MS = 20_000;
+const DEFAULT_AGY_IDLE_SOCKET_TIMEOUT_MS = 10_000;
+const DEFAULT_AGY_REUSED_WRITE_TIMEOUT_MS = 15_000;
 let idleSocketTimeoutMs = DEFAULT_AGY_IDLE_SOCKET_TIMEOUT_MS;
 
 function destroyIdleSocket(this: Socket): void {
@@ -277,54 +278,115 @@ function responseHeaders(message: IncomingMessage): Headers {
 
 /** The response bytes as a web stream with backpressure; cancelling it closes the upstream socket. */
 function webBody(message: IncomingMessage): ReadableStream<Uint8Array> {
-  let cancelled = false;
+  let settled = false;
+  let onData: ((chunk: Buffer) => void) | undefined;
+  let onEnd: (() => void) | undefined;
+  let onError: ((error: Error) => void) | undefined;
+  let onClose: (() => void) | undefined;
+  const cleanup = () => {
+    if (onData) message.off("data", onData);
+    if (onEnd) message.off("end", onEnd);
+    if (onError) message.off("error", onError);
+    if (onClose) message.off("close", onClose);
+  };
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      message.on("data", (chunk: Buffer) => {
-        if (cancelled) return;
-        controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-        if ((controller.desiredSize ?? 1) <= 0) message.pause();
-      });
-      message.on("end", () => { if (!cancelled) controller.close(); });
-      message.on("error", error => { if (!cancelled) controller.error(error); });
-      message.on("close", () => { if (!cancelled && !message.complete) controller.error(new Error("Upstream response closed before it completed")); });
+      onData = (chunk: Buffer) => {
+        if (settled) return;
+        try {
+          controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          if ((controller.desiredSize ?? 1) <= 0) message.pause();
+        } catch {
+          settled = true;
+          cleanup();
+          message.destroy();
+        }
+      };
+      onEnd = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { controller.close(); } catch { /* already closed */ }
+      };
+      onError = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { controller.error(error); } catch { /* already closed */ }
+      };
+      onClose = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (!message.complete) {
+          try { controller.error(new Error("Upstream response closed before it completed")); } catch { /* already closed */ }
+        } else {
+          try { controller.close(); } catch { /* already closed */ }
+        }
+      };
+      message.on("data", onData);
+      message.on("end", onEnd);
+      message.on("error", onError);
+      message.on("close", onClose);
     },
-    pull() { message.resume(); },
+    pull() {
+      if (!settled) message.resume();
+    },
     cancel() {
-      cancelled = true;
+      if (settled) return;
+      settled = true;
+      cleanup();
       message.destroy();
     },
   });
 }
 
-/** Send `method` with `body` to `url` with exactly `headers`; the response body streams back undecoded. */
-export function sendExactly(
+const STALE_REUSED_SOCKET_CODES = new Set(["ECONNRESET", "EPIPE", "ERR_SOCKET_CLOSED", "ECONNABORTED"]);
+
+function sendExactlyOnce(
   url: URL,
   headers: Headers,
   body: Uint8Array,
   signal: AbortSignal,
-  headerTimeoutMs = DEFAULT_AGY_HEADER_TIMEOUT_MS,
-  connectTimeoutMs = DEFAULT_AGY_CONNECT_TIMEOUT_MS,
-  method: "POST" | "GET" = "POST",
-  onSend?: () => void,
+  headerTimeoutMs: number,
+  connectTimeoutMs: number,
+  method: "POST" | "GET",
+  onSend: (() => void) | undefined,
+  pinnedAddress: { address: string; family: number } | undefined,
+  forceFreshSocket: boolean,
 ): Promise<ExactResponse> {
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
     let phase: "connect" | "headers" | "aborted" = "connect";
     let settled = false;
+    let sendNoted = false;
+    let wroteBody = false;
     let detachSocketListener: (() => void) | undefined;
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     let headerTimer: ReturnType<typeof setTimeout> | undefined;
+    let writeTimer: ReturnType<typeof setTimeout> | undefined;
 
+    const noteSendOnce = () => {
+      if (sendNoted) return;
+      sendNoted = true;
+      onSend?.();
+    };
     const clearConnectTimer = () => {
       if (connectTimer !== undefined) {
         clearTimeout(connectTimer);
         connectTimer = undefined;
       }
     };
+    const clearWriteTimer = () => {
+      if (writeTimer !== undefined) {
+        clearTimeout(writeTimer);
+        writeTimer = undefined;
+      }
+    };
 
     const finish = () => {
       clearConnectTimer();
+      clearWriteTimer();
       if (headerTimer !== undefined) {
         clearTimeout(headerTimer);
         headerTimer = undefined;
@@ -341,13 +403,32 @@ export function sendExactly(
     }
     const secure = url.protocol === "https:";
     const send = secure ? httpsRequest : httpRequest;
-    const req = send(url, { method, headers: outgoing, agent: secure ? httpsAgent : httpAgent, signal }, message => {
+    const pinnedLookup = pinnedAddress
+      ? ((_hostname: string, lookupOptions: unknown, callback?: (...args: unknown[]) => void) => {
+        const opts = typeof lookupOptions === "function" ? undefined : lookupOptions;
+        const cb = typeof lookupOptions === "function" ? (lookupOptions as (...args: unknown[]) => void) : callback;
+        if (!cb) return;
+        if (opts && typeof opts === "object" && "all" in opts && (opts as { all?: boolean }).all) {
+          cb(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
+          return;
+        }
+        cb(null, pinnedAddress.address, pinnedAddress.family);
+      })
+      : undefined;
+    const req = send(url, {
+      method,
+      headers: outgoing,
+      agent: forceFreshSocket ? false : (secure ? httpsAgent : httpAgent),
+      signal,
+      ...(pinnedLookup ? { lookup: pinnedLookup as never } : {}),
+    }, message => {
       if (settled) {
         message.destroy();
         return;
       }
       settled = true;
       finish();
+      noteSendOnce();
       resolve({
         status: message.statusCode ?? 502,
         statusText: message.statusMessage ?? "",
@@ -357,19 +438,56 @@ export function sendExactly(
       });
     });
 
+    req.once("finish", () => {
+      wroteBody = true;
+      clearWriteTimer();
+    });
+
     const onSocket = (socket: Socket) => {
       // Clear any idle keep-alive timer before headers wait so slow LLM streams never abort on idle timeout.
       socket.removeListener("timeout", destroyIdleSocket);
       socket.setTimeout(0);
+      try { socket.setNoDelay(true); } catch { /* ignore */ }
       if (!socket.connecting && !socket.pending) {
-        onSend?.();
+        if (socket.destroyed || socket.readableEnded || !socket.writable || socket.readableLength > 0) {
+          const staleErr = new AgyUpstreamSendError("Stale keep-alive socket evicted before write", {
+            phase: "connect",
+            code: "ERR_SOCKET_CLOSED",
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            host: url.host,
+            reusedSocket: true,
+          });
+          socket.destroy(staleErr);
+          req.destroy(staleErr);
+          return;
+        }
+        noteSendOnce();
         phase = "headers";
         clearConnectTimer();
+        const effectiveWriteTimeoutMs = headerTimeoutMs > 0
+          ? Math.min(DEFAULT_AGY_REUSED_WRITE_TIMEOUT_MS, headerTimeoutMs)
+          : DEFAULT_AGY_REUSED_WRITE_TIMEOUT_MS;
+        if (!wroteBody && effectiveWriteTimeoutMs > 0 && !settled) {
+          writeTimer = setTimeout(() => {
+            if (settled || wroteBody) return;
+            settled = true;
+            finish();
+            const err = new AgyUpstreamSendError(`Reused socket write stalled after ${effectiveWriteTimeoutMs}ms`, {
+              phase: signal.aborted ? "aborted" : "headers",
+              code: "ETIMEDOUT",
+              elapsedMs: Math.max(0, Date.now() - startedAt),
+              host: url.host,
+              reusedSocket: true,
+            });
+            req.destroy(err);
+            reject(err);
+          }, effectiveWriteTimeoutMs);
+        }
         return;
       }
       const connectEvent = secure ? "secureConnect" : "connect";
       const onConnect = () => {
-        onSend?.();
+        noteSendOnce();
         phase = "headers";
         clearConnectTimer();
         detachSocketListener = undefined;
@@ -437,4 +555,39 @@ export function sendExactly(
     if (body.byteLength > 0) req.end(body);
     else req.end();
   });
+}
+
+/** Send `method` with `body` to `url` with exactly `headers`; the response body streams back undecoded. */
+export async function sendExactly(
+  url: URL,
+  headers: Headers,
+  body: Uint8Array,
+  signal: AbortSignal,
+  headerTimeoutMs = DEFAULT_AGY_HEADER_TIMEOUT_MS,
+  connectTimeoutMs = DEFAULT_AGY_CONNECT_TIMEOUT_MS,
+  method: "POST" | "GET" = "POST",
+  onSend?: () => void,
+  pinnedAddress?: { address: string; family: number },
+): Promise<ExactResponse> {
+  let sendNoted = false;
+  const onceSend = onSend ? () => {
+    if (sendNoted) return;
+    sendNoted = true;
+    onSend();
+  } : undefined;
+  try {
+    return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddress, false);
+  } catch (error) {
+    if (
+      !signal.aborted
+      && error instanceof AgyUpstreamSendError
+      && error.reusedSocket === true
+      && error.code !== undefined
+      && STALE_REUSED_SOCKET_CODES.has(error.code)
+      && error.elapsedMs < 2_000
+    ) {
+      return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddress, true);
+    }
+    throw error;
+  }
 }

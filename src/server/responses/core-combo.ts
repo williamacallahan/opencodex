@@ -52,6 +52,7 @@ import {
   isComboTargetInCooldown,
   snapshotComboQuotaCooldowns,
   comboExclusionReasons,
+  comboExhaustedByQuota,
   comboTargetSkipTrigger,
   noteComboSuccess,
   settleComboReprobeSuccess,
@@ -67,9 +68,10 @@ import {
 } from "../../combos";
 import { formatErrorResponse } from "../../bridge";
 import { SEND_BUDGET_EXHAUSTED_CODE } from "../../lib/errors";
+import { serializedJsonByteLength } from "../json-serialized-bytes";
 import { isScopedSpendRefusal, takeScopedSpendDenial } from "./request-spend";
 import {
-  expandPreviousResponseInput,
+  expandPreviousResponseInputAsync,
   previousResponseRestoredPrefixLength,
   previousResponseReplayFailure,
   previousResponseProviderState,
@@ -105,6 +107,7 @@ import { isPlainObject } from "../../lib/plain-data";
 import {
   clientCancelledResponse,
   previousResponseReplayRefusal,
+  comboQuotaCooldownResponse,
   comboUnavailable,
   comboUnavailableResponse,
   targetIncompatibleResponse,
@@ -472,7 +475,7 @@ export async function executeComboResponses(
   // imageInput is disabled (and so targets see the full replayed input).
   const inboundClientThreadId = req.headers.get("x-codex-parent-thread-id")?.trim() || undefined;
   let legacyTarget: string | undefined;
-  const body = expandPreviousResponseInput(rawBody, inboundClientThreadId, owner => {
+  const body = await expandPreviousResponseInputAsync(rawBody, inboundClientThreadId, owner => {
     if (options.compactionRoutingOverride || options.mainHardLockFallbackOverride) return false;
     const member = combo.targets.find(target => legacyResponseOwnerMatches(owner, config, targetKey(target), req.headers));
     legacyTarget = member && targetKey(member);
@@ -870,7 +873,9 @@ export async function executeComboResponses(
       }
       return options.abortSignal?.aborted
         ? clientCancelledResponse()
-        : comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, recoveryEligible));
+        : comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, recoveryEligible), {
+          quotaCooled: comboExhaustedByQuota(config, comboId, recoveryEligible),
+        });
     }
     if (!(await recoverUnreadableEncryptedTask())) {
       return options.abortSignal?.aborted
@@ -891,7 +896,9 @@ export async function executeComboResponses(
       ? { targetKey: lunaLegs.nativeKey, reason: skippedEmptyReserve } : undefined;
     return options.abortSignal?.aborted
       ? clientCancelledResponse()
-      : comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, targetEligible, Date.now(), reserveExclusion));
+      : comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, targetEligible, Date.now(), reserveExclusion), {
+        quotaCooled: comboExhaustedByQuota(config, comboId, targetEligible),
+      });
   }
   // OCX-11: an ordered failover combo that starts on a later target than its first one, for any
   // reason (cooling down, provider disabled, cached quota spent, ineligible for this request),
@@ -924,8 +931,11 @@ export async function executeComboResponses(
     const choices = eligibleJevComboChoices(config, comboId, targetEligible, Date.now(), pick.cooldownReprobeTargets);
     const first = choices[0];
     if (!first) {
-      return comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, target =>
-        targetEligible(target) && target.provider !== JEV_PROVIDER_ID && jevChoiceEfforts(config, target, false) !== undefined));
+      const jevEligible = (target: Parameters<typeof targetEligible>[0]) =>
+        targetEligible(target) && target.provider !== JEV_PROVIDER_ID && jevChoiceEfforts(config, target, false) !== undefined;
+      return comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, jevEligible), {
+        quotaCooled: comboExhaustedByQuota(config, comboId, jevEligible),
+      });
     }
     const fallbackFor = (choice: JevComboChoice): Pick<JevDecision, "targetKey" | "effort"> => {
       const effort = resolveEffortAtOrBelow("medium", choice.candidate.reasoningEfforts);
@@ -1154,8 +1164,8 @@ export async function executeComboResponses(
     }
     const remainingQuotaCooldownMs = quotaCooldownUntil === undefined ? 0 : quotaCooldownUntil - Date.now();
     return remainingQuotaCooldownMs > 0
-      ? comboUnavailableResponse("No available targets for combo", {
-        retryAfter: String(Math.max(1, Math.ceil(remainingQuotaCooldownMs / 1000))),
+      ? comboQuotaCooldownResponse("No available targets for combo", {
+        retryAfter: String(Math.max(1, Math.ceil(remainingQuotaCooldownMs / 1000)) + Math.floor(Math.random() * 3)),
       }) : lastFailure;
   };
   // The caller's output ceiling, captured once so a floor applied to one target never
@@ -1176,6 +1186,7 @@ export async function executeComboResponses(
   const ladderPolicy = comboExecutionBudgetPolicy(comboLegCount, walkHeadroom);
   expandInferenceSendBudget(options.sendBudget, ladderPolicy.maxTotalModelSends, ladderPolicy.baseSendAllowance);
   let comboSendScope = isRequestExecutionBudget(options.sendBudget) ? deriveSendBudgetScope(options.sendBudget, ladderPolicy) : undefined;
+  const baseBodyBytes = serializedJsonByteLength(body);
   while (pick) {
     if (options.abortSignal?.aborted) return clientCancelledResponse();
     const firstComboTarget = comboTargetsDispatched === 0;
@@ -1480,7 +1491,7 @@ export async function executeComboResponses(
         },
       }) : withComboTurnStateOwner(handleOwner, () => requestDispatchers.handleResponses(childRequest, config, childLog, {
         ...options,
-        preParsedBody: childBody, preParsedBodyBytes: undefined, preParsedBodyCharged: false,
+        preParsedBody: childBody, preParsedBodyBytes: childBody === body ? baseBodyBytes : undefined, preParsedBodyCharged: false,
         replayPrincipal,
         // A bridge child is a concrete route; the native source belongs to this loop only.
         ...(options.protocolSource ? { protocolSource: undefined } : {}),

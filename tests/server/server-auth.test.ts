@@ -2992,8 +2992,11 @@ describe("server local API auth", () => {
       expect((await response.json() as { id: string }).id).toBe("quota-failover-success");
       expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b"]);
       expect(getCodexUpstreamHealth("pool-a")).toMatchObject({ cooldownUntil: expect.any(Number) });
-      // Server persists the rotated active account; the harness snapshot may be stale.
-      expect(loadConfig().activeCodexAccountId).toBe("pool-b");
+      // Automatic quota failover updates the in-memory active cursor without rewriting config.json.
+      expect(loadConfig().activeCodexAccountId).toBe("pool-a");
+      const followup = await harness.request();
+      expect(followup.status).toBe(200);
+      expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b", "acct-pool-b"]);
     } finally {
       await stopPoolRetryHarness(harness);
     }
@@ -3202,7 +3205,10 @@ describe("server local API auth", () => {
         cooldownSource: "reset-derived",
         quotaScope: "shared",
       });
-      expect(loadConfig().activeCodexAccountId).toBe("pool-b");
+      expect(loadConfig().activeCodexAccountId).toBe("pool-a");
+      const followup = await harness.request({ model: "combo/quota" });
+      expect(followup.status).toBe(200);
+      expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b", "acct-pool-b"]);
     } finally {
       await stopPoolRetryHarness(harness);
     }
@@ -3289,7 +3295,11 @@ describe("server local API auth", () => {
       const text = await (await harness.request({ stream: true })).text();
       expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b"]);
       expect(text).toContain('"id":"from-b"');
-      expect(loadConfig().activeCodexAccountId).toBe("pool-b");
+      expect(loadConfig().activeCodexAccountId).toBe("pool-a");
+      const followup = await harness.request({ stream: true });
+      expect(followup.status).toBe(200);
+      await followup.text();
+      expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b", "acct-pool-b"]);
     } finally {
       await stopPoolRetryHarness(harness);
     }

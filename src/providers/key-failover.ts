@@ -8,8 +8,8 @@
  *
  * Modelled after src/codex/routing.ts cooldown logic but scoped to plain API-key pools.
  */
-import { isKeyInCooldown, getKeyCooldownUntil, setKeyCooldown } from "./api-key-cooldowns";
-export { clearKeyCooldowns, getKeyCooldownUntil, sweepExpiredApiKeyCooldowns } from "./api-key-cooldowns";
+import { claimApiKeyProbeIfExpired, isKeyInCooldown, getKeyCooldownUntil, setKeyCooldown } from "./api-key-cooldowns";
+export { clearApiKeyProbeLease, clearKeyCooldowns, getKeyCooldownUntil, sweepExpiredApiKeyCooldowns } from "./api-key-cooldowns";
 import { commitProviderApiKeySelection, providerApiKeySelectionIsCurrent } from "./api-key-selection";
 import { RequestPacingQueueOverloadError } from "./request-pacing";
 import { isCanonicalMistralChat } from "./mistral-transport";
@@ -537,6 +537,7 @@ export function selectProactiveApiKey(
   if (outcome.status !== "committed" || outcome.value === null) return null;
 
   keyRotationCursor.set(providerName, outcome.value);
+  claimApiKeyProbeIfExpired(providerName, outcome.value, now);
   const committed = structuredClone(outcome.provider);
   config.providers[providerName] = committed;
   return structuredClone(committed);
@@ -584,6 +585,7 @@ function allocateDistributedKey(providerName: string, provider: OcxProviderConfi
   for (let offset = 1; offset <= admitted.length; offset++) {
     const entry = admitted[(start + offset) % admitted.length]!;
     if (isKeyInCooldown(providerName, entry.id, now)) continue;
+    claimApiKeyProbeIfExpired(providerName, entry.id, now);
     if (!acceptsKey) dispatchKeyCursor.set(providerName, entry.id);
     return { ...provider, apiKey: entry.key, _apiKeyAttempt: {
       entryId: entry.id, reference: entry.key, revision: provider.apiKeySelectionRevision, distributed: true,
@@ -844,6 +846,7 @@ function rotateKeyAfterFailure(
   const committed = structuredClone(outcome.provider);
   config.providers[providerName] = committed;
   if (outcome.value.candidateId) {
+    claimApiKeyProbeIfExpired(providerName, outcome.value.candidateId, now);
     console.warn(
       // Log ids only — labels are user-supplied free text and could carry secret material.
       `[key-failover] ${providerName}: ${failureLabel(failureStatus)} on key ${outcome.value.failedId ?? "?"}; rotating to key ${outcome.value.candidateId}`,

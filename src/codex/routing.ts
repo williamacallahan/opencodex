@@ -1148,7 +1148,7 @@ export function resolveCodexAccountForThreadDetailed(
       return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
     }
     if (!isIndependentCodexQuotaScope(quotaScope) && !modelScopedSelection) {
-      if (sharesActiveSelection(selected, selectionOptions)) setActiveCodexAccount(config, selected);
+      if (sharesActiveSelection(selected, selectionOptions)) promoteActiveCodexAccount(config, selected);
     }
     active = selected;
   }
@@ -1169,7 +1169,7 @@ export function resolveCodexAccountForThreadDetailed(
         && preserveSharedSelectionForModelDetour
         && activeHealthyForSharedSelection;
       if (!isIndependentCodexQuotaScope(quotaScope) && !modelOnlyMove) {
-        if (sharesActiveSelection(fallback, selectionOptions)) setActiveCodexAccount(config, fallback);
+        if (sharesActiveSelection(fallback, selectionOptions)) promoteActiveCodexAccount(config, fallback);
       }
       active = fallback;
     } else if (

@@ -200,16 +200,14 @@ export function setActiveCodexAccount(config: OcxConfig, accountId: string): voi
   saveConfigPreservingClaudeCode(config);
 }
 
-/** Quota strategy persists; RR/fill-first keep a process-local cursor only. */
+/** Automatic promotions never rewrite config.json; quota strategy updates the in-memory config cursor. */
 export function promoteActiveCodexAccount(config: OcxConfig, accountId: string): void {
+  releaseCodexAccountPinFor(config, accountId);
   if (normalizeCodexAccountPoolStrategy(config.accountPoolStrategy) === "quota") {
-    setActiveCodexAccount(config, accountId);
+    runtimeActiveCodexAccountId = undefined;
+    config.activeCodexAccountId = accountId;
     return;
   }
-  // Runtime-only, like the cursor itself: a caller that persists (pause, delete)
-  // saves this release with its own write; a transient failover does not, so the
-  // pin survives a restart that also clears the failure history behind it.
-  releaseCodexAccountPinFor(config, accountId);
   rememberActiveCodexAccount(config, accountId);
 }
 

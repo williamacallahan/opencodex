@@ -47,6 +47,28 @@ import {
  * existing install rotates exactly as before. Compared with `codexPlanKey` because the stored plan
  * is an unrestricted provider string whose casing this repository does not control.
  */
+const codexInFlightByAccountId = new Map<string, number>();
+
+export function beginCodexAccountInFlight(accountId: string): () => void {
+  codexInFlightByAccountId.set(accountId, (codexInFlightByAccountId.get(accountId) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (codexInFlightByAccountId.get(accountId) ?? 0) - 1;
+    if (next <= 0) codexInFlightByAccountId.delete(accountId);
+    else codexInFlightByAccountId.set(accountId, next);
+  };
+}
+
+export function getCodexAccountInFlight(accountId: string): number {
+  return codexInFlightByAccountId.get(accountId) ?? 0;
+}
+
+export function resetCodexInFlightForTests(): void {
+  codexInFlightByAccountId.clear();
+}
+
 function excludedCodexPoolPlanKeys(config: OcxConfig): ReadonlySet<string> | undefined {
   const configured = config.codexPool?.excludedPlans;
   if (!configured?.length) return undefined;
@@ -621,6 +643,7 @@ export function pickLowerUsageAccount(
 ): string {
   let best = active;
   let bestUsage = activeUsage;
+  let bestInFlight = getCodexAccountInFlight(active);
   for (const id of getEligiblePoolAccounts(
     config,
     active,
@@ -635,15 +658,17 @@ export function pickLowerUsageAccount(
       now,
       codexAccountUsesCreditsAfterLimit(config, id),
     );
-    if (usage < bestUsage) {
+    const inFlight = getCodexAccountInFlight(id);
+    if (usage < bestUsage || (usage === bestUsage && inFlight < bestInFlight)) {
       best = id;
       bestUsage = usage;
+      bestInFlight = inFlight;
     }
   }
   return best;
 }
 
-/** Coolest account in an already-selected candidate list; first index wins ties. */
+/** Coolest account in an already-selected candidate list; fewer in-flight turns break usage ties, then first index. */
 export function pickLowestUsageAmong(
   config: OcxConfig,
   ids: readonly string[],
@@ -652,6 +677,7 @@ export function pickLowestUsageAmong(
 ): string | null {
   let best: string | null = null;
   let bestUsage = Number.POSITIVE_INFINITY;
+  let bestInFlight = Number.POSITIVE_INFINITY;
   for (const id of ids) {
     const usage = computeCodexUsageScore(
       getAccountQuota(id),
@@ -659,9 +685,11 @@ export function pickLowestUsageAmong(
       now,
       codexAccountUsesCreditsAfterLimit(config, id),
     );
-    if (usage < bestUsage) {
+    const inFlight = getCodexAccountInFlight(id);
+    if (usage < bestUsage || (usage === bestUsage && inFlight < bestInFlight)) {
       best = id;
       bestUsage = usage;
+      bestInFlight = inFlight;
     }
   }
   return best;
@@ -845,7 +873,7 @@ export function applyQuotaAutoSwitch(
   if (best !== active) {
     if (commitSharedSelection && !isIndependentCodexQuotaScope(quotaScope)
       && sharesActiveSelection(best, selectionOptions)) {
-      setActiveCodexAccount(config, best);
+      promoteActiveCodexAccount(config, best);
     }
     return best;
   }

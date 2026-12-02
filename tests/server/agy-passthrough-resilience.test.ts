@@ -557,7 +557,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     }
   });
 
-  test("handleAgyPassthrough performs one bounded same-account resend on headers-only upstream 503", async () => {
+  test("handleAgyPassthrough rotates to an alternate shared-project seat on headers-only upstream 503", async () => {
     clearRequestLogsForTests();
     const received: Array<{ auth: string | null; body: string }> = [];
     const upstream = Bun.serve({
@@ -600,7 +600,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(res.status).toBe(200);
       expect(await res.text()).toBe('data: {"ok":true}\n\n');
       expect(received).toHaveLength(2);
-      expect(received[0]!.auth).toBe(received[1]!.auth);
+      expect(received[0]!.auth).not.toBe(received[1]!.auth);
       expect(received[0]!.body).toBe(payload);
       expect(received[1]!.body).toBe(payload);
 

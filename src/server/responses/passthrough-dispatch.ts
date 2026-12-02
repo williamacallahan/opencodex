@@ -132,6 +132,7 @@ import { mapCodexAuthContextErrorToResponse } from "./codex-auth-error";
 import { classifyTransportFailureKind, transportErrorCode } from "../../lib/upstream-reachability";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import { codexFailureWindowOutcomeMeta, recordCodexUpstreamOutcome } from "../../codex/routing";
+import { beginCodexAccountInFlight } from "../../codex/routing/selection";
 import { describeUpstreamConnectFailure } from "./upstream-error";
 import { isCodexRelaySend } from "../../adapters/openai-responses/transport";
 import { isPlainObject } from "../../lib/plain-data";
@@ -1001,12 +1002,19 @@ export async function preparePassthroughExchange(
     const reserveDeadline = reserveSeats ? Date.now() + (connectMs || resolveConnectTimeoutMs(undefined)) : undefined;
     const preOutputRefusalHold = poolPreOutputRefusalHold(firstPoolContext, route.provider, connectMs, options.comboAttempt, parsed, req.headers, options.poolCapacityIntent);
     const onContinuationDispatch = createNativeContinuationDispatch(sendBudgetState, logCtx);
+    const releaseCodexInFlight = usesCodexForwardPoolAuth(firstPoolContext, route.provider)
+      ? beginCodexAccountInFlight(firstPoolContext.accountId)
+      : undefined;
     try {
       sendBudgetState.adapterSendBudget?.startRequest?.(responsesSpendTarget(logCtx, route.providerName));
       const receiptMode = !sendBudgetState.adapterSendBudget?.spendEnforced && Boolean(options.comboInitialSend);
       // Transient-5xx pre-stream retry (devlog/_plan/260716_claudecode_hardening/010):
       // the ChatGPT backend emits transient 502/520s that an immediate retry absorbs.
-      // Body is a replayable string; nothing has streamed to the client yet.
+      // For Codex forward-pool requests, cap initial same-seat transient attempts to 2 (1 retry)
+      // so the alternate-seat failover path runs instead of hammering a degraded seat 3 times.
+      const initialTransientCap = usesCodexForwardPoolAuth(firstPoolContext, route.provider)
+        ? Math.min(2, transientSendAttempts())
+        : transientSendAttempts();
       upstreamResponse = await fetchWithTransientRetry(
         recovery => {
           // The pool-wide recovery window measures recovery traffic against observed demand,
@@ -1048,7 +1056,7 @@ export async function preparePassthroughExchange(
             .then(adoptObservedResponse).then(preOutputRefusals.observe);
         },
         { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
-          attempts: sendBudgetState.initialSendAllowance(transientSendAttempts()),
+          attempts: sendBudgetState.initialSendAllowance(initialTransientCap),
           // Reporter path: direct requests and enforced spend. Receipt-mode sends are settled
           // by `onPhysicalDispatch`; a reporter as well would count them twice.
           ...(receiptMode ? {} : { onSendsConsumed: initialAccounting.report }),
@@ -1060,6 +1068,7 @@ export async function preparePassthroughExchange(
         config, admissionState.authCtx, route.provider, route.modelId);
       return transportFailureResponse(err);
     } finally {
+      releaseCodexInFlight?.();
       request.releaseBodyObservation?.();
     }
 

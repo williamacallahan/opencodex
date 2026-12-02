@@ -94,6 +94,7 @@ import {
   applyAccountChangeConversationStateScrub,
   collectConversationStateCarriers,
   conversationCarriesUploadedFiles,
+  scrubUnportableConversationStateInPlace,
 } from "./account-change-state";
 import {
   recordAdapterReasoning,
@@ -814,10 +815,13 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
       retryAuthCtx = firstAuthCtx;
     }
   }
-  // A seat pin, turn-state handle, or uploaded file cannot move. Preserve the original refusal
-  // without reserving a send; the same-account entitlement replay above remains valid.
+  // A seat pin, uploaded file, or non-self-contained turn-state handle cannot move. A self-contained
+  // request carrying only x-codex-turn-state can still move because the scrub below removes it.
+  const carriers = collectConversationStateCarriers(parsed._rawBody);
+  const unportableTurnState = carriesAccountBoundTurnState(callerAuthHeaders, parsed._rawBody)
+    && (Boolean(carriers.previousResponseId) || Boolean(carriers.providerConversationId) || Boolean(parsed.previousResponseId));
   if (!retryAuthCtx && (firstAuthCtx.fixedAccount || args.sameAccountOnly === true
-    || carriesAccountBoundTurnState(callerAuthHeaders, parsed._rawBody) || conversationCarriesUploadedFiles(parsed._rawBody))) {
+    || unportableTurnState || conversationCarriesUploadedFiles(parsed._rawBody))) {
     recordUnmovedTransientOutcome();
     return { kind: "no-alternate" };
   }
@@ -1015,6 +1019,9 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
         priorAccountId: conversationStateAccountId(firstAuthCtx),
         logCtx,
       });
+    } else if (conversationStateAccountId(firstAuthCtx) !== conversationStateAccountId(retryAuthCtx)) {
+      retryHeaders.delete(TURN_STATE_HEADER);
+      scrubUnportableConversationStateInPlace(parsed._rawBody);
     }
   }
   let request;

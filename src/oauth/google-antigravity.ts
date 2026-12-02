@@ -278,7 +278,11 @@ export async function loginAntigravity(ctrl: OAuthController, opts?: { forceAcco
   return new AntigravityOAuthFlow(ctrl, opts).login();
 }
 
-export async function refreshAntigravityToken(refreshToken: string, signal?: AbortSignal): Promise<OAuthCredentials> {
+export async function refreshAntigravityToken(
+  refreshToken: string,
+  signal?: AbortSignal,
+  credentialOrProjectId?: OAuthCredentials | string,
+): Promise<OAuthCredentials> {
   if (!refreshToken) throw new Error("Antigravity credentials are expired and do not include a refresh token");
   const payload = await postToken({
     grant_type: "refresh_token",
@@ -287,6 +291,14 @@ export async function refreshAntigravityToken(refreshToken: string, signal?: Abo
     refresh_token: refreshToken,
   }, signal);
   const creds = credentialsFromPayload(payload, refreshToken);
+  const existingProjectId = typeof credentialOrProjectId === "string"
+    ? credentialOrProjectId
+    : credentialOrProjectId?.projectId;
+  // In nativeHarnessOnly mode agy owns Cloud Code directly (the hub keeps no project),
+  // and an account with a stored projectId needs no extra loadCodeAssist/onboardUser RPCs on refresh.
+  if (nativeHarnessOnly() || (typeof existingProjectId === "string" && existingProjectId.length > 0)) {
+    return creds;
+  }
   // Re-discover the project on refresh so a newly-onboarded account fills in projectId.
   const account = await discoverAntigravityAccount(creds.access, signal).catch(() => undefined);
   return account ? { ...creds, ...account } : creds;

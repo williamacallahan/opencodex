@@ -978,11 +978,17 @@ export async function executeResponsesRunTurn(
         },
       );
       const bridgeTurnAc = new AbortController();
+      const unlinkBridgeToRunTurn = linkAbortSignal(runTurnAbort, bridgeTurnAc.signal);
+      const releaseStreamLifecycle = () => {
+        unlinkBridgeToRunTurn();
+        cleanupRunTurnAbort();
+        releaseSearchProbeLease();
+      };
       // LOCAL PATCH (runturn-websearch): sidecar resolution may hold the
       // account's cooldown-recovery probe. Hand it back when the stream ends —
       // completion, failure, or client cancel; a search that ran already
       // settled it through recordOutcome, so this release is a safe no-op then.
-      const trackedSse = trackStreamLifetime(sseStream, bridgeTurnAc, releaseSearchProbeLease, options.turnAdmissionLease);
+      const trackedSse = trackStreamLifetime(sseStream, bridgeTurnAc, releaseStreamLifecycle, options.turnAdmissionLease);
       const response = new Response(trackedSse, {
         headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no" },
       });

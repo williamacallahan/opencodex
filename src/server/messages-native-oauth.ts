@@ -60,6 +60,8 @@ export interface NativeOAuthBinding {
   readonly config: OcxConfig;
   readonly manualSelectionGeneration: number;
   readonly affinityResetGeneration: number;
+  readonly affinityMove?: "reused" | "detour" | "new_bind" | "unbound";
+  readonly affinityReason?: "healthy" | "transient" | "no_conversation";
 }
 
 /** The selection moved or became ineligible while resolving. Maps to a 409 retry. */
@@ -175,7 +177,13 @@ export async function resolveNativeOAuthBindingForInstance(
     // An already-bound conversation can use its own seat without changing the default for new sessions.
     const retainsAffinity = proposed.reason === "affinity" && proposed.accountId === accountId;
     const retriesSameAccount = recoveryAccountId !== undefined && recoveryAccountId === options.previousAccountId;
-    const committed = retainsAffinity || retriesSameAccount ? selection : await commitOAuthAccountSelection(instance, candidate.accountId, {
+    // A recovery candidate other than the resolver's pick, or a pick that detours around a live binding,
+    // is served without moving the session off its binding or fsyncing auth.json.
+    const detours = proposed.detour === true || (recoveryAccountId !== undefined && accountId !== proposed.accountId)
+      || (proposed.reason === "affinity" && proposed.accountId !== accountId);
+    const skipStoreCommit = retainsAffinity || retriesSameAccount
+      || (detours && proposed.reason !== "round-robin" && proposed.reason !== "manual");
+    const committed = skipStoreCommit ? selection : await commitOAuthAccountSelection(instance, candidate.accountId, {
       expectedSelection: selection,
       expectedCredentialGeneration: candidate.generation,
       requireUsableAccount: true,
@@ -183,23 +191,31 @@ export async function resolveNativeOAuthBindingForInstance(
     });
     assertOwner();
     if (committed) {
+      if (skipStoreCommit) {
+        const liveSelection = captureOAuthAccountSelection(instance);
+        if (detours && (!liveSelection || liveSelection.accountId !== selection.accountId || liveSelection.revision !== selection.revision)) continue;
+      }
       if (!routeIsCurrent(instance, config, model, routeDecision)
         || manualSelectionGeneration !== routing.captureAnthropicManualSelectionGeneration()) continue;
-      // A recovery candidate other than the resolver's pick, or a pick that detours around a live binding,
-      // is served without moving the session off its binding.
-      // The last clause covers a pause that ended between the dispatch pick and this resolve: the binding is back.
-      const detours = proposed.detour === true || (recoveryAccountId !== undefined && accountId !== proposed.accountId)
-        || (proposed.reason === "affinity" && proposed.accountId !== accountId);
-      if (!retainsAffinity && !retriesSameAccount && !routing.commitAnthropicSelectionRouting(candidate.accountId, selection, committed, {
+      if (!skipStoreCommit && !routing.commitAnthropicSelectionRouting(candidate.accountId, selection, committed, {
         config, sessionKey, model, routeDecision,
         reason: accountId === proposed.accountId ? proposed.reason : undefined,
         intent: detours ? "serve" : "place",
         expectedCredentialGeneration: candidate.generation,
       })) continue;
       const row = getAccountCredentialWithStatus(instance, candidate.accountId);
-      if (row && row.credential.access === candidate.accessToken && credentialGeneration(row.credential) === candidate.generation) {
+      if (row && !row.paused && !row.needsReauth && row.credential.access === candidate.accessToken && credentialGeneration(row.credential) === candidate.generation) {
         const requiresAffinity = retainsAffinity || (retriesSameAccount && selection.accountId !== accountId);
-        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
+        const affinityMove: NativeOAuthBinding["affinityMove"] = !sessionKey
+          ? "unbound"
+          : retainsAffinity ? "reused"
+          : detours ? "detour"
+          : "new_bind";
+        const affinityReason: NativeOAuthBinding["affinityReason"] = !sessionKey
+          ? "no_conversation"
+          : detours ? "transient"
+          : "healthy";
+        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) return binding;
       }
       if (retriesSameAccount) throw new NativeOAuthSelectionChangedError();

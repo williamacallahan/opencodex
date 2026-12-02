@@ -75,7 +75,7 @@ import {
 } from "../../codex/auth-context";
 import {
   copyPreviousResponseReplayProvenance,
-  expandPreviousResponseInput,
+  expandPreviousResponseInputAsync,
   previousResponseRestoredPrefixLength,
   previousResponseReplayFailure,
   markBodyNonPersistable,
@@ -503,7 +503,7 @@ export async function prepareResponsesRequest(
   if (options.comboReplaySnapshot) {
     copyPreviousResponseReplayProvenance(options.comboReplaySnapshot.sourceBody, body);
   } else {
-    body = expandPreviousResponseInput(body, inboundClientThreadId, owner =>
+    body = await expandPreviousResponseInputAsync(body, inboundClientThreadId, owner =>
       !options.policyFallbackCandidate && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride
       && legacyResponseOwnerMatches(owner, config, originalSelector, req.headers), inboundClientPrincipalId);
     const replayFailure = previousResponseReplayFailure(body);

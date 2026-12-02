@@ -762,7 +762,7 @@ export async function runNativeChatAttempt(
     let upstreamMessage: string | undefined;
     try {
       const parsedError = JSON.parse(bodyText) as Rec;
-      recordUpstreamProviderErrorDetail(logCtx, response.status, parsedError);
+      recordUpstreamProviderErrorDetail(logCtx, response.status, parsedError, response);
       const nested = isRec(parsedError.error) ? parsedError.error : undefined;
       const details = nested ?? parsedError;
       if (typeof details.type === "string") upstreamType = details.type;
