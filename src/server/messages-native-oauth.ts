@@ -20,7 +20,7 @@
  */
 import type { OAuthAccessSnapshot } from "../oauth";
 import { anthropicRoutingFor } from "../oauth/anthropic-routing";
-import { resolveAnthropicModelRouteForInstance, routeCandidates, type AnthropicRouteDecision } from "../oauth/anthropic-model-routes";
+import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "../oauth/anthropic-model-routes";
 import { configuredAnthropicInstance, type AnthropicInstanceId } from "../providers/anthropic-instance";
 import { resolveAnthropicMessagesUrl } from "../adapters/anthropic";
 import { routedProviderConfig } from "../router";
@@ -165,7 +165,7 @@ export async function resolveNativeOAuthBindingForInstance(
     if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
     const proposed = routing.resolveAnthropicAccountForSession(sessionKey, config, Date.now(), routeDecision, model);
     if (!selection) continue;
-    if (!routeCandidates(routing.getEligibleAnthropicAccounts(Date.now(), model), routeDecision).includes(accountId)) {
+    if (!routing.isAnthropicAccountAdmitted(accountId, { model, decision: routeDecision })) {
       throw new NativeOAuthSelectionChangedError();
     }
     const candidate = await routing.getAnthropicPoolAccessSnapshot(accountId);
@@ -227,7 +227,7 @@ export function nativeOAuthBindingIsCurrent(binding: NativeOAuthBinding): boolea
   return selectionCurrent
     && !!row && !row.paused && !row.needsReauth && row.credential.expires > Date.now()
     && !routing.getAnthropicAccountHealthSnapshot(binding.snapshot.accountId)
-    && routeCandidates(routing.getEligibleAnthropicAccounts(Date.now(), binding.model), binding.routeDecision).includes(binding.snapshot.accountId)
+    && routing.isAnthropicAccountAdmitted(binding.snapshot.accountId, { model: binding.model, decision: binding.routeDecision })
     && row.credential.access === binding.snapshot.accessToken
     && credentialGeneration(row.credential) === binding.snapshot.generation
     && row.credential.accountId === binding.providerAccountUuid;

@@ -2,7 +2,7 @@ import type { OcxConfig } from "../types";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import { anthropicRoutingFor } from "../oauth/anthropic-routing";
-import { resolveAnthropicModelRouteForInstance, routeCandidates } from "../oauth/anthropic-model-routes";
+import { resolveAnthropicModelRouteForInstance } from "../oauth/anthropic-model-routes";
 import type { OAuthAccessSnapshot } from "../oauth";
 import { AnthropicHelperUnavailableError } from "./auth";
 import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIsCurrent } from "../oauth/anthropic-send-ownership";
@@ -64,7 +64,7 @@ export async function fetchAnthropicHelper(
   }
   const route = resolveAnthropicModelRouteForInstance(instance, config, model);
   const routing = anthropicRoutingFor(instance);
-  if (route.error || !routeCandidates(routing.getEligibleAnthropicAccounts(Date.now(), model), route.decision).includes(snapshot.accountId)) {
+  if (route.error || !routing.isAnthropicAccountAdmitted(snapshot.accountId, { model, decision: route.decision })) {
     throw new AnthropicHelperUnavailableError(instance);
   }
   const owner = captureAnthropicPhysicalSendOwnership(snapshot);

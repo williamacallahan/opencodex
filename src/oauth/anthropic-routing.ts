@@ -48,7 +48,7 @@ import { resolveAnthropicAccountPoolConfig } from "./anthropic-pool-config";
 import { anthropicPoolKey } from "./pool-kernel";
 import type { GenerationContext } from "../lib/state-store-sweeper";
 import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS } from "./anthropic-session-affinity-store";
-import { anthropicAdmission, anthropicBindingSurvives, anthropicPausedOrHeld, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes } from "./anthropic-admission";
+import { anthropicAdmission, anthropicBindingSurvives, anthropicPausedOrHeld, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery } from "./anthropic-admission";
 
 /**
  * The read side of a `Headers` object, so a caller can pass the live upstream response's
@@ -270,7 +270,6 @@ export function formatAnthropicProviderForLog(
 
 export { oauthSessionKeyFromParts as anthropicSessionKeyFromParts } from "./session-affinity-key";
 
-
 export type AnthropicCooldownRecoveryClaim = Readonly<{
   instance: AnthropicInstanceId;
   accountId: string;
@@ -362,7 +361,7 @@ type RoutingFacadeSymbol =
   | "getAnthropicPoolAccessToken"
   | "getAnthropicPoolAccessSnapshot"
   | "canRefreshAnthropicPoolAccount";
-export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
+export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number; isAnthropicAccountAdmitted(accountId: string, query: AnthropicAdmissionQuery): boolean; anthropicAdmissionFor(accountId: string, now: number, model?: string): AnthropicAdmission } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
 type RoutingHandlers = { onPause(): void; onPolicy: Parameters<typeof subscribeOAuthAccountRoutingPolicyChanges>[0]; onSelection: Parameters<typeof subscribeAccountSelections>[0]; reconcile(context: GenerationContext, config?: OcxConfig): number };
 const instances = new Map<AnthropicInstanceId, AnthropicRouting>();
 const handlers = new Map<AnthropicInstanceId, RoutingHandlers>();
@@ -407,7 +406,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   function anthropicAccountAutoSwitchThreshold(config: OcxConfig, accountId: string): number {
     return effectiveAnthropicAccountThresholdForInstance(instance, config, getAccountSet(PROVIDER)?.accounts.find(row => row.id === accountId));
   }
-
 
   /** Accept upstream deadlines within the runtime's date range, without a policy ceiling. */
 
@@ -641,7 +639,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
   }
 
-
   /** Background `local-cli` slots with expired access are not pool-eligible (identity adoption risk). */
   function isPoolCredentialUsable(
     accountId: string,
@@ -681,6 +678,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       .filter(account => anthropicAdmission(account.id, account, probes, now, model).kind === "ok")
       .map(account => account.id);
   }
+
+  // Own audience: a verdict-ok account inside the route, never filtered by placement steering, so a re-check cannot withdraw a session's own account.
+  const isAnthropicAccountAdmitted = (accountId: string, { model, decision, now = Date.now() }: AnthropicAdmissionQuery): boolean => routeCandidates(getEligibleAnthropicAccounts(now, model), decision).includes(accountId);
 
   /**
    * How long a quorum answer may be reused before the store is consulted again.
@@ -1409,7 +1409,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     options: AnthropicSelectionRoutingOptions,
   ): Promise<OAuthAccountSelection | null> {
     if (!admitted(options.config)) return null;
-    if (!expectedSelection || !routeCandidates(getEligibleAnthropicAccounts(Date.now(), options.model), options.routeDecision ?? null).includes(accountId)) return null;
+    if (!expectedSelection || !isAnthropicAccountAdmitted(accountId, { model: options.model, decision: options.routeDecision ?? null })) return null;
     const committed = await commitOAuthAccountSelection(PROVIDER, accountId, {
       expectedSelection,
       expectedCredentialGeneration: options.expectedCredentialGeneration,
@@ -1615,7 +1615,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   handlers.set(instance, { onPause, onPolicy, onSelection, reconcile });
   return Object.freeze({
     instance, affinityResetGeneration: () => affinityResetGeneration, captureAnthropicManualSelectionGeneration, anthropicAccountPoolConfig,
-    isAnthropicAccountPoolEnabled, anthropicAutoSwitchThreshold, anthropicAccountAutoSwitchThreshold,
+    isAnthropicAccountPoolEnabled, isAnthropicAccountAdmitted, anthropicAdmissionFor, anthropicAutoSwitchThreshold, anthropicAccountAutoSwitchThreshold,
     captureAnthropicCooldownRecovery, settleAnthropicCooldownRecovery, getAnthropicAccountHealthSnapshot,
     clearAnthropicAccountCooldown, clearAnthropicAccountCooldownForReset, clearAnthropicAccountCooldownForReading, sweepExpiredAnthropicRoutingHealth, clearAnthropicAccountPoolState,
     anthropicSessionAffinitySizeForTests, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,

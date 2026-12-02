@@ -4,11 +4,20 @@
  * the same verdict instead of re-deriving it clause by clause.
  */
 
+import type { AnthropicRouteDecision } from "./anthropic-model-routes";
+
 /** The latest hold on one account and its known window reset; see `anthropicAccountHold`. */
 export interface AnthropicAccountHold {
   until: number;
   quota: boolean;
   resetAt?: number;
+}
+
+/** What an own-audience re-check needs beyond the account: its model, route, and clock. */
+export interface AnthropicAdmissionQuery {
+  readonly model?: string;
+  readonly decision: AnthropicRouteDecision | null;
+  readonly now?: number;
 }
 
 export interface AnthropicAdmissionAccount {

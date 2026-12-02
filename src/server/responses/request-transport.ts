@@ -12,7 +12,6 @@ import { bindSharedCodexWireIdentity, buildResponsesTransport } from "../../adap
 import { anthropicBillingPhysicalFetch } from "../../providers/anthropic-billing-ownership";
 import { rebindPhysicalSend } from "../../lib/request-execution-budget";
 import { anthropicModelQuotaFor } from "../../oauth/anthropic-model-quota";
-import { anthropicRatePolicyFor } from "../../oauth/anthropic-rate-limit-policy";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { resolveAnthropicMessagesUrl } from "../../adapters/anthropic";
 import { bindAnthropicRefusalCredentialForSend } from "../../oauth/anthropic-account-refusal";
@@ -33,7 +32,7 @@ import { copyVertexRequestAuthority, hasVertexRequestAuthority, vertexRequestAut
 import { RequestPacingQueueOverloadError, releaseProviderRequestSlot, waitForProviderRequestSlot, type ProviderRequestSlot } from "../../providers/request-pacing";
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig, OcxUsage } from "../../types";
 import type { AnthropicAccountSelectionReason } from "../../oauth/anthropic-routing";
-import { resolveAnthropicModelRouteForInstance, routeCandidates, type AnthropicRouteDecision } from "../../oauth/anthropic-model-routes";
+import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "../../oauth/anthropic-model-routes";
 import {
   anthropicRoutingFor,
   AnthropicAccountCooldownError,
@@ -180,7 +179,6 @@ export async function prepareResponsesTransport(
   }
   const anthropicRouting = anthropicInstance ? anthropicRoutingFor(anthropicInstance) : undefined;
   const anthropicQuota = anthropicInstance ? anthropicModelQuotaFor(anthropicInstance) : undefined;
-  const anthropicRatePolicy = anthropicInstance ? anthropicRatePolicyFor(anthropicInstance) : undefined;
   const authorizedAnthropicTarget = anthropicInstance === "anthropic2"
     ? resolveAnthropicMessagesUrl(route.provider) : undefined;
   const anthropicAdmissionIsCurrent = (): boolean => {
@@ -291,7 +289,7 @@ export async function prepareResponsesTransport(
       requireAnthropicAdmission();
       if (candidate.provider !== route.providerName) return null;
       if (anthropicInstance) anthropicRouteDecision = currentAnthropicRouteDecision();
-      if (anthropicRouteDecision && !routeCandidates(anthropicRouting!.getEligibleAnthropicAccounts(Date.now(), route.modelId), anthropicRouteDecision).includes(candidate.accountId)) return null;
+      if (anthropicRouteDecision && !anthropicRouting!.isAnthropicAccountAdmitted(candidate.accountId, { model: route.modelId, decision: anthropicRouteDecision })) return null;
       // #7500: no admission, initial or a recovery/failover rebind, may land on an Antigravity
       // account whose own roster omits the model. Callers abandon the send on null.
       if (antigravityModelRefusal(config, route.providerName, candidate.accountId, route.modelId)) return null;
@@ -641,7 +639,7 @@ export async function prepareResponsesTransport(
     if (binding.snapshot.provider !== route.providerName) return false;
     if (anthropicInstance) {
       anthropicRouteDecision = currentAnthropicRouteDecision();
-      if (anthropicRouteDecision && !routeCandidates(anthropicRouting!.getEligibleAnthropicAccounts(Date.now(), route.modelId), anthropicRouteDecision).includes(binding.snapshot.accountId)) return false;
+      if (anthropicRouteDecision && !anthropicRouting!.isAnthropicAccountAdmitted(binding.snapshot.accountId, { model: route.modelId, decision: anthropicRouteDecision })) return false;
       // A send on a bound account that is not the active one is authorized only by that binding,
       // so a reset or a move of the session since admission withdraws it.
       if (binding.selection.accountId !== binding.snapshot.accountId) {
@@ -654,7 +652,7 @@ export async function prepareResponsesTransport(
     const row = getAccountCredentialWithStatus(route.providerName, binding.snapshot.accountId);
     return selected?.accountId === binding.selection.accountId && selected?.revision === binding.selection.revision
       && !!row && !row.paused && !row.needsReauth && row.credential.expires > Date.now()
-      && (anthropicInstance === undefined || !anthropicRouting!.getAnthropicAccountHealthSnapshot(binding.snapshot.accountId) && !anthropicRatePolicy!.anthropicRatePauseUntil(binding.snapshot.accountId) && !anthropicQuota!.anthropicFamilyRejected(binding.snapshot.accountId, route.modelId))
+      && (anthropicInstance === undefined || anthropicRouting!.anthropicAdmissionFor(binding.snapshot.accountId, Date.now(), route.modelId).kind !== "held")
       && (!genericAffinityMode
         || genericSessionAccountEligible(config, route.providerName, binding.snapshot.accountId, route.modelId, Date.now(), true))
       && credentialGeneration(row.credential) === binding.snapshot.generation;
