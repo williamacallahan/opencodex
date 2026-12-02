@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAppOwnedMemoryForTests } from "../../src/lib/app-owned-memory";
 import { getFilteredUsageAggregate, resetUsageAggregateCacheForTests } from "../../src/server/management/usage-aggregate-cache";
+import { copySurvivingRowsBatch } from "../../src/usage/filter-index-schema";
 import {
   publishedUsageFilterIndexGeneration,
   readUsageFilterCandidates,
@@ -222,7 +223,8 @@ describe("usage filter index schema version", () => {
         .map(row => row.name);
       expect(indexes).toEqual([
         "idx_usage_attr_model_offset", "idx_usage_attr_provider", "idx_usage_attr_provider_offset",
-        "idx_usage_rows_admission", "idx_usage_rows_client", "idx_usage_rows_key", "idx_usage_rows_timestamp", "idx_usage_rows_unattributable", "idx_usage_rows_window",
+        "idx_usage_rows_admission", "idx_usage_rows_client", "idx_usage_rows_client_address",
+        "idx_usage_rows_key", "idx_usage_rows_timestamp", "idx_usage_rows_unattributable", "idx_usage_rows_window",
       ]);
       expect((db.query("SELECT value FROM usage_filter_index_meta WHERE key = 'schema_version'").get() as { value: string }).value).toBe(String(USAGE_FILTER_INDEX_SCHEMA_VERSION));
     } finally {
@@ -447,13 +449,14 @@ describe("usage filter index schema version", () => {
   });
 
   test("every filter selects the same ordered offsets as an independent scan of the fixture rows", async () => {
-    interface FixtureRow { provider: string; model?: string; apiKeyId?: string; client: string; admissionKind: string }
+    interface FixtureRow { provider: string; model?: string; apiKeyId?: string; client: string; admissionKind: string; clientAddress?: string }
     const providers = ["anthropic", "openai"];
     const fixture: FixtureRow[] = Array.from({ length: 48 }, (_, index) => ({
       provider: providers[index % 2]!,
       // Every sixth row has no model: unattributable, which a provider or model filter still selects.
       ...(index % 6 === 5 ? {} : { model: index % 3 === 0 ? "m1" : "m2" }),
       ...(index % 4 === 3 ? {} : { apiKeyId: index % 4 === 0 ? "key-a" : "key-b" }),
+      ...(index % 3 === 2 ? {} : { clientAddress: index % 2 === 0 ? "192.0.2.10" : "2001:db8::1" }),
       client: index % 5 === 0 ? "claude_code" : "grok",
       admissionKind: index % 7 === 0 ? "environment" : "configured",
     }));
@@ -473,6 +476,9 @@ describe("usage filter index schema version", () => {
     await expectFor({ provider: null, model: "m1", apiKeyId: null }, row => unattributable(row) || row.model === "m1");
     await expectFor({ provider: "openai", model: "m2", apiKeyId: null }, row => unattributable(row) || (row.provider === "openai" && row.model === "m2"));
     await expectFor({ provider: null, model: null, apiKeyId: "key-b" }, row => row.apiKeyId === "key-b");
+    await expectFor({ provider: null, model: null, apiKeyId: null, clientAddress: "192.0.2.10" }, row => row.clientAddress === "192.0.2.10");
+    await expectFor({ provider: "anthropic", model: null, apiKeyId: "key-a", clientAddress: "192.0.2.10" }, row => row.apiKeyId === "key-a" && row.clientAddress === "192.0.2.10" && (unattributable(row) || row.provider === "anthropic"));
+    await expectFor({ provider: null, model: null, apiKeyId: null, clientAddress: "2001:db8::1", sourceFilter: { client: "grok", device: { kind: "all" } } }, row => row.clientAddress === "2001:db8::1" && row.client === "grok");
     await expectFor({ provider: null, model: null, apiKeyId: null, sourceFilter: { client: "claude_code", device: { kind: "all" } } }, row => row.client === "claude_code");
     await expectFor({
       provider: null, model: null, apiKeyId: null, sourceFilter: { ...all, device: { kind: "unconfigured" } }, configuredApiKeyIds: ["key-a"],
@@ -482,5 +488,31 @@ describe("usage filter index schema version", () => {
       provider: "anthropic", model: "m2", apiKeyId: "key-b", sourceFilter: { client: "grok", device: { kind: "all" } },
     }, row => row.apiKeyId === "key-b" && row.client === "grok" && (unattributable(row) || (row.provider === "anthropic" && row.model === "m2")));
     await expectFor({ provider: null, model: null, apiKeyId: null }, () => true);
+  });
+
+  test("copySurvivingRowsBatch preserves client_address across generation compaction", async () => {
+    const first = `${JSON.stringify({ requestId: "archived", timestamp: Date.now() - 60_000, provider: "anthropic", model: "m", status: 200, durationMs: 1, usageStatus: "reported", usage: { inputTokens: 1, outputTokens: 1 }, clientAddress: "198.51.100.1" })}\n`;
+    const second = `${JSON.stringify({ requestId: "kept", timestamp: Date.now() - 60_000, provider: "anthropic", model: "m", status: 200, durationMs: 1, usageStatus: "reported", usage: { inputTokens: 1, outputTokens: 1 }, clientAddress: "203.0.113.5" })}\n`;
+    writeFileSync(join(testDir, "usage.jsonl"), first + second);
+    expect(await requestsFor("key-a")).toBe(0);
+    await settleUsageFilterIndexReclaimForTests();
+    const db = new Database(currentPath());
+    try {
+      const source = (db.query("SELECT generation_id FROM usage_filter_index_generations ORDER BY generation_id DESC LIMIT 1").get() as { generation_id: number }).generation_id;
+      const target = (db.query("INSERT INTO usage_filter_index_generations (generation, created_at) VALUES ('compacted', 1) RETURNING generation_id").get() as { generation_id: number }).generation_id;
+      const result = copySurvivingRowsBatch(db, {
+        source,
+        target,
+        archivedBytes: Buffer.byteLength(first),
+        below: Buffer.byteLength(first + second),
+        after: Buffer.byteLength(first) - 1,
+        limit: 10,
+      });
+      expect(result.rows).toBe(1);
+      const copied = db.query("SELECT byte_offset, client_address FROM usage_rows WHERE generation_id = ?").all(target) as Array<{ byte_offset: number; client_address: string | null }>;
+      expect(copied).toEqual([{ byte_offset: 0, client_address: "203.0.113.5" }]);
+    } finally {
+      db.close();
+    }
   });
 });

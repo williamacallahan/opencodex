@@ -182,6 +182,7 @@ export interface UsageFilterIndexQuery {
   provider: string | null;
   model: string | null;
   apiKeyId: string | null;
+  clientAddress?: string | null;
   sourceFilter?: UsageSourceFilter;
   configuredApiKeyIds?: readonly string[];
   window?: UsageTimeWindow;
@@ -512,7 +513,7 @@ async function ingest(
   onBatch?: () => void,
 ): Promise<IngestResult> {
   const insertRow = db.prepare(
-    "INSERT OR REPLACE INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT OR REPLACE INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, client_address, unattributable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   const insertAttribution = db.prepare(
     "INSERT OR REPLACE INTO usage_attributions (generation_id, byte_offset, provider, model) VALUES (?, ?, ?, ?)",
@@ -539,6 +540,7 @@ async function ingest(
         entry.client ?? null,
         entry.surface ?? null,
         entry.admissionKind ?? null,
+        entry.clientAddress ?? null,
         attributable.length === 0 ? 1 : 0,
       );
       for (const attribution of attributable) {

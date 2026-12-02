@@ -557,6 +557,7 @@ function filterQuery(
     provider: filter.provider,
     model: filter.model,
     apiKeyId: filter.apiKeyId,
+    ...(filter.attribution?.clientAddress ? { clientAddress: filter.attribution.clientAddress } : {}),
     ...(filter.sourceFilter ? { sourceFilter: filter.sourceFilter } : {}),
     ...(filter.configuredApiKeyIds ? { configuredApiKeyIds: filter.configuredApiKeyIds } : {}),
     ...(window ? { window } : {}),

@@ -104,6 +104,9 @@ export interface UsageProvider extends TokenBreakdownSource {
   shareRatio: number;
 }
 
+/** Matches `OVERFLOW_KEY` in `src/usage/attribution-breakdown.ts` without pulling Node imports into Vite. */
+export const CLIENT_ADDRESS_OVERFLOW_KEY = "(other)";
+
 export interface UsageApp extends TokenBreakdownSource {
   client: UsageAppClient;
   requests: number;
@@ -113,6 +116,36 @@ export interface UsageApp extends TokenBreakdownSource {
   pricedRequests: number;
   unpricedRequests: number;
   shareRatio: number;
+}
+
+export interface UsageClientAddress extends Partial<TokenBreakdownSource> {
+  key: string;
+  requests: number;
+  totalTokens: number;
+  measuredRequests?: number;
+  estimatedCostUsd?: number;
+  pricedRequests?: number;
+  unpricedRequests?: number;
+  shareRatio?: number;
+}
+
+export interface UsageAttributionBucket {
+  key: string;
+  requests: number;
+  totalTokens: number;
+}
+
+export interface UsageAttribution {
+  byHarness?: UsageAttributionBucket[];
+  byWorkloadSource?: UsageAttributionBucket[];
+  byWorkload?: UsageAttributionBucket[];
+  byClientAddress?: UsageClientAddress[];
+  byClientHost?: UsageAttributionBucket[];
+  unattributedClientAddressRequests?: number;
+}
+
+export interface UsageFilterEcho {
+  clientAddress?: string;
 }
 
 export interface UsageResponse extends UsageReadMetadata {
@@ -130,6 +163,9 @@ export interface UsageResponse extends UsageReadMetadata {
   providers: UsageProvider[];
   /** Older proxies do not provide a breakdown by app. */
   apps?: UsageApp[];
+  /** Older proxies do not provide request attribution or client IP breakdowns. */
+  attribution?: UsageAttribution;
+  filter?: UsageFilterEcho;
   historyTruncated: boolean;
   truncatedPrefixBytes: number;
   entriesTruncated: boolean;

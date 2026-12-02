@@ -16,9 +16,11 @@ import {
 } from "../components/v2-usage/usage-model";
 import { UsageSummaryCards } from "../components/v2-usage/usage-metrics";
 import { UsageHeatmapPanel } from "../components/v2-usage/usage-activity";
-import { UsageAppsTable, UsageCoveragePanel, UsageModelsTable, UsageProvidersTable } from "../components/v2-usage/usage-breakdown";
 import {
-  UsageAppliedWindow, UsageFilters, UsageRangePanel, UsageRangeToggle, UsageScopeControl, UsageToolbarRow,
+  UsageAppsTable, UsageClientAddressesTable, UsageCoveragePanel, UsageModelsTable, UsageProvidersTable,
+} from "../components/v2-usage/usage-breakdown";
+import {
+  UsageAppliedClientIp, UsageAppliedWindow, UsageFilters, UsageRangePanel, UsageRangeToggle, UsageScopeControl, UsageToolbarRow,
 } from "../components/v2-usage/usage-toolbar";
 import UsageCompanionView from "./usage-companion-view";
 import { readUsageTab, selectUsageTab, usageTabKeyDown } from "./usage-tab-keydown";
@@ -58,6 +60,10 @@ function UsageWorkspaceBody({
   onModelQuery,
   sortedProviders,
   allApps,
+  clientAddress,
+  onClientAddress,
+  clientIpQuery,
+  onClientIpQuery,
   filtered,
   locale,
   t,
@@ -72,6 +78,10 @@ function UsageWorkspaceBody({
   onModelQuery: (query: string) => void;
   sortedProviders: UsageProvider[];
   allApps: boolean;
+  clientAddress: string | null;
+  onClientAddress: (ip: string | null) => void;
+  clientIpQuery: string;
+  onClientIpQuery: (query: string) => void;
   filtered: boolean;
   locale: Locale;
   t: TFn;
@@ -98,6 +108,21 @@ function UsageWorkspaceBody({
     },
     { id: "providers", body: <UsageProvidersTable providers={sortedProviders} locale={locale} t={t} /> },
     ...(allApps ? [{ id: "apps", body: <UsageAppsTable apps={data.apps} locale={locale} t={t} /> }] : []),
+    {
+      id: "client-ips",
+      body: (
+        <UsageClientAddressesTable
+          clientAddresses={data.attribution?.byClientAddress}
+          unattributedRequests={data.attribution?.unattributedClientAddressRequests}
+          query={clientIpQuery}
+          onQuery={onClientIpQuery}
+          selectedIp={clientAddress}
+          onSelectIp={onClientAddress}
+          locale={locale}
+          t={t}
+        />
+      ),
+    },
     { id: "coverage", body: <UsageCoveragePanel summary={data.summary} locale={locale} t={t} /> },
   ];
   return (
@@ -128,6 +153,8 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
   const [device, setDevice] = useState<SourceDevice>({ kind: "all" });
   const [scope, setScope] = useState<UsageScope>("machine");
   const [modelQuery, setModelQuery] = useState("");
+  const [clientAddress, setClientAddress] = useState<string | null>(null);
+  const [clientIpQuery, setClientIpQuery] = useState("");
   const [draftWindow, setDraftWindow] = useState({ since: "", until: "" });
   const [customWindow, setCustomWindow] = useState<UsageTimeWindow | null>(null);
   const [rangeError, setRangeError] = useState<UsageRangeError | null>(null);
@@ -158,7 +185,7 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
   const effectiveDevice: SourceDevice | null = restricted ? (apiKeyId?.trim() && apiKeyId === apiKeyId.trim() ? { kind: "key", id: apiKeyId } : null) : device;
   const filter: SourceFilter | null = effectiveDevice ? { client, device: effectiveDevice } : null;
   const session = useUsageSession();
-  const resource = useUsageReport(apiBase, range, filter, session, since, until);
+  const resource = useUsageReport(apiBase, range, filter, session, since, until, clientAddress);
   const { state } = resource;
   const data = resource.data ?? null;
 
@@ -231,8 +258,9 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
             }}
             t={t}
           />
-          {connected && topology === "hub" && <div className="ml-auto"><UsageScopeControl scope={scope} onScope={next => { setScope(next); setDevice({ kind: "all" }); }} t={t} /></div>}
+          {connected && topology === "hub" && <div className="ml-auto"><UsageScopeControl scope={scope} onScope={next => { setScope(next); setDevice({ kind: "all" }); setClientAddress(null); }} t={t} /></div>}
           {customWindow && <UsageAppliedWindow window={customWindow} locale={locale} t={t} />}
+          {clientAddress && <UsageAppliedClientIp clientAddress={clientAddress} onClear={() => setClientAddress(null)} t={t} />}
         </UsageToolbarRow>
         {rangeOpen && (
           <UsageRangePanel
@@ -307,7 +335,11 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
             onModelQuery={setModelQuery}
             sortedProviders={sortedProviders}
             allApps={client === "all"}
-            filtered={client !== "all" || effectiveDevice?.kind !== "all" || range !== "all" || customWindow !== null}
+            clientAddress={clientAddress}
+            onClientAddress={setClientAddress}
+            clientIpQuery={clientIpQuery}
+            onClientIpQuery={setClientIpQuery}
+            filtered={client !== "all" || effectiveDevice?.kind !== "all" || range !== "all" || customWindow !== null || clientAddress !== null}
             locale={locale}
             t={t}
           />

@@ -86,6 +86,7 @@ test("Usage workspace sections mount report panels in order", async () => {
     "<UsageModelsTable",
     "<UsageProvidersTable",
     "<UsageAppsTable",
+    "<UsageClientAddressesTable",
     "<UsageCoveragePanel",
   ];
   let cursor = -1;

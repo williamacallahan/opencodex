@@ -69,13 +69,13 @@ in unfiltered reports; unchanged attempt sets retain the recorded row status.
 dimensions, and `src/server/management/logs-usage-routes.ts` validates the complete query before
 special projections. The device inventory requires a dashboard session and refuses child scope.
 `src/usage/filter-index.ts` reads candidates for those dimensions and for provider, model,
-API-key and window bounds. `src/usage/filter-index-candidate-plan.ts` builds the shared SQL for
-candidate reads and plan diagnostics. The client, surface and admission columns mirror `source-filter.ts`
-exactly, so the index can over-select but never reject a row the accumulator would keep. The
+API-key, client IP (`clientAddress`), and window bounds. `src/usage/filter-index-candidate-plan.ts` builds the shared SQL for
+candidate reads and plan diagnostics. The client, surface, admission, and `client_address` columns mirror `source-filter.ts` and `request-attribution.ts`
+exactly (`scanUsageLedgerCooperatively` normalizes `clientAddress` before indexing), so the index can over-select but never reject a row the accumulator would keep. The
 accumulator re-applies the authoritative filter to every candidate, and whole-ledger invalid and
 oversized diagnostics come from the index rather than from the selected rows.
 
-The candidate index is a disposable SQLite projection (`usage-filter-index-v8.sqlite`, the schema version being part of the name) that records each
+The candidate index is a disposable SQLite projection (`usage-filter-index-v9.sqlite`, the schema version being part of the name) that records each
 complete row's byte offset, the fields above, and one attribution per provider/model the row can
 match. `src/usage/ledger-scanner.ts` supplies both halves: `scanUsageLedgerCooperatively` reports the
 row offset during ingest, and `readUsageLedgerRowsAtOffsets` re-reads only the selected rows under the
@@ -279,7 +279,8 @@ waits for it and then refreshes itself.
 `tests/usage/usage-ledger-publication-caches.test.ts` compares the carried answers with a fresh rebuild of the
 successor.
 
-The schema lives in `src/usage/filter-index-schema.ts` (version 8), and the version is part of the
+The schema lives in `src/usage/filter-index-schema.ts` (version 9, adding `client_address` and
+`idx_usage_rows_client_address`), and the version is part of the
 index's filename, so a new version is a new file built by the ordinary fresh-create path. A file at
 this build's name whose stamp is not exactly this version (older, newer, absent while tables exist,
 or unreadable) is refused: it is never repaired, never has its schema or rows written, and is never
@@ -388,11 +389,11 @@ identity. Invalid ledger rows mark unconfigured reports incomplete without claim
 oversized. `tests/usage/usage-aggregate-cache.test.ts` covers append and snapshot identity.
 
 `src/server/index/link-management.ts` binds new source-filtered relay reads to the admitted link
-key. Source-filtered snapshot bounds cover only matching rows. `src/client/link-management-relay.ts`
-requires JSON, a byte-limited body with a deadline, and the Home's matching source echo; it refuses
-filtered HEAD reads, whose empty body cannot confirm the scope. Requests without these dimensions retain the previous relay behavior and are not
+key, and `src/server/management/logs-usage-routes.ts` rejects repeated `clientAddress` params with HTTP 400. Source-filtered snapshot bounds cover only matching rows. `src/client/link-management-relay.ts`
+requires JSON, a byte-limited body with a deadline, and the Home's matching source and `filter.clientAddress` echo (returning 400 on repeated `clientAddress` before relay and 502 on mismatch); it refuses
+source-filtered or `clientAddress`-filtered HEAD reads with 405 because an empty body cannot confirm the scope. Summary responses enrich `attribution.byClientAddress` with per-IP tokens, measured/pricing/cost metrics, `shareRatio`, `(other)` overflow beyond top 49 IPs, and `unattributedClientAddressRequests`, and the GUI `#usage-section-client-ips` panel supports one-click client IP filtering while failing closed unless `filter.clientAddress` is confirmed. Requests without these dimensions retain the previous relay behavior and are not
 newly scoped by that rule. `src/server/hub-usage.ts` binds a client-filtered data-plane read to its authenticated
-key and emits a safe scope echo; `src/remote/hub-usage.ts` projects it without key IDs, and
+key and echoes a safe scope echo without client-IP attribution; `src/remote/hub-usage.ts` projects it without key IDs, and
 `src/client/hub-client.ts` rejects a missing or mismatched echo.
 
 ## Anthropic pool account tag

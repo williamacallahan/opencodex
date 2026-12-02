@@ -469,7 +469,7 @@ session is read from its request body: `request.labels.trajectory_id`, else `req
 caller sent no `X-User-ID`, so the workload came from the harness session or the hub's
 `<product>:via-opencodex` label). Each usage summary's `attribution` object counts requests by
 `byHarness` (the recorded client), `byWorkloadSource` (`declared`, `harness`, or `hub`),
-`byWorkload`, `byClientHost`, and `byClientAddress`. These values are reported by the caller and
+`byWorkload`, `byClientHost`, and `byClientAddress`, plus `unattributedClientAddressRequests` when rows in the window lack a recorded `clientAddress`. `byClientAddress` rows include `measuredRequests`, `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, `cacheCreationReported`, `totalTokens`, optional `estimatedCostUsd` (present when `pricedRequests > 0`), `pricedRequests`, `unpricedRequests`, and `shareRatio`, folding client IPs beyond the top 49 into `"(other)"`. Passing `?clientAddress=<ip>` filters the report to that client address and echoes `filter.clientAddress`; repeated `clientAddress` query parameters return `400`. These attribution values are reported by the caller (or derived from trusted proxy forwarding headers) and
 never affect routing.
 
 For app and device attribution, `GET /api/usage` accepts both `client` and `device` together.
@@ -505,8 +505,8 @@ automatically, so their unrecognized requests remain `unknown`. The `/v1/usage` 
 and echoes its authenticated-key scope without exposing the key ID. A Remote Link management relay
 accepts new source filters only for its authenticated link key; source-filtered snapshot bounds
 describe matching rows, not the whole ledger. The Child requires the Home to echo the requested
-scope and refuses an unconfirmed response. Source-filtered HEAD requests through the Child return
-405 because a bodyless response cannot confirm the scope. Existing requests without the new source
+scope (including `filter.clientAddress` when `clientAddress` is requested) and refuses an unconfirmed response (`502`). Source-filtered or `clientAddress`-filtered `HEAD` requests through the Child return
+405 because a bodyless response cannot confirm the scope, and repeated `clientAddress` query parameters return `400`. Existing requests without the new source
 dimensions retain their earlier behavior.
 
 `GET /api/usage` reads `~/.opencodex/usage.jsonl` from the beginning through the current ledger
@@ -539,8 +539,8 @@ or overwrite unfiltered preset summaries. The daily chart remains capped at 366 
 totals cover the full requested interval. Snapshot-window fields describe the scanned ledger before
 the time filter, so they can extend beyond the requested bounds.
 
-Provider, model, `apiKeyId`, source and custom-window queries are answered from a derived candidate
-index (`~/.opencodex/usage-filter-index-v8.sqlite`) instead of a whole-ledger scan. The index records each
+Provider, model, `apiKeyId`, `clientAddress`, source and custom-window queries are answered from a derived candidate
+index (`~/.opencodex/usage-filter-index-v9.sqlite`) instead of a whole-ledger scan. The index records each
 complete row's byte offset with the fields those filters select on, so a new filter combination reads
 and normalizes only its matching rows. The first filtered query after the index is missing or invalid
 performs one full ingest; later queries ingest only newly appended bytes. The totals are unchanged by

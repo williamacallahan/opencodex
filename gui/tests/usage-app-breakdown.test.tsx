@@ -76,7 +76,7 @@ test("defaults to last 30 days, all apps and all devices without persisting sele
 test("places Apps after Models and Providers, labels unclassified, and renders pricing coverage", async () => {
   await render();
   expect([...host.querySelectorAll('[id^="usage-section-"]')].map(node => node.id)).toEqual([
-    "usage-section-overview", "usage-section-models", "usage-section-providers", "usage-section-apps", "usage-section-coverage",
+    "usage-section-overview", "usage-section-models", "usage-section-providers", "usage-section-apps", "usage-section-client-ips", "usage-section-coverage",
   ]);
   expect(section()?.querySelector("h3")?.textContent).toBe("Apps");
   const rows = section()?.querySelectorAll("tbody tr");

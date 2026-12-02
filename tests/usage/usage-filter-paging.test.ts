@@ -181,6 +181,28 @@ describe("filtered usage index paging contract", () => {
         apiKeyId: "key-a",
         window: { since: NOW - 60_000, until: NOW },
       }],
+      ["clientAddress only", {
+        provider: null,
+        model: null,
+        clientAddress: "192.0.2.10",
+      }],
+      ["provider and clientAddress", {
+        provider: "openai",
+        model: null,
+        clientAddress: "192.0.2.10",
+      }],
+      ["client and clientAddress", {
+        provider: null,
+        model: null,
+        client: "codex_cli",
+        clientAddress: "192.0.2.10",
+      }],
+      ["clientAddress and window", {
+        provider: null,
+        model: null,
+        clientAddress: "192.0.2.10",
+        window: { since: NOW - 60_000, until: NOW },
+      }],
     ];
     for (const [label, query] of cases) {
       const details = usageFilterCandidatePlan(query, { paged: true });
