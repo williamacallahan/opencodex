@@ -298,8 +298,13 @@ function pinUsageRuntime(deps: UsageCompareDeps, owner: UsageOwner): (suffix: st
     if (!read.response.ok) {
       throw new RuntimeApiError(`Usage request failed (HTTP ${read.response.status}). No comparison was produced.`, read.response.status, null);
     }
-    const result = await jsonWithinDeadline(read.response, budget) as ScopedUsage;
+    const result = await jsonWithinDeadline(read.response, budget) as ScopedUsage & { snapshotAt?: unknown };
     assertRuntime();
+    // A dated answer describes an earlier ledger revision, so it is pending here, as the hub's client read treats it.
+    if (result.snapshotAt !== undefined) {
+      const retryAfter = Number(read.response.headers.get("retry-after"));
+      throw new UsagePendingError(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 5);
+    }
     return result;
   };
 }

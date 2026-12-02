@@ -201,6 +201,26 @@ describe("ocx usage compare", () => {
     expect(JSON.parse(lines.join("\n")).current.summary.requests).toBe(20);
   });
 
+  test("a dated 200 answer is pending: the window is read again until an exact one arrives", async () => {
+    let n = 0;
+    const fetchImpl: typeof fetch = async input => {
+      const url = new URL(String(input));
+      n += 1;
+      if (n === 1) return Response.json({ ...report(url, 99), snapshotAt: new Date(NOW).toISOString() }, { headers: { "retry-after": "1" } });
+      return Response.json(report(url, n === 2 ? 20 : 10));
+    };
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+    try {
+      expect(await handleObserveCommand(["usage", "compare", "--range", "today", "--json"], localDeps(fetchImpl))).toBe(0);
+    } finally {
+      console.log = originalLog;
+    }
+    expect(n).toBe(3);
+    expect(JSON.parse(lines.join("\n")).current.summary.requests).toBe(20);
+  });
+
   test("JSON carries delta, percent change, and 1d as today", async () => {
     const expected = compareUsageWindows("today", NOW);
     const result = await run(["usage", "compare", "--range", "1d", "--json"]);

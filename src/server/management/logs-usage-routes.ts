@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { UsageColdReadPendingError } from "../../usage/cold-rebuild-slot";
-import { observedUsageRevision, observeUsageRevision, usageIdentityEpoch } from "../../usage/revision-observation";
-import { cutPredecessorKey, revisionBirthNs } from "../../usage/adjacent-cut-read";
+import { observedUsageRevision, observeUsageRevision } from "../../usage/revision-observation";
+import { carriedAcrossAdjacentCut, revisionBirthNs } from "../../usage/adjacent-cut-read";
 import { currentLedgerPublication, ledgerCutoverInFlight } from "../../usage/ledger-publication";
 import { USAGE_ARCHIVE_RETENTION_DAYS } from "../../usage/retention-contract";
 import { readFileSync } from "node:fs";
@@ -368,13 +368,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       // retry; budget eviction alone never does.
       // One exception: the publication proves this file is one direct cut of the file the summary was
       // computed from. That summary stays, to be served only as a dated answer until the rebuild publishes.
-      const cut = publication?.adjacentCut;
-      // The summary must also fit inside the file that was cut and predate no destructive change seen on it.
-      const carried = rewritten && cut !== undefined && cached.publication !== publication && cached.birthNs === cut.predecessor.birthNs
-        && publication?.epoch === (cached.publication?.epoch ?? 0) + 1
-        && cached.observed.identityKey === cutPredecessorKey(publication, observed)
-        && cached.observed.size <= cut.archivedBytes + cut.successorBytes
-        && cached.observed.epoch === usageIdentityEpoch(cached.observed.identityKey);
+      const carried = rewritten && carriedAcrossAdjacentCut(publication, observed, cached);
       // A trim can replace the file before it installs the token that explains the replacement: keep the summary until then.
       if (rewritten && !carried && ledgerCutoverInFlight(getConfigDir)) throw new UsageColdReadPendingError("running");
       const cachedValid = cached !== undefined && (carried || !rewritten)
@@ -392,7 +386,8 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       }
       if (filterRequested) {
         const filteredAggregate = await getFilteredUsageAggregate(filter, window, "background");
-        if (ledgerCrossed()) throw new UsageColdReadPendingError("running");
+        // A dated answer is the retained one carried across an adjacent cut, not a build that straddled it.
+        if (filteredAggregate.update !== "dated" && ledgerCrossed()) throw new UsageColdReadPendingError("running");
         if (sessionGuard) {
           const denied = sessionGuard(ctx, "dashboard");
           if (denied) return expiredUsageSession();
