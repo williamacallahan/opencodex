@@ -431,8 +431,9 @@ the admission pause (15s to 120s), keep a detour commit from rebinding after the
 headerless refusals to detour on later requests; non-retryable single-send refusals (`canRetry: false`)
 follow the same strike rule without an inline retry, never marking shared-quota health. No count of these refusals
 releases the account's bindings (a release re-reads each session's prompt cache elsewhere): a sibling serves requests
-that arrive during the pause, and their sessions return when it ends. A session bound to the refusing account (or to
-none) rebinds alone on its second refused request there within `ANTHROPIC_DETOUR_GRACE_MS`; one strike per request;
+that arrive during the pause, and their sessions return when it ends. A session's second refused request on its bound account
+within `ANTHROPIC_DETOUR_GRACE_MS` proposes a move (`anthropic-session-moves.ts`, 60 s, bounded): its next requests detour to the
+sibling, the binding moving only on its 2xx under the same reset generation; any other 2xx or its 429 drops it. One strike per request;
 a valid Retry-After always sets its deadline, including on an inline retry. Success clears strikes
 only for the credential generation that physically sent it. Timer rounding at the captured retry deadline permits that
 retry, while a concurrent admission-pause extension still blocks it. Headerless/invalid-hint

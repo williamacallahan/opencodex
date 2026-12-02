@@ -48,6 +48,7 @@ import { resolveAnthropicAccountPoolConfig } from "./anthropic-pool-config";
 import { anthropicPoolKey } from "./pool-kernel";
 import type { GenerationContext } from "../lib/state-store-sweeper";
 import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS } from "./anthropic-session-affinity-store";
+import { anthropicSessionMovesFor } from "./anthropic-session-moves";
 import { anthropicAdmission, anthropicBindingSurvives, anthropicCooled, anthropicPausedOrHeld, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery, type AnthropicCandidateAudience } from "./anthropic-admission";
 
 /**
@@ -352,7 +353,6 @@ type RoutingFacadeSymbol =
   | "resolveAnthropicAccountForSession"
   | "resolveAnthropicDispatchAccountId"
   | "bindAnthropicSessionAffinity"
-  | "moveAnthropicSessionAffinity"
   | "clearAnthropicSessionAffinityForAccount"
   | "rotateAnthropicAccountOn429"
   | "rotateAnthropicAccountOnRefusal"
@@ -367,7 +367,7 @@ type RoutingFacadeSymbol =
   | "getAnthropicPoolAccessToken"
   | "getAnthropicPoolAccessSnapshot"
   | "canRefreshAnthropicPoolAccount";
-export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number; isAnthropicAccountAdmitted(accountId: string, query: AnthropicAdmissionQuery): boolean; anthropicAdmissionFor(accountId: string, now: number, model?: string): AnthropicAdmission } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
+export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number; moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, resetGeneration: number, now?: number): boolean; isAnthropicAccountAdmitted(accountId: string, query: AnthropicAdmissionQuery): boolean; anthropicAdmissionFor(accountId: string, now: number, model?: string): AnthropicAdmission } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
 type RoutingHandlers = { onPause(): void; onPolicy: Parameters<typeof subscribeOAuthAccountRoutingPolicyChanges>[0]; onSelection: Parameters<typeof subscribeAccountSelections>[0]; reconcile(context: GenerationContext, config?: OcxConfig): number };
 const instances = new Map<AnthropicInstanceId, AnthropicRouting>();
 const handlers = new Map<AnthropicInstanceId, RoutingHandlers>();
@@ -384,6 +384,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   /** The credential each account held when upstream last refused it; a replaced credential starts clean. */
   const refusedCredential = new Map<string, string>();
   const sessionAffinity = new AnthropicSessionAffinityStore(instance);
+  const sessionMoves = anthropicSessionMovesFor(instance);
   const affinityKey = (key: string | null | undefined) => anthropicAffinityDigest(instance, normalizeAffinityComponent(key));
   // Undefined means this runtime has not admitted a selection yet; null means consumed.
   // The startup baseline comes from the authoritative store, never a second persisted pin.
@@ -566,6 +567,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     clearAnthropicFamilyQuota();
     clearAnthropicCooldownGenerations();
     sessionAffinity.resetMemory();
+    sessionMoves.clear();
     manualPreference = undefined;
     manualSelectionGeneration++;
     manualResetPending = false;
@@ -1159,6 +1161,11 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
           && eligible.some(id => id !== affined.accountId && hasKnownUsage(config, id, model)
             && isActiveUnderFillFirstThreshold(config, id, model) && (!model || !anthropicModelExhausted(id, model)));
         const bindingKept = !leavesIdle && stillUsable && (!model || !anthropicModelExhausted(affined.accountId, model));
+        // A chat refused twice here is sent to the sibling proposed for it while its binding stays until that sibling serves it.
+        const moveTo = bindingKept && sessionKey ? sessionMoves.proposedTarget(sessionKey, affined.accountId, now, affinityResetGeneration) : undefined;
+        if (moveTo && eligible.includes(moveTo) && !(model && anthropicModelExhausted(moveTo, model))) {
+          return { accountId: moveTo, reason: "only-eligible", routePosition: decision?.position, detour: true };
+        }
         if (bindingKept && eligible.includes(affined.accountId)) {
           sessionAffinity.set(key, { ...affined, lastUsedAt: now }, set);
           return { accountId: affined.accountId, reason: "affinity", routePosition: decision?.position };
@@ -1259,15 +1266,10 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     sessionAffinity.set(key, { accountId, lastUsedAt: now }, set);
   }
 
-  /**
-   * Rebind a session away from the account that refused it. A session bound to a third account was
-   * only passing through `fromAccountId`, and its prompt cache is not there, so it keeps its binding.
-   */
-  function moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, now = Date.now()): boolean {
+  /** Apply a settled proposal only to a chat still bound to `fromAccountId` under the reset generation it was proposed in. */
+  function moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, resetGeneration: number, now = Date.now()): boolean {
     const key = affinityKey(sessionKey);
-    if (!key) return false;
-    const bound = sessionAffinity.get(key, undefined, now);
-    if (bound && bound.accountId !== fromAccountId) return false;
+    if (!key || resetGeneration !== affinityResetGeneration || sessionAffinity.get(key, undefined, now)?.accountId !== fromAccountId) return false;
     bindAnthropicSessionAffinity(sessionKey, toAccountId, now);
     return true;
   }
@@ -1786,15 +1788,6 @@ export function bindAnthropicSessionAffinity(
   now = Date.now(),
 ): void {
   return anthropicRoutingFor("anthropic").bindAnthropicSessionAffinity(sessionKey, accountId, now);
-}
-
-export function moveAnthropicSessionAffinity(
-  sessionKey: string | null | undefined,
-  fromAccountId: string,
-  toAccountId: string,
-  now = Date.now(),
-): boolean {
-  return anthropicRoutingFor("anthropic").moveAnthropicSessionAffinity(sessionKey, fromAccountId, toAccountId, now);
 }
 
 export function clearAnthropicSessionAffinityForAccount(accountId: string): void {

@@ -10,6 +10,7 @@ import type { OAuthAccessSnapshot } from "./index";
 import type { OcxConfig } from "../types";
 import type { AnthropicRouteDecision } from "./anthropic-model-routes";
 import { anthropicRoutingFor, formatAnthropicAccountOrdinal } from "./anthropic-routing";
+import { anthropicSessionMovesFor } from "./anthropic-session-moves";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIsCurrent,
@@ -34,6 +35,9 @@ export function bindAnthropicRefusalCredentialForSend(response: Response, owner:
   responseCredentials.set(response, Object.freeze({ ...owner, providerAccountUuid, checkProviderUuid: arguments.length >= 3 }));
   if (response.ok && anthropicRefusalCredentialIsCurrent(response, owner.provider, owner.accountId)) {
     anthropicRatePolicyFor(owner.provider).noteAnthropicRateSuccess(owner.accountId);
+    // The one 2xx site: a chat's proposed move off a refusing account is settled by the account that answered it.
+    const move = owner.sessionKey ? anthropicSessionMovesFor(owner.provider).served(owner.sessionKey, owner.accountId, Date.now()) : undefined;
+    if (move) anthropicRoutingFor(owner.provider).moveAnthropicSessionAffinity(owner.sessionKey, move.from, move.to, move.resetGeneration);
   }
 }
 
@@ -173,6 +177,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
   if (response.status === 429) {
     const current = ownedCurrent();
     if (!current) return null;
+    if (options.sessionKey) anthropicSessionMovesFor(instance).cancel(options.sessionKey, sent.accountId);
     const decision = options.currentDecision ? options.currentDecision() : options.decision ?? null;
     const kind = classifyAnthropic429(response.headers);
     if (kind === "family-quota" && anthropicModelFamily(options.model) === "Fable") {
@@ -211,23 +216,20 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       const repeated = (strike?.strikes ?? 1) >= 2;
       // A session leaves its account only on its own evidence: its second refused request here
       // inside the detour grace window. One request counts once, like the account's strike, and a
-      // later send of that request reads the same tally, so the move survives a same-account retry
-      // and a send that had no resend left. A refusal with no sibling to move to is not counted:
-      // it would outlive the moment and move the session later on one refusal.
+      // later send of that request reads the same tally. A refusal with no sibling to move to is not
+      // counted: it would outlive the moment and owe a move later on one refusal. The move is only
+      // proposed, where this request has no same-account retry left; the sibling's 2xx applies it.
       const sessionKey = options.sessionKey;
-      const sessionMoves = !!sessionKey
-        && ratePolicy.recordAnthropicSessionRefusal(sent.accountId, sessionKey, now, countStrike && !!alternate) >= 2;
-      // Only a session bound here (or bound nowhere) moves: one passing through on a detour keeps its own account.
-      const moveSession = (to: string): boolean => {
-        if (!sessionKey || !routing.moveAnthropicSessionAffinity(sessionKey, sent.accountId, to, Date.now())) return false;
-        ratePolicy.forgetAnthropicSessionRefusals(sent.accountId, sessionKey);
-        return true;
-      };
+      const refuseSession = (counted: boolean, to?: string): boolean => !!sessionKey && anthropicSessionMovesFor(instance).refused({
+        sessionKey, accountId: sent.accountId, now, resetGeneration: routing.affinityResetGeneration(), counted, to,
+      });
+      const moveOwed = refuseSession(countStrike && !!alternate);
       if (!options.canRetry) {
         const route = decision ? `route:#${decision.position} ` : "";
-        if (sessionMoves && alternate && moveSession(alternate)) {
+        if (moveOwed && alternate) {
+          refuseSession(false, alternate);
           console.warn(`[${instance}-pool] ${route}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)} twice for one session;`
-            + ` moving that session to ${formatAnthropicAccountOrdinal(alternate)}`);
+            + ` moving that session to ${formatAnthropicAccountOrdinal(alternate)} once it serves it`);
         }
         if (strike?.pauseUntil) console.warn(
           `[${instance}-pool] ${route}${repeated ? "repeated " : ""}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)};`
@@ -258,11 +260,11 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         return sent.accountId;
       }
       // A session on its own second refused request leaves even when other sessions' successes reset the account's strikes.
-      if ((kind === "transient-rate" || repeated || sessionMoves) && !state.detour) {
+      if ((kind === "transient-rate" || repeated || moveOwed) && !state.detour) {
         state.detour = true;
         const detour = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), routeNow(), options.model, options.excludedAccountIds);
-        // The session's own second refusal moves it; any other detour keeps its binding for the next turn.
-        if (detour && sessionMoves) moveSession(detour);
+        // The session's own second refusal proposes its move; any other detour keeps its binding for the next turn.
+        if (moveOwed && detour) refuseSession(false, detour);
         if (detour && repeated) {
           console.warn(
             `[${instance}-pool] ${decision ? `route:#${decision.position} ` : ""}repeated 429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)};`
@@ -271,9 +273,9 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         }
         return detour;
       }
-      // This request has no resend left; the session it belongs to still starts its next turn on a
-      // sibling, unless that sibling is the account this same request was refused on first.
-      if (sessionMoves && alternate && alternate !== state.firstAccountId) moveSession(alternate);
+      // This request has no resend left; the session it belongs to still starts its next turn on a sibling,
+      // never on the account this request began on (Responses callers pass no excludedAccountIds).
+      if (moveOwed && alternate && alternate !== state.firstAccountId) refuseSession(false, alternate);
       return null;
     }
     if (options.allow429Recovery === false) {
