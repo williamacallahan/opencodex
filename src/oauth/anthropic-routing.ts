@@ -49,7 +49,7 @@ import { anthropicPoolKey } from "./pool-kernel";
 import type { GenerationContext } from "../lib/state-store-sweeper";
 import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS } from "./anthropic-session-affinity-store";
 import { anthropicSessionMovesFor } from "./anthropic-session-moves";
-import { anthropicAdmission, anthropicBindingSurvives, anthropicCooled, anthropicPausedOrHeld, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery, type AnthropicCandidateAudience } from "./anthropic-admission";
+import { anthropicAdmission, anthropicBindingSurvives, anthropicCooled, anthropicPausedOrHeld, anthropicPlacementCandidates, anthropicSteeredUntil, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery, type AnthropicCandidateAudience } from "./anthropic-admission";
 
 /**
  * The read side of a `Headers` object, so a caller can pass the live upstream response's
@@ -375,7 +375,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const PROVIDER = instance;
   const poolKey = anthropicPoolKey(instance);
   const { anthropicFamilyRejected, anthropicFamilyRetryAt, anthropicFamilyHoldState, anthropicModelExhausted, clearAnthropicFamilyQuota } = anthropicModelQuotaFor(instance);
-  const { anthropicRatePauseUntil, clearAnthropicRatePauses, pauseAnthropicRateAdmission } = anthropicRatePolicyFor(instance);
+  const { anthropicRatePauseUntil, anthropicSteerUntil, clearAnthropicRatePauses, pauseAnthropicRateAdmission } =anthropicRatePolicyFor(instance);
   const { anthropicCooldownGeneration, clearAnthropicCooldownGenerations, noteAnthropicCooldownMutation } = anthropicCooldownRecoveryFor(instance);
   // Request-owned config authorizes selection/commit. Namespace-only credential and roster
   // methods carry no ambient disk authority; physical consumers recheck their captured config/target.
@@ -662,7 +662,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   }
 
   function admissionProbes(set: ReturnType<typeof getAccountSet>): AnthropicAdmissionProbes {
-    return { cooled: isCooled, ratePauseUntil: anthropicRatePauseUntil, familyRejected: anthropicFamilyRejected,
+    return { cooled: isCooled, ratePauseUntil: anthropicRatePauseUntil, steerUntil: anthropicSteerUntil, familyRejected: anthropicFamilyRejected,
       credentialUsable: (accountId, now) => isPoolCredentialUsable(accountId, now, set), hold: anthropicAccountHold };
   }
 
@@ -687,12 +687,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       .map(account => account.id);
   }
 
-  // The one candidate list for every pick, peek, alternate and commit. `placement` is where steering will
-  // drop accounts (all of them when `widen` and none would remain) and `own` never drops one, so a re-check
-  // cannot withdraw a session's account; nothing steers yet. The route filter runs last so a fallback route can widen.
+  // The one candidate list for every pick, peek, alternate and commit. `placement` drops steered accounts before the route
+  // filter so a fallback route can widen; `own` never does, so a re-check cannot withdraw a session's account.
   function admittedCandidates(set: ReturnType<typeof getAccountSet>, now: number, model: string | undefined, decision: AnthropicRouteDecision | null,
     audience: AnthropicCandidateAudience, { widen }: { widen: boolean }): string[] {
-    return routeCandidates(getEligibleAnthropicAccounts(now, model, set), decision);
+    const steered = (id: string) => anthropicSteeredUntil(anthropicAdmissionFor(id, now, model, set)) !== undefined;
+    const eligible = getEligibleAnthropicAccounts(now, model, set);
+    const placement = anthropicPlacementCandidates(eligible, steered, decision, widen);
+    // `own` also admits what placement could choose: a fallback route widened past a steered account sends there.
+    return audience === "placement" ? placement : [...new Set([...routeCandidates(eligible, decision), ...placement])];
   }
 
   const isAnthropicAccountAdmitted = (accountId: string, { model, decision, now = Date.now() }: AnthropicAdmissionQuery): boolean =>
@@ -1166,7 +1169,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         if (moveTo && eligible.includes(moveTo) && !(model && anthropicModelExhausted(moveTo, model))) {
           return { accountId: moveTo, reason: "only-eligible", routePosition: decision?.position, detour: true };
         }
-        if (bindingKept && eligible.includes(affined.accountId)) {
+        if (bindingKept && admittedCandidates(set, now, model, decision, "own", { widen: true }).includes(affined.accountId)) {
           sessionAffinity.set(key, { ...affined, lastUsedAt: now }, set);
           return { accountId: affined.accountId, reason: "affinity", routePosition: decision?.position };
         }

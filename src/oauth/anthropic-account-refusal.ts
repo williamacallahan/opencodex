@@ -130,7 +130,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
   const routing = anthropicRoutingFor(instance);
   // The route as it stands now: native dispatch re-reads operator policy after each wait.
   const routeNow = () => options.currentDecision ? options.currentDecision() : options.decision ?? null;
-  const { pauseAnthropicRateAdmission, anthropicRatePauseUntil, recordAnthropicRateRefusal } = ratePolicy;
+  const { pauseAnthropicRateAdmission, anthropicRatePauseUntil, anthropicSteerUntil, recordAnthropicRateRefusal } = ratePolicy;
   const { recordAnthropicAccountRefusal, rotateAnthropicAccountOnRefusal,
     hasAnthropicFailoverQuorum, isAnthropicAccountPoolEnabled, pickAlternateAnthropicAccount } = routing;
   if (wasAccountAutoPaused(response)) {
@@ -204,11 +204,13 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       // A refusal is evidence about the request it answered. Every other session bound to this
       // account is still being served by it, and moving one costs its whole prompt cache and its
       // earlier thinking, so no number of these refusals releases the account's other bindings.
-      // Repeats pause admission: a sibling serves requests that arrive during the pause, and their
-      // sessions return when it ends. On 2026-11-30 the release on a second consecutive refusal moved
-      // up to five bystander sessions per 429 and they re-read 21.4 million tokens uncached in four hours.
+      // A repeat of a headerless refusal steers new sessions to a sibling and leaves the account serving the
+      // sessions bound to it; a stated delay pauses admission for everyone. On 2026-11-30 the release on a
+      // second consecutive refusal moved up to five bystander sessions per 429 and they re-read 21.4 million
+      // tokens uncached in four hours.
       const strike = countStrike
         ? recordAnthropicRateRefusal(sent.accountId, now, {
+          kind,
           minPauseMs: parsedDelay ?? (kind === "transient-rate" ? ANTHROPIC_SHORT_RETRY_MS : 0),
         })
         : undefined;
@@ -231,10 +233,12 @@ export async function rotateAnthropicAccountOnResponseForInstance(
           console.warn(`[${instance}-pool] ${route}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)} twice for one session;`
             + ` moving that session to ${formatAnthropicAccountOrdinal(alternate)} once it serves it`);
         }
-        if (strike?.pauseUntil) console.warn(
-          `[${instance}-pool] ${route}${repeated ? "repeated " : ""}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)};`
-          + ` pausing ${Math.max(1, Math.ceil((strike.pauseUntil - now) / 1000))}s`,
-        );
+        const holdUntil = strike?.pauseUntil ?? strike?.steerUntil;
+        if (holdUntil) {
+          const account = formatAnthropicAccountOrdinal(sent.accountId);
+          console.warn(`[${instance}-pool] ${route}${repeated ? "repeated " : ""}429 (${kind}) on ${account}; ${strike?.steerUntil
+            ? `steering new sessions away from ${account} for` : "pausing"} ${Math.max(1, Math.ceil((holdUntil - now) / 1000))}s`);
+        }
         return null;
       }
       if (!options.requestKey) return null;
@@ -246,7 +250,10 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       // A concurrent committed selection may have moved the same-account proposal.
       if (state.firstAccountId !== sent.accountId) state.detour = true;
       const wait = Math.max(delay, (anthropicRatePauseUntil(sent.accountId) ?? now) - now);
-      if (!state.sameAccount && wait <= ANTHROPIC_MAX_INLINE_THROTTLE_MS && !current.paused) {
+      // A steered account is refusing repeatedly (bystander successes may have reset this request's strike count):
+      // the resend goes to the sibling, not back to the account that just refused it.
+      const steered = anthropicSteerUntil(sent.accountId, now) !== undefined;
+      if (!state.sameAccount && wait <= ANTHROPIC_MAX_INLINE_THROTTLE_MS && !current.paused && !steered) {
         state.sameAccount = true;
         // Millisecond rounding can wake just before this deadline; later extensions still bind.
         const retryAt = now + wait;
@@ -260,7 +267,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         return sent.accountId;
       }
       // A session on its own second refused request leaves even when other sessions' successes reset the account's strikes.
-      if ((kind === "transient-rate" || repeated || moveOwed) && !state.detour) {
+      if ((kind === "transient-rate" || repeated || steered || moveOwed) && !state.detour) {
         state.detour = true;
         const detour = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), routeNow(), options.model, options.excludedAccountIds);
         // The session's own second refusal proposes its move; any other detour keeps its binding for the next turn.

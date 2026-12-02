@@ -4,7 +4,7 @@
  * the same verdict instead of re-deriving it clause by clause.
  */
 
-import type { AnthropicRouteDecision } from "./anthropic-model-routes";
+import { routeCandidates, type AnthropicRouteDecision } from "./anthropic-model-routes";
 
 /** The latest hold on one account and its known window reset; see `anthropicAccountHold`. */
 export interface AnthropicAccountHold {
@@ -29,6 +29,7 @@ export interface AnthropicAdmissionAccount {
 export interface AnthropicAdmissionProbes {
   cooled(accountId: string, now: number): boolean;
   ratePauseUntil(accountId: string, now: number): number | undefined;
+  steerUntil(accountId: string, now: number): number | undefined;
   familyRejected(accountId: string, model: string | undefined, now: number): boolean;
   credentialUsable(accountId: string, now: number): boolean;
   hold(accountId: string, now: number, model: string | undefined): AnthropicAccountHold | null;
@@ -44,7 +45,8 @@ interface AnthropicAdmissionBase {
 }
 
 export type AnthropicAdmission =
-  | (AnthropicAdmissionBase & { readonly kind: "ok" })
+  /** `steeredUntil`: admitted, but placement keeps new sessions off it until then; its own sessions still use it. */
+  | (AnthropicAdmissionBase & { readonly kind: "ok"; readonly steeredUntil?: number })
   /** `hold` is null when the hold has no deadline to report (a family exclusion without a retry time). */
   | (AnthropicAdmissionBase & {
     readonly kind: "held";
@@ -78,7 +80,27 @@ export function anthropicAdmission(
   if (account === undefined) return { kind: "excluded", reason: "missing", recoverable };
   if (account.needsReauth === true) return { kind: "excluded", reason: "reauth", recoverable };
   if (!recoverable) return { kind: "excluded", reason: "credential", recoverable };
-  return { kind: "ok", recoverable };
+  const steeredUntil = probes.steerUntil(accountId, now);
+  return steeredUntil === undefined ? { kind: "ok", recoverable } : { kind: "ok", recoverable, steeredUntil };
+}
+
+export function anthropicSteeredUntil(admission: AnthropicAdmission): number | undefined {
+  return admission.kind === "ok" ? admission.steeredUntil : undefined;
+}
+
+/**
+ * Placement drops steered accounts before the route filter, so a `fallback` route can widen past a
+ * steered declared account. With `widen`, a placement whose every candidate is steered uses them all;
+ * an alternate never does. The `own` audience skips this filter in the caller.
+ */
+export function anthropicPlacementCandidates(
+  eligible: readonly string[],
+  isSteered: (accountId: string) => boolean,
+  decision: AnthropicRouteDecision | null,
+  widen: boolean,
+): string[] {
+  const open = routeCandidates(eligible.filter(id => !isSteered(id)), decision);
+  return open.length === 0 && widen ? routeCandidates(eligible, decision) : open;
 }
 
 /**
