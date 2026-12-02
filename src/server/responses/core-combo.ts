@@ -81,7 +81,7 @@ import { captureRouteStaticPolicy, routeConcreteModel, comboRouteDecisionTrace }
 import { memoryModelRouteReason } from "./memory-models";
 import { baseProviderLabel, poolAccountProviderLabel } from "../../providers/label";
 import { getAccountSet } from "../../oauth/store";
-import { anthropicRefusalCredentialIsCurrent } from "../../oauth/anthropic-account-refusal";
+import { anthropicRefusalCredentialIsCurrent, isAnthropicAccountScoped429 } from "../../oauth/anthropic-account-refusal";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { isAnthropicBillingFailure } from "../../providers/anthropic-billing-refusal";
 import {
@@ -188,13 +188,13 @@ function resolvedComboDestination(config: OcxConfig, target: { provider: string;
   }
 }
 
-function cooledPoolAccountLabel(config: OcxConfig, providerName: string, modelId: string, label: string | undefined): string | undefined {
+function cooledPoolAccountLabel(config: OcxConfig, providerName: string, modelId: string, label: string | undefined, response?: Response): string | undefined {
   if (!label) return undefined;
   const instance = configuredAnthropicInstance(config, providerName);
   if (instance && config.providers[providerName]?.authMode === "oauth") {
     const matches = getAccountSet(instance)?.accounts.filter(account =>
       formatAnthropicProviderForLog(instance, account.id) === label) ?? [];
-    return matches.length === 1 && anthropicRoutingFor(instance).getAnthropicAccountHealthSnapshot(matches[0]!.id) ? label : undefined;
+    return matches.length === 1 && isAnthropicAccountScoped429(instance, matches[0]!.id, response, modelId) ? label : undefined;
   }
   const provider = config.providers[providerName];
   if (!provider || !isCanonicalOpenAiForwardProvider(provider)) return undefined;
@@ -1172,7 +1172,7 @@ export async function executeComboResponses(
   const ladderPolicy = comboExecutionBudgetPolicy(comboLegCount, walkHeadroom);
   expandInferenceSendBudget(options.sendBudget, ladderPolicy.maxTotalModelSends, ladderPolicy.baseSendAllowance);
   let comboSendScope = isRequestExecutionBudget(options.sendBudget) ? deriveSendBudgetScope(options.sendBudget, ladderPolicy) : undefined;
-  const baseBodyBytes = serializedJsonByteLength(body);
+  const baseBodyBytes = serializedJsonByteLength(body), anthropicStrikeKey = options.anthropicStrikeKey ?? {};
   while (pick) {
     if (options.abortSignal?.aborted) return clientCancelledResponse();
     const firstComboTarget = comboTargetsDispatched === 0;
@@ -1462,7 +1462,7 @@ export async function executeComboResponses(
         childLog,
         attempt,
         startedAt: started,
-        ...(options.turnAdmissionLease ? { turnAdmissionLease: options.turnAdmissionLease } : {}),
+        ...(options.turnAdmissionLease ? { turnAdmissionLease: options.turnAdmissionLease } : {}), anthropicStrikeKey,
         // Attempt-relative TTFT, recorded here for the same reason as the bridge child below.
         onFirstOutput: () => {
           if (attempt.firstOutputMs === undefined) {
@@ -1484,7 +1484,7 @@ export async function executeComboResponses(
         // After the spread: the child must run on THIS target's ladder, not on the holder the
         // parent arrived with.
         sendBudget: targetSendBudget,
-        comboAttempt: true,
+        comboAttempt: true, anthropicStrikeKey,
         comboInitialSend: initialSend,
         comboDispatchPermit: hopDecision?.allowed ? hopDecision.permit : undefined,
         comboReplaySnapshot: lateReasoningProjection ? { ...comboReplaySnapshot, projectForeignReasoning: lateReasoningProjection,
@@ -1848,7 +1848,7 @@ export async function executeComboResponses(
         config, pick.target.provider, pick.target.model, poolAccountLabel, failure.classificationText, failure.upstreamCode,
         failure.response,
       )
-      : cooledPoolAccountLabel(config, pick.target.provider, pick.target.model, poolAccountLabel)
+      : cooledPoolAccountLabel(config, pick.target.provider, pick.target.model, poolAccountLabel, failure.response)
       ?? (failure.response.status === 429 && failureCooldownScope === "target"
       ? cooledGenericOAuthAccountLabel(config, pick.target.provider, pick.target.model, childLog.accountLogLabel, failure.retryAfter)
       : undefined);

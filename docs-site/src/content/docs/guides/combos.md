@@ -744,9 +744,7 @@ cooldown.
 
 For a pooling Codex relay, such as codex-lb, quota or billing refusals cool only the failed model. The proxy honors the relay’s `Retry-After` header for these refusals and for transport errors, up to five minutes. Without a valid header, quota and billing refusals wait 60 seconds; other 5xx errors use `cooldownMs` or the 60-second default. A seat’s reset time does not set the relay deadline. The proxy recognizes the Codex relay’s Responses endpoints automatically, but not models routed to a different handler or wire. For another upstream that pools seats, set `modelCapabilities.<model-id>.upstreamSeatPool` to `true` on its provider for each affected model.
 
-For an Anthropic OAuth or Codex pool, a 429 tied to one account that the pool has cooled does
-not cool the whole combo target. Other accounts behind that target remain available. A 429 with
-no identified, cooled pool account still cools the target, as do provider-wide failures.
+For an Anthropic OAuth pool, an account-scoped 429 (an account the pool cooled, rate-paused, steered, or excluded for that model family, or a request-scoped/headerless refusal tied to one account) does not cool the whole combo target, so other accounts behind that target remain available. Multiple Anthropic targets tried inside one client request share one strike counter per account so retries across combo legs do not accelerate steering or session moves. For a Codex pool, a 429 tied to one account that the pool has cooled likewise leaves other accounts behind that target available. A 429 with no identified account-scoped pool refusal still cools the target, as do provider-wide failures.
 For a native Codex pool, a seat with newly usable quota or Luna Reserve can serve the target
 before a target-specific 429 expires. Only a completed upstream turn clears the cooldown;
 that capacity does not override a provider-wide 429 or let another seat use a turn-state handle.

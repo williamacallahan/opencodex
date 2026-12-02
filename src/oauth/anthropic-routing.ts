@@ -49,7 +49,7 @@ import { anthropicPoolKey } from "./pool-kernel";
 import type { GenerationContext } from "../lib/state-store-sweeper";
 import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS } from "./anthropic-session-affinity-store";
 import { anthropicSessionMovesFor } from "./anthropic-session-moves";
-import { anthropicAdmission, anthropicBindingSurvives, anthropicCooled, anthropicPausedOrHeld, anthropicPlacementCandidates, anthropicSteeredUntil, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery, type AnthropicCandidateAudience } from "./anthropic-admission";
+import { anthropicAdmission, anthropicBindingSurvives, anthropicCooled, anthropicPausedOrHeld, anthropicPlacementCandidates, anthropicRecoverable, anthropicSteeredUntil, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery, type AnthropicCandidateAudience } from "./anthropic-admission";
 
 /**
  * The read side of a `Headers` object, so a caller can pass the live upstream response's
@@ -389,7 +389,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const affinityKey = (key: string | null | undefined) => anthropicAffinityDigest(instance, normalizeAffinityComponent(key));
   // Undefined means this runtime has not admitted a selection yet; null means consumed.
   // The startup baseline comes from the authoritative store, never a second persisted pin.
-  let manualPreference: OAuthAccountSelection | null | undefined;
+  type PendingManualPreference = { accountId: string; storeAccountId: string; revision: string | undefined };
+  let manualPreference: PendingManualPreference | null | undefined;
+  let clearedManualBeforeCommit: { before: PendingManualPreference; after: OAuthAccountSelection } | null = null;
   let manualSelectionGeneration = 0;
   let affinityResetGeneration = 0;
   let manualResetPending = false;
@@ -571,6 +573,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     unconfirmedNewBinds.clear();
     sessionMoves.clear();
     manualPreference = undefined;
+    clearedManualBeforeCommit = null;
     manualSelectionGeneration++;
     manualResetPending = false;
     quorumCache = null;
@@ -763,7 +766,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (set) {
       let usable = 0;
       for (const account of set.accounts) {
-        if (!anthropicAdmissionFor(account.id, now, undefined, set).recoverable) continue;
+        if (!anthropicRecoverable(account.id, account, (id, ts) => isPoolCredentialUsable(id, ts, set), now)) continue;
         if (++usable >= 2) { value = true; break; }
       }
     }
@@ -1114,7 +1117,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
 
     if (manualPreference === undefined) {
       manualPreference = set.selectionRevision !== undefined
-        ? { accountId: set.activeAccountId, revision: set.selectionRevision }
+        ? { accountId: set.activeAccountId, storeAccountId: set.activeAccountId, revision: set.selectionRevision }
         : null;
     }
 
@@ -1141,7 +1144,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     // A manual choice is a one-dispatch preference, not a lower-priority quota hint.
     // Consume it only after admission commits, so a failed token lookup cannot spend it.
     if (manualPreference && !sessionAffinity.get(affinityKey(sessionKey), set, now)) {
-      if (manualPreference.accountId !== set.activeAccountId || manualPreference.revision !== set.selectionRevision) {
+      if (manualPreference.storeAccountId !== set.activeAccountId || manualPreference.revision !== set.selectionRevision) {
         manualPreference = null;
       } else {
         const chosen = manualPreference.accountId;
@@ -1468,8 +1471,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const now = Date.now();
     const set = getAccountSet(PROVIDER);
     const targetAccount = set?.accounts.find(account => account.id === accountId);
-    if (!set || targetAccount?.paused || committed.accountId !== accountId || (options.routeDecision
-      && !admittedCandidates(set, now, options.model, options.routeDecision, "own", { widen: true }).includes(accountId))) return false;
+    if (!set || targetAccount?.paused || committed.accountId !== accountId
+      || ((options.routeDecision || isAnthropicAccountPoolEnabled(options.config) || options.intent === "serve")
+        && !admittedCandidates(set, now, options.model, options.routeDecision ?? null, "own", { widen: true }).includes(accountId))) return false;
     if (set.activeAccountId !== committed.accountId || set.selectionRevision !== committed.revision) return false;
     if (isAnthropicAccountPoolEnabled(options.config)) {
       // Only a placement the ring made, or an operator's pick, advances it. A keyless turn on the active
@@ -1498,8 +1502,28 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         }
       }
     }
-    if (manualPreference === undefined || (manualPreference?.accountId === expectedSelection.accountId
-      && manualPreference.revision === expectedSelection.revision)) manualPreference = null;
+    const restored = clearedManualBeforeCommit;
+    clearedManualBeforeCommit = null;
+    if (manualPreference === undefined) {
+      manualPreference = null;
+    } else if (restored
+      && restored.before.storeAccountId === expectedSelection.accountId
+      && restored.before.revision === expectedSelection.revision
+      && restored.after.accountId === committed.accountId
+      && restored.after.revision === committed.revision) {
+      if (options.reason !== "manual" && options.intent === "place"
+        && restored.before.accountId !== accountId
+        && anthropicSteerUntil(restored.before.accountId, now) !== undefined) {
+        manualPreference = { accountId: restored.before.accountId, storeAccountId: committed.accountId, revision: committed.revision };
+      }
+    } else if (manualPreference
+      && manualPreference.storeAccountId === expectedSelection.accountId
+      && manualPreference.revision === expectedSelection.revision) {
+      const keepSteered = options.reason !== "manual" && options.intent === "place"
+        && manualPreference.accountId !== accountId
+        && anthropicSteerUntil(manualPreference.accountId, now) !== undefined;
+      if (!keepSteered) manualPreference = null;
+    }
     return true;
   }
 
@@ -1511,7 +1535,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    */
   function resetAnthropicRoutingForManualSelection(accountId: string): void {
     manualSelectionGeneration++;
-    manualPreference = captureOAuthAccountSelection(PROVIDER);
+    const selected = captureOAuthAccountSelection(PROVIDER);
+    manualPreference = selected ? { accountId: selected.accountId, storeAccountId: selected.accountId, revision: selected.revision } : null;
+    clearedManualBeforeCommit = null;
     seedPoolRotationAccount(poolKey, accountId);
     // A manual account selection is an operator statement about the roster; do not answer the
     // next activation question from a count read before it.
@@ -1613,9 +1639,11 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   // an intervening account change clears it, so an ABA selection is not resurrected.
   function onPolicy(event: Parameters<Parameters<typeof subscribeOAuthAccountRoutingPolicyChanges>[0]>[0]): void {
     if (event.provider !== PROVIDER || !manualPreference) return;
-    if (manualPreference.accountId !== event.before.accountId
+    if (manualPreference.storeAccountId !== event.before.accountId
       || manualPreference.revision !== event.before.revision) return;
-    manualPreference = event.after.accountId === manualPreference.accountId ? { ...event.after } : null;
+    manualPreference = event.after.accountId === manualPreference.storeAccountId
+      ? { accountId: manualPreference.accountId, storeAccountId: event.after.accountId, revision: event.after.revision }
+      : null;
   }
   // Any non-policy selection generation supersedes the pending one-shot choice.
   // Threshold mutations rebase it first, before this generic notification runs.
@@ -1624,8 +1652,13 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const snapshot = getAccountSet(PROVIDER);
     sessionAffinity.invalidate(snapshot);
     if (!manualPreference) return;
-    if (snapshot?.activeAccountId !== manualPreference.accountId
-      || snapshot.selectionRevision !== manualPreference.revision) manualPreference = null;
+    if (snapshot?.activeAccountId !== manualPreference.storeAccountId
+      || snapshot.selectionRevision !== manualPreference.revision) {
+      clearedManualBeforeCommit = snapshot?.activeAccountId !== undefined && snapshot.selectionRevision !== undefined
+        ? { before: manualPreference, after: { accountId: snapshot.activeAccountId, revision: snapshot.selectionRevision } }
+        : null;
+      manualPreference = null;
+    }
   }
 
 
@@ -1640,7 +1673,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       removed++;
     }
     removed += sessionAffinity.invalidate(getAccountSet(PROVIDER), valid);
-    if (manualPreference && !valid(manualPreference.accountId)) { manualPreference = null; removed++; }
+    if (manualPreference && !valid(manualPreference.accountId)) { manualPreference = null; clearedManualBeforeCommit = null; removed++; }
     if (removed > 0) manualSelectionGeneration++;
     quorumCache = null;
     return removed;

@@ -5,7 +5,7 @@
  * cover the resend path; the rest call the refusal and 2xx entry points directly because a request with no
  * resend left (`canRetry: false`) is not reachable through handleResponses.
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -412,4 +412,25 @@ test("strict count_tokens and Claude subagent requests read parent affinity with
     expect(resolveAnthropicAccountForSession(hashedSession, config)).toMatchObject({ accountId: b!, reason: "affinity" });
   } finally { subBudget.dispose(); }
   expect(a).not.toBe(b);
+});
+
+test("a lapsed proposal cleared by a non-target 2xx spends its refusals before proposedTarget runs", async () => {
+  const [a] = await seed(2);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  const start = Date.now();
+  const spy = spyOn(Date, "now").mockImplementation(() => start);
+  let settledAt = start;
+  try {
+    await refuseTwice(config, a!);
+    settledAt = start + 61_000;
+    spy.mockImplementation(() => settledAt);
+    // Bound account `a` answers an in-flight request after the 60 s proposal TTL without calling resolve first.
+    serve(a!);
+    expect(resolveAnthropicAccountForSession(SESSION, config, settledAt)).toMatchObject({ accountId: a!, reason: "affinity" });
+    await refuseOnceMore(config, a!);
+    expect(resolveAnthropicAccountForSession(SESSION, config, settledAt)).toMatchObject({ accountId: a!, reason: "affinity" });
+  } finally {
+    spy.mockRestore();
+  }
 });

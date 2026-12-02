@@ -1,9 +1,9 @@
 import { wasAccountAutoPaused } from "./account-auto-pause";
 import { logOAuthEvent } from "./log";
-import { anthropicModelFamily } from "./anthropic-model-quota";
+import { anthropicModelFamily, anthropicModelQuotaFor } from "./anthropic-model-quota";
 /** Narrow pre-output account recovery, fenced to the bearer that physically sent the turn. */
 import { readBoundedResponseBody, type BoundedBodyOptions } from "../lib/bounded-body";
-import { classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePolicyFor, ANTHROPIC_SHORT_RETRY_MS, ANTHROPIC_MAX_INLINE_THROTTLE_MS } from "./anthropic-rate-limit-policy";
+import { classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePolicyFor, ANTHROPIC_SHORT_RETRY_MS, ANTHROPIC_MAX_INLINE_THROTTLE_MS, type AnthropicRateLimitKind } from "./anthropic-rate-limit-policy";
 import { isNonReplayableResponse, sleepWithAbort } from "../lib/upstream-retry";
 import { credentialGeneration, getAccountCredentialWithStatus, markAccountNeedsReauthIfGeneration } from "./store";
 import type { OAuthAccessSnapshot } from "./index";
@@ -16,7 +16,7 @@ import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIsCurrent,
   type AnthropicPhysicalSendOwnership } from "./anthropic-send-ownership";
 
-const responseCredentials = new WeakMap<Response, AnthropicPhysicalSendOwnership & { providerAccountUuid?: string; checkProviderUuid: boolean }>();
+const responseCredentials = new WeakMap<Response, AnthropicPhysicalSendOwnership & { providerAccountUuid?: string; checkProviderUuid: boolean; rateLimitKind?: AnthropicRateLimitKind }>();
 type RetryState = { firstAccountId: string; sameAccount: boolean; detour: boolean };
 const retryStatesByInstance = new Map<AnthropicInstanceId, WeakMap<object, RetryState>>();
 const strikeCountedRequests = new WeakMap<object, Set<string>>();
@@ -30,9 +30,29 @@ export function bindAnthropicRefusalCredential(response: Response, snapshot: OAu
   else bindAnthropicRefusalCredentialForSend(response, owner);
 }
 
+/** True when a 429 was settled on one pool account (cooldown, pause, steer, family reject, or request-scoped refusal). */
+export function isAnthropicAccountScoped429(
+  instance: AnthropicInstanceId,
+  accountId: string,
+  response?: Response,
+  modelId?: string,
+  now = Date.now(),
+): boolean {
+  if (anthropicRoutingFor(instance).getAnthropicAccountHealthSnapshot(accountId)) return true;
+  const ratePolicy = anthropicRatePolicyFor(instance);
+  if (ratePolicy.anthropicRatePauseUntil(accountId, now) !== undefined
+    || ratePolicy.anthropicSteerUntil(accountId, now) !== undefined) return true;
+  if (modelId && anthropicModelQuotaFor(instance).anthropicFamilyRejected(accountId, modelId, now)) return true;
+  if (response?.status !== 429) return false;
+  const sent = responseCredentials.get(response);
+  return !!sent && sent.provider === instance && sent.accountId === accountId
+    && (sent.rateLimitKind === "request-scoped-unknown" || sent.rateLimitKind === "family-quota");
+}
+
 /** Retain the pre-send owner even when stale; binding a returned response cannot renew its authority. */
 export function bindAnthropicRefusalCredentialForSend(response: Response, owner: AnthropicPhysicalSendOwnership, providerAccountUuid?: string): void {
-  responseCredentials.set(response, Object.freeze({ ...owner, providerAccountUuid, checkProviderUuid: arguments.length >= 3 }));
+  const rateLimitKind = response.status === 429 ? classifyAnthropic429(response.headers) : undefined;
+  responseCredentials.set(response, Object.freeze({ ...owner, providerAccountUuid, checkProviderUuid: arguments.length >= 3, rateLimitKind }));
   if (!response.ok && response.status < 500) return;
   if (!anthropicRefusalCredentialIsCurrent(response, owner.provider, owner.accountId)) return;
   if (!response.ok) {
@@ -120,6 +140,8 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     decodeBody?: BoundedBodyOptions["decodeBody"];
     /** Shared by main, continuation and sidecar consumers of one logical request. */
     requestKey?: object;
+    /** Shared across combo attempts of one request so strike tallies count at most once per account. */
+    strikeRequestKey?: object;
     allow429Recovery?: boolean;
     allowAccountRefusal?: boolean;
     /** Applies to alternate ranking only; the shared same-account throttle remains allowed. */
@@ -196,11 +218,12 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       const now = Date.now();
       const parsedDelay = anthropicRetryAfterMs(response.headers.get("retry-after"), now);
       // One request supplies one strike per account, however many of its sends are refused.
-      const countStrike = !options.requestKey
-        || !(strikeCountedRequests.get(options.requestKey)?.has(sent.accountId));
-      if (options.requestKey && countStrike) {
-        let seen = strikeCountedRequests.get(options.requestKey);
-        if (!seen) { seen = new Set(); strikeCountedRequests.set(options.requestKey, seen); }
+      const strikeKey = options.strikeRequestKey ?? options.requestKey;
+      const countStrike = !strikeKey
+        || !(strikeCountedRequests.get(strikeKey)?.has(sent.accountId));
+      if (strikeKey && countStrike) {
+        let seen = strikeCountedRequests.get(strikeKey);
+        if (!seen) { seen = new Set(); strikeCountedRequests.set(strikeKey, seen); }
         seen.add(sent.accountId);
       }
       const alternate = pickAlternateAnthropicAccount(options.config, sent.accountId, now, decision, options.model, options.excludedAccountIds);
