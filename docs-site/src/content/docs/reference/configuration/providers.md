@@ -1109,7 +1109,9 @@ on an eligible sibling. Retry-After wins, otherwise the latest valid rejected re
 with a 60-second default when no deadline is usable. A transient rate throttle pauses only
 that account's admission, preserves affinity, and permits one short same-account retry plus
 at most one sibling detour per request. A headerless 429 permits at most one short retry on
-the same account, leaves account health intact, and adds no synthetic Retry-After. These
+the same account, leaves account health intact, and adds no synthetic Retry-After. A repeated
+headerless 429 steers only new sessions to a sibling for 15 to 120 seconds and resends that request there;
+sessions already on the account keep using it, so their prompt caches stay warm. These
 retries share the physical-send budget and stop on cancellation or committed streamed output.
 Default single-account behavior is unchanged. The requested model's shared 5-hour/weekly and
 family weekly evidence determine its pool admission. A Fable-only rejection keeps Sonnet

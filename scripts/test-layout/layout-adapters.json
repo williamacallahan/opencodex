@@ -39,5 +39,6 @@
   "anthropic-revoked-token-sidecars.test.ts": "adapters/anthropic",
   "anthropic-revoked-token-boundaries.test.ts": "adapters/anthropic",
   "anthropic-session-binding.test.ts": "adapters/anthropic",
-  "anthropic-session-moves.test.ts": "adapters/anthropic"
+  "anthropic-session-moves.test.ts": "adapters/anthropic",
+  "anthropic-steering.test.ts": "adapters/anthropic"
 }

@@ -29,25 +29,45 @@ export function classifyAnthropic429(headers: RateLimitHeaders, now = Date.now()
   return "request-scoped-unknown";
 }
 
+type Deadline = { until: number; generation: string };
+
 function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
-  let pauses: Map<string, { until: number; generation: string }> | undefined;
+  // A pause excludes the account for everyone. A steer only keeps new placements off it (anthropic-admission.ts).
+  let pauses: Map<string, Deadline> | undefined;
+  let steers: Map<string, Deadline> | undefined;
   let strikes: Map<string, { count: number; lastAt: number; generation: string }> | undefined;
-  function pauseAnthropicRateAdmission(accountId: string, until: number): void {
+  function setDeadline(table: Map<string, Deadline>, accountId: string, until: number): void {
     const credential = getAccountCredential(instance, accountId);
     if (!credential) return;
     const now = Date.now();
     const generation = credentialGeneration(credential);
-    const rows = pauses ??= new Map();
-    for (const [id, pause] of rows) if (pause.until <= now) rows.delete(id);
-    const previous = rows.get(accountId);
-    rows.set(accountId, { until: Math.max(previous?.generation === generation ? previous.until : 0, until), generation });
+    for (const [id, row] of table) if (row.until <= now) table.delete(id);
+    const previous = table.get(accountId);
+    table.set(accountId, { until: Math.max(previous?.generation === generation ? previous.until : 0, until), generation });
   }
-  /** Record consecutive 429 refusal strikes (reset on 2xx) and escalate admission backoff across repeats. */
+  function liveDeadline(table: Map<string, Deadline> | undefined, accountId: string, now: number): number | undefined {
+    const row = table?.get(accountId);
+    if (!row) return undefined;
+    const credential = getAccountCredential(instance, accountId);
+    if (row.until <= now || !credential || credentialGeneration(credential) !== row.generation) {
+      table!.delete(accountId); return undefined;
+    }
+    return row.until;
+  }
+  function pauseAnthropicRateAdmission(accountId: string, until: number): void {
+    setDeadline(pauses ??= new Map(), accountId, until);
+  }
+  /**
+   * Record consecutive 429 refusal strikes (reset on 2xx) and escalate backoff across repeats. The caller
+   * classifies the refusal: a repeat of a headerless one (`request-scoped-unknown`) only steers new
+   * placements away, because that refusal is evidence about its request and the account still serves the
+   * sessions bound to it. A transient or stated delay pauses admission for everyone.
+   */
   function recordAnthropicRateRefusal(
     accountId: string,
     now: number,
-    options?: { minPauseMs?: number },
-  ): { strikes: number; pauseUntil: number | undefined } | undefined {
+    options: { kind: AnthropicRateLimitKind; minPauseMs?: number },
+  ): { strikes: number; pauseUntil: number | undefined; steerUntil: number | undefined } | undefined {
     const credential = getAccountCredential(instance, accountId);
     if (!credential) return undefined;
     const generation = credentialGeneration(credential);
@@ -56,48 +76,51 @@ function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
     const prev = table.get(accountId);
     const count = prev && prev.generation === generation && now - prev.lastAt <= ANTHROPIC_DETOUR_GRACE_MS ? prev.count + 1 : 1;
     table.set(accountId, { count, lastAt: now, generation });
-    const baseMs = options?.minPauseMs ?? 0;
+    const baseMs = options.minPauseMs ?? 0;
     // A repeat whose stated delay is already 15 s or more starts one doubling higher.
     const statedDelayEscalatedMs = baseMs >= 15_000 && count >= 2 ? Math.min(120_000, 15_000 * 2 ** (count - 1)) : 0;
     const repeatEscalatedMs = count >= 2 ? Math.min(120_000, 15_000 * 2 ** (count - 2)) : 0;
     const pauseMs = Math.max(baseMs, statedDelayEscalatedMs, repeatEscalatedMs);
-    let pauseUntil: number | undefined;
-    if (pauseMs > 0) {
-      pauseUntil = now + pauseMs;
-      pauseAnthropicRateAdmission(accountId, pauseUntil);
+    if (pauseMs === 0) return { strikes: count, pauseUntil: undefined, steerUntil: undefined };
+    const until = now + pauseMs;
+    if (options.kind === "request-scoped-unknown" && baseMs === 0) {
+      setDeadline(steers ??= new Map(), accountId, until);
+      return { strikes: count, pauseUntil: undefined, steerUntil: until };
     }
-    return { strikes: count, pauseUntil };
+    pauseAnthropicRateAdmission(accountId, until);
+    return { strikes: count, pauseUntil: until, steerUntil: undefined };
   }
   function noteAnthropicRateSuccess(accountId: string): void {
     strikes?.delete(accountId);
   }
   function anthropicRatePauseUntil(accountId: string, now = Date.now()): number | undefined {
-    const pause = pauses?.get(accountId);
-    if (!pause) return undefined;
-    const credential = getAccountCredential(instance, accountId);
-    if (pause.until <= now || !credential || credentialGeneration(credential) !== pause.generation) {
-      pauses!.delete(accountId); return undefined;
-    }
-    return pause.until;
+    return liveDeadline(pauses, accountId, now);
   }
-  function clearAnthropicRatePauses(): void { pauses = undefined; strikes = undefined; }
+  function anthropicSteerUntil(accountId: string, now = Date.now()): number | undefined {
+    return liveDeadline(steers, accountId, now);
+  }
+  function clearAnthropicRatePauses(): void { pauses = undefined; steers = undefined; strikes = undefined; }
   function reconcileAnthropicRatePauses(context: GenerationContext): number {
     let removed = 0;
-    for (const id of pauses?.keys() ?? []) {
-      if (context.oauthAccountKeys.has(`${instance}\0${id}`)) continue;
-      pauses!.delete(id); removed++;
+    for (const table of [pauses, steers]) {
+      for (const id of table?.keys() ?? []) {
+        if (context.oauthAccountKeys.has(`${instance}\0${id}`)) continue;
+        table!.delete(id); removed++;
+      }
     }
     for (const id of strikes?.keys() ?? []) if (!context.oauthAccountKeys.has(`${instance}\0${id}`)) strikes!.delete(id);
     return removed;
   }
   function sweepExpiredAnthropicRatePauses(now = Date.now()): number {
     let removed = 0;
-    for (const [id, pause] of pauses ?? []) if (pause.until <= now) { pauses!.delete(id); removed++; }
+    for (const table of [pauses, steers]) {
+      for (const [id, row] of table ?? []) if (row.until <= now) { table!.delete(id); removed++; }
+    }
     for (const [id, row] of strikes ?? []) if (now - row.lastAt > ANTHROPIC_DETOUR_GRACE_MS) strikes!.delete(id);
     return removed;
   }
   return Object.freeze({ instance, pauseAnthropicRateAdmission, recordAnthropicRateRefusal, noteAnthropicRateSuccess,
-    anthropicRatePauseUntil,
+    anthropicRatePauseUntil, anthropicSteerUntil,
     clearAnthropicRatePauses, reconcileAnthropicRatePauses, sweepExpiredAnthropicRatePauses });
 }
 export type AnthropicRatePolicy = ReturnType<typeof createAnthropicRatePolicy>;
@@ -125,5 +148,8 @@ export function pauseAnthropicRateAdmission(accountId: string, until: number): v
 }
 export function anthropicRatePauseUntil(accountId: string, now = Date.now()): number | undefined {
   return anthropicRatePolicyFor("anthropic").anthropicRatePauseUntil(accountId, now);
+}
+export function anthropicSteerUntil(accountId: string, now = Date.now()): number | undefined {
+  return anthropicRatePolicyFor("anthropic").anthropicSteerUntil(accountId, now);
 }
 export function clearAnthropicRatePauses(): void { anthropicRatePolicyFor("anthropic").clearAnthropicRatePauses(); }
