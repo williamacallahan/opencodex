@@ -1479,16 +1479,38 @@ export async function removeCredential(provider: string): Promise<"removed" | "n
 // Multi-account API
 // ---------------------------------------------------------------------------
 
+function cloneCredential(cred: OAuthCredentials): OAuthCredentials {
+  const copy: OAuthCredentials = { ...cred };
+  if (cred.workbuddy) copy.workbuddy = { ...cred.workbuddy };
+  if (cred.anthropicIdentity) copy.anthropicIdentity = { ...cred.anthropicIdentity };
+  if (cred.kiro) copy.kiro = { ...cred.kiro };
+  if (cred.muse) copy.muse = { ...cred.muse };
+  return copy;
+}
+
+function cloneAccount(account: ProviderAccount): ProviderAccount {
+  const copy: ProviderAccount = {
+    ...account,
+    credential: cloneCredential(account.credential),
+  };
+  if (account.pauseDetails) copy.pauseDetails = { ...account.pauseDetails };
+  return copy;
+}
+
 // The loaded store is shared with every reader through the stat-validated cache, so each getter hands out a
 // detached copy of only what was asked for; a caller editing it cannot change the next read.
 export function getAccountSet(provider: string): ProviderAccountSet | null {
   const set = loadAuthStore()[provider];
-  return set ? structuredClone(set) : null;
+  if (!set) return null;
+  return {
+    ...set,
+    accounts: set.accounts.map(cloneAccount),
+  };
 }
 
 export function listAccounts(provider: string): ProviderAccount[] {
   const accounts = loadAuthStore()[provider]?.accounts;
-  return accounts ? structuredClone(accounts) : [];
+  return accounts ? accounts.map(cloneAccount) : [];
 }
 
 export function listLiveOAuthAccountKeys(
@@ -1504,7 +1526,7 @@ export function listLiveOAuthAccountKeys(
 
 export function getAccountCredential(provider: string, accountId: string): OAuthCredentials | null {
   const credential = loadAuthStore()[provider]?.accounts.find(a => a.id === accountId)?.credential;
-  return credential ? structuredClone(credential) : null;
+  return credential ? cloneCredential(credential) : null;
 }
 
 /**
@@ -1521,7 +1543,7 @@ export function getAccountCredentialWithStatus(
   const account = loadAuthStore()[provider]?.accounts.find(a => a.id === accountId);
   if (!account?.credential) return null;
   return {
-    credential: structuredClone(account.credential),
+    credential: cloneCredential(account.credential),
     needsReauth: account.needsReauth === true,
     paused: account.paused === true,
   };

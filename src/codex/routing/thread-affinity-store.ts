@@ -231,7 +231,7 @@ function withComboTable<T>(
     const before = prepareAffinityFile(s.home, s.comboToken);
     db = new Database(path);
     assertWritableFile(s.comboToken, before);
-    db.exec("PRAGMA busy_timeout=0; PRAGMA secure_delete=ON; BEGIN IMMEDIATE");
+    db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000; PRAGMA secure_delete=ON; BEGIN IMMEDIATE");
     const schema = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master ORDER BY name LIMIT 3").all().map(row => row.sql);
     if (!schema.length) db.exec(comboSchema);
     else if (schema.length === 1 && schema[0] === oldComboSchema) db.exec("ALTER TABLE combo_pins ADD COLUMN store TEXT; ALTER TABLE combo_pins ADD COLUMN proofs TEXT");
@@ -268,7 +268,7 @@ function open(s: Scope): void {
   try {
     const before = prepareAffinityFile(s.home, s.token);
     db = new Database(path);
-    db.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+    db.exec("PRAGMA busy_timeout = 0; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000; BEGIN IMMEDIATE");
     const version = (
       db.query("PRAGMA user_version").get() as { user_version: number }
     ).user_version;

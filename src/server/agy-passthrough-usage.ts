@@ -54,7 +54,7 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       // without the field must not clobber an earlier positive cached count (#1550, #1549).
       latest = usageFromGemini({ cachedContentTokenCount: latest?.cachedInputTokens ?? 0, ...raw } as Record<string, number>);
     }
-  });
+  }, payload => payload.includes("usageMetadata") || (!servingModel && payload.includes("modelVersion")));
   // Fixed-size output blocks, so a highly compressible body cannot expand into one large buffer.
   const decoder = format === "gzip" ? createGunzip({ chunkSize: 16_384 })
     : format === "deflate" ? createInflate({ chunkSize: 16_384 }) : undefined;

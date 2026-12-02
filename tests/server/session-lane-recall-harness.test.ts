@@ -238,7 +238,7 @@ describe("#820 concurrent tool-recall session harness", () => {
 
   test("64 burst independent sessions preserve protocol isolation within the lane cap", async () => {
     const measured = await runRecallWave(64);
-    expect(MAX_ACTIVE_SESSION_LANES).toBe(256);
+    expect(MAX_ACTIVE_SESSION_LANES).toBe(1024);
     expect(measured.lanePeakBytes).toBe(2048);
   });
 

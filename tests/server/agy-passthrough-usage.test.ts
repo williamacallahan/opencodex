@@ -240,4 +240,27 @@ describe("agy generation usage", () => {
     expect(answer.row.usage).toMatchObject({ inputTokens: 150_000, outputTokens: 42, cachedInputTokens: 120_000 });
     expect(answer.line).toContain("cached_tokens=120000");
   });
+
+  test("preserves modelVersion and trailing usageMetadata across hundreds of skipped delta chunks", async () => {
+    const modelChunk = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash", candidates: [{ content: { parts: [{ text: "start" }] } }] } })}\n\n`;
+    const deltas = Array.from({ length: 300 }, (_, i) =>
+      `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash", candidates: [{ content: { parts: [{ text: `tok-${i}` }] } }] } })}\n\n`,
+    ).join("");
+    const finalChunk = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash", usageMetadata: metadata } })}\n\n`;
+    const body = modelChunk + deltas + finalChunk;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        // Split across small irregular byte slices so SSE lines cross chunk boundaries.
+        const bytes = new TextEncoder().encode(body);
+        for (let offset = 0; offset < bytes.byteLength; offset += 53) {
+          controller.enqueue(bytes.subarray(offset, Math.min(offset + 53, bytes.byteLength)));
+        }
+        controller.close();
+      },
+    });
+    reply = () => new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    const answer = await send("streamGenerateContent");
+    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
+    expect(answer.line).toContain("served_model=gemini-3.8-flash");
+  });
 });

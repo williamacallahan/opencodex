@@ -33,7 +33,7 @@ import { usageLedgerAdmissionStatus, usageLedgerUnderPressure } from "../usage/l
 // ---------------------------------------------------------------------------
 
 export { MAX_ACTIVE_TURNS };
-export const MAX_ACTIVE_SESSION_LANES = 256;
+export const MAX_ACTIVE_SESSION_LANES = 1024;
 export const SESSION_LANE_ID_BYTES = 32;
 const turnGate = createAdmissionGate("active_turns", MAX_ACTIVE_TURNS);
 export interface ActiveTurnLease extends AdmissionLease {

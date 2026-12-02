@@ -7,7 +7,7 @@ import { createHash, randomInt } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { admissionFields, resolveDataPlaneAdmissionSecret, withRequestAttribution, type DataPlaneAdmission } from "./auth-cors";
 import { admissionScopeDenial } from "./admission-model-scope";
-import { readBoundedRequestBytes } from "./index/bounded-request";
+import { decodeRelayTransportBody, readBoundedRequestBytes } from "./index/bounded-request";
 import { isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
@@ -431,7 +431,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     let bytes: Uint8Array<ArrayBuffer> | null;
     try {
       bytes = await readBoundedRequestBytes(req, MAX_DEVIN_REQUEST_BYTES, uploadAbort.signal, {
-        chunkIdleTimeoutMs: Math.min(20_000, devinUploadDeadlineMs),
+        chunkIdleTimeoutMs: Math.min(60_000, devinUploadDeadlineMs),
         onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
       });
     } finally {
@@ -445,6 +445,10 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       return refuseLocal(413, "request body exceeds the pass-through limit");
     }
     if (req.signal.aborted) return refuseLocal(499, "request cancelled");
+    const relayDecoded = await decodeRelayTransportBody(req, bytes, MAX_DEVIN_REQUEST_BYTES);
+    bytes = null;
+    if (!relayDecoded.ok) return refuseLocal(relayDecoded.status, relayDecoded.message);
+    let sendInput: Uint8Array<ArrayBuffer> | null = relayDecoded.bytes;
 
     const incomingAuth = req.headers.get("authorization") ?? "";
     const authenticated = incomingAuth.length > 0;
@@ -456,15 +460,16 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       return refuseLocal(429, "every pooled Devin account is cooling down", { "retry-after": String(choice.retryAfterSeconds) });
     }
 
-    let outgoingBody: Uint8Array = bytes;
+    let outgoingBody: Uint8Array | null = sendInput;
     if (authenticated) {
       const rewritten = rewriteRequestBody(
-        bytes, req.headers.get("content-type"), req.headers.get("content-encoding"),
+        sendInput, req.headers.get("content-type"), req.headers.get("content-encoding"),
         req.headers.get("connect-content-encoding"), choice.apiKey,
       );
       if (rewritten === null) return refuseLocal(415, "unsupported or malformed Devin Connect-RPC request body");
       outgoingBody = rewritten;
     }
+    sendInput = null;
 
     const headers = messagesEndToEndHeaders(req.headers, true);
     for (const name of [...headers.keys()]) {
@@ -472,6 +477,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
         headers.delete(name);
       }
     }
+    if (relayDecoded.decoded) headers.set("content-length", String(outgoingBody.byteLength));
     if (authenticated) headers.set("authorization", `Basic ${choice.apiKey}-${choice.apiKey}`);
     const responseMask = createPassthroughMask(headers, choice.apiKey);
 
@@ -541,6 +547,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
         pinnedAddress,
       );
     } catch (error) {
+      outgoingBody = null;
       const cancelled = req.signal.aborted || controller.signal.aborted;
       if (inferenceAttempt.attempt.sendCount > 0) {
         inferenceAttempt.attempt.failureCause = "transport-ambiguous";
@@ -552,6 +559,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       if (isDraining()) return refuse(503, "hub is restarting");
       return cancelled ? refuse(499, "request cancelled") : refuse(503, "could not reach Devin upstream");
     }
+    outgoingBody = null;
 
     try {
       upstreamStatus = upstream.status;

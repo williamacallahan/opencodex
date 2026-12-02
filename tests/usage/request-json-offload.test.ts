@@ -4,7 +4,7 @@ import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
 import { DuplicateJsonKeyError, readBoundedJsonRequestBody } from "../../src/server/request-decompress";
 import { resetOptionalShutdownHooksForTests, runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
-import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStateForTests as offThreadParseStats } from "../../src/server/request-json-offload";
+import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStateForTests as offThreadParseStats, setOffThreadWorkerLimitForTests } from "../../src/server/request-json-offload";
 
 const MAX = 64 * 1024 * 1024;
 afterAll(() => { runOptionalShutdownHooks(); resetOptionalShutdownHooksForTests(); });
@@ -142,31 +142,49 @@ describe("large JSON request bodies parse off the serving thread", () => {
   });
 
   test("a job queued behind another and aborted before its turn is never posted", async () => {
-    const before = offThreadParseStats();
-    const first = new AbortController();
-    const second = new AbortController();
-    const running = readWithSignal(large, first.signal);
-    await until(() => offThreadParseStats().inFlight === 1);
-    const waiting = readWithSignal(bytes, second.signal);
-    await until(() => offThreadParseStats().queued === 1);
-    expect(offThreadParseStats().posted).toBe(before.posted + 1);
-    second.abort(new Error("queued client gone"));
-    await expect(waiting).rejects.toThrow("queued client gone");
-    expect(offThreadParseStats().queued).toBe(0);
-    expect(((await running) as { messages: unknown[] }).messages.length).toBeGreaterThan(0);
-    expect(offThreadParseStats().posted).toBe(before.posted + 1);
-    expect(offThreadParseStats().offloaded).toBe(before.offloaded + 1);
+    setOffThreadWorkerLimitForTests(1);
+    try {
+      const before = offThreadParseStats();
+      const first = new AbortController();
+      const second = new AbortController();
+      const running = readWithSignal(large, first.signal);
+      await until(() => offThreadParseStats().inFlight === 1);
+      const waiting = readWithSignal(bytes, second.signal);
+      await until(() => offThreadParseStats().queued === 1);
+      expect(offThreadParseStats().posted).toBe(before.posted + 1);
+      second.abort(new Error("queued client gone"));
+      await expect(waiting).rejects.toThrow("queued client gone");
+      expect(offThreadParseStats().queued).toBe(0);
+      expect(((await running) as { messages: unknown[] }).messages.length).toBeGreaterThan(0);
+      expect(offThreadParseStats().posted).toBe(before.posted + 1);
+      expect(offThreadParseStats().offloaded).toBe(before.offloaded + 1);
+    } finally {
+      setOffThreadWorkerLimitForTests(undefined);
+    }
   });
 
-  test("concurrent large bodies are posted one at a time and each completes", async () => {
-    const before = offThreadParseStats();
-    const a = readWithSignal(large, new AbortController().signal);
-    await until(() => offThreadParseStats().inFlight === 1);
-    const b = readWithSignal(bytes, new AbortController().signal);
-    await until(() => offThreadParseStats().queued === 1);
-    expect(offThreadParseStats().posted).toBe(before.posted + 1);
-    await Promise.all([a, b]);
-    expect(offThreadParseStats().posted).toBe(before.posted + 2);
-    expect(offThreadParseStats().offloaded).toBe(before.offloaded + 2);
+  test("concurrent large bodies are posted one at a time when capped and run in parallel across workers by default", async () => {
+    setOffThreadWorkerLimitForTests(1);
+    try {
+      const before = offThreadParseStats();
+      const a = readWithSignal(large, new AbortController().signal);
+      await until(() => offThreadParseStats().inFlight === 1);
+      const b = readWithSignal(bytes, new AbortController().signal);
+      await until(() => offThreadParseStats().queued === 1);
+      expect(offThreadParseStats().posted).toBe(before.posted + 1);
+      await Promise.all([a, b]);
+      expect(offThreadParseStats().posted).toBe(before.posted + 2);
+      expect(offThreadParseStats().offloaded).toBe(before.offloaded + 2);
+    } finally {
+      setOffThreadWorkerLimitForTests(undefined);
+    }
+
+    const beforeParallel = offThreadParseStats();
+    const p1 = readWithSignal(large, new AbortController().signal);
+    const p2 = readWithSignal(bytes, new AbortController().signal);
+    const p3 = readWithSignal(bytes, new AbortController().signal);
+    const results = await Promise.all([p1, p2, p3]);
+    expect(results).toHaveLength(3);
+    expect(offThreadParseStats().offloaded).toBe(beforeParallel.offloaded + 3);
   });
 });

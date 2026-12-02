@@ -669,7 +669,7 @@ export function createOwnedFileSpendJournal(storage: SpendLedgerStorage): SpendJ
           fd = openSync(temp, "wx", 0o600);
           created = true;
           journalFaultForTests?.("write", temp);
-          writeFileSync(fd, lines.map((line) => line + "\n").join(""), { encoding: "utf8" });
+          writeFileSync(fd, lines.length > 0 ? `${lines.join("\n")}\n` : "", { encoding: "utf8" });
           closeSync(fd);
           fd = undefined;
           journalFaultForTests?.("validate", temp);
