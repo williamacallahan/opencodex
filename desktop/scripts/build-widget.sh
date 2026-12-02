@@ -46,7 +46,8 @@ fi
 # Keep per-arch SwiftPM scratch and manifest caches inside the gitignored app/.build tree so
 # incremental builds reuse compiled modules without colliding across worktrees, and serialize
 # concurrent invocations before touching shared caches or output_dir.
-build_root="$package_dir/.build/widget-cache/$configuration"
+cache_root="$package_dir/.build/widget-cache"
+build_root="$cache_root/$configuration"
 mkdir -p "$build_root"
 
 tmp_base="${TMPDIR:-/tmp}"
@@ -57,6 +58,9 @@ cleanup() {
   local pid
   for pid in "${build_pids[@]+"${build_pids[@]}"}"; do
     if kill -0 "$pid" 2>/dev/null; then
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -TERM -P "$pid" 2>/dev/null || true
+      fi
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
     fi
@@ -68,7 +72,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-lock_file="$build_root/.lock"
+lock_file="$cache_root/.lock"
 exec 9>"$lock_file"
 if command -v flock >/dev/null 2>&1; then
   flock 9
@@ -88,7 +92,7 @@ run_swift_build() {
   local scratch="$build_root/$arch"
   # Isolate SwiftPM cache and manifest cache per arch so concurrent arm64 and x86_64 builds
   # never contend on ~/Library/Caches/org.swift.swiftpm SQLite databases.
-  swift build \
+  exec swift build \
     --package-path "$package_dir" \
     --scratch-path "$scratch" \
     --cache-path "$scratch/cache" \
@@ -124,9 +128,10 @@ if [[ "$universal" == "1" ]]; then
   # Close lock fd 9 in background subshells so lingering toolchain children never hold the lock.
   ( exec 9>&-; run_swift_build arm64 "$arm64_log" ) &
   arm64_pid=$!
+  build_pids+=("$arm64_pid")
   ( exec 9>&-; run_swift_build x86_64 "$x86_64_log" ) &
   x86_64_pid=$!
-  build_pids=("$arm64_pid" "$x86_64_pid")
+  build_pids+=("$x86_64_pid")
 
   arm64_status=0
   wait "$arm64_pid" || arm64_status=$?
