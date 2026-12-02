@@ -12,10 +12,15 @@ prefix on the public listener only, through one dynamic-import line in
   `google-antigravity` is refused. The inbound `User-Agent` must start with `antigravity/`. Only
   `POST /v1internal:<method>` paths exist; anything else is a local 404. The active-turn lease is taken
   after those checks and before the request body is read, so a request already uploading when a hub drain
-  starts is a turn the drain waits for instead of a 503 refused at the end of its upload. At most 64
-  uploads hold a turn at once, so a burst of slow uploads cannot occupy every slot of the 256-turn gate
-  and refuse unrelated inference, and an upload that has not finished within 120 seconds is refused with
-  408 and its turn is released, well inside the hub's 240-second shutdown deadline. Every refusal the
+  starts is a turn the drain waits for instead of a 503 refused at the end of its upload. At most 192
+  bulk or unbounded uploads (`streamGenerateContent`, `generateContent`, `countTokens`, or `Content-Length > 16 KiB`)
+  hold a turn at once under the shared `inboundBodyBudget`, kept well below the 1,024-turn gate so a burst
+  of slow uploads cannot occupy every slot and refuse unrelated inference, while tiny `<= 16 KiB` non-generation
+  control RPCs bypass that upload cap so control traffic never starves. Upload reads enforce a 120-second
+  total deadline and a 60-second chunk-idle timeout (`408`), release buffered request bytes immediately after
+  upstream send completes so SSE streams never retain multi-MB uploads, and decode optional hop-by-hop relay
+  compression (`X-OpenCodex-Relay-Encoding: gzip|zstd`, advertised on `/readyz` as `relay-body-encoding/1`)
+  before forwarding uncompressed bytes with an updated `Content-Length`. Every refusal the
   lane decides before sending logs one `[agy-passthrough] local refusal` line carrying the request id,
   status, a reason slug and elapsed milliseconds; it never carries the path (which holds the hub key),
   the body or the account.

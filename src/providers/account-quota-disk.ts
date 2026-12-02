@@ -37,10 +37,10 @@ export const DISK_MAX_AGE_MS = 6 * 60 * 60_000;
  * one. It is kept past a weekly window so restarts never blank valid active reset windows.
  */
 const AGY_OBSERVATION_MAX_AGE_MS = PASSIVE_OBSERVATION_MAX_AGE_MS;
-const PERSIST_DEBOUNCE_MS = 250;
+const PERSIST_DEBOUNCE_MS = 2_000;
 const FLUSH_BOUND_MS = 500;
-/** Match the reset ledger's maximum deferral under sustained quota observations. */
-const MAX_PERSIST_DEFERRAL_MS = 1_000;
+/** Match the Codex quota snapshot's maximum deferral under sustained quota observations. */
+const MAX_PERSIST_DEFERRAL_MS = 10_000;
 
 /** Private Anthropic ownership metadata in the existing snapshot, never in quota DTOs. */
 export type AnthropicPersistedQuota = ProviderQuota & { anthropicCredentialGeneration?: string };

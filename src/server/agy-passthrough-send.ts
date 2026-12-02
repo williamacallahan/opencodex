@@ -18,6 +18,7 @@ export function createPassthroughPayloadObserver(
   contentEncoding: string | null,
   maxJsonBytes: number,
   onPayload: (payload: unknown) => void,
+  shouldParse?: (payload: string) => boolean,
 ): { observe(chunk: Uint8Array): void; finish(): void } {
   const ct = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
   const unencoded = !contentEncoding || contentEncoding.trim().toLowerCase() === "identity";
@@ -32,18 +33,34 @@ export function createPassthroughPayloadObserver(
   const flush = () => {
     if (!dropping) {
       const payload = sseFieldValue(line.trimEnd(), "data");
-      if (payload) inspect(payload);
+      if (payload && (!shouldParse || shouldParse(payload))) inspect(payload);
     }
     line = "";
     dropping = false;
   };
   const accept = (text: string) => {
-    for (const part of text.split(/(?<=\n)/)) {
-      const complete = part.endsWith("\n");
-      const content = complete ? part.slice(0, -1) : part;
-      if (!dropping && line.length + content.length <= 64 * 1024) line += content;
-      else { line = ""; dropping = true; }
-      if (complete) flush();
+    let start = 0;
+    while (start < text.length) {
+      const nl = text.indexOf("\n", start);
+      if (nl === -1) {
+        const contentLen = text.length - start;
+        if (!dropping && line.length + contentLen <= 64 * 1024) {
+          line += start === 0 ? text : text.slice(start);
+        } else {
+          line = "";
+          dropping = true;
+        }
+        break;
+      }
+      const contentLen = nl - start;
+      if (!dropping && line.length + contentLen <= 64 * 1024) {
+        line += text.slice(start, nl);
+      } else {
+        line = "";
+        dropping = true;
+      }
+      flush();
+      start = nl + 1;
     }
   };
   return {
@@ -65,8 +82,8 @@ export function createPassthroughPayloadObserver(
 const AGENT_OPTIONS = {
   keepAlive: true,
   keepAliveMsecs: 10_000,
-  maxSockets: 256,
-  maxFreeSockets: 32,
+  maxSockets: 512,
+  maxFreeSockets: 64,
   scheduling: "lifo" as const,
 };
 export const DEFAULT_AGY_CONNECT_TIMEOUT_MS = 15_000;

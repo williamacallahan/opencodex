@@ -16,7 +16,7 @@ import {
   resumeLedgerAppends,
 } from "../../src/usage/ledger-append";
 import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage/ledger-append-io";
-import { HELD_ROW_LIMIT } from "../../src/usage/ledger-append-journal-file";
+import { HELD_BYTE_LIMIT, HELD_ROW_LIMIT } from "../../src/usage/ledger-append-journal-file";
 import {
   appendUsageEntry,
   readRecentUsageEntries,
@@ -446,7 +446,7 @@ describe("an active fenced appender", () => {
     activateFencedLedgerAppends();
     const { fence, detachedFd } = freezeLedgerAppends();
     expect(detachedFd).toBeUndefined();
-    const huge = `${"x".repeat(8 * 1024 * 1024 + 1)}\n`;
+    const huge = `${"x".repeat(HELD_BYTE_LIMIT + 1)}\n`;
     expect(() => appendFencedLedgerRow(huge, () => {})).toThrow(expect.objectContaining({ code: "ENOBUFS" }));
     const stranger = join(home, "stranger.jsonl");
     writeFileSync(stranger, "", { mode: 0o600 });

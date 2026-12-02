@@ -24,7 +24,8 @@ import { resolvePublicAddresses } from "../lib/destination-policy";
 import { logUnlabelledGenerateShape, type JsonScanners } from "./agy-unlabelled-shape";
 import { observeAgyUsage } from "./agy-passthrough-usage";
 import { withBodyHarnessSession, withHubWorkloadOperation } from "./request-attribution";
-import { readBoundedRequestBytes } from "./index/bounded-request";
+import { decodeRelayTransportBody, readBoundedRequestBytes } from "./index/bounded-request";
+import { inboundBodyBudget, type InboundBodyLease } from "./inbound-body-budget";
 import { inferenceRefused, isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
@@ -85,10 +86,13 @@ export function setAgyUploadDeadlineMsForTests(value: number | undefined): void 
   agyUploadDeadlineMs = value ?? AGY_UPLOAD_DEADLINE_MS;
 }
 /**
- * Uploads allowed to hold a turn at once, kept below the 256-turn gate so a burst of slow uploads
- * cannot occupy every slot and refuse unrelated inference. `agy` sends a handful at a time.
+ * Uploads allowed to hold a turn at once, kept well below the 1,024-turn gate so a burst of slow
+ * uploads cannot occupy every slot and refuse unrelated inference. Small non-generation RPCs bypass
+ * this bulk-upload cap so control calls never starve behind large prompt uploads.
  */
-const MAX_CONCURRENT_AGY_UPLOADS = 64;
+const MAX_CONCURRENT_AGY_UPLOADS = 192;
+const AGY_CONTROL_RPC_MAX_DECLARED_BYTES = 16 * 1024;
+const AGY_DEFAULT_UPLOAD_RESERVE_BYTES = 4 * 1024 * 1024;
 let agyMaxConcurrentUploads = MAX_CONCURRENT_AGY_UPLOADS;
 let agyUploadsInFlight = 0;
 /** Test-only: shrink the concurrent-upload bound so the refusal is reachable in one test. */
@@ -837,26 +841,39 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   if (!nativeHarnessOnly()) return refuseLocal(503, "the agy pass-through requires nativeHarnessOnly on this hub", "harness-switch");
   if (req.method !== "POST") return refuseLocal(405, "Cloud Code calls are POST", "method");
 
-  if (agyUploadsInFlight >= agyMaxConcurrentUploads) {
+  const rawContentLength = req.headers.get("content-length");
+  let declaredBytes: number | undefined;
+  if (rawContentLength !== null) {
+    const parsedLength = Number(rawContentLength.trim());
+    if (Number.isInteger(parsedLength) && parsedLength >= 0) declaredBytes = parsedLength;
+  }
+  const bulkUpload = PROJECT_REQUIRED.test(parts.method)
+    || declaredBytes === undefined
+    || declaredBytes > AGY_CONTROL_RPC_MAX_DECLARED_BYTES;
+  if (bulkUpload && agyUploadsInFlight >= agyMaxConcurrentUploads) {
     return refuseLocal(503, "too many Antigravity uploads are in flight; retry", "upload-capacity");
   }
   // The turn is taken before the body read, so a request that is already uploading when a hub drain
   // starts is an active turn the drain waits for, instead of a 503 refused at the end of its upload.
   // The upload deadline bounds that occupancy inside the shutdown deadline, at most
-  // MAX_CONCURRENT_AGY_UPLOADS uploads hold a turn at once, and every exit before the upstream stream
-  // starts releases the turn; `settle` releases it once an admitted stream ends.
+  // MAX_CONCURRENT_AGY_UPLOADS bulk uploads hold a turn at once, and every exit before the upstream
+  // stream starts releases the turn; `settle` releases it once an admitted stream ends.
   const lease = tryAdmitTurn(undefined, req.signal);
   if (!lease) {
     const reason = isDraining() ? "draining" : inferenceRefused() ? "ledger-not-ready" : "turn-capacity";
     return refuseLocal(503, "hub is at its active-turn limit or restarting", reason);
   }
-  agyUploadsInFlight += 1;
-  let uploadSlotHeld = true;
+  let uploadSlotHeld = false;
+  if (bulkUpload) {
+    agyUploadsInFlight += 1;
+    uploadSlotHeld = true;
+  }
   const releaseUploadSlot = () => {
     if (!uploadSlotHeld) return;
     uploadSlotHeld = false;
     agyUploadsInFlight -= 1;
   };
+  let bodyLease: InboundBodyLease | null = null;
   let handedOff = false;
   // A throw anywhere between admission and the send must not keep the turn: the finally below owns it
   // until the streamed response hands it to settlement.
@@ -883,12 +900,32 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       uploadTerminal ??= "timeout";
       uploadAbort.abort(new Error("agy upload deadline"));
     }, agyUploadDeadlineMs);
-    let bytes: Uint8Array<ArrayBuffer> | null;
+    let bytes: Uint8Array<ArrayBuffer> | null = null;
     try {
+      if (bulkUpload) {
+        const reserveBytes = Math.min(
+          Math.max(1, declaredBytes ?? AGY_DEFAULT_UPLOAD_RESERVE_BYTES),
+          MAX_AGY_REQUEST_BYTES,
+          inboundBodyBudget.capacity(),
+        );
+        try {
+          bodyLease = await inboundBodyBudget.acquire(reserveBytes, uploadAbort.signal, agyUploadDeadlineMs);
+        } catch (error) {
+          if (uploadTerminal === "client-abort") return abandon(499, "request cancelled", "client-abort");
+          if (uploadTerminal === "timeout") return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
+          throw error;
+        }
+        if (bodyLease === null) {
+          if (uploadTerminal === "client-abort") return abandon(499, "request cancelled", "client-abort");
+          if (uploadTerminal === "timeout") return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
+          return abandon(503, "hub inbound body budget is saturated; retry", "upload-capacity");
+        }
+      }
       bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES, uploadAbort.signal, {
-        chunkIdleTimeoutMs: Math.min(20_000, agyUploadDeadlineMs),
+        chunkIdleTimeoutMs: Math.min(60_000, agyUploadDeadlineMs),
         onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
       });
+      if (bytes !== null) bodyLease?.shrink(bytes.byteLength);
     } finally {
       clearTimeout(uploadDeadline);
       req.signal.removeEventListener("abort", abortUploadOnClientAbort);
@@ -900,8 +937,16 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       return abandon(413, "request body exceeds the pass-through limit", "body-too-large");
     }
     if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+    const relayDecoded = await decodeRelayTransportBody(req, bytes, MAX_AGY_REQUEST_BYTES);
+    bytes = null;
+    if (!relayDecoded.ok) {
+      bodyLease?.release();
+      bodyLease = null;
+      return abandon(relayDecoded.status, relayDecoded.message, relayDecoded.reason);
+    }
+    let sendBytes: Uint8Array<ArrayBuffer> | null = relayDecoded.bytes;
     const caller = callerKey(admission, authorization);
-    const body = await agyBodyView(bytes, req.headers.get("content-encoding"), parts.method);
+    const body = await agyBodyView(sendBytes, req.headers.get("content-encoding"), parts.method);
     if (body === null) return abandon(415, "unsupported request content-encoding", "content-encoding");
     if (body.duplicateModel) return abandon(400, "request body must not contain duplicate top-level model fields", "duplicate-model");
     if (GENERATE_METHOD.test(parts.method) || body.model !== undefined) {
@@ -959,6 +1004,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       }
     }
     headers.set("authorization", `Bearer ${snapshot.accessToken}`);
+    if (relayDecoded.decoded) headers.set("content-length", String(sendBytes.byteLength));
     let responseMask = createPassthroughMask(headers, snapshot.accessToken);
 
     const start = Date.now();
@@ -1048,7 +1094,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         upstream = await sendExactly(
           targetUrl,
           headers,
-          bytes,
+          sendBytes!,
           controller.signal,
           GENERATE_METHOD.test(parts.method) ? undefined : DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
           undefined,
@@ -1107,6 +1153,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
                 quotaLogin = agyLogin(activeAccountId);
                 snapshot = altSnapshot;
                 headers.set("authorization", `Bearer ${snapshot.accessToken}`);
+    if (relayDecoded.decoded) headers.set("content-length", String(sendBytes.byteLength));
                 responseMask = createPassthroughMask(headers, snapshot.accessToken);
                 logCtx.accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
                 logCtx.affinity = "detour";
@@ -1119,6 +1166,9 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       }
       break;
     }
+    sendBytes = null;
+    bodyLease?.release();
+    bodyLease = null;
     if (!upstream) {
       settle(503);
       return refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable", {}, true);
@@ -1206,6 +1256,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     handedOff = true;
     return response;
   } finally {
+    bodyLease?.release();
+    bodyLease = null;
     releaseUploadSlot();
     if (!handedOff) lease.release();
   }

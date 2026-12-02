@@ -23,6 +23,7 @@
 import { LINK_MANAGEMENT_READ_PATHS } from "../link/management-routes";
 import { LINK_PEER_REPORT_VERSION } from "../link/peer-report";
 import { LINK_RELAY_AUTH_VERSION } from "../link/relay-auth";
+import { RELAY_BODY_ENCODING_FEATURE, RELAY_BODY_ENCODING_SUPPORTED } from "../server/index/bounded-request";
 import { MANAGEMENT_ROUTES, type ManagementRoute } from "../server/management/route-registry";
 import { SERVED_BY_HEADER_EMITTED } from "./served-by";
 
@@ -36,6 +37,7 @@ export interface PeerFeatureSources {
   readonly servedByHeaderEmitted: boolean;
   readonly relayAuthVersion: string;
   readonly linkPeerReportVersion: string;
+  readonly relayBodyEncodingSupported: boolean;
 }
 
 /** One feature: its id when the sources say it is served, otherwise null. */
@@ -49,6 +51,7 @@ export const PEER_FEATURES: readonly PeerFeature[] = [
   s => s.servedByHeaderEmitted ? "served-by-header" : null,
   s => `relay-auth/${s.relayAuthVersion}`,
   s => `link-peer-report/${s.linkPeerReportVersion}`,
+  s => s.relayBodyEncodingSupported ? RELAY_BODY_ENCODING_FEATURE : null,
 ];
 
 export function currentPeerFeatureSources(): PeerFeatureSources {
@@ -58,6 +61,7 @@ export function currentPeerFeatureSources(): PeerFeatureSources {
     servedByHeaderEmitted: SERVED_BY_HEADER_EMITTED,
     relayAuthVersion: LINK_RELAY_AUTH_VERSION,
     linkPeerReportVersion: LINK_PEER_REPORT_VERSION,
+    relayBodyEncodingSupported: RELAY_BODY_ENCODING_SUPPORTED,
   };
 }
 

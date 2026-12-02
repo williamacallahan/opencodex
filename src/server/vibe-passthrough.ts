@@ -18,7 +18,7 @@ import {
 import { admissionScopeDenial, resolveAdmissionModelScope, scopeAllowsProvider } from "./admission-model-scope";
 import { createPassthroughMask, maskNonOkPassthroughBody, scrubbedPassthroughHeaders } from "./passthrough-response-scrub";
 import { resolvePublicAddresses } from "../lib/destination-policy";
-import { readBoundedRequestBytes } from "./index/bounded-request";
+import { decodeRelayTransportBody, readBoundedRequestBytes } from "./index/bounded-request";
 import { readBoundedPrefix } from "./ws-bridge";
 import { withRequestLogId } from "./index/startup-warnings";
 import { beginInferenceAttempt } from "./inference/attempt";
@@ -317,6 +317,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
   try {
     disableResponsesRequestTimeout(req, ctx.server);
     let requestBytes: Uint8Array<ArrayBuffer> = new Uint8Array(0);
+    let relayDecoded = false;
     if (route.method === "POST") {
       const uploadAbort = new AbortController();
       let uploadTerminal: "timeout" | "client-abort" | undefined;
@@ -333,7 +334,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
       let bytes: Uint8Array<ArrayBuffer> | null;
       try {
         bytes = await readBoundedRequestBytes(req, MAX_VIBE_REQUEST_BYTES, uploadAbort.signal, {
-          chunkIdleTimeoutMs: Math.min(20_000, vibeUploadDeadlineMs),
+          chunkIdleTimeoutMs: Math.min(60_000, vibeUploadDeadlineMs),
           onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
         });
       } finally {
@@ -347,7 +348,11 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         return refuseLocal(413, "request body exceeds the pass-through limit");
       }
       if (req.signal.aborted) return refuseLocal(499, "request cancelled");
-      requestBytes = bytes;
+      const decodedResult = await decodeRelayTransportBody(req, bytes, MAX_VIBE_REQUEST_BYTES);
+      bytes = null;
+      if (!decodedResult.ok) return refuseLocal(decodedResult.status, decodedResult.message);
+      requestBytes = decodedResult.bytes;
+      relayDecoded = decodedResult.decoded;
     }
 
     const affinityHeader = req.headers.get("x-affinity");
@@ -461,6 +466,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     triedKeyIds.add(activeChoice.key.id);
     logCtx.accountLogLabel = activeChoice.accountLogLabel;
     const outgoingHeaders = buildOutgoingHeaders(req.headers, activeChoice.key.apiKey);
+    if (relayDecoded) outgoingHeaders.set("content-length", String(requestBytes.byteLength));
     finalOutgoingHeaders = outgoingHeaders;
 
     const inferenceAttempt = route.isInference
@@ -565,6 +571,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     }
     break;
   }
+  requestBytes = new Uint8Array(0);
 
   if (!upstream) {
     settle(503);

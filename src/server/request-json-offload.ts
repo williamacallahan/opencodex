@@ -19,9 +19,16 @@ import { DuplicateJsonKeyError, type JsonBodyParseRequest, type JsonBodyParseRes
  * a tree that cannot be cloned) the caller parses inline and the request is unaffected. A worker
  * that failed is not respawned for `FAULT_BACKOFF_MS`.
  */
-export const OFF_THREAD_PARSE_MIN_BYTES = 1024 * 1024;
+export const OFF_THREAD_PARSE_MIN_BYTES = 512 * 1024;
 const IDLE_TERMINATE_MS = 60_000;
 const FAULT_BACKOFF_MS = 30_000;
+const DEFAULT_MAX_WORKERS = 4;
+let maxWorkers = DEFAULT_MAX_WORKERS;
+
+/** Test-only: cap or restore the off-thread JSON parse worker pool size. */
+export function setOffThreadWorkerLimitForTests(limit: number | undefined): void {
+  maxWorkers = limit ?? DEFAULT_MAX_WORKERS;
+}
 
 export interface JsonParseJob { id: number; bytes: Uint8Array; request: JsonBodyParseRequest }
 export type JsonParseReply =
@@ -39,101 +46,153 @@ interface Job {
   reject(reason: unknown): void;
 }
 
-let worker: Worker | undefined;
+interface WorkerSlot {
+  worker: Worker;
+  current: Job | undefined;
+}
+
+const slots = new Set<WorkerSlot>();
+let shutdownHookRegistered = false;
 let nextId = 0;
 let retryAt = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
-/** Jobs waiting for their turn. They hold only the caller's own decoded bytes; the copy is made at dispatch. */
+/** Jobs waiting for an available worker slot. Held once (by their caller); copied only at dispatch. */
 const queue: Job[] = [];
-/** The one job the worker holds. */
-let current: Job | undefined;
 const stats = { offloaded: 0, inline: 0, posted: 0 };
 
-/**
- * Counters for tests: bodies parsed on the worker, eligible bodies that fell back to the serving
- * thread, jobs posted to the worker, the job in flight (0 or 1) and the jobs queued behind it.
- */
-export function offThreadParseStateForTests(): { offloaded: number; inline: number; posted: number; inFlight: number; queued: number } {
-  return { ...stats, inFlight: current ? 1 : 0, queued: queue.length };
+function activeInFlightCount(): number {
+  let count = 0;
+  for (const slot of slots) if (slot.current) count += 1;
+  return count;
 }
 
-function failAll(reason: unknown): void {
-  const jobs = [...(current ? [current] : []), ...queue];
-  current = undefined;
-  queue.length = 0;
+/**
+ * Counters for tests: bodies parsed on workers, eligible bodies that fell back to the serving
+ * thread, jobs posted to workers, jobs currently running in workers, and jobs queued behind them.
+ */
+export function offThreadParseStateForTests(): { offloaded: number; inline: number; posted: number; inFlight: number; queued: number } {
+  return { ...stats, inFlight: activeInFlightCount(), queued: queue.length };
+}
+
+function rejectPendingQueue(reason: unknown): void {
+  const jobs = queue.splice(0);
   for (const job of jobs) if (!job.cancelled) job.reject(reason);
 }
 
-function stopWorker(reason: unknown): void {
-  const old = worker;
-  worker = undefined;
+function stopWorkers(reason: unknown): void {
+  const all = [...slots];
+  slots.clear();
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = undefined;
-  old?.terminate();
-  failAll(reason);
+  const jobs = queue.splice(0);
+  for (const slot of all) {
+    if (slot.current) {
+      jobs.push(slot.current);
+      slot.current = undefined;
+    }
+    slot.worker.terminate();
+  }
+  for (const job of jobs) if (!job.cancelled) job.reject(reason);
 }
 
-function fault(reason: unknown): void {
-  retryAt = performance.now() + FAULT_BACKOFF_MS;
-  stopWorker(reason);
+function faultSlot(slot: WorkerSlot, reason: unknown): void {
+  if (!slots.has(slot)) return;
+  slots.delete(slot);
+  slot.worker.terminate();
+  const dropped = slot.current;
+  slot.current = undefined;
+  if (dropped && !dropped.cancelled) dropped.reject(reason);
+  if (slots.size === 0) {
+    retryAt = performance.now() + FAULT_BACKOFF_MS;
+    rejectPendingQueue(reason);
+  } else {
+    pump();
+  }
 }
 
 function armIdle(): void {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = undefined;
-  if (current || queue.length > 0) return;
-  idleTimer = setTimeout(() => { if (!current && queue.length === 0) stopWorker(new Error("idle")); }, IDLE_TERMINATE_MS);
+  if (activeInFlightCount() > 0 || queue.length > 0) return;
+  idleTimer = setTimeout(() => {
+    if (activeInFlightCount() === 0 && queue.length === 0) stopWorkers(new Error("idle"));
+  }, IDLE_TERMINATE_MS);
   idleTimer.unref();
 }
 
+function spawnSlot(): WorkerSlot | undefined {
+  if (didRunOptionalShutdownHooks() || performance.now() < retryAt) return undefined;
+  try {
+    const created = spawnWorker(new URL("./request-json-worker.ts", import.meta.url).href, "request-json-worker");
+    const slot: WorkerSlot = { worker: created, current: undefined };
+    // A terminated worker's late events must not touch active pool state.
+    created.onmessage = (event: MessageEvent<JsonParseReply>) => {
+      if (!slots.has(slot)) return;
+      const job = slot.current;
+      if (!job || job.id !== event.data.id) return;
+      slot.current = undefined;
+      if (!job.cancelled) job.resolve(event.data);
+      pump();
+    };
+    created.onerror = () => faultSlot(slot, new Error("request json worker error"));
+    created.addEventListener("messageerror", () => faultSlot(slot, new Error("request json worker message error")));
+    slots.add(slot);
+    if (!shutdownHookRegistered) {
+      shutdownHookRegistered = true;
+      registerOptionalShutdownHook("request-json-worker", () => {
+        shutdownHookRegistered = false;
+        stopWorkers(new Error("shutdown"));
+      });
+    }
+    return slot;
+  } catch {
+    retryAt = performance.now() + FAULT_BACKOFF_MS;
+    return undefined;
+  }
+}
+
+function nextFreeSlot(): WorkerSlot | undefined {
+  for (const slot of slots) {
+    if (!slot.current) return slot;
+  }
+  if (slots.size < maxWorkers) return spawnSlot();
+  return undefined;
+}
+
 /**
- * Post the next queued job when the worker is free. Each body is copied only now, so bodies waiting
- * their turn are held once (by their caller), not twice. A job whose request was cancelled while it
- * waited is never posted.
+ * Post queued jobs onto idle or newly spawned worker slots up to `maxWorkers`. Each body is copied
+ * only on dispatch, so queued bodies are retained once (by their caller) and aborted jobs never post.
  */
 function pump(): void {
-  const target = worker;
-  if (!target || current) return;
-  for (let job = queue.shift(); job; job = queue.shift()) {
-    if (job.signal?.aborted) { job.cancelled = true; job.reject(job.signal.reason); continue; }
-    // An owned copy: the transfer detaches it, and the caller keeps the original for the fallback.
-    const bytes = new Uint8Array(job.decoded);
-    current = job;
-    try {
-      target.postMessage({ id: job.id, bytes, request: job.request } satisfies JsonParseJob, [bytes.buffer]);
-      stats.posted++;
-      return;
-    } catch (error) {
-      current = undefined;
-      job.reject(error);
+  while (queue.length > 0) {
+    const target = nextFreeSlot();
+    if (!target) return;
+    while (queue.length > 0) {
+      const job = queue.shift()!;
+      if (job.signal?.aborted) {
+        job.cancelled = true;
+        job.reject(job.signal.reason);
+        continue;
+      }
+      // An owned copy: the transfer detaches it, and the caller keeps the original for the fallback.
+      const bytes = new Uint8Array(job.decoded);
+      target.current = job;
+      try {
+        target.worker.postMessage({ id: job.id, bytes, request: job.request } satisfies JsonParseJob, [bytes.buffer]);
+        stats.posted++;
+        break;
+      } catch (error) {
+        target.current = undefined;
+        job.reject(error);
+      }
     }
   }
   armIdle();
 }
 
-function ensureWorker(): Worker | undefined {
-  if (worker) return worker;
-  if (didRunOptionalShutdownHooks() || performance.now() < retryAt) return undefined;
-  try {
-    const created = spawnWorker(new URL("./request-json-worker.ts", import.meta.url).href, "request-json-worker");
-    // A terminated worker's late events must not touch its replacement.
-    created.onmessage = (event: MessageEvent<JsonParseReply>) => {
-      if (worker !== created) return;
-      const job = current;
-      if (!job || job.id !== event.data.id) return;
-      current = undefined;
-      if (!job.cancelled) job.resolve(event.data);
-      pump();
-    };
-    created.onerror = () => { if (worker === created) fault(new Error("request json worker error")); };
-    created.addEventListener("messageerror", () => { if (worker === created) fault(new Error("request json worker message error")); });
-    worker = created;
-    registerOptionalShutdownHook("request-json-worker", () => stopWorker(new Error("shutdown")));
-    return created;
-  } catch {
-    retryAt = performance.now() + FAULT_BACKOFF_MS;
-    return undefined;
-  }
+function ensureWorker(): boolean {
+  if (slots.size > 0) return true;
+  return spawnSlot() !== undefined;
 }
 
 function revive(error: { name: string; message: string; key?: string }): Error {

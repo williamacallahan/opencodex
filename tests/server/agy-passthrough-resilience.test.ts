@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { gzipSync, brotliCompressSync, deflateSync } from "node:zlib";
+import { gzipSync, brotliCompressSync, deflateSync, zstdCompressSync } from "node:zlib";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,7 +61,11 @@ async function waitForActiveTurns(count: number, timeoutMs = 2_000): Promise<voi
   const deadline = Date.now() + timeoutMs;
   while (getActiveTurnCount() !== count && Date.now() < deadline) await Bun.sleep(5);
 }
-import { readBoundedRequestBytes } from "../../src/server/index/bounded-request";
+import {
+  decodeRelayTransportBody,
+  readBoundedRequestBytes,
+  RELAY_BODY_ENCODING_HEADER,
+} from "../../src/server/index/bounded-request";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -1126,5 +1130,155 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
 
     const truncated = enc('{"project":"p1","model":"gemini-3-pro"');
     expect(scanAgyBody(truncated, "/v1internal:generateContent", { extractModel: true })).toEqual({ project: "p1" });
+  });
+
+  test("small non-generation RPCs bypass upload-capacity starvation while bulk uploads remain capped", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response('{"cloudaicompanionProject":"proj-shared"}', { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    setAgyMaxConcurrentUploadsForTests(1);
+    let finish: (() => void) | undefined;
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) { finish = () => controller.close(); },
+      pull: () => new Promise<void>(() => {}),
+    });
+    const heldPending = handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      method: "POST",
+      headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+      body: stalled,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" }), { config, draining: false });
+    try {
+      await waitForActiveTurns(1);
+      const rpcBody = "{}";
+      const rpcRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:loadCodeAssist`, {
+        method: "POST",
+        headers: {
+          "user-agent": agyAgent,
+          authorization: "Bearer synthetic-client-secret",
+          "content-type": "application/json",
+          "content-length": String(rpcBody.length),
+        },
+        body: rpcBody,
+      }), { config, draining: false });
+      expect(rpcRes.status).toBe(200);
+      expect(await rpcRes.json()).toEqual({ cloudaicompanionProject: "proj-shared" });
+
+      const bulkOverflow = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        body: '{"project":"proj-shared"}',
+      }), { config, draining: false });
+      expect(bulkOverflow.status).toBe(503);
+    } finally {
+      finish?.();
+      const heldRes = await heldPending;
+      await heldRes.text().catch(() => undefined);
+      await upstream.stop(true);
+    }
+  });
+
+  test("decodes X-OpenCodex-Relay-Encoding gzip and zstd on /agy and enforces relay encoding boundaries", async () => {
+    const seen: Array<{ lengthHeader: string | null; relayHeader: string | null; body: string }> = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        seen.push({
+          lengthHeader: req.headers.get("content-length"),
+          relayHeader: req.headers.get(RELAY_BODY_ENCODING_HEADER),
+          body: await req.text(),
+        });
+        return new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    try {
+      const payload = JSON.stringify({
+        project: "proj-shared",
+        request: { contents: [{ role: "user", parts: [{ text: "hello ".repeat(6000) }] }] },
+      });
+      const gzipped = gzipSync(payload);
+      const gzRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: {
+          "user-agent": agyAgent,
+          authorization: "Bearer synthetic-client-secret",
+          "content-type": "application/json",
+          "content-length": String(gzipped.byteLength),
+          [RELAY_BODY_ENCODING_HEADER]: "gzip",
+        },
+        body: gzipped,
+      }), { config, draining: false });
+      expect(gzRes.status).toBe(200);
+
+      const zstded = zstdCompressSync(payload);
+      const zstRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: {
+          "user-agent": agyAgent,
+          authorization: "Bearer synthetic-client-secret",
+          "content-type": "application/json",
+          "content-length": String(zstded.byteLength),
+          [RELAY_BODY_ENCODING_HEADER]: "zstd",
+        },
+        body: zstded,
+      }), { config, draining: false });
+      expect(zstRes.status).toBe(200);
+
+      expect(seen).toEqual([
+        { lengthHeader: String(Buffer.byteLength(payload)), relayHeader: null, body: payload },
+        { lengthHeader: String(Buffer.byteLength(payload)), relayHeader: null, body: payload },
+      ]);
+
+      // Boundary checks: conflict with Content-Encoding -> 400; unsupported -> 415; invalid bytes -> 400; overflow -> 413.
+      const rawSmall = new Uint8Array([1, 2, 3]);
+      expect(await decodeRelayTransportBody(new Request("http://localhost/agy", {
+        method: "POST",
+        headers: { "content-encoding": "gzip", [RELAY_BODY_ENCODING_HEADER]: "gzip" },
+      }), rawSmall, 1024)).toMatchObject({ ok: false, status: 400, reason: "relay-encoding-conflict" });
+
+      expect(await decodeRelayTransportBody(new Request("http://localhost/agy", {
+        method: "POST",
+        headers: { [RELAY_BODY_ENCODING_HEADER]: "br" },
+      }), rawSmall, 1024)).toMatchObject({ ok: false, status: 415, reason: "unsupported-relay-encoding" });
+
+      expect(await decodeRelayTransportBody(new Request("http://localhost/agy", {
+        method: "POST",
+        headers: { [RELAY_BODY_ENCODING_HEADER]: "gzip" },
+      }), rawSmall, 1024)).toMatchObject({ ok: false, status: 400, reason: "invalid-relay-encoding" });
+
+      const bigPlain = new Uint8Array(4096).fill(0x61);
+      const overRes = await decodeRelayTransportBody(new Request("http://localhost/agy", {
+        method: "POST",
+        headers: { [RELAY_BODY_ENCODING_HEADER]: "gzip" },
+      }), new Uint8Array(gzipSync(bigPlain)), 512);
+      expect(overRes).toMatchObject({ ok: false, status: 413, reason: "body-too-large" });
+    } finally {
+      await upstream.stop(true);
+    }
   });
 });

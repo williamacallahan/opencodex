@@ -55,6 +55,30 @@ function responsesInputNodeHasImage(value: unknown): boolean {
   return false;
 }
 
+const MAX_PLAIN_JSON_CLONE_DEPTH = 128;
+
+/**
+ * Clone a plain JSON value without `structuredClone` overhead, falling back to `structuredClone`
+ * only for non-plain objects or deep structures (>128 levels) so caller-isolated repairs stay fast.
+ */
+function clonePlainJson(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (depth >= MAX_PLAIN_JSON_CLONE_DEPTH) return structuredClone(value);
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i += 1) out[i] = clonePlainJson(value[i], depth + 1);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return structuredClone(value);
+  const src = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key in src) {
+    if (Object.prototype.hasOwnProperty.call(src, key)) out[key] = clonePlainJson(src[key], depth + 1);
+  }
+  return out;
+}
+
 /**
  * Clone a logical combo request for one concrete target and apply the combo's reasoning policy.
  * Force mode overrides every valid declared caller effort only when the target ladder proves the
@@ -68,7 +92,7 @@ export function concreteComboRequestBody(
   reasoningEffortMode: OcxComboReasoningEffortMode = "strict",
   defaultEffortMode: OcxComboDefaultEffortMode = "fallback",
 ): Record<string, unknown> {
-  const clone = structuredClone(body) as Record<string, unknown>;
+  const clone = clonePlainJson(body) as Record<string, unknown>;
   clone.model = `${target.provider}/${target.model}`;
   if (defaultEffortMode === "force" && (!defaultEffort || !isCodexReasoningEffort(defaultEffort))) {
     throw new Error("force combo default effort requires a valid defaultEffort");

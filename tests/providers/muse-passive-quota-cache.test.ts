@@ -141,7 +141,7 @@ describe("passive Muse quota cache", () => {
     // The foreign row is in memory, which is only possible if the write hydrated first.
     expect(getCachedProviderAccountQuota("cursor", "other-acct")?.fiveHourPercent).toBe(55);
 
-    await Bun.sleep(PERSIST_SETTLE_MS);
+    await flushAccountQuotaPersistence();
     const persisted = readPersistedAccountQuotas();
     expect(persisted.get(`cursor\u0000other-acct`)?.fiveHourPercent).toBe(55);
     expect(persisted.get(`meta-muse\u0000${firstId!}`)?.fiveHourPercent).toBe(3);
@@ -151,7 +151,7 @@ describe("passive Muse quota cache", () => {
     const [firstId] = await seedAccounts(FIRST);
     clearAccountQuotaCache();
     recordPassiveAccountQuota("meta-muse", firstId!, quotaAt(19), captureConfigGeneration());
-    await Bun.sleep(PERSIST_SETTLE_MS);
+    await flushAccountQuotaPersistence();
     expect(readPersistedAccountQuotas().get(`meta-muse\u0000${firstId!}`)?.fiveHourPercent).toBe(19);
 
     // Simulate a restart: the in-memory map is gone, the file is not.
@@ -198,10 +198,7 @@ describe("passive quota and routing headroom", () => {
     expect(hasHeadroomEvidence("anthropic", [FIRST.accountId])).toBe(true);
   });
 });
-import { readPersistedAccountQuotas } from "../../src/providers/account-quota-disk";
-
-/** PERSIST_DEBOUNCE_MS is 250ms in account-quota-disk.ts; wait past it. */
-const PERSIST_SETTLE_MS = 400;
+import { flushAccountQuotaPersistence, readPersistedAccountQuotas } from "../../src/providers/account-quota-disk";
 
 /** Write the on-disk snapshot directly, bypassing the debounce. */
 function writeDiskRows(rows: Record<string, ProviderQuota>): void {
