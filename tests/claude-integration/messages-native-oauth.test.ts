@@ -517,7 +517,8 @@ describe("native OAuth pooled binding", () => {
     expect(nativeOAuthBindingIsCurrent(resumed)).toBe(true);
   });
 
-  test("a recovery candidate commits its credential and rebinds the session", async () => {
+  // A recovery serves one request; the session leaves a usable account only through the refusal path's move.
+  test("a recovery candidate serves on its own credential and leaves a usable binding in place", async () => {
     const ids = await seed(2);
     const config = fixtureConfig();
     config.anthropicAccountPool = { enabled: true };
@@ -525,7 +526,7 @@ describe("native OAuth pooled binding", () => {
     const alternate = ids.find(id => id !== first.snapshot.accountId)!;
     const recovered = await resolveNativeOAuthBinding(config, { sessionKey: "fixture-session", model: "claude-sonnet-4-5", candidateAccountId: alternate, expectedRecoverySelection: captureOAuthAccountSelection("anthropic") });
     expect(recovered.snapshot.accountId).toBe(alternate);
-    expect((await resolveNativeOAuthBinding(config, { sessionKey: "fixture-session", model: "claude-sonnet-4-5" })).snapshot.accountId).toBe(alternate);
+    expect((await resolveNativeOAuthBinding(config, { sessionKey: "fixture-session", model: "claude-sonnet-4-5" })).snapshot.accountId).toBe(first.snapshot.accountId);
   });
 });
 

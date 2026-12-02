@@ -37,5 +37,6 @@
   "messages-revoked-token.test.ts": "claude-integration",
   "anthropic-revoked-token-continuation.test.ts": "adapters/anthropic",
   "anthropic-revoked-token-sidecars.test.ts": "adapters/anthropic",
-  "anthropic-revoked-token-boundaries.test.ts": "adapters/anthropic"
+  "anthropic-revoked-token-boundaries.test.ts": "adapters/anthropic",
+  "anthropic-session-binding.test.ts": "adapters/anthropic"
 }

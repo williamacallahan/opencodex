@@ -427,7 +427,7 @@ its unified reset or the sixty-second default; Retry-After retains precedence. F
 rejection does not assert shared exhaustion. A transient Retry-After pauses account admission
 without clearing affinity; a request gets one same-account wait up to one second and at most
 one eligible sibling detour. Repeated consecutive 429 refusals without an intervening success escalate
-the admission pause (15s to 120s), keep the detour grace (a commit after the pause must not rebind), and permit
+the admission pause (15s to 120s), keep a detour commit from rebinding after the pause expires, and permit
 headerless refusals to detour on later requests; non-retryable single-send refusals (`canRetry: false`)
 follow the same strike rule without an inline retry, never marking shared-quota health. No count of these refusals
 releases the account's bindings (a release re-reads each session's prompt cache elsewhere): a sibling serves requests
@@ -561,8 +561,7 @@ the newest 2,000 entries survive, with a 24-hour idle lifetime. A restored bindi
 preference; a confirmed management selection clears bindings and persists the reset.
 
 Temporary throttle and model-route/family detours retain a valid binding with a warm prompt cache, even when its account crosses the configured usage threshold. A binding idle past one hour on an account at or over that threshold may move to an account under its own threshold ([thresholds](anthropic-account-thresholds.md)).
-Commit preserves a binding excluded by the route, an active admission pause or family rejection, or a transient
-pause recorded within `ANTHROPIC_DETOUR_GRACE_MS` (five minutes), even if it expired during preparation. The alternate does not refresh the original account's idle clock.
+A commit carries an explicit intent. `serve` (a recovery candidate, or a pick the resolver marks `detour` because a live binding survives elsewhere, as for a route exclusion, rate pause or family rejection) leaves a binding that can still serve the request, even after its pause expired during preparation, and even when it is idle past an hour over its threshold (its cache is cold, so the next request's idle check moves it); `place`, the default, binds. The alternate does not refresh the original account's idle clock.
 Measured shared or model-specific exhaustion rebinds to the committed replacement; shared-quota and entitlement
 refusals explicitly invalidate bindings. Hydration and pause, selection, removal and reconciliation events validate
 rows against one auth snapshot, deriving each account's login fence once. Hot reads and writes validate only the

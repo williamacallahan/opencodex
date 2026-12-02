@@ -1,0 +1,146 @@
+/**
+ * Which account a session's next request goes to after a commit that did not serve it from its
+ * own binding. Each case reads the binding back through the resolver, the way the next request does.
+ */
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { removeTreeWithRetry } from "../../helpers/remove-tree";
+import { captureOAuthAccountSelection, getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
+import {
+  bindAnthropicSessionAffinity, clearAnthropicAccountPoolState, promoteAnthropicActiveAccount,
+  recordAnthropicAccount429, resolveAnthropicAccountForSession, type AnthropicCommitIntent,
+} from "../../../src/oauth/anthropic-routing";
+import { anthropicRatePauseUntil } from "../../../src/oauth/anthropic-rate-limit-policy";
+import { flushAnthropicSessionAffinity } from "../../../src/oauth/anthropic-session-affinity-store";
+import { resolveAnthropicModelRoute, type AnthropicRouteDecision } from "../../../src/oauth/anthropic-model-routes";
+import { clearAccountQuotaCache, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
+import type { OcxConfig } from "../../../src/types";
+
+const originalHome = process.env.OPENCODEX_HOME;
+const SESSION = "session-binding-characterization";
+const MINUTE = 60_000;
+let home: string;
+let clock: ReturnType<typeof spyOn> | undefined;
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "ocx-session-binding-"));
+  process.env.OPENCODEX_HOME = home;
+  clearAnthropicAccountPoolState();
+  clearAccountQuotaCache();
+});
+
+afterEach(async () => {
+  clock?.mockRestore();
+  clock = undefined;
+  await flushAnthropicSessionAffinity();
+  clearAnthropicAccountPoolState();
+  clearAccountQuotaCache();
+  if (originalHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = originalHome;
+  removeTreeWithRetry(home);
+});
+
+async function seed(count: number): Promise<string[]> {
+  for (let index = 0; index < count; index++) {
+    await saveCredential("anthropic", {
+      access: `binding-access-${index}`, refresh: `binding-refresh-${index}`,
+      expires: Date.now() + 3_600_000, accountId: `binding-account-${index}`,
+    });
+  }
+  const ids = getAccountSet("anthropic")!.accounts.map(account => account.id);
+  await setActiveAccount("anthropic", ids[0]!);
+  return ids;
+}
+
+function poolConfig(pool: NonNullable<OcxConfig["anthropicAccountPool"]>): OcxConfig {
+  return {
+    port: 0, defaultProvider: "anthropic",
+    providers: { anthropic: { adapter: "anthropic", baseUrl: "https://anthropic-binding.test", authMode: "oauth", models: ["claude-sonnet-4-5"] } },
+    anthropicAccountPool: pool,
+  };
+}
+
+/** Commit `accountId` for the session the way a request served by it would, without its own binding. */
+async function commitFor(accountId: string, config: OcxConfig, options: { model?: string; routeDecision?: AnthropicRouteDecision; intent?: AnthropicCommitIntent } = {}) {
+  return promoteAnthropicActiveAccount(accountId, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: SESSION, ...options,
+  });
+}
+
+// Weekly window, 5-hour window exhausted, weekly usage unknown, bound account idle past the 1 h cache
+// lifetime and rate-paused: a detour commit keeps the binding on A. The commit-time threshold clause
+// (preservePausedAffinity) reads "weekly usage unknown" as `!hasKnownUsage` and so as under threshold,
+// while the resolver's leavesIdle reads the same account through isActiveUnderFillFirstThreshold, whose
+// weekly-window check on the exhausted 5-hour window returns false first. With weekly usage known the
+// clause is false, so the commit rebinds to B. The resolve below runs after A's 5-hour window reopens,
+// so the binding alone, not leavesIdle, decides the answer. A place commit (the resolver left the idle
+// account) now binds the account that served, whatever the weekly reading; a serve commit (a detour)
+// keeps the surviving binding.
+test.each([
+  { weekly: "unknown", weeklyPercent: undefined, intent: "serve", binding: "A" },
+  { weekly: "unknown", weeklyPercent: undefined, intent: "place", binding: "B" },
+  { weekly: "known", weeklyPercent: 50, intent: "place", binding: "B" },
+] as const)("weekly window, 5 h exhausted, weekly usage $weekly: a $intent commit after an idle hour leaves the session on $binding", async ({ weeklyPercent, intent, binding }) => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 80, quotaWindow: "weekly" });
+  const now = Date.now();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 100, ...(weeklyPercent === undefined ? {} : { weeklyPercent }) });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 1, weeklyPercent: 30 });
+  bindAnthropicSessionAffinity(SESSION, a!, now - 90 * MINUTE);
+  recordAnthropicAccount429(config, a!, "30", now);
+  const pausedUntil = anthropicRatePauseUntil(a!)!;
+  expect(await commitFor(b!, config, { intent })).not.toBeNull();
+
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 10, ...(weeklyPercent === undefined ? {} : { weeklyPercent }) });
+  expect(resolveAnthropicAccountForSession(SESSION, config, pausedUntil + 1_000).accountId).toBe(binding === "A" ? a! : b!);
+});
+
+test("a detour commit that lands after the pause has expired leaves the session bound", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 0 });
+  const now = Date.now();
+  bindAnthropicSessionAffinity(SESSION, a!, now);
+  recordAnthropicAccount429(config, a!, "30", now);
+  const pausedUntil = anthropicRatePauseUntil(a!)!;
+  // The sibling's credential arrives after the pause is over but inside the 5 minute detour grace.
+  clock = spyOn(Date, "now").mockImplementation(() => pausedUntil + 1_000);
+  expect(await commitFor(b!, config, { intent: "serve" })).not.toBeNull();
+  expect(resolveAnthropicAccountForSession(SESSION, config).accountId).toBe(a!);
+});
+
+test("a route-excluded bound account keeps its binding across a commit for a routed account", async () => {
+  const ids = await seed(3);
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 0, routes: [{ name: "sonnet", match: "claude-sonnet-*", accounts: [ids[1]!, ids[2]!] }] });
+  bindAnthropicSessionAffinity(SESSION, ids[0]!);
+  const route = resolveAnthropicModelRoute(config, "claude-sonnet-4-5").decision!;
+  const routed = resolveAnthropicAccountForSession(SESSION, config, Date.now(), route);
+  expect(route.accounts).toContain(routed.accountId!);
+  expect(await commitFor(routed.accountId!, config, { routeDecision: route, intent: "serve" })).not.toBeNull();
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: ids[0], reason: "affinity" });
+});
+
+// Measured exhaustion of the bound account outranks a recent throttle: the commit rebinds even though
+// the bound account was rate-paused moments ago, and even when the request is a serve commit.
+test.each([
+  { throttled: false, intent: "place" }, { throttled: true, intent: "place" },
+  { throttled: false, intent: "serve" }, { throttled: true, intent: "serve" },
+] as const)("a $intent commit for a model-exhausted bound account rebinds (earlier throttle: $throttled)", async ({ throttled, intent }) => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 0 });
+  const model = "claude-opus-5-5";
+  bindAnthropicSessionAffinity(SESSION, a!);
+  if (throttled) {
+    const start = Date.now();
+    recordAnthropicAccount429(config, a!, "0.01", start);
+    clock = spyOn(Date, "now").mockImplementation(() => start + 50);
+  }
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { customWindows: [{ label: "Opus", scope: "model", percent: 100 }] });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10 });
+  const selected = resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, model);
+  expect(selected.accountId).toBe(b!);
+  expect(await commitFor(b!, config, { model, intent })).not.toBeNull();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 0 });
+  expect(resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, model)).toMatchObject({ accountId: b!, reason: "affinity" });
+});

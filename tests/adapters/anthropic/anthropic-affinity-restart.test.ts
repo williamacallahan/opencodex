@@ -67,7 +67,7 @@ test("transient detour commit preserves binding after pause expires", async () =
   recordAnthropicAccount429(config, a, "0.01", now);
   expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
   now += 20;
-  await promoteAnthropicActiveAccount(b, captureOAuthAccountSelection("anthropic"), { config, sessionKey: session });
+  await promoteAnthropicActiveAccount(b, captureOAuthAccountSelection("anthropic"), { config, sessionKey: session, intent: "serve" });
   expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(a);
 });
 test("restored binding precedes startup active preference", async () => {
@@ -321,7 +321,7 @@ test.each([
   bindAnthropicSessionAffinity(session, a, now - idleMs);
   recordAnthropicAccount429(config, a, "0.1", now);
   expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
-  await promoteAnthropicActiveAccount(b, captureOAuthAccountSelection("anthropic"), { config, sessionKey: session });
+  await promoteAnthropicActiveAccount(b, captureOAuthAccountSelection("anthropic"), { config, sessionKey: session, intent: "serve" });
   now += 200;
   expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(returns ? a : b);
 });

@@ -126,7 +126,7 @@ export async function createAnthropicInstanceFixture(
     if (!selection.accountId) return { selection, snapshot: null };
     const snapshot = await facade.getAnthropicPoolAccessSnapshot(selection.accountId);
     const committed = await facade.promoteAnthropicActiveAccount(selection.accountId, expected, {
-      config: policy, sessionKey, model, reason: selection.reason, routeDecision: route.decision, expectedCredentialGeneration: snapshot.generation,
+      config: policy, sessionKey, model, reason: selection.reason, intent: selection.detour ? "serve" : "place", routeDecision: route.decision, expectedCredentialGeneration: snapshot.generation,
     });
     if (!committed) throw new Error("fixture account admission did not commit");
     return { selection, snapshot };

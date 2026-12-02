@@ -31,7 +31,7 @@ import type { ProviderAdapter, AdapterRequest } from "../../adapters/base";
 import { copyVertexRequestAuthority, hasVertexRequestAuthority, vertexRequestAuthorityIsCurrent } from "../../lib/gcp-adc";
 import { RequestPacingQueueOverloadError, releaseProviderRequestSlot, waitForProviderRequestSlot, type ProviderRequestSlot } from "../../providers/request-pacing";
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig, OcxUsage } from "../../types";
-import type { AnthropicAccountSelectionReason } from "../../oauth/anthropic-routing";
+import type { AnthropicAccountSelectionReason, AnthropicCommitIntent } from "../../oauth/anthropic-routing";
 import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "../../oauth/anthropic-model-routes";
 import {
   anthropicRoutingFor,
@@ -262,11 +262,16 @@ export async function prepareResponsesTransport(
   const requestBindings = new WeakMap<AdapterRequest, DispatchBinding>();
   const adapterBindings = new WeakMap<ProviderAdapter, DispatchBinding>();
   const rawRunTurns = new WeakMap<ProviderAdapter, NonNullable<ProviderAdapter["runTurn"]>>();
+  // `intent` is the caller's, not `anthropicReason`'s: a recovery commit carries no reason or a stale one,
+  // and only the caller knows its candidate replaces an account that failed rather than places a session.
   const commitResolvedOAuthSelection = async (
     candidate: OAuthAccessSnapshot,
-    proactive = false,
-    anthropicReason?: AnthropicAccountSelectionReason,
+    options: { proactive?: boolean; anthropicReason?: AnthropicAccountSelectionReason; intent?: AnthropicCommitIntent } = {},
   ): Promise<OAuthAccessSnapshot | null> => {
+    const { proactive = false } = options;
+    let { anthropicReason } = options;
+    const callerIntent = options.intent ?? "place";
+    let intent = callerIntent;
     const maxSelectionAttempts = 3;
     for (let attempt = 0; attempt < maxSelectionAttempts; attempt++) {
       requireAnthropicAdmission();
@@ -317,7 +322,7 @@ export async function prepareResponsesTransport(
         if (anthropicInstance) anthropicRouteDecision = currentAnthropicRouteDecision();
         if (anthropicInstance !== undefined && !retainsAffinity && !anthropicRouting!.commitAnthropicSelectionRouting(
           candidate.accountId, oauthSelection, committed,
-          { config, sessionKey: anthropicSessionKey, reason: anthropicReason, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId },
+          { config, sessionKey: anthropicSessionKey, reason: anthropicReason, intent, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId },
         )) return null;
         oauthSelection = committed;
         servingOAuthSnapshot = candidate;
@@ -340,6 +345,8 @@ export async function prepareResponsesTransport(
       const revisedAnthropicId = revisedAnthropic?.accountId;
       if (anthropicInstance !== undefined && !revisedAnthropicId) return null;
       if (revisedAnthropic) anthropicReason = revisedAnthropic.reason;
+      // Each re-resolve decides afresh: a detour that became an ordinary placement commits as the caller asked.
+      if (revisedAnthropic) intent = revisedAnthropic.detour ? "serve" : callerIntent;
       const genericAccountId = genericAffinityMode && !selectionChanged
         ? (genericSessionAccountEligible(config, route.providerName, candidate.accountId, route.modelId, Date.now(), true)
           ? candidate.accountId : (preferredGenericSessionAccount(config, route.providerName, genericSessionKey, route.modelId)
@@ -362,7 +369,7 @@ export async function prepareResponsesTransport(
       || (genericAffinityMode && current?.revision === oauthSelection?.revision
         && current?.accountId === oauthSelection?.accountId && servingOAuthSnapshot?.accountId === sent.accountId))
       ? await forceRefreshOAuthAccessSnapshot(sent) : sent;
-    const admitted = await commitResolvedOAuthSelection(candidate);
+    const admitted = await commitResolvedOAuthSelection(candidate, { intent: "serve" });
     if (!admitted) throw new Error("OAuth selection changed during credential recovery");
     if (kiroLoadEnabled && options.accountLoad?.lease?.accountId !== admitted.accountId) {
       const signal = options.abortSignal ?? req.signal;
@@ -535,7 +542,7 @@ export async function prepareResponsesTransport(
     if (speculative && (options.accountLoad?.cancelled || signal.aborted)) { speculative.release(); return null; }
     if (kiroLoadEnabled && options.accountLoad?.lease?.accountId !== snapshot.accountId && !speculative) return null;
     let committed: OAuthAccessSnapshot | null;
-    try { committed = await commitResolvedOAuthSelection(snapshot); }
+    try { committed = await commitResolvedOAuthSelection(snapshot, { intent: "serve" }); }
     catch (error) { speculative?.release(); throw error; }
     if (!committed) { speculative?.release(); return null; }
     if (speculative && (options.accountLoad?.cancelled || signal.aborted)) { speculative.release(); return null; }
@@ -1151,7 +1158,7 @@ export async function prepareResponsesTransport(
           }
           return markProxyError(formatErrorResponse(401, "authentication_error", anthropicRouteDecision ? "No eligible Anthropic OAuth account for this model route" : "No eligible Anthropic OAuth account available"));
         }
-        const admitted = await commitResolvedOAuthSelection(await anthropicRouting!.getAnthropicPoolAccessSnapshot(selection.accountId), true, selection.reason);
+        const admitted = await commitResolvedOAuthSelection(await anthropicRouting!.getAnthropicPoolAccessSnapshot(selection.accountId), { proactive: true, anthropicReason: selection.reason, intent: selection.detour ? "serve" : "place" });
         if (!admitted) return markProxyError(formatErrorResponse(409, "conflict_error", "OAuth account selection changed; retry the request"));
         anthropicPoolAccountId = admitted.accountId;
         if (anthropicRouteDecision) console.info(`[${anthropicInstance}-pool] route:#${anthropicRouteDecision.position} ${selection.reason}`);
@@ -1243,7 +1250,7 @@ export async function prepareResponsesTransport(
         // here, since the commit below would only report it as a changed selection.
         const unlisted = antigravityModelRefusal(config, route.providerName, resolved.accountId, route.modelId, undefined, requestState.inboundSelector);
         if (unlisted) { projectLocalModelRefusalLog(logCtx, requestState.inboundSelector); return markProxyError(formatErrorResponse(403, "permission_error", unlisted), "roster"); }
-        const admitted = await commitResolvedOAuthSelection(resolved, safetyAlternateId === null);
+        const admitted = await commitResolvedOAuthSelection(resolved, { proactive: safetyAlternateId === null });
         if (!admitted) return markProxyError(formatErrorResponse(409, "conflict_error", "OAuth account selection changed; retry the request"));
         if (safetyAlternateId && admitted.accountId !== safetyAlternateId)
           return markProxyError(formatErrorResponse(409, "conflict_error", "OAuth account selection changed; retry the request"));
