@@ -282,7 +282,7 @@ export function usageFilterIndexPath(configDir: string): string {
   return `${configDir.replace(/[\\/]+$/, "")}/${HISTORY_DIR_NAME}/${USAGE_FILTER_INDEX_DB_FILENAME}`;
 }
 
-function sweepLegacyVersionedFilterIndexes(dir: string, indexDir: string): void {
+export function sweepLegacyVersionedFilterIndexes(dir: string, indexDir: string = join(dir, HISTORY_DIR_NAME)): void {
   if (legacyUsageFilterIndexSweepDone.has(dir)) return;
   legacyUsageFilterIndexSweepDone.add(dir);
   const removeSqlite = (base: string) => {
@@ -424,9 +424,9 @@ function openIndexForWrite(dir: string, path: string, busyTimeoutMs = SQLITE_BUS
     const indexDir = dirname(path);
     mkdirSync(indexDir, { recursive: true, mode: 0o700 });
     recordOwnedConfigPath(dir, indexDir);
-    sweepLegacyVersionedFilterIndexes(dir, indexDir);
     preparePrivateSqliteDatabase(path);
   }
+  sweepLegacyVersionedFilterIndexes(dir, dirname(path));
   let db: Database;
   try {
     db = new Database(path, { create: !extendOnly });

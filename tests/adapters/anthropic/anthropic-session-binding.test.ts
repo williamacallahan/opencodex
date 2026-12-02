@@ -7,9 +7,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
-import { captureOAuthAccountSelection, getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
+import { captureOAuthAccountSelection, getAccountSet, saveCredential, setActiveAccount, upsertCredentialByEmailSlot, upsertCredentialByIdentity } from "../../../src/oauth/store";
 import {
-  bindAnthropicSessionAffinity, clearAnthropicAccountPoolState, promoteAnthropicActiveAccount,
+  anthropicRoutingFor, bindAnthropicSessionAffinity, clearAnthropicAccountPoolState, promoteAnthropicActiveAccount,
   recordAnthropicAccount429, resolveAnthropicAccountForSession, type AnthropicCommitIntent,
 } from "../../../src/oauth/anthropic-routing";
 import { anthropicRatePauseUntil } from "../../../src/oauth/anthropic-rate-limit-policy";
@@ -143,4 +143,52 @@ test.each([
   expect(await commitFor(b!, config, { model, intent })).not.toBeNull();
   setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 0 });
   expect(resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, model)).toMatchObject({ accountId: b!, reason: "affinity" });
+});
+
+test("imported OAuth credentials mint loginId on insert, preserve on refresh, and persist affinity across reload", async () => {
+  expect(await upsertCredentialByIdentity("anthropic", {
+    access: "imp-access-1", refresh: "imp-refresh-1", expires: Date.now() + 3_600_000, accountId: "imp-acct-1", email: "one@example.test",
+  })).toBe("inserted");
+  const firstRow = getAccountSet("anthropic")!.accounts[0]!;
+  expect(firstRow.loginId).toMatch(/^[0-9a-f-]{36}$/i);
+  expect(await upsertCredentialByIdentity("anthropic", {
+    access: "imp-access-2", refresh: "imp-refresh-2", expires: Date.now() + 3_600_000, accountId: "imp-acct-1", email: "one@example.test",
+  })).toBe("updated");
+  expect(getAccountSet("anthropic")!.accounts[0]!.loginId).toBe(firstRow.loginId);
+  expect(await upsertCredentialByEmailSlot("anthropic", {
+    access: "email-access-1", refresh: "email-refresh-1", expires: Date.now() + 3_600_000, email: "two@example.test",
+  }, () => true)).toBe("inserted");
+  expect(getAccountSet("anthropic")!.accounts[1]!.loginId).toMatch(/^[0-9a-f-]{36}$/i);
+
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 0 });
+  bindAnthropicSessionAffinity(SESSION, firstRow.id);
+  await flushAnthropicSessionAffinity();
+  clearAnthropicAccountPoolState();
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: firstRow.id, reason: "affinity" });
+});
+
+test("readOnly resolution follows warm parent affinity without touching or mutating it, and unconfirmed Turn-1 binds release cleanly", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 0 });
+  const routing = anthropicRoutingFor("anthropic");
+  expect(await commitFor(a!, config, { intent: "place" })).not.toBeNull();
+  expect(resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, undefined, { readOnly: true }))
+    .toMatchObject({ accountId: a!, reason: "affinity" });
+  expect(routing.releaseUnconfirmedAnthropicSessionAffinity(SESSION, a!)).toBe(true);
+  expect(resolveAnthropicAccountForSession(SESSION, config).reason).not.toBe("affinity");
+
+  // Once confirmed on 2xx (or directly bound), releaseUnconfirmedAnthropicSessionAffinity is a no-op.
+  expect(await commitFor(b!, config, { intent: "place" })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(SESSION, b!);
+  expect(routing.releaseUnconfirmedAnthropicSessionAffinity(SESSION, b!)).toBe(false);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b!, reason: "affinity" });
+
+  // A Turn-1 detour (e.g. 529 retry from a -> b) rebinds to the seat that answered 200.
+  const detourSession = `${SESSION}-detour-rebind`;
+  expect(await promoteAnthropicActiveAccount(a!, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: detourSession, intent: "place",
+  })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(detourSession, b!);
+  expect(resolveAnthropicAccountForSession(detourSession, config)).toMatchObject({ accountId: b!, reason: "affinity" });
+  expect(routing.releaseUnconfirmedAnthropicSessionAffinity(detourSession, a!)).toBe(false);
 });

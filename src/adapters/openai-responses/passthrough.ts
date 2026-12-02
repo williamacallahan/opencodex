@@ -47,7 +47,7 @@ import {
 import { dropResponsesReasoningInputItems, mapRoutedResponsesReasoningEffort, normalizeConfiguredReasoningSummaryDelivery, responsesReasoningLog, sanitizeReasoningInputContent, stripDisabledReasoningSummaries, stripDisabledVerbosity, stripInternalReasoningEnabled, stripNoneReasoningSummary, stripUnsupportedReasoningSummaryDelivery } from "./reasoning";
 import { repairUrlCitationAnnotations, scrubOcxCompactionItems, stripUnsupportedOutputInclude, stripArkKimiOrphanCipher, stripCanonicalOnlyInputItems, stripCanonicalOnlyToolFields, stripCanonicalOnlyTopLevelFields, stripInternalChatMessageMetadataPassthrough, stripInvalidItemIds, stripItemIdsWhenUnstored, stripProviderInputItemMetadata, stripRejectedSamplingParams } from "./request-strips";
 import { notePlaintextReasoningDropped } from "./plaintext-reasoning-notice";
-import { stripCanonicalForwardPromptCacheOptions, stripDeprecatedPromptCacheRetention } from "./prompt-cache";
+import { stripCanonicalForwardPromptCacheOptions, stripDeprecatedPromptCacheRetention, supportsOpenAi24hPromptCacheRetention } from "./prompt-cache";
 import { isPlainObject } from "./internal";
 import { usageFromResponsesPayload } from "./usage";
 import { normalizeToolSchemas, promoteClientLoadedTools, stripUnsupportedHostedTools } from "./tool-schema";
@@ -163,7 +163,10 @@ function appendedUtf8Bytes(previousBytes: number, lastCodeUnit: number, fragment
   return previousBytes + Buffer.byteLength(fragment, "utf8") - (joinsSurrogatePair ? 2 : 0);
 }
 
-export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): ProviderAdapter & { passthrough: true } {
+export function createResponsesPassthroughAdapter(
+  provider: OcxProviderConfig,
+  cacheRetention?: "none" | "short" | "long",
+): ProviderAdapter & { passthrough: true } {
   return {
     name: "openai-responses",
     passthrough: true as const,
@@ -307,6 +310,17 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         );
         outBody = normalizeImageGenClientTools(outBody);
         if (parsed._translatedInbound && isCodexRelaySend(provider)) outBody = hoistRelayInstructionsBehindToolBundle(outBody);
+        if (
+          cacheRetention === "long"
+          && isPlainObject(outBody)
+          && !Object.hasOwn(outBody, "prompt_cache_retention")
+          && !Object.hasOwn(outBody, "prompt_cache_options")
+          && isOpenAiOperatedResponsesDestination(provider)
+          && !isCodexRelaySend(provider)
+          && supportsOpenAi24hPromptCacheRetention(parsed.modelId)
+        ) {
+          outBody = { ...outBody, prompt_cache_retention: "24h" };
+        }
       }
       if (forward || parsed._previousResponseInputExpanded === true) {
         outBody = repairOversizedReplayCallIds(outBody);
@@ -469,6 +483,8 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
                   dropNullContentChannel: !isOpenAiOperatedResponsesDestination(provider),
                   stripEncryptedContent: threadServingIdentityChanged || requiresPlaintextReasoningReplay(provider),
                   dropForeignItemId: parsed._dropForeignReasoningItemIds === true,
+                  ownedEncryptedBlobs: !requiresPlaintextReasoningReplay(provider) && isOpenAiOperatedResponsesDestination(provider)
+                    ? parsed._ownedNativeReasoningBlobs : undefined,
                   requirePlaintextReasoning: requiresPlaintextReasoningReplay(provider),
                   onPlaintextReasoningBlanked: () => notePlaintextReasoningDropped(provider),
                 },

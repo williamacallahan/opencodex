@@ -59,7 +59,9 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
       drain();
     },
     /** Observe counters without exposing request bodies or identities. */
-    snapshot: () => ({ reservedBytes, activeLeases, queuedRequests: pending.length, rejectedRequests }),
+    snapshot: () => ({ reservedBytes, activeLeases, queuedRequests: pending.length }),
+    /** Cumulative count of admissions rejected for capacity or queue timeout. */
+    rejectedCount: () => rejectedRequests,
     /** Wait for an entire upload allowance; null preserves the caller's overload response. */
     acquire(bytes: number, signal: AbortSignal, waitMs = INBOUND_BODY_QUEUE_TIMEOUT_MS): Promise<InboundBodyLease | null> {
       if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > capacity) {

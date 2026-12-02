@@ -67,6 +67,12 @@ export function markTrustedHubManagementRequest(req: Request): void {
   trustedHubManagementRequests.add(req);
 }
 
+// Synthetic in-process requests built by `handleLinkManagementRequest` after link-key admission.
+const linkManagementRelayRequests = new WeakSet<Request>();
+export function markLinkManagementRelayRequest(req: Request): void {
+  linkManagementRelayRequests.add(req);
+}
+
 export function inheritTrustedHubManagementRequest(source: Request, target: Request): void {
   if (trustedHubManagementRequests.has(source)) trustedHubManagementRequests.add(target);
   const peer = dashboardProxyPeers.get(source);
@@ -260,6 +266,15 @@ export function managementRequestOrigin(req: Request, config: OcxConfig): string
     }
   }
   if (config.runtimeRole === "hub") {
+    if (linkManagementRelayRequests.has(req) && isLoopbackHostname(parsedHost.hostname)) {
+      try {
+        const protocol = new URL(req.url).protocol;
+        if (protocol === "http:" || protocol === "https:") return new URL(`${protocol}//${host}`).origin;
+      } catch {
+        return null;
+      }
+      return null;
+    }
     if (isLoopbackHostname(parsedHost.hostname)) return null;
     if (config.hub?.managementIngress?.enabled) return null;
     if (config.hub?.managementPublicOrigin) {

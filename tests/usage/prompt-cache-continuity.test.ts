@@ -128,6 +128,10 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     };
     expect(afterIdle("chatgpt-29", 29)).toBe("reuse/token_continuity");
     expect(afterIdle("chatgpt-31", 31)).toBe("expired/ttl_elapsed");
+    const agy = { provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel: "gemini-4-hydrogen" };
+    const agyLog = { ...context(), model: "streamGenerateContent", provider: "google-antigravity", cacheHistoryModel: "gemini-4-hydrogen" };
+    expect(afterIdle("agy-29", 29, agy, agyLog)).toBe("reuse/token_continuity");
+    expect(afterIdle("agy-31", 31, agy, agyLog)).toBe("expired/ttl_elapsed");
     const kimi = { provider: "kimi-code", requestedModel: "k3.1-pro", servedModel: "k3.1-pro" };
     const kimiLog = { ...context(), model: "k3.1-pro", provider: "kimi-code" };
     expect(afterIdle("kimi-4", 4, kimi, kimiLog)).toBe("reuse/token_continuity");

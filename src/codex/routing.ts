@@ -1522,7 +1522,8 @@ export function recordCodexUpstreamOutcome(
         }),
     };
     setAccountHealth(accountId, cooldown);
-    if (!meta.fixedAccount) {
+    const shortBurstRetryAfter = source === "retry-after" && lastFailureStatus === 429 && until > now && until - now <= 30_000;
+    if (!meta.fixedAccount && !shortBurstRetryAfter) {
       // An independent native quota request must not advance the shared RR ring or active cursor.
       releaseQuotaRefusedCodexSeat(config, accountId, now, quotaScope, meta, !isIndependentCodexQuotaScope(quotaScope));
     }

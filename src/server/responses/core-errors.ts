@@ -133,39 +133,10 @@ export function comboUnavailableResponse(
 }
 
 
-export function comboQuotaCooldownResponse(
-  message: string,
-  options?: { retryAfter?: string | null; presentation?: "combo" },
-): Response {
-  const headers = new Headers({ "Content-Type": "application/json" });
-  const advice = formatClientRetryAfter(options?.retryAfter);
-  if (advice !== undefined) headers.set("Retry-After", advice);
-  return markProxyError(new Response(
-    JSON.stringify({
-      error: { message: appendClientRetryIn(message, advice), type: "rate_limit_error", code: "combo_quota_cooldown" },
-    }),
-    { status: 429, headers },
-  ), options?.presentation);
-}
-
-
-export function comboUnavailable(
-  comboId: string,
-  now = Date.now(),
-  reasons?: ComboExclusionReasons,
-  options?: { quotaCooled?: boolean },
-): Response {
-  const message = new NoAvailableComboTargetsError(comboId, reasons).message;
-  const presentation = reasons === undefined ? undefined : "combo";
-  if (options?.quotaCooled === true) {
-    return comboQuotaCooldownResponse(message, {
-      retryAfter: comboCooldownRetryAfterSeconds(comboId, now, { jitter: true }),
-      presentation,
-    });
-  }
-  return comboUnavailableResponse(message, {
+export function comboUnavailable(comboId: string, now = Date.now(), reasons?: ComboExclusionReasons): Response {
+  return comboUnavailableResponse(new NoAvailableComboTargetsError(comboId, reasons).message, {
     retryAfter: comboCooldownRetryAfterSeconds(comboId, now),
-    presentation,
+    presentation: reasons === undefined ? undefined : "combo",
   });
 }
 

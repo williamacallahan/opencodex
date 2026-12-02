@@ -8,6 +8,7 @@ import { atomicWriteFile, getConfigDir } from "../config";
 import { withConfigDirHardeningSettled } from "../config/paths";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import { boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
+import { redactSecretString } from "../lib/redact";
 import { captureConfigGeneration, type GenerationContext } from "../lib/state-store-sweeper";
 import { isThirtyDayOnlyCodexPlan } from "./plan";
 import { stampCodexQuotaUsageObservation } from "./quota-observation-freshness";
@@ -29,7 +30,7 @@ export { CODEX_EXHAUSTED_USAGE_PERCENT } from "./quota-types";
 const QUOTA_CACHE_FILENAME = "codex-quota-cache.json";
 /** Keep last-known bars across restarts; WHAM still refreshes on TTL in live/prime paths. */
 const QUOTA_DISK_MAX_AGE_MS = 6 * 60 * 60_000;
-const QUOTA_PERSIST_DEBOUNCE_MS = 250;
+const QUOTA_PERSIST_DEBOUNCE_MS = 2_000;
 const QUOTA_FLUSH_BOUND_MS = 500;
 /** Match the reset ledger's maximum deferral under sustained quota observations. */
 const QUOTA_PERSIST_MAX_DEFERRAL_MS = 10_000;
@@ -55,6 +56,43 @@ let persistWrite: Promise<void> = Promise.resolve();
 let queuedPersist: (() => Promise<void>) | undefined;
 /** Bumped by a full clear so a fired callback still waiting for ACL admission writes nothing. */
 let persistGeneration = 0;
+const CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS = 60_000;
+const lastPersistedCodexQuota = new Map<string, { signature: string; updatedAt: number }>();
+
+function historyWindowsEqual(a: readonly QuotaHistoryWindow[], b: readonly QuotaHistoryWindow[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.family !== right.family
+      || left.window !== right.window
+      || left.usedPercent !== right.usedPercent
+      || left.resetAtMs !== right.resetAtMs
+      || left.windowSeconds !== right.windowSeconds
+      || left.monthlyIsPrimaryWindow !== right.monthlyIsPrimaryWindow
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stableStoredQuotaShape(quota: StoredAccountQuota | undefined): unknown {
+  if (!quota) return null;
+  const { updatedAt: _updatedAt, shortObservedAt: _shortObservedAt, ...rest } = quota;
+  return rest;
+}
+
+function codexQuotaPersistSignature(
+  next: StoredAccountQuota,
+  policy: MainPolicyQuota | null,
+): string {
+  return JSON.stringify([
+    stableStoredQuotaShape(next),
+    policy ? [policy.identityKey, stableStoredQuotaShape(policy.quota)] : null,
+  ]);
+}
 /** Test seam: wait for a fired persistence callback's admitted write. */
 export function settleQuotaPersistenceForTests(): Promise<void> { return persistWrite; }
 
@@ -414,15 +452,30 @@ export function setAccountQuotaFromParsed(
   if (isMain && mainWriter && !isMainQuotaWriterLive(mainWriter)) return;
   hydrateAccountQuotasFromDisk();
   const legacyExisting = accountQuota.get(accountId);
+  const previousPolicyBeforeSet = accountId === MAIN_CODEX_ACCOUNT_ID ? mainPolicyQuota : null;
   const updatedAt = Date.now();
   const livePoolEvidence = historyEvidence
     ? historyEvidence.writer.accountId === accountId && isPoolQuotaWriterLive(historyEvidence.writer)
     : !poolRequest;
+  let historyAppended = false;
   if (historyEvidence && livePoolEvidence) {
     publishCodexDecisionQuota(accountId, historyEvidence.writer.credentialGeneration, historyEvidence.raw, historyEvidence.observedAt, "codex", historyEvidence.source === "response-header");
-    quotaHistory.append(historyEvidence.writer, { observedAt: historyEvidence.observedAt, source: historyEvidence.source,
-      credentialGeneration: historyEvidence.writer.credentialGeneration, windows: historyWindows(historyEvidence.raw),
-    }, updatedAt);
+    const windows = historyWindows(historyEvidence.raw);
+    const previousSamples = quotaHistory.peekSamples(historyEvidence.writer.accountId, historyEvidence.writer.historyIdentity);
+    const previousSample = previousSamples.at(-1);
+    const duplicateRecentHeaderSample = historyEvidence.source === "response-header"
+      && previousSample !== undefined
+      && previousSample.source === "response-header"
+      && previousSample.credentialGeneration === historyEvidence.writer.credentialGeneration
+      && historyEvidence.observedAt >= previousSample.observedAt
+      && historyEvidence.observedAt - previousSample.observedAt < CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS
+      && historyWindowsEqual(previousSample.windows, windows);
+    if (!duplicateRecentHeaderSample) {
+      quotaHistory.append(historyEvidence.writer, { observedAt: historyEvidence.observedAt, source: historyEvidence.source,
+        credentialGeneration: historyEvidence.writer.credentialGeneration, windows,
+      }, updatedAt);
+      historyAppended = true;
+    }
   }
   // Rotation shares validated main-window retirement, but never inherits policy-only
   // evidence that outlived its disk TTL. Policy has a separate, identity-checked base.
@@ -466,7 +519,24 @@ export function setAccountQuotaFromParsed(
       }
       : null;
   }
-  schedulePersistAccountQuotas();
+  const policyForSignature = isMain ? mainPolicyQuota : null;
+  const previousPolicy = isMain ? previousPolicyBeforeSet : null;
+  const signature = codexQuotaPersistSignature(next, policyForSignature);
+  const previousPersisted = lastPersistedCodexQuota.get(accountId);
+  const previousSignature = legacyExisting
+    ? codexQuotaPersistSignature(legacyExisting, previousPolicy)
+    : "";
+  const withinTouchCooldown = !historyAppended
+    && legacyExisting !== undefined
+    && previousSignature === signature
+    && previousPersisted !== undefined
+    && previousPersisted.signature === signature
+    && updatedAt >= previousPersisted.updatedAt
+    && updatedAt - previousPersisted.updatedAt < CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS;
+  if (!withinTouchCooldown) {
+    lastPersistedCodexQuota.set(accountId, { signature, updatedAt });
+    schedulePersistAccountQuotas();
+  }
   // Credits carry the previous usage tuple; they must not refresh its observation clock.
   if (!(snapshotHasCredits(quota) && !snapshotHasUsage(quota))) {
     if (!isMain && policyQuota && livePoolEvidence) observeCodexLowQuota(accountId, policyQuota);
@@ -964,14 +1034,17 @@ function schedulePersistAccountQuotas(): void {
       return atomicWriteFileAsync(path, content, undefined, undefined, {
         atomicSyncRename: true,
         ownershipRoot: dir,
-        renameHooks: { validateBeforeRename: () => { if (generation !== persistGeneration) throw new Error("Quota persistence cancelled"); } },
+        shouldCommit: () => generation === persistGeneration,
       });
     }).then(() => undefined);
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
       const write = queuedPersist;
       queuedPersist = undefined;
       return write?.();
-    }).catch(() => { /* Best-effort persistence only. */ });
+    }).catch((error) => {
+      const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
+      console.warn(`[codex-quota] quota snapshot persist failed: ${detail}`);
+    });
   };
   pendingPersistFire = fire;
   persistTimer = setTimeout(fire, delay);
@@ -1049,12 +1122,14 @@ export function clearAccountQuota(accountId?: string): void {
   if (accountId) {
     hydrateAccountQuotasFromDisk();
     accountQuota.delete(accountId);
+    lastPersistedCodexQuota.delete(accountId);
     if (accountId === MAIN_CODEX_ACCOUNT_ID) mainPolicyQuota = null;
     schedulePersistAccountQuotas();
     forgetCodexQuotaBaseline(accountId);
     return;
   }
   accountQuota.clear();
+  lastPersistedCodexQuota.clear();
   forgetCodexQuotaBaseline();
   mainPolicyQuota = null;
   diskHydrated = false;
@@ -1080,6 +1155,7 @@ export function reconcileCodexQuotaAccounts(context: GenerationContext): number 
   for (const accountId of accountQuota.keys()) {
     if (context.codexAccountIds.has(accountId)) continue;
     accountQuota.delete(accountId);
+    lastPersistedCodexQuota.delete(accountId);
     removed += 1;
   }
   liveAccountIds = new Set(context.codexAccountIds);

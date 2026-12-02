@@ -1,3 +1,5 @@
+import { promisify } from "node:util";
+import { gunzip, zstdDecompress } from "node:zlib";
 import {
   assertServerAuthConfig,
   corsHeaders,
@@ -18,6 +20,15 @@ import {
   withCors,
   withManagementCors,
 } from "../auth-cors";
+
+const gunzipAsync = promisify(gunzip);
+const zstdDecompressAsync = promisify(zstdDecompress);
+
+/** Header set by local relays when compressing the client-to-hub hop with hop-by-hop coding. */
+export const RELAY_BODY_ENCODING_HEADER = "x-opencodex-relay-encoding";
+/** Advertised on `GET /readyz` `features` once passthrough lanes decode `RELAY_BODY_ENCODING_HEADER`. */
+export const RELAY_BODY_ENCODING_FEATURE = "relay-body-encoding/1";
+export const RELAY_BODY_ENCODING_SUPPORTED = true;
 
 // Header-safe by construction: a key id reaches a response header, so anything outside this
 // class could inject a header break or a control character into a response we control.
@@ -74,7 +85,7 @@ export async function readBoundedRequestBytes(
   if (!body) return new Uint8Array(0);
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
-  let preallocated: Uint8Array<ArrayBuffer> | null = declaredExact !== undefined && declaredExact <= 16 * 1024 * 1024
+  let preallocated: Uint8Array<ArrayBuffer> | null = declaredExact !== undefined && declaredExact <= 256 * 1024
     ? new Uint8Array(declaredExact)
     : null;
   let total = 0;
@@ -158,6 +169,82 @@ export async function readBoundedRequestBytes(
     offset += chunk.byteLength;
   }
   return joined;
+}
+
+export type RelayBodyDecodeResult =
+  | { readonly ok: true; readonly bytes: Uint8Array<ArrayBuffer>; readonly decoded: boolean }
+  | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string; readonly reason: string };
+
+/**
+ * Decode an optional hop-by-hop relay compression layer (`X-OpenCodex-Relay-Encoding`) on a
+ * pass-through request body without changing any end-to-end `Content-Encoding` header.
+ */
+export async function decodeRelayTransportBody(
+  req: Request,
+  rawBytes: Uint8Array<ArrayBuffer>,
+  maxDecodedBytes: number,
+): Promise<RelayBodyDecodeResult> {
+  const rawRelayHeader = req.headers.get(RELAY_BODY_ENCODING_HEADER);
+  if (rawRelayHeader === null) return { ok: true, bytes: rawBytes, decoded: false };
+  const relayCoding = rawRelayHeader.trim().toLowerCase();
+  if (!relayCoding || relayCoding === "identity") {
+    return { ok: true, bytes: rawBytes, decoded: false };
+  }
+  const upstreamCoding = (req.headers.get("content-encoding") ?? "").trim().toLowerCase();
+  if (upstreamCoding && upstreamCoding !== "identity") {
+    return {
+      ok: false,
+      status: 400,
+      message: "relay transport encoding cannot be combined with Content-Encoding",
+      reason: "relay-encoding-conflict",
+    };
+  }
+  const isGzip = relayCoding === "gzip" || relayCoding === "x-gzip";
+  const isZstd = relayCoding === "zstd";
+  if (!isGzip && !isZstd) {
+    return {
+      ok: false,
+      status: 415,
+      message: "unsupported relay transport encoding",
+      reason: "unsupported-relay-encoding",
+    };
+  }
+  try {
+    const out = isGzip
+      ? await gunzipAsync(rawBytes, { maxOutputLength: maxDecodedBytes })
+      : await zstdDecompressAsync(rawBytes, { maxOutputLength: maxDecodedBytes });
+    if (out.byteLength > maxDecodedBytes) {
+      return {
+        ok: false,
+        status: 413,
+        message: "request body exceeds the pass-through limit",
+        reason: "body-too-large",
+      };
+    }
+    const bytes: Uint8Array<ArrayBuffer> =
+      out.buffer instanceof ArrayBuffer && out.byteOffset === 0 && out.byteLength === out.buffer.byteLength
+        ? new Uint8Array(out.buffer, 0, out.byteLength)
+        : Uint8Array.from(out);
+    return { ok: true, bytes, decoded: true };
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error
+      ? String((error as { code?: unknown }).code ?? "")
+      : "";
+    if (code === "ERR_BUFFER_TOO_LARGE") {
+      return {
+        ok: false,
+        status: 413,
+        message: "request body exceeds the pass-through limit",
+        reason: "body-too-large",
+      };
+    }
+    return {
+      ok: false,
+      status: 400,
+      message: "invalid relay-encoded request body",
+      reason: "invalid-relay-encoding",
+    };
+  }
 }
 
 /**

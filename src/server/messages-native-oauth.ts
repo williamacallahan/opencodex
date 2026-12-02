@@ -122,6 +122,8 @@ export interface NativeOAuthBindingOptions {
   expectedRecoverySelection?: Selection | null;
   expectedRecoveryRouteDecision?: AnthropicRouteDecision | null;
   expectedAffinityResetGeneration?: number;
+  /** Read parent session affinity without touching, binding, or mutating store/RR state (count_tokens, subagents). */
+  readOnlyAffinity?: boolean;
 }
 
 /** Compatibility entrypoint: the original instance only. */
@@ -161,11 +163,12 @@ export async function resolveNativeOAuthBindingForInstance(
       || JSON.stringify(options.expectedRecoveryRouteDecision) === JSON.stringify(routeDecision);
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
+    const readOnlyOpt = options.readOnlyAffinity ? { readOnly: true } : undefined;
     const accountId = recoveryAccountId
-      ?? await routing.resolveAnthropicDispatchAccountId(config, sessionKey, routeDecision, model);
+      ?? await routing.resolveAnthropicDispatchAccountId(config, sessionKey, routeDecision, model, readOnlyOpt);
     assertOwner();
     if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
-    const proposed = routing.resolveAnthropicAccountForSession(sessionKey, config, Date.now(), routeDecision, model);
+    const proposed = routing.resolveAnthropicAccountForSession(sessionKey, config, Date.now(), routeDecision, model, readOnlyOpt);
     if (!selection) continue;
     if (!routing.isAnthropicAccountAdmitted(accountId, { model, decision: routeDecision })) {
       throw new NativeOAuthSelectionChangedError();
@@ -179,9 +182,10 @@ export async function resolveNativeOAuthBindingForInstance(
     const retriesSameAccount = recoveryAccountId !== undefined && recoveryAccountId === options.previousAccountId;
     // A recovery candidate other than the resolver's pick, or a pick that detours around a live binding,
     // is served without moving the session off its binding or fsyncing auth.json.
-    const detours = proposed.detour === true || (recoveryAccountId !== undefined && accountId !== proposed.accountId)
-      || (proposed.reason === "affinity" && proposed.accountId !== accountId);
-    const skipStoreCommit = retainsAffinity || retriesSameAccount
+    const detours = routing.isAnthropicAccountPoolEnabled(config)
+      && (proposed.detour === true || (recoveryAccountId !== undefined && accountId !== proposed.accountId)
+        || (proposed.reason === "affinity" && proposed.accountId !== accountId));
+    const skipStoreCommit = options.readOnlyAffinity === true || retainsAffinity || retriesSameAccount
       || (detours && proposed.reason !== "round-robin" && proposed.reason !== "manual");
     const committed = skipStoreCommit ? selection : await commitOAuthAccountSelection(instance, candidate.accountId, {
       expectedSelection: selection,
@@ -240,7 +244,7 @@ export function nativeOAuthBindingIsCurrent(binding: NativeOAuthBinding): boolea
   const selected = captureOAuthAccountSelection(instance);
   const row = getAccountCredentialWithStatus(instance, binding.snapshot.accountId);
   const sessionRoute = routing.isAnthropicAccountPoolEnabled(binding.config) && binding.sessionKey
-    ? routing.resolveAnthropicAccountForSession(binding.sessionKey, binding.config, Date.now(), binding.routeDecision, binding.model) : null;
+    ? routing.resolveAnthropicAccountForSession(binding.sessionKey, binding.config, Date.now(), binding.routeDecision, binding.model, { readOnly: true }) : null;
   // Another conversation may move the automatic active pointer without revoking this
   // session's affinity. Manual selection clears affinity and precedes it in the selector.
   const selectionCurrent = sessionRoute?.reason === "affinity"

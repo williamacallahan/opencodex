@@ -24,7 +24,8 @@ import { resolvePublicAddresses } from "../lib/destination-policy";
 import { logUnlabelledGenerateShape, type JsonScanners } from "./agy-unlabelled-shape";
 import { observeAgyUsage } from "./agy-passthrough-usage";
 import { withBodyHarnessSession, withHubWorkloadOperation } from "./request-attribution";
-import { readBoundedRequestBytes } from "./index/bounded-request";
+import { decodeRelayTransportBody, readBoundedRequestBytes } from "./index/bounded-request";
+import { inboundBodyBudget, type InboundBodyLease } from "./inbound-body-budget";
 import { inferenceRefused, isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
@@ -34,11 +35,12 @@ import type { RequestMetricsRecorder } from "./request-metrics";
 import { attributePhysicalAttempt } from "./request-log-failure-attribution";
 import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import {
-  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
+  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
   type AgyAccountChoice,
 } from "./agy-passthrough-accounts";
 import {
   createSettledPassthroughBody,
+  DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
   logPassthroughUpstreamFailure,
   sendExactly,
   type ExactResponse,
@@ -84,10 +86,13 @@ export function setAgyUploadDeadlineMsForTests(value: number | undefined): void 
   agyUploadDeadlineMs = value ?? AGY_UPLOAD_DEADLINE_MS;
 }
 /**
- * Uploads allowed to hold a turn at once, kept below the 256-turn gate so a burst of slow uploads
- * cannot occupy every slot and refuse unrelated inference. `agy` sends a handful at a time.
+ * Uploads allowed to hold a turn at once, kept well below the 1,024-turn gate so a burst of slow
+ * uploads cannot occupy every slot and refuse unrelated inference. Small non-generation RPCs bypass
+ * this bulk-upload cap so control calls never starve behind large prompt uploads.
  */
-const MAX_CONCURRENT_AGY_UPLOADS = 64;
+const MAX_CONCURRENT_AGY_UPLOADS = 192;
+const AGY_CONTROL_RPC_MAX_DECLARED_BYTES = 16 * 1024;
+const AGY_DEFAULT_UPLOAD_RESERVE_BYTES = 4 * 1024 * 1024;
 let agyMaxConcurrentUploads = MAX_CONCURRENT_AGY_UPLOADS;
 let agyUploadsInFlight = 0;
 /** Test-only: shrink the concurrent-upload bound so the refusal is reachable in one test. */
@@ -235,17 +240,22 @@ function skipWs(bytes: Uint8Array, pos: number): number {
 
 function scanStr(bytes: Uint8Array, start: number): { end: number; escaped: boolean } | null {
   if (bytes[start] !== 0x22) return null;
-  let escaped = false;
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let pos = start + 1;
-  while (pos < bytes.length) {
-    const b = bytes[pos]!;
-    if (b === 0x5C) {
-      escaped = true;
-      pos += 2;
-      continue;
+  while (pos < buf.length) {
+    const quote = buf.indexOf(0x22, pos);
+    if (quote < 0) return null;
+    let backslashes = 0;
+    for (let i = quote - 1; i >= pos && buf[i] === 0x5C; i -= 1) backslashes += 1;
+    if ((backslashes & 1) === 0) {
+      let escaped = pos > start + 1;
+      if (!escaped) {
+        const firstSlash = buf.indexOf(0x5C, start + 1);
+        escaped = firstSlash !== -1 && firstSlash < quote;
+      }
+      return { end: quote, escaped };
     }
-    if (b === 0x22) return { end: pos, escaped };
-    pos += 1;
+    pos = quote + 1;
   }
   return null;
 }
@@ -418,6 +428,7 @@ const DECIMAL_SESSION = /^-?([0-9]{1,32})$/;
 const matching = (pattern: RegExp, raw: string | undefined): string | undefined => raw !== undefined && pattern.test(raw) ? raw : undefined;
 
 const TOP_KEYS = wantKeys("project", "request", "requestType");
+const TOP_MODEL_KEYS = wantKeys("project", "request", "requestType", "model");
 const TOP_ACL_KEYS = wantKeys("project", "request", "requestType", "trajectoryId");
 const REQUEST_KEYS = wantKeys("labels", "sessionId");
 const LABEL_KEYS = wantKeys("trajectory_id", "cascade_id", "root_cascade_id");
@@ -435,8 +446,15 @@ const REQUEST_TYPE_KEY = wantKeys("requestType");
  * the walk reads at most `REQUEST_TYPE_SEARCH_BYTES` further for `requestType`, so a large `contents` after the
  * session fields is never walked for it. Nothing else is copied out of the body.
  */
-export function scanAgyBody(plain: Uint8Array, method: string): { project?: string; session?: string; agent?: string; monitoring?: true } {
+export function scanAgyBody(
+  plain: Uint8Array,
+  method: string,
+  options?: { extractModel?: boolean },
+): { project?: string; session?: string; agent?: string; monitoring?: true; model?: string; duplicateModel?: true } {
   const acl = method === "/v1internal:writeTrajectoryAcls";
+  const wantModel = options?.extractModel === true && !acl;
+  let model: string | undefined;
+  let modelMatches = 0;
   let project: string | undefined;
   let projectSeen = false;
   let requestSeen = false;
@@ -504,7 +522,7 @@ export function scanAgyBody(plain: Uint8Array, method: string): { project?: stri
     if (end < 0) return -1;
     if (labelsSeen && (sessionIdSeen || matching(CANONICAL_UUID, labelValues[0]))) {
       requestDone = true;
-      if (satisfied() || pauseForRequestType(end, true)) {
+      if (!wantModel && (satisfied() || pauseForRequestType(end, true))) {
         halted = true;
         return -1;
       }
@@ -539,6 +557,12 @@ export function scanAgyBody(plain: Uint8Array, method: string): { project?: stri
       }
     } else if (index === 2 && !requestTypeSeen) {
       end = readRequestType(plain, valueStart);
+    } else if (index === 3 && wantModel) {
+      modelMatches += 1;
+      const captured = captureString(plain, valueStart);
+      if (captured.end < 0) return -1;
+      if (modelMatches === 1) model = captured.value;
+      end = captured.end;
     } else if (index === 3 && !aclSeen) {
       aclSeen = true;
       const captured = captureString(plain, valueStart);
@@ -547,9 +571,9 @@ export function scanAgyBody(plain: Uint8Array, method: string): { project?: stri
     } else {
       end = skipVal(plain, valueStart);
     }
-    return end < 0 || satisfied() || pauseForRequestType(end, false) ? -1 : end;
+    return end < 0 || (!wantModel && (satisfied() || pauseForRequestType(end, false))) ? -1 : end;
   };
-  walkMembers(plain, skipWs(plain, 0), acl ? TOP_ACL_KEYS : TOP_KEYS, visitTop);
+  const topEnd = walkMembers(plain, skipWs(plain, 0), acl ? TOP_ACL_KEYS : wantModel ? TOP_MODEL_KEYS : TOP_KEYS, visitTop);
   if (resumeAt >= 0) {
     // The rest of the body is read only through this bounded view, which ends the search for `requestType`.
     const bounded = plain.subarray(0, Math.min(plain.length, resumeAt + REQUEST_TYPE_SEARCH_BYTES));
@@ -570,6 +594,11 @@ export function scanAgyBody(plain: Uint8Array, method: string): { project?: stri
     ...(session ? { session } : {}),
     ...(cascade && root && cascade.toLowerCase() !== root.toLowerCase() ? { agent: cascade } : {}),
     ...(!session && requestType === MONITORING_REQUEST_TYPE ? { monitoring: true as const } : {}),
+    ...(wantModel && modelMatches > 1
+      ? { duplicateModel: true as const }
+      : wantModel && topEnd >= 0 && model !== undefined
+        ? { model }
+        : {}),
   };
 }
 
@@ -598,20 +627,17 @@ async function agyBodyView(
   bytes: Uint8Array,
   contentEncoding: string | null,
   method: string,
-): Promise<(ReturnType<typeof scanAgyBody> & { model?: string; duplicateModel?: true }) | null> {
+): Promise<ReturnType<typeof scanAgyBody> | null> {
   const plain = await decodeBoundedPayload(bytes, contentEncoding);
   if (plain === null) return null;
   if (plain.byteLength === 0) return {};
-  const scanned = scanAgyBody(plain, method);
-  const modelCheck = GENERATE_METHOD.test(method) || method === "/v1internal:countTokens"
-    ? extractUniqueTopLevelJsonStringField(plain, "model")
-    : undefined;
-  if (modelCheck?.kind === "duplicate") return { ...scanned, duplicateModel: true };
-  const model = modelCheck?.value;
+  const wantModel = GENERATE_METHOD.test(method) || method === "/v1internal:countTokens";
+  const scanned = scanAgyBody(plain, method, wantModel ? { extractModel: true } : undefined);
+  if (scanned.duplicateModel) return { ...scanned };
   // The shape diagnostic walks the body again, so it runs only for a generate call that names no session and
   // is not a monitoring call, whose shape is known.
   if (GENERATE_METHOD.test(method) && scanned.session === undefined && !scanned.monitoring) logUnlabelledGenerateShape(plain, AGY_JSON_SCANNERS);
-  return model !== undefined ? { ...scanned, model } : scanned;
+  return scanned;
 }
 
 /** The fixed workload operation of a call that names no session, or undefined to keep the hub's own label. */
@@ -716,13 +742,20 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
 }
 
 /** Cool an account in the generic OAuth pool; it needs no translatable provider row, only the OAuth row it keys on. */
-function coolAgyAccount(config: OcxConfig, accountId: string, retryAfterSeconds: number | null): void {
+function coolAgyAccount(
+  config: OcxConfig,
+  accountId: string,
+  retryAfterSeconds: number | null,
+  requestedModelId: string | null = null,
+): void {
   const poolRow: OcxProviderConfig = { adapter: "google", authMode: "oauth", baseUrl: REGISTRY_ORIGIN };
   const poolView: OcxConfig = { ...config, providers: { ...config.providers, [ANTIGRAVITY_OAUTH_STORE_KEY]: poolRow } };
   const now = Date.now();
-  if (retryAfterSeconds !== 0) recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+  const longHold = retryAfterSeconds !== null && retryAfterSeconds > 60;
+  if (longHold) recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
   const retryAfter = retryAfterSeconds === null ? null : String(retryAfterSeconds);
-  rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfter, now, null, false);
+  const scopedModel = longHold ? null : requestedModelId;
+  rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfter, now, scopedModel, false);
 }
 
 /**
@@ -808,26 +841,39 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   if (!nativeHarnessOnly()) return refuseLocal(503, "the agy pass-through requires nativeHarnessOnly on this hub", "harness-switch");
   if (req.method !== "POST") return refuseLocal(405, "Cloud Code calls are POST", "method");
 
-  if (agyUploadsInFlight >= agyMaxConcurrentUploads) {
+  const rawContentLength = req.headers.get("content-length");
+  let declaredBytes: number | undefined;
+  if (rawContentLength !== null) {
+    const parsedLength = Number(rawContentLength.trim());
+    if (Number.isInteger(parsedLength) && parsedLength >= 0) declaredBytes = parsedLength;
+  }
+  const bulkUpload = PROJECT_REQUIRED.test(parts.method)
+    || declaredBytes === undefined
+    || declaredBytes > AGY_CONTROL_RPC_MAX_DECLARED_BYTES;
+  if (bulkUpload && agyUploadsInFlight >= agyMaxConcurrentUploads) {
     return refuseLocal(503, "too many Antigravity uploads are in flight; retry", "upload-capacity");
   }
   // The turn is taken before the body read, so a request that is already uploading when a hub drain
   // starts is an active turn the drain waits for, instead of a 503 refused at the end of its upload.
   // The upload deadline bounds that occupancy inside the shutdown deadline, at most
-  // MAX_CONCURRENT_AGY_UPLOADS uploads hold a turn at once, and every exit before the upstream stream
-  // starts releases the turn; `settle` releases it once an admitted stream ends.
+  // MAX_CONCURRENT_AGY_UPLOADS bulk uploads hold a turn at once, and every exit before the upstream
+  // stream starts releases the turn; `settle` releases it once an admitted stream ends.
   const lease = tryAdmitTurn(undefined, req.signal);
   if (!lease) {
     const reason = isDraining() ? "draining" : inferenceRefused() ? "ledger-not-ready" : "turn-capacity";
     return refuseLocal(503, "hub is at its active-turn limit or restarting", reason);
   }
-  agyUploadsInFlight += 1;
-  let uploadSlotHeld = true;
+  let uploadSlotHeld = false;
+  if (bulkUpload) {
+    agyUploadsInFlight += 1;
+    uploadSlotHeld = true;
+  }
   const releaseUploadSlot = () => {
     if (!uploadSlotHeld) return;
     uploadSlotHeld = false;
     agyUploadsInFlight -= 1;
   };
+  let bodyLease: InboundBodyLease | null = null;
   let handedOff = false;
   // A throw anywhere between admission and the send must not keep the turn: the finally below owns it
   // until the streamed response hands it to settlement.
@@ -854,12 +900,32 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       uploadTerminal ??= "timeout";
       uploadAbort.abort(new Error("agy upload deadline"));
     }, agyUploadDeadlineMs);
-    let bytes: Uint8Array<ArrayBuffer> | null;
+    let bytes: Uint8Array<ArrayBuffer> | null = null;
     try {
+      if (bulkUpload) {
+        const reserveBytes = Math.min(
+          Math.max(1, declaredBytes ?? AGY_DEFAULT_UPLOAD_RESERVE_BYTES),
+          MAX_AGY_REQUEST_BYTES,
+          inboundBodyBudget.capacity(),
+        );
+        try {
+          bodyLease = await inboundBodyBudget.acquire(reserveBytes, uploadAbort.signal, agyUploadDeadlineMs);
+        } catch (error) {
+          if (uploadTerminal === "client-abort") return abandon(499, "request cancelled", "client-abort");
+          if (uploadTerminal === "timeout") return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
+          throw error;
+        }
+        if (bodyLease === null) {
+          if (uploadTerminal === "client-abort") return abandon(499, "request cancelled", "client-abort");
+          if (uploadTerminal === "timeout") return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
+          return abandon(503, "hub inbound body budget is saturated; retry", "upload-capacity");
+        }
+      }
       bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES, uploadAbort.signal, {
-        chunkIdleTimeoutMs: Math.min(20_000, agyUploadDeadlineMs),
+        chunkIdleTimeoutMs: Math.min(60_000, agyUploadDeadlineMs),
         onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
       });
+      if (bytes !== null) bodyLease?.shrink(bytes.byteLength);
     } finally {
       clearTimeout(uploadDeadline);
       req.signal.removeEventListener("abort", abortUploadOnClientAbort);
@@ -871,8 +937,16 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       return abandon(413, "request body exceeds the pass-through limit", "body-too-large");
     }
     if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+    const relayDecoded = await decodeRelayTransportBody(req, bytes, MAX_AGY_REQUEST_BYTES);
+    bytes = null;
+    if (!relayDecoded.ok) {
+      bodyLease?.release();
+      bodyLease = null;
+      return abandon(relayDecoded.status, relayDecoded.message, relayDecoded.reason);
+    }
+    let sendBytes: Uint8Array<ArrayBuffer> | null = relayDecoded.bytes;
     const caller = callerKey(admission, authorization);
-    const body = await agyBodyView(bytes, req.headers.get("content-encoding"), parts.method);
+    const body = await agyBodyView(sendBytes, req.headers.get("content-encoding"), parts.method);
     if (body === null) return abandon(415, "unsupported request content-encoding", "content-encoding");
     if (body.duplicateModel) return abandon(400, "request body must not contain duplicate top-level model fields", "duplicate-model");
     if (GENERATE_METHOD.test(parts.method) || body.model !== undefined) {
@@ -889,21 +963,37 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }
     if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
 
+    let agyDecision: { readonly warmPinned?: boolean; readonly detour?: boolean } = {};
     const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
-      project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist", session: body.session,
+      project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist", session: body.session, model: body.model,
+      onDecision: meta => { agyDecision = meta; },
     });
     if (choice.kind !== "account") return abandonLocal(choiceRefusal(choice), choice.kind);
     // Captured with the account choice: a roster change or another sign-in in the slot fences the quota write.
     let activeAccountId = choice.accountId;
     const quotaWriterGeneration = captureConfigGeneration();
     let quotaLogin = agyLogin(activeAccountId);
+    const refreshOwner = (accountId: string) =>
+      getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, { requireUsableAccount: true });
     let snapshot: Awaited<ReturnType<typeof getValidAccessSnapshotForAccount>>;
     try {
-      snapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, activeAccountId, { requireUsableAccount: true });
+      snapshot = await refreshOwner(activeAccountId);
     } catch {
       // A client that left during the refresh is a cancellation, not a pool failure.
       if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
-      return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
+      const alternateId = parts.recheckRun === undefined
+        ? chooseAlternateAgyOwnerOnRefreshFailure(activeAccountId, project, body.model)
+        : undefined;
+      if (!alternateId) return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
+      try {
+        snapshot = await refreshOwner(alternateId);
+        activeAccountId = alternateId;
+        quotaLogin = agyLogin(activeAccountId);
+        agyDecision = { detour: true };
+      } catch {
+        if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+        return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
+      }
     }
     if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
 
@@ -914,6 +1004,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       }
     }
     headers.set("authorization", `Bearer ${snapshot.accessToken}`);
+    if (relayDecoded.decoded) headers.set("content-length", String(sendBytes.byteLength));
     let responseMask = createPassthroughMask(headers, snapshot.accessToken);
 
     const start = Date.now();
@@ -922,6 +1013,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       provider: ANTIGRAVITY_OAUTH_STORE_KEY,
       cacheHistoryModel: null,
       accountLogLabel: oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY),
+      ...(agyDecision.detour ? { affinity: "detour" as const, affinityReason: "transient" as const } : {}),
       ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
       metricsProtocol,
       ...admissionFields(admission),
@@ -972,14 +1064,14 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
     }
     const targetUrl = new URL(origin + parts.method + url.search);
-    let pinnedAddress: { address: string; family: number } | undefined;
+    let resolvedAddresses: readonly { address: string; family: number }[] = [];
     try {
       const resolved = await resolvePublicAddresses(targetUrl.toString(), {
         context: "Antigravity upstream",
         allowPrivateNetwork: config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.allowPrivateNetwork === true,
         cacheTtlMs: 60_000,
       });
-      pinnedAddress = resolved.addresses[0];
+      resolvedAddresses = resolved.addresses;
     } catch {
       settle(502);
       return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
@@ -995,13 +1087,16 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         adapter: "google",
       });
       inferenceAttempt.seal(logCtx.accountLogLabel);
+      const pinnedAddress = resolvedAddresses.length > 0
+        ? resolvedAddresses[attempt % resolvedAddresses.length]
+        : undefined;
       try {
         upstream = await sendExactly(
           targetUrl,
           headers,
-          bytes,
+          sendBytes!,
           controller.signal,
-          undefined,
+          GENERATE_METHOD.test(parts.method) ? undefined : DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
           undefined,
           "POST",
           () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
@@ -1046,10 +1141,11 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
             settle(503);
             return refuseLocal(503, "hub is restarting", "draining", {}, true);
           }
-          // When another healthy seat can serve this call (same project owner, or project-less loadCodeAssist),
-          // rotate off the 503 seat for the bounded pre-header retry.
-          if (parts.recheckRun === undefined) {
-            const alternateId = chooseAgy503RetryAccount(activeAccountId, project);
+          // Warm pinned conversations keep their credential on a headers-only 503 resend because Google
+          // scopes Gemini implicit prompt caches per credential. Cold or sessionless calls rotate to another
+          // healthy same-project seat when one is available.
+          if (parts.recheckRun === undefined && !agyDecision.warmPinned) {
+            const alternateId = chooseAgy503RetryAccount(activeAccountId, project, body.model);
             if (alternateId) {
               try {
                 const altSnapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, alternateId, { requireUsableAccount: true });
@@ -1057,8 +1153,11 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
                 quotaLogin = agyLogin(activeAccountId);
                 snapshot = altSnapshot;
                 headers.set("authorization", `Bearer ${snapshot.accessToken}`);
+    if (relayDecoded.decoded) headers.set("content-length", String(sendBytes.byteLength));
                 responseMask = createPassthroughMask(headers, snapshot.accessToken);
                 logCtx.accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
+                logCtx.affinity = "detour";
+                logCtx.affinityReason = "transient";
               } catch { /* fall back to retrying the current seat */ }
             }
           }
@@ -1067,6 +1166,9 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       }
       break;
     }
+    sendBytes = null;
+    bodyLease?.release();
+    bodyLease = null;
     if (!upstream) {
       settle(503);
       return refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable", {}, true);
@@ -1079,10 +1181,17 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       const header = upstream.headers.get("retry-after");
       const now = Date.now();
       const statedMs = parseRetryAfterMs(header, now, { preserveServerDelay: true });
-      const seconds = statedMs === undefined ? remainingAgyHoldSeconds(activeAccountId, now)
-        : extendAgyHold(activeAccountId, Math.ceil(statedMs / 1000), now);
+      const statedSeconds = statedMs === undefined ? undefined : Math.ceil(statedMs / 1000);
+      const seconds = statedSeconds === undefined ? remainingAgyHoldSeconds(activeAccountId, now)
+        : statedSeconds > 60 ? extendAgyHold(activeAccountId, statedSeconds, now)
+        : Math.max(statedSeconds, remainingAgyHoldSeconds(activeAccountId, now) ?? 0);
       // A parsed immediate delay (zero or a past HTTP date) is not a seat release.
-      coolAgyAccount(config, activeAccountId, seconds ?? (parseRetryAfterMs(header, now, { preserveImmediate: true }) !== undefined ? 0 : null));
+      coolAgyAccount(
+        config,
+        activeAccountId,
+        seconds ?? (parseRetryAfterMs(header, now, { preserveImmediate: true }) !== undefined ? 0 : null),
+        body.model ?? null,
+      );
     }
     // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
     if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});
@@ -1147,6 +1256,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     handedOff = true;
     return response;
   } finally {
+    bodyLease?.release();
+    bodyLease = null;
     releaseUploadSlot();
     if (!handedOff) lease.release();
   }

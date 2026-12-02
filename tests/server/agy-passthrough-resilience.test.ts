@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { gzipSync, brotliCompressSync, deflateSync } from "node:zlib";
+import { gzipSync, brotliCompressSync, deflateSync, zstdCompressSync } from "node:zlib";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { clearGenericFailoverHealth, rotateGenericOAuthAccountOn429 } from "../.
 import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
-import { extractTopLevelJsonStringField, handleAgyPassthrough, setAgyMaxConcurrentUploadsForTests, setAgyUploadDeadlineMsForTests } from "../../src/server/agy-passthrough";
+import { extractTopLevelJsonStringField, handleAgyPassthrough, scanAgyBody, setAgyMaxConcurrentUploadsForTests, setAgyUploadDeadlineMsForTests } from "../../src/server/agy-passthrough";
 import {
   beginShutdownDrain,
   getActiveTurnCount,
@@ -24,10 +24,16 @@ import {
   createSettledPassthroughBody,
   DEFAULT_AGY_CONNECT_TIMEOUT_MS,
   DEFAULT_AGY_HEADER_TIMEOUT_MS,
+  DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
   describeUpstreamTransportError,
   sendExactly,
   setAgyIdleSocketTimeoutMsForTests,
 } from "../../src/server/agy-passthrough-send";
+import { clearPoolSeatReleases, poolSeatReleaseAt } from "../../src/lib/pool-seat-release";
+import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
+import { oauthAccountLogLabel } from "../../src/codex/account-label";
+import { antigravityLoginIdentity } from "../../src/providers/antigravity-quota-identity";
+import { clearAccountQuotaCache, recordPassiveAccountQuota } from "../../src/providers/quota";
 
 type UpstreamFailureLogFields = {
   method?: unknown;
@@ -55,8 +61,11 @@ async function waitForActiveTurns(count: number, timeoutMs = 2_000): Promise<voi
   const deadline = Date.now() + timeoutMs;
   while (getActiveTurnCount() !== count && Date.now() < deadline) await Bun.sleep(5);
 }
-import { readBoundedRequestBytes } from "../../src/server/index/bounded-request";
-import { clearAccountQuotaCache } from "../../src/providers/quota";
+import {
+  decodeRelayTransportBody,
+  readBoundedRequestBytes,
+  RELAY_BODY_ENCODING_HEADER,
+} from "../../src/server/index/bounded-request";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -632,6 +641,68 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     }
   });
 
+  test("handleAgyPassthrough retries the SAME credential for a warm pinned session on headers-only upstream 503", async () => {
+    clearRequestLogsForTests();
+    const received: Array<{ auth: string | null }> = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        received.push({ auth: req.headers.get("authorization") });
+        if (received.length === 2) {
+          return new Response('{"error":{"code":503,"status":"UNAVAILABLE"}}', {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response('data: {"ok":true}\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const payload = JSON.stringify({
+        project: "proj-shared",
+        model: "gemini-4-hydrogen",
+        request: { labels: { trajectory_id: "55555555-5555-4555-8555-555555555555" } },
+      });
+      const sendTurn = () => handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer client-warm-503", "content-type": "application/json" },
+        body: payload,
+      }), { config, draining: false });
+
+      // Turn 1 warms and pins the session to seat A.
+      const t1 = await sendTurn();
+      expect(t1.status).toBe(200);
+      await t1.text();
+      // Turn 2 hits a pre-header 503 on seat A; retry must stay on seat A to preserve its implicit prompt cache.
+      const t2 = await sendTurn();
+      expect(t2.status).toBe(200);
+      await t2.text();
+      expect(received).toHaveLength(3);
+      expect(received[1]!.auth).toBe(received[0]!.auth);
+      expect(received[2]!.auth).toBe(received[0]!.auth);
+    } finally {
+      warnSpy.mockRestore();
+      clearRequestLogsForTests();
+      await upstream.stop(true);
+    }
+  });
+
   test("handleAgyPassthrough caps 503 resends at one retry and respects non-retryable boundaries", async () => {
     clearRequestLogsForTests();
     let mode: "always-503" | "no-retry-header" | "long-retry-after" | "short-retry-after" | "abort-during-wait" | "status-500" | "status-502" = "always-503";
@@ -941,6 +1012,272 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       const heldRes = await heldPending;
       await heldRes.text().catch(() => undefined);
       warnSpy.mockRestore();
+      await upstream.stop(true);
+    }
+  });
+
+  test("falls back to an alternate healthy same-project owner when pre-send refresh fails and tags RPC header timeout", async () => {
+    expect(DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS).toBe(30_000);
+    const seenAuths: string[] = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        seenAuths.push(req.headers.get("authorization") ?? "");
+        return new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const [acctA, acctB] = getAccountSet("google-antigravity")!.accounts;
+    await saveCredential("google-antigravity", {
+      access: "expired-a-access",
+      refresh: "",
+      expires: 1,
+      accountId: "acct-shared-a",
+      projectId: "proj-shared",
+    }, { accountId: acctA!.id });
+    recordPassiveAccountQuota("google-antigravity", acctB!.id, {
+      customWindows: [{ label: "Gemini 5h", percent: 45, resetAt: Date.now() + 3_600_000 }],
+    }, captureConfigGeneration(), antigravityLoginIdentity(acctB!.id, acctB!.credential!));
+
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    clearRequestLogsForTests();
+    try {
+      const response = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        body: '{"project":"proj-shared","model":"gemini-3-pro"}',
+      }), { config, draining: false });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe('{"candidates":[]}');
+      expect(seenAuths).toEqual(["Bearer synthetic-b-access"]);
+      expect(getRequestLogEntries().at(-1)?.affinity).toBe("detour");
+    } finally {
+      await upstream.stop(true);
+    }
+  });
+
+  test("records pool seat release when an idle pinned session rebalances to a less-used owner", () => {
+    clearPoolSeatReleases();
+    bindNativeHarnessConfig({ port: 0, nativeHarnessOnly: true, providers: {} } as unknown as OcxConfig);
+    const [acctA, acctB] = getAccountSet("google-antigravity")!.accounts;
+    const gen = captureConfigGeneration();
+    const t0 = Date.now();
+    recordPassiveAccountQuota("google-antigravity", acctA!.id, {
+      updatedAt: t0,
+      customWindows: [{ label: "Gemini 5h", percent: 10, resetAt: t0 + 7_200_000 }],
+    }, gen, antigravityLoginIdentity(acctA!.id, acctA!.credential!));
+    recordPassiveAccountQuota("google-antigravity", acctB!.id, {
+      updatedAt: t0,
+      customWindows: [{ label: "Gemini 5h", percent: 50, resetAt: t0 + 7_200_000 }],
+    }, gen, antigravityLoginIdentity(acctB!.id, acctB!.credential!));
+
+    const first = chooseAgyAccount({
+      project: "proj-shared",
+      callerKey: "caller-1",
+      mayRotate: false,
+      session: "sess-rebalance-release",
+    }, t0);
+    expect(first).toEqual({ kind: "account", accountId: acctA!.id });
+
+    recordPassiveAccountQuota("google-antigravity", acctA!.id, {
+      updatedAt: t0,
+      customWindows: [{ label: "Gemini 5h", percent: 80, resetAt: t0 + 7_200_000 }],
+    }, gen, antigravityLoginIdentity(acctA!.id, acctA!.credential!));
+    recordPassiveAccountQuota("google-antigravity", acctB!.id, {
+      updatedAt: t0,
+      customWindows: [{ label: "Gemini 5h", percent: 5, resetAt: t0 + 7_200_000 }],
+    }, gen, antigravityLoginIdentity(acctB!.id, acctB!.credential!));
+
+    const movedAt = t0 + 31 * 60_000;
+    const second = chooseAgyAccount({
+      project: "proj-shared",
+      callerKey: "caller-1",
+      mayRotate: false,
+      session: "sess-rebalance-release",
+    }, movedAt);
+    expect(second).toEqual({ kind: "account", accountId: acctB!.id });
+    expect(poolSeatReleaseAt(oauthAccountLogLabel(acctA!.id, "google-antigravity"), movedAt)).toBe(movedAt);
+    clearPoolSeatReleases();
+  });
+
+  test("scanAgyBody single-pass model extraction flags duplicates, skips escaped quotes cleanly, and stays opt-in", () => {
+    const enc = (value: string) => new TextEncoder().encode(value);
+    const uuid = "12345678-1234-4abc-8def-1234567890ab";
+    const single = enc(`{"project":"p1","request":{"labels":{"trajectory_id":"${uuid}"},"contents":[{"parts":[{"text":"escaped \\"quote\\" and trailing slash \\\\"}]}]},"model":"gemini-3-pro"}`);
+    expect(scanAgyBody(single, "/v1internal:generateContent")).toEqual({ project: "p1", session: uuid });
+    expect(scanAgyBody(single, "/v1internal:generateContent", { extractModel: true })).toEqual({
+      project: "p1",
+      session: uuid,
+      model: "gemini-3-pro",
+    });
+
+    const dup = enc(`{"model":"gemini-3-pro","project":"p1","request":{"labels":{"trajectory_id":"${uuid}"},"contents":[{"parts":[{"text":"${"x".repeat(4096)}"}]}]},"model":"gemini-3-flash"}`);
+    expect(scanAgyBody(dup, "/v1internal:streamGenerateContent", { extractModel: true })).toEqual({
+      project: "p1",
+      session: uuid,
+      duplicateModel: true,
+    });
+
+    const truncated = enc('{"project":"p1","model":"gemini-3-pro"');
+    expect(scanAgyBody(truncated, "/v1internal:generateContent", { extractModel: true })).toEqual({ project: "p1" });
+  });
+
+  test("small non-generation RPCs bypass upload-capacity starvation while bulk uploads remain capped", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response('{"cloudaicompanionProject":"proj-shared"}', { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    setAgyMaxConcurrentUploadsForTests(1);
+    let finish: (() => void) | undefined;
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) { finish = () => controller.close(); },
+      pull: () => new Promise<void>(() => {}),
+    });
+    const heldPending = handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      method: "POST",
+      headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+      body: stalled,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" }), { config, draining: false });
+    try {
+      await waitForActiveTurns(1);
+      const rpcBody = "{}";
+      const rpcRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:loadCodeAssist`, {
+        method: "POST",
+        headers: {
+          "user-agent": agyAgent,
+          authorization: "Bearer synthetic-client-secret",
+          "content-type": "application/json",
+          "content-length": String(rpcBody.length),
+        },
+        body: rpcBody,
+      }), { config, draining: false });
+      expect(rpcRes.status).toBe(200);
+      expect(await rpcRes.json()).toEqual({ cloudaicompanionProject: "proj-shared" });
+
+      const bulkOverflow = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        body: '{"project":"proj-shared"}',
+      }), { config, draining: false });
+      expect(bulkOverflow.status).toBe(503);
+    } finally {
+      finish?.();
+      const heldRes = await heldPending;
+      await heldRes.text().catch(() => undefined);
+      await upstream.stop(true);
+    }
+  });
+
+  test("decodes X-OpenCodex-Relay-Encoding gzip and zstd on /agy and enforces relay encoding boundaries", async () => {
+    const seen: Array<{ lengthHeader: string | null; relayHeader: string | null; body: string }> = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        seen.push({
+          lengthHeader: req.headers.get("content-length"),
+          relayHeader: req.headers.get(RELAY_BODY_ENCODING_HEADER),
+          body: await req.text(),
+        });
+        return new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    try {
+      const payload = JSON.stringify({
+        project: "proj-shared",
+        request: { contents: [{ role: "user", parts: [{ text: "hello ".repeat(6000) }] }] },
+      });
+      const gzipped = gzipSync(payload);
+      const gzRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: {
+          "user-agent": agyAgent,
+          authorization: "Bearer synthetic-client-secret",
+          "content-type": "application/json",
+          "content-length": String(gzipped.byteLength),
+          [RELAY_BODY_ENCODING_HEADER]: "gzip",
+        },
+        body: gzipped,
+      }), { config, draining: false });
+      expect(gzRes.status).toBe(200);
+
+      const zstded = zstdCompressSync(payload);
+      const zstRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: {
+          "user-agent": agyAgent,
+          authorization: "Bearer synthetic-client-secret",
+          "content-type": "application/json",
+          "content-length": String(zstded.byteLength),
+          [RELAY_BODY_ENCODING_HEADER]: "zstd",
+        },
+        body: zstded,
+      }), { config, draining: false });
+      expect(zstRes.status).toBe(200);
+
+      expect(seen).toEqual([
+        { lengthHeader: String(Buffer.byteLength(payload)), relayHeader: null, body: payload },
+        { lengthHeader: String(Buffer.byteLength(payload)), relayHeader: null, body: payload },
+      ]);
+
+      // Boundary checks: conflict with Content-Encoding -> 400; unsupported -> 415; invalid bytes -> 400; overflow -> 413.
+      const rawSmall = new Uint8Array([1, 2, 3]);
+      expect(await decodeRelayTransportBody(new Request("http://localhost/agy", {
+        method: "POST",
+        headers: { "content-encoding": "gzip", [RELAY_BODY_ENCODING_HEADER]: "gzip" },
+      }), rawSmall, 1024)).toMatchObject({ ok: false, status: 400, reason: "relay-encoding-conflict" });
+
+      expect(await decodeRelayTransportBody(new Request("http://localhost/agy", {
+        method: "POST",
+        headers: { [RELAY_BODY_ENCODING_HEADER]: "br" },
+      }), rawSmall, 1024)).toMatchObject({ ok: false, status: 415, reason: "unsupported-relay-encoding" });
+
+      expect(await decodeRelayTransportBody(new Request("http://localhost/agy", {
+        method: "POST",
+        headers: { [RELAY_BODY_ENCODING_HEADER]: "gzip" },
+      }), rawSmall, 1024)).toMatchObject({ ok: false, status: 400, reason: "invalid-relay-encoding" });
+
+      const bigPlain = new Uint8Array(4096).fill(0x61);
+      const overRes = await decodeRelayTransportBody(new Request("http://localhost/agy", {
+        method: "POST",
+        headers: { [RELAY_BODY_ENCODING_HEADER]: "gzip" },
+      }), new Uint8Array(gzipSync(bigPlain)), 512);
+      expect(overRes).toMatchObject({ ok: false, status: 413, reason: "body-too-large" });
+    } finally {
       await upstream.stop(true);
     }
   });

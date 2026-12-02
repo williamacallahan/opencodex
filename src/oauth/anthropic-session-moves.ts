@@ -54,12 +54,16 @@ function createAnthropicSessionMoves(instance: AnthropicInstanceId) {
     tally?.delete(`${proposal.from}\0${sessionKey}`);
   }
 
-  /** A 2xx for the chat settles its proposal: it is returned for the caller to apply when `accountId` is the proposed sibling, and voided otherwise. */
-  function served(sessionKey: string, accountId: string, now: number): AnthropicSessionMove | undefined {
+  /** A 2xx for the chat settles its proposal: it is returned for the caller to apply when `accountId` is the proposed sibling, and voided otherwise unless the send started before the proposal. */
+  function served(sessionKey: string, accountId: string, now: number, startedAt?: number): AnthropicSessionMove | undefined {
     const proposal = proposals?.get(sessionKey);
     if (!proposal) return undefined;
     if (now - proposal.lastAt > ANTHROPIC_MOVE_PROPOSAL_TTL_MS) { drop(sessionKey, proposal); return undefined; }
-    if (proposal.to !== accountId) { proposals!.delete(sessionKey); return undefined; }
+    if (proposal.to !== accountId) {
+      if (startedAt !== undefined && startedAt < proposal.lastAt) return undefined;
+      proposals!.delete(sessionKey);
+      return undefined;
+    }
     drop(sessionKey, proposal);
     return proposal;
   }

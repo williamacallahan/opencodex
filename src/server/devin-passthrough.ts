@@ -7,11 +7,12 @@ import { createHash, randomInt } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { admissionFields, resolveDataPlaneAdmissionSecret, withRequestAttribution, type DataPlaneAdmission } from "./auth-cors";
 import { admissionScopeDenial } from "./admission-model-scope";
-import { readBoundedRequestBytes } from "./index/bounded-request";
+import { decodeRelayTransportBody, readBoundedRequestBytes } from "./index/bounded-request";
 import { isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
-import { addFinalRequestLog, nextRequestLogId, recordFirstOutput, type RequestLogContext } from "./request-log";
+import { beginInferenceAttempt } from "./inference/attempt";
+import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, recordFirstOutput, type RequestLogContext } from "./request-log";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import {
   createSettledPassthroughBody,
@@ -395,7 +396,14 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
   if (devinUploadsInFlight >= devinMaxConcurrentUploads) {
     return refuseLocal(503, "too many Devin uploads are in flight; retry");
   }
-  const lease = tryAdmitTurn(undefined, req.signal);
+  const logCtx: RequestLogContext = {
+    model: parts.rpcPath.slice(parts.rpcPath.lastIndexOf("/") + 1),
+    provider: DEVIN_PROVIDER,
+    ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
+    metricsProtocol: "devin",
+    ...admissionFields(admission),
+  };
+  const lease = tryAdmitTurn(undefined, req.signal, logCtx);
   if (!lease) return refuseLocal(503, "hub is at its active-turn limit or restarting");
   devinUploadsInFlight += 1;
   let uploadSlotHeld = true;
@@ -423,7 +431,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     let bytes: Uint8Array<ArrayBuffer> | null;
     try {
       bytes = await readBoundedRequestBytes(req, MAX_DEVIN_REQUEST_BYTES, uploadAbort.signal, {
-        chunkIdleTimeoutMs: Math.min(20_000, devinUploadDeadlineMs),
+        chunkIdleTimeoutMs: Math.min(60_000, devinUploadDeadlineMs),
         onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
       });
     } finally {
@@ -437,6 +445,10 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       return refuseLocal(413, "request body exceeds the pass-through limit");
     }
     if (req.signal.aborted) return refuseLocal(499, "request cancelled");
+    const relayDecoded = await decodeRelayTransportBody(req, bytes, MAX_DEVIN_REQUEST_BYTES);
+    bytes = null;
+    if (!relayDecoded.ok) return refuseLocal(relayDecoded.status, relayDecoded.message);
+    let sendInput: Uint8Array<ArrayBuffer> | null = relayDecoded.bytes;
 
     const incomingAuth = req.headers.get("authorization") ?? "";
     const authenticated = incomingAuth.length > 0;
@@ -448,15 +460,16 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       return refuseLocal(429, "every pooled Devin account is cooling down", { "retry-after": String(choice.retryAfterSeconds) });
     }
 
-    let outgoingBody: Uint8Array = bytes;
+    let outgoingBody: Uint8Array | null = sendInput;
     if (authenticated) {
       const rewritten = rewriteRequestBody(
-        bytes, req.headers.get("content-type"), req.headers.get("content-encoding"),
+        sendInput, req.headers.get("content-type"), req.headers.get("content-encoding"),
         req.headers.get("connect-content-encoding"), choice.apiKey,
       );
       if (rewritten === null) return refuseLocal(415, "unsupported or malformed Devin Connect-RPC request body");
       outgoingBody = rewritten;
     }
+    sendInput = null;
 
     const headers = messagesEndToEndHeaders(req.headers, true);
     for (const name of [...headers.keys()]) {
@@ -464,18 +477,12 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
         headers.delete(name);
       }
     }
+    if (relayDecoded.decoded) headers.set("content-length", String(outgoingBody.byteLength));
     if (authenticated) headers.set("authorization", `Basic ${choice.apiKey}-${choice.apiKey}`);
     const responseMask = createPassthroughMask(headers, choice.apiKey);
 
     const start = Date.now(), requestId = nextRequestLogId(start);
-    const logCtx: RequestLogContext = {
-      model: parts.rpcPath.slice(parts.rpcPath.lastIndexOf("/") + 1),
-      provider: DEVIN_PROVIDER,
-      accountLogLabel: oauthAccountLogLabel(choice.accountId, DEVIN_PROVIDER),
-      ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
-      metricsProtocol: "devin",
-      ...admissionFields(admission),
-    };
+    logCtx.accountLogLabel = oauthAccountLogLabel(choice.accountId, DEVIN_PROVIDER);
 
     const controller = new AbortController();
     const onClientAbort = () => controller.abort(req.signal.reason);
@@ -519,16 +526,40 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       return refuse(502, "Devin upstream destination blocked by policy");
     }
 
+    const inferenceAttempt = beginInferenceAttempt(logCtx, {
+      provider: DEVIN_PROVIDER,
+      model: logCtx.model,
+      adapter: "devin",
+    });
+    inferenceAttempt.seal(logCtx.accountLogLabel);
+
     let upstream: ExactResponse;
     try {
-      upstream = await sendExactly(targetUrl, headers, outgoingBody, controller.signal, undefined, undefined, "POST", undefined, pinnedAddress);
+      upstream = await sendExactly(
+        targetUrl,
+        headers,
+        outgoingBody,
+        controller.signal,
+        undefined,
+        undefined,
+        "POST",
+        () => noteAttemptSend(inferenceAttempt.attempt, undefined),
+        pinnedAddress,
+      );
     } catch (error) {
+      outgoingBody = null;
       const cancelled = req.signal.aborted || controller.signal.aborted;
+      if (inferenceAttempt.attempt.sendCount > 0) {
+        inferenceAttempt.attempt.failureCause = "transport-ambiguous";
+        logCtx.causeHint = "transport-ambiguous";
+        if (!cancelled || isDraining()) logCtx.terminalSource = "synthetic";
+      }
       failLog("unknown", error);
-      settle(cancelled ? 499 : 502);
+      settle(isDraining() ? 503 : cancelled ? 499 : 502);
       if (isDraining()) return refuse(503, "hub is restarting");
       return cancelled ? refuse(499, "request cancelled") : refuse(503, "could not reach Devin upstream");
     }
+    outgoingBody = null;
 
     try {
       upstreamStatus = upstream.status;
@@ -579,10 +610,13 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       );
       handedOff = true;
       return response;
-    } catch {
-      settle(502);
+    } catch (error) {
+      const cancelled = req.signal.aborted || controller.signal.aborted;
+      failLog("body", error, upstream.reusedSocket);
+      settle(isDraining() ? 503 : cancelled ? 499 : 502);
       void upstream.body.cancel().catch(() => {});
-      return refuse(502, "failed to relay Devin response");
+      if (isDraining()) return refuse(503, "hub is restarting");
+      return cancelled ? refuse(499, "request cancelled") : refuse(502, "failed to relay Devin response");
     }
   } finally {
     releaseUploadSlot();

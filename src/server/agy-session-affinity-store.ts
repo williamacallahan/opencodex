@@ -315,7 +315,7 @@ export class AgySessionAffinityStore {
       await trackBackgroundWork(
         "agy-session-affinity-flush",
         withConfigDirHardeningSettled(home, () =>
-          this.write ? this.write(agyAffinityPath(home), payload) : atomicWriteFileNoFollowAsync(agyAffinityPath(home), payload, home),
+          this.write ? this.write(agyAffinityPath(home), payload) : atomicWriteFileNoFollowAsync(agyAffinityPath(home), payload, home, { durable: false }),
         ),
       );
     }).catch(() => {

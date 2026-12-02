@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
 import { withConfigDirHardeningSettled } from "../config/paths";
 import { boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
+import { redactSecretString } from "../lib/redact";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import type { ProviderQuota, ProviderQuotaWindow } from "./quota-types";
 import type { KiroPersistedQuota, KiroPersistedVerdict } from "./kiro-account-state-disk";
@@ -36,10 +37,10 @@ export const DISK_MAX_AGE_MS = 6 * 60 * 60_000;
  * one. It is kept past a weekly window so restarts never blank valid active reset windows.
  */
 const AGY_OBSERVATION_MAX_AGE_MS = PASSIVE_OBSERVATION_MAX_AGE_MS;
-const PERSIST_DEBOUNCE_MS = 250;
+const PERSIST_DEBOUNCE_MS = 2_000;
 const FLUSH_BOUND_MS = 500;
-/** Match the reset ledger's maximum deferral under sustained quota observations. */
-const MAX_PERSIST_DEFERRAL_MS = 1_000;
+/** Match the Codex quota snapshot's maximum deferral under sustained quota observations. */
+const MAX_PERSIST_DEFERRAL_MS = 10_000;
 
 /** Private Anthropic ownership metadata in the existing snapshot, never in quota DTOs. */
 export type AnthropicPersistedQuota = ProviderQuota & { anthropicCredentialGeneration?: string };
@@ -190,14 +191,17 @@ export function schedulePersistAccountQuotas(
       return atomicWriteFileAsync(path, content, undefined, undefined, {
         atomicSyncRename: true,
         ownershipRoot: dir,
-        renameHooks: { validateBeforeRename: () => { if (generation !== persistGeneration) throw new Error("Quota persistence cancelled"); } },
+        shouldCommit: () => generation === persistGeneration,
       });
     }).then(() => undefined);
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
       const write = queuedPersist;
       queuedPersist = undefined;
       return write?.();
-    }).catch(() => { /* Best-effort persistence only. */ });
+    }).catch((error) => {
+      const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
+      console.warn(`[quota-disk] provider quota snapshot persist failed: ${detail}`);
+    });
   };
   pendingPersistFire = fire;
   persistTimer = setTimeout(fire, delay);

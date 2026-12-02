@@ -14,6 +14,8 @@ export type AnthropicPhysicalSendOwnership = Readonly<{
   loginId?: string;
   addedAt?: number;
   quotaEpoch: number;
+  /** Wall-clock start of the physical send, used to ignore pre-proposal 2xx responses. */
+  startedAt: number;
   /** The chat this send serves; a 2xx settles that chat's proposed account move. */
   sessionKey?: string;
 }>;
@@ -30,6 +32,7 @@ export function captureAnthropicPhysicalSendOwnership(snapshot: OAuthAccessSnaps
     accountIncarnation: anthropicCooldownRecoveryFor(snapshot.provider).reserveAnthropicAccountIncarnation(snapshot.accountId),
     loginId: row.loginId, addedAt: row.addedAt,
     quotaEpoch: captureProviderAccountQuotaEpoch(snapshot.provider),
+    startedAt: Date.now(),
     ...(sessionKey ? { sessionKey } : {}),
   });
 }

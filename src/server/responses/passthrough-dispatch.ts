@@ -1010,11 +1010,7 @@ export async function preparePassthroughExchange(
       const receiptMode = !sendBudgetState.adapterSendBudget?.spendEnforced && Boolean(options.comboInitialSend);
       // Transient-5xx pre-stream retry (devlog/_plan/260716_claudecode_hardening/010):
       // the ChatGPT backend emits transient 502/520s that an immediate retry absorbs.
-      // For Codex forward-pool requests, cap initial same-seat transient attempts to 2 (1 retry)
-      // so the alternate-seat failover path runs instead of hammering a degraded seat 3 times.
-      const initialTransientCap = usesCodexForwardPoolAuth(firstPoolContext, route.provider)
-        ? Math.min(2, transientSendAttempts())
-        : transientSendAttempts();
+      // Body is a replayable string; nothing has streamed to the client yet.
       upstreamResponse = await fetchWithTransientRetry(
         recovery => {
           // The pool-wide recovery window measures recovery traffic against observed demand,
@@ -1056,7 +1052,7 @@ export async function preparePassthroughExchange(
             .then(adoptObservedResponse).then(preOutputRefusals.observe);
         },
         { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
-          attempts: sendBudgetState.initialSendAllowance(initialTransientCap),
+          attempts: sendBudgetState.initialSendAllowance(transientSendAttempts()),
           // Reporter path: direct requests and enforced spend. Receipt-mode sends are settled
           // by `onPhysicalDispatch`; a reporter as well would count them twice.
           ...(receiptMode ? {} : { onSendsConsumed: initialAccounting.report }),
@@ -1771,6 +1767,7 @@ export async function preparePassthroughExchange(
               parsed._rawBody = fresh;
               parsed._claudeRelayRetryThread = crypto.randomUUID();
               parsed._stripReasoningEncryptedContent = true;
+              delete parsed._ownedNativeReasoningBlobs;
               parsed._dropForeignReasoningItemIds = true;
               replayGuard.authorize();
               const result = await rebuildAndRefetch("relay-owner-spent", upstreamResponse);

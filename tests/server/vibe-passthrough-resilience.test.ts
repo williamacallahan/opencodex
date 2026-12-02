@@ -524,6 +524,10 @@ describe("vibe pass-through key pool resilience", () => {
         } else if (bytes.toString().includes("x-stream-role: broken-success")) {
           socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\n\r\ndata: {\"choices\":[]}\n\n");
           setTimeout(() => socket.end(), 50);
+        } else if (bytes.toString().includes("x-stream-role: broken-gzip-error")) {
+          socket.write("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 500\r\n\r\n");
+          socket.write(Buffer.from([0x1f, 0x8b, 0x08, 0x00]));
+          setTimeout(() => socket.destroy(), 20);
         } else {
           socket.write("HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"partial\":");
           socket.destroy();
@@ -534,6 +538,7 @@ describe("vibe pass-through key pool resilience", () => {
     const dropPort = (dropServer.address() as { port: number }).port;
     const dropConfig = {
       ...config,
+      metricsExport: { enabled: true },
       providers: {
         [VIBE_PROVIDER_ID]: {
           adapter: "openai-chat",
@@ -547,39 +552,60 @@ describe("vibe pass-through key pool resilience", () => {
       },
     } as OcxConfig;
     await proxy!.stop(true);
+    const savedAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+    const dropAdminToken = `ocx_admin_${"a".repeat(43)}`;
+    process.env.OPENCODEX_ADMIN_AUTH_TOKEN = dropAdminToken;
     saveConfig(dropConfig);
     bindNativeHarnessConfig(dropConfig);
     proxy = (await import("../../src/server")).startServer(0);
 
-    const dropRes = await postVibe({ "x-opencodex-max-sends": "1" });
-    expect(dropRes.status).toBe(502);
-    expect(dropSends).toBe(1);
-    const dropLog = (await import("../../src/server/request-log")).getRequestLogEntries().find(entry => entry.requestId === dropRes.requestId);
-    expect(dropLog?.spend?.sends).toBe(1);
-    expect((await import("../../src/server/lifecycle")).getActiveTurnCount()).toBe(0);
-    await new Promise<void>(resolve => {
-      const req = request({ host: "127.0.0.1", port: proxy!.port, path: "/vibe/v1/chat/completions", method: "POST",
-        headers: { authorization: `Bearer ${hubKey}`, "user-agent": vibeUa, "x-stream-role": "broken-success" } }, message => {
-        message.resume();
-        message.on("aborted", () => resolve());
-        message.on("error", () => resolve());
-      });
-      req.on("error", () => resolve());
-      req.end('{"model":"broken-stream-test","messages":[]}');
-    });
-    const brokenLogs = (await import("../../src/server/request-log")).getRequestLogEntries();
-    const brokenLog = brokenLogs.find(entry => entry.model === "broken-stream-test");
-    expect(brokenLog?.status).toBe(502);
-    expect(brokenLog?.attempts?.[0]?.streamAborted).toBe(true);
-    const ambiguous = await postVibe({ "x-opencodex-max-sends": "1", "x-stream-role": "no-headers" });
-    const ambiguousLog = (await import("../../src/server/request-log")).getRequestLogEntries().find(entry => entry.requestId === ambiguous.requestId);
-    expect(ambiguousLog?.spend?.sends).toBe(1);
-    expect(ambiguousLog?.failureCause).toBe("transport-ambiguous");
-    await new Promise<void>(resolve => dropServer.close(() => resolve()));
+    try {
+      const dropRes = await postVibe({ "x-opencodex-max-sends": "1" });
+      expect(dropRes.status).toBe(502);
+      expect(dropSends).toBe(1);
+      const dropLog = (await import("../../src/server/request-log")).getRequestLogEntries().find(entry => entry.requestId === dropRes.requestId);
+      expect(dropLog?.spend?.sends).toBe(1);
+      expect((await import("../../src/server/lifecycle")).getActiveTurnCount()).toBe(0);
 
-    const connectionRes = await postVibe({ "x-opencodex-max-sends": "1" });
-    expect(connectionRes.status).toBe(503);
-    const connectionLog = (await import("../../src/server/request-log")).getRequestLogEntries().find(entry => entry.requestId === connectionRes.requestId);
-    expect(connectionLog?.spend?.sends).toBe(0);
+      // Mid-stream TCP reset while scrubbing a compressed non-2xx body must settle cleanly (502, logged, metrics, no lease leak).
+      const brokenGzipRes = await postVibe({ "x-opencodex-max-sends": "1", "x-stream-role": "broken-gzip-error" });
+      expect(brokenGzipRes.status).toBe(502);
+      const brokenGzipLog = (await import("../../src/server/request-log")).getRequestLogEntries().find(entry => entry.requestId === brokenGzipRes.requestId);
+      expect(brokenGzipLog?.status).toBe(502);
+      expect((await import("../../src/server/lifecycle")).getActiveTurnCount()).toBe(0);
+      const metricsResp = await fetch(new URL("/api/metrics", proxy!.url), {
+        headers: { "x-opencodex-api-key": dropAdminToken },
+      });
+      expect(metricsResp.status).toBe(200);
+      const metricsText = await metricsResp.text();
+      expect(metricsText).toContain('opencodex_logical_requests_total{protocol="vibe",result="failed"} 2');
+      await new Promise<void>(resolve => {
+        const req = request({ host: "127.0.0.1", port: proxy!.port, path: "/vibe/v1/chat/completions", method: "POST",
+          headers: { authorization: `Bearer ${hubKey}`, "user-agent": vibeUa, "x-stream-role": "broken-success" } }, message => {
+          message.resume();
+          message.on("aborted", () => resolve());
+          message.on("error", () => resolve());
+        });
+        req.on("error", () => resolve());
+        req.end('{"model":"broken-stream-test","messages":[]}');
+      });
+      const brokenLogs = (await import("../../src/server/request-log")).getRequestLogEntries();
+      const brokenLog = brokenLogs.find(entry => entry.model === "broken-stream-test");
+      expect(brokenLog?.status).toBe(502);
+      expect(brokenLog?.attempts?.[0]?.streamAborted).toBe(true);
+      const ambiguous = await postVibe({ "x-opencodex-max-sends": "1", "x-stream-role": "no-headers" });
+      const ambiguousLog = (await import("../../src/server/request-log")).getRequestLogEntries().find(entry => entry.requestId === ambiguous.requestId);
+      expect(ambiguousLog?.spend?.sends).toBe(1);
+      expect(ambiguousLog?.failureCause).toBe("transport-ambiguous");
+      await new Promise<void>(resolve => dropServer.close(() => resolve()));
+
+      const connectionRes = await postVibe({ "x-opencodex-max-sends": "1" });
+      expect(connectionRes.status).toBe(503);
+      const connectionLog = (await import("../../src/server/request-log")).getRequestLogEntries().find(entry => entry.requestId === connectionRes.requestId);
+      expect(connectionLog?.spend?.sends).toBe(0);
+    } finally {
+      if (savedAdminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+      else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = savedAdminToken;
+    }
   });
 });

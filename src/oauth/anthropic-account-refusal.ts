@@ -63,8 +63,10 @@ export function bindAnthropicRefusalCredentialForSend(response: Response, owner:
   }
   anthropicRatePolicyFor(owner.provider).noteAnthropicRateSuccess(owner.accountId);
   // The one 2xx site: a chat's proposed move off a refusing account is settled by the account that answered it.
-  const move = owner.sessionKey ? anthropicSessionMovesFor(owner.provider).served(owner.sessionKey, owner.accountId, Date.now()) : undefined;
-  if (move) anthropicRoutingFor(owner.provider).moveAnthropicSessionAffinity(owner.sessionKey, move.from, move.to, move.resetGeneration);
+  const move = owner.sessionKey ? anthropicSessionMovesFor(owner.provider).served(owner.sessionKey, owner.accountId, Date.now(), owner.startedAt) : undefined;
+  const routing = anthropicRoutingFor(owner.provider);
+  if (move) routing.moveAnthropicSessionAffinity(owner.sessionKey, move.from, move.to, move.resetGeneration);
+  if (owner.sessionKey) routing.confirmAnthropicSessionAffinity(owner.sessionKey, owner.accountId);
 }
 
 /** Preserve the original send proof across internal error normalization, without renewing it. */
@@ -262,10 +264,12 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         sessionKey, accountId: sent.accountId, now, resetGeneration: routing.affinityResetGeneration(), counted, to,
       });
       const moveOwed = refuseSession(countMove);
+      const beganOn = options.requestKey ? retryStatesByInstance.get(instance)?.get(options.requestKey)?.firstAccountId : undefined;
+      const releaseCold = () => { if (sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(sessionKey, beganOn ?? sent.accountId); };
       if (!options.canRetry) {
+        releaseCold();
         const route = decision ? `route:#${decision.position} ` : "";
         // Never back to the account this request began on: after a detour that account just refused it.
-        const beganOn = options.requestKey ? retryStatesByInstance.get(instance)?.get(options.requestKey)?.firstAccountId : undefined;
         if (moveOwed && alternate && alternate !== beganOn) {
           refuseSession(false, alternate);
           console.warn(`[${instance}-pool] ${route}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)} twice for one session;`
@@ -279,7 +283,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         }
         return null;
       }
-      if (!options.requestKey) return null;
+      if (!options.requestKey) { releaseCold(); return null; }
       const delay = parsedDelay ?? ANTHROPIC_SHORT_RETRY_MS;
       let retryStates = retryStatesByInstance.get(instance);
       if (!retryStates) { retryStates = new WeakMap(); retryStatesByInstance.set(instance, retryStates); }
@@ -295,18 +299,17 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         state.sameAccount = true;
         // Millisecond rounding can wake just before this deadline; later extensions still bind.
         const retryAt = now + wait;
-        try { await sleepWithAbort(wait, options.signal); } catch { return null; }
+        try { await sleepWithAbort(wait, options.signal); } catch { releaseCold(); return null; }
         const live = ownedCurrent();
         if (!live || live.paused || live.needsReauth || options.signal?.aborted
           || credentialGeneration(live.credential) !== sent.generation
           || sent.checkProviderUuid && live.credential.accountId !== sent.providerAccountUuid
-          || anthropicRatePauseUntil(sent.accountId, Math.max(Date.now(), retryAt))) return null;
+          || anthropicRatePauseUntil(sent.accountId, Math.max(Date.now(), retryAt))) { releaseCold(); return null; }
         options.currentDecision?.();
         return sent.accountId;
       }
-      // A session on its own second refused request (or one that already spent its same-account throttle wait)
-      // leaves even when other sessions' successes reset the account's strikes.
-      if ((kind === "transient-rate" || repeated || steered || moveOwed || state.sameAccount) && !state.detour) {
+      // A session on its own second refused request leaves even when other sessions' successes reset the account's strikes.
+      if ((kind === "transient-rate" || repeated || steered || moveOwed) && !state.detour) {
         state.detour = true;
         const detour = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), routeNow(), options.model, options.excludedAccountIds);
         // The session's own second refusal proposes its move; any other detour keeps its binding for the next turn.
@@ -317,15 +320,18 @@ export async function rotateAnthropicAccountOnResponseForInstance(
             + ` moving to ${formatAnthropicAccountOrdinal(detour)}`,
           );
         }
+        if (!detour) releaseCold();
         return detour;
       }
       // This request has no resend left; the session it belongs to still starts its next turn on a sibling,
       // never on the account this request began on (Responses callers pass no excludedAccountIds).
       if (moveOwed && alternate && alternate !== state.firstAccountId) refuseSession(false, alternate);
+      releaseCold();
       return null;
     }
     if (options.allow429Recovery === false) {
       options.currentDecision?.();
+      if (options.sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, sent.accountId);
       recordAnthropicAccountRefusal(options.config, options.accountId, 429, response.headers.get("retry-after"), Date.now(), response.headers);
       return null;
     }
@@ -345,12 +351,18 @@ export async function rotateAnthropicAccountOnResponseForInstance(
   const decision = routeNow();
   const status = response.status === 429 ? 429 : 403;
   if (!options.canRetry) {
+    if (options.sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, sent.accountId);
     recordAnthropicAccountRefusal(options.config, options.accountId, status,
       response.headers.get("retry-after"), Date.now(), response.headers);
     return null;
   }
-  return rotateAnthropicAccountOnRefusal(options.config, options.accountId, status,
+  const rotated = rotateAnthropicAccountOnRefusal(options.config, options.accountId, status,
     response.headers.get("retry-after"), options.sessionKey, Date.now(), response.headers, decision, options.model, options.excludedAccountIds);
+  if (!rotated && options.sessionKey) {
+    const beganOn = options.requestKey ? retryStatesByInstance.get(instance)?.get(options.requestKey)?.firstAccountId : undefined;
+    routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, beganOn ?? sent.accountId);
+  }
+  return rotated;
 }
 
 /** Compatibility entrypoint: legacy consumers always recover inside the primary pool. */

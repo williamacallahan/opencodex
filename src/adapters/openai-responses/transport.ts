@@ -15,7 +15,7 @@ import { copyForwardedClientHeaders, forwardableClientHeaders, optsInToGatewayAt
 import { AGENT_ASSERTION_HEADER } from "../../lib/authorization-scheme";
 import { isCodexLbResponsesEndpoint } from "../../providers/quota/codex-lb-url";
 import { isThreadSpawnRequest } from "../../server/effort-policy";
-import { callerSessionAlias, claudeTranscriptQualifier, safeCallerSessionId, scopedWireHash } from "../../server/caller-session-identity";
+import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, safeCallerSessionId, scopedWireHash } from "../../server/caller-session-identity";
 import { agentServingThreadKey } from "../../oauth/session-affinity-key";
 import { applyCodexLbAttributionHeaders, type RequestAttribution } from "../../server/request-attribution";
 
@@ -43,7 +43,7 @@ export function withClaudeNativeSession(headers: Headers, provider: OcxProviderC
   if (!isCanonicalOpenAiForwardProvider(provider) || headers.get("session_id")) return headers;
   // A sanitized caller-header copy can still carry the original x-session-id. Do not turn
   // its distinct thread into a contradictory session alias before an account retry reads it.
-  const alias = ["session-id", "x-session-id", "thread-id"].find(name => headers.get(name));
+  const alias = ["session-id", "thread-id", ...EXTERNAL_SESSION_HEADERS].find(name => headers.get(name));
   const nativeSession = alias ? safeCallerSessionId(headers.get(alias)) : sessionId;
   // A non-empty invalid alias suppresses weaker metadata identity.
   if (!nativeSession) return headers;
@@ -65,7 +65,7 @@ export function isCodexRelaySend(provider: OcxProviderConfig, target?: string): 
 
 function withoutCallerContinuity(incoming: Headers): Headers {
   const headers = new Headers(incoming);
-  for (const name of ["session_id", "session-id", "x-session-id", "thread-id", "x-codex-parent-thread-id"]) headers.delete(name);
+  for (const name of ["session_id", "session-id", "thread-id", "x-codex-parent-thread-id", ...EXTERNAL_SESSION_HEADERS]) headers.delete(name);
   return headers;
 }
 

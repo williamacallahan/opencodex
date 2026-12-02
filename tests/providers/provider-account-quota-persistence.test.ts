@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   cancelPendingAccountQuotaPersist,
+  flushAccountQuotaPersistence,
   readPersistedAccountQuotas,
   readPersistedKiroVerdicts,
   schedulePersistAccountQuotas,
@@ -20,7 +21,7 @@ let home: string;
 const FILE = "provider-account-quota-cache.json";
 const KEY = "cursor\u0000acct-a";
 
-const settle = () => new Promise(resolve => setTimeout(resolve, 400));
+const settle = () => flushAccountQuotaPersistence();
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "ocx-quota-persist-"));
@@ -169,10 +170,10 @@ describe("provider quota snapshot deadlines", () => {
 
   test("a later snapshot follows an in-flight write", async () => {
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
-    advance(250);
+    advance(2_000);
     await Promise.resolve();
     schedulePersistAccountQuotas(() => [[KEY, quota(20)]]);
-    advance(250);
+    advance(2_000);
     await settleAccountQuotaPersistForTests();
     expect(readPersistedAccountQuotas().get(KEY)?.monthlyPercent).toBe(20);
   });
@@ -181,7 +182,7 @@ describe("provider quota snapshot deadlines", () => {
     const prior = JSON.stringify({ version: 1, rows: { [KEY]: quota(5) } });
     writeFileSync(join(home, FILE), prior);
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
-    advance(250);
+    advance(2_000);
     await Promise.resolve();
     cancelPendingAccountQuotaPersist();
     await settleAccountQuotaPersistForTests();
@@ -191,7 +192,7 @@ describe("provider quota snapshot deadlines", () => {
   test("a snapshot write registers its file with the home's uninstall manifest", async () => {
     recordOwnedConfigPath(home, join(home, "seed.json"));
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
-    advance(250);
+    advance(2_000);
     await settleAccountQuotaPersistForTests();
     const manifest = JSON.parse(readFileSync(join(home, CONFIG_UNINSTALL_MANIFEST), "utf8")) as { paths: string[] };
     expect(manifest.paths.map(entry => entry.split(/[\\/]/).pop())).toContain(FILE);
@@ -204,23 +205,23 @@ describe("provider quota snapshot deadlines", () => {
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as object;
     writeFileSync(manifestPath, JSON.stringify({ ...manifest, uninstallStartedAt: Date.now() }, null, 2) + "\n");
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
-    advance(250);
+    advance(2_000);
     await settleAccountQuotaPersistForTests();
     expect(existsSync(join(home, FILE))).toBe(false);
   });
 
-  test("a short burst keeps the 250 ms idle debounce", async () => {
+  test("a short burst keeps the 2000 ms idle debounce", async () => {
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
     advance(100);
     schedulePersistAccountQuotas(() => [[KEY, quota(20)]]);
-    advance(249);
+    advance(1_999);
     expect(existsSync(join(home, FILE))).toBe(false);
     advance(1);
     await settleAccountQuotaPersistForTests();
     expect(readPersistedAccountQuotas().get(KEY)?.monthlyPercent).toBe(20);
   });
 
-  test("sustained updates persist the latest row and verdict callbacks every second", async () => {
+  test("sustained updates persist the latest row and verdict callbacks at ten seconds", async () => {
     const key = "kiro\u0000acct-a";
     const identity = "a".repeat(64);
     for (let batch = 0; batch < 2; batch++) {
@@ -228,7 +229,7 @@ describe("provider quota snapshot deadlines", () => {
         const percent = batch * 10 + update;
         schedulePersistAccountQuotas(() => [[key, { ...quota(percent), identity }]],
           () => [[key, { exhausted: percent >= 20, identity, observedAt: Date.now() }]]);
-        advance(100);
+        advance(1_000);
       }
       await settleAccountQuotaPersistForTests();
       expect(readPersistedAccountQuotas().get(key)?.monthlyPercent).toBe((batch + 1) * 10);
@@ -240,14 +241,14 @@ describe("provider quota snapshot deadlines", () => {
     const oldHome = home;
     for (let update = 0; update < 9; update++) {
       schedulePersistAccountQuotas(() => [[KEY, quota(update)]]);
-      advance(100);
+      advance(1_000);
     }
     cancelPendingAccountQuotaPersist();
     home = mkdtempSync(join(tmpdir(), "ocx-quota-persist-next-"));
     process.env.OPENCODEX_HOME = home;
     try {
       schedulePersistAccountQuotas(() => [["cursor\u0000new-account", quota(15)]]);
-      advance(249);
+      advance(1_999);
       expect(existsSync(join(home, FILE))).toBe(false);
       expect(existsSync(join(oldHome, FILE))).toBe(false);
       advance(1);
@@ -261,12 +262,12 @@ describe("provider quota snapshot deadlines", () => {
   test("a failed write remains best-effort and the next update gets a fresh debounce", async () => {
     mkdirSync(join(home, FILE));
     schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
-    expect(() => advance(250)).not.toThrow();
+    expect(() => advance(2_000)).not.toThrow();
     await settleAccountQuotaPersistForTests();
     rmdirSync(join(home, FILE));
-    advance(1_000);
+    advance(10_000);
     schedulePersistAccountQuotas(() => [[KEY, quota(20)]]);
-    advance(249);
+    advance(1_999);
     expect(existsSync(join(home, FILE))).toBe(false);
     advance(1);
     await settleAccountQuotaPersistForTests();
@@ -293,10 +294,10 @@ test("a snapshot write waits for an in-flight config-root ACL flight, then lands
     await started;
     try {
       schedulePersistAccountQuotas(() => [[KEY, quota(15)]]);
-      await settle();
+      await flushAccountQuotaPersistence(50);
       expect(existsSync(join(home, FILE))).toBe(false);
     } finally { release(); await flight; }
-    await settle();
+    await flushAccountQuotaPersistence();
     expect(readPersistedAccountQuotas().get(KEY)?.monthlyPercent).toBe(15);
   } finally {
     acl.setAsyncIcaclsRunnerForTests(null);
@@ -324,11 +325,11 @@ test("a snapshot still waiting for ACL admission is dropped by cancellation", as
     await started;
     try {
       schedulePersistAccountQuotas(() => [[KEY, quota(15)]]);
-      await settle();
+      await flushAccountQuotaPersistence(50);
       // The timer fired and the write is waiting; a clear must still win.
       cancelPendingAccountQuotaPersist();
     } finally { release(); await flight; }
-    await settle();
+    await flushAccountQuotaPersistence();
     expect(existsSync(join(home, FILE))).toBe(false);
   } finally {
     acl.setAsyncIcaclsRunnerForTests(null);

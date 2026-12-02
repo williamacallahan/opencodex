@@ -2,6 +2,7 @@
 import type { DataPlaneAdmission } from "./auth-cors";
 
 const SESSION_HEADERS = ["session_id", "session-id", "thread-id"] as const;
+export const EXTERNAL_SESSION_HEADERS = ["x-session-id", "x-opencode-session", "conversation_id", "conversation-id"] as const;
 const SAFE_CALLER_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export function safeCallerSessionId(raw: string | null): string | undefined {
@@ -9,11 +10,24 @@ export function safeCallerSessionId(raw: string | null): string | undefined {
   return value && SAFE_CALLER_SESSION_ID.test(value) ? value : undefined;
 }
 
+/** Single external conversation alias across recognized client headers; null if two headers disagree. */
+function externalSessionAlias(headers: Headers): string | null | undefined {
+  let found: string | undefined;
+  for (const name of EXTERNAL_SESSION_HEADERS) {
+    const raw = headers.get(name)?.trim();
+    if (!raw) continue;
+    if (found !== undefined && found !== raw) return null;
+    found = raw;
+  }
+  return found;
+}
+
 /** null means conflicting or unsafe aliases, not an invitation to use a weaker identity. */
 export function callerSessionAlias(headers: Headers, admission?: DataPlaneAdmission): string | null | undefined {
   const underscore = headers.get("session_id");
   const hyphen = headers.get("session-id");
-  const external = headers.get("x-session-id");
+  const external = externalSessionAlias(headers);
+  if (external === null) return null;
   if (underscore && hyphen && underscore !== hyphen) return null;
   const native = underscore || hyphen;
   if (native && external && native !== external) {
@@ -42,7 +56,8 @@ export function promotedCallerSession(principal: string, conversation: string): 
 
 export function callerSessionId(headers: Headers): string | undefined {
   if (SESSION_HEADERS.some(name => headers.has(name))) return undefined;
-  return safeCallerSessionId(headers.get("x-session-id"));
+  const external = externalSessionAlias(headers);
+  return external ? safeCallerSessionId(external) : undefined;
 }
 
 /** Authenticated callers share continuity only within their trusted credential principal. */

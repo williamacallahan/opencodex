@@ -1,5 +1,14 @@
 import { isPlainObject } from "./internal";
 
+const OPENAI_24H_RETENTION_PREFIXES = ["gpt-4.1", "gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-5.5"] as const;
+
+/** True only for first-party OpenAI API models that accept legacy `prompt_cache_retention: "24h"`. */
+export function supportsOpenAi24hPromptCacheRetention(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  if (!OPENAI_24H_RETENTION_PREFIXES.some(prefix => lower === prefix || lower.startsWith(`${prefix}-`))) return false;
+  return !/(?:^|-)(?:mini|nano)(?:$|-)/.test(lower);
+}
+
 /**
  * GPT-5.6 retired the legacy 24-hour retention field, and the ChatGPT backend 400s the whole
  * request when that field is present (issue #2092).

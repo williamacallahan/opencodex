@@ -1383,7 +1383,10 @@ export async function upsertCredentialByIdentity(
         ?? set?.accounts.find(matchesEmailOnly)
       : set?.accounts.find(matchesEmailOnly);
     if (existing && set) {
+      const identityChanged = (existing.credential.accountId && safe.accountId && existing.credential.accountId !== safe.accountId)
+        || (existing.credential.email && safe.email && existing.credential.email.trim().toLowerCase() !== safe.email.trim().toLowerCase());
       existing.credential = safe;
+      existing.loginId = identityChanged ? randomUUID() : existing.loginId ?? randomUUID();
       delete existing.needsReauth;
       delete existing.needsReauthReason;
       delete existing.refreshAttentionGeneration;
@@ -1391,7 +1394,7 @@ export async function upsertCredentialByIdentity(
       return "updated";
     }
     const id = distinctAccountId(safe, set?.accounts ?? []);
-    const account: ProviderAccount = { id, credential: safe, addedAt: Date.now() };
+    const account: ProviderAccount = { id, credential: safe, addedAt: Date.now(), loginId: randomUUID() };
     if (set) {
       set.accounts.push(account);
       set.activeAccountId ??= id;
@@ -1428,17 +1431,19 @@ export async function upsertCredentialByEmailSlot(
     const slot = slots[0];
     if (!slot) {
       const id = distinctAccountId(safe, set?.accounts ?? []);
+      const account: ProviderAccount = { id, credential: safe, addedAt: Date.now(), loginId: randomUUID() };
       if (set) {
-        set.accounts.push({ id, credential: safe, addedAt: Date.now() });
+        set.accounts.push(account);
         set.activeAccountId ??= id;
       } else {
-        store[provider] = { activeAccountId: id, accounts: [{ id, credential: safe, addedAt: Date.now() }] };
+        store[provider] = { activeAccountId: id, accounts: [account] };
       }
       return "inserted";
     }
     if (!replaceable(slot)) return "login-kept";
     const { accountId, plan } = slot.credential;
     slot.credential = { ...safe, ...(accountId ? { accountId } : {}), ...(plan !== undefined ? { plan } : {}) };
+    slot.loginId ??= randomUUID();
     delete slot.needsReauth;
     delete slot.needsReauthReason;
     delete slot.refreshAttentionGeneration;
@@ -1474,16 +1479,38 @@ export async function removeCredential(provider: string): Promise<"removed" | "n
 // Multi-account API
 // ---------------------------------------------------------------------------
 
+function cloneCredential(cred: OAuthCredentials): OAuthCredentials {
+  const copy: OAuthCredentials = { ...cred };
+  if (cred.workbuddy) copy.workbuddy = { ...cred.workbuddy };
+  if (cred.anthropicIdentity) copy.anthropicIdentity = { ...cred.anthropicIdentity };
+  if (cred.kiro) copy.kiro = { ...cred.kiro };
+  if (cred.muse) copy.muse = { ...cred.muse };
+  return copy;
+}
+
+function cloneAccount(account: ProviderAccount): ProviderAccount {
+  const copy: ProviderAccount = {
+    ...account,
+    credential: cloneCredential(account.credential),
+  };
+  if (account.pauseDetails) copy.pauseDetails = { ...account.pauseDetails };
+  return copy;
+}
+
 // The loaded store is shared with every reader through the stat-validated cache, so each getter hands out a
 // detached copy of only what was asked for; a caller editing it cannot change the next read.
 export function getAccountSet(provider: string): ProviderAccountSet | null {
   const set = loadAuthStore()[provider];
-  return set ? structuredClone(set) : null;
+  if (!set) return null;
+  return {
+    ...set,
+    accounts: set.accounts.map(cloneAccount),
+  };
 }
 
 export function listAccounts(provider: string): ProviderAccount[] {
   const accounts = loadAuthStore()[provider]?.accounts;
-  return accounts ? structuredClone(accounts) : [];
+  return accounts ? accounts.map(cloneAccount) : [];
 }
 
 export function listLiveOAuthAccountKeys(
@@ -1499,7 +1526,7 @@ export function listLiveOAuthAccountKeys(
 
 export function getAccountCredential(provider: string, accountId: string): OAuthCredentials | null {
   const credential = loadAuthStore()[provider]?.accounts.find(a => a.id === accountId)?.credential;
-  return credential ? structuredClone(credential) : null;
+  return credential ? cloneCredential(credential) : null;
 }
 
 /**
@@ -1516,7 +1543,7 @@ export function getAccountCredentialWithStatus(
   const account = loadAuthStore()[provider]?.accounts.find(a => a.id === accountId);
   if (!account?.credential) return null;
   return {
-    credential: structuredClone(account.credential),
+    credential: cloneCredential(account.credential),
     needsReauth: account.needsReauth === true,
     paused: account.paused === true,
   };

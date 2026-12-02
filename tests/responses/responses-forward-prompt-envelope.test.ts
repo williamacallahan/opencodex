@@ -4,8 +4,8 @@ import { createResponsesPassthroughAdapter as createProductionAdapter } from "..
 import type { OcxProviderConfig } from "../../src/types";
 import { withTestTranslatorBudget } from "../helpers/translator-budget";
 
-const createAdapter = (provider: OcxProviderConfig) =>
-  withTestTranslatorBudget(createProductionAdapter(provider));
+const createAdapter = (provider: OcxProviderConfig, cacheRetention?: "none" | "short" | "long") =>
+  withTestTranslatorBudget(createProductionAdapter(provider, cacheRetention));
 
 const canonicalForward: OcxProviderConfig = {
   adapter: "openai-responses",
@@ -17,8 +17,9 @@ function outboundBody(
   provider: OcxProviderConfig,
   rawBody: Record<string, unknown>,
   translated = false,
+  cacheRetention?: "none" | "short" | "long",
 ): Record<string, unknown> {
-  const adapter = createAdapter(provider);
+  const adapter = createAdapter(provider, cacheRetention);
   const request = adapter.buildRequest(
     {
       modelId: String(rawBody.model ?? "gpt-5.6-luna"),
@@ -154,6 +155,10 @@ describe("canonical ChatGPT forward prompt envelope", () => {
     const plain = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", input: [user] }, true);
     expect(plain.instructions).toBe("Baseline");
     expect(plain.input).toEqual([user]);
+    // With top-level tools and no bundle, a synthetic empty bundle keeps instructions behind the tool anchor.
+    const toolsOnly = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", tools, input: [user] }, true);
+    expect(toolsOnly.instructions).toBe("");
+    expect(toolsOnly.input).toEqual([bundle, developer, user]);
     // A native Responses caller and a keyed destination that is not the relay keep their envelope.
     const native = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", input: [bundle, user] });
     expect(native.instructions).toBe("Baseline");
@@ -321,5 +326,22 @@ describe("canonical forward user metadata boundary", () => {
     const without = { model: raw.model, input: raw.input };
     expect(Object.hasOwn(outboundBody(provider, without), "user")).toBe(false);
     expect(without).toEqual({ model: raw.model, input: raw.input });
+  });
+  test("injects prompt_cache_retention: 24h on first-party api.openai.com only for verified 24h models when cacheRetention is long", () => {
+    const openaiKey: OcxProviderConfig = { adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", authMode: "key", apiKey: "test-key" };
+    for (const model of ["gpt-5.4", "gpt-5.5", "gpt-4.1"]) {
+      expect(outboundBody(openaiKey, { model, input: "hello" }, false, "long").prompt_cache_retention).toBe("24h");
+    }
+    const explicit = outboundBody(openaiKey, { model: "gpt-5.4", prompt_cache_retention: "in_memory", input: "hello" }, false, "long");
+    expect(explicit.prompt_cache_retention).toBe("in_memory");
+    const withOptions = outboundBody(openaiKey, { model: "gpt-5.4", prompt_cache_options: { ttl: "30m" }, input: "hello" }, false, "long");
+    expect(withOptions.prompt_cache_retention).toBeUndefined();
+    for (const model of ["gpt-5.6-luna", "gpt-6.2-sol", "gpt-6-astra", "gpt-4.1-mini", "gpt-5.4-nano", "gpt-4o", "o3"]) {
+      expect(outboundBody(openaiKey, { model, input: "hello" }, false, "long").prompt_cache_retention).toBeUndefined();
+    }
+    const shortRet = outboundBody(openaiKey, { model: "gpt-5.4", input: "hello" }, false, "short");
+    expect(shortRet.prompt_cache_retention).toBeUndefined();
+    const customGateway = outboundBody({ ...openaiKey, baseUrl: "https://gateway.example/v1" }, { model: "gpt-5.4", input: "hello" }, false, "long");
+    expect(customGateway.prompt_cache_retention).toBeUndefined();
   });
 });

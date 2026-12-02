@@ -291,12 +291,8 @@ export async function refreshAntigravityToken(
     refresh_token: refreshToken,
   }, signal);
   const creds = credentialsFromPayload(payload, refreshToken);
-  const existingProjectId = typeof credentialOrProjectId === "string"
-    ? credentialOrProjectId
-    : credentialOrProjectId?.projectId;
-  // In nativeHarnessOnly mode agy owns Cloud Code directly (the hub keeps no project),
-  // and an account with a stored projectId needs no extra loadCodeAssist/onboardUser RPCs on refresh.
-  if (nativeHarnessOnly() || (typeof existingProjectId === "string" && existingProjectId.length > 0)) {
+  // In nativeHarnessOnly mode agy owns Cloud Code directly (the hub keeps no project).
+  if (nativeHarnessOnly()) {
     return creds;
   }
   // Re-discover the project on refresh so a newly-onboarded account fills in projectId.

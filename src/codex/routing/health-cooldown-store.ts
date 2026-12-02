@@ -6,7 +6,7 @@
  * config dir and flushes coalesced dirty writes under the config mutation lock so a restart does
  * not immediately sweep exhausted or backed-off OAuth seats again.
  */
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile } from "../../config/atomic-write";
 import { withConfigMutationLockSync } from "../../config/mutation-lock";
@@ -132,29 +132,29 @@ export function isCodexHealthRowAlive(row: CodexUpstreamHealth, now: number, sco
   return codexHealthRowHorizon(row, scope) > now;
 }
 
-function readStoredRows(path: string): Record<string, CodexUpstreamHealth> {
+function readStoredRows(path: string): { rows: Record<string, CodexUpstreamHealth>; raw: string | undefined } {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return {};
+    if (errorCode(error) === "ENOENT") return { rows: {}, raw: undefined };
     throw error;
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return {};
+    return { rows: {}, raw: text };
   }
   const rows: Record<string, CodexUpstreamHealth> = {};
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return rows;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { rows, raw: text };
   for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
     const parsed = parseStoreKey(key);
     if (!parsed) continue;
     const row = sanitizeStoredRow(value, parsed.kind === "scoped" ? parsed.scope : undefined);
     if (row) rows[key] = row;
   }
-  return rows;
+  return { rows, raw: text };
 }
 
 class CodexHealthCooldownStore {
@@ -167,7 +167,14 @@ class CodexHealthCooldownStore {
   private readonly dirty = new Set<string>();
   private readonly tombstones = new Set<string>();
   private readonly clearedAccounts = new Set<string>();
+  private persistedKeys = new Set<string>();
   private boundMaps: { upstream: UpstreamMap; scoped: ScopedMap } | undefined;
+
+  hasAnyPersistedRows(): boolean {
+    if (this.persistedKeys.size > 0) return true;
+    const dir = getConfigDir();
+    return this.loadedFor !== dir || existsSync(join(dir, FILE));
+  }
 
   bindMaps(upstream: UpstreamMap, scoped: ScopedMap): void {
     this.boundMaps = { upstream, scoped };
@@ -180,7 +187,7 @@ class CodexHealthCooldownStore {
     if (this.failedLoadDir === dir && this.failedLoads >= MAX_LOAD_ATTEMPTS) return;
     let rows: Record<string, CodexUpstreamHealth>;
     try {
-      rows = readStoredRows(join(dir, FILE));
+      ({ rows } = readStoredRows(join(dir, FILE)));
     } catch {
       if (this.failedLoadDir !== dir) {
         this.failedLoadDir = dir;
@@ -190,6 +197,7 @@ class CodexHealthCooldownStore {
       return;
     }
     this.loadedFor = dir;
+    this.persistedKeys = new Set(Object.keys(rows));
     const now = Date.now();
     for (const [key, row] of Object.entries(rows)) {
       const parsed = parseStoreKey(key);
@@ -275,6 +283,7 @@ class CodexHealthCooldownStore {
     this.dirty.clear();
     this.tombstones.clear();
     this.clearedAccounts.clear();
+    this.persistedKeys.clear();
     this.scheduledDir = undefined;
     this.delayMs = FLUSH_DELAY_MS;
     this.failedLoadDir = undefined;
@@ -290,6 +299,7 @@ class CodexHealthCooldownStore {
     this.dirty.clear();
     this.tombstones.clear();
     this.clearedAccounts.clear();
+    this.persistedKeys.clear();
     this.scheduledDir = undefined;
     this.delayMs = FLUSH_DELAY_MS;
     this.failedLoadDir = undefined;
@@ -308,7 +318,7 @@ class CodexHealthCooldownStore {
     const path = join(dir, FILE);
     try {
       withConfigMutationLockSync(() => {
-        const file = readStoredRows(path);
+        const { rows: file, raw } = readStoredRows(path);
         const now = Date.now();
         const out: Record<string, CodexUpstreamHealth> = {};
         for (const [key, row] of Object.entries(file)) {
@@ -331,8 +341,12 @@ class CodexHealthCooldownStore {
           const lastProbeAt = Math.max(other?.lastProbeAt ?? 0, persisted.lastProbeAt ?? 0);
           out[key] = scope === "reserve" && lastProbeAt > 0 ? { ...winner, lastProbeAt } : winner;
         }
-        mkdirSync(dir, { recursive: true });
-        atomicWriteFile(path, JSON.stringify(out));
+        const serialized = JSON.stringify(out);
+        if (raw !== serialized && !(raw === undefined && serialized === "{}")) {
+          mkdirSync(dir, { recursive: true });
+          atomicWriteFile(path, serialized);
+        }
+        this.persistedKeys = new Set(Object.keys(out));
       }, dir);
     } catch {
       this.delayMs = Math.min(this.delayMs * 2, MAX_FLUSH_DELAY_MS);

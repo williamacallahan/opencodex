@@ -61,6 +61,7 @@ export const ANTHROPIC_MESSAGES_PASSTHROUGH_FIELDS = [
   "thinking",
   "output_config",
   "service_tier",
+  "cache_control",
 ] as const;
 
 const PASSTHROUGH_FIELD_SET: ReadonlySet<string> = new Set(ANTHROPIC_MESSAGES_PASSTHROUGH_FIELDS);

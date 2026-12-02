@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { callerSessionId, withCallerSessionIdentity } from "../../src/server/caller-session-identity";
+import { callerSessionAlias, callerSessionId, withCallerSessionIdentity } from "../../src/server/caller-session-identity";
 import { resolveDataPlaneAdmissionSecret, type DataPlaneAdmission } from "../../src/server/auth-cors";
 import { sessionLaneIdFromRequest } from "../../src/server/request-log-conversation";
 import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
@@ -272,6 +272,15 @@ describe("native cache session aliases", () => {
     }
     const emptyOnly = new Headers({ "session-id": "" });
     expect(withClaudeNativeSession(emptyOnly, canonical, "metadata-session").get("session_id")).toBe("metadata-session");
+  });
+
+  test("recognizes x-opencode-session, conversation_id, and conversation-id aliases and rejects conflicts", () => {
+    for (const header of ["x-opencode-session", "conversation_id", "conversation-id"]) {
+      expect(callerSessionAlias(new Headers({ [header]: SESSION }), LOOPBACK)).toBe(SESSION);
+    }
+    expect(callerSessionAlias(new Headers({ "x-opencode-session": SESSION, conversation_id: SESSION }), LOOPBACK)).toBe(SESSION);
+    expect(callerSessionAlias(new Headers({ "x-opencode-session": SESSION, conversation_id: "other-session" }), LOOPBACK)).toBeNull();
+    expect(callerSessionAlias(new Headers({ "session-id": SESSION, "conversation-id": "other-session" }), LOOPBACK)).toBeNull();
   });
 
   test("keyed/custom destinations and identity-free requests remain unchanged", () => {

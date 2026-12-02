@@ -18,7 +18,7 @@ import {
 import { admissionScopeDenial, resolveAdmissionModelScope, scopeAllowsProvider } from "./admission-model-scope";
 import { createPassthroughMask, maskNonOkPassthroughBody, scrubbedPassthroughHeaders } from "./passthrough-response-scrub";
 import { resolvePublicAddresses } from "../lib/destination-policy";
-import { readBoundedRequestBytes } from "./index/bounded-request";
+import { decodeRelayTransportBody, readBoundedRequestBytes } from "./index/bounded-request";
 import { readBoundedPrefix } from "./ws-bridge";
 import { withRequestLogId } from "./index/startup-warnings";
 import { beginInferenceAttempt } from "./inference/attempt";
@@ -300,7 +300,14 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
   if (route.method === "POST" && vibeUploadsInFlight >= vibeMaxConcurrentUploads) {
     return refuseLocal(503, "too many Mistral Vibe uploads are in flight; retry");
   }
-  const lease = tryAdmitTurn(undefined, req.signal);
+  const logCtx: RequestLogContext = {
+    model: route.logModel,
+    provider: VIBE_PROVIDER_ID,
+    ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
+    metricsProtocol: "vibe",
+    ...admissionFields(admission),
+  };
+  const lease = tryAdmitTurn(undefined, req.signal, logCtx);
   if (!lease) return refuseLocal(503, "hub is at its active-turn limit or restarting");
   let uploadSlotHeld = false;
   if (route.method === "POST") {
@@ -317,6 +324,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
   try {
     disableResponsesRequestTimeout(req, ctx.server);
     let requestBytes: Uint8Array<ArrayBuffer> = new Uint8Array(0);
+    let relayDecoded = false;
     if (route.method === "POST") {
       const uploadAbort = new AbortController();
       let uploadTerminal: "timeout" | "client-abort" | undefined;
@@ -333,7 +341,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
       let bytes: Uint8Array<ArrayBuffer> | null;
       try {
         bytes = await readBoundedRequestBytes(req, MAX_VIBE_REQUEST_BYTES, uploadAbort.signal, {
-          chunkIdleTimeoutMs: Math.min(20_000, vibeUploadDeadlineMs),
+          chunkIdleTimeoutMs: Math.min(60_000, vibeUploadDeadlineMs),
           onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
         });
       } finally {
@@ -347,7 +355,11 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         return refuseLocal(413, "request body exceeds the pass-through limit");
       }
       if (req.signal.aborted) return refuseLocal(499, "request cancelled");
-      requestBytes = bytes;
+      const decodedResult = await decodeRelayTransportBody(req, bytes, MAX_VIBE_REQUEST_BYTES);
+      bytes = null;
+      if (!decodedResult.ok) return refuseLocal(decodedResult.status, decodedResult.message);
+      requestBytes = decodedResult.bytes;
+      relayDecoded = decodedResult.decoded;
     }
 
     const affinityHeader = req.headers.get("x-affinity");
@@ -368,7 +380,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
       ? await extractModelReadOnly(requestBytes, req.headers.get("content-encoding"))
       : undefined;
     if (modelCheck?.kind === "duplicate") {
-      return refuse(400, "request body must not contain duplicate top-level model fields");
+      return refuseLocal(400, "request body must not contain duplicate top-level model fields");
     }
     const extractedModel = modelCheck?.model;
     if (route.isInference) {
@@ -376,20 +388,22 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         providerName: VIBE_PROVIDER_ID,
         modelId: extractedModel,
       });
-      if (denial) return denial;
+      if (denial) {
+        ctx.requestMetrics?.recordFinalRequest({
+          protocol: "vibe",
+          status: denial.status,
+          durationMs: Math.max(0, Date.now() - arrivedAt),
+          failureCause: "local-refusal",
+        });
+        return denial;
+      }
     }
     const inferredModel = extractedModel ?? route.logModel;
 
     const start = Date.now();
     const requestId = nextRequestLogId(start);
-    const logCtx: RequestLogContext = {
-      model: inferredModel,
-      provider: VIBE_PROVIDER_ID,
-      accountLogLabel: initialChoice.accountLogLabel,
-      ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
-      metricsProtocol: "vibe",
-      ...admissionFields(admission),
-    };
+    logCtx.model = inferredModel;
+    logCtx.accountLogLabel = initialChoice.accountLogLabel;
 
     const controller = new AbortController();
     const onClientAbort = () => controller.abort(req.signal.reason);
@@ -453,6 +467,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     triedKeyIds.add(activeChoice.key.id);
     logCtx.accountLogLabel = activeChoice.accountLogLabel;
     const outgoingHeaders = buildOutgoingHeaders(req.headers, activeChoice.key.apiKey);
+    if (relayDecoded) outgoingHeaders.set("content-length", String(requestBytes.byteLength));
     finalOutgoingHeaders = outgoingHeaders;
 
     const inferenceAttempt = route.isInference
@@ -476,7 +491,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         logCtx.causeHint = "transport-ambiguous";
         logCtx.terminalSource = "synthetic";
       }
-      settle(cancelled ? 499 : 502);
+      settle(isDraining() ? 503 : cancelled ? 499 : 502);
       return responseFor(isDraining() ? refuse(503, "hub is restarting") : cancelled
         ? refuse(499, "request cancelled") : phase === "body"
           ? refuse(502, "Mistral upstream response failed") : refuse(503, "could not reach Mistral upstream"));
@@ -557,6 +572,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     }
     break;
   }
+  requestBytes = new Uint8Array(0);
 
   if (!upstream) {
     settle(503);
@@ -577,6 +593,17 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     void upstream.body.cancel().catch(() => {});
     return responseFor(new Response(null, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders }));
   }
+  const settleMaskFailure = (error: unknown, streamToCancel?: ReadableStream<Uint8Array>): Response => {
+    const cancelled = req.signal.aborted || controller.signal.aborted;
+    failLog("body", error, upstream?.reusedSocket);
+    void streamToCancel?.cancel().catch(() => {});
+    settle(isDraining() ? 503 : cancelled ? 499 : 502);
+    return responseFor(isDraining()
+      ? refuse(503, "hub is restarting")
+      : cancelled
+        ? refuse(499, "request cancelled")
+        : refuse(502, "Mistral upstream response failed"));
+  };
   if (bufferedTerminalBody !== undefined) {
     let terminalBody: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> = bufferedTerminalBody;
     if (upstream.status < 200 || upstream.status >= 300) {
@@ -587,8 +614,12 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
           c.close();
         },
       });
-      const scrubbed = await maskNonOkPassthroughBody(singleChunk, upstream.headers, respHeaders, responseMask, controller.signal);
-      terminalBody = scrubbed.buffered ?? scrubbed.stream;
+      try {
+        const scrubbed = await maskNonOkPassthroughBody(singleChunk, upstream.headers, respHeaders, responseMask, controller.signal);
+        terminalBody = scrubbed.buffered ?? scrubbed.stream;
+      } catch (error) {
+        return settleMaskFailure(error);
+      }
     }
     settle("complete");
     return responseFor(new Response(terminalBody, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders }));
@@ -607,12 +638,16 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
 
   let baseStream = overflowTerminalStream ?? upstream.body;
   if (upstream.status < 200 || upstream.status >= 300) {
-    const scrubbed = await maskNonOkPassthroughBody(baseStream, upstream.headers, respHeaders, responseMask, controller.signal);
-    if (scrubbed.buffered !== undefined) {
-      settle("complete");
-      return responseFor(new Response(scrubbed.buffered, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders }));
+    try {
+      const scrubbed = await maskNonOkPassthroughBody(baseStream, upstream.headers, respHeaders, responseMask, controller.signal);
+      if (scrubbed.buffered !== undefined) {
+        settle("complete");
+        return responseFor(new Response(scrubbed.buffered, { status: upstream.status, statusText: upstream.statusText, headers: respHeaders }));
+      }
+      baseStream = scrubbed.stream;
+    } catch (error) {
+      return settleMaskFailure(error, baseStream);
     }
-    baseStream = scrubbed.stream;
   }
   const source = observer
     ? baseStream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({

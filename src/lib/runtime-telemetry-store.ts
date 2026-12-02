@@ -3,17 +3,22 @@ import type { RequestFailureCause } from "./request-failure-model";
 
 export const UPSTREAM_FAILURE_PROVIDERS = Object.freeze([
   "codex",
+  "codex-lb",
   "openai",
   "anthropic",
   "google",
   "antigravity",
   "mistral-vibe",
+  "mistral",
   "devin",
   "cursor",
   "kiro",
   "deepseek",
   "xai",
   "openrouter",
+  "llm-gateway",
+  "cline-pass",
+  "kimi",
   "other",
 ] as const);
 
@@ -158,7 +163,9 @@ export function normalizeUpstreamFailureProvider(raw: string | undefined): Upstr
     return "antigravity";
   }
   if (lower.startsWith("mistral-vibe") || lower === "vibe") return "mistral-vibe";
+  if (lower.startsWith("mistral")) return "mistral";
   if (lower.startsWith("openai") || lower.startsWith("chatgpt")) return "openai";
+  if (lower === "codex-lb" || lower.startsWith("codex-lb-")) return "codex-lb";
   if (lower.startsWith("codex")) return "codex";
   if (lower.startsWith("anthropic") || lower.startsWith("claude")) return "anthropic";
   if (lower.startsWith("google") || lower.startsWith("gemini")) return "google";
@@ -168,6 +175,9 @@ export function normalizeUpstreamFailureProvider(raw: string | undefined): Upstr
   if (lower.startsWith("deepseek")) return "deepseek";
   if (lower.startsWith("xai") || lower.startsWith("grok")) return "xai";
   if (lower.startsWith("openrouter")) return "openrouter";
+  if (lower === "llm-gateway" || lower.startsWith("llm-gateway-")) return "llm-gateway";
+  if (lower.startsWith("cline-pass") || lower.startsWith("clinepass")) return "cline-pass";
+  if (lower.startsWith("kimi")) return "kimi";
   return KNOWN_UPSTREAM_PROVIDERS.has(lower) ? (lower as UpstreamFailureProvider) : "other";
 }
 
@@ -199,8 +209,8 @@ export function recordStorageWrite(store: StorageWriteStore, durationMs: number,
 export function classifyAtomicWriteStore(path: string): StorageWriteStore | undefined {
   const file = basename(path).toLowerCase();
   if (file === "config.json" || file.startsWith("config.json.")) return "config";
-  if (file === "auth.json" || file.includes("oauth") || file.includes("credential")) return "auth";
-  if (file.includes("responses-state") || file.includes(".spill")) return "response_spill";
+  if (file === "auth.json" || file.includes("oauth") || file.includes("credential") || file.includes("codex-accounts")) return "auth";
+  if (file.includes("responses-state") || file.includes(".spill") || file.includes("thought-signature-replay")) return "response_spill";
   if (file.includes("affinity")) return "affinity";
   if (file.includes("quota") || file.includes("cooldown") || file.includes("reset-seen")) return "quota";
   return undefined;

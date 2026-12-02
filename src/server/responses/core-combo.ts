@@ -52,7 +52,6 @@ import {
   isComboTargetInCooldown,
   snapshotComboQuotaCooldowns,
   comboExclusionReasons,
-  comboExhaustedByQuota,
   comboTargetSkipTrigger,
   noteComboSuccess,
   settleComboReprobeSuccess,
@@ -105,7 +104,7 @@ import { jevChoiceEfforts } from "./jev-combo-choice";
 import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default";
 import { isPlainObject } from "../../lib/plain-data";
 import {
-  clientCancelledResponse, previousResponseReplayRefusal, comboQuotaCooldownResponse,
+  clientCancelledResponse, previousResponseReplayRefusal,
   comboUnavailable, comboUnavailableResponse, targetIncompatibleResponse,
   unreadableEncryptedAgentTaskResponse,
 } from "./core-errors";
@@ -709,7 +708,7 @@ export async function executeComboResponses(
     return refusal;
   };
   const recorded = options.compactionRoutingOverride || options.mainHardLockFallbackOverride ? undefined
-    : recallComboOwnerForLane(config, comboLane, comboId, !handleOwner && unresolvedPrevious ? requestedPreviousId : undefined);
+    : recallComboOwnerForLane(config, comboLane, comboId, !handleOwner && unresolvedPrevious ? requestedPreviousId : undefined, options.claudeBridgeParentSession);
   const recalledPick = conversationPinnedPick({ config, comboId, previous: recorded?.preference, body,
     toolLoopOnly: combo.strategy === "jev", eligible: pinEligible, now: initialNow });
   const native = nativeLunaTarget(combo, scopedRoute);
@@ -856,9 +855,7 @@ export async function executeComboResponses(
   }
   if (!pick && (handleOwner || boundTargetKey && !unreadableEncryptedAgentTask)) return unavailableOwner();
   const unavailableFor = (eligible: Parameters<typeof comboExclusionReasons>[2], extra?: Parameters<typeof comboExclusionReasons>[4]) =>
-    comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, eligible, Date.now(), extra), {
-      quotaCooled: comboExhaustedByQuota(config, comboId, eligible),
-    });
+    comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, eligible, Date.now(), extra));
   if (unreadableEncryptedAgentTask && !pick) {
     pick = await pickWithWait({
       eligible: recoveryEligible,
@@ -1153,8 +1150,8 @@ export async function executeComboResponses(
     }
     const remainingQuotaCooldownMs = quotaCooldownUntil === undefined ? 0 : quotaCooldownUntil - Date.now();
     return remainingQuotaCooldownMs > 0
-      ? comboQuotaCooldownResponse("No available targets for combo", {
-        retryAfter: String(Math.max(1, Math.ceil(remainingQuotaCooldownMs / 1000)) + Math.floor(Math.random() * 3)),
+      ? comboUnavailableResponse("No available targets for combo", {
+        retryAfter: String(Math.max(1, Math.ceil(remainingQuotaCooldownMs / 1000))),
       }) : lastFailure;
   };
   // The caller's output ceiling, captured once so a floor applied to one target never

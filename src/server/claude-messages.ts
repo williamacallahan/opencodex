@@ -99,8 +99,9 @@ import { resolveWireProtocolOverride } from "./adapter-resolve";
 import type { OcxConfig } from "../types";
 import { readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
-import { callerSessionAlias, claudeTranscriptQualifier, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
+import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
 import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
+import type { RequestMetricsRecorder } from "./request-metrics";
 import { requestWorkload } from "./request-attribution";
 import { admissionFields } from "./auth-cors";
 import { createFinalRequestLog } from "./inference/final-log";
@@ -166,6 +167,7 @@ export interface ClaudeIngressOptions {
   claudeIntercept?: boolean;
   admission?: DataPlaneAdmission;
   turnAdmissionLease?: AdmissionLease;
+  requestMetricsRecorder?: RequestMetricsRecorder;
   hybridMessages?: boolean;
   onHybridLane?: (lane: "strict" | "bridge", req: Request) => Response | void;
   /** A hybrid count reuses the body already read under the Messages budget. */
@@ -796,7 +798,7 @@ async function handleClaudeMessagesWithBudget(
     }
     if (strict) {
       const { handleStrictNativeMessages } = await import("./messages-native");
-      return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget,
+      return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget, sizes,
         preRead: { wire: wire!, body: hybridBody },
         modelScope: resolveAdmissionModelScope(config, logIds?.admission ?? ingress.admission) });
     }
@@ -807,7 +809,7 @@ async function handleClaudeMessagesWithBudget(
 
   if (config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false) {
     const { handleStrictNativeMessages } = await import("./messages-native");
-    return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget,
+    return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget, sizes,
       modelScope: resolveAdmissionModelScope(config, logIds?.admission ?? ingress.admission) });
   }
 
@@ -824,7 +826,7 @@ async function handleClaudeMessagesWithBudget(
   const threadlessSpawn = !safeCallerSessionId(req.headers.get("thread-id")) && isThreadSpawnRequest(req.headers);
   let servedCacheGroup: ReturnType<typeof servedClaudeCacheGroup>;
   let metadataConversationId: string | undefined;
-  let claudeBridgePoolSession: string | undefined;
+  let claudeBridgePoolSession: string | undefined; let claudeBridgeParentSession: string | undefined;
   let nativeReasoningSelector = "";
   let nativeReasoningReplay: ReadonlyMap<string, string> | undefined;
   const nativeReasoningMint: { owner?: NativeReasoningOwner } = {};
@@ -876,7 +878,7 @@ async function handleClaudeMessagesWithBudget(
           kind: claudeAgentId !== undefined ? "agent" : shape.agentId === "absent" ? "absent" : "ignored",
           firstMessageDigest: shape.messagesPrefix?.[0], toolsDigest: shape.tools,
         });
-        if (shape.fork === "true") cacheAgentId = undefined;
+        if (shape.fork === "true") { cacheAgentId = undefined; if (sessionKey && sessionKey !== claudeBridgePoolSession) claudeBridgeParentSession = sessionKey; }
         servedCacheGroup = served ?? { sessionId, fork: shape.fork,
           cacheKey: claudeCacheGroupKey(cacheRoot, claudeTranscriptQualifier(explicitThread, cacheAgentId)) };
       }
@@ -1035,7 +1037,7 @@ async function handleClaudeMessagesWithBudget(
       nativeReasoningReplay: directPlan.conversation.nativeReasoningReplay,
     };
     try {
-      translation ??= messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId);
+      translation ??= messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
     } catch (err) {
       // A native Messages route can discard an undecodable proxy envelope. Keep the
       // original error for any route that ultimately translates to Responses.
@@ -1043,7 +1045,7 @@ async function handleClaudeMessagesWithBudget(
         || !isRec(anthropicBody)) throw err;
       const projected = nativeAnthropicProjection(anthropicBody, translatorBudget);
       if (projected === anthropicBody) throw err;
-      translation = messagesToResponsesTranslation(projected, cc, translatorBudget, cacheAgentId);
+      translation = messagesToResponsesTranslation(projected, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
       nativeProjectionOnlyError = err;
     }
     internalBody = translation.body;
@@ -1123,7 +1125,7 @@ async function handleClaudeMessagesWithBudget(
     translatorBudget.releaseRetained(directSettingsBodyBytes, { kind: "request_copies" });
     directSettingsBodyBytes = 0;
     try {
-      const translation = messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId);
+      const translation = messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
       internalBody = translation.body;
       if (fastRow) internalBody.service_tier = "priority";
       if (internalBody.stream !== true) internalBody.stream = true;
@@ -1506,9 +1508,9 @@ async function handleClaudeMessagesWithBudget(
   const callerOwnsMain = trustedClaudeMainAuth !== undefined && trustedClaudeMainAuth.authorization === req.headers.get("authorization");
   // A third-party marker cannot replace a verified Direct caller's explicit native session.
   // Two conflicting native spellings still produce no alias, even for that caller.
-  if (alias === null && callerOwnsMain && !metadataConversationId && req.headers.has("x-session-id")) {
+  if (alias === null && callerOwnsMain && !metadataConversationId && EXTERNAL_SESSION_HEADERS.some(name => req.headers.has(name))) {
     const nativeHeaders = new Headers(req.headers);
-    nativeHeaders.delete("x-session-id");
+    for (const name of EXTERNAL_SESSION_HEADERS) nativeHeaders.delete(name);
     admittedDirectSessionId = callerSessionAlias(nativeHeaders) ?? undefined;
   }
   const upstream = await handleResponses(internalReq, {
@@ -1572,7 +1574,7 @@ async function handleClaudeMessagesWithBudget(
     claudeCodexWire: alias === null ? { sessionId: null, cacheKey: null, ownedDirectSessionId: threadlessSpawn ? undefined : admittedDirectSessionId }
       : threadlessSpawn ? { sessionId: null, cacheKey: servedCacheGroup?.cacheKey }
       : servedCacheGroup && { ...servedCacheGroup, ownedDirectSessionId: callerOwnsMain ? admittedDirectSessionId : undefined },
-    claudeBridgePoolSession,
+    claudeBridgePoolSession, ...(claudeBridgeParentSession ? { claudeBridgeParentSession } : {}),
     stripClaudeMainAuthForNoncanonicalForward: true,
     ...(trustedClaudeMainAuth ? { trustedClaudeMainAuth } : {}),
     // Claude's internal stored-main enrichment is not an original caller credential.
@@ -1910,7 +1912,7 @@ async function handleClaudeCountTokensInner(
   if ((ingress.hybridMessages && !ingress.parsedBody) || (!ingress.hybridMessages && config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false)) {
     const start = Date.now();
     return handleClaudeMessages(req, config, {
-      model: "unknown", provider: "unknown", ...(ingress.admission ? admissionFields(ingress.admission) : {}),
+      model: "unknown", provider: "unknown", inboundProtocol: "messages", ...(ingress.admission ? admissionFields(ingress.admission) : {}), ...(ingress.requestMetricsRecorder ? { requestMetricsRecorder: ingress.requestMetricsRecorder } : {}),
     }, { requestId: nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
   }
   const cc = claudeCodeForIngress(config.claudeCode, ingress.claudeIntercept === true);

@@ -1294,7 +1294,7 @@ describe("agy pass-through public HTTP lane", () => {
 
   test("graceful shutdown flush persists buffered session affinity without explicit flushAgySessionAffinity()", async () => {
     await launch();
-    const { drainAndShutdown } = await import("../../src/server/lifecycle");
+    const { drainAndShutdown, resetLifecycleDrainStateForTests } = await import("../../src/server/lifecycle");
     const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
     const { agyAffinityPath } = await import("../../src/server/agy-session-affinity-store");
     const { existsSync } = await import("node:fs");
@@ -1314,15 +1314,19 @@ describe("agy pass-through public HTTP lane", () => {
     expect(existsSync(agyAffinityPath(home))).toBe(false);
 
     // Graceful server drain awaits registerOptionalAsyncFlushHook without waiting for the 1s debounce timer.
-    expect(await drainAndShutdown(proxy, 5_000)).toBe(true);
-    proxy = undefined;
-    expect(existsSync(agyAffinityPath(home))).toBe(true);
+    try {
+      expect(await drainAndShutdown(proxy, 5_000)).toBe(true);
+      proxy = undefined;
+      expect(existsSync(agyAffinityPath(home))).toBe(true);
 
-    setUsage(acctA, 90, now + 5_000);
-    setUsage(acctB, 10, now + 5_000);
-    resetAgyAccountState({ preservePersisted: true });
-    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "after-shutdown", mayRotate: false, session: s1 }, now + 60_000))
-      .toEqual({ kind: "account", accountId: acctA.id });
+      setUsage(acctA, 90, now + 5_000);
+      setUsage(acctB, 10, now + 5_000);
+      resetAgyAccountState({ preservePersisted: true });
+      expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "after-shutdown", mayRotate: false, session: s1 }, now + 60_000))
+        .toEqual({ kind: "account", accountId: acctA.id });
+    } finally {
+      resetLifecycleDrainStateForTests();
+    }
   });
 
   test("idle pinned sessions (30m-24h), bound callers, and unpinned writeTrajectoryAcls do not steal one-shot active selections", async () => {
@@ -1387,5 +1391,64 @@ describe("agy pass-through public HTTP lane", () => {
       .toEqual({ kind: "account", accountId: acctB.id });
     expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "caller-steered-twice", mayRotate: false, session: "12348888-8888-4888-8888-888888888888" }, tSteer + 6_000))
       .toEqual({ kind: "account", accountId: acctB.id });
+  });
+
+  test("short transient 429 detours a warm pinned session without evicting its pin or recording a seat release", async () => {
+    await launch();
+    const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { clearPoolSeatReleases, poolSeatReleaseAt } = await import("../../src/lib/pool-seat-release");
+    const { oauthAccountLogLabel } = await import("../../src/codex/account-label");
+    clearPoolSeatReleases();
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const now = Date.now();
+    setUsage(acctA, 10, now);
+    setUsage(acctB, 50, now);
+    const session = "abcd1111-1111-4111-8111-111111111111";
+    const body = JSON.stringify({
+      project: "shared-pin-project",
+      model: "gemini-4-hydrogen",
+      request: { labels: { trajectory_id: session }, contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+    });
+
+    let rateLimitShort = false;
+    reply = captured => {
+      if (rateLimitShort && captured.headers.get("authorization") === `Bearer ${acctA.credential.access}`) {
+        return new Response("too many requests per minute", { status: 429, headers: { "retry-after": "30" } });
+      }
+      return new Response('data: {"ok":true}\n\n', { headers: { "content-type": "text/event-stream" } });
+    };
+
+    try {
+      // Turn 1 pins onto acctA.
+      expect((await post("streamGenerateContent?alt=sse", body, { authorization: "Bearer short-429-caller" })).status).toBe(200);
+      expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${acctA.credential.access}`);
+
+      // Turn 2 receives a 30s RPM 429 on acctA: no pool seat release recorded, next turn detours to acctB.
+      rateLimitShort = true;
+      expect((await post("streamGenerateContent?alt=sse", body, { authorization: "Bearer short-429-caller" })).status).toBe(429);
+      expect(poolSeatReleaseAt(oauthAccountLogLabel(acctA.id, "google-antigravity"))).toBeUndefined();
+
+      let decision: { readonly warmPinned?: boolean; readonly detour?: boolean } = {};
+      expect(chooseAgyAccount({
+        project: "shared-pin-project",
+        callerKey: "short-429-caller",
+        mayRotate: false,
+        session,
+        model: "gemini-4-hydrogen",
+        onDecision: meta => { decision = meta; },
+      }, Date.now() + 1_000)).toEqual({ kind: "account", accountId: acctB.id });
+      expect(decision.detour).toBe(true);
+
+      // Once the 30s cooldown expires, the session returns to its warm pin on acctA.
+      expect(chooseAgyAccount({
+        project: "shared-pin-project",
+        callerKey: "short-429-caller",
+        mayRotate: false,
+        session,
+        model: "gemini-4-hydrogen",
+      }, Date.now() + 35_000)).toEqual({ kind: "account", accountId: acctA.id });
+    } finally {
+      clearPoolSeatReleases();
+    }
   });
 });

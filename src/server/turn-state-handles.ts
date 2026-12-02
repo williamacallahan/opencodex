@@ -50,6 +50,10 @@ export function currentAdvisoryTurnStateKey(): string | undefined {
   return callerScope.getStore()?.advisoryTurnStateKey;
 }
 
+function advisoryCompoundKey(advisoryKey: string, binding: string): string {
+  return `${advisoryKey}\0${binding}`;
+}
+
 /** Remember an upstream `x-codex-turn-state` token for a translated thread bound to `(caller, provider, account)`. */
 export function rememberAdvisoryTurnState(
   advisoryKey: string,
@@ -58,8 +62,9 @@ export function rememberAdvisoryTurnState(
   now = Date.now(),
 ): void {
   if (!advisoryKey || !binding || value.startsWith(HANDLE_PREFIX) || !TURN_STATE_VALUE.test(value)) return;
-  byAdvisoryKey.delete(advisoryKey);
-  byAdvisoryKey.set(advisoryKey, { value, binding, expiresAt: now + HANDLE_TTL_MS });
+  const key = advisoryCompoundKey(advisoryKey, binding);
+  byAdvisoryKey.delete(key);
+  byAdvisoryKey.set(key, { value, binding, expiresAt: now + HANDLE_TTL_MS });
   while (byAdvisoryKey.size > MAX_HANDLES) {
     const oldest = byAdvisoryKey.keys().next().value;
     if (oldest === undefined) break;
@@ -73,10 +78,11 @@ export function lookupAdvisoryTurnState(
   binding: string,
   now = Date.now(),
 ): string | undefined {
-  const entry = byAdvisoryKey.get(advisoryKey);
+  const key = advisoryCompoundKey(advisoryKey, binding);
+  const entry = byAdvisoryKey.get(key);
   if (!entry) return undefined;
   if (entry.expiresAt <= now) {
-    byAdvisoryKey.delete(advisoryKey);
+    byAdvisoryKey.delete(key);
     return undefined;
   }
   return entry.binding === binding ? entry.value : undefined;

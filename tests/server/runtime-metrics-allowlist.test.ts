@@ -1,38 +1,51 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { bridgeToResponsesSSE } from "../../src/bridge/sse";
 import { responsesSseToAnthropicSse } from "../../src/claude/outbound";
-import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
+import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
 import {
-  claimComboTargetProbeIfExpired,
-  clearComboTargetCooldowns,
-  clearComboTargetProbeLease,
-  comboCooldownRetryAfterSeconds,
-  coolComboTarget,
-  hasActiveComboQuotaCooldown,
-  isComboTargetInCooldown,
-} from "../../src/combos/failover";
+  clearAccountQuota,
+  flushQuotaPersistence,
+  getAccountQuotaHistory,
+  setAccountQuotaFromParsed,
+} from "../../src/codex/quota";
+import {
+  deleteAccountHealth,
+  deleteAllHealthForAccount,
+  deleteScopedHealth,
+  flushCodexHealthCooldowns,
+  reloadCodexHealthCooldownsForTests,
+} from "../../src/codex/routing/health-store";
+import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import { atomicWriteFileAsync } from "../../src/config/atomic-write";
 import { getDefaultConfig } from "../../src/config/proxy-env";
 import { boundedModelIdentity } from "../../src/lib/model-identity";
 import { bindNativeHarnessConfig } from "../../src/lib/native-harness";
+import { OutboundCredentialRegistry } from "../../src/lib/outbound-credential-registry";
 import { pinnedHttpGet } from "../../src/lib/pinned-http";
 import {
+  classifyAtomicWriteStore,
+  normalizeUpstreamFailureProvider,
   POOL_ACCOUNT_STATES,
   POOL_METRIC_NAMES,
   recordEventLoopTick,
   recordStorageWrite,
   recordUpstreamFailure,
   resetRuntimeTelemetryForTests,
+  snapshotRuntimeTelemetryCounters,
 } from "../../src/lib/runtime-telemetry-store";
-import { reconcileStateGeneration, resetStateStoreSweeperForTests } from "../../src/lib/state-store-sweeper";
+import { captureConfigGeneration, reconcileStateGeneration, resetStateStoreSweeperForTests } from "../../src/lib/state-store-sweeper";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { anthropicAffinityDigest, AnthropicSessionAffinityStore } from "../../src/oauth/anthropic-session-affinity-store";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
+import { flushAccountQuotaPersistence } from "../../src/providers/account-quota-disk";
+import { clearAccountQuotaCache } from "../../src/providers/quota";
+import { recordAnthropicAccountQuotaFromHeadersForInstance } from "../../src/providers/quota/account-cache";
+import { sweepLegacyVersionedFilterIndexes, usageFilterIndexPath } from "../../src/usage/filter-index";
 import {
   claimApiKeyProbeIfExpired,
   clearApiKeyProbeLease,
@@ -47,7 +60,7 @@ import { resetAgyAccountState } from "../../src/server/agy-passthrough-accounts"
 import { getWarmModelsPayloadBytes, setWarmModelsPayloadBytes } from "../../src/server/management/shared";
 import { tapAnthropicSseForLog } from "../../src/server/messages-shared";
 import { recordFirstOutput, type RequestLogContext } from "../../src/server/request-log";
-import { createRequestMetricsOwner } from "../../src/server/request-metrics";
+import { createRequestMetricsOwner, REQUEST_METRICS_PROTOCOLS } from "../../src/server/request-metrics";
 import { createRuntimeMetricsCollector } from "../../src/server/runtime-metrics-collector";
 import type { AdapterEvent, OcxConfig } from "../../src/types";
 
@@ -80,7 +93,6 @@ const previousCodexHome = process.env.CODEX_HOME;
 
 afterEach(() => {
   resetRuntimeTelemetryForTests();
-  clearComboTargetCooldowns();
   resetCodexModelEntitlementCacheForTests();
   resetStateStoreSweeperForTests();
   resetAgyAccountState();
@@ -239,6 +251,7 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     let toolFirstOutput = 0;
     async function* toolOnlyEvents(): AsyncIterable<AdapterEvent> {
       yield { type: "tool_call_start", id: "call_1", name: "read_file" };
+      yield { type: "tool_call_delta", id: "call_1", arguments: "{}" };
       yield { type: "tool_call_end", id: "call_1" };
       yield { type: "done", usage: { inputTokens: 10, outputTokens: 5 } };
     }
@@ -248,29 +261,6 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     await new Response(bridged).text();
     expect(toolFirstOutput).toBe(1);
     expect(boundedModelIdentity("claude-opus-4-6[1m]")).toBe("claude-opus-4-6[1m]");
-  });
-
-  test("combo quota vs transient cooldown and single-flight probe lease enforce admission boundaries", () => {
-    const comboId = "combo/quota-probe-boundary";
-    const target = { provider: "p1", model: "m1" };
-    const t0 = 1_000_000;
-
-    coolComboTarget(comboId, target, { cooldownMs: 10_000, now: t0, status: 503 });
-    expect(hasActiveComboQuotaCooldown(comboId, [target], t0 + 1_000)).toBe(false);
-
-    coolComboTarget(comboId, target, { cooldownMs: 10_000, now: t0, status: 429, code: "insufficient_quota" });
-    expect(hasActiveComboQuotaCooldown(comboId, [target], t0 + 1_000)).toBe(true);
-    const retryAfter = Number(comboCooldownRetryAfterSeconds(comboId, t0 + 1_000, { jitter: true }));
-    expect(retryAfter).toBeGreaterThanOrEqual(1);
-    expect(retryAfter).toBeLessThanOrEqual(12);
-
-    expect(claimComboTargetProbeIfExpired(comboId, target, t0 + 5_000)).toBe(false);
-    expect(claimComboTargetProbeIfExpired(comboId, target, t0 + 11_000)).toBe(true);
-    expect(claimComboTargetProbeIfExpired(comboId, target, t0 + 11_001)).toBe(false);
-    expect(isComboTargetInCooldown(comboId, target, t0 + 11_001)).toBe(true);
-
-    clearComboTargetProbeLease(comboId, target, t0 + 11_002);
-    expect(isComboTargetInCooldown(comboId, target, t0 + 11_002)).toBe(false);
   });
 
   test("warm models cache invalidates immediately on auth.json write, config generation, and entitlement epoch", () => {
@@ -436,5 +426,160 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     clearApiKeyProbeLease(provider, keyId, t0 + 6_002);
     expect(isKeyInCooldown(provider, keyId, t0 + 6_002)).toBe(false);
     expect(getKeyCooldownUntil(provider, keyId, t0 + 6_002)).toBeNull();
+  });
+
+  test("upstream provider normalization, storage classification, protocol allowlist, and routing-hint exclusion match telemetry contract", () => {
+    expect(normalizeUpstreamFailureProvider("codex-lb")).toBe("codex-lb");
+    expect(normalizeUpstreamFailureProvider("codex-pro")).toBe("codex");
+    expect(normalizeUpstreamFailureProvider("llm-gateway")).toBe("llm-gateway");
+    expect(normalizeUpstreamFailureProvider("cline-pass")).toBe("cline-pass");
+    expect(normalizeUpstreamFailureProvider("clinepass")).toBe("cline-pass");
+    expect(normalizeUpstreamFailureProvider("kimi")).toBe("kimi");
+    expect(normalizeUpstreamFailureProvider("mistral")).toBe("mistral");
+    expect(normalizeUpstreamFailureProvider("mistral-vibe")).toBe("mistral-vibe");
+
+    expect(classifyAtomicWriteStore("/var/lib/ocx/codex-accounts.json")).toBe("auth");
+    expect(classifyAtomicWriteStore("/var/lib/ocx/thought-signature-replay.json")).toBe("response_spill");
+
+    const registry = new OutboundCredentialRegistry();
+    registry.remember(new Headers({
+      "x-codex-routing-hint": "model=gpt-6.2-sol",
+      authorization: "Bearer secret-tok-1234",
+    }));
+    expect(registry.matches("model=gpt-6.2-sol")).toBe(false);
+    expect(registry.matches("secret-tok-1234")).toBe(true);
+
+    for (const protocol of ["ollama", "images", "audio", "live"] as const) {
+      expect(REQUEST_METRICS_PROTOCOLS).toContain(protocol);
+    }
+
+    const home = mkdtempSync(join(tmpdir(), "ocx-metrics-protocols-"));
+    tempDirs.push(home);
+    process.env.OPENCODEX_HOME = home;
+    const metrics = createRequestMetricsOwner(123, createRuntimeMetricsCollector(() => getDefaultConfig()));
+    metrics.recordFinalRequest({ protocol: "ollama", status: 200, durationMs: 250 });
+    metrics.recordFinalRequest({ protocol: "images", status: 200, durationMs: 500 });
+    metrics.recordFinalRequest({ protocol: "audio", status: 200, durationMs: 125 });
+    metrics.recordFinalRequest({ protocol: "live", status: 503, durationMs: 40, failureCause: "local-refusal" });
+    const output = metrics.snapshot();
+    for (const line of output.split("\n").filter(entry => entry.length > 0 && !entry.startsWith("#"))) {
+      const match = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([0-9eE.+-]+)$/);
+      expect(match).not.toBeNull();
+      const [, metricName, rawLabels] = match!;
+      expect(ALLOY_METRIC_ALLOWLIST.test(metricName!)).toBe(true);
+      if (rawLabels) {
+        for (const pair of rawLabels.split(",")) {
+          const [key] = pair.split("=");
+          expect(ALLOY_LABEL_ALLOWLIST.has(key!)).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("cancelled shouldCommit write skips failure metric and health store skips empty {} flushes", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ocx-storage-skip-"));
+    tempDirs.push(home);
+    process.env.OPENCODEX_HOME = home;
+    resetRuntimeTelemetryForTests();
+    await atomicWriteFileAsync(join(home, "codex-quota-cache.json"), '{"version":1}\n', undefined, undefined, {
+      atomicSyncRename: true,
+      shouldCommit: () => false,
+    });
+    expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.quota).toBe(0);
+
+    reloadCodexHealthCooldownsForTests();
+    resetRuntimeTelemetryForTests();
+    deleteAccountHealth("acct-absent");
+    deleteScopedHealth("acct-absent", "reserve");
+    deleteAllHealthForAccount("acct-absent");
+    expect(flushCodexHealthCooldowns()).toBe(true);
+    expect(existsSync(join(home, "codex-health-cooldowns.json"))).toBe(false);
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(0);
+  });
+
+  test("Codex/Anthropic quota header cooldowns skip duplicate unchanged writes and filter-index sweep preserves active schema", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ocx-quota-cooldown-"));
+    tempDirs.push(home);
+    process.env.OPENCODEX_HOME = home;
+    clearAccountQuota();
+    clearAccountQuotaCache();
+
+    try {
+      const resetAt = Math.floor(Date.now() / 1000) + 3_600;
+      const credGen = saveCodexAccountCredential("acct-header-cooldown", {
+        accessToken: "tok",
+        refreshToken: "ref",
+        expiresAt: Date.now() + 3_600_000,
+        chatgptAccountId: "acct-header-cooldown",
+      });
+      const writer = capturePoolQuotaWriter("acct-header-cooldown", {
+        accessToken: "tok",
+        chatgptAccountId: "acct-header-cooldown",
+        generation: credGen,
+      })!;
+      expect(writer).toBeDefined();
+      const t0 = Date.now();
+      const generation = captureConfigGeneration();
+      resetRuntimeTelemetryForTests();
+      setAccountQuotaFromParsed("acct-header-cooldown", { weeklyPercent: 12, weeklyResetAt: resetAt }, generation, undefined, null, {
+        writer,
+        observedAt: t0,
+        source: "response-header",
+        raw: { weeklyPercent: 12, weeklyResetAt: resetAt },
+      }, true, true, null);
+      await flushQuotaPersistence();
+      const afterFirstWrite = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+      expect(afterFirstWrite).toBe(1);
+
+      setAccountQuotaFromParsed("acct-header-cooldown", { weeklyPercent: 12, weeklyResetAt: resetAt }, generation, undefined, null, {
+        writer,
+        observedAt: t0 + 1_000,
+        source: "response-header",
+        raw: { weeklyPercent: 12, weeklyResetAt: resetAt },
+      }, true, true, null);
+      await flushQuotaPersistence();
+      expect(getAccountQuotaHistory("acct-header-cooldown").observations.length).toBe(1);
+      expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(afterFirstWrite);
+
+      const headers = new Headers({
+        "anthropic-ratelimit-unified-7d_oi-utilization": "0.18",
+        "anthropic-ratelimit-unified-7d_oi-status": "allowed",
+        "anthropic-ratelimit-unified-7d_oi-reset": String(Math.floor(resetAt / 1000)),
+      });
+      await saveCredential("anthropic", {
+        access: "tok-anth",
+        refresh: "ref-anth",
+        expires: Date.now() + 3_600_000,
+        accountId: "acct-anth-1",
+      });
+      const anthId = getAccountSet("anthropic")!.accounts[0]!.id;
+      const anthGeneration = captureConfigGeneration();
+      const beforeFirstAnthropic = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+      recordAnthropicAccountQuotaFromHeadersForInstance("anthropic", anthId, headers, anthGeneration, 200);
+      await flushAccountQuotaPersistence();
+      const beforeSecondAnthropic = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+      expect(beforeSecondAnthropic).toBe(beforeFirstAnthropic + 1);
+      recordAnthropicAccountQuotaFromHeadersForInstance("anthropic", anthId, headers, anthGeneration, 200);
+      await flushAccountQuotaPersistence();
+      expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(beforeSecondAnthropic);
+
+      const activePath = usageFilterIndexPath(home);
+      const indexDir = join(home, "request-history");
+      mkdirSync(indexDir, { recursive: true });
+      writeFileSync(join(home, "usage-filter-index-v8.sqlite"), "legacy");
+      writeFileSync(join(home, "usage-filter-index-v8.sqlite-wal"), "legacy");
+      writeFileSync(join(home, "usage-filter-index-v9.sqlite"), "legacy");
+      writeFileSync(join(indexDir, "usage-filter-index-v8.sqlite"), "legacy");
+      writeFileSync(activePath, "current");
+      sweepLegacyVersionedFilterIndexes(home);
+      expect(existsSync(join(home, "usage-filter-index-v8.sqlite"))).toBe(false);
+      expect(existsSync(join(home, "usage-filter-index-v8.sqlite-wal"))).toBe(false);
+      expect(existsSync(join(home, "usage-filter-index-v9.sqlite"))).toBe(false);
+      expect(existsSync(join(indexDir, "usage-filter-index-v8.sqlite"))).toBe(false);
+      expect(existsSync(activePath)).toBe(true);
+    } finally {
+      clearAccountQuota();
+      clearAccountQuotaCache();
+    }
   });
 });

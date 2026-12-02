@@ -322,9 +322,13 @@ export async function collectLocalCredentials(): Promise<LocalCredentialSnapshot
   }
   return undefined;
 }
+function parentDirId(path: string): string {
+  const stat = lstatSync(path, { bigint: true });
+  return `${stat.dev}:${stat.ino}`;
+}
 export function startLocalCredentialObservation(): { stop(): void; reconcile(): void } {
   const home = getConfigDir();
-  let watchers: FSWatcher[] = [];
+  const watcherEntries = new Map<string, { dirId: string; watcher: FSWatcher; holder: { entry: WatchEntry } }>();
   let owner: string | undefined;
   let releaseLease = () => {};
   let failed = false;
@@ -335,7 +339,8 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
     if (retry) clearTimeout(retry);
     unregister();
     releaseLease();
-    for (const watcher of watchers) watcher.close();
+    for (const { watcher } of watcherEntries.values()) watcher.close();
+    watcherEntries.clear();
     if (owner) {
       try { updateCredentialObservation(home, owner, null); }
       catch { /* The kernel lease is already closed; a busy metadata writer cannot keep evidence alive. */ }
@@ -357,31 +362,68 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
         leaf = false;
       }
     }
-    const next: FSWatcher[] = [];
+    const previousEntries = new Map<string, WatchEntry>();
+    const replacedWatchers: FSWatcher[] = [];
+    const added = new Map<string, { dirId: string; watcher: FSWatcher; holder: { entry: WatchEntry } }>();
     try {
       for (const [parent, entry] of watched) {
+        const dirId = parentDirId(parent);
+        const existing = watcherEntries.get(parent);
+        if (existing && existing.dirId === dirId) {
+          previousEntries.set(parent, existing.holder.entry);
+          existing.holder.entry = entry;
+          continue;
+        }
+        if (existing) replacedWatchers.push(existing.watcher);
+        const holder = { entry };
         const watcher = watch(parent, { persistent: false }, (event, name) => {
-          const action = credentialWatchEventAction(parent, entry, event, name === null ? null : String(name));
+          const action = credentialWatchEventAction(parent, holder.entry, event, name === null ? null : String(name));
           if (action === "fail") fail();
           else if (action === "reconcile") void reconcileAsync(false);
         });
         watcher.on("error", fail);
-        next.push(watcher);
+        added.set(parent, { dirId, watcher, holder });
       }
-    } catch (error) { for (const watcher of next) watcher.close(); throw error; }
-    const previous = watchers;
-    watchers = next;
-    for (const watcher of previous) watcher.close();
+    } catch (error) {
+      for (const { watcher } of added.values()) watcher.close();
+      for (const [parent, prev] of previousEntries) {
+        const existing = watcherEntries.get(parent);
+        if (existing) existing.holder.entry = prev;
+      }
+      throw error;
+    }
+    for (const watcher of replacedWatchers) watcher.close();
+    for (const [parent, slot] of added) watcherEntries.set(parent, slot);
+    for (const [parent, slot] of watcherEntries) {
+      if (!watched.has(parent)) {
+        slot.watcher.close();
+        watcherEntries.delete(parent);
+      }
+    }
   };
-  const observe = (keys: readonly string[]) => {
+  let lastPubVector: string | undefined;
+  let lastPubTargetsJson: string | undefined;
+  let lastPubKeys: readonly string[] = [];
+  const observeSnapshot = (keys: readonly string[]): { vector: string; targetsJson: string } => {
     const before = scanLocalCredentials(keys);
     install(before.targets);
     const after = scanLocalCredentials(keys);
-    if (before.vector !== after.vector || JSON.stringify(before.targets) !== JSON.stringify(after.targets)) {
+    const beforeTargetsJson = JSON.stringify(before.targets);
+    const afterTargetsJson = JSON.stringify(after.targets);
+    if (before.vector !== after.vector || beforeTargetsJson !== afterTargetsJson) {
       throw new Error("Credential coverage changed during observer installation");
     }
     if (failed) throw new Error("Credential observation lost");
-    return after.vector;
+    return { vector: after.vector, targetsJson: afterTargetsJson };
+  };
+  const observe = (keys: readonly string[]) => observeSnapshot(keys).vector;
+  const observeForPublication = (keys: readonly string[]) => {
+    asyncQueued = false;
+    const snap = observeSnapshot(keys);
+    lastPubKeys = [...keys];
+    lastPubVector = snap.vector;
+    lastPubTargetsJson = snap.targetsJson;
+    return snap.vector;
   };
   let retries = 0;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -406,7 +448,7 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
         if (asyncFlight) await asyncFlight.catch(() => undefined);
         if (failed || !owner) return;
         try {
-          await updateCredentialObservationAsync(home, owner, observe, { fromPublication: true, isActive: () => !failed });
+          await updateCredentialObservationAsync(home, owner, observeForPublication, { fromPublication: true, isActive: () => !failed });
           retries = 0;
           if (retry) { clearTimeout(retry); retry = undefined; }
         } catch { scheduleRetry(); }
@@ -414,7 +456,19 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
       pubFlight = run;
       return run.finally(() => {
         if (pubFlight === run) pubFlight = null;
-        if (asyncQueued && !asyncFlight && !failed && owner) void reconcileAsync(false);
+        if (asyncQueued && !asyncFlight && !failed && owner) {
+          let unchanged = false;
+          if (lastPubVector !== undefined && lastPubTargetsJson !== undefined) {
+            try {
+              const current = scanLocalCredentials(lastPubKeys);
+              unchanged = current.vector === lastPubVector && JSON.stringify(current.targets) === lastPubTargetsJson;
+            } catch { /* rescan changed or failed: fall back to full reconcile */ }
+          }
+          if (unchanged) asyncQueued = false;
+          else void reconcileAsync(false);
+        }
+        lastPubVector = undefined;
+        lastPubTargetsJson = undefined;
       });
     }
     if (asyncFlight || pubFlight) { asyncQueued = true; return (asyncFlight ?? pubFlight)!; }
