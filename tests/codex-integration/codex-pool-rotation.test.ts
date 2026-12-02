@@ -1584,6 +1584,22 @@ describe("selection order across rotation strategies", () => {
       .toMatchObject({ move: "rebound", reason: "quota_refusal" });
   });
 
+  test("an explicit short Retry-After 429 preserves bystander thread affinity after cooldown expires", () => {
+    const config = makeThreeAccountConfig({ accountPoolStrategy: "quota", autoSwitchThreshold: 80, activeCodexAccountId: "a" });
+    updateAccountQuota("a", 10); updateAccountQuota("b", 20); updateAccountQuota("c", 30);
+    const start = Date.now();
+    expect(resolveCodexAccountForThreadDetailed("bystander-short-429", config, start)).toMatchObject({ accountId: "a", affinity: { move: "new_bind" } });
+    recordCodexUpstreamOutcome(config, "a", 429, { now: start, retryAfter: "5" });
+    expect(isCodexAccountInCooldown("a", start + 1_000)).toBe(true);
+    expect(resolveCodexAccountForThreadDetailed("bystander-short-429", config, start + 6_000)).toMatchObject({
+      accountId: "a", affinity: { move: "reused", reason: "healthy" },
+    });
+    recordCodexUpstreamOutcome(config, "a", 429, { now: start + 7_000 });
+    expect(resolveCodexAccountForThreadDetailed("bystander-short-429", config, start + 7_000).affinity).toMatchObject({
+      move: "rebound", reason: "quota_refusal",
+    });
+  });
+
   test("a release names the guard that fired, not a quota fallback (#4598)", () => {
     const config = makeThreeAccountConfig({
       accountPoolStrategy: "quota",

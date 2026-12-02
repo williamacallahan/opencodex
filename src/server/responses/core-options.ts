@@ -160,6 +160,8 @@ export interface HandleResponsesOptions {
     | { sessionId: null; cacheKey: null; ownedDirectSessionId?: string };
   /** Private pool identity of a translated Claude turn or a session-only caller (validated, principal-scoped when derived); completes session-id/thread-id only on Codex account-selection headers and keys the combo lane. */
   claudeBridgePoolSession?: string;
+  /** Parent session key for a forked Claude subagent sharing its parent's prompt cache; seeds Turn-1 combo target preference without merging pool transcripts. */
+  claudeBridgeParentSession?: string;
   /** Original live policy owner; separate from caller-specific routing/sidecar snapshots. */
   codexAuthPolicy?: CodexAuthPolicyConfig;
   turnAdmissionLease?: AdmissionLease;

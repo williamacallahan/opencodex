@@ -138,7 +138,13 @@ export function recallComboForLane(config: OcxConfig, lane: string | undefined, 
   const target = recordedTarget(config, pin);
   return target && !config.providers[target.provider]?.disabled ? pin.comboId : undefined;
 }
-export function recallComboOwnerForLane(config: OcxConfig, lane: string | undefined, comboId: string, responseId?: string) {
+export function recallComboOwnerForLane(
+  config: OcxConfig,
+  lane: string | undefined,
+  comboId: string,
+  responseId?: string,
+  fallbackParentLane?: string,
+) {
   if (!lane || !comboId) return;
   const laneDigest = affinityDigest("combo-lane", lane);
   const pin = livePin(pins.get(pinKey(laneDigest, comboId)));
@@ -153,7 +159,17 @@ export function recallComboOwnerForLane(config: OcxConfig, lane: string | undefi
     const target = issued.store && issued.provider && issued.model ? recordedTarget(config, { ...issued, provider: issued.provider, model: issued.model }) : undefined;
     return { target, preference: target, store: issued.store ?? undefined, proofs: hasProof, idIssuer: true };
   }
-  if (!pin) return;
+  if (!pin) {
+    if (!responseId && fallbackParentLane && fallbackParentLane !== lane) {
+      const parentPin = livePin(pins.get(pinKey(affinityDigest("combo-lane", fallbackParentLane), comboId)));
+      if (parentPin) {
+        const parentTarget = recordedTarget(config, parentPin);
+        const preference = parentTarget ?? getCombo(config, comboId)?.targets.find(member => targetKey(member) === targetKey(parentPin));
+        if (preference) return { target: undefined, preference, store: undefined, proofs: hasProof, idIssuer: false };
+      }
+    }
+    return;
+  }
   const target = recordedTarget(config, pin);
   // A name can still be a preference for a stateless turn after retargeting, never an issuer.
   const preference = target ?? getCombo(config, comboId)?.targets.find(member => targetKey(member) === targetKey(pin));

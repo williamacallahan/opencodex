@@ -824,7 +824,7 @@ async function handleClaudeMessagesWithBudget(
   const threadlessSpawn = !safeCallerSessionId(req.headers.get("thread-id")) && isThreadSpawnRequest(req.headers);
   let servedCacheGroup: ReturnType<typeof servedClaudeCacheGroup>;
   let metadataConversationId: string | undefined;
-  let claudeBridgePoolSession: string | undefined;
+  let claudeBridgePoolSession: string | undefined; let claudeBridgeParentSession: string | undefined;
   let nativeReasoningSelector = "";
   let nativeReasoningReplay: ReadonlyMap<string, string> | undefined;
   const nativeReasoningMint: { owner?: NativeReasoningOwner } = {};
@@ -876,7 +876,7 @@ async function handleClaudeMessagesWithBudget(
           kind: claudeAgentId !== undefined ? "agent" : shape.agentId === "absent" ? "absent" : "ignored",
           firstMessageDigest: shape.messagesPrefix?.[0], toolsDigest: shape.tools,
         });
-        if (shape.fork === "true") cacheAgentId = undefined;
+        if (shape.fork === "true") { cacheAgentId = undefined; if (sessionKey && sessionKey !== claudeBridgePoolSession) claudeBridgeParentSession = sessionKey; }
         servedCacheGroup = served ?? { sessionId, fork: shape.fork,
           cacheKey: claudeCacheGroupKey(cacheRoot, claudeTranscriptQualifier(explicitThread, cacheAgentId)) };
       }
@@ -1035,7 +1035,7 @@ async function handleClaudeMessagesWithBudget(
       nativeReasoningReplay: directPlan.conversation.nativeReasoningReplay,
     };
     try {
-      translation ??= messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId);
+      translation ??= messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
     } catch (err) {
       // A native Messages route can discard an undecodable proxy envelope. Keep the
       // original error for any route that ultimately translates to Responses.
@@ -1043,7 +1043,7 @@ async function handleClaudeMessagesWithBudget(
         || !isRec(anthropicBody)) throw err;
       const projected = nativeAnthropicProjection(anthropicBody, translatorBudget);
       if (projected === anthropicBody) throw err;
-      translation = messagesToResponsesTranslation(projected, cc, translatorBudget, cacheAgentId);
+      translation = messagesToResponsesTranslation(projected, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
       nativeProjectionOnlyError = err;
     }
     internalBody = translation.body;
@@ -1123,7 +1123,7 @@ async function handleClaudeMessagesWithBudget(
     translatorBudget.releaseRetained(directSettingsBodyBytes, { kind: "request_copies" });
     directSettingsBodyBytes = 0;
     try {
-      const translation = messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId);
+      const translation = messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
       internalBody = translation.body;
       if (fastRow) internalBody.service_tier = "priority";
       if (internalBody.stream !== true) internalBody.stream = true;
@@ -1572,7 +1572,7 @@ async function handleClaudeMessagesWithBudget(
     claudeCodexWire: alias === null ? { sessionId: null, cacheKey: null, ownedDirectSessionId: threadlessSpawn ? undefined : admittedDirectSessionId }
       : threadlessSpawn ? { sessionId: null, cacheKey: servedCacheGroup?.cacheKey }
       : servedCacheGroup && { ...servedCacheGroup, ownedDirectSessionId: callerOwnsMain ? admittedDirectSessionId : undefined },
-    claudeBridgePoolSession,
+    claudeBridgePoolSession, ...(claudeBridgeParentSession ? { claudeBridgeParentSession } : {}),
     stripClaudeMainAuthForNoncanonicalForward: true,
     ...(trustedClaudeMainAuth ? { trustedClaudeMainAuth } : {}),
     // Claude's internal stored-main enrichment is not an original caller credential.

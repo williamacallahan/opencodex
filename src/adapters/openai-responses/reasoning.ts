@@ -78,6 +78,8 @@ export function sanitizeReasoningInputContent(
      * store this destination cannot read; see `OcxParsedRequest._dropForeignReasoningItemIds`.
      */
     dropForeignItemId?: boolean;
+    /** Encrypted reasoning blobs HMAC-verified for the currently bound route owner; retained on A->B->A return. */
+    ownedEncryptedBlobs?: ReadonlySet<string>;
     /**
      * The destination documents a strict plaintext-replay contract (DeepSeek's Responses
      * thinking mode): every reasoning input item must carry `reasoning_text` content.
@@ -109,12 +111,16 @@ export function sanitizeReasoningInputContent(
     const hasOutputStatus = Object.prototype.hasOwnProperty.call(rec, "status");
     const hasEncryptedContent = Object.prototype.hasOwnProperty.call(rec, "encrypted_content");
     const missingSummary = !Object.prototype.hasOwnProperty.call(rec, "summary");
+    const isOwnedBlob = !hasOcxEnvelope
+      && typeof rec.encrypted_content === "string"
+      && opts?.ownedEncryptedBlobs?.has(rec.encrypted_content) === true;
     const stripEncryptedContent = hasOcxEnvelope
-      || (opts?.stripEncryptedContent === true && hasEncryptedContent);
+      || (opts?.stripEncryptedContent === true && hasEncryptedContent && !isOwnedBlob);
     // An id-only item is as foreign as one with a blob: a stateful destination still resolves it
     // against its own store.
     const dropItemId = opts?.dropForeignItemId === true
-      && Object.prototype.hasOwnProperty.call(rec, "id");
+      && Object.prototype.hasOwnProperty.call(rec, "id")
+      && !isOwnedBlob;
     // Codex serializes an absent reasoning content channel as `"content": null`. The field is
     // optional and null carries nothing, but a strict gateway rejects the item on its declared type
     // — xAI answers `Could not decode the compaction blob`, naming the sibling `encrypted_content`

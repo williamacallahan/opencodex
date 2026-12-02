@@ -709,7 +709,7 @@ export async function executeComboResponses(
     return refusal;
   };
   const recorded = options.compactionRoutingOverride || options.mainHardLockFallbackOverride ? undefined
-    : recallComboOwnerForLane(config, comboLane, comboId, !handleOwner && unresolvedPrevious ? requestedPreviousId : undefined);
+    : recallComboOwnerForLane(config, comboLane, comboId, !handleOwner && unresolvedPrevious ? requestedPreviousId : undefined, options.claudeBridgeParentSession);
   const recalledPick = conversationPinnedPick({ config, comboId, previous: recorded?.preference, body,
     toolLoopOnly: combo.strategy === "jev", eligible: pinEligible, now: initialNow });
   const native = nativeLunaTarget(combo, scopedRoute);

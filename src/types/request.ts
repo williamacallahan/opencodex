@@ -72,6 +72,8 @@ export interface OcxParsedRequest {
   _chatCompletionsInput?: boolean;
   /** Claude replay tags, retained only until each route binding verifies them. */
   _nativeReasoningReplay?: ReadonlyMap<string, string>;
+  /** Native reasoning blobs HMAC-verified for the currently bound route owner; retained across A->B->A detours. */
+  _ownedNativeReasoningBlobs?: ReadonlySet<string>;
   _nativeReasoningBoundOwner?: NativeReasoningOwner;
   _nativeReasoningMint?: { owner?: NativeReasoningOwner };
   /**
