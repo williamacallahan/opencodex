@@ -612,6 +612,8 @@ export async function atomicWriteFileAsync(
     ownershipRoot?: string;
     /** Replace the final directory entry without following a symlink at `path`, matching `atomicWriteFileNoFollow`. */
     noFollowTarget?: boolean;
+    /** Synchronous pre-rename gate; returning false discards the temp file instead of clobbering a newer write. */
+    shouldCommit?: () => boolean;
   } = {},
 ): Promise<void> {
   const ownershipRoot = (options.recordOwnership ?? true) ? (options.ownershipRoot ?? (options.durable ? getConfigDir() : undefined)) : undefined;
@@ -656,6 +658,11 @@ export async function atomicWriteFileAsync(
     hardened = true;
     // An uninstall can tombstone the manifest while the temp is being written; refuse then, not after publishing.
     if (ownershipRoot !== undefined) recordOwnedConfigPath(ownershipRoot, path);
+    if (options.shouldCommit && !options.shouldCommit()) {
+      try { await effective.unlink(tmp); } catch { /* best effort */ }
+      forgetEphemeralSecretPath(tmp);
+      return;
+    }
     await effective.rename(tmp, target);
     if (options.durable) {
       await syncParentDirectoryAsync(target);

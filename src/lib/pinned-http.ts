@@ -8,6 +8,11 @@ function destroyPinnedIdleSocket(this: Socket): void {
   this.destroy();
 }
 function createPinnedAgent<T extends http.Agent | https.Agent>(agent: T): T {
+  const baseGetName = agent.getName.bind(agent);
+  agent.getName = (options?: Parameters<typeof baseGetName>[0]): string => {
+    const pinnedPoolKey = (options as { _pinnedPoolKey?: string } | undefined)?._pinnedPoolKey ?? "";
+    return `${baseGetName(options)}:${pinnedPoolKey}`;
+  };
   agent.on("free", (socket: Socket) => {
     socket.removeListener("timeout", destroyPinnedIdleSocket);
     if (socket.destroyed) return;
@@ -229,13 +234,15 @@ function pinnedHttpRequest(
         firstByteTimeoutMs,
       );
     };
-    const requestOptions: RequestOptions & { servername?: string } = {
+    const requestOptions: RequestOptions & { servername?: string; _pinnedPoolKey?: string } = {
       protocol: parsed.protocol,
       hostname: parsed.hostname,
       port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
       path: `${parsed.pathname}${parsed.search}`,
       method,
       headers: requestHeaders,
+      family: pinned.family,
+      _pinnedPoolKey: `${pinned.address}:${pinned.family}`,
       agent: parsed.protocol === "https:"
         ? (options?.rejectUnauthorized === false ? false : pinnedHttpsAgent)
         : pinnedHttpAgent,

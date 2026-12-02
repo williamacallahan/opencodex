@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { bridgeToResponsesSSE } from "../../src/bridge/sse";
+import { responsesSseToAnthropicSse } from "../../src/claude/outbound";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import {
   claimComboTargetProbeIfExpired,
@@ -14,9 +16,11 @@ import {
   hasActiveComboQuotaCooldown,
   isComboTargetInCooldown,
 } from "../../src/combos/failover";
+import { atomicWriteFileAsync } from "../../src/config/atomic-write";
 import { getDefaultConfig } from "../../src/config/proxy-env";
 import { boundedModelIdentity } from "../../src/lib/model-identity";
 import { bindNativeHarnessConfig } from "../../src/lib/native-harness";
+import { pinnedHttpGet } from "../../src/lib/pinned-http";
 import {
   POOL_ACCOUNT_STATES,
   POOL_METRIC_NAMES,
@@ -26,7 +30,18 @@ import {
   resetRuntimeTelemetryForTests,
 } from "../../src/lib/runtime-telemetry-store";
 import { reconcileStateGeneration, resetStateStoreSweeperForTests } from "../../src/lib/state-store-sweeper";
-import { saveCredential } from "../../src/oauth/store";
+import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { anthropicAffinityDigest, AnthropicSessionAffinityStore } from "../../src/oauth/anthropic-session-affinity-store";
+import { getAccountSet, saveCredential } from "../../src/oauth/store";
+import {
+  claimApiKeyProbeIfExpired,
+  clearApiKeyProbeLease,
+  getKeyCooldownUntil,
+  isKeyInCooldown,
+  resetKeyCooldownsForTests,
+  setKeyCooldown,
+  sweepExpiredApiKeyCooldowns,
+} from "../../src/providers/api-key-cooldowns";
 import { handleAgyPassthrough } from "../../src/server/agy-passthrough";
 import { resetAgyAccountState } from "../../src/server/agy-passthrough-accounts";
 import { getWarmModelsPayloadBytes, setWarmModelsPayloadBytes } from "../../src/server/management/shared";
@@ -69,6 +84,7 @@ afterEach(() => {
   resetCodexModelEntitlementCacheForTests();
   resetStateStoreSweeperForTests();
   resetAgyAccountState();
+  resetKeyCooldownsForTests();
   bindNativeHarnessConfig(null);
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
@@ -281,5 +297,144 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     expect(getWarmModelsPayloadBytes(config, "v1-models", 12_500)).toEqual(bytes);
     resetCodexModelEntitlementCacheForTests();
     expect(getWarmModelsPayloadBytes(config, "v1-models", 12_600)).toBeNull();
+  });
+
+  test("responsesSseToAnthropicSse drains >20 burst frames without deadlocking or leaking translatorBudget", async () => {
+    const encoder = new TextEncoder();
+    const burst = Array.from({ length: 24 }, (_, idx) =>
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: `tok-${idx} ` })}\n\n`,
+    ).join("");
+    const tail = `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 24 } } })}\n\n`;
+    const upstream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(burst));
+        controller.enqueue(encoder.encode(tail));
+        controller.close();
+      },
+    });
+    const budget = createTranslatorBudget();
+    const out = responsesSseToAnthropicSse(upstream, "claude-opus-4-6", { translatorBudget: budget, pingIntervalMs: 0 });
+    const text = await Promise.race([
+      new Response(out).text(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("SSE stream deadlocked")), 2_000)),
+    ]);
+    expect(text).toContain("tok-23 ");
+    expect(text).toContain("event: message_stop");
+    expect(budget.currentBytes).toBe(0);
+  });
+
+  test("pinnedHttpGet scopes keep-alive sockets by pinned IP so same host never reuses another IP", async () => {
+    const serverA = http.createServer((_req, res) => { res.end("server-A"); });
+    const serverB = http.createServer((_req, res) => { res.end("server-B"); });
+    await new Promise<void>(resolve => serverA.listen(0, "127.0.0.1", resolve));
+    const port = (serverA.address() as { port: number }).port;
+    let boundB = false;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        serverB.once("error", reject);
+        serverB.listen(port, "127.0.0.2", () => { boundB = true; resolve(); });
+      });
+    } catch {
+      boundB = false;
+    }
+    try {
+      const a1 = await pinnedHttpGet(`http://pinned-boundary.example:${port}/a`, { address: "127.0.0.1", family: 4 });
+      expect(await a1.text()).toBe("server-A");
+      if (boundB) {
+        const b1 = await pinnedHttpGet(`http://pinned-boundary.example:${port}/b`, { address: "127.0.0.2", family: 4 });
+        expect(await b1.text()).toBe("server-B");
+      }
+    } finally {
+      serverA.close();
+      if (boundB) serverB.close();
+    }
+  });
+
+  test("AnthropicSessionAffinityStore preserves concurrent mutations during async flushWrite", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ocx-anth-affinity-race-"));
+    tempDirs.push(home);
+    process.env.OPENCODEX_HOME = home;
+
+    await saveCredential("anthropic", {
+      access: "tok-a", refresh: "ref-a", expires: Date.now() + 3_600_000, accountId: "acct-a",
+    });
+    await saveCredential("anthropic", {
+      access: "tok-b", refresh: "ref-b", expires: Date.now() + 3_600_000, accountId: "acct-b",
+    });
+    const [acctA, acctB] = getAccountSet("anthropic")!.accounts;
+    expect(acctA && acctB).toBeTruthy();
+
+    const writes: string[] = [];
+    let releaseFirstWrite: (() => void) | undefined;
+    const firstWriteStarted = new Promise<void>(resolve => {
+      releaseFirstWrite = resolve;
+    });
+    let allowFirstWriteFinish!: () => void;
+    const gateFirstWrite = new Promise<void>(resolve => { allowFirstWriteFinish = resolve; });
+
+    const store = new AnthropicSessionAffinityStore("anthropic", async (_path, content) => {
+      writes.push(content);
+      if (writes.length === 1) {
+        releaseFirstWrite?.();
+        await gateFirstWrite;
+      }
+    });
+
+    const digest = anthropicAffinityDigest("anthropic", "sess-race-1");
+    store.set(digest, { accountId: acctA!.id, lastUsedAt: Date.now() });
+    const firstFlush = store.flush();
+    await firstWriteStarted;
+
+    // Concurrent mutation while revision 1 write is still in flight.
+    store.set(digest, { accountId: acctB!.id, lastUsedAt: Date.now() + 1 });
+    allowFirstWriteFinish();
+    await firstFlush;
+    expect(await store.flushConfirmed()).toBe(true);
+    expect(writes.length).toBeGreaterThanOrEqual(2);
+    expect(writes[writes.length - 1]).toContain(acctB!.id);
+    store.resetMemory();
+  });
+
+  test("atomicWriteFileAsync shouldCommit gate prevents stale async write from clobbering newer sync write", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ocx-atomic-should-commit-"));
+    tempDirs.push(dir);
+    const target = join(dir, "state.json");
+    let generation = 1;
+    const captured = generation;
+
+    await atomicWriteFileAsync(
+      target,
+      '{"version":"stale"}\n',
+      undefined,
+      {
+        afterTempWrite: () => {
+          generation += 1;
+          writeFileSync(target, '{"version":"fresh"}\n', "utf8");
+        },
+      },
+      { atomicSyncRename: true, recordOwnership: false, shouldCommit: () => captured === generation },
+    );
+
+    expect(readFileSync(target, "utf8")).toBe('{"version":"fresh"}\n');
+  });
+
+  test("API key single-flight probe lease is preserved by sweep/getKeyCooldownUntil and cleared by clearApiKeyProbeLease", () => {
+    const provider = "probe-lease-provider";
+    const keyId = "key-1";
+    const t0 = 5_000_000;
+
+    setKeyCooldown(provider, keyId, t0 + 5_000);
+    expect(claimApiKeyProbeIfExpired(provider, keyId, t0 + 1_000)).toBe(false);
+
+    expect(claimApiKeyProbeIfExpired(provider, keyId, t0 + 6_000)).toBe(true);
+    expect(claimApiKeyProbeIfExpired(provider, keyId, t0 + 6_001)).toBe(false);
+    expect(isKeyInCooldown(provider, keyId, t0 + 6_001)).toBe(true);
+    expect(getKeyCooldownUntil(provider, keyId, t0 + 6_001)).toBe(t0 + 16_000);
+    expect(sweepExpiredApiKeyCooldowns(t0 + 6_001)).toBe(0);
+    expect(isKeyInCooldown(provider, keyId, t0 + 6_002)).toBe(true);
+
+    clearApiKeyProbeLease(provider, keyId, t0 + 6_002);
+    expect(isKeyInCooldown(provider, keyId, t0 + 6_002)).toBe(false);
+    expect(getKeyCooldownUntil(provider, keyId, t0 + 6_002)).toBeNull();
   });
 });

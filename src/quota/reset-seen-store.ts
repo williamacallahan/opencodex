@@ -184,6 +184,7 @@ function enqueueAsyncPersist(): void {
       await atomicWriteFileAsync(path, content, undefined, undefined, {
         atomicSyncRename: true,
         ownershipRoot: dir,
+        shouldCommit: () => generation === persistGeneration,
       });
     })
     .catch(() => {

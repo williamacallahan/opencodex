@@ -129,12 +129,13 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   private async flushWrite(scope: Scope): Promise<void> {
     if (!scope.active || !scope.dirty || this.scope !== scope) return;
     if (getConfigDir() !== scope.home) { this.resetMemory(); return; }
+    const snapshotRevision = scope.revision;
     try {
       const entries = [...scope.rows].filter(([, row]) => row.loginFence).map(([sessionDigest, row]) => ({ sessionDigest, ...row }));
       const path = anthropicAffinityPath(scope.home, this.instance);
       const payload = JSON.stringify({ version: 1, entries });
       await (this.write ? this.write(path, payload) : atomicWriteFileNoFollowAsync(path, payload, scope.home));
-      scope.dirty = false;
+      if (scope.revision === snapshotRevision) scope.dirty = false;
     } catch { warn(); }
   }
   async flush(): Promise<void> {

@@ -103,6 +103,7 @@ import { requestPacingOverloadResponse } from "./pacing-overload";
 import { assignNativeLogConversationId, sessionIdHeaderFromRequest, normalizeLogConversationId } from "../request-log-conversation";
 import { redactSecretString } from "../../lib/redact";
 import { captureAccountAutoPauseAttempt } from "../../oauth/account-auto-pause";
+import { clearApiKeyProbeLease } from "../../providers/api-key-cooldowns";
 import { BoundApiKeyUnavailableError, selectProactiveApiKeyTransport } from "../../providers/key-failover";
 import { distributedKeyPhysicalFetch } from "../../providers/api-key-response-ownership";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
@@ -1063,6 +1064,8 @@ export async function prepareResponsesTransport(
               }
             } catch { /* best-effort observation cannot fail the response */ }
           }
+          const keyAttemptId = (binding?.kind === "api-key" ? binding.provider : route.provider)._apiKeyAttempt?.entryId;
+          if (response.ok && keyAttemptId) clearApiKeyProbeLease(route.providerName, keyAttemptId);
           if (!response.ok) await recordKeyAttemptFailure(logCtx, response, dispatchInit.signal ?? options.abortSignal);
           if (observeAutoPause) response = await observeAutoPause(response);
           return response;

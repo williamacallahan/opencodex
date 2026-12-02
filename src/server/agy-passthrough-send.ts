@@ -80,6 +80,11 @@ function destroyIdleSocket(this: Socket): void {
 }
 
 function attachIdleSocketEviction(agent: HttpAgent | HttpsAgent): void {
+  const baseGetName = agent.getName.bind(agent);
+  agent.getName = (options?: Parameters<typeof baseGetName>[0]): string => {
+    const pinnedPoolKey = (options as { _pinnedPoolKey?: string } | undefined)?._pinnedPoolKey ?? "";
+    return `${baseGetName(options)}:${pinnedPoolKey}`;
+  };
   agent.on("free", (socket: Socket) => {
     socket.removeListener("timeout", destroyIdleSocket);
     if (socket.destroyed) return;
@@ -420,8 +425,14 @@ function sendExactlyOnce(
       headers: outgoing,
       agent: forceFreshSocket ? false : (secure ? httpsAgent : httpAgent),
       signal,
-      ...(pinnedLookup ? { lookup: pinnedLookup as never } : {}),
-    }, message => {
+      ...(pinnedAddress && pinnedLookup
+        ? {
+          family: pinnedAddress.family,
+          _pinnedPoolKey: `${pinnedAddress.address}:${pinnedAddress.family}`,
+          lookup: pinnedLookup as never,
+        }
+        : {}),
+    } as Parameters<typeof send>[1], message => {
       if (settled) {
         message.destroy();
         return;

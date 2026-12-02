@@ -55,13 +55,15 @@ export function clearApiKeyProbeLease(providerName: string, keyId: string, now =
 export function getKeyCooldownUntil(providerName: string, keyId: string, now = Date.now()): number | null {
   const entry = keyCooldowns.get(cooldownKey(providerName, keyId));
   if (!entry) return null;
-  return entry.cooldownUntil > now ? entry.cooldownUntil : null;
+  if (entry.cooldownUntil > now) return entry.cooldownUntil;
+  if (entry.probeInFlightUntil !== undefined && entry.probeInFlightUntil > now) return entry.probeInFlightUntil;
+  return null;
 }
 
 export function sweepExpiredApiKeyCooldowns(now = Date.now()): number {
   let removed = 0;
   for (const [key, cooldown] of keyCooldowns) {
-    if (cooldown.cooldownUntil > now) continue;
+    if (cooldown.cooldownUntil > now || (cooldown.probeInFlightUntil ?? 0) > now) continue;
     keyCooldowns.delete(key);
     removed += 1;
   }

@@ -36,7 +36,7 @@ import type { OcxConfig } from "../types";
 import { resolveFirstUsableOpenAiSidecar, selectImagesProvider } from "../providers/openai-sidecar";
 import { isProviderApiKeyPaused, ProviderApiKeyPausedError } from "../providers/api-key-pause";
 import { resolveCurrentProviderApiKeyTransport } from "../providers/api-key-selection";
-import { recordDistributedKeyFailure, selectProactiveApiKeyTransport } from "../providers/key-failover";
+import { clearApiKeyProbeLease, recordDistributedKeyFailure, selectProactiveApiKeyTransport } from "../providers/key-failover";
 import { requestPacingOverloadResponse } from "./responses/pacing-overload";
 import { getProviderRegistryEntry } from "../providers/registry";
 import { readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
@@ -772,6 +772,7 @@ export async function handleImages(
   let url: string;
   let egressBinding: ProviderEgressBinding;
   let recordKeyFailure = (_status: 401 | 429, _retryAfter: string | null) => {};
+  let recordKeySuccess = () => {};
   // Each branch is re-checked as it is entered: the forward check is defence in
   // depth for the pre-filter above, and the keyed check runs before a key
   // rotation is committed.
@@ -858,6 +859,7 @@ export async function handleImages(
     }
     egressBinding = { providerName, provider };
     recordKeyFailure = (status, retryAfter) => { recordDistributedKeyFailure(config, providerName, provider._apiKeyAttempt, status, Date.now(), retryAfter); };
+    recordKeySuccess = () => { if (provider._apiKeyAttempt?.entryId) clearApiKeyProbeLease(providerName, provider._apiKeyAttempt.entryId); };
     // No fall back to the earlier snapshot once a pick has happened. The picker COMMITS its
     // choice before returning, so if the chosen reference will not resolve -- revoked keychain
     // entry, unset env var -- sending the previous key would authenticate a non-idempotent
@@ -917,7 +919,8 @@ export async function handleImages(
       // compact already set this; the credential-bearing sidecars did not.
       redirect: "manual",
     });
-    if ((upstreamResponse.status === 401 || upstreamResponse.status === 429) && !isNonReplayableResponse(upstreamResponse)) {
+    if (upstreamResponse.ok) recordKeySuccess();
+    else if ((upstreamResponse.status === 401 || upstreamResponse.status === 429) && !isNonReplayableResponse(upstreamResponse)) {
       recordKeyFailure(upstreamResponse.status, upstreamResponse.headers.get("retry-after"));
     }
     const observed = await readImageResponseBytes(upstreamResponse, {

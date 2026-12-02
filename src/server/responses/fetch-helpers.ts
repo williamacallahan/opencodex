@@ -32,6 +32,7 @@ import {
   type ProviderEgressBinding,
 } from "../../lib/provider-egress";
 import { redactSecretString } from "../../lib/redact";
+import { clearApiKeyProbeLease } from "../../providers/api-key-cooldowns";
 import { attachCredentialMask, outboundCredentials, physicalCredentialMasks } from "../../lib/outbound-credential-registry";
 import { compressUpstreamRequestBody, isCanonicalCodexResponsesUrl } from "./request-compression";
 import {
@@ -285,7 +286,13 @@ export function sendWithConnectionPolicy(
   (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_OBSERVER]?.(target, headers);
   // Remember only credentials that passed the final dispatch invariant.
   const mask = outboundCredentials().remember(headers, egress?.provider.headers);
-  return physicalFetch(input, physicalInit).then(response => attachCredentialMask(response, mask));
+  const apiKeyEntryId = (egress?.provider as Pick<OcxProviderConfig, "_apiKeyAttempt"> | undefined)?._apiKeyAttempt?.entryId;
+  return physicalFetch(input, physicalInit).then(response => {
+    if (response.ok && egress && apiKeyEntryId) {
+      clearApiKeyProbeLease(egress.providerName, apiKeyEntryId);
+    }
+    return attachCredentialMask(response, mask);
+  });
 }
 
 interface CodexWsExecutor { provider: OcxProviderConfig; http: typeof globalThis.fetch; onSent?: () => void }

@@ -1066,6 +1066,7 @@ export function responsesSseToAnthropicSse(
             fail(413, "upstream translation buffer exceeded the safe limit", false, "translation_buffer_limit", true);
           } else fail(500, err instanceof Error ? err.message : String(err), false, undefined, false, readingUpstream ? "transport_failed" : undefined);
         } finally {
+          while (queuedLiveFrameBytes.length > 0) releaseDeliveredFrame();
           releaseThinkingBuffer(open);
           frames?.clear();
           try { reader.releaseLock(); } catch { /* ignore */ }
@@ -1080,8 +1081,9 @@ export function responsesSseToAnthropicSse(
         }
       })();
     },
-    pull() {
-      releaseDeliveredFrame();
+    pull(controller) {
+      const inQueue = Math.max(0, 1 - (controller.desiredSize ?? 1));
+      while (queuedLiveFrameBytes.length > inQueue) releaseDeliveredFrame();
     },
     cancel(reason) {
       cancelled = true;
