@@ -182,8 +182,9 @@ export async function resolveNativeOAuthBindingForInstance(
     const retriesSameAccount = recoveryAccountId !== undefined && recoveryAccountId === options.previousAccountId;
     // A recovery candidate other than the resolver's pick, or a pick that detours around a live binding,
     // is served without moving the session off its binding or fsyncing auth.json.
-    const detours = proposed.detour === true || (recoveryAccountId !== undefined && accountId !== proposed.accountId)
-      || (proposed.reason === "affinity" && proposed.accountId !== accountId);
+    const detours = routing.isAnthropicAccountPoolEnabled(config)
+      && (proposed.detour === true || (recoveryAccountId !== undefined && accountId !== proposed.accountId)
+        || (proposed.reason === "affinity" && proposed.accountId !== accountId));
     const skipStoreCommit = options.readOnlyAffinity === true || retainsAffinity || retriesSameAccount
       || (detours && proposed.reason !== "round-robin" && proposed.reason !== "manual");
     const committed = skipStoreCommit ? selection : await commitOAuthAccountSelection(instance, candidate.accountId, {

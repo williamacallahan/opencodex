@@ -21,8 +21,6 @@ import {
   NATIVE_GPT6_ASTRA_MODEL,
   NATIVE_GPT6_LUNA_MODEL,
   NATIVE_GPT6_SOL_MODEL,
-  NATIVE_GPT61_SOL_MODEL,
-  NATIVE_GPT61_TERRA_MODEL,
 } from "./catalog/native-models";
 import { loadPersistedCodexRuntime } from "./runtime";
 import { codexRuntimeStateEpoch } from "./runtime";
@@ -1500,8 +1498,6 @@ export const ENTITLEMENT_PREFERRED_NATIVE_OPENAI_MODELS: ReadonlySet<string> = n
   NATIVE_GPT6_ASTRA_MINOR_MODEL,
   NATIVE_GPT6_SOL_MODEL,
   NATIVE_GPT6_LUNA_MODEL,
-  NATIVE_GPT61_SOL_MODEL,
-  NATIVE_GPT61_TERRA_MODEL,
 ]);
 
 /**

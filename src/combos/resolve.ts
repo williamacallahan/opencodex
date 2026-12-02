@@ -4,13 +4,10 @@ import { getCachedProviderRoutingQuota } from "../providers/quota-routing-cache"
 import type { ProviderQuota, ProviderQuotaWindow } from "../providers/quota-types";
 import { sleepWithAbort } from "../lib/upstream-retry";
 import {
-  claimComboTargetProbeIfExpired,
   clearComboTargetCooldownIfUnchanged,
-  clearComboTargetProbeLease,
   comboTargetCooldownRevision,
   coolComboTarget,
   earliestComboCooldown,
-  hasActiveComboQuotaCooldown,
   isComboTargetInCooldown,
   snapshotComboQuotaCooldowns as snapshotTargetQuotaCooldowns,
   type ComboFailureCooldownScope,
@@ -157,34 +154,6 @@ export function comboExclusionReasons(
     return reason ? [`target ${index + 1} (${errorDestinationText(providerErrorDestinationLabel(target.provider))}): ${reason}`] : [];
   }).join("; ");
   return `${targets.length} target${targets.length === 1 ? "" : "s"}${reasons ? `; ${reasons}` : ""}` as ComboExclusionReasons;
-}
-
-/** True when every usable target in a combo is blocked and at least one is quota-cooled or quota-exhausted. */
-export function comboExhaustedByQuota(
-  config: OcxConfig,
-  comboId: string,
-  eligible?: (target: NormalizedComboTarget) => boolean,
-  now = Date.now(),
-): boolean {
-  const targets = getCombo(config, comboId)?.targets ?? [];
-  const configured = targets.filter(target => {
-    const reason = providerExclusionReason(config, target, now);
-    if (reason === "provider missing" || reason === "provider disabled") return false;
-    if (!eligible) return true;
-    try { return eligible(target); } catch { return false; }
-  });
-  if (configured.length === 0) return false;
-  let sawQuota = false;
-  for (const target of configured) {
-    const reason = providerExclusionReason(config, target, now);
-    if (reason === "quota exhausted") {
-      sawQuota = true;
-      continue;
-    }
-    if (!isComboTargetInCooldown(comboId, target, now)) return false;
-    if (hasActiveComboQuotaCooldown(comboId, [target], now)) sawQuota = true;
-  }
-  return sawQuota;
 }
 
 /** Capture usable providers' quota cooldowns; request eligibility is deferred to exhaustion. */
@@ -512,7 +481,6 @@ export function pickComboTarget(
 
   if (targetIndex < 0) return null;
   const target = combo.targets[targetIndex]!;
-  if (!options.preview) claimComboTargetProbeIfExpired(comboId, target, now);
   const poolCooldownRevision = poolCooldowns.get(targetKey(target));
   return {
     comboId,
@@ -531,7 +499,6 @@ export function noteComboSuccess(
   target: NormalizedComboTarget,
   writerGeneration = captureConfigGeneration(),
 ): void {
-  clearComboTargetProbeLease(comboId, target);
   const key = targetKey(target);
   if (!mayCommitComboState(comboId, key, writerGeneration)) return;
   if (combo.strategy === "least-used") {

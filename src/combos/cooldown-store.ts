@@ -37,10 +37,8 @@ export interface PersistableCooldown {
   status?: number;
   scope?: "target" | "provider";
   kind?: "quota" | "transient";
-  /** Process-local single-flight probe lease after cooldownUntil elapses; never persisted. */
-  probeInFlightUntil?: number;
 }
-type StoredRow = Omit<PersistableCooldown, "revision" | "probeInFlightUntil">;
+type StoredRow = Omit<PersistableCooldown, "revision">;
 
 export const MAX_RELAY_COOLDOWN_MS = 5 * 60_000;
 const FILE = "combo-cooldowns.json";
@@ -177,7 +175,7 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
           const own = super.get(key);
           if (!own || own.cooldownUntil <= now) continue;
           const other = out[key];
-          const { revision: _revision, probeInFlightUntil: _probe, ...row } = own;
+          const { revision: _revision, ...row } = own;
           out[key] = other && other.cooldownUntil > row.cooldownUntil ? other : row;
         }
         mkdirSync(dir, { recursive: true });

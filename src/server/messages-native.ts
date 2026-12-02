@@ -256,12 +256,9 @@ export async function handleStrictNativeMessages(
     const rawSessionId = req.headers.get("session_id")?.trim()
       || req.headers.get("x-claude-code-session-id")?.trim()
       || conversationIdFromClaudeMetadata(isRec(body.metadata) ? body.metadata : undefined)
+      || req.headers.get("thread-id")?.trim()
       || null;
-    const sessionKey = oauthSessionKeyFromParts({
-      sessionIdHeader: req.headers.get("session_id")?.trim() || req.headers.get("x-claude-code-session-id"),
-      threadIdHeader: req.headers.get("thread-id"),
-      clientThreadId: conversationIdFromClaudeMetadata(isRec(body.metadata) ? body.metadata : undefined),
-    });
+    const sessionKey = oauthSessionKeyFromParts({ sessionIdHeader: rawSessionId });
     options.logCtx.conversationId ??= normalizeLogConversationId(rawSessionId);
     return await handleNativeMessages({ ...options, route, body, requestedModel: body.model, selector, integrity, sessionKey, strictWireBytes: wire.byteLength });
   } catch (error) {
@@ -915,7 +912,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   let response: Response;
   try {
     response = await send();
-    if (options.integrity && !isCountTokens && oauthBinding) {
+    if (options.integrity && oauthBinding) {
       // Settle the actual send for future turns only: no refresh, selection or resend.
       try {
         const binding = oauthBinding;

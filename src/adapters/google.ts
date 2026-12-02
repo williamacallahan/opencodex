@@ -682,8 +682,7 @@ export function usageFromGemini(usage: Record<string, number> | undefined): OcxU
   return {
     inputTokens: usage.promptTokenCount ?? 0,
     outputTokens: usage.candidatesTokenCount ?? 0,
-    ...(usage.cachedContentTokenCount !== undefined || usage.promptTokenCount !== undefined
-      ? { cachedInputTokens: usage.cachedContentTokenCount ?? 0 } : {}),
+    ...(usage.cachedContentTokenCount !== undefined ? { cachedInputTokens: usage.cachedContentTokenCount } : {}),
     ...(usage.thoughtsTokenCount !== undefined ? { reasoningOutputTokens: usage.thoughtsTokenCount } : {}),
   };
 }
