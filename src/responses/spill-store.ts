@@ -19,8 +19,11 @@ import {
   chmod as chmodPromise,
   copyFile as copyFilePromise,
   link as linkPromise,
+  lstat as lstatPromise,
   mkdir as mkdirPromise,
   open as openPromise,
+  opendir as opendirPromise,
+  readFile as readFilePromise,
   unlink as unlinkPromise,
   type FileHandle,
 } from "node:fs/promises";
@@ -36,6 +39,7 @@ import {
   hardenSecretPathAsync,
   windowsSecretAclApplies,
 } from "../lib/windows-secret-acl";
+import { recordStorageWrite } from "../lib/runtime-telemetry-store";
 import { isValidProviderContinuationOwner } from "./provider-continuation";
 import type { OcxProviderContinuationState } from "../types";
 
@@ -148,11 +152,20 @@ let spillIoForTest: ResponseSpillIoForTest | null = null;
 let spillGeneration = 0;
 let spillNowOverride: (() => number) | null = null;
 
+export interface SerializedResponseSpill {
+  bytes: Buffer;
+  digest: string;
+  idDigest: string;
+  contentDigest: string;
+}
+
 interface ResponseSpillWriteOptions {
   retryTimedOutOnce?: boolean;
   /** Total caller-owned ACL budget shared by every harden in this publication. */
   aclBudgetMs?: number;
   publicationControl?: ResponseSpillPublicationControl;
+  /** Reuse a pre-serialized envelope from admission sizing to avoid double JSON.stringify + SHA-256. */
+  preSerialized?: SerializedResponseSpill;
 }
 
 export interface ResponseSpillPublicationControl {
@@ -582,12 +595,7 @@ async function publishNoReplaceAsync(
 function serializedSpill(
   responseId: string,
   state: Omit<ResponseSpillPayload, "version" | "responseId">,
-): {
-  bytes: Buffer;
-  digest: string;
-  idDigest: string;
-  contentDigest: string;
-} {
+): SerializedResponseSpill {
   const payload: ResponseSpillPayload = {
     version: 1,
     responseId,
@@ -611,6 +619,18 @@ function serializedSpill(
   };
 }
 
+/** Serialize and digest once so admission sizing and durable publication share the exact bytes. */
+export function prepareSerializedResponseSpill(
+  responseId: string,
+  state: Omit<ResponseSpillPayload, "version" | "responseId">,
+): SerializedResponseSpill | null {
+  try {
+    return serializedSpill(responseId, state);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Exact on-disk payload size this spill WOULD occupy, measured before publication.
  *
@@ -624,11 +644,7 @@ export function prospectiveResponseSpillBytes(
   responseId: string,
   state: Omit<ResponseSpillPayload, "version" | "responseId">,
 ): number | null {
-  try {
-    return serializedSpill(responseId, state).bytes.byteLength;
-  } catch {
-    return null;
-  }
+  return prepareSerializedResponseSpill(responseId, state)?.bytes.byteLength ?? null;
 }
 
 function responseSpillWriteError(cause: unknown): NodeJS.ErrnoException {
@@ -686,11 +702,12 @@ export function writeResponseSpillDurably(
   state: Omit<ResponseSpillPayload, "version" | "responseId">,
   options: ResponseSpillWriteOptions = {},
 ): ResponseSpillRef {
+  const startedAt = performance.now();
   let tempPath: string | null = null;
   let fd: number | null = null;
   try {
     const aclBudget = spillAclBudget(options.aclBudgetMs);
-    const { bytes, digest, idDigest, contentDigest } = serializedSpill(responseId, state);
+    const { bytes, digest, idDigest, contentDigest } = options.preSerialized ?? serializedSpill(responseId, state);
     if (bytes.byteLength > responseSpillPayloadCap()) {
       throw Object.assign(new Error("Response spill payload exceeds replay ceiling"), { code: "EFBIG" });
     }
@@ -718,6 +735,7 @@ export function writeResponseSpillDurably(
         fsyncDirectoryBestEffort(dir);
         unlinkEphemeral(publishTempPath);
         tempPath = null;
+        recordStorageWrite("response_spill", performance.now() - startedAt, false);
         return { version: 1, fileName, digest, payloadBytes: bytes.byteLength };
       } catch (error) {
         if (isErrno(error, "EEXIST")) continue;
@@ -726,6 +744,7 @@ export function writeResponseSpillDurably(
     }
     throw new Error("Response spill publication retries exhausted");
   } catch (cause) {
+    recordStorageWrite("response_spill", performance.now() - startedAt, true);
     if (fd !== null) {
       try { closeSync(fd); } catch { /* best effort */ }
     }
@@ -749,6 +768,7 @@ export async function writeResponseSpillDurablyAsync(
   state: Omit<ResponseSpillPayload, "version" | "responseId">,
   options: ResponseSpillWriteOptions & { aclBudgetMs: number },
 ): Promise<ResponseSpillRef> {
+  const startedAt = performance.now();
   const publicationControl = options.publicationControl;
   const aclBudget = spillAclBudget(options.aclBudgetMs);
   if (!aclBudget) throw new Error("Response spill async ACL budget is required");
@@ -756,7 +776,7 @@ export async function writeResponseSpillDurablyAsync(
   let handle: FileHandle | null = null;
   try {
     throwIfPublicationSuperseded(publicationControl);
-    const { bytes, digest, idDigest, contentDigest } = serializedSpill(responseId, state);
+    const { bytes, digest, idDigest, contentDigest } = options.preSerialized ?? serializedSpill(responseId, state);
     if (bytes.byteLength > responseSpillPayloadCap()) {
       throw Object.assign(new Error("Response spill payload exceeds replay ceiling"), { code: "EFBIG" });
     }
@@ -803,6 +823,7 @@ export async function writeResponseSpillDurablyAsync(
           publicationControl.tempPath = null;
           publicationControl.destinationPath = null;
         }
+        recordStorageWrite("response_spill", performance.now() - startedAt, false);
         return { version: 1, fileName, digest, payloadBytes: bytes.byteLength };
       } catch (error) {
         if (publicationControl?.superseded) throw error;
@@ -813,6 +834,9 @@ export async function writeResponseSpillDurablyAsync(
     }
     throw new Error("Response spill publication retries exhausted");
   } catch (cause) {
+    if (!publicationControl?.superseded) {
+      recordStorageWrite("response_spill", performance.now() - startedAt, true);
+    }
     if (handle !== null) {
       try { await handle.close(); } catch { /* best effort */ }
     }
@@ -852,10 +876,13 @@ function spillReadErrorReason(error: unknown): "missing" | "corrupt" | "unavaila
   return isErrno(error, "EISDIR") ? "corrupt" : "unavailable";
 }
 
-export function readResponseSpill(responseId: string, ref: ResponseSpillRef): ResponseSpillReadResult {
+function resolveValidatedSpillPath(
+  responseId: string,
+  ref: ResponseSpillRef,
+): { ok: true; path: string } | { ok: false; reason: "corrupt" | "too_large" } {
   if (!validSpillRef(ref)) return { ok: false, reason: "corrupt" };
   // Refuse before any read/parse: an oversized declared payload would otherwise
-  // materialize an unbounded transient (readFileSync + utf8 + JSON.parse).
+  // materialize an unbounded transient (readFile + utf8 + JSON.parse).
   if (ref.payloadBytes > responseSpillPayloadCap()) return { ok: false, reason: "too_large" };
   const match = OWNED_SPILL_NAME.exec(ref.fileName);
   if (!match
@@ -864,16 +891,14 @@ export function readResponseSpill(responseId: string, ref: ResponseSpillRef): Re
     || !Number.isSafeInteger(Number(match[4]))
     || Number(match[4]) <= 0
     || Number(match[5]) !== ref.payloadBytes) return { ok: false, reason: "corrupt" };
-  const path = join(responseSpillDirectory(), ref.fileName);
-  let bytes: Buffer;
-  try {
-    const stat = lstatSync(path);
-    if (!stat.isFile() || stat.isSymbolicLink()) return { ok: false, reason: "corrupt" };
-    if (stat.size !== ref.payloadBytes) return { ok: false, reason: "corrupt" };
-    bytes = readFileSync(path);
-  } catch (error) {
-    return { ok: false, reason: spillReadErrorReason(error) };
-  }
+  return { ok: true, path: join(responseSpillDirectory(), ref.fileName) };
+}
+
+function parseValidatedSpillBytes(
+  responseId: string,
+  ref: ResponseSpillRef,
+  bytes: Buffer,
+): ResponseSpillReadResult {
   if (bytes.byteLength !== ref.payloadBytes || sha256(bytes) !== ref.digest) return { ok: false, reason: "corrupt" };
   try {
     const payload = JSON.parse(bytes.toString("utf8")) as unknown;
@@ -881,6 +906,37 @@ export function readResponseSpill(responseId: string, ref: ResponseSpillRef): Re
   } catch {
     return { ok: false, reason: "corrupt" };
   }
+}
+
+export function readResponseSpill(responseId: string, ref: ResponseSpillRef): ResponseSpillReadResult {
+  const resolved = resolveValidatedSpillPath(responseId, ref);
+  if (!resolved.ok) return resolved;
+  let bytes: Buffer;
+  try {
+    const stat = lstatSync(resolved.path);
+    if (!stat.isFile() || stat.isSymbolicLink()) return { ok: false, reason: "corrupt" };
+    if (stat.size !== ref.payloadBytes) return { ok: false, reason: "corrupt" };
+    bytes = readFileSync(resolved.path);
+  } catch (error) {
+    return { ok: false, reason: spillReadErrorReason(error) };
+  }
+  return parseValidatedSpillBytes(responseId, ref, bytes);
+}
+
+/** Non-blocking counterpart of `readResponseSpill` for async request-path continuation replay. */
+export async function readResponseSpillAsync(responseId: string, ref: ResponseSpillRef): Promise<ResponseSpillReadResult> {
+  const resolved = resolveValidatedSpillPath(responseId, ref);
+  if (!resolved.ok) return resolved;
+  let bytes: Buffer;
+  try {
+    const stat = await lstatPromise(resolved.path);
+    if (!stat.isFile() || stat.isSymbolicLink()) return { ok: false, reason: "corrupt" };
+    if (stat.size !== ref.payloadBytes) return { ok: false, reason: "corrupt" };
+    bytes = await readFilePromise(resolved.path);
+  } catch (error) {
+    return { ok: false, reason: spillReadErrorReason(error) };
+  }
+  return parseValidatedSpillBytes(responseId, ref, bytes);
 }
 
 export function deleteResponseSpill(ref: ResponseSpillRef): void {
@@ -1007,6 +1063,50 @@ export function inspectResponseSpillDir(
     }
   } finally {
     scan.close();
+  }
+  result.truncated = result.scanned >= RESPONSE_SPILL_SCAN_MAX;
+  return result;
+}
+
+/** Non-blocking counterpart of `inspectResponseSpillDir` for `/api/system/memory`. */
+export async function inspectResponseSpillDirAsync(
+  referencedFileNames: ReadonlySet<string>,
+  dir = responseSpillDirectory(),
+  opts?: { graceMs?: number },
+): Promise<ResponseSpillDirInspection> {
+  if (spillIoForTest?.readdirEntry) return inspectResponseSpillDir(referencedFileNames, dir, opts);
+  const result: ResponseSpillDirInspection = {
+    scanned: 0, truncated: false, files: 0, bytes: 0,
+    ownedFiles: 0, ownedBytes: 0, orphanFiles: 0, orphanBytes: 0,
+  };
+  const graceMs = opts?.graceMs ?? RESPONSE_SPILL_ORPHAN_GRACE_MS;
+  let handle: Awaited<ReturnType<typeof opendirPromise>> | null = null;
+  try {
+    handle = await opendirPromise(dir);
+  } catch {
+    return result;
+  }
+  try {
+    while (result.scanned < RESPONSE_SPILL_SCAN_MAX) {
+      const entry = await handle.read();
+      if (!entry) break;
+      result.scanned += 1;
+      const name = entry.name;
+      let stat: Stats;
+      try { stat = await lstatPromise(join(dir, name)); } catch { continue; }
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      result.files += 1;
+      result.bytes += stat.size;
+      if (referencedFileNames.has(name)) {
+        result.ownedFiles += 1;
+        result.ownedBytes += stat.size;
+      } else if (orphanSpillNameKind(name, referencedFileNames) !== null && spillEntryPastGrace(stat, graceMs)) {
+        result.orphanFiles += 1;
+        result.orphanBytes += stat.size;
+      }
+    }
+  } finally {
+    try { await handle.close(); } catch { /* best effort */ }
   }
   result.truncated = result.scanned >= RESPONSE_SPILL_SCAN_MAX;
   return result;

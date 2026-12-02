@@ -17,7 +17,7 @@ const PERIODIC_TEMP_MAX_CLEANUPS = 64;
  *  network-mounted config dir each `lstat` can cost 10-20 ms, which would stall in-flight
  *  streams. Reclaim is idempotent, so a truncated tick simply resumes on the next one. */
 const PERIODIC_TEMP_SCAN_DEADLINE_MS = 25;
-const RESPONSE_STATE_TEMP_NAME = /^responses-state\.json\.ocx\.(\d+)\.(\d+)\.tmp$/;
+const RESPONSE_STATE_TEMP_NAME = /^(?:responses-state|quota-reset-state|codex-account-quotas|agy-session-affinity|thought-signature-replay|anthropic-affinity-[a-f0-9]{64}|combo-cooldowns|codex-health-cooldowns)\.json\.ocx\.(\d+)\.(\d+)\.tmp$/;
 
 export interface ResponseStateTempRecoveryResult {
   matched: number;

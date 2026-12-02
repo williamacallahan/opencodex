@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { resetAppOwnedMemoryForTests } from "../../src/lib/app-owned-memory";
 import { getFilteredUsageAggregate, resetUsageAggregateCacheForTests } from "../../src/server/management/usage-aggregate-cache";
 import { copySurvivingRowsBatch } from "../../src/usage/filter-index-schema";
@@ -289,7 +289,10 @@ describe("usage filter index schema version", () => {
   test.each(["missing file", "zero-byte file", "missing table"] as const)(
     "an extend-only open of a %s sends the caller to the background build and changes nothing", async state => {
       writeFileSync(join(testDir, "usage.jsonl"), ledgerRow("a", "key-a"));
-      if (state === "zero-byte file") closeSync(openSync(currentPath(), "wx", 0o600));
+      if (state === "zero-byte file") {
+        mkdirSync(dirname(currentPath()), { recursive: true });
+        closeSync(openSync(currentPath(), "wx", 0o600));
+      }
       if (state === "missing table") {
         await requestsFor("key-a");
         await settleUsageFilterIndexReclaimForTests();

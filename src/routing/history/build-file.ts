@@ -88,6 +88,7 @@ export function buildIndexFile(buildPath: string, reason: string, revision: Usag
     // The serving thread opens the published file in WAL mode; switching here
     // keeps that first open from rewriting the database header.
     build.exec("PRAGMA journal_mode = WAL");
+    build.exec("PRAGMA journal_size_limit = 16777216");
     build.close();
     return inserted;
   } catch (error) {

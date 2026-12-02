@@ -53,7 +53,7 @@
  *    that are re-applied to an EXISTING file rather than trusted from its creation.
  */
 
-import { appendFileSync, chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync, type BigIntStats, type Stats } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 // Definition-site import, not the ../config barrel -- same reasoning as
@@ -67,12 +67,22 @@ import { hashSpendAlias, validatePoolAliasOwners } from "./spend-pool-alias-vali
 import { assertNotRealHomeUnderTest } from "./test-home-guard";
 // Windows chmod does not remove inherited ACEs; this is the repository's icacls path.
 import { hardenSecretPath } from "./windows-secret-acl";
+import { recordStorageWrite } from "./runtime-telemetry-store";
 import { assertSpendLedgerOwnerHeld, assertStorageOwned, bindSpendLedgerOwnerHome, mintSpendLedgerStorage, onSpendLedgerOwnerReleased, resetSpendLedgerOwnerBindingForTest, SpendLedgerOwnerError, spendLedgerOwnerSnapshot, spendLedgerStoragePath, type SpendLedgerStorage } from "./spend-ledger-owner";
 
 // The singleton belongs to the state directory it was built for. Releasing ownership hands that
 // directory to whoever comes next, so the in-memory copy goes with it and the next construction
 // replays the journal.
-onSpendLedgerOwnerReleased(() => { sharedLedger = undefined; });
+const openJournalClosers = new Set<() => void>();
+function closeAllOpenSpendJournals(): void {
+  for (const close of openJournalClosers) {
+    try { close(); } catch { /* best effort */ }
+  }
+}
+onSpendLedgerOwnerReleased(() => {
+  closeAllOpenSpendJournals();
+  sharedLedger = undefined;
+});
 
 export const SPEND_LEDGER_JOURNAL_FILENAME = "spend-ledger.jsonl";
 /**
@@ -488,13 +498,34 @@ export class SpendLedgerFileRefusedError extends SpendLedgerOwnerError {
   }
 }
 
-function ledgerFileRefusal(path: string): SpendLedgerFileRefusal | undefined {
-  const stat = lstatSync(path);
+function refusalForLedgerStat(stat: Stats | BigIntStats): SpendLedgerFileRefusal | undefined {
   if (stat.isSymbolicLink()) return "symbolic-link";
   if (!stat.isFile()) return "not-regular-file";
-  if (stat.nlink !== 1) return "extra-hard-link";
-  if (process.platform !== "win32" && stat.uid !== process.getuid!()) return "foreign-owner";
+  if (Number(stat.nlink) !== 1) return "extra-hard-link";
+  if (process.platform !== "win32" && Number(stat.uid) !== process.getuid!()) return "foreign-owner";
   return undefined;
+}
+
+function inspectSafeLedgerFile(path: string, role: SpendLedgerFileRole): BigIntStats | null {
+  let stat: BigIntStats;
+  try {
+    journalFaultForTests?.("stat", path);
+    stat = lstatSync(path, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+    throw new SpendLedgerOwnerError(
+      "SPEND_LEDGER_OWNER_UNAVAILABLE",
+      "Spend-ledger storage could not be inspected safely.",
+      { cause: error },
+    );
+  }
+  const refusal = refusalForLedgerStat(stat);
+  if (refusal !== undefined) throw new SpendLedgerFileRefusedError(role, refusal);
+  return stat;
+}
+
+function ledgerFileRefusal(path: string): SpendLedgerFileRefusal | undefined {
+  return refusalForLedgerStat(lstatSync(path));
 }
 
 function assertSafeLedgerFile(path: string, role: SpendLedgerFileRole): void {
@@ -509,76 +540,159 @@ function assertSafeLedgerFile(path: string, role: SpendLedgerFileRole): void {
 export function createOwnedFileSpendJournal(storage: SpendLedgerStorage): SpendJournal {
   assertStorageOwned(storage);
   const path = spendLedgerStoragePath(storage);
+  const dir = dirname(path);
+  let dirEnsured = false;
+  let appendFd: number | undefined;
+  let appendDev: bigint | undefined;
+  let appendIno: bigint | undefined;
+  const closeAppendFd = (): void => {
+    openJournalClosers.delete(closeAppendFd);
+    if (appendFd === undefined) return;
+    const fd = appendFd;
+    appendFd = undefined;
+    appendDev = undefined;
+    appendIno = undefined;
+    try { closeSync(fd); } catch { /* best effort */ }
+  };
   const ensureDir = (): string => {
-    const dir = dirname(path);
+    if (dirEnsured) return dir;
     // The guard runs before any mutation so a rejected write leaves nothing behind.
     assertNotRealHomeUnderTest(dir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    dirEnsured = true;
     return dir;
+  };
+  const writeBufferAll = (fd: number, payload: Buffer): void => {
+    let offset = 0;
+    while (offset < payload.byteLength) {
+      offset += writeSync(fd, payload, offset, payload.byteLength - offset);
+    }
   };
   return {
     read(): string[] {
       assertStorageOwned(storage);
-      if (!ledgerEntryExists(path)) return [];
-      assertSafeLedgerFile(path, "journal");
+      if (inspectSafeLedgerFile(path, "journal") === null) return [];
       // Replay is once per process and is the moment a journal inherited from an older build
       // or a restored backup first passes through here.
       hardenLedgerFile(path, { force: true });
       return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0);
     },
     append(line: string): void {
-      assertStorageOwned(storage);
-      ensureDir();
-      const created = !ledgerEntryExists(path);
-      if (!created) assertSafeLedgerFile(path, "journal");
-      appendFileSync(path, line + "\n", { encoding: "utf8", mode: 0o600 });
-      assertSafeLedgerFile(path, "journal");
-      hardenLedgerFile(path, { force: created });
+      const startedAt = performance.now();
+      let failed = true;
+      try {
+        assertStorageOwned(storage);
+        ensureDir();
+        const before = inspectSafeLedgerFile(path, "journal");
+        if (process.platform === "win32") {
+          const created = before === null;
+          appendFileSync(path, line + "\n", { encoding: "utf8", mode: 0o600 });
+          assertSafeLedgerFile(path, "journal");
+          hardenLedgerFile(path, { force: created });
+          failed = false;
+          return;
+        }
+        const payload = Buffer.from(line + "\n", "utf8");
+        if (before !== null && appendFd !== undefined && before.dev === appendDev && before.ino === appendIno) {
+          if ((Number(before.mode) & 0o777) !== 0o600) {
+            try { chmodSync(path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
+          }
+          try {
+            writeBufferAll(appendFd, payload);
+            failed = false;
+            return;
+          } catch {
+            closeAppendFd();
+            // Fall through to reopen on a stale handle; real I/O errors rethrow below.
+          }
+        }
+        closeAppendFd();
+        let fd: number;
+        const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
+        try {
+          fd = openSync(path, flags, 0o600);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+            dirEnsured = false;
+            ensureDir();
+            fd = openSync(path, flags, 0o600);
+          } else {
+            throw error;
+          }
+        }
+        try {
+          const opened = fstatSync(fd, { bigint: true });
+          const refusal = refusalForLedgerStat(opened);
+          if (refusal !== undefined) throw new SpendLedgerFileRefusedError("journal", refusal);
+          if ((Number(opened.mode) & 0o777) !== 0o600) {
+            try { chmodSync(path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
+          }
+          writeBufferAll(fd, payload);
+          appendFd = fd;
+          appendDev = opened.dev;
+          appendIno = opened.ino;
+          openJournalClosers.add(closeAppendFd);
+          failed = false;
+        } catch (error) {
+          try { closeSync(fd); } catch { /* best effort */ }
+          throw error;
+        }
+      } finally {
+        recordStorageWrite("spend_journal", performance.now() - startedAt, failed);
+      }
     },
     rewrite(lines: string[]): void {
-      assertStorageOwned(storage);
-      ensureDir();
-      // Same directory, so the rename is atomic on the same filesystem: a crash mid-compaction
-      // leaves either the old journal or the new one, never a half-written ledger.
-      if (ledgerEntryExists(path)) assertSafeLedgerFile(path, "journal");
-      const temp = `${path}.compact-${process.pid}-${randomBytes(6).toString("hex")}`;
-      // The creation is INSIDE the cleanup, not before it. The name carries random bytes, so a
-      // failure anywhere after the entry exists used to leave a uniquely named file and the next
-      // attempt made another: repeated failures accumulated instead of overwriting one fixed
-      // name. Only an entry this call created is removed, so a name that turned out to belong to
-      // something else is left alone, and the original journal and the primary error survive.
-      let fd: number | undefined;
-      let created = false;
-      let renamed = false;
+      const startedAt = performance.now();
+      let failed = true;
       try {
-        // Exclusive create FIRST, so "this entry is ours" is a fact rather than a guess about
-        // which error a combined write threw. EEXIST leaves created false and the name is left
-        // alone; every failure after this point is cleaned because the entry is provably ours,
-        // including a write that stopped partway through.
-        journalFaultForTests?.("create", temp);
-        fd = openSync(temp, "wx", 0o600);
-        created = true;
-        journalFaultForTests?.("write", temp);
-        writeFileSync(fd, lines.map((line) => line + "\n").join(""), { encoding: "utf8" });
-        closeSync(fd);
-        fd = undefined;
-        journalFaultForTests?.("validate", temp);
-        assertSafeLedgerFile(temp, "journal-compaction");
-        journalFaultForTests?.("harden", temp);
-        hardenLedgerFile(temp, { force: true });
-        journalFaultForTests?.("rename", temp);
-        renameSync(temp, path);
-        renamed = true;
+        assertStorageOwned(storage);
+        ensureDir();
+        closeAppendFd();
+        // Same directory, so the rename is atomic on the same filesystem: a crash mid-compaction
+        // leaves either the old journal or the new one, never a half-written ledger.
+        inspectSafeLedgerFile(path, "journal");
+        const temp = `${path}.compact-${process.pid}-${randomBytes(6).toString("hex")}`;
+        // The creation is INSIDE the cleanup, not before it. The name carries random bytes, so a
+        // failure anywhere after the entry exists used to leave a uniquely named file and the next
+        // attempt made another: repeated failures accumulated instead of overwriting one fixed
+        // name. Only an entry this call created is removed, so a name that turned out to belong to
+        // something else is left alone, and the original journal and the primary error survive.
+        let fd: number | undefined;
+        let created = false;
+        let renamed = false;
+        try {
+          // Exclusive create FIRST, so "this entry is ours" is a fact rather than a guess about
+          // which error a combined write threw. EEXIST leaves created false and the name is left
+          // alone; every failure after this point is cleaned because the entry is provably ours,
+          // including a write that stopped partway through.
+          journalFaultForTests?.("create", temp);
+          fd = openSync(temp, "wx", 0o600);
+          created = true;
+          journalFaultForTests?.("write", temp);
+          writeFileSync(fd, lines.map((line) => line + "\n").join(""), { encoding: "utf8" });
+          closeSync(fd);
+          fd = undefined;
+          journalFaultForTests?.("validate", temp);
+          assertSafeLedgerFile(temp, "journal-compaction");
+          journalFaultForTests?.("harden", temp);
+          hardenLedgerFile(temp, { force: true });
+          journalFaultForTests?.("rename", temp);
+          renameSync(temp, path);
+          renamed = true;
+        } finally {
+          if (fd !== undefined) {
+            try { closeSync(fd); } catch { /* the compaction failure is the one to report */ }
+          }
+          if (created && !renamed) {
+            try { unlinkSync(temp); } catch { /* same */ }
+          }
+        }
+        assertSafeLedgerFile(path, "journal");
+        hardenLedgerFile(path, { force: true });
+        failed = false;
       } finally {
-        if (fd !== undefined) {
-          try { closeSync(fd); } catch { /* the compaction failure is the one to report */ }
-        }
-        if (created && !renamed) {
-          try { unlinkSync(temp); } catch { /* same */ }
-        }
+        recordStorageWrite("spend_journal", performance.now() - startedAt, failed);
       }
-      assertSafeLedgerFile(path, "journal");
-      hardenLedgerFile(path, { force: true });
     },
   };
 }
@@ -737,6 +851,20 @@ export function createSpendReservationLedger(options: {
   const compactAfterRecords = (): number => policy.compactAfterRecords ?? DEFAULT_COMPACT_AFTER_RECORDS;
   const scopes = new Map<string, ScopeState>();
   const reservations = new Map<string, Reservation>();
+  // Insertion-ordered index of non-live sends so ordinary retention eviction is O(evicted)
+  // rather than scanning up to 16,384 reservations on every request.
+  const resolvedSends = new Map<string, number>();
+  let lastResolvedAt = -Infinity;
+  let resolvedOrderMonotonic = true;
+  const SCOPE_SWEEP_INTERVAL_MS = 10_000;
+  let lastScopeSweepAt = -Infinity;
+  let nextScopeExpiryAt = -Infinity;
+  const recordResolvedSend = (send: string, resolvedAt: number): void => {
+    if (resolvedAt < lastResolvedAt) resolvedOrderMonotonic = false;
+    lastResolvedAt = resolvedAt;
+    resolvedSends.delete(send);
+    resolvedSends.set(send, resolvedAt);
+  };
   // Object identity is the capability: a copied sendId or another ledger's seed is not proof.
   type SeedState = { targets: readonly ScopeRef[]; sends: Set<string>; abandoned: boolean; owner?: object };
   const seeds = new Map<SpendSeed, SeedState>();
@@ -897,12 +1025,16 @@ export function createSpendReservationLedger(options: {
     retainedOrdinary.delete(send);
     reservation.status = outcome;
     reservation.resolvedAt = at;
+    recordResolvedSend(send, at);
     for (const ref of reservation.targets) {
       const state = scopeState(ref.scope, ref.alias);
       state.reserved = Math.max(0, state.reserved - reservation.tokens);
       if (outcome === "lost") state.unresolved += reservation.tokens;
       else if (outcome === "settled") state.settled += tokens;
       state.lastSeenAt = Math.max(state.lastSeenAt, at);
+      if (state.reserved === 0) {
+        nextScopeExpiryAt = Math.min(nextScopeExpiryAt, state.lastSeenAt + policy.retentionMs);
+      }
     }
   };
 
@@ -918,6 +1050,7 @@ export function createSpendReservationLedger(options: {
     const reservation = reservations.get(send);
     if (!reservation || isLive(reservation.status)) return;
     reservations.delete(send);
+    resolvedSends.delete(send);
     nondurableReserves.delete(send);
     retainedOrdinary.delete(send);
   };
@@ -931,6 +1064,11 @@ export function createSpendReservationLedger(options: {
   const applyCheckpoint = (record: Extract<JournalRecord, { kind: "checkpoint" }>): void => {
     scopes.clear();
     reservations.clear();
+    resolvedSends.clear();
+    lastResolvedAt = -Infinity;
+    resolvedOrderMonotonic = true;
+    lastScopeSweepAt = -Infinity;
+    nextScopeExpiryAt = -Infinity;
     for (const entry of record.scopes) {
       scopes.set(scopeKey(entry.scope, entry.alias), {
         settled: entry.settled,
@@ -954,6 +1092,7 @@ export function createSpendReservationLedger(options: {
         at: entry.at,
         resolvedAt: entry.resolvedAt,
       });
+      recordResolvedSend(entry.send, entry.resolvedAt);
     }
   };
 
@@ -1065,6 +1204,7 @@ export function createSpendReservationLedger(options: {
       total.lastSeenAt = Math.max(total.lastSeenAt, state.lastSeenAt);
     }
     const candidates: { key: string; scope: SpendScope; alias: string; seenAt: number }[] = [];
+    let earliestRemainingExpiry = Number.POSITIVE_INFINITY;
     for (const [key, state] of scopes) {
       if (!idle(key, state)) continue;
       const separator = key.indexOf("\0");
@@ -1072,7 +1212,10 @@ export function createSpendReservationLedger(options: {
       const alias = key.slice(separator + 1);
       const unbound = scope === "pool" && !poolContinuity.known(alias);
       // Pressure cannot shorten retention for unknown history, including zero-token keys.
-      if (unbound && state.settled + state.reserved + state.unresolved > 0) continue;
+      if (unbound && state.settled + state.reserved + state.unresolved > 0) {
+        earliestRemainingExpiry = Math.min(earliestRemainingExpiry, state.lastSeenAt + policy.retentionMs);
+        continue;
+      }
       const group = scope === "pool" ? groups.get(poolContinuity.resolve(alias)) : undefined;
       const effective = scope === "pool" && !unbound ? {
         settled: (group?.settled ?? 0) + overlay.settled,
@@ -1082,7 +1225,10 @@ export function createSpendReservationLedger(options: {
       } : state;
       if (effective.reserved > 0 || (scope === "pool" && pinnedPoolGroups.has(poolContinuity.resolve(alias)))
         || isExhausted(scope, effective)) continue;
-      if (!force && effective.lastSeenAt >= cutoff) continue;
+      if (!force && effective.lastSeenAt >= cutoff) {
+        earliestRemainingExpiry = Math.min(earliestRemainingExpiry, effective.lastSeenAt + policy.retentionMs);
+        continue;
+      }
       candidates.push({ key, scope, alias, seenAt: state.lastSeenAt });
     }
     if (force) {
@@ -1094,6 +1240,10 @@ export function createSpendReservationLedger(options: {
       scopes.delete(candidate.key);
       removed += 1;
     }
+    if (!force) {
+      lastScopeSweepAt = at;
+      nextScopeExpiryAt = earliestRemainingExpiry;
+    }
     return removed;
   };
 
@@ -1103,28 +1253,44 @@ export function createSpendReservationLedger(options: {
    * produce is the middle one -- an id the ledger recognises but charges nothing for.
    */
   const evictSends = (at: number, force: boolean): number => {
+    if (resolvedSends.size === 0) return 0;
     const cutoff = at - policy.retentionMs;
     const candidates: { send: string; resolvedAt: number }[] = [];
     if (force) {
-      let oldest: { send: string; resolvedAt: number } | undefined;
-      for (const [send, reservation] of reservations) {
-        if (isLive(reservation.status) || seedForSend(send)) continue;
-        if (!oldest || reservation.resolvedAt < oldest.resolvedAt) {
-          oldest = { send, resolvedAt: reservation.resolvedAt };
+      if (resolvedOrderMonotonic) {
+        for (const [send, resolvedAt] of resolvedSends) {
+          if (seedForSend(send)) continue;
+          candidates.push({ send, resolvedAt });
+          break;
         }
+      } else {
+        let oldest: { send: string; resolvedAt: number } | undefined;
+        for (const [send, resolvedAt] of resolvedSends) {
+          if (seedForSend(send)) continue;
+          if (!oldest || resolvedAt < oldest.resolvedAt) {
+            oldest = { send, resolvedAt };
+          }
+        }
+        if (oldest) candidates.push(oldest);
       }
-      if (oldest) candidates.push(oldest);
+    } else if (resolvedOrderMonotonic) {
+      for (const [send, resolvedAt] of resolvedSends) {
+        if (resolvedAt >= cutoff) break;
+        if (seedForSend(send)) continue;
+        candidates.push({ send, resolvedAt });
+      }
     } else {
-      for (const [send, reservation] of reservations) {
-        if (isLive(reservation.status) || seedForSend(send)) continue;
-        if (reservation.resolvedAt >= cutoff) continue;
-        candidates.push({ send, resolvedAt: reservation.resolvedAt });
+      for (const [send, resolvedAt] of resolvedSends) {
+        if (seedForSend(send)) continue;
+        if (resolvedAt >= cutoff) continue;
+        candidates.push({ send, resolvedAt });
       }
     }
     let removed = 0;
     for (const candidate of candidates) {
       if (!flushPending() || !append({ v: 1, kind: "forget", send: candidate.send, at })) continue;
       reservations.delete(candidate.send);
+      resolvedSends.delete(candidate.send);
       nondurableReserves.delete(candidate.send);
       retainedOrdinary.delete(candidate.send);
       removed += 1;
@@ -1187,7 +1353,15 @@ export function createSpendReservationLedger(options: {
   /** The denial when tracking cannot fit this request, or undefined when it can. */
   const makeRoom = (refs: readonly ScopeRef[], at: number): SpendDenial | undefined => {
     evictSends(at, false);
-    evictScopes(at, false);
+    if (
+      lastScopeSweepAt === -Infinity
+      || at < lastScopeSweepAt
+      || at >= nextScopeExpiryAt
+      || at - lastScopeSweepAt >= SCOPE_SWEEP_INTERVAL_MS
+      || scopes.size >= maxTrackedScopes()
+    ) {
+      evictScopes(at, false);
+    }
     while (reservations.size >= maxTrackedSends()) {
       if (evictSends(at, true) === 0) return { reason: "tracking-capacity-exhausted" };
     }
@@ -1506,6 +1680,8 @@ export function createSpendReservationLedger(options: {
       retryCleanup();
       policy = next;
       poolContinuity = resolvePoolAliases(policy.poolAliases, salt, policy.canonicalProviderIds);
+      lastScopeSweepAt = -Infinity;
+      nextScopeExpiryAt = -Infinity;
     },
   };
   return ledger;
@@ -1608,8 +1784,8 @@ export function sharedSpendLedger(): SpendReservationLedger {
     const saltPath = spendLedgerStoragePath(saltStorage);
     const assertOwnedAccounting = (): void => {
       assertStorageOwned(journalStorage);
-      if (ledgerEntryExists(journalPath)) assertSafeLedgerFile(journalPath, "journal");
-      if (ledgerEntryExists(saltPath)) assertSafeLedgerFile(saltPath, "salt");
+      inspectSafeLedgerFile(journalPath, "journal");
+      inspectSafeLedgerFile(saltPath, "salt");
     };
     sharedLedger = createSpendReservationLedger({
       journal: createOwnedFileSpendJournal(journalStorage),
@@ -1652,6 +1828,7 @@ export function spendLedgerDiagnosticsSnapshot(): {
  * durable record and the next construction replays it.
  */
 export function resetSharedSpendLedgerForTest(): void {
+  closeAllOpenSpendJournals();
   sharedLedger = undefined;
   sharedPolicy = DEFAULT_SPEND_RESERVATION_POLICY;
   resetSpendLedgerOwnerBindingForTest();

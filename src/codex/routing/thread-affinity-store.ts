@@ -113,10 +113,13 @@ type Scope = {
   persistedThreads: Map<string, string>;
   persistedIssuers: Map<string, string>;
   consulted: Set<string>;
-  batch?: { timer: ReturnType<typeof setTimeout>; full: boolean };
+  batch?: { timer: ReturnType<typeof setTimeout>; full: boolean; touchOnly: boolean };
   pruneTimer?: ReturnType<typeof setInterval>;
 };
 const BATCH_SIZE = 256;
+const LOG_FLUSH_DELAY_MS = 15_000;
+const TOUCH_FLUSH_DELAY_MS = 60_000;
+const COMBO_COMPACT_THRESHOLD_BYTES = 1024 * 1024;
 const TTL = 24 * 60 * 60_000;
 const BASE_SCOPES = [
   "shared",
@@ -215,7 +218,12 @@ const comboSchema = oldComboSchema.replace("responseDigest TEXT)", "responseDige
 const evidenceSchema = "CREATE TABLE combo_evidence(generation TEXT, digest TEXT, comboId TEXT, at INTEGER, provider TEXT, model TEXT, store TEXT)";
 
 /** v1 rejects extra tables in the native database. The companion has the same lease and file protections. */
-function withComboTable<T>(s: Scope, create: boolean, work: (db: Database) => T): T | undefined {
+function withComboTable<T>(
+  s: Scope,
+  create: boolean,
+  work: (db: Database) => T,
+  compactIfOversized = false,
+): T | undefined {
   const path = spendLedgerStoragePath(s.comboToken);
   let db: Database | undefined;
   try {
@@ -233,6 +241,13 @@ function withComboTable<T>(s: Scope, create: boolean, work: (db: Database) => T)
     limitDatabaseSize(db);
     const result = work(db);
     db.exec("COMMIT");
+    if (compactIfOversized) {
+      try {
+        if (lstatSync(path).size > COMBO_COMPACT_THRESHOLD_BYTES) {
+          db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM");
+        }
+      } catch { /* best effort compaction */ }
+    }
     return result;
   } catch {
     console.warn("Combo snapshot unavailable; native affinity is unaffected.");
@@ -550,14 +565,18 @@ function cancelBatch(s: Scope): void {
 function scheduleFlush(s: Scope): void {
   // Routing reads the live maps. Share the first mutation's deadline; do not postpone it on every turn.
   const full = s.log.length + s.threads.size + s.issuers.size >= BATCH_SIZE;
-  if (s.batch && (!full || s.batch.full)) return;
+  const touchOnly = !full && s.log.length === 0;
+  if (s.batch) {
+    if (s.batch.full) return;
+    if (!full && (!s.batch.touchOnly || touchOnly)) return;
+  }
   cancelBatch(s);
   const timer = setTimeout(() => {
     s.batch = undefined;
     if (current === s) flush(s, false);
-  }, full ? 0 : 15_000);
+  }, full ? 0 : touchOnly ? TOUCH_FLUSH_DELAY_MS : LOG_FLUSH_DELAY_MS);
   timer.unref();
-  s.batch = { timer, full };
+  s.batch = { timer, full, touchOnly };
 }
 function prune(db: Database, now: number, capRows = true): void {
   for (const table of ["threads", "issuers"])
@@ -694,7 +713,7 @@ onSpendLedgerOwnerAcquired(home => {
     ).all(s.snapshotGeneration, now - TTL, now).reverse();
     table.exec("DELETE FROM combo_pins; DELETE FROM combo_evidence");
     return { pins: rows, evidence };
-  }) : undefined;
+  }, true) : undefined;
   const rows = snapshot ?? { pins: [], evidence: [] };
   if (comboSnapshot) comboSnapshot.restore(rows);
   else servingIdentity.unclaimedComboPins = rows;

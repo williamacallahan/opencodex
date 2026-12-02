@@ -1,5 +1,6 @@
-import { chmodSync, copyFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import * as z from "zod/v4";
 import { CODEX_ACCOUNT_NAMESPACE_COMBO_ALIAS_COLLISION_ERROR } from "../codex/account-namespace-match";
 import { redactSecretString } from "../lib/redact";
@@ -235,13 +236,56 @@ export function warnAndBackupInvalidConfig(configPath: string, error: unknown): 
   console.error(`Could not load opencodex config at ${configPath}: ${reason}. Using default config.${backupNote}`);
 }
 
+const MAX_INVALID_CONFIG_BACKUPS = 5;
+const MAX_INVALID_CONFIG_DEDUP_BYTES = 16 * 1024 * 1024;
+
+function sha256FileBounded(path: string): { size: number; digest: string } | null {
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile() || stat.size > MAX_INVALID_CONFIG_DEDUP_BYTES) return null;
+    const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
+    return { size: stat.size, digest };
+  } catch {
+    return null;
+  }
+}
+
 export function backupInvalidConfig(configPath: string): string | null {
   // A passive read leaves a malformed file for the Home's own load to back up (#6959).
   if (!existsSync(configPath) || isPassiveRead()) return null;
+  const dir = dirname(configPath);
+  const prefix = `${basename(configPath)}.invalid-`;
+  const sourceHash = sha256FileBounded(configPath);
+  let existingBackups: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const fullPath = join(dir, name);
+      try {
+        const stat = statSync(fullPath);
+        if (!stat.isFile()) continue;
+        if (sourceHash && stat.size === sourceHash.size) {
+          const existingHash = sha256FileBounded(fullPath);
+          if (existingHash && existingHash.digest === sourceHash.digest) return fullPath;
+        }
+        existingBackups.push({ name, fullPath, mtimeMs: stat.mtimeMs });
+      } catch { /* ignore unreadable sibling */ }
+    }
+  } catch { /* best-effort dedup/retention */ }
   const backupPath = `${configPath}.invalid-${new Date().toISOString().replace(/[:.]/g, "-")}`;
   try {
     copyFileSync(configPath, backupPath);
     try { chmodSync(backupPath, 0o600); } catch { /* best-effort */ }
+    existingBackups.push({ name: basename(backupPath), fullPath: backupPath, mtimeMs: Date.now() });
+    if (existingBackups.length > MAX_INVALID_CONFIG_BACKUPS) {
+      existingBackups.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+      const excess = existingBackups.length - MAX_INVALID_CONFIG_BACKUPS;
+      for (let i = 0; i < excess; i += 1) {
+        const candidate = existingBackups[i]!;
+        if (candidate.fullPath === backupPath) continue;
+        try { unlinkSync(candidate.fullPath); } catch { /* best-effort retention */ }
+      }
+    }
     return backupPath;
   } catch {
     return null;

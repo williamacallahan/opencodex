@@ -281,6 +281,25 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
       if (pathSegments(path)[0] === "telemetry") {
         throw new CliUsageError("telemetry cannot be modified via ocx config; use `ocx telemetry enable` or `ocx telemetry disable`", USAGE);
       }
+      if (action === "set") {
+        const diagnostics = readConfigDiagnostics({ passive: true });
+        if (!diagnostics.error && diagnostics.source !== "fallback") {
+          const before = JSON.stringify(diagnostics.config);
+          const candidate = structuredClone(diagnostics.config) as unknown as Record<string, unknown>;
+          try {
+            setPath(candidate, path, parseValue(raw!), false);
+            const validated = validate(candidate);
+            if (pathSegments(path)[0] === "codexAccountPriorities") clearCodexAccountPin(validated);
+            if (JSON.stringify(validated) === before) {
+              const unchangedValue = getPath(validated, path);
+              printData({ ok: true, path, value: redact(unchangedValue, pathSegments(path).at(-1)) }, wantsJson, [`Set ${path}.`]);
+              return;
+            }
+          } catch {
+            // Fall through to authoritative locked mutation path so errors match verbatim.
+          }
+        }
+      }
       // #1835/#1838: the read used to happen OUTSIDE the mutation lock, so a concurrent
       // edit landing between it and the save was reverted by this whole-snapshot write.
       // `mutatePersistedConfig` reruns this callback against the latest validated disk

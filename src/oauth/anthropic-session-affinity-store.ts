@@ -1,7 +1,7 @@
 /** Private, bounded Anthropic affinity snapshots. No session or credential bytes reach disk. */
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { atomicWriteFileNoFollow } from "../config/atomic-write";
+import { atomicWriteFileNoFollowAsync } from "../config/atomic-write";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
 import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { trackBackgroundWork } from "../lib/background-work";
@@ -13,8 +13,8 @@ export const AFFINITY_IDLE_TTL_MS = 24 * 60 * 60_000;
 export const MAX_AFFINITY_ENTRIES = 2_000;
 export const MAX_AFFINITY_FILE_BYTES = 1_048_576;
 const WRITE_DELAY_MS = 1_000;
-/** Pure timestamp touches on an unchanged binding coalesce over 60s; explicit flush/shutdown still writes immediately. */
-const TOUCH_WRITE_DELAY_MS = 60_000;
+/** Pure timestamp touches on an unchanged binding coalesce over 5m; explicit flush/shutdown still writes immediately. */
+const TOUCH_WRITE_DELAY_MS = 5 * 60_000;
 type Entry = { accountId: string; lastUsedAt: number; loginFence?: string };
 type AccountSnapshot = ReturnType<typeof getAccountSet>;
 type Fences = ReadonlyMap<string, string | undefined>;
@@ -32,14 +32,27 @@ function warn(): void { console.warn("[anthropic-affinity] snapshot persistence 
 
 export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> {
   private scope?: Scope;
-  constructor(private readonly instance: AnthropicInstanceId, private readonly write = atomicWriteFileNoFollow) { owners.add(this); }
+  private cachedFenceKey: string | null = null;
+  private cachedFences: Fences = new Map();
+  constructor(private readonly instance: AnthropicInstanceId, private readonly write?: (path: string, content: string) => void | Promise<void>) { owners.add(this); }
   private fences(snapshot: AccountSnapshot = getAccountSet(this.instance)): Fences {
+    const accounts = snapshot?.accounts;
+    let key = "";
+    if (accounts) {
+      for (const account of accounts) {
+        if (account.paused || account.needsReauth) continue;
+        key += `${account.id}\0${account.loginId ?? ""}\n`;
+      }
+    }
+    if (this.cachedFenceKey === key) return this.cachedFences;
     const fences = new Map<string, string | undefined>();
-    for (const account of snapshot?.accounts ?? []) {
+    for (const account of accounts ?? []) {
       if (account.paused || account.needsReauth) continue;
       // Legacy accounts without a persistent login identity remain memory-only until next login.
       fences.set(account.id, account.loginId ? digest("opencodex/anthropic-affinity/login/v1", account.loginId) : undefined);
     }
+    this.cachedFenceKey = key;
+    this.cachedFences = fences;
     return fences;
   }
   private valid(entry: Entry, fences: Fences): boolean {
@@ -113,12 +126,14 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       scope.timer.unref();
     }
   }
-  private flushSync(scope: Scope): void {
+  private async flushWrite(scope: Scope): Promise<void> {
     if (!scope.active || !scope.dirty || this.scope !== scope) return;
     if (getConfigDir() !== scope.home) { this.resetMemory(); return; }
     try {
       const entries = [...scope.rows].filter(([, row]) => row.loginFence).map(([sessionDigest, row]) => ({ sessionDigest, ...row }));
-      this.write(anthropicAffinityPath(scope.home, this.instance), JSON.stringify({ version: 1, entries }));
+      const path = anthropicAffinityPath(scope.home, this.instance);
+      const payload = JSON.stringify({ version: 1, entries });
+      await (this.write ? this.write(path, payload) : atomicWriteFileNoFollowAsync(path, payload, scope.home));
       scope.dirty = false;
     } catch { warn(); }
   }
@@ -141,14 +156,20 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (scope.pending) return scope.pending;
     if (!scope.dirty) return;
     let attemptedRevision = scope.revision;
-    scope.pending = trackBackgroundWork("anthropic-affinity-write", withConfigDirHardeningSettled(scope.home, () => {
-      attemptedRevision = scope.revision;
-      this.flushSync(scope);
-    }).catch(() => { warn(); }).finally(() => {
-      scope.pending = undefined;
-      // A mutation after publication but before settlement still needs its own write.
-      if (scope.active && scope.dirty && scope.revision !== attemptedRevision) return this.flushScope(scope);
-    }));
+    scope.pending = trackBackgroundWork(
+      "anthropic-affinity-write",
+      withConfigDirHardeningSettled(scope.home, () => undefined)
+        .then(async () => {
+          attemptedRevision = scope.revision;
+          await this.flushWrite(scope);
+        })
+        .catch(() => { warn(); })
+        .finally(() => {
+          scope.pending = undefined;
+          // A mutation after publication but before settlement still needs its own write.
+          if (scope.active && scope.dirty && scope.revision !== attemptedRevision) return this.flushScope(scope);
+        }),
+    );
     return scope.pending;
   }
   resetMemory(): void {

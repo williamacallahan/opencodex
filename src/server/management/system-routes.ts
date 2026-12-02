@@ -26,7 +26,7 @@ import { selectEagerPath } from "../../lib/bun-stream-caps";
 import { reportedBunRuntimeSource } from "../../lib/bun-runtime";
 import { getActiveTurnCount, isDraining } from "../lifecycle";
 import { getActiveMemoryWatchdog, observedMemoryCounter } from "../memory-watchdog";
-import { inspectResponseSpillStorage, responseStateMetrics, type ResponseSpillDirInspection } from "../../responses/state";
+import { inspectResponseSpillStorageAsync, responseStateMetrics, type ResponseSpillDirInspection } from "../../responses/state";
 import { appOwnedBytesSnapshot } from "../../lib/app-owned-memory";
 import { readWindowsReplaceRetryCounters } from "../../lib/windows-atomic-replace";
 import {
@@ -51,17 +51,29 @@ import { readOptionalManagementJsonBody, rethrowManagementBodyTooLarge } from ".
 import { handleCpuProfileRequest } from "./cpu-profile-route";
 
 const ENDPOINT_SAMPLE_LIMIT = 60;
-// The spill report reads the snapshot and walks the spill directory synchronously,
-// so a polled memory endpoint reuses one result per window instead of rescanning.
+// The spill report inspects the spill directory asynchronously and coalesces concurrent
+// polls so `/api/system/memory` never blocks the serving event loop or duplicates walks.
 const RESPONSE_SPILL_REPORT_TTL_MS = 30_000;
 let responseSpillReport: { at: number; value: ResponseSpillDirInspection } | null = null;
+let responseSpillReportFlight: Promise<ResponseSpillDirInspection> | null = null;
 
-function cachedResponseSpillReport(): ResponseSpillDirInspection {
+async function cachedResponseSpillReportAsync(): Promise<ResponseSpillDirInspection> {
   const now = Date.now();
-  if (!responseSpillReport || now - responseSpillReport.at >= RESPONSE_SPILL_REPORT_TTL_MS) {
-    responseSpillReport = { at: now, value: inspectResponseSpillStorage() };
+  if (responseSpillReport && now - responseSpillReport.at < RESPONSE_SPILL_REPORT_TTL_MS) {
+    return responseSpillReport.value;
   }
-  return responseSpillReport.value;
+  if (!responseSpillReportFlight) {
+    const flight = inspectResponseSpillStorageAsync()
+      .then((value) => {
+        responseSpillReport = { at: Date.now(), value };
+        return value;
+      })
+      .finally(() => {
+        if (responseSpillReportFlight === flight) responseSpillReportFlight = null;
+      });
+    responseSpillReportFlight = flight;
+  }
+  return responseSpillReportFlight;
 }
 
 export async function handleSystemRoutes(ctx: ManagementContext): Promise<Response | null> {
@@ -140,7 +152,7 @@ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Respon
       // predicate the startup reclaim uses. Sibling of responseState, not a field
       // in it — that block's key count is pinned. Still scalar-only. Cached for
       // RESPONSE_SPILL_REPORT_TTL_MS.
-      responseSpill: cachedResponseSpillReport(),
+      responseSpill: await cachedResponseSpillReportAsync(),
       appOwnedBytes: appOwnedBytesSnapshot(),
       inspectionCounters: getInspectionCounters(),
       streamMode,

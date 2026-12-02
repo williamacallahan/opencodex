@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
+import { readFile as readFilePromise, stat as statPromise } from "node:fs/promises";
 import type { ResponseSpillRef } from "../spill-store";
 import type { StoredResponseState } from "../state";
 
@@ -19,6 +20,20 @@ export function collectReferencedSpillFileNames(
   return referenced;
 }
 
+function collectSnapshotSpillRefsFromJson(text: string): Set<string> {
+  const referenced = new Set<string>();
+  const raw = JSON.parse(text) as { version?: unknown; states?: unknown };
+  if ((raw.version !== 1 && raw.version !== 2) || !Array.isArray(raw.states)) return referenced;
+  for (const entry of raw.states) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const value = entry[1] as { kind?: unknown; spill?: { fileName?: unknown } };
+    if (value?.kind === "spill" && typeof value.spill?.fileName === "string") {
+      referenced.add(value.spill.fileName);
+    }
+  }
+  return referenced;
+}
+
 /**
  * File names a restart would re-own: "spill" stubs inside the persisted
  * snapshot. This is the only ownership evidence a separate process (ocx
@@ -26,21 +41,23 @@ export function collectReferencedSpillFileNames(
  * reloads the snapshot before the store drops anything from it.
  */
 export function snapshotReferencedSpillFileNames(path: string, maxBytes: number): Set<string> {
-  const referenced = new Set<string>();
   try {
     const stat = statSync(path);
-    if (!stat.isFile() || stat.size > maxBytes) return referenced;
-    const raw = JSON.parse(readFileSync(path, "utf-8")) as { version?: unknown; states?: unknown };
-    if ((raw.version !== 1 && raw.version !== 2) || !Array.isArray(raw.states)) return referenced;
-    for (const entry of raw.states) {
-      if (!Array.isArray(entry) || entry.length !== 2) continue;
-      const value = entry[1] as { kind?: unknown; spill?: { fileName?: unknown } };
-      if (value?.kind === "spill" && typeof value.spill?.fileName === "string") {
-        referenced.add(value.spill.fileName);
-      }
-    }
+    if (!stat.isFile() || stat.size > maxBytes) return new Set<string>();
+    return collectSnapshotSpillRefsFromJson(readFileSync(path, "utf-8"));
   } catch {
     /* missing or corrupt snapshot: nothing is referenced */
+    return new Set<string>();
   }
-  return referenced;
+}
+
+/** Non-blocking counterpart of `snapshotReferencedSpillFileNames` for `/api/system/memory`. */
+export async function snapshotReferencedSpillFileNamesAsync(path: string, maxBytes: number): Promise<Set<string>> {
+  try {
+    const stat = await statPromise(path);
+    if (!stat.isFile() || stat.size > maxBytes) return new Set<string>();
+    return collectSnapshotSpillRefsFromJson(await readFilePromise(path, "utf-8"));
+  } catch {
+    return new Set<string>();
+  }
 }

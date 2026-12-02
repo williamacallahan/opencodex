@@ -1,5 +1,5 @@
 export const spillCounters = {
-  writes: 0, writeFailures: 0, readFailures: 0,
+  writes: 0, reloads: 0, writeFailures: 0, readFailures: 0,
   aclRetryReturnedTimeouts: 0, aclTimeoutMemoRefusals: 0,
   capacityRefusals: 0, headroomEvictions: 0,
 };

@@ -15,8 +15,9 @@ import { join } from "node:path";
 // (~430 KB) including combos, account-store, pool-rotation and cursor discovery; these two
 // cost 8. This store is reached from the once-per-pooled-response observation path, so the
 // barrel would work directly against the boundary guard wp5 adds.
-import { atomicWriteFile } from "../config/atomic-write";
+import { atomicWriteFile, atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import { getConfigDir } from "../config/paths";
+import { registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import type { QuotaResetEvent, QuotaWindowObservation } from "./reset-detector";
 
 const STATE_FILENAME = "quota-reset-state.json";
@@ -71,6 +72,8 @@ let hydrated = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 /** When the currently pending debounced write was FIRST scheduled, or null if none is pending. */
 let firstDeferredPersistAt: number | null = null;
+let persistChain: Promise<void> = Promise.resolve();
+let persistGeneration = 0;
 let accountSalt: string | null = null;
 
 function statePath(): string {
@@ -156,6 +159,7 @@ function persistNow(): boolean {
     persistTimer = null;
   }
   firstDeferredPersistAt = null;
+  persistGeneration += 1;
   try {
     atomicWriteFile(statePath(), `${JSON.stringify(stateFileBody())}\n`);
     return true;
@@ -165,40 +169,70 @@ function persistNow(): boolean {
   }
 }
 
-/**
- * Debounce with a MAXIMUM STALENESS cap.
- *
- * A plain re-arming debounce is starvable: it clears and re-sets the timer on every
- * observation, so any write cadence faster than the debounce pushes the deadline out forever.
- * Measured on the unfixed version: 75 observations at 40 ms intervals produced ZERO disk writes,
- * and 200 at 10 ms also produced zero. A busy pooled install that is then SIGKILLed (container
- * stop, OOM) loses its entire baseline and re-baselines on restart, silently missing any reset
- * that spans the gap — which defeats the across-a-restart guarantee this store exists for.
- *
- * So the deferral is bounded: once a write has been pending for MAX_PERSIST_DEFERRAL_MS, the
- * next call writes immediately instead of deferring again. At 0.29 ms per serialize-and-write,
- * a forced write every second under sustained load costs nothing measurable.
- *
- * Claims deliberately do NOT use this path — they write synchronously, because an unref'd timer
- * cannot be trusted to fire before process exit.
- */
+function enqueueAsyncPersist(): void {
+  const dir = getConfigDir();
+  const path = join(dir, STATE_FILENAME);
+  const generation = persistGeneration;
+  const content = `${JSON.stringify(stateFileBody())}\n`;
+  persistChain = persistChain
+    .then(async () => {
+      if (generation !== persistGeneration) return;
+      if (windowsHardeningApplies()) {
+        atomicWriteFile(path, content);
+        return;
+      }
+      await atomicWriteFileAsync(path, content, undefined, undefined, {
+        atomicSyncRename: true,
+        ownershipRoot: dir,
+      });
+    })
+    .catch(() => {
+      // Best-effort persistence, matching the codex quota cache.
+    });
+}
+
+registerOptionalAsyncFlushHook("quota-reset-state", async () => {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    firstDeferredPersistAt = null;
+    enqueueAsyncPersist();
+  }
+  await persistChain;
+});
+
+function sameObservedWindows(
+  previous: ReadonlyArray<QuotaWindowObservation> | undefined,
+  next: ReadonlyArray<QuotaWindowObservation>,
+): boolean {
+  if (!previous || previous.length !== next.length) return false;
+  for (let i = 0; i < previous.length; i += 1) {
+    const left = previous[i]!;
+    const right = next[i]!;
+    if (left.window !== right.window || left.percent !== right.percent || left.resetAt !== right.resetAt) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function schedulePersist(): void {
   const now = Date.now();
   if (firstDeferredPersistAt === null) firstDeferredPersistAt = now;
   else if (now - firstDeferredPersistAt >= MAX_PERSIST_DEFERRAL_MS) {
-    // persistNow clears the timer and resets the window below.
-    persistNow();
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    firstDeferredPersistAt = null;
+    enqueueAsyncPersist();
     return;
   }
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = setTimeout(() => {
     persistTimer = null;
     firstDeferredPersistAt = null;
-    try {
-      atomicWriteFile(statePath(), `${JSON.stringify(stateFileBody())}\n`);
-    } catch {
-      // Best-effort persistence, matching the codex quota cache.
-    }
+    enqueueAsyncPersist();
   }, PERSIST_DEBOUNCE_MS);
   persistTimer.unref?.();
 }
@@ -342,7 +376,9 @@ export function swapLastObservedWindows(
     const oldest = observed.keys().next();
     if (!oldest.done && oldest.value !== key) observed.delete(oldest.value);
   }
-  schedulePersist();
+  if (firstDeferredPersistAt !== null || !sameObservedWindows(previous, next)) {
+    schedulePersist();
+  }
   return previous;
 }
 
@@ -388,6 +424,7 @@ export function resetQuotaResetStoreForTests(): void {
     persistTimer = null;
   }
   firstDeferredPersistAt = null;
+  persistGeneration += 1;
 }
 
 /** Test-only: flush the debounced write immediately. */

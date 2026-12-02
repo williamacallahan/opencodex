@@ -24,6 +24,7 @@ import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { atomicWriteFileAsync, getConfigDir } from "../config";
+import { registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import type { OcxProviderOpaqueToolCallMetadata, OcxReasoningReplayScopeRef } from "../types";
 import { isCarryableSignature, responsesExtraContentFromProviderMetadata } from "./provider-opaque-metadata";
 
@@ -62,6 +63,8 @@ export type ThoughtSignatureRememberResult =
 
 let entries = new Map<string, StoredEntry>();
 let totalBytes = 0;
+let lastSavedAt = -Infinity;
+let savedOrderMonotonic = true;
 let loaded = false;
 let persistChain: Promise<void> = Promise.resolve();
 let pendingPersist: Promise<void> | undefined;
@@ -176,6 +179,8 @@ function load(): void {
       if (typeof key !== "string" || typeof sig !== "string" || typeof savedAt !== "number") continue;
       if (savedAt <= nowMs - TTL_MS) continue;
       if (!isCarryableSignature(sig)) continue;
+      if (savedAt < lastSavedAt) savedOrderMonotonic = false;
+      lastSavedAt = savedAt;
       entries.set(key, { sig, savedAt });
       totalBytes += sig.length;
     }
@@ -188,6 +193,20 @@ function load(): void {
 }
 
 function prune(nowMs: number): void {
+  if (savedOrderMonotonic) {
+    for (const [key, entry] of entries) {
+      if (nowMs - entry.savedAt <= TTL_MS) break;
+      entries.delete(key);
+      totalBytes -= entry.sig.length;
+    }
+    if (entries.size <= MAX_ENTRIES && totalBytes <= MAX_TOTAL_BYTES) return;
+    for (const [key, entry] of entries) {
+      if (entries.size <= MAX_ENTRIES && totalBytes <= MAX_TOTAL_BYTES) break;
+      entries.delete(key);
+      totalBytes -= entry.sig.length;
+    }
+    return;
+  }
   for (const [key, entry] of entries) {
     if (nowMs - entry.savedAt > TTL_MS) {
       entries.delete(key);
@@ -248,9 +267,12 @@ export function rememberThoughtSignatureForReplay(
     if (existing.sig === signature) return { result: "already-equal", durable: Promise.resolve() };
     return { result: "conflict", durable: Promise.resolve() };
   }
-  entries.set(key, { sig: signature, savedAt: Date.now() });
+  const savedAt = Date.now();
+  if (savedAt < lastSavedAt) savedOrderMonotonic = false;
+  lastSavedAt = savedAt;
+  entries.set(key, { sig: signature, savedAt });
   totalBytes += signature.length;
-  prune(Date.now());
+  prune(savedAt);
   return { result: "stored", durable: persist() };
 }
 
@@ -336,6 +358,8 @@ export function forgetThoughtSignatureForReplay(
 export function resetThoughtSignatureReplayForTests(): void {
   entries = new Map();
   totalBytes = 0;
+  lastSavedAt = -Infinity;
+  savedOrderMonotonic = true;
   loaded = false;
   persistChain = Promise.resolve();
   pendingPersist = undefined;
@@ -351,6 +375,8 @@ export function thoughtSignatureReplayCountForTests(): number {
 export function flushThoughtSignatureReplayForTests(): Promise<void> {
   return persistChain;
 }
+
+registerOptionalAsyncFlushHook("thought-signature-replay", () => flushThoughtSignatureReplayForTests());
 
 /**
  * Bounded commit barrier (#1926 gap 2). All durable writes serialize onto

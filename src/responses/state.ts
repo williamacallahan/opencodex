@@ -1,18 +1,19 @@
 import { noteUpstreamHistory, recordExpandedHistory, isCompleteResponseTranscript, legacyResponseIssuer } from "./state/body-policy";
 export { previousResponseReplayPrefixLength, previousResponseRestoredPrefixLength, copyPreviousResponseReplayProvenance } from "./state/body-policy";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { stat as statPromise } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { atomicWriteFileAsync, getConfigDir, resolveWriteTarget } from "../config";
 import { configuredAppOwnedMemoryBudgetBytes, enforceAppOwnedMemoryBudgetIfNeeded, type RetainedStoreSnapshot } from "../lib/app-owned-memory";
 import { isValidProviderContinuationOwner } from "./provider-continuation";
 import type { OcxProviderContinuationOwner, OcxProviderContinuationState } from "../types";
 import {
-  deleteResponseSpill, inspectResponseSpillDir, noteStubSwapForTest, prospectiveResponseSpillBytes,
-  readResponseSpill, recoverOrphanedResponseSpills, resetPeriodicSpillSweepCursorForTests,
+  deleteResponseSpill, inspectResponseSpillDir, inspectResponseSpillDirAsync, noteStubSwapForTest, prospectiveResponseSpillBytes,
+  readResponseSpill, readResponseSpillAsync, recoverOrphanedResponseSpills, resetPeriodicSpillSweepCursorForTests,
   responseSpillDirectory, responseSpillPayloadCap, sweepOrphanedResponseSpillsPeriodically,
-  type ResponseSpillDirInspection, type ResponseSpillRef,
+  type ResponseSpillDirInspection, type ResponseSpillReadResult, type ResponseSpillRef,
 } from "./spill-store";
-import { collectReferencedSpillFileNames, snapshotReferencedSpillFileNames } from "./state/spill-inspect";
+import { collectReferencedSpillFileNames, snapshotReferencedSpillFileNames, snapshotReferencedSpillFileNamesAsync } from "./state/spill-inspect";
 import { selectSnapshotEntries, snapshotPayload } from "./state/snapshot-select";
 import { clientCarriedPrefixLength, providerIssuedIdentity } from "./state/replay-fingerprint";
 import { hasPendingClientToolCall, allowsUnforcedStoreFalseReplay } from "./state/unforced-store-false";
@@ -156,31 +157,46 @@ let stateRevision = 0;
 /** Byte length and digest of the last snapshot actually written, for the
  *  identical-payload skip and the size-scaled debounce. The payload itself is not
  *  retained: at the 24 MiB bound that would double the snapshot's memory cost. */
+interface CachedSnapshotStat { dev: bigint; ino: bigint; size: number; mtimeNs: bigint; ctimeNs: bigint; writtenAt: number }
 let lastSnapshotBytes = 0;
 let lastSnapshotDigest: string | null = null;
 // The resolved file the digest above describes. Keeping it means a config-dir
 // change or a retargeted symlink is a miss rather than a false "unchanged".
 let lastSnapshotTarget: string | null = null;
+let lastSnapshotStat: CachedSnapshotStat | null = null;
+let lastSnapshotSpillRefs: Set<string> | null = null;
+
+function captureSnapshotStat(path: string, writtenAt: number): CachedSnapshotStat | null {
+  try {
+    const s = statSync(path, { bigint: true });
+    return { dev: s.dev, ino: s.ino, size: Number(s.size), mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs, writtenAt };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Is the snapshot on disk still byte-for-byte what we last wrote?
  *
- * The cached digest proves what this process wrote, not what is there now. Size is
- * checked first so the common mismatch costs a `stat`, and the content comparison
- * only runs when the size already agrees. Any read failure answers "no" and the
- * caller rewrites — the safe direction.
+ * The cached digest proves what this process wrote, not what is there now. Size and
+ * owner-only mode are checked first; when inode + timestamps still match a write at least
+ * 1 s old (avoiding coarse-tick same-second overwrite races), skip the 24 MiB file read.
  */
 async function snapshotOnDiskMatches(path: string, payload: string, payloadBytes: number): Promise<boolean> {
   try {
-    const stat = statSync(path);
-    if (stat.size !== payloadBytes) return false;
-    // Content matching is not the whole invariant. This file holds persisted request
-    // and response bodies, and `atomicWriteFileAsync` writes it owner-only; the
-    // unconditional rewrite used to restore that on every mutation. Skipping without
-    // checking would let a broadened mode persist indefinitely, so treat a widened
-    // file as "does not match" and let the caller rewrite it through the hardening
-    // path. POSIX only — Windows ACLs are re-applied by that same write path.
-    if (process.platform !== "win32" && (stat.mode & 0o777) !== 0o600) return false;
+    const stat = statSync(path, { bigint: true });
+    if (Number(stat.size) !== payloadBytes) return false;
+    if (process.platform !== "win32" && (Number(stat.mode) & 0o777) !== 0o600) return false;
+    if (
+      lastSnapshotStat !== null
+      && Date.now() - lastSnapshotStat.writtenAt >= 1_000
+      && stat.dev === lastSnapshotStat.dev
+      && stat.ino === lastSnapshotStat.ino
+      && stat.mtimeNs === lastSnapshotStat.mtimeNs
+      && stat.ctimeNs === lastSnapshotStat.ctimeNs
+    ) {
+      return true;
+    }
     return await Bun.file(path).text() === payload;
   } catch {
     return false;
@@ -572,8 +588,13 @@ function ensureLoaded(): void {
       } else {
         const raw = JSON.parse(readFileSync(path, "utf-8")) as { version?: unknown; states?: unknown };
         if ((raw.version === 1 || raw.version === 2) && Array.isArray(raw.states)) {
+          const loadedSpills = new Set<string>();
           for (const entry of raw.states) {
             if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") continue;
+            const rawVal = entry[1] as { kind?: unknown; spill?: { fileName?: unknown } };
+            if (rawVal?.kind === "spill" && typeof rawVal.spill?.fileName === "string") {
+              loadedSpills.add(rawVal.spill.fileName);
+            }
             loadSnapshotEntry(entry[0], entry[1], {
               replaceMapEntry,
               stubSize,
@@ -583,6 +604,9 @@ function ensureLoaded(): void {
               byteCap,
             });
           }
+          lastSnapshotSpillRefs = loadedSpills;
+          try { lastSnapshotTarget = resolveWriteTarget(path); } catch { lastSnapshotTarget = null; }
+          lastSnapshotStat = captureSnapshotStat(path, Date.now());
         }
       }
     }
@@ -616,20 +640,15 @@ async function writeBoundedSnapshot(path: string, attemptLimit: number): Promise
   try {
     for (let attempt = 0; attempt < attemptLimit; attempt += 1) {
       const revision = stateRevision;
-      const payload = snapshotPayload(selectSnapshotEntries(states, snapshotTotalBytes(), SNAPSHOT_ENTRY_MAX_BYTES));
+      const selectedEntries = selectSnapshotEntries(states, snapshotTotalBytes(), SNAPSHOT_ENTRY_MAX_BYTES);
+      const payload = snapshotPayload(selectedEntries);
       const payloadBytes = Buffer.byteLength(payload, "utf8");
       const payloadDigest = Bun.hash(payload).toString(36);
-      // A mutation does not always change what is persisted (entries past the byte bounds are
-      // dropped, spill demotion moves bytes out), so compare before re-writing an identical
-      // file. The cached digest only describes what THIS process last wrote; a second proxy
-      // sharing the home may have changed the file, and skipping blindly would turn a repaired
-      // snapshot into a lost one. So verify against the file itself, keyed to the resolved
-      // target so a retargeted symlink is also a miss. The read only happens when the digest
-      // already matched; the amplification avoided is the repeated WRITE.
+      const resolvedTarget = resolveWriteTarget(path);
       const unchanged = lastSnapshotDigest !== null
         && payloadDigest === lastSnapshotDigest
         && payloadBytes === lastSnapshotBytes
-        && lastSnapshotTarget === resolveWriteTarget(path)
+        && lastSnapshotTarget === resolvedTarget
         && existsSync(path)
         && await snapshotOnDiskMatches(path, payload, payloadBytes);
       if (!unchanged) {
@@ -639,6 +658,13 @@ async function writeBoundedSnapshot(path: string, attemptLimit: number): Promise
         lastSnapshotDigest = payloadDigest;
         lastSnapshotBytes = payloadBytes;
         lastSnapshotTarget = resolveWriteTarget(path);
+        lastSnapshotStat = captureSnapshotStat(path, Date.now());
+        const refs = new Set<string>();
+        for (const [entryId] of selectedEntries) {
+          const live = states.get(entryId);
+          if (live?.kind === "spill") refs.add(live.spill.fileName);
+        }
+        lastSnapshotSpillRefs = refs;
       }
       persistAttemptHookForTests?.();
       if (revision === stateRevision) {
@@ -931,19 +957,13 @@ export function evictOldestResponseContinuationForBudget(): number {
     : Math.max(0, entry.sizeBytes - replacement.sizeBytes);
 }
 
-function materializeEntry(
+function finalizeMaterializedSpill(
   id: string,
-  entry: StoredResponseState,
+  entry: SpilledResponseState,
+  result: ResponseSpillReadResult,
 ): { ok: true; state: ResidentResponseState } | { ok: false; failure: PreviousResponseReplayFailure } {
-  if (entry.kind === "resident") return { ok: true, state: entry };
-  if (entry.kind === "spill-failed") {
-    return { ok: false, failure: { code: "previous_response_not_found", reason: "spill_failed" } };
-  }
-  const result = readResponseSpill(id, entry.spill);
   if (!result.ok) {
     spillCounters.readFailures += 1;
-    // A read that could not complete says nothing about the file's content: keep the entry
-    // and the file so a retry can still replay it.
     if (result.reason === "unavailable") {
       return { ok: false, failure: { code: "previous_response_not_found", reason: "read_unavailable" } };
     }
@@ -959,7 +979,6 @@ function materializeEntry(
     schedulePersist();
     return { ok: false, failure };
   }
-  // A restricted snapshot stub must agree with the validated spill's provenance.
   if (entry.unforcedStoreFalse && (result.payload.unforcedStoreFalse !== true
     || entry.providerOutputStart === undefined || entry.providerOutputStart > result.payload.items.length
     || entry.providerOutputStart !== result.payload.providerOutputStart)) {
@@ -974,9 +993,7 @@ function materializeEntry(
     ...(result.payload.clientThreadId ? { clientThreadId: result.payload.clientThreadId } : {}),
     ...(result.payload.clientPrincipalId ? { clientPrincipalId: result.payload.clientPrincipalId } : {}),
     items: result.payload.items,
-    ...(result.payload.providerOutputStart !== undefined
-      ? { providerOutputStart: result.payload.providerOutputStart }
-      : {}),
+    ...(result.payload.providerOutputStart !== undefined ? { providerOutputStart: result.payload.providerOutputStart } : {}),
     ...(result.payload.providers ? { providers: result.payload.providers } : {}),
     ...(result.payload.unforcedStoreFalse ? { unforcedStoreFalse: result.payload.unforcedStoreFalse } : {}),
   });
@@ -986,11 +1003,90 @@ function materializeEntry(
     schedulePersist();
     return { ok: false, failure: { code: "previous_response_not_found", reason: "spill_corrupt" } };
   }
+  spillCounters.reloads += 1;
   return { ok: true, state };
+}
+
+function materializeEntry(
+  id: string,
+  entry: StoredResponseState,
+): { ok: true; state: ResidentResponseState } | { ok: false; failure: PreviousResponseReplayFailure } {
+  if (entry.kind === "resident") return { ok: true, state: entry };
+  if (entry.kind === "spill-failed") {
+    return { ok: false, failure: { code: "previous_response_not_found", reason: "spill_failed" } };
+  }
+  return finalizeMaterializedSpill(id, entry, readResponseSpill(id, entry.spill));
+}
+
+async function materializeEntryAsync(
+  id: string,
+  entry: StoredResponseState,
+): Promise<{ ok: true; state: ResidentResponseState } | { ok: false; failure: PreviousResponseReplayFailure }> {
+  if (entry.kind === "resident") return { ok: true, state: entry };
+  if (entry.kind === "spill-failed") {
+    return { ok: false, failure: { code: "previous_response_not_found", reason: "spill_failed" } };
+  }
+  return finalizeMaterializedSpill(id, entry, await readResponseSpillAsync(id, entry.spill));
 }
 
 function normalizedClientThreadId(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function applyMaterializedExpansion(
+  body: unknown,
+  request: Record<string, unknown>,
+  materialized: { ok: true; state: ResidentResponseState } | { ok: false; failure: PreviousResponseReplayFailure },
+  clientThreadId?: string,
+  acceptsLegacyOwner?: (owner: OcxProviderContinuationOwner) => boolean,
+  clientPrincipalId?: string,
+): unknown {
+  if (!materialized.ok) {
+    replayFailures.set(request, materialized.failure);
+    return body;
+  }
+  const requestThreadId = normalizedClientThreadId(clientThreadId);
+  const storedThreadId = normalizedClientThreadId(materialized.state.clientThreadId);
+  const requestPrincipalId = normalizedClientThreadId(clientPrincipalId);
+  const storedPrincipalId = normalizedClientThreadId(materialized.state.clientPrincipalId);
+  if (requestThreadId !== storedThreadId || requestPrincipalId !== storedPrincipalId) {
+    replayFailures.set(request, { code: "previous_response_not_found", reason: "scope_mismatch" });
+    replayScopeMismatchDrops += 1;
+    return body;
+  }
+  if (materialized.state.selfContained === false || request.conversation != null) return body;
+  const owner = materialized.state.selfContained === undefined ? materialized.state.providers?.__ocxOwner : undefined;
+  if (materialized.state.selfContained === undefined) {
+    if (!owner) return body;
+    if (!isValidProviderContinuationOwner(owner) || !acceptsLegacyOwner?.(owner)) {
+      replayFailures.set(request, { code: "previous_response_not_found", reason: "owner_mismatch" });
+      return body;
+    }
+  }
+  const clientInput = inputItems(request.input);
+  const stored = materialized.state.items;
+  const carried = clientCarriedPrefixLength(stored, clientInput);
+  if (
+    materialized.state.unforcedStoreFalse
+    && !allowsUnforcedStoreFalseReplay(stored, materialized.state.providerOutputStart, clientInput, carried)
+  ) {
+    return body;
+  }
+  const anchor = materialized.state.providerOutputStart;
+  if (
+    carried === stored.length
+    && anchor !== undefined
+    && carried > anchor
+    && stored.slice(anchor, carried).some(item => providerIssuedIdentity(item) !== null)
+  ) {
+    replayOverlapSkips += 1;
+    const unchanged = { ...request };
+    recordExpandedHistory(unchanged, carried, true, owner);
+    return unchanged;
+  }
+  const expanded = { ...request, input: [...stored, ...clientInput] };
+  recordExpandedHistory(expanded, stored.length, false, owner);
+  return expanded;
 }
 
 export function expandPreviousResponseInput(
@@ -1008,78 +1104,26 @@ export function expandPreviousResponseInput(
   pruneResponses();
   const previous = states.get(previousId);
   if (!previous) return body;
-  const materialized = materializeEntry(previousId, previous);
-  if (!materialized.ok) {
-    replayFailures.set(request, materialized.failure);
-    return body;
-  }
-  const requestThreadId = normalizedClientThreadId(clientThreadId);
-  const storedThreadId = normalizedClientThreadId(materialized.state.clientThreadId);
-  const requestPrincipalId = normalizedClientThreadId(clientPrincipalId);
-  const storedPrincipalId = normalizedClientThreadId(materialized.state.clientPrincipalId);
-  // A Codex task or caller principal must never inherit another caller's continuation.
-  // Unscoped callers retain backward-compatible replay only with other unscoped entries.
-  if (requestThreadId !== storedThreadId || requestPrincipalId !== storedPrincipalId) {
-    replayFailures.set(request, { code: "previous_response_not_found", reason: "scope_mismatch" });
-    replayScopeMismatchDrops += 1;
-    return body;
-  }
-  // Known deltas stay upstream-owned. Older snapshots lack this field; expand them for
-  // their original route without converting the cache hit to cross-store replay evidence.
-  if (materialized.state.selfContained === false || request.conversation != null) return body;
-  const owner = materialized.state.selfContained === undefined ? materialized.state.providers?.__ocxOwner : undefined;
-  if (materialized.state.selfContained === undefined) {
-    if (!owner) return body; // Unresolved ID only: never expose this prefix to a guessed route.
-    if (!isValidProviderContinuationOwner(owner) || !acceptsLegacyOwner?.(owner)) {
-      replayFailures.set(request, { code: "previous_response_not_found", reason: "owner_mismatch" });
-      return body;
-    }
-  }
-  const clientInput = inputItems(request.input);
-  const stored = materialized.state.items;
-  const carried = clientCarriedPrefixLength(stored, clientInput);
-  if (
-    materialized.state.unforcedStoreFalse
-    && !allowsUnforcedStoreFalseReplay(stored, materialized.state.providerOutputStart, clientInput, carried)
-  ) {
-    return body;
-  }
-  // The client already replayed this history verbatim. Prepending the stored copy would
-  // double it, and the doubled turn is stored again, so the next turn triples (#1412 saw
-  // 127k of real context reach 1.3M tokens this way).
-  //
-  // Three conditions, all required. The run must cover the whole stored entry; it must reach
-  // the provider-output region; and some matched item in that region must carry a
-  // provider-issued id. The last one is the load-bearing part: content equality alone proves
-  // two items look alike, not that they are the same occurrence, so a client that merely
-  // repeats its own message would otherwise authorize a skip that deletes real history.
-  // There is no invariant that provider output always carries ids, so an entry whose output
-  // has none simply never skips.
-  {
-    const anchor = materialized.state.providerOutputStart;
-    if (
-      carried === stored.length
-      && anchor !== undefined
-      && carried > anchor
-      && stored.slice(anchor, carried).some(item => providerIssuedIdentity(item) !== null)
-    ) {
-      replayOverlapSkips += 1;
-      // Keep previous_response_id: Kiro and Cursor recover their conversation ids from it
-      // (kiro-wire.ts, cursor/request-builder.ts). Only the concatenation is skipped.
-      const unchanged = { ...request };
-      // Same provenance boundary a real expansion would record, so the replayed prefix does
-      // not re-acknowledge historical compaction markers (parser.ts) and stays visible to
-      // guidance de-duplication (collaboration.ts).
-      recordExpandedHistory(unchanged, carried, true, owner);
-      return unchanged;
-    }
-  }
-  const expanded = {
-    ...request,
-    input: [...stored, ...clientInput],
-  };
-  recordExpandedHistory(expanded, stored.length, false, owner);
-  return expanded;
+  return applyMaterializedExpansion(body, request, materializeEntry(previousId, previous), clientThreadId, acceptsLegacyOwner, clientPrincipalId);
+}
+
+/** Async counterpart of `expandPreviousResponseInput`: reads spilled continuations off the event loop. */
+export async function expandPreviousResponseInputAsync(
+  body: unknown,
+  clientThreadId?: string,
+  acceptsLegacyOwner?: (owner: OcxProviderContinuationOwner) => boolean,
+  clientPrincipalId?: string,
+): Promise<unknown> {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const request = body as Record<string, unknown>;
+  const previousId = typeof request.previous_response_id === "string" ? request.previous_response_id : undefined;
+  if (request.conversation != null || request.prompt != null || previousId) noteUpstreamHistory(request);
+  if (!previousId) return body;
+  ensureLoaded();
+  pruneResponses();
+  const previous = states.get(previousId);
+  if (!previous) return body;
+  return applyMaterializedExpansion(body, request, await materializeEntryAsync(previousId, previous), clientThreadId, acceptsLegacyOwner, clientPrincipalId);
 }
 
 export function previousResponseReplayFailure(body: unknown): PreviousResponseReplayFailure | undefined {
@@ -1148,6 +1192,30 @@ export function inspectResponseSpillStorage(): ResponseSpillDirInspection {
     referenced.add(name);
   }
   return inspectResponseSpillDir(referenced);
+}
+
+/** Async counterpart of `inspectResponseSpillStorage` for `/api/system/memory`. */
+export async function inspectResponseSpillStorageAsync(): Promise<ResponseSpillDirInspection> {
+  const referenced = ownedSpillFileNames();
+  const path = snapshotPath();
+  let snapRefs: Set<string> | null = null;
+  if (lastSnapshotSpillRefs && lastSnapshotStat) {
+    let target: string | null = null;
+    try { target = resolveWriteTarget(path); } catch { target = null; }
+    if (target !== null && target === lastSnapshotTarget) {
+      try {
+        const s = await statPromise(path, { bigint: true });
+        if (s.dev === lastSnapshotStat.dev && s.ino === lastSnapshotStat.ino
+          && Number(s.size) === lastSnapshotStat.size && s.mtimeNs === lastSnapshotStat.mtimeNs
+          && s.ctimeNs === lastSnapshotStat.ctimeNs) {
+          snapRefs = lastSnapshotSpillRefs;
+        }
+      } catch { /* fall back to async snapshot read */ }
+    }
+  }
+  snapRefs ??= await snapshotReferencedSpillFileNamesAsync(path, SNAPSHOT_FILE_MAX_BYTES);
+  for (const name of snapRefs) referenced.add(name);
+  return inspectResponseSpillDirAsync(referenced);
 }
 
 /**
@@ -1262,6 +1330,8 @@ export function clearResponseStateMemoryForTests(): void {
   lastSnapshotBytes = 0;
   lastSnapshotDigest = null;
   lastSnapshotTarget = null;
+  lastSnapshotStat = null;
+  lastSnapshotSpillRefs = null;
   loaded = false;
 }
 

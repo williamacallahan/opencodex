@@ -32,7 +32,7 @@ const QUOTA_DISK_MAX_AGE_MS = 6 * 60 * 60_000;
 const QUOTA_PERSIST_DEBOUNCE_MS = 250;
 const QUOTA_FLUSH_BOUND_MS = 500;
 /** Match the reset ledger's maximum deferral under sustained quota observations. */
-const QUOTA_PERSIST_MAX_DEFERRAL_MS = 1_000;
+const QUOTA_PERSIST_MAX_DEFERRAL_MS = 10_000;
 
 type QuotaDiskFile = {
   version: 1;

@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 
 import { resetAppOwnedMemoryForTests } from "../../src/lib/app-owned-memory";
 import { initializeConfigOwnership } from "../../src/lib/config-ownership";
@@ -694,6 +694,7 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
     const rows = Array.from({ length: 20 }, (_, index) => syntheticRow(index));
     writeRows(rows);
     // The empty file a concurrent first open leaves, held under that process's write lock.
+    mkdirSync(dirname(usageFilterIndexPath(testDir)), { recursive: true });
     const creator = new Database(usageFilterIndexPath(testDir), { create: true });
     creator.exec("BEGIN EXCLUSIVE");
     // Released from the reader's own busy back-off, so the case cannot pass without the reader
@@ -1167,6 +1168,7 @@ describe("filtered usage index availability", () => {
     const expected = rows.filter(row => row.provider === "openai").length;
     const indexPath = usageFilterIndexPath(testDir);
     const foreign = "this is not a sqlite database\n";
+    mkdirSync(dirname(indexPath), { recursive: true });
     writeFileSync(indexPath, foreign);
 
     const result = await getFilteredUsageAggregate({ provider: "openai" });
@@ -1182,6 +1184,7 @@ describe("filtered usage index availability", () => {
     const expected = rows.filter(row => row.provider === "openai").length;
     const indexPath = usageFilterIndexPath(testDir);
     const foreign = "this is not a sqlite database\n";
+    mkdirSync(dirname(indexPath), { recursive: true });
     writeFileSync(indexPath, foreign);
 
     // Deterministic: the retry hook clears the foreign file at a known attempt instead of a
@@ -1210,7 +1213,7 @@ describe("filtered usage index availability", () => {
     const indexPath = usageFilterIndexPath(testDir);
     const sidecar = `${indexPath}-wal`;
     // A directory at a sidecar path is not a private regular file, so the open refuses it.
-    mkdirSync(sidecar);
+    mkdirSync(sidecar, { recursive: true });
 
     // Deterministic: clear the unsafe sidecar at the first retry rather than on a timer.
     setUsageFilterIndexTestHooksForTests({
@@ -1236,7 +1239,7 @@ describe("filtered usage index availability", () => {
     const expected = rows.filter(row => row.provider === "openai").length;
     const indexPath = usageFilterIndexPath(testDir);
     const sidecar = `${indexPath}-wal`;
-    mkdirSync(sidecar);
+    mkdirSync(sidecar, { recursive: true });
 
     const result = await getFilteredUsageAggregate({ provider: "openai" });
     expect(summary(result).summary.requests).toBe(expected);
@@ -1299,7 +1302,8 @@ describe("filtered usage index availability", () => {
     const indexPath = usageFilterIndexPath(testDir);
     const manifestPath = join(testDir, ".opencodex-uninstall.json");
     const owned = () => (JSON.parse(readFileSync(manifestPath, "utf8")) as { paths: string[] }).paths;
-    const sidecars = [`${USAGE_FILTER_INDEX_DB_FILENAME}-wal`, `${USAGE_FILTER_INDEX_DB_FILENAME}-shm`];
+    const relIndex = relative(testDir, indexPath).replaceAll("\\", "/");
+    const sidecars = [`${relIndex}-wal`, `${relIndex}-shm`];
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { paths: string[] };
     writeFileSync(manifestPath, JSON.stringify({ ...manifest, paths: manifest.paths.filter(path => !sidecars.includes(path)) }, null, 2));
     // The background reclaimer may still hold the projection open; removing its sidecars under it, or
@@ -1327,9 +1331,11 @@ describe("filtered usage index availability", () => {
     expect(initializeConfigOwnership(testDir)).toBe(true);
     writeRows(Array.from({ length: 20 }, (_, index) => syntheticRow(index)));
     const indexPath = usageFilterIndexPath(testDir);
+    mkdirSync(dirname(indexPath), { recursive: true });
     writeFileSync(indexPath, "", { mode: 0o600 });
     const manifestPath = join(testDir, ".opencodex-uninstall.json");
-    const projection = [USAGE_FILTER_INDEX_DB_FILENAME, `${USAGE_FILTER_INDEX_DB_FILENAME}-wal`, `${USAGE_FILTER_INDEX_DB_FILENAME}-shm`];
+    const relIndex = relative(testDir, indexPath).replaceAll("\\", "/");
+    const projection = [relIndex, `${relIndex}-wal`, `${relIndex}-shm`];
     const ownedSidecars = () => (JSON.parse(readFileSync(manifestPath, "utf8")) as { paths: string[] }).paths
       .filter(path => projection.includes(path)).sort();
     expect((await getFilteredUsageAggregate({ provider: "openai" })).filterIndex).toBeDefined();
@@ -1733,6 +1739,7 @@ describe("filtered usage index availability", () => {
   test("a foreign SQLite file with a coincidental meta table is not adopted", async () => {
     const rows = Array.from({ length: 5 }, (_, index) => syntheticRow(index));
     writeRows(rows);
+    mkdirSync(dirname(usageFilterIndexPath(testDir)), { recursive: true });
     const foreign = new Database(usageFilterIndexPath(testDir));
     try {
       foreign.exec("CREATE TABLE usage_filter_index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");

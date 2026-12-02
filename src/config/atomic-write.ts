@@ -37,6 +37,7 @@ import {
   setCatalogReadOnlyRepairForTests as setCatalogReadOnlyRepairOverride,
 } from "../lib/codex-catalog-read-only";
 import { getConfigDir } from "./paths";
+import { classifyAtomicWriteStore, recordStorageWrite } from "../lib/runtime-telemetry-store";
 
 let atomicSequence = 0;
 const aclDestinations = new Map<string, Set<string>>();
@@ -406,6 +407,8 @@ function atomicWriteFileToTarget(
     truncate: tempPath => truncateSync(tempPath, 0),
     unlink: unlinkSync,
   };
+  const storageStore = io === undefined ? classifyAtomicWriteStore(path) : undefined;
+  const writeStartedAt = storageStore ? performance.now() : 0;
   try {
     if (io) ownsTemp = true;
     // A streaming writer bypasses the string form of `write` and nothing else. Every later
@@ -445,7 +448,9 @@ function atomicWriteFileToTarget(
     // its callers have never been given.
     if (typeof content === "function") syncParentDirectory(target);
     forgetEphemeralSecretPath(tmp);
+    if (storageStore) recordStorageWrite(storageStore, performance.now() - writeStartedAt, false);
   } catch (cause) {
+    if (storageStore) recordStorageWrite(storageStore, performance.now() - writeStartedAt, true);
     if (!ownsTemp) throw cause;
     cleanupHarden = true;
     let sharedTemp = false;
@@ -559,6 +564,23 @@ export function atomicWriteFileNoFollowUnclaimed(path: string, content: string):
   atomicWriteFileToTarget(path, content, join(resolveWriteTarget(dirname(path)), basename(path)), undefined, {}, false);
 }
 
+/** Async counterpart of `atomicWriteFileNoFollow` on POSIX; stays sync on Windows for root ACL exclusion. */
+export async function atomicWriteFileNoFollowAsync(
+  path: string,
+  content: string,
+  ownershipRoot: string = getConfigDir(),
+): Promise<void> {
+  if (windowsHardeningApplies()) {
+    atomicWriteFileNoFollow(path, content);
+    return;
+  }
+  await atomicWriteFileAsync(path, content, undefined, undefined, {
+    noFollowTarget: true,
+    durable: true,
+    ownershipRoot,
+  });
+}
+
 export interface AtomicWriteAsyncIO {
   write: (path: string, content: string) => void | Promise<void>;
   harden: (path: string) => void | Promise<void>;
@@ -588,6 +610,8 @@ export async function atomicWriteFileAsync(
      * caller passes the home it captured, because the ambient one can change while a write waits.
      */
     ownershipRoot?: string;
+    /** Replace the final directory entry without following a symlink at `path`, matching `atomicWriteFileNoFollow`. */
+    noFollowTarget?: boolean;
   } = {},
 ): Promise<void> {
   const ownershipRoot = (options.recordOwnership ?? true) ? (options.ownershipRoot ?? (options.durable ? getConfigDir() : undefined)) : undefined;
@@ -613,12 +637,16 @@ export async function atomicWriteFileAsync(
     truncate: target => truncateSync(target, 0),
     unlink: unlinkSync,
   };
-  const target = resolveWriteTarget(path);
+  const target = options.noFollowTarget
+    ? join(resolveWriteTarget(dirname(path)), basename(path))
+    : resolveWriteTarget(path);
   assertResolvedTargetAllowed(path, target);
   const tmp = `${target}.ocx.${process.pid}.${nextAtomicTempSequence()}.tmp`;
   const releaseAcl = admitAtomicAclWork(target, tmp, io === undefined);
   let hardened = false;
   let tempWasHardenedBeforeContent = false;
+  const storageStore = io === undefined ? classifyAtomicWriteStore(path) : undefined;
+  const writeStartedAt = storageStore ? performance.now() : 0;
   try {
     if (io) ownsTemp = true;
     await effective.write(tmp, content);
@@ -633,7 +661,9 @@ export async function atomicWriteFileAsync(
       await syncParentDirectoryAsync(target);
     }
     forgetEphemeralSecretPath(tmp);
+    if (storageStore) recordStorageWrite(storageStore, performance.now() - writeStartedAt, false);
   } catch (cause) {
+    if (storageStore) recordStorageWrite(storageStore, performance.now() - writeStartedAt, true);
     if (!ownsTemp) throw cause;
     cleanupHarden = true;
     // The async ACL belt bounds the writer, but it is not evidence that icacls released this

@@ -6,11 +6,13 @@ import {
   deleteResponseSpill,
   markResponseSpillPublicationSuperseded,
   MAX_RESPONSE_SPILL_PAYLOAD_BYTES,
+  prepareSerializedResponseSpill,
   prospectiveResponseSpillBytes,
   responseSpillPayloadCap,
   responseSpillNow,
   type ResponseSpillPublicationControl,
   type ResponseSpillRef,
+  type SerializedResponseSpill,
   setResponseSpillUnlinkFailureObserver,
   writeResponseSpillDurably,
   writeResponseSpillDurablyAsync,
@@ -72,6 +74,7 @@ const MAX_PENDING_RESPONSE_SPILL_BYTES = MAX_RESPONSE_SPILL_PAYLOAD_BYTES;
 interface PendingResponseSpill {
   id: string;
   candidate: ResidentResponseState | null;
+  prepared: SerializedResponseSpill | null;
   supersededSpill?: ResponseSpillRef;
   directAdmission: boolean;
   running: boolean;
@@ -167,6 +170,7 @@ function releasePendingResponseSpill(job: PendingResponseSpill): void {
   pendingResponseSpills.delete(job);
   if (pendingResponseSpillById.get(job.id) === job) pendingResponseSpillById.delete(job.id);
   job.candidate = null;
+  job.prepared = null;
 }
 
 export function cancelPendingResponseSpill(id: string): ResponseSpillRef | undefined {
@@ -213,10 +217,13 @@ async function runPendingResponseSpill(job: PendingResponseSpill): Promise<void>
   let aclRetryFailureOrigin: ResponseSpillWriteFailureOrigin | null = null;
   try {
     const state = spillPayloadForResident(candidate);
+    const preSerialized = job.prepared ?? undefined;
+    job.prepared = null;
     try {
       ref = await writeResponseSpillDurablyAsync(job.id, state, {
         aclBudgetMs: responseSpillAsyncAclAttemptBudgetMs(),
         publicationControl: job.publicationControl,
+        ...(preSerialized ? { preSerialized } : {}),
       });
     } catch (error) {
       if (!windowsSecretAclApplies() || !isAclTimeout(error)) throw error;
@@ -227,6 +234,7 @@ async function runPendingResponseSpill(job: PendingResponseSpill): Promise<void>
           aclBudgetMs: responseSpillAsyncAclAttemptBudgetMs(),
           retryTimedOutOnce: true,
           publicationControl: job.publicationControl,
+          ...(preSerialized ? { preSerialized } : {}),
         });
       } catch (retryError) {
         exhaustedAclRetry = isAclTimeout(retryError);
@@ -289,7 +297,8 @@ export function queuePendingResponseSpill(
   // by as long as ACL hardening takes, which is the window the measured 6.8 GiB
   // accumulated in. Reclaim first, and only refuse if the peak footprint still does not
   // fit — an eviction pass can free a live continuation's worth of room.
-  const footprint = publicationFootprintBytes(id, candidate);
+  const prepared = prepareSerializedResponseSpill(id, spillPayloadForResident(candidate));
+  const footprint = (prepared?.bytes.byteLength ?? candidate.sizeBytes) * 2;
   // The superseded generation this job is about to own is already off `states` and not
   // yet on the job, so it is invisible to the walk. Price it here or admission decides
   // against a total that is short by a whole envelope.
@@ -307,6 +316,7 @@ export function queuePendingResponseSpill(
   const job: PendingResponseSpill = {
     id,
     candidate,
+    prepared,
     ...(inheritedSpill ? { supersededSpill: inheritedSpill } : {}),
     directAdmission: options.directAdmission === true,
     running: false,
@@ -416,7 +426,8 @@ function installShutdownFallbackSpill(
   // holding a temp and a destination at once. Re-reserve for its duration so the cap is
   // not blind exactly where the drain does its heaviest work, and settle in `finally` so
   // every return, throw and mismatch releases it.
-  const footprint = publicationFootprintBytes(job.id, candidate);
+  const prepared = prepareSerializedResponseSpill(job.id, spillPayloadForResident(candidate));
+  const footprint = (prepared?.bytes.byteLength ?? candidate.sizeBytes) * 2;
   reservedResponseSpillBytes += footprint;
   try {
     // Supersession released this job, so its superseded generation is no longer visible
@@ -442,7 +453,10 @@ function installShutdownFallbackSpill(
         throw Object.assign(new Error("Response spill shutdown fallback exceeds the durable disk cap"), { code: "ENOSPC" });
       }
     }
-    ref = writeResponseSpillDurably(job.id, spillPayloadForResident(candidate), { aclBudgetMs });
+    ref = writeResponseSpillDurably(job.id, spillPayloadForResident(candidate), {
+      aclBudgetMs,
+      ...(prepared ? { preSerialized: prepared } : {}),
+    });
     if (ref.payloadBytes > responseSpillPayloadCap()) {
       deleteResponseSpill(ref);
       ref = null;

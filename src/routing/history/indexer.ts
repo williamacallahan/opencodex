@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, lstatSync, renameSync, unlinkSync } from "node:f
 import { dirname } from "node:path";
 import { getConfigDir } from "../../config";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
+import { recordStorageWrite } from "../../lib/runtime-telemetry-store";
 import { UNDECLARED_WORKLOAD_SOURCES, type RequestAttributionFilter } from "../../server/request-attribution";
 import { upstreamDiagnosticLogProjection } from "../../server/request-log-terminal-status";
 import { cutPredecessorKey } from "../../usage/adjacent-cut-read";
@@ -124,6 +125,10 @@ const MAX_ASYNC_REFRESH_BUILDS = 4;
 // A ledger at or above this size is never rebuilt on the calling thread: an inline rebuild is work
 // proportional to the ledger, and one unbounded ingest froze the serving thread for minutes.
 const INLINE_REBUILD_MAX_BYTES = 64 * 1024 * 1024;
+// Bound retained WAL file size after checkpoints; a 1.3 GiB index previously grew a 276 MiB WAL.
+const HISTORY_WAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
+// Cap sync routing-time tail ingestion while an async reader refresh is already yielding in passes.
+const ROUTING_TAIL_WHILE_ASYNC_MAX_BYTES = 64 * 1024;
 
 /** The index is being rebuilt in the background; routing treats history as unknown meanwhile. */
 export class RequestHistoryIndexBusyError extends Error {
@@ -411,6 +416,7 @@ function destroyAndRecreate(path: string, reason: string): Database {
   removeIndexFiles(path, { mustRemove: true });
   const fresh = new Database(path, { create: true });
   fresh.exec("PRAGMA journal_mode = WAL");
+  fresh.exec(`PRAGMA journal_size_limit = ${HISTORY_WAL_SIZE_LIMIT_BYTES}`);
   fresh.exec("PRAGMA synchronous = NORMAL");
   fresh.exec("PRAGMA busy_timeout = 5000");
   resetAndCreateSchema(fresh);
@@ -435,6 +441,7 @@ function openIndexDb(): Database {
   try {
     handle = new Database(path, { create: true });
     handle.exec("PRAGMA journal_mode = WAL");
+    handle.exec(`PRAGMA journal_size_limit = ${HISTORY_WAL_SIZE_LIMIT_BYTES}`);
     // The index is rebuilt from the ledger, so a power loss that drops its last commits costs a replay,
     // not data; FULL would sync the WAL on every commit on the serving thread.
     handle.exec("PRAGMA synchronous = NORMAL");
@@ -443,6 +450,15 @@ function openIndexDb(): Database {
     // version's DDL to it first would build new indexes over the old file on the event loop.
     const storedVersion = storedSchemaVersion(handle);
     if (storedVersion === null || storedVersion === String(HISTORY_SCHEMA_VERSION)) handle.exec(HISTORY_DDL);
+    if (storedVersion === String(HISTORY_SCHEMA_VERSION)) {
+      try {
+        if (lstatSync(`${path}-wal`).size > HISTORY_WAL_SIZE_LIMIT_BYTES) {
+          const startedAt = performance.now();
+          handle.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          recordStorageWrite("routing_history", performance.now() - startedAt, false);
+        }
+      } catch { /* WAL absent or busy reader defers truncation */ }
+    }
     if (storedVersion === null) {
       // Fresh database: record the schema version so the next refresh treats
       // it as current instead of destroying the file we just created.
@@ -584,7 +600,15 @@ function fullRebuild(reason: string, revision: UsageLogRevision | null): Databas
   if (revision === null) return resetForMissingLedger(reason);
   const fresh = destroyAndRecreate(dbPath, reason);
   recordSourceMeta(fresh, revision);
-  const inserted = ingestSourceTail(fresh, revision.path, { offset: 0, inOversizedRecord: false }, { expected: revision, endOffset: Number(revision.size) });
+  const startedAt = performance.now();
+  let inserted: number;
+  try {
+    inserted = ingestSourceTail(fresh, revision.path, { offset: 0, inOversizedRecord: false }, { expected: revision, endOffset: Number(revision.size) });
+    recordStorageWrite("routing_history", performance.now() - startedAt, false);
+  } catch (error) {
+    recordStorageWrite("routing_history", performance.now() - startedAt, true);
+    throw error;
+  }
   const current = readIndexedMeta(fresh);
   setMeta(fresh, HISTORY_META_KEYS.indexedRows, inserted);
   setMeta(fresh, HISTORY_META_KEYS.indexedOffset, Math.max(current.indexedOffset, 0));
@@ -773,11 +797,18 @@ function refreshOnceLockedSync(caller: RefreshCaller, passBytes: number, limitOf
     // five minutes. A routing-time read leaves the rest for the next call; a reader loops.
     // A clean tail ingest proves the index is healthy: clear any earlier rebuild marker inside the
     // same SQLite transaction so status readers can distinguish rebuilds from tails.
-    ingestSourceTail(handle, revision.path, baseline, {
-      expected: revision,
-      endOffset: Math.min(tailNextOffset + passBytes, limitOffset),
-      clearLastErrorOnInsert: true,
-    });
+    const startedAt = performance.now();
+    try {
+      ingestSourceTail(handle, revision.path, baseline, {
+        expected: revision,
+        endOffset: Math.min(tailNextOffset + passBytes, limitOffset),
+        clearLastErrorOnInsert: true,
+      });
+      recordStorageWrite("routing_history", performance.now() - startedAt, false);
+    } catch (error) {
+      recordStorageWrite("routing_history", performance.now() - startedAt, true);
+      throw error;
+    }
   }
   return metaFor(handle);
 }
@@ -812,7 +843,8 @@ function refreshLockedSync(caller: RefreshCaller, passBytes: number, limitOffset
 export function openRequestHistoryIndexSync(): RequestHistoryIndexMeta {
   if (manualRebuild) throw new RequestHistoryIndexBusyError();
   try {
-    return refreshLockedSync("routing", ROUTING_TAIL_INGEST_MAX_BYTES);
+    const passBytes = openPromise !== null ? ROUTING_TAIL_WHILE_ASYNC_MAX_BYTES : ROUTING_TAIL_INGEST_MAX_BYTES;
+    return refreshLockedSync("routing", passBytes);
   } catch (error) {
     if (error instanceof RebuildHandedOff || error instanceof IntegrityHandedOff) throw new RequestHistoryIndexBusyError();
     throw error;

@@ -8,7 +8,7 @@
 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { atomicWriteFileNoFollow } from "../config/atomic-write";
+import { atomicWriteFileNoFollowAsync } from "../config/atomic-write";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
 import { readBoundedRegularFileSync } from "../lib/bounded-file-read";
 import { registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
@@ -22,7 +22,8 @@ export const MAX_AGY_AFFINITY_ENTRIES = 2_000;
 export const MAX_AGY_AFFINITY_FILE_BYTES = 1_048_576;
 
 const WRITE_DELAY_MS = 1_000;
-const TOUCH_WRITE_DELAY_MS = 60_000;
+const TOUCH_WRITE_DELAY_MS = 5 * 60_000;
+const PRUNE_INTERVAL_MS = 60_000;
 const FILENAME = "agy-session-affinity.json";
 const LOGIN_FENCE_DOMAIN = "opencodex/agy-affinity/login/v1\0";
 const SESSION_KEY_DOMAIN = "opencodex/agy-affinity/session/v1\0";
@@ -97,6 +98,17 @@ export function agyAffinityPath(home = getConfigDir()): string {
   return join(home, FILENAME);
 }
 
+function loginFenceSignature(snapshot: AgyAccountSnapshot | null): string {
+  const accounts = snapshot?.accounts;
+  if (!accounts || accounts.length === 0) return "";
+  let sig = "";
+  for (const account of accounts) {
+    if (account.paused === true || account.needsReauth === true || !account.credential) continue;
+    sig += `${account.id}\0${antigravityLoginIdentity(account.id, account.credential)}\n`;
+  }
+  return sig;
+}
+
 function loginFencesForSnapshot(snapshot: AgyAccountSnapshot | null): Map<string, string> {
   const fences = new Map<string, string>();
   for (const account of snapshot?.accounts ?? []) {
@@ -169,18 +181,30 @@ export class AgySessionAffinityStore {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private scheduledDelay: number | null = null;
   private writeChain: Promise<void> = Promise.resolve();
+  private cachedFenceKey: string | null = null;
+  private cachedFences = new Map<string, string>();
+  private lastPruneAt = -Infinity;
 
-  constructor(private readonly write = atomicWriteFileNoFollow) {
+  constructor(private readonly write?: (path: string, content: string) => void | Promise<void>) {
     stores.add(this);
     registerShutdownFlush();
+  }
+
+  private resolveFences(snapshot: AgyAccountSnapshot | null): { fences: Map<string, string>; changed: boolean } {
+    const key = loginFenceSignature(snapshot);
+    if (this.cachedFenceKey === key) return { fences: this.cachedFences, changed: false };
+    this.cachedFenceKey = key;
+    this.cachedFences = loginFencesForSnapshot(snapshot);
+    return { fences: this.cachedFences, changed: true };
   }
 
   private ensureLoaded(
     snapshot: AgyAccountSnapshot | null,
     now: number,
+    allowFullPrune: boolean,
   ): { home: string; fences: Map<string, string>; entries: Map<string, AgyAffinityEntry> } {
     const home = getConfigDir();
-    const fences = loginFencesForSnapshot(snapshot);
+    const { fences, changed: fencesChanged } = this.resolveFences(snapshot);
     if (this.loadedHome !== home) {
       if (this.timer) {
         clearTimeout(this.timer);
@@ -189,17 +213,21 @@ export class AgySessionAffinityStore {
       this.scheduledDelay = null;
       this.dirty = false;
       this.loadedHome = home;
+      this.lastPruneAt = now;
       this.entries = loadPersistedEntries(agyAffinityPath(home), fences, now, Math.max(Date.now(), now));
       return { home, fences, entries: this.entries };
     }
-    let pruned = false;
-    for (const [digest, entry] of this.entries) {
-      if (now - entry.lastUsedAt > AGY_AFFINITY_IDLE_TTL_MS || fences.get(entry.accountId) !== entry.loginFence) {
-        this.entries.delete(digest);
-        pruned = true;
+    if (allowFullPrune && (fencesChanged || now - this.lastPruneAt >= PRUNE_INTERVAL_MS || now < this.lastPruneAt)) {
+      this.lastPruneAt = now;
+      let pruned = false;
+      for (const [digest, entry] of this.entries) {
+        if (now - entry.lastUsedAt > AGY_AFFINITY_IDLE_TTL_MS || fences.get(entry.accountId) !== entry.loginFence) {
+          this.entries.delete(digest);
+          pruned = true;
+        }
       }
+      if (pruned) this.scheduleWrite(WRITE_DELAY_MS);
     }
-    if (pruned) this.scheduleWrite(WRITE_DELAY_MS);
     return { home, fences, entries: this.entries };
   }
 
@@ -222,7 +250,15 @@ export class AgySessionAffinityStore {
     snapshot: AgyAccountSnapshot | null = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY),
     now = Date.now(),
   ): AgyAffinityEntry | undefined {
-    return this.ensureLoaded(snapshot, now).entries.get(digest);
+    const { fences, entries } = this.ensureLoaded(snapshot, now, false);
+    const entry = entries.get(digest);
+    if (!entry) return undefined;
+    if (now - entry.lastUsedAt > AGY_AFFINITY_IDLE_TTL_MS || fences.get(entry.accountId) !== entry.loginFence) {
+      entries.delete(digest);
+      this.scheduleWrite(WRITE_DELAY_MS);
+      return undefined;
+    }
+    return entry;
   }
 
   /** Record or refresh a session's serving account affinity when that account holds an active login fence. */
@@ -232,7 +268,7 @@ export class AgySessionAffinityStore {
     snapshot: AgyAccountSnapshot | null = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY),
     now = Date.now(),
   ): void {
-    const { fences, entries } = this.ensureLoaded(snapshot, now);
+    const { fences, entries } = this.ensureLoaded(snapshot, now, true);
     const fence = fences.get(accountId);
     if (!fence) {
       if (entries.delete(digest)) this.scheduleWrite(WRITE_DELAY_MS);
@@ -254,6 +290,9 @@ export class AgySessionAffinityStore {
     this.scheduledDelay = null;
     this.dirty = false;
     this.loadedHome = null;
+    this.cachedFenceKey = null;
+    this.cachedFences.clear();
+    this.lastPruneAt = -Infinity;
     this.entries.clear();
   }
 
@@ -270,12 +309,14 @@ export class AgySessionAffinityStore {
     const home = this.loadedHome;
     const snapshotEntries: Record<string, AgyAffinityEntry> = {};
     for (const [digest, entry] of this.entries) snapshotEntries[digest] = { ...entry };
-    const payload = `${JSON.stringify({ version: 1, entries: snapshotEntries }, null, 2)}\n`;
+    const payload = `${JSON.stringify({ version: 1, entries: snapshotEntries })}\n`;
     this.dirty = false;
     const write = this.writeChain.then(async () => {
       await trackBackgroundWork(
         "agy-session-affinity-flush",
-        withConfigDirHardeningSettled(home, () => this.write(agyAffinityPath(home), payload)),
+        withConfigDirHardeningSettled(home, () =>
+          this.write ? this.write(agyAffinityPath(home), payload) : atomicWriteFileNoFollowAsync(agyAffinityPath(home), payload, home),
+        ),
       );
     }).catch(() => {
       if (this.loadedHome === home) this.dirty = true;

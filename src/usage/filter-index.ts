@@ -44,9 +44,10 @@
  */
 import { constants as sqliteConstants, Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { getConfigDir } from "../config";
+import { HISTORY_DIR_NAME } from "../routing/history/schema";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { didRunOptionalShutdownHooks } from "../lib/optional-shutdown-hooks";
 import { isPassiveRead } from "../lib/passive-read";
@@ -291,10 +292,28 @@ const ingestPassesByPath = new Map<string, number>();
 const rebuildRequestedPaths = new Set<string>();
 /** Index paths whose kept sidecars this process has already registered for uninstall. */
 const sidecarOwnershipChecked = new Set<string>();
+const legacyUsageFilterIndexSweepDone = new Set<string>();
 let testHooks: UsageFilterIndexTestHooks | null = null;
 
 export function usageFilterIndexPath(configDir: string): string {
-  return `${configDir.replace(/[\\/]+$/, "")}/${USAGE_FILTER_INDEX_DB_FILENAME}`;
+  return `${configDir.replace(/[\\/]+$/, "")}/${HISTORY_DIR_NAME}/${USAGE_FILTER_INDEX_DB_FILENAME}`;
+}
+
+function sweepLegacyVersionedFilterIndexes(dir: string, indexDir: string): void {
+  if (legacyUsageFilterIndexSweepDone.has(dir)) return;
+  legacyUsageFilterIndexSweepDone.add(dir);
+  for (let version = 7; version <= USAGE_FILTER_INDEX_SCHEMA_VERSION; version += 1) {
+    const rootLegacy = join(dir, `usage-filter-index-v${version}.sqlite`);
+    for (const suffix of ["", ...SQLITE_SIDECAR_SUFFIXES]) {
+      try { rmSync(`${rootLegacy}${suffix}`, { force: true }); } catch { /* best effort */ }
+    }
+    if (version < USAGE_FILTER_INDEX_SCHEMA_VERSION) {
+      const subLegacy = join(indexDir, `usage-filter-index-v${version}.sqlite`);
+      for (const suffix of ["", ...SQLITE_SIDECAR_SUFFIXES]) {
+        try { rmSync(`${subLegacy}${suffix}`, { force: true }); } catch { /* best effort */ }
+      }
+    }
+  }
 }
 
 function indexPathForCurrentHome(): string {
@@ -421,7 +440,13 @@ function openIndexForWrite(dir: string, path: string, busyTimeoutMs = SQLITE_BUS
     // private-file checks below still apply, and the stamp is judged on that handle exactly as usual.
     if (peeked === "walStateMissing") closeUsageFilterIndexReader();
   }
-  if (!extendOnly) preparePrivateSqliteDatabase(path);
+  if (!extendOnly) {
+    const indexDir = dirname(path);
+    mkdirSync(indexDir, { recursive: true, mode: 0o700 });
+    recordOwnedConfigPath(dir, indexDir);
+    sweepLegacyVersionedFilterIndexes(dir, indexDir);
+    preparePrivateSqliteDatabase(path);
+  }
   let db: Database;
   try {
     db = new Database(path, { create: !extendOnly });
@@ -1540,6 +1565,7 @@ function candidatePager(
 
 /** The read handed to a caller: pagers that borrow the shared connection one page at a time. */
 function candidateRead(
+  dir: string,
   path: string,
   snapshot: UsageFilterIndexSnapshot,
   generationId: number,
@@ -1547,7 +1573,7 @@ function candidateRead(
   held: LedgerPublication | undefined,
 ): UsageFilterCandidateRead {
   const owner: PagerOwner = { closed: false };
-  const assertCurrent = (): void => assertPublicationHeld(() => dirname(path), held);
+  const assertCurrent = (): void => assertPublicationHeld(dir, held);
   const pager = candidatePager(owner, assertCurrent, path, snapshot, generationId, query);
   return {
     snapshot,
@@ -1593,7 +1619,7 @@ async function readActive(
     };
     return { snapshot, generationId };
   }));
-  return candidateRead(path, snapshot, generationId, query, publication);
+  return candidateRead(dir, path, snapshot, generationId, query, publication);
 }
 
 /**
@@ -1762,11 +1788,14 @@ function passiveSnapshot(path: string): { snapshot: UsageFilterIndexSnapshot; ge
 export async function readUsageFilterCandidatesPassive(
   query: UsageFilterIndexQuery,
 ): Promise<UsageFilterCandidateRead | null> {
-  const path = existingIndexPath();
-  if (path === null) return null;
+  const dir = getConfigDir();
+  const path = usageFilterIndexPath(dir);
+  releaseStaleUsageFilterIndexReader(path);
+  if (!existsSync(path)) return null;
+  if (["-wal", "-shm"].some(suffix => !existsSync(`${path}${suffix}`))) return null;
   // Before any SQLite access, so a lock or an unreadable file cannot make a seen change be forgotten.
   observeLiveRevision(path, currentUsageLogRevision());
-  const publication = currentLedgerPublication(() => dirname(path));
+  const publication = currentLedgerPublication(dir);
   try {
     const { snapshot: first } = passiveSnapshot(path);
     // The exact revision match already proves the ledger is the one indexed; the empty read keeps
@@ -1785,8 +1814,8 @@ export async function readUsageFilterCandidatesPassive(
       || snapshot.processedThroughDigest !== first.processedThroughDigest) {
       throw new UsageLedgerRebuildRequiredError("content_changed");
     }
-    assertPublicationHeld(() => dirname(path), publication);
-    return candidateRead(path, snapshot, generationId, query, publication);
+    assertPublicationHeld(dir, publication);
+    return candidateRead(dir, path, snapshot, generationId, query, publication);
   } catch {
     return null;
   }
@@ -1980,6 +2009,7 @@ export function resetUsageFilterIndexForTests(): void {
   ingestPassesByPath.clear();
   rebuildRequestedPaths.clear();
   sidecarOwnershipChecked.clear();
+  legacyUsageFilterIndexSweepDone.clear();
   closeUsageFilterIndexReader();
   testHooks = null;
 }

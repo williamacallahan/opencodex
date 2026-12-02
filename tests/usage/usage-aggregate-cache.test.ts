@@ -228,7 +228,7 @@ describe("retained usage aggregate cache", () => {
     const path = join(testDir, "usage.jsonl");
     writeFileSync(path, line("a"));
     // A directory where the index file belongs makes the index unusable, so the filter streams.
-    mkdirSync(usageFilterIndexPath(testDir));
+    mkdirSync(usageFilterIndexPath(testDir), { recursive: true });
     const filter = { provider: "openai" };
     const scans = spyOn(usageLedgerScannerModule, "scanUsageLedgerCooperatively");
     try {
@@ -272,7 +272,7 @@ describe("retained usage aggregate cache", () => {
   test("an append observed on a streaming answer leaves it dated until a new build publishes", async () => {
     const path = join(testDir, "usage.jsonl");
     writeFileSync(path, line("a"));
-    mkdirSync(usageFilterIndexPath(testDir));
+    mkdirSync(usageFilterIndexPath(testDir), { recursive: true });
     const filter = { provider: "openai" };
     await expect(getFilteredUsageAggregate(filter, undefined, "background")).rejects.toBeInstanceOf(UsageColdReadPendingError);
     await settleUsageColdRebuildForTests();
