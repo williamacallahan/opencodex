@@ -432,7 +432,7 @@ follow the same strike rule without an inline retry, never marking shared-quota 
 releases the account's bindings (a release re-reads each session's prompt cache elsewhere), and a detour commit never rebinds after
 the deadline expires. A session's second refused request on its bound account
 within `ANTHROPIC_DETOUR_GRACE_MS` proposes a move (`anthropic-session-moves.ts`, 60 s, bounded): its next requests detour to the
-sibling, the binding moving only on its 2xx under the same reset generation; any other 2xx or its 429 drops it. One strike per request;
+sibling, the binding moving only on its 2xx under the same reset generation; any other 2xx drops it, and the sibling's 429 or 5xx (seen at `bindAnthropicRefusalCredentialForSend`) or a 60 s lapse drops it with the refusals that raised it, so a fresh move needs two new refusals. A request never proposes a move back to the account it began on. One strike per request;
 a valid Retry-After always sets its deadline, including on an inline retry. Success clears strikes
 only for the credential generation that physically sent it. Timer rounding at the captured retry deadline permits that
 retry, while a concurrent admission-pause extension still blocks it. Headerless/invalid-hint

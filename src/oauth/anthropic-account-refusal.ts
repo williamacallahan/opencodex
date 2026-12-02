@@ -33,12 +33,17 @@ export function bindAnthropicRefusalCredential(response: Response, snapshot: OAu
 /** Retain the pre-send owner even when stale; binding a returned response cannot renew its authority. */
 export function bindAnthropicRefusalCredentialForSend(response: Response, owner: AnthropicPhysicalSendOwnership, providerAccountUuid?: string): void {
   responseCredentials.set(response, Object.freeze({ ...owner, providerAccountUuid, checkProviderUuid: arguments.length >= 3 }));
-  if (response.ok && anthropicRefusalCredentialIsCurrent(response, owner.provider, owner.accountId)) {
-    anthropicRatePolicyFor(owner.provider).noteAnthropicRateSuccess(owner.accountId);
-    // The one 2xx site: a chat's proposed move off a refusing account is settled by the account that answered it.
-    const move = owner.sessionKey ? anthropicSessionMovesFor(owner.provider).served(owner.sessionKey, owner.accountId, Date.now()) : undefined;
-    if (move) anthropicRoutingFor(owner.provider).moveAnthropicSessionAffinity(owner.sessionKey, move.from, move.to, move.resetGeneration);
+  if (!response.ok && response.status < 500) return;
+  if (!anthropicRefusalCredentialIsCurrent(response, owner.provider, owner.accountId)) return;
+  if (!response.ok) {
+    // The one 5xx site (native Messages, Responses and sidecar sends all bind here): a sibling failing the chat releases its proposal.
+    if (owner.sessionKey) anthropicSessionMovesFor(owner.provider).cancel(owner.sessionKey, owner.accountId);
+    return;
   }
+  anthropicRatePolicyFor(owner.provider).noteAnthropicRateSuccess(owner.accountId);
+  // The one 2xx site: a chat's proposed move off a refusing account is settled by the account that answered it.
+  const move = owner.sessionKey ? anthropicSessionMovesFor(owner.provider).served(owner.sessionKey, owner.accountId, Date.now()) : undefined;
+  if (move) anthropicRoutingFor(owner.provider).moveAnthropicSessionAffinity(owner.sessionKey, move.from, move.to, move.resetGeneration);
 }
 
 /** Preserve the original send proof across internal error normalization, without renewing it. */
@@ -228,7 +233,9 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       const moveOwed = refuseSession(countStrike && !!alternate);
       if (!options.canRetry) {
         const route = decision ? `route:#${decision.position} ` : "";
-        if (moveOwed && alternate) {
+        // Never back to the account this request began on: after a detour that account just refused it.
+        const beganOn = options.requestKey ? retryStatesByInstance.get(instance)?.get(options.requestKey)?.firstAccountId : undefined;
+        if (moveOwed && alternate && alternate !== beganOn) {
           refuseSession(false, alternate);
           console.warn(`[${instance}-pool] ${route}429 (${kind}) on ${formatAnthropicAccountOrdinal(sent.accountId)} twice for one session;`
             + ` moving that session to ${formatAnthropicAccountOrdinal(alternate)} once it serves it`);
