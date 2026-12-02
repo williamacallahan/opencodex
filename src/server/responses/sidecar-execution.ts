@@ -1,7 +1,7 @@
 import { carryProxyError } from "../../lib/client-error-body";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { createAnthropicThinkingRecovery } from "./anthropic-thinking-recovery";
-import { rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
+import { carryAnthropicRefusalCredential, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
 import type { ResponsesRequestContext } from "./core-options";
 import type { PreparedResponsesRequest } from "./request-prepare";
 import type { ResponsesTransport } from "./request-transport";
@@ -660,6 +660,7 @@ export async function executeResponsesSidecars(
       });
       // The wrapper is a new object; a verified plan refusal keeps its provenance across it.
       if (isVerifiedModelNotInPlanResponse(imgResponse)) markVerifiedModelNotInPlanResponse(tracked);
+      carryAnthropicRefusalCredential(imgResponse, tracked);
       return carryProxyError(imgResponse, tracked);
     }
     releaseSearchProbeLease();
@@ -804,6 +805,7 @@ export async function executeResponsesSidecars(
         headers: wsResponse.headers,
       });
       if (isVerifiedModelNotInPlanResponse(wsResponse)) markVerifiedModelNotInPlanResponse(tracked);
+      carryAnthropicRefusalCredential(wsResponse, tracked);
       return carryProxyError(wsResponse, tracked);
     }
     releaseSearchProbeLease();

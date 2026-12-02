@@ -20,6 +20,7 @@ const responseCredentials = new WeakMap<Response, AnthropicPhysicalSendOwnership
 type RetryState = { firstAccountId: string; sameAccount: boolean; detour: boolean };
 const retryStatesByInstance = new Map<AnthropicInstanceId, WeakMap<object, RetryState>>();
 const strikeCountedRequests = new WeakMap<object, Set<string>>();
+const moveCountedRequests = new WeakMap<object, Set<string>>();
 const verdicts = new WeakMap<Response, Promise<boolean>>();
 
 /** Legacy compatibility only; physical callers must capture ownership before fetch and use ForSend. */
@@ -252,10 +253,17 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       // counted: it would outlive the moment and owe a move later on one refusal. The move is only
       // proposed, where this request has no same-account retry left; the sibling's 2xx applies it.
       const sessionKey = options.sessionKey;
+      const moveKey = strikeKey && sessionKey ? `${sent.accountId}\0${sessionKey}` : null;
+      const countMove = !!alternate && (!strikeKey || !moveKey || !moveCountedRequests.get(strikeKey)?.has(moveKey));
+      if (strikeKey && moveKey && countMove) {
+        let seenMoves = moveCountedRequests.get(strikeKey);
+        if (!seenMoves) { seenMoves = new Set(); moveCountedRequests.set(strikeKey, seenMoves); }
+        seenMoves.add(moveKey);
+      }
       const refuseSession = (counted: boolean, to?: string): boolean => !!sessionKey && anthropicSessionMovesFor(instance).refused({
         sessionKey, accountId: sent.accountId, now, resetGeneration: routing.affinityResetGeneration(), counted, to,
       });
-      const moveOwed = refuseSession(countStrike && !!alternate);
+      const moveOwed = refuseSession(countMove);
       const beganOn = options.requestKey ? retryStatesByInstance.get(instance)?.get(options.requestKey)?.firstAccountId : undefined;
       const releaseCold = () => { if (sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(sessionKey, beganOn ?? sent.accountId); };
       if (!options.canRetry) {

@@ -1468,14 +1468,44 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     committed: OAuthAccountSelection,
     options: AnthropicSelectionRoutingOptions,
   ): boolean {
-    if (!admitted(options.config)) return false;
+    const finalizeManualPreference = (now: number, committedOk: boolean): void => {
+      const restored = clearedManualBeforeCommit;
+      clearedManualBeforeCommit = null;
+      if (manualPreference === undefined) {
+        if (committedOk) manualPreference = null;
+        return;
+      }
+      const keep = (candidateId: string) =>
+        !committedOk || (options.reason !== "manual" && candidateId !== accountId && anthropicSteerUntil(candidateId, now) !== undefined);
+      if (restored
+        && restored.before.storeAccountId === expectedSelection.accountId
+        && restored.before.revision === expectedSelection.revision
+        && restored.after.accountId === committed.accountId
+        && restored.after.revision === committed.revision) {
+        if (keep(restored.before.accountId)) {
+          manualPreference = { accountId: restored.before.accountId, storeAccountId: committed.accountId, revision: committed.revision };
+        }
+      } else if (manualPreference
+        && manualPreference.storeAccountId === expectedSelection.accountId
+        && manualPreference.revision === expectedSelection.revision
+        && !keep(manualPreference.accountId)) {
+        manualPreference = null;
+      }
+    };
     const now = Date.now();
+    if (!admitted(options.config)) { finalizeManualPreference(now, false); return false; }
     const set = getAccountSet(PROVIDER);
     const targetAccount = set?.accounts.find(account => account.id === accountId);
     if (!set || targetAccount?.paused || committed.accountId !== accountId
       || ((options.routeDecision || isAnthropicAccountPoolEnabled(options.config) || options.intent === "serve")
-        && !admittedCandidates(set, now, options.model, options.routeDecision ?? null, "own", { widen: true }).includes(accountId))) return false;
-    if (set.activeAccountId !== committed.accountId || set.selectionRevision !== committed.revision) return false;
+        && !admittedCandidates(set, now, options.model, options.routeDecision ?? null, "own", { widen: true }).includes(accountId))) {
+      finalizeManualPreference(now, false);
+      return false;
+    }
+    if (set.activeAccountId !== committed.accountId || set.selectionRevision !== committed.revision) {
+      finalizeManualPreference(now, false);
+      return false;
+    }
     if (isAnthropicAccountPoolEnabled(options.config)) {
       // Only a placement the ring made, or an operator's pick, advances it. A keyless turn on the active
       // account or a refusal's alternate is not a placement, and re-seeding the ring for one cleared its
@@ -1506,28 +1536,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         }
       }
     }
-    const restored = clearedManualBeforeCommit;
-    clearedManualBeforeCommit = null;
-    if (manualPreference === undefined) {
-      manualPreference = null;
-    } else if (restored
-      && restored.before.storeAccountId === expectedSelection.accountId
-      && restored.before.revision === expectedSelection.revision
-      && restored.after.accountId === committed.accountId
-      && restored.after.revision === committed.revision) {
-      if (options.reason !== "manual" && options.intent === "place"
-        && restored.before.accountId !== accountId
-        && anthropicSteerUntil(restored.before.accountId, now) !== undefined) {
-        manualPreference = { accountId: restored.before.accountId, storeAccountId: committed.accountId, revision: committed.revision };
-      }
-    } else if (manualPreference
-      && manualPreference.storeAccountId === expectedSelection.accountId
-      && manualPreference.revision === expectedSelection.revision) {
-      const keepSteered = options.reason !== "manual" && options.intent === "place"
-        && manualPreference.accountId !== accountId
-        && anthropicSteerUntil(manualPreference.accountId, now) !== undefined;
-      if (!keepSteered) manualPreference = null;
-    }
+    finalizeManualPreference(now, true);
     return true;
   }
 
