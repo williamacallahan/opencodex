@@ -48,26 +48,33 @@ function createAnthropicSessionMoves(instance: AnthropicInstanceId) {
     return owed;
   }
 
+  /** Drop a proposal that will not be applied, with the refusals that raised it: a fresh move needs two new refusals. */
+  function drop(sessionKey: string, proposal: Proposal): void {
+    proposals?.delete(sessionKey);
+    tally?.delete(`${proposal.from}\0${sessionKey}`);
+  }
+
   /** A 2xx for the chat settles its proposal: it is returned for the caller to apply when `accountId` is the proposed sibling, and voided otherwise. */
   function served(sessionKey: string, accountId: string, now: number): AnthropicSessionMove | undefined {
     const proposal = proposals?.get(sessionKey);
     if (!proposal) return undefined;
-    proposals!.delete(sessionKey);
-    if (proposal.to !== accountId || now - proposal.lastAt > ANTHROPIC_MOVE_PROPOSAL_TTL_MS) return undefined;
-    tally?.delete(`${proposal.from}\0${sessionKey}`);
-    return proposal;
+    if (proposal.to !== accountId) { proposals!.delete(sessionKey); return undefined; }
+    drop(sessionKey, proposal);
+    return now - proposal.lastAt > ANTHROPIC_MOVE_PROPOSAL_TTL_MS ? undefined : proposal;
   }
 
-  /** The sibling refused the chat too: nothing is owed to it. */
+  /** The sibling failed the chat (a 429, or a 5xx response): nothing is owed to it and the refusals that proposed it are spent. */
   function cancel(sessionKey: string, accountId: string): void {
-    if (proposals?.get(sessionKey)?.to === accountId) proposals.delete(sessionKey);
+    const proposal = proposals?.get(sessionKey);
+    if (proposal?.to === accountId) drop(sessionKey, proposal);
   }
 
-  /** Where the chat's next request goes while it is still bound to `from`, or undefined. */
+  /** Where the chat's next request goes while it is still bound to `from`, or undefined. A lapsed proposal is dropped here. */
   function proposedTarget(sessionKey: string, from: string, now: number, resetGeneration: number): string | undefined {
     const proposal = proposals?.get(sessionKey);
-    return proposal && proposal.from === from && proposal.resetGeneration === resetGeneration
-      && now - proposal.lastAt <= ANTHROPIC_MOVE_PROPOSAL_TTL_MS ? proposal.to : undefined;
+    if (!proposal) return undefined;
+    if (now - proposal.lastAt > ANTHROPIC_MOVE_PROPOSAL_TTL_MS) { drop(sessionKey, proposal); return undefined; }
+    return proposal.from === from && proposal.resetGeneration === resetGeneration ? proposal.to : undefined;
   }
 
   function clear(): void { tally = undefined; proposals = undefined; }
