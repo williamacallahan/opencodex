@@ -309,9 +309,10 @@ export function chooseAgy503RetryAccount(
 export function chooseAlternateAgyOwnerOnRefreshFailure(
   failedAccountId: string,
   project: string | undefined,
+  model?: string,
   now = Date.now(),
 ): string | undefined {
-  return chooseAgy503RetryAccount(failedAccountId, project, now);
+  return chooseAgy503RetryAccount(failedAccountId, project, model, now);
 }
 
 /** The project a roster row owns: what Google told its current sign-in, else its stored project. */

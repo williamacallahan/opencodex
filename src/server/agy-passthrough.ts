@@ -937,7 +937,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       // A client that left during the refresh is a cancellation, not a pool failure.
       if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
       const alternateId = parts.recheckRun === undefined
-        ? chooseAlternateAgyOwnerOnRefreshFailure(activeAccountId, project)
+        ? chooseAlternateAgyOwnerOnRefreshFailure(activeAccountId, project, body.model)
         : undefined;
       if (!alternateId) return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
       try {
