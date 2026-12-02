@@ -9,6 +9,7 @@
  * They run as passive reads (`src/lib/passive-read.ts`): no discovery, config write or diagnostic (#6959).
  */
 import type { OcxConfig } from "../../types";
+import { markLinkManagementRelayRequest } from "../auth-cors";
 import { handleManagementAPI, type ManagementApiDeps } from "../management-api";
 import type { ManagementSessionControl } from "../management-auth";
 import { runPassiveRead } from "../../lib/passive-read";
@@ -98,6 +99,7 @@ export async function handleLinkManagementRequest(
     method: "GET",
     headers: { accept: "application/json", host: "127.0.0.1" },
   });
+  markLinkManagementRelayRequest(inner);
   const response = await runPassiveRead(() =>
     handleManagementAPI(inner, local, config, deps, undefined, sessionControl, { trustedLoopback: false }));
   if (!response) return notFound();
