@@ -98,6 +98,8 @@ export interface PassthroughBodyGuard {
   /** Strict relay preserves wire bytes; decoding is bounded usage observation only. */
   verbatim?: { status: number; inspectSse: boolean; contentEncoding?: string | null };
   onPrefill?: ((message: unknown) => void) & { usage?: (usage: OcxUsage | undefined) => void };
+  /** One-shot callback fired as soon as the first generation SSE event is decoded (including compressed SSE). */
+  onFirstOutput?: () => void;
 }
 
 export type PassthroughCloseReason = "terminal" | "client_cancel" | "body_stall" | "body_overflow";
@@ -160,6 +162,7 @@ export function tapAnthropicSseForLog(
   // stop_reason of the latest message event the client received as a complete SSE event. Any
   // later message event (resumed content) clears it; pings and comments do not.
   let lastDeliveredStop: string | null = null;
+  let firstOutputNotified = false;
   // A frame is evidence of an event only when its payload type and its event name agree (or the
   // event line is absent): clients and the non-stream fold dispatch on the event name.
   const named = (event: string | null, data: Rec, type: string) => data.type === type && (event === null || event === type);
@@ -182,6 +185,10 @@ export function tapAnthropicSseForLog(
       return;
     }
     recordGenerationEvent(logCtx, data.type);
+    if (!firstOutputNotified && logCtx.generationStartedAt !== undefined) {
+      firstOutputNotified = true;
+      try { guard?.onFirstOutput?.(); } catch { /* metrics must not break the stream */ }
+    }
     if (data.type === "message_start" && isRec(data.message) && isRec(data.message.usage)) {
       if (delivered && named(event, data, "message_start")) guard?.onPrefill?.(data.message);
       usageAcc = { ...usageAcc, ...data.message.usage };
@@ -769,4 +776,31 @@ export function estimateClaudeRequestTokens(
     ? 0
     : estimateTokensFromCharacterCounts(totalChars - totalCjk, totalCjk, modelId);
   return Math.max(1, textTokens + attachmentTokens);
+}
+
+/** Relay an upstream body unchanged, recording first output on its first non-empty chunk once `ready`. */
+export function observeFirstChunk(
+  body: ReadableStream<Uint8Array>,
+  onFirst: () => void,
+  ready = () => true,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let seen = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      if (!seen && value.byteLength > 0 && ready()) {
+        seen = true;
+        onFirst();
+      }
+      controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
 }

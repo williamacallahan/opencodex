@@ -25,7 +25,8 @@ import { beginInferenceAttempt } from "./inference/attempt";
 import { isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
-import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, recordFirstOutput, type RequestLogContext } from "./request-log";
+import type { RequestMetricsRecorder } from "./request-metrics";
 import {
   createSettledPassthroughBody,
   createPassthroughPayloadObserver,
@@ -78,6 +79,7 @@ export interface VibePassthroughContext {
   readonly policy: RequestPolicyView;
   readonly draining: boolean;
   readonly server?: Parameters<typeof disableResponsesRequestTimeout>[1];
+  readonly requestMetrics?: RequestMetricsRecorder;
 }
 
 interface VibeRouteMatch {
@@ -240,54 +242,66 @@ function buildOutgoingHeaders(source: Headers, upstreamApiKey: string): Headers 
 
 export async function handleVibePassthrough(req: Request, ctx: VibePassthroughContext): Promise<Response> {
   const { config, policy } = ctx;
+  const arrivedAt = Date.now();
+  const refuseLocal = (status: number, message: string, headers: Record<string, string> = {}): Response => {
+    if (ctx.requestMetrics && status >= 400) {
+      ctx.requestMetrics.recordFinalRequest({
+        protocol: "vibe",
+        status,
+        durationMs: Math.max(0, Date.now() - arrivedAt),
+        failureCause: status === 499 ? "client-cancelled" : "local-refusal",
+      });
+    }
+    return refuse(status, message, headers);
+  };
   const route = classifyVibeRoute(req, config);
   if ("kind" in route) {
-    if (route.kind === "not-found") return refuse(404, "unknown Mistral Vibe pass-through path");
+    if (route.kind === "not-found") return refuseLocal(404, "unknown Mistral Vibe pass-through path");
     if (req.headers.has("origin") || [...req.headers.keys()].some(name => name.startsWith("sec-fetch-"))) {
-      return refuse(403, "the Mistral Vibe pool serves only native Mistral Vibe CLI requests");
+      return refuseLocal(403, "the Mistral Vibe pool serves only native Mistral Vibe CLI requests");
     }
     // Authenticate before exposing 405 on valid paths when auth is required.
     const authorization = req.headers.get("authorization") ?? "";
     if (isApiAuthRequired(policy) && (!/^Bearer \S+$/i.test(authorization) || !resolveApiAuth(req, policy))) {
-      return refuse(401, "opencodex API key required for /vibe pass-through");
+      return refuseLocal(401, "opencodex API key required for /vibe pass-through");
     }
     if (!isApiAuthRequired(policy) && !isLoopbackRequestHost(req.headers.get("Host"))) {
-      return refuse(403, "non-loopback Host header rejected");
+      return refuseLocal(403, "non-loopback Host header rejected");
     }
-    return refuse(405, `Mistral Vibe ${route.allow} endpoint only`, { allow: route.allow });
+    return refuseLocal(405, `Mistral Vibe ${route.allow} endpoint only`, { allow: route.allow });
   }
-  if (ctx.draining) return refuse(503, "hub is restarting");
+  if (ctx.draining) return refuseLocal(503, "hub is restarting");
 
   const authorization = req.headers.get("authorization") ?? "";
   if (isApiAuthRequired(policy) && !/^Bearer \S+$/i.test(authorization)) {
-    return refuse(401, "opencodex Bearer API key required in Authorization header");
+    return refuseLocal(401, "opencodex Bearer API key required in Authorization header");
   }
   const admission: DataPlaneAdmission | null = resolveApiAuth(req, policy);
-  if (!admission) return refuse(401, "opencodex API key required for /vibe pass-through");
+  if (!admission) return refuseLocal(401, "opencodex API key required for /vibe pass-through");
   if (!isApiAuthRequired(policy) && !isLoopbackRequestHost(req.headers.get("Host"))) {
-    return refuse(403, "non-loopback Host header rejected");
+    return refuseLocal(403, "non-loopback Host header rejected");
   }
 
   const keyEntry = admission.kind === "configured" ? config.apiKeys?.find(entry => entry.id === admission.keyId) : undefined;
   if (!scopeAllowsProvider(resolveAdmissionModelScope(config, admission), VIBE_PROVIDER_ID)) {
-    return refuse(403, "this opencodex key may not use the Mistral Vibe pool");
+    return refuseLocal(403, "this opencodex key may not use the Mistral Vibe pool");
   }
   if (req.headers.has("origin") || [...req.headers.keys()].some(name => name.startsWith("sec-fetch-"))) {
-    return refuse(403, "the Mistral Vibe pool serves only native Mistral Vibe CLI requests");
+    return refuseLocal(403, "the Mistral Vibe pool serves only native Mistral Vibe CLI requests");
   }
   const userAgent = req.headers.get("user-agent") ?? "";
   if (!isAllowedVibeUserAgent(userAgent, route.uaPolicy)) {
-    return refuse(403, "the Mistral Vibe pool serves only genuine Mistral Vibe CLI clients");
+    return refuseLocal(403, "the Mistral Vibe pool serves only genuine Mistral Vibe CLI clients");
   }
   if (!nativeHarnessOnly()) {
-    return refuse(503, "the /vibe pass-through requires nativeHarnessOnly on this hub");
+    return refuseLocal(503, "the /vibe pass-through requires nativeHarnessOnly on this hub");
   }
 
   if (route.method === "POST" && vibeUploadsInFlight >= vibeMaxConcurrentUploads) {
-    return refuse(503, "too many Mistral Vibe uploads are in flight; retry");
+    return refuseLocal(503, "too many Mistral Vibe uploads are in flight; retry");
   }
   const lease = tryAdmitTurn(undefined, req.signal);
-  if (!lease) return refuse(503, "hub is at its active-turn limit or restarting");
+  if (!lease) return refuseLocal(503, "hub is at its active-turn limit or restarting");
   let uploadSlotHeld = false;
   if (route.method === "POST") {
     vibeUploadsInFlight += 1;
@@ -318,25 +332,37 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
       }, vibeUploadDeadlineMs);
       let bytes: Uint8Array<ArrayBuffer> | null;
       try {
-        bytes = await readBoundedRequestBytes(req, MAX_VIBE_REQUEST_BYTES, uploadAbort.signal);
+        bytes = await readBoundedRequestBytes(req, MAX_VIBE_REQUEST_BYTES, uploadAbort.signal, {
+          chunkIdleTimeoutMs: Math.min(20_000, vibeUploadDeadlineMs),
+          onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
+        });
       } finally {
         clearTimeout(uploadDeadline);
         req.signal.removeEventListener("abort", abortUploadOnClientAbort);
         releaseUploadSlot();
       }
       if (bytes === null) {
-        if (uploadTerminal === "client-abort") return refuse(499, "request cancelled");
-        if (uploadTerminal === "timeout") return refuse(408, "the request body did not finish uploading before the pass-through deadline");
-        return refuse(413, "request body exceeds the pass-through limit");
+        if (uploadTerminal === "client-abort") return refuseLocal(499, "request cancelled");
+        if (uploadTerminal === "timeout") return refuseLocal(408, "the request body did not finish uploading before the pass-through deadline");
+        return refuseLocal(413, "request body exceeds the pass-through limit");
       }
-      if (req.signal.aborted) return refuse(499, "request cancelled");
+      if (req.signal.aborted) return refuseLocal(499, "request cancelled");
       requestBytes = bytes;
     }
 
     const affinityHeader = req.headers.get("x-affinity");
     const providerRow = config.providers[VIBE_PROVIDER_ID];
     const initialChoice = chooseVibeKey(providerRow, affinityHeader);
-    if (initialChoice.kind !== "key") return keyChoiceRefusal(initialChoice);
+    if (initialChoice.kind !== "key") {
+      const choiceResp = keyChoiceRefusal(initialChoice);
+      ctx.requestMetrics?.recordFinalRequest({
+        protocol: "vibe",
+        status: choiceResp.status,
+        durationMs: Math.max(0, Date.now() - arrivedAt),
+        failureCause: "local-refusal",
+      });
+      return choiceResp;
+    }
 
     const modelCheck = route.isInference
       ? await extractModelReadOnly(requestBytes, req.headers.get("content-encoding"))
@@ -360,6 +386,8 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
       model: inferredModel,
       provider: VIBE_PROVIDER_ID,
       accountLogLabel: initialChoice.accountLogLabel,
+      ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
+      metricsProtocol: "vibe",
       ...admissionFields(admission),
     };
 
@@ -394,11 +422,14 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     }, error);
 
     const responseFor = (response: Response) => route.isInference ? withRequestLogId(response, requestId) : response;
+    let pinnedAddress: { address: string; family: number } | undefined;
     try {
-      await resolvePublicAddresses(route.targetUrl.toString(), {
+      const resolved = await resolvePublicAddresses(route.targetUrl.toString(), {
         context: "Mistral Vibe upstream",
         allowPrivateNetwork: providerRow?.allowPrivateNetwork === true,
+        cacheTtlMs: 60_000,
       });
+      pinnedAddress = resolved.addresses[0];
     } catch (error) {
       failLog("unknown", error);
       settle(502);
@@ -460,6 +491,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         undefined,
         route.method,
         () => noteAttemptSend(inferenceAttempt?.attempt, undefined),
+        pinnedAddress,
       );
     } catch (error) {
       const response = retryAfterFailure(error, "unknown");
@@ -594,11 +626,19 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     }))
     : baseStream;
 
+  const recordVibeFirstOutput = upstream.status >= 200 && upstream.status < 300;
+  let vibeFirstOutputSeen = false;
   const reusedSocket = upstream.reusedSocket;
   const response = responseFor(new Response(
     createSettledPassthroughBody({
       source,
       settle,
+      onChunk: chunk => {
+        if (recordVibeFirstOutput && !vibeFirstOutputSeen && chunk.byteLength > 0) {
+          vibeFirstOutputSeen = true;
+          recordFirstOutput(logCtx, start);
+        }
+      },
       abort: () => controller.abort(),
       isAborted: () => req.signal.aborted,
       onError: error => failLog("body", error, reusedSocket),

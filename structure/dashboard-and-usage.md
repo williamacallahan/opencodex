@@ -371,7 +371,7 @@ calls the injected recorder once from `addFinalRequestLog`; the management route
 snapshot capability. There is no module-global active registry, timer, outbound connection, scrape-time
 log scan, or persistence. Restart creates a fresh owner, resets every counter/histogram, and changes
 `opencodex_metrics_process_start_time_seconds`.
-The opt-in owner also renders four Kiro quota gauges from fresh, identity-matched cached observations in `src/providers/kiro-quota-metrics.ts`. It emits at most 32 distinct opaque account labels and makes no scrape-time upstream call; missing, future-dated, expired, or reset-passed evidence emits no sample.
+The opt-in owner also renders bounded runtime telemetry (memory segments, active turns/session lanes, inbound body admission, event-loop delay/stalls, response continuation hot/spilled state and spill events, storage write latency/failures, usage ledger pressure, upstream failures, and 15-second-memoized passive pool account states) via `src/server/runtime-metrics-collector.ts` and `src/lib/runtime-telemetry-store.ts` with no scrape-time upstream calls.
 
 The label vocabularies are closed: protocol is `responses`, `chat`, `messages`, or `unknown`; result
 is `completed`, `failed`, `incomplete`, or `aborted`; recovery is one of the coarse classes listed in

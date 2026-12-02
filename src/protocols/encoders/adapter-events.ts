@@ -340,7 +340,8 @@ export function encodeAdapterEventStream(
     const nonEmpty = event.type === "text_delta" ? event.text.length > 0
       : event.type === "thinking_delta" ? event.thinking.length > 0
       : event.type === "reasoning_raw_delta" ? event.text.length > 0
-      : false;
+      : event.type === "tool_call_delta" ? event.arguments.length > 0
+      : event.type === "tool_call_start";
     if (!nonEmpty) return;
     firstOutputReported = true;
     try { hooks.onFirstOutput?.(); } catch { /* metrics must not break the stream */ }

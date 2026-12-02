@@ -19,6 +19,16 @@ import {
   type RequestLogEntry,
 } from "../../src/server/request-log";
 import {
+  EVENT_LOOP_DELAY_BUCKETS_SECONDS,
+  MEMORY_SEGMENTS,
+  POOL_ACCOUNT_STATES,
+  POOL_METRIC_NAMES,
+  RESPONSE_SPILL_OUTCOMES,
+  RESPONSE_STATE_LOCATIONS,
+  STORAGE_WRITE_DURATION_BUCKETS_SECONDS,
+  STORAGE_WRITE_STORES,
+} from "../../src/lib/runtime-telemetry-store";
+import {
   createRequestMetricsOwner,
   REQUEST_DURATION_BUCKETS_SECONDS,
   REQUEST_METRICS_PROTOCOLS,
@@ -474,6 +484,7 @@ describe("request metrics aggregation", () => {
     // which is the failure mode this repository keeps hitting in merges.
     const perHistogram = (bounds: readonly number[]): number => bounds.length + 1 + 2;
     const cells = REQUEST_METRICS_PROTOCOLS.length * REQUEST_METRICS_RESULTS.length;
+    const runtimeScalars = 9; // turns/limit, lanes/limit, body in-use/limit/rejections, loop stalls, ledger pressure
     expect(samples).toHaveLength(
       cells
       + REQUEST_METRICS_PROTOCOLS.length
@@ -482,6 +493,14 @@ describe("request metrics aggregation", () => {
       + cells * perHistogram(REQUEST_DURATION_BUCKETS_SECONDS)
       + cells * perHistogram(REQUEST_TTFT_BUCKETS_SECONDS)
       + cells
+      + runtimeScalars
+      + MEMORY_SEGMENTS.length
+      + perHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS)
+      + RESPONSE_STATE_LOCATIONS.length * 2
+      + RESPONSE_SPILL_OUTCOMES.length
+      + STORAGE_WRITE_STORES.length * perHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS)
+      + STORAGE_WRITE_STORES.length
+      + POOL_METRIC_NAMES.length * POOL_ACCOUNT_STATES.length
       + 1,
     );
   });
@@ -558,7 +577,7 @@ describe("metrics management boundary", () => {
     expect(source).not.toMatch(/(?:let|const)\s+activeRequestMetrics/);
     const composition = readFileSync(repoPath("src/server/index/serve-options.ts"), "utf8");
     expect(composition).toContain("metricsExportEnabled(config)");
-    expect(composition).toContain("createRequestMetricsOwner(Date.now() / 1000, cachedKiroQuotaMetricRows)");
+    expect(composition).toContain("createRequestMetricsOwner(Date.now() / 1000, createRuntimeMetricsCollector(() => config))");
     expect(composition).toContain("requestMetrics ? { requestMetricsRecorder: requestMetrics } : {}");
     expect(composition).toContain("createWebsocketHandler(ctx, requestMetrics)");
     expect(readFileSync(repoPath("src/server/index/websocket-handler.ts"), "utf8"))

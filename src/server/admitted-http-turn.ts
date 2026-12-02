@@ -35,6 +35,14 @@ export function createAdmittedHttpTurn(
     const map = (response: Response) => options?.mapRefusal ? options.mapRefusal(response) : response;
     const lease = tryAdmitTurn(options?.deferSessionLane ? undefined : sessionLaneIdFromRequest(req.headers), req.signal, refusalLog?.logCtx);
     if (!lease) {
+      if (refusalLog?.logCtx.requestMetricsRecorder) {
+        refusalLog.logCtx.requestMetricsRecorder.recordFinalRequest({
+          protocol: refusalLog.logCtx.metricsProtocol ?? refusalLog.logCtx.inboundProtocol,
+          status: 503,
+          durationMs: Math.max(0, Date.now() - refusalLog.start),
+          failureCause: "local-refusal",
+        });
+      }
       const response = serverBusyResponse(req, "active turns", policy);
       return options?.mapRefusal ? withCors(map(response), req, policy) : response;
     }

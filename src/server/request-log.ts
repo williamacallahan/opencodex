@@ -105,7 +105,7 @@ import {
   type PersistedJevDecisionV1,
 } from "../usage/jev-stats";
 import { generationWindowFields, recordGenerationEvent } from "./request-log-generation-window";
-import type { RequestMetricsRecorder } from "./request-metrics";
+import type { RequestMetricsProtocol, RequestMetricsRecorder } from "./request-metrics";
 import type {
   CacheDiagnosticDraft,
   CacheDiagnosticFinalFacts,
@@ -137,6 +137,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   client?: UsageClient;
   /** Optional process-lifetime aggregate sink, injected by the server composition owner. */
   requestMetricsRecorder?: RequestMetricsRecorder;
+  /** Optional Prometheus protocol override for pass-through lanes not in the usage-log inboundProtocol enum. */
+  metricsProtocol?: RequestMetricsProtocol;
   /** Bounded terminal enum observed while inspecting a buffered body or SSE stream. */
   observedTerminalStatus?: ResponsesTerminalStatus;
   /**
@@ -1556,8 +1558,9 @@ function writeFinalRequestLog(
   const totalTokens = aggregate?.totalTokens ?? existing.totalTokens;
   const spend = requestSpendRecord(logCtx, attempts);
   const durationMs = Date.now() - start;
+  const metricsProtocol = logCtx.metricsProtocol ?? logCtx.inboundProtocol;
   logCtx.requestMetricsRecorder?.recordFinalRequest({
-    ...(logCtx.inboundProtocol ? { protocol: logCtx.inboundProtocol } : {}),
+    ...(metricsProtocol ? { protocol: metricsProtocol } : {}),
     status: effectiveStatus,
     durationMs,
     ...(logCtx.firstOutputMs !== undefined ? { firstOutputMs: logCtx.firstOutputMs } : {}),

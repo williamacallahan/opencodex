@@ -329,6 +329,7 @@ function shouldForwardNativeHeader(name: string, value: string, config: OcxConfi
 import {
   anthropicUsageToOcx,
   estimateClaudeRequestTokens,
+  observeFirstChunk,
   resolvePassthroughBodyGuard,
   sanitizePassthroughToolCallIds,
   tapAnthropicSseForLog,
@@ -401,8 +402,10 @@ async function anthropicNativePassthrough(
     `${base}${pathname}${search}`,
     { method: "POST", headers, body: JSON.stringify(body) },
     // Local Anthropic-compatible endpoints (a self-hosted base URL) disable the header deadline
-    // when the operator sets none, so a slow local prefill is not cut before the first header.
-    resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(base) }),
+    // when the operator sets none; remote native Messages allows up to 180s for long Opus prefills.
+    isLocalUpstream(base)
+      ? resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: true })
+      : Math.max(resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: false }), 180_000),
     req.signal,
   );
   if (result.kind === "timeout") {
@@ -422,7 +425,12 @@ async function anthropicNativePassthrough(
   const bodyGuard = resolvePassthroughBodyGuard(config, req.signal);
   if (upstream.ok && contentType.includes("text/event-stream") && upstream.body) {
     const frames = new MessagesSseFrameContext();
-    return new Response(tapAnthropicSseForLog(upstream.body, logCtx, finalize, bodyGuard, frames, createMessagesSseErrorFilter(frames)), {
+    const firstOutput = logIds ? () => recordFirstOutput(logCtx, logIds.start) : undefined;
+    const tapped = tapAnthropicSseForLog(upstream.body, logCtx, finalize, firstOutput ? { ...bodyGuard, onFirstOutput: firstOutput } : bodyGuard, frames, createMessagesSseErrorFilter(frames));
+    const streamed = firstOutput
+      ? observeFirstChunk(tapped, firstOutput, () => logCtx.generationStartedAt !== undefined)
+      : tapped;
+    return new Response(streamed, {
       status: upstream.status,
       headers: {
         ...rateLimitHeaders,
@@ -457,6 +465,7 @@ async function anthropicNativePassthrough(
     return parsedErrorBody;
   };
   if (upstream.ok) {
+    if (logIds && pathname !== "/v1/messages/count_tokens") recordFirstOutput(logCtx, logIds.start);
     try {
       const parsed = JSON.parse(text) as { usage?: Rec };
       if (isRec(parsed?.usage)) logCtx.usage = anthropicUsageToOcx(parsed.usage);
@@ -640,7 +649,16 @@ export async function handleClaudeMessages(
 }
 
 /** The client answer for a Messages body the translation (or the direct decode) refused. */
-function translationFailure(err: unknown, logCtx: RequestLogContext, logIds: { requestId: string; start: number } | undefined): Response {
+function translationFailure(
+  err: unknown,
+  logCtx: RequestLogContext,
+  logIds: { requestId: string; start: number } | undefined,
+  aborted = false,
+): Response {
+  if (aborted) {
+    if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
+    return anthropicErrorResponse(499, "Client cancelled request", "api_error");
+  }
   const overflow = isTranslatorBudgetExceededError(err);
   const unavailable = err instanceof DesktopModelMappingUnavailableError;
   const status = overflow ? 413 : unavailable ? 503 : err instanceof AnthropicRequestError ? 400 : 500;
@@ -1049,7 +1067,7 @@ async function handleClaudeMessagesWithBudget(
     cacheKeySource = translation.cacheKeySource;
     nativeReasoningReplay = translation.nativeReasoningReplay;
   } catch (err) {
-    return translationFailure(err, logCtx, logIds);
+    return translationFailure(err, logCtx, logIds, req.signal.aborted);
   }
 
   if (!requestedModel) requestedModel = (anthropicBody as Rec).model as string;
@@ -1131,7 +1149,7 @@ async function handleClaudeMessagesWithBudget(
   };
   let directLeaveError: unknown;
   try {
-    const route = routeModel(config, internalBody.model as string, directPlan ? directPlan.evidence : evidenceFromBody(internalBody));
+    const route = previewRouteModel(config, internalBody.model as string, directPlan ? directPlan.evidence : evidenceFromBody(internalBody));
     // Settle the wire once so the sampling decision below reads the effective
     // adapter rather than the provider-wide default (#404).
     route.staticPolicy = captureRouteStaticPolicy(
@@ -1583,6 +1601,12 @@ async function handleClaudeMessagesWithBudget(
     ...(directRoute && directPlan
       ? { directRequest: messagesDirectRequestOption(directPlan, anthropicBody, cc, translatorBudget) }
       : {}),
+  }).finally(() => {
+    if (internalBodyBytes > 0) {
+      translatorBudget.releaseRetained(internalBodyBytes, { kind: "request_copies" });
+      internalBodyBytes = 0;
+    }
+    translatorBudget.releaseObservedRequestCopies();
   });
   // Native combo children report through gated callbacks, not the Responses log inspector.
   if (clientWireOf(upstream) === "messages" && upstream.ok && settledRoute?.combo) return upstream;
@@ -1909,6 +1933,7 @@ async function handleClaudeCountTokensInner(
   try {
     body = ingress.parsedBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
   } catch (err) {
+    if (req.signal.aborted) return anthropicErrorResponse(499, "Client cancelled request", "api_error");
     if (err instanceof DesktopModelMappingUnavailableError) return desktopMappingUnavailableResponse(err);
     if (err instanceof AnthropicRequestError) return anthropicErrorResponse(400, isProxyError(err) ? err.message : "Invalid JSON body");
     const originalMessage = err instanceof Error ? err.message : String(err);

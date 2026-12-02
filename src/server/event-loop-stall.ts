@@ -5,6 +5,8 @@
  * separates it from a quiet period. Always on: one unref'd timer, no config.
  */
 
+import { recordEventLoopTick } from "../lib/runtime-telemetry-store";
+
 const TICK_MS = 1_000;
 const STALL_THRESHOLD_MS = 1_000;
 const BYTES_PER_MB = 1024 * 1024;
@@ -35,7 +37,9 @@ export function startEventLoopStallMonitor(options?: EventLoopStallOptions): () 
     const tickAt = now();
     const stallMs = tickAt - lastTickAt - TICK_MS;
     lastTickAt = tickAt;
-    if (stallMs < STALL_THRESHOLD_MS) return;
+    const stalled = stallMs >= STALL_THRESHOLD_MS;
+    recordEventLoopTick(Math.max(0, stallMs), stalled);
+    if (!stalled) return;
     // The sample is best effort: the stall line is the evidence, so it prints even when memory cannot be read.
     let memoryFields = "memory=unavailable";
     try {

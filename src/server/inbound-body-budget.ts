@@ -18,6 +18,7 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
   }
   let reservedBytes = 0;
   let activeLeases = 0;
+  let rejectedRequests = 0;
   const pending: Array<{ bytes: number; admit(): void }> = [];
   /** Only the FIFO head may consume newly available capacity. */
   const drain = (): void => {
@@ -58,7 +59,7 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
       drain();
     },
     /** Observe counters without exposing request bodies or identities. */
-    snapshot: () => ({ reservedBytes, activeLeases, queuedRequests: pending.length }),
+    snapshot: () => ({ reservedBytes, activeLeases, queuedRequests: pending.length, rejectedRequests }),
     /** Wait for an entire upload allowance; null preserves the caller's overload response. */
     acquire(bytes: number, signal: AbortSignal, waitMs = INBOUND_BODY_QUEUE_TIMEOUT_MS): Promise<InboundBodyLease | null> {
       if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > capacity) {
@@ -66,7 +67,10 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
       }
       if (signal.aborted) return Promise.reject(signal.reason);
       if (!pending.length && bytes <= capacity - reservedBytes) return Promise.resolve(grant(bytes));
-      if (pending.length >= maxQueued || !Number.isFinite(waitMs) || waitMs <= 0) return Promise.resolve(null);
+      if (pending.length >= maxQueued || !Number.isFinite(waitMs) || waitMs <= 0) {
+        rejectedRequests += 1;
+        return Promise.resolve(null);
+      }
       return new Promise<InboundBodyLease | null>((resolve, reject) => {
         let settled = false;
         let timer: ReturnType<typeof setTimeout>;
@@ -98,6 +102,7 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
         timer = setTimeout(() => {
           if (settled) return;
           cleanup();
+          rejectedRequests += 1;
           resolve(null);
           drain();
         }, Math.min(waitMs, INBOUND_BODY_QUEUE_TIMEOUT_MS));

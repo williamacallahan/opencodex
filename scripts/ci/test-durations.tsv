@@ -1810,7 +1810,6 @@
 260	tests/providers/kiro/kiro-org-user-identity.test.ts
 465	tests/providers/kiro/kiro-pool-load-settings.test.ts
 106	tests/providers/kiro/kiro-pool-rank.test.ts
-77	tests/providers/kiro/kiro-quota-metrics.test.ts
 92	tests/providers/kiro/kiro-reasoning-roundtrip.test.ts
 1569	tests/providers/kiro/kiro-refusal-failover.test.ts
 61	tests/providers/kiro/kiro-refusal.test.ts

@@ -109,6 +109,7 @@ import { resolveWireProtocolOverride } from "./adapter-resolve";
 import {
   anthropicUsageToOcx,
   estimateClaudeRequestTokens,
+  observeFirstChunk,
   resolvePassthroughBodyGuard,
   sanitizePassthroughToolCallIds,
   tapAnthropicSseForLog,
@@ -155,7 +156,7 @@ import { admissionModelDeniedResponse, assertClientNamedModelEnabled, assertRout
 import { clientFacingModelLabel } from "../lib/error-destination";
 import { nativeMessagesToolScopeDenial } from "./messages-native-scope";
 import { retainUpstreamMessagesRequestId } from "./messages-response-headers";
-import { normalizeLogConversationId } from "./request-log-conversation";
+import { conversationIdFromClaudeMetadata, normalizeLogConversationId } from "./request-log-conversation";
 
 export {
   isNativeMessagesRouteEligible,
@@ -213,6 +214,7 @@ export interface HandleNativeMessagesOptions {
   sessionKey?: string | null;
   modelScope?: AdmissionModelScope;
   integrity?: NativeMessagesIntegrity;
+  strictWireBytes?: number;
 }
 
 /** Enter the same managed lifecycle before any Messages transformation, for either endpoint. */
@@ -249,9 +251,12 @@ export async function handleStrictNativeMessages(
       options.logCtx.spendInputEstimateTokens = 0;
       options.logCtx.spendOutputCeilingTokens = 0;
     }
-    const sessionKey = req.headers.get("session_id")?.trim() || req.headers.get("x-claude-code-session-id")?.trim() || null;
+    const sessionKey = req.headers.get("session_id")?.trim()
+      || req.headers.get("x-claude-code-session-id")?.trim()
+      || conversationIdFromClaudeMetadata(isRec(body.metadata) ? body.metadata : undefined)
+      || null;
     options.logCtx.conversationId ??= normalizeLogConversationId(sessionKey);
-    return await handleNativeMessages({ ...options, route, body, requestedModel: body.model, selector, integrity, sessionKey });
+    return await handleNativeMessages({ ...options, route, body, requestedModel: body.model, selector, integrity, sessionKey, strictWireBytes: wire.byteLength });
   } catch (error) {
     if (error instanceof AdmissionModelDeniedError) return refuse(admissionModelDeniedResponse(error));
     if (error instanceof DisabledModelError) return refuse(ownedDisabledModelResponse(error.message));
@@ -290,29 +295,6 @@ export function createNativeMessagesComboSource(input: Omit<HandleNativeMessages
       onFirstOutput: child.onFirstOutput,
     }, child.attemptHandle),
   };
-}
-
-/** Relay an upstream body unchanged, recording first output on its first non-empty chunk once `ready`. */
-function observeFirstChunk(body: ReadableStream<Uint8Array>, onFirst: () => void, ready = () => true): ReadableStream<Uint8Array> {
-  const reader = body.getReader();
-  let seen = false;
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const { done, value } = await reader.read();
-      if (done) {
-        controller.close();
-        return;
-      }
-      if (!seen && value.byteLength > 0 && ready()) {
-        seen = true;
-        onFirst();
-      }
-      controller.enqueue(value);
-    },
-    cancel(reason) {
-      return reader.cancel(reason);
-    },
-  });
 }
 
 /** How far into a stream the `message_start` frame is looked for before relaying untouched. */
@@ -620,17 +602,28 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   }
   let activeProvider: OcxProviderConfig = oauthBinding ? oauthProvider(oauthBinding) : route.provider;
   stampApiKeyAccountLabel(logCtx, route.providerName, activeProvider);
-  if (oauthBinding) logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
+  if (oauthBinding) {
+    logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
+    if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
+    if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
+  }
   const spendTracker = options.sendBudget ? undefined : attachRequestSpendTracker(req, logCtx);
   const physicalBudget = options.sendBudget ?? createInferenceSendBudget(req, logCtx);
   // Observe-only spend is already booked by the tracker; count billing sends without booking again.
   let physicalSendsUsed = 0;
   let activeRequest: NativeMessagesRequest;
   let retainedRequestBytes = 0;
+  let strictWireBytes = options.strictWireBytes ?? 0;
   const releaseRetainedRequest = () => {
-    if (retainedRequestBytes === 0) return;
-    translatorBudget.releaseRetained(retainedRequestBytes, { kind: "request_copies" });
-    retainedRequestBytes = 0;
+    if (retainedRequestBytes > 0) {
+      translatorBudget.releaseRetained(retainedRequestBytes, { kind: "request_copies" });
+      retainedRequestBytes = 0;
+    }
+    if (strictWireBytes > 0) {
+      translatorBudget.releaseRetained(strictWireBytes, { kind: "request_copies" });
+      strictWireBytes = 0;
+    }
+    translatorBudget.releaseObservedRequestCopies();
   };
   const retainRequest = (request: NativeMessagesRequest) => {
     const bytes = Buffer.byteLength(request.body);
@@ -719,7 +712,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     record?.();
   };
   /** Send the native Messages request under the transient retry policy, re-validating the selected OAuth account or API key at the dispatch boundary. */
-  const send = async (recovery?: "rate-limit-429" | "oauth-401" | "oauth-account-403" | "key-429" | "key-401"): Promise<Response> => {
+  const send = async (recovery?: "rate-limit-429" | "oauth-401" | "oauth-account-403" | "key-429" | "key-401" | "transient-5xx"): Promise<Response> => {
     const remaining = remainingTransientSends();
     if (options.sendBudget && remaining <= 0) throw new SendBudgetExhaustedError();
     if (requestTransientPolicy && remaining <= 0) {
@@ -760,6 +753,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
                 }
                 rebuildFor(oauthProvider(oauthBinding));
                 logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
+                if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
+                if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
               }
             } else {
               for (let attempt = 0; !providerApiKeySelectionIsCurrent(config, route.providerName, activeProvider); attempt++) {
@@ -825,7 +820,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
                 if (!physicalBudget.spendEnforced && !spendTracker.charge({ workflowAlreadyCounted: true })) throw new NativeMessagesSpendRefusal();
               }
               noteProviderAttemptSend(logCtx, route.providerName, activeProvider, logCtx.usageLogInputTokens, transportRecovery ?? recovery);
-              observeNativePromptCacheSend(logCtx, { wire, provider: activeProvider, account: snapshot, strict: !!options.integrity,
+              observeNativePromptCacheSend(logCtx, { wire, provider: activeProvider, account: snapshot, providerAccountUuid, strict: !!options.integrity,
                 bodyBytes: retainedRequestBytes, countTokens: options.integrity?.countTokens, sessionKey: options.sessionKey, comboChild: options.sendBudget !== undefined });
               physicalSendsUsed++;
               sent = true;
@@ -1016,24 +1011,35 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     const oauthRetryKey = {};
     const triedAccountIds = new Set<string>();
     let oauthFailovers = 0;
-    while (oauthBinding && (response.status === 429 || response.status === 403 || response.status === 401)) {
+    while (oauthBinding && (response.status === 429 || response.status === 403 || response.status === 401 || (response.status === 529 && oauthFailovers === 0))) {
       const sendingBinding = oauthBinding;
       triedAccountIds.add(sendingBinding.snapshot.accountId);
-      const nextAccountId = await rotateAnthropicAccountOnResponseForInstance(sendingBinding.instance, response, {
-        config, accountId: sendingBinding.snapshot.accountId, model: route.modelId,
-        sessionKey: sendingBinding.sessionKey, decision: sendingBinding.routeDecision,
-        excludedAccountIds: triedAccountIds,
-        currentDecision: () => {
-          if (!nativeOAuthRouteIsCurrent(sendingBinding)) throw new NativeOAuthSelectionChangedError();
-          const resolved = resolveAnthropicModelRouteForInstance(sendingBinding.instance, config, route.modelId);
-          if (resolved.error) throw new NativeOAuthModelRouteError(`Invalid Anthropic model routes: ${resolved.error}`);
-          return resolved.decision;
-        },
-        signal: upstream.signal, requestKey: oauthRetryKey,
-        canRetry: transientSendAvailable() && oauthFailovers < ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
-      });
+      let nextAccountId: string | null = null;
+      if (response.status === 529) {
+        const routing = anthropicRoutingFor(sendingBinding.instance);
+        if (transientSendAvailable()) {
+          const alternate = routing.pickAlternateAnthropicAccount(
+            config, sendingBinding.snapshot.accountId, Date.now(), sendingBinding.routeDecision, route.modelId, triedAccountIds,
+          );
+          if (alternate) nextAccountId = alternate;
+        }
+      } else {
+        nextAccountId = await rotateAnthropicAccountOnResponseForInstance(sendingBinding.instance, response, {
+          config, accountId: sendingBinding.snapshot.accountId, model: route.modelId,
+          sessionKey: sendingBinding.sessionKey, decision: sendingBinding.routeDecision,
+          excludedAccountIds: triedAccountIds,
+          currentDecision: () => {
+            if (!nativeOAuthRouteIsCurrent(sendingBinding)) throw new NativeOAuthSelectionChangedError();
+            const resolved = resolveAnthropicModelRouteForInstance(sendingBinding.instance, config, route.modelId);
+            if (resolved.error) throw new NativeOAuthModelRouteError(`Invalid Anthropic model routes: ${resolved.error}`);
+            return resolved.decision;
+          },
+          signal: upstream.signal, requestKey: oauthRetryKey,
+          canRetry: transientSendAvailable() && oauthFailovers < ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
+        });
+      }
       if (!nextAccountId || sendingBinding.affinityResetGeneration !== anthropicRoutingFor(sendingBinding.instance).affinityResetGeneration()) break;
-      const recovery = response.status === 401 ? "oauth-401" : response.status === 403 ? "oauth-account-403" : "rate-limit-429";
+      const recovery = response.status === 401 ? "oauth-401" : response.status === 403 ? "oauth-account-403" : response.status === 529 ? "transient-5xx" : "rate-limit-429";
       const refusedHeaders = activeRequest.headers;
       const refusedProvider = activeProvider;
       const refusedLogProvider = logCtx.provider;
@@ -1048,6 +1054,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         oauthFailovers++;
         rebuildFor(oauthProvider(oauthBinding));
         logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
+        if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
+        if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
         response = await send(recovery);
       } catch (error) {
         const cause = error instanceof UpstreamRetryEvidenceError ? error.cause : error;
@@ -1127,17 +1135,20 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     response = await publicStrictMessagesResponse(response, dispatchMask, upstream.signal);
     const headers = response.headers;
     const sse = isEventStream(headers);
+    const isCountTokens = options.integrity.countTokens === true;
     const guard = resolvePassthroughBodyGuard(config, upstream.signal);
     transferTurnToStream();
+    if (!sse && response.ok && !isCountTokens) onFirstOutput?.();
     const relayed = response.body && tapAnthropicSseForLog(response.body, logCtx, (status, meta) => {
       try {
         cleanupAbort();
-        if (options.integrity?.countTokens) delete logCtx.usage;
+        if (isCountTokens) delete logCtx.usage;
         else bindUsage(logCtx.usage);
         finishLog(status, undefined, meta);
       }
       finally { releaseStreamTurn(); }
     }, { ...guard, onPrefill: nativePromptCacheObservation(logCtx),
+      ...(sse && onFirstOutput ? { onFirstOutput } : {}),
       verbatim: { status: response.status, inspectSse: sse, contentEncoding: headers.get("content-encoding") } });
     if (!relayed) { cleanupAbort(); releaseStreamTurn(); finishLog(response.status); }
     // Records first output once the tap has seen a content frame; the chunks pass on untouched.

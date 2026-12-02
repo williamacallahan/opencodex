@@ -13,7 +13,7 @@ export const MAX_MODEL_IDENTITY_LENGTH = 128;
 export function boundedModelIdentity(value: unknown): string | undefined {
   return typeof value === "string"
     && value.length <= MAX_MODEL_IDENTITY_LENGTH
-    && /^[A-Za-z0-9._:/@-]+$/.test(value)
+    && /^[A-Za-z0-9._:/@[\]-]+$/.test(value)
     && redactSecretString(value) === value
     ? value
     : undefined;

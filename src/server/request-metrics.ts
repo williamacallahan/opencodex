@@ -1,5 +1,4 @@
 import type { ResponsesTerminalStatus } from "../bridge";
-import type { KiroQuotaMetricRow } from "../providers/kiro-quota-metrics";
 import type { AttemptRecoveryKind } from "../usage/log";
 import {
   REQUEST_FAILURE_CAUSES,
@@ -11,59 +10,64 @@ import {
   classifyRequestOutcome,
   type RequestOutcomeClass,
 } from "../usage/request-outcome";
+import {
+  EVENT_LOOP_DELAY_BUCKETS_SECONDS,
+  MEMORY_SEGMENTS,
+  POOL_ACCOUNT_STATES,
+  POOL_METRIC_NAMES,
+  RESPONSE_SPILL_OUTCOMES,
+  RESPONSE_STATE_LOCATIONS,
+  STORAGE_WRITE_DURATION_BUCKETS_SECONDS,
+  STORAGE_WRITE_STORES,
+  type BoundedHistogramSnapshot,
+  type MemorySegment,
+  type PoolAccountState,
+  type PoolMetricName,
+  type ResponseSpillOutcome,
+  type ResponseStateLocation,
+  type StorageWriteStore,
+  type UpstreamFailureCounterRow,
+} from "../lib/runtime-telemetry-store";
 
-export const REQUEST_METRICS_PROTOCOLS = Object.freeze(["responses", "chat", "messages", "unknown"] as const);
-/**
- * The exporter's result label set IS the shared outcome vocabulary, not a copy of it. Restating
- * these four strings here is what let the exporter and the dashboard drift into disagreeing about
- * the same request.
- */
+export const REQUEST_METRICS_PROTOCOLS = Object.freeze(["responses", "chat", "messages", "agy", "agy_rpc", "vibe", "devin", "unknown"] as const);
 export const REQUEST_METRICS_RESULTS = REQUEST_OUTCOME_CLASSES;
-/**
- * Closed recovery classes exported as Prometheus label values.
- *
- * Bounded by construction: the label can only ever take one of these strings, so no user, model,
- * account or request identifier can reach a series name. `quota`, `policy` and `ciphertext` are
- * separate members because an operator seeing a spike needs to know which one it is -- waiting
- * out a rate limit, changing accounts, changing the prompt and dropping stale ciphertext are
- * four different responses, and collapsing them is what made the existing counter unactionable.
- */
 export const REQUEST_METRICS_RECOVERY_CLASSES = Object.freeze([
-  "transient",
-  "connection",
-  "credential",
-  "rate_limit",
-  "quota",
-  "policy",
-  "ciphertext",
-  "payload",
-  "empty_completion",
-  "effort_downgrade",
-  "fast_downgrade",
-  "other",
+  "transient", "connection", "credential", "rate_limit", "quota", "policy",
+  "ciphertext", "payload", "empty_completion", "effort_downgrade", "fast_downgrade", "other",
 ] as const);
-
-export const REQUEST_DURATION_BUCKETS_SECONDS = Object.freeze([0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60] as const);
-export const REQUEST_TTFT_BUCKETS_SECONDS = Object.freeze([0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30] as const);
-
-/**
- * The failure-cause label set IS the shared dictionary, for the same reason the result label set
- * is the shared outcome vocabulary: a restated copy is what let two surfaces drift into
- * disagreeing about the same request.
- *
- * It labels a COUNTER and never a histogram. Fifteen causes across four protocols is sixty
- * series, fixed for the lifetime of the roster, and every value comes from a frozen list, so no
- * user, model, account or request identifier can reach a series name. A histogram labelled by
- * cause would multiply that by its bucket count for no question anyone asks.
- */
+export const REQUEST_DURATION_BUCKETS_SECONDS = Object.freeze([0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800] as const);
+export const REQUEST_TTFT_BUCKETS_SECONDS = Object.freeze([0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600] as const);
 export const REQUEST_METRICS_FAILURE_CAUSES = REQUEST_FAILURE_CAUSES;
 
 export type RequestMetricsProtocol = typeof REQUEST_METRICS_PROTOCOLS[number];
 export type RequestMetricsResult = RequestOutcomeClass;
 export type RequestMetricsRecoveryClass = typeof REQUEST_METRICS_RECOVERY_CLASSES[number];
 
+export interface RequestMetricsRuntimeSnapshot {
+  readonly activeTurns: number;
+  readonly activeTurnsLimit: number;
+  readonly activeSessionLanes: number;
+  readonly activeSessionLanesLimit: number;
+  readonly bodyAdmissionInUseBytes: number;
+  readonly bodyAdmissionLimitBytes: number;
+  readonly bodyAdmissionRejectionsTotal: number;
+  readonly memoryBytes: Readonly<Record<MemorySegment, number>>;
+  readonly eventLoopDelay: BoundedHistogramSnapshot;
+  readonly eventLoopStallsTotal: number;
+  readonly responseStateEntries: Readonly<Record<ResponseStateLocation, number>>;
+  readonly responseStateBytes: Readonly<Record<ResponseStateLocation, number>>;
+  readonly responseSpillEvents: Readonly<Record<ResponseSpillOutcome, number>>;
+  readonly storageWriteDuration: Readonly<Record<StorageWriteStore, BoundedHistogramSnapshot>>;
+  readonly storageWriteFailures: Readonly<Record<StorageWriteStore, number>>;
+  readonly usageLedgerUnderPressure: 0 | 1;
+  readonly poolAccounts: Readonly<Record<PoolMetricName, Readonly<Record<PoolAccountState, number>>>>;
+  readonly upstreamFailures: readonly UpstreamFailureCounterRow[];
+}
+
+export type RequestMetricsRuntimeCollector = () => RequestMetricsRuntimeSnapshot;
+
 export interface RequestMetricFinalFact {
-  protocol?: "responses" | "chat" | "messages";
+  protocol?: RequestMetricsProtocol;
   status: number;
   durationMs: number;
   firstOutputMs?: number;
@@ -74,10 +78,6 @@ export interface RequestMetricFinalFact {
     recoveryKinds: readonly AttemptRecoveryKind[];
   }>;
   spendSends?: number;
-  /**
-   * Why this request failed, as the recorder derived it. Absent when it did not fail, which is
-   * why the counter below cannot be reconstructed by subtracting completions from totals.
-   */
   failureCause?: RequestFailureCause;
 }
 
@@ -118,14 +118,30 @@ function histograms(bounds: readonly number[]): HistogramCell[][] {
   ));
 }
 
-/**
- * Metrics class for each shared failure cause.
- *
- * Keyed on the cause rather than on the recovery kind so this projection and the durable log
- * speak one vocabulary. Total by construction: the previous switch ended in `default: "other"`,
- * which meant a recovery kind added later compiled cleanly and then disappeared into an
- * unactionable bucket. A missing member is now a typecheck failure.
- */
+function emptyBoundedHistogram(bounds: readonly number[]): BoundedHistogramSnapshot {
+  return { buckets: Array.from({ length: bounds.length + 1 }, () => 0), count: 0, sum: 0 };
+}
+
+function emptyPoolStates(): Record<PoolAccountState, number> {
+  return { healthy: 0, cooling: 0, reauth_required: 0, paused: 0 };
+}
+
+const ZERO_RUNTIME_SNAPSHOT: RequestMetricsRuntimeSnapshot = {
+  activeTurns: 0, activeTurnsLimit: 0, activeSessionLanes: 0, activeSessionLanesLimit: 0,
+  bodyAdmissionInUseBytes: 0, bodyAdmissionLimitBytes: 0, bodyAdmissionRejectionsTotal: 0,
+  memoryBytes: { rss: 0, heap_used: 0, heap_total: 0, external: 0, array_buffers: 0, response_state: 0, translator_buffers: 0 },
+  eventLoopDelay: emptyBoundedHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS),
+  eventLoopStallsTotal: 0,
+  responseStateEntries: { hot: 0, spilled: 0 },
+  responseStateBytes: { hot: 0, spilled: 0 },
+  responseSpillEvents: { spilled: 0, reloaded: 0, evicted: 0, failed: 0 },
+  storageWriteDuration: Object.fromEntries(STORAGE_WRITE_STORES.map(store => [store, emptyBoundedHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS)])) as Record<StorageWriteStore, BoundedHistogramSnapshot>,
+  storageWriteFailures: { config: 0, auth: 0, spend_journal: 0, response_spill: 0, routing_history: 0, affinity: 0, quota: 0 },
+  usageLedgerUnderPressure: 0,
+  poolAccounts: Object.fromEntries(POOL_METRIC_NAMES.map(pool => [pool, emptyPoolStates()])) as Record<PoolMetricName, Record<PoolAccountState, number>>,
+  upstreamFailures: [],
+};
+
 const CAUSE_METRICS_CLASS = {
   "transport-unsent": "connection",
   "transport-ambiguous": "connection",
@@ -145,9 +161,6 @@ const CAUSE_METRICS_CLASS = {
 } as const satisfies Record<RequestFailureCause, RequestMetricsRecoveryClass>;
 
 function recoveryClass(kind: AttemptRecoveryKind): RequestMetricsRecoveryClass {
-  // Both recoveries answer a rejected parameter, but an operator acts on them differently:
-  // an effort downgrade is a model/effort mismatch, a fast downgrade is a missing Anthropic
-  // fast-mode entitlement. Keep `effort_downgrade` meaning exactly what it always meant.
   if (kind === "anthropic-fast-downgrade") return "fast_downgrade";
   return CAUSE_METRICS_CLASS[causeForRecoveryKind(kind)];
 }
@@ -160,6 +173,10 @@ function observeHistogram(cell: HistogramCell, bounds: readonly number[], value:
     if (value <= bounds[index]!) cell.buckets[index]! += 1;
   }
   cell.buckets[bounds.length]! += 1;
+}
+
+function safeScalar(value: number): number {
+  return Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
 function sampleLabels(protocol: RequestMetricsProtocol, result?: RequestMetricsResult): string {
@@ -189,34 +206,127 @@ function appendHistogram(
   }
 }
 
-function appendKiroQuotaGauges(lines: string[], rows: readonly KiroQuotaMetricRow[]): void {
-  const families = [
-    ["opencodex_kiro_quota_used_credits", "Cached Kiro plan credits used.", "used"],
-    ["opencodex_kiro_quota_limit_credits", "Cached Kiro plan credit limit.", "limit"],
-    ["opencodex_kiro_quota_used_percent", "Cached Kiro plan percent used.", "percent"],
-    ["opencodex_kiro_quota_seconds_to_reset", "Seconds until the observed Kiro reset.", "secondsToReset"],
-  ] as const;
-  const labels = new Set<string>();
-  const valid = rows.slice(0, 32).filter(row => {
-    if (!/^o[0-9a-f]{6}$/.test(row.account) || labels.has(row.account)) return false;
-    if (![row.used, row.limit, row.percent].every(value => Number.isFinite(value) && value >= 0)) return false;
-    if (row.limit <= 0 || row.percent > 100) return false;
-    labels.add(row.account);
-    return true;
-  });
-  for (const [name, help, key] of families) {
-    lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} gauge`);
-    for (const row of valid) {
-      const value = row[key];
-      if (typeof value === "number" && Number.isFinite(value) && value >= 0)
-        lines.push(`${name}{account="${row.account}"} ${value}`);
+function appendUnlabelledHistogram(
+  lines: string[],
+  name: string,
+  help: string,
+  cell: BoundedHistogramSnapshot,
+  bounds: readonly number[],
+): void {
+  lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} histogram`);
+  for (let i = 0; i < bounds.length; i += 1) {
+    lines.push(`${name}_bucket{le="${bounds[i]}"} ${safeScalar(cell.buckets[i] ?? 0)}`);
+  }
+  lines.push(`${name}_bucket{le="+Inf"} ${safeScalar(cell.buckets[bounds.length] ?? cell.count)}`);
+  lines.push(`${name}_sum ${safeScalar(cell.sum)}`);
+  lines.push(`${name}_count ${safeScalar(cell.count)}`);
+}
+
+function appendRuntimeMetrics(lines: string[], runtime: RequestMetricsRuntimeSnapshot): void {
+  lines.push(
+    "# HELP opencodex_upstream_failures_total Failed upstream attempts observed in this process, by provider, status class, and cause.",
+    "# TYPE opencodex_upstream_failures_total counter",
+  );
+  for (const row of runtime.upstreamFailures) {
+    lines.push(`opencodex_upstream_failures_total{provider="${row.provider}",status_class="${row.statusClass}",cause="${row.cause}"} ${safeScalar(row.count)}`);
+  }
+  lines.push(
+    "# HELP opencodex_active_turns Currently admitted active inference turns.",
+    "# TYPE opencodex_active_turns gauge",
+    `opencodex_active_turns ${safeScalar(runtime.activeTurns)}`,
+    "# HELP opencodex_active_turns_limit Configured maximum concurrent active inference turns.",
+    "# TYPE opencodex_active_turns_limit gauge",
+    `opencodex_active_turns_limit ${safeScalar(runtime.activeTurnsLimit)}`,
+    "# HELP opencodex_active_session_lanes Currently active per-session admission lanes.",
+    "# TYPE opencodex_active_session_lanes gauge",
+    `opencodex_active_session_lanes ${safeScalar(runtime.activeSessionLanes)}`,
+    "# HELP opencodex_active_session_lanes_limit Configured maximum concurrent session lanes.",
+    "# TYPE opencodex_active_session_lanes_limit gauge",
+    `opencodex_active_session_lanes_limit ${safeScalar(runtime.activeSessionLanesLimit)}`,
+    "# HELP opencodex_body_admission_in_use_bytes Inbound request body admission bytes currently reserved.",
+    "# TYPE opencodex_body_admission_in_use_bytes gauge",
+    `opencodex_body_admission_in_use_bytes ${safeScalar(runtime.bodyAdmissionInUseBytes)}`,
+    "# HELP opencodex_body_admission_limit_bytes Configured concurrent inbound request body admission limit in bytes.",
+    "# TYPE opencodex_body_admission_limit_bytes gauge",
+    `opencodex_body_admission_limit_bytes ${safeScalar(runtime.bodyAdmissionLimitBytes)}`,
+    "# HELP opencodex_body_admission_rejections_total Inbound request body admissions rejected due to capacity or queue timeout.",
+    "# TYPE opencodex_body_admission_rejections_total counter",
+    `opencodex_body_admission_rejections_total ${safeScalar(runtime.bodyAdmissionRejectionsTotal)}`,
+    "# HELP opencodex_memory_bytes Process and proxy-owned memory usage in bytes by segment.",
+    "# TYPE opencodex_memory_bytes gauge",
+  );
+  for (const segment of MEMORY_SEGMENTS) {
+    lines.push(`opencodex_memory_bytes{segment="${segment}"} ${safeScalar(runtime.memoryBytes[segment])}`);
+  }
+  appendUnlabelledHistogram(
+    lines,
+    "opencodex_event_loop_delay_seconds",
+    "Observed serving event-loop timer delay in seconds.",
+    runtime.eventLoopDelay,
+    EVENT_LOOP_DELAY_BUCKETS_SECONDS,
+  );
+  lines.push(
+    "# HELP opencodex_event_loop_stalls_total Serving event-loop timer ticks delayed by at least one second.",
+    "# TYPE opencodex_event_loop_stalls_total counter",
+    `opencodex_event_loop_stalls_total ${safeScalar(runtime.eventLoopStallsTotal)}`,
+    "# HELP opencodex_response_state_entries Retained response continuation entries by storage location.",
+    "# TYPE opencodex_response_state_entries gauge",
+  );
+  for (const location of RESPONSE_STATE_LOCATIONS) {
+    lines.push(`opencodex_response_state_entries{location="${location}"} ${safeScalar(runtime.responseStateEntries[location])}`);
+  }
+  lines.push(
+    "# HELP opencodex_response_state_bytes Retained response continuation bytes by storage location.",
+    "# TYPE opencodex_response_state_bytes gauge",
+  );
+  for (const location of RESPONSE_STATE_LOCATIONS) {
+    lines.push(`opencodex_response_state_bytes{location="${location}"} ${safeScalar(runtime.responseStateBytes[location])}`);
+  }
+  lines.push(
+    "# HELP opencodex_response_spill_events_total Response continuation spill lifecycle events by outcome.",
+    "# TYPE opencodex_response_spill_events_total counter",
+  );
+  for (const outcome of RESPONSE_SPILL_OUTCOMES) {
+    lines.push(`opencodex_response_spill_events_total{outcome="${outcome}"} ${safeScalar(runtime.responseSpillEvents[outcome])}`);
+  }
+  lines.push(
+    "# HELP opencodex_storage_write_duration_seconds Local state storage write duration in seconds by store.",
+    "# TYPE opencodex_storage_write_duration_seconds histogram",
+  );
+  for (const store of STORAGE_WRITE_STORES) {
+    const cell = runtime.storageWriteDuration[store];
+    for (let i = 0; i < STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length; i += 1) {
+      lines.push(`opencodex_storage_write_duration_seconds_bucket{store="${store}",le="${STORAGE_WRITE_DURATION_BUCKETS_SECONDS[i]}"} ${safeScalar(cell.buckets[i] ?? 0)}`);
+    }
+    lines.push(`opencodex_storage_write_duration_seconds_bucket{store="${store}",le="+Inf"} ${safeScalar(cell.buckets[STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length] ?? cell.count)}`);
+    lines.push(`opencodex_storage_write_duration_seconds_sum{store="${store}"} ${safeScalar(cell.sum)}`);
+    lines.push(`opencodex_storage_write_duration_seconds_count{store="${store}"} ${safeScalar(cell.count)}`);
+  }
+  lines.push(
+    "# HELP opencodex_storage_write_failures_total Local state storage write failures by store.",
+    "# TYPE opencodex_storage_write_failures_total counter",
+  );
+  for (const store of STORAGE_WRITE_STORES) {
+    lines.push(`opencodex_storage_write_failures_total{store="${store}"} ${safeScalar(runtime.storageWriteFailures[store])}`);
+  }
+  lines.push(
+    "# HELP opencodex_usage_ledger_under_pressure Whether the usage ledger is currently under back-pressure (1) or healthy (0).",
+    "# TYPE opencodex_usage_ledger_under_pressure gauge",
+    `opencodex_usage_ledger_under_pressure ${runtime.usageLedgerUnderPressure === 1 ? 1 : 0}`,
+    "# HELP opencodex_pool_accounts Configured pool accounts by pool and availability state.",
+    "# TYPE opencodex_pool_accounts gauge",
+  );
+  for (const pool of POOL_METRIC_NAMES) {
+    const states = runtime.poolAccounts[pool];
+    for (const state of POOL_ACCOUNT_STATES) {
+      lines.push(`opencodex_pool_accounts{pool="${pool}",state="${state}"} ${safeScalar(states[state])}`);
     }
   }
 }
 
 export function createRequestMetricsOwner(
   processStartTimeSeconds = Date.now() / 1000,
-  kiroQuotaRows?: () => readonly KiroQuotaMetricRow[],
+  runtimeCollector?: RequestMetricsRuntimeCollector,
 ): RequestMetricsOwner {
   let logicalRequests = matrix(REQUEST_METRICS_PROTOCOLS.length, REQUEST_METRICS_RESULTS.length);
   let physicalSends = Array.from({ length: REQUEST_METRICS_PROTOCOLS.length }, () => 0);
@@ -242,9 +352,6 @@ export function createRequestMetricsOwner(
         ), 0);
       physicalSends[protocolIndex]! += sends;
 
-      // Counted from the cause the recorder derived, not re-derived here. Two derivations of one
-      // answer is the disagreement this batch exists to remove, and the recorder is the only
-      // place that sees the transport facts a cause needs.
       if (fact.failureCause !== undefined) {
         failureCauses[protocolIndex]![failureCauseCell(fact.failureCause)]! += 1;
       }
@@ -309,7 +416,7 @@ export function createRequestMetricsOwner(
           lines.push(`opencodex_ttft_missing_total${sampleLabels(protocol, result)} ${missingTtft[protocolCell(protocol)]![resultCell(result)]}`);
         }
       }
-      appendKiroQuotaGauges(lines, kiroQuotaRows?.() ?? []);
+      appendRuntimeMetrics(lines, runtimeCollector ? runtimeCollector() : ZERO_RUNTIME_SNAPSHOT);
       lines.push(
         "# HELP opencodex_metrics_process_start_time_seconds Unix time when this process metrics owner started.",
         "# TYPE opencodex_metrics_process_start_time_seconds gauge",

@@ -749,14 +749,26 @@ export function isFirstOutputSsePayload(payload: string | null): boolean {
 
 export function firstOutputFromParsed(parsed: unknown): boolean {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-  const event = parsed as { type?: unknown; delta?: unknown };
-  return (event.type === "response.output_text.delta"
-    || event.type === "response.reasoning_summary_text.delta"
-    || event.type === "response.reasoning_text.delta"
-    || event.type === "response.function_call_arguments.delta"
-    || event.type === "response.custom_tool_call_input.delta")
+  const event = parsed as { type?: unknown; delta?: unknown; item?: { type?: unknown } };
+  if (
+    (event.type === "response.output_text.delta"
+      || event.type === "response.reasoning_summary_text.delta"
+      || event.type === "response.reasoning_text.delta"
+      || event.type === "response.function_call_arguments.delta"
+      || event.type === "response.custom_tool_call_input.delta")
     && typeof event.delta === "string"
-    && event.delta.length > 0;
+    && event.delta.length > 0
+  ) {
+    return true;
+  }
+  if (event.type === "response.output_item.added" || event.type === "response.output_item.done") {
+    const itemType = event.item?.type;
+    return itemType === "function_call"
+      || itemType === "custom_tool_call"
+      || itemType === "web_search_call"
+      || itemType === "compaction";
+  }
+  return false;
 }
 
 function createFirstOutputReporter(onFirstOutput?: () => void): {

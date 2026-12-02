@@ -93,7 +93,7 @@ import {
 import { sessionLaneIdFromRequest } from "../request-log-conversation";
 import { responseWithDeferredRequestLog } from "../relay";
 import { createRequestMetricsOwner } from "../request-metrics";
-import { cachedKiroQuotaMetricRows } from "../../providers/kiro-quota-metrics";
+import { createRuntimeMetricsCollector } from "../runtime-metrics-collector";
 import {
   corsHeaders,
   managementCorsHeaders,
@@ -169,6 +169,7 @@ import {
   VERSION,
   type ManagementApiDeps,
 } from "../management-api";
+import { cachedWarmModelsResponse, warmModelsResponse } from "../management/shared";
 import {
   issueGuiSession,
   managementPrincipal,
@@ -317,7 +318,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
   } = ctx;
   void port;
   const requestMetrics = metricsExportEnabled(config)
-    ? createRequestMetricsOwner(Date.now() / 1000, cachedKiroQuotaMetricRows) : undefined;
+    ? createRequestMetricsOwner(Date.now() / 1000, createRuntimeMetricsCollector(() => config)) : undefined;
   const requestMetricsLogContext = requestMetrics ? { requestMetricsRecorder: requestMetrics } : {};
   const requestManagementApiDeps: ManagementApiDeps = {
     ...managementApiDeps,
@@ -472,7 +473,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // path) must answer the deterministic JSON 404, never the generic 204
         // preflight response that the SPA fallback would otherwise allow.
         if (readyzPath !== undefined) return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, policy);
-        if (ingress === "public" && url.pathname.startsWith("/vibe/")) return (await import("../vibe-passthrough")).handleVibePassthrough(req, { config, policy, draining: isDraining(), server: requestServer });
+        if (ingress === "public" && url.pathname.startsWith("/vibe/")) return (await import("../vibe-passthrough")).handleVibePassthrough(req, { config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) });
         // The exact Ollama-compatible paths are data-plane routes and take data-plane CORS.
         const managementPreflight = url.pathname.startsWith("/api/") && !isOllamaNativePath(url.pathname);
         const allowed = managementPreflight
@@ -847,7 +848,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         );
       }
 
-      if (ingress === "public" && (url.pathname.startsWith("/agy/") || url.pathname.startsWith("/devin/") || url.pathname.startsWith("/vibe/"))) return url.pathname.startsWith("/agy/") ? (await import("../agy-passthrough")).handleAgyPassthrough(req, { config, draining: isDraining(), server: requestServer }) : url.pathname.startsWith("/devin/") ? (await import("../devin-passthrough")).handleDevinPassthrough(req, { config, draining: isDraining(), server: requestServer }) : (await import("../vibe-passthrough")).handleVibePassthrough(req, { config, policy, draining: isDraining(), server: requestServer });
+      if (ingress === "public" && (url.pathname.startsWith("/agy/") || url.pathname.startsWith("/devin/") || url.pathname.startsWith("/vibe/"))) return url.pathname.startsWith("/agy/") ? (await import("../agy-passthrough")).handleAgyPassthrough(req, { config, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }) : url.pathname.startsWith("/devin/") ? (await import("../devin-passthrough")).handleDevinPassthrough(req, { config, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }) : (await import("../vibe-passthrough")).handleVibePassthrough(req, { config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) });
       if (url.pathname === "/v1/usage" && req.method === "GET") {
         const { handleHubUsage } = await import("../hub-usage");
         return handleHubUsage(req, config, policy);
@@ -943,6 +944,16 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // The Integrations page reports whether a Cursor client has reached this proxy; the
         // recorder keeps only a bounded User-Agent value and a timestamp, in memory.
         recordCursorSeen(req.headers);
+        const wantsAnthropicList = wantsDesktopConfig || req.headers.get("anthropic-version") !== null || url.searchParams.get("flavor") === "anthropic";
+        const idsParam = url.searchParams.get("ids");
+        const idStyle = idsParam === "cli" ? "readable" as const : idsParam === "desktop" ? "desktop3p" as const : (/^claude-code\//i.test(req.headers.get("user-agent") ?? "") ? "readable" as const : "desktop3p" as const);
+        const warmModelsKey = !wantsDesktopConfig && !deps.managementApi?.loadCursorEffortTable
+          ? `v1-models\0${hybridModelsPath ? 1 : 0}\0${wantsAnthropicList ? idStyle : ""}\0${url.search}\0${admission.kind}\0${admission.kind === "configured" ? admission.keyId : ""}`
+          : null;
+        const modelsHeaders = corsHeaders(req, policy);
+        const cachedModels = cachedWarmModelsResponse(config, warmModelsKey, modelsHeaders);
+        if (cachedModels) return cachedModels;
+        const cachedModelsResponse = (payload: unknown): Response => warmModelsResponse(config, warmModelsKey, modelsHeaders, payload);
         let goModels;
         let modelEntitlements;
         try {
@@ -1032,8 +1043,6 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // aliases; legacy claude-ocx-* ids keep decoding via resolveAlias. Detection:
         // anthropic-version header (Claude Code sends it) or explicit ?flavor=anthropic.
         // Codex catalog (client_version) and the OpenAI list shape below stay byte-identical.
-        const wantsAnthropicList = wantsDesktopConfig || req.headers.get("anthropic-version") !== null
-          || url.searchParams.get("flavor") === "anthropic";
         /**
          * Whether a NATIVE slug may carry a Fast sibling. Both halves are required: upstream asserts
          * the tier per model (`additional_speed_tiers`, as the Codex picker's toggle), but an operator
@@ -1082,16 +1091,6 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           const { buildAnthropicModelInfos, configuredRoutedDisplayName } = await import("../../claude/model-info");
           const { resolveAutoContext } = await import("../../claude/context-windows");
           const { resolvableDesktop3pAlias } = await import("../../claude/desktop-3p");
-          // Per-surface id family (devlog 050): explicit ?ids= wins; otherwise the
-          // Claude Code CLI discovery UA (`claude-code/<version>`, binary n_()) gets
-          // readable claude-ocx ids and every other client (Desktop 3P) keeps the
-          // hashed family its config was written with. Unknown UA -> hashed (safe).
-          const idsParam = url.searchParams.get("ids");
-          const idStyle = idsParam === "cli"
-            ? "readable" as const
-            : idsParam === "desktop"
-              ? "desktop3p" as const
-              : (/^claude-code\//i.test(req.headers.get("user-agent") ?? "") ? "readable" as const : "desktop3p" as const);
           // Hybrid cannot serve Desktop hashes or routed Anthropic aliases. Reuse ModelInfo's
           // selector callback without changing its capability, ordering or variant projection.
           const hybridAlias = (provider: string, modelId: string): string | undefined => {
@@ -1117,17 +1116,17 @@ export function createServeOptions(ctx: ServeOptionsContext) {
               : undefined,
             { modelPickerOrder: config.modelPickerOrder, featured: config.subagentModels }, configuredRoutedDisplayName(config), scoped,
           );
-          return jsonResponse({ data: hybridModelsPath
-            ? data.filter(model => hybridMessagesModelLane(config, model.id) !== undefined) : data }, 200, req, policy);
+          return cachedModelsResponse({ data: hybridModelsPath
+            ? data.filter(model => hybridMessagesModelLane(config, model.id) !== undefined) : data });
         }
         if (url.searchParams.has("client_version")) {
           const { buildCodexModelList } = await import("../codex-model-list");
-          return jsonResponse(buildCodexModelList({
+          return cachedModelsResponse(buildCodexModelList({
             config, nativeSlugs, availableAccountNativeSlugs, accountNativeSlugs,
             accountNativeSlugsBySelector, goOrdered, listing: scoped,
             exactComboSlugs, accountSelectors,
             suppressedBareNativeSlugs, disabledModels,
-          }), 200, req, policy);
+          }));
         }
         // OpenAI list shape: native gpt bare + routed models namespaced "<provider>/<id>"
         // (pure availability list — disabled natives are omitted entirely).
@@ -1241,9 +1240,11 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           ));
         };
         const promoteAliasId = modelAliasIdPromoter(config);
-        const routedRows = await Promise.all(uniqueCatalogModelsForRawPublicList(goOrdered)
+        const { effectiveModelAliases } = await import("../../providers/default-aliases");
+        const effectiveAliasesByProvider = new Map<string, ReturnType<typeof effectiveModelAliases>>();
+        const routedRows = uniqueCatalogModelsForRawPublicList(goOrdered)
           .filter(scoped.routed)
-          .map(async m => {
+          .map(m => {
           // Same rule as the anthropic branch: with the global fast switch on, a client
           // that has no Fast toggle is offered the fast identity directly. An operator
           // alias is an explicit decision and still wins.
@@ -1251,14 +1252,12 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           const publicId = m.alias ?? `${m.provider}/${fastModelId ?? m.id}`;
           const isCombo = m.provider === "combo" && exactComboSlugs.has(publicId);
           const provider = config.providers[m.provider];
-          const effective = provider
-            ? (await import("../../providers/default-aliases")).effectiveModelAliases(
-                config,
-                provider,
-                knownModelIdsForProvider(m.provider, provider, config),
-                m.provider,
-              ).get(m.id)
-            : undefined;
+          let providerAliases = provider ? effectiveAliasesByProvider.get(m.provider) : undefined;
+          if (provider && !providerAliases) {
+            providerAliases = effectiveModelAliases(config, provider, knownModelIdsForProvider(m.provider, provider, config), m.provider);
+            effectiveAliasesByProvider.set(m.provider, providerAliases);
+          }
+          const effective = providerAliases?.get(m.id);
           const effectiveId = !isCombo && !fastModelId && effective
             ? promoteAliasId(m.provider, m.id, effective.alias, catalogRowFastEligible(m)) ?? publicId
             : publicId;
@@ -1296,7 +1295,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             config,
             effortRowKnownIds,
           ));
-        }));
+        });
         const data = [
           ...visibleNatives
             .filter(scoped.native)
@@ -1306,7 +1305,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             .flatMap(({ id, metadataId }) => expandedNativeModelRow(id, metadataId)),
           ...routedRows.flat(),
         ];
-        return jsonResponse({ object: "list", data }, 200, req, policy);
+        return cachedModelsResponse({ object: "list", data });
       }
 
       // Remote compaction v1 (codex-rs with Feature::RemoteCompactionV2 off — the default).
@@ -1984,6 +1983,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, config);
     },
     websocket: createWebsocketHandler(ctx, requestMetrics),
+    error(err: Error): Response {
+      console.error("[server] unhandled request error:", err?.message ?? String(err));
+      return formatErrorResponse(500, "internal_error", "Internal server error");
+    },
   } as const;
   const routeFetch = serveOptions.fetch;
   // x-opencodex-served-by on GET /v1/models, whichever branch answered (src/remote/served-by.ts).

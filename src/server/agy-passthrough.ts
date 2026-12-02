@@ -29,10 +29,12 @@ import { inferenceRefused, isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
 import { beginInferenceAttempt } from "./inference/attempt";
-import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, recordFirstOutput, type RequestLogContext } from "./request-log";
+import type { RequestMetricsRecorder } from "./request-metrics";
 import { attributePhysicalAttempt } from "./request-log-failure-attribution";
+import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import {
-  agyReadingShowsCapacity, agySpentHoldSeconds, chooseAgyAccount, chooseAgyRecheckAccount, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
+  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
   type AgyAccountChoice,
 } from "./agy-passthrough-accounts";
 import {
@@ -141,6 +143,7 @@ export interface AgyPassthroughContext {
   readonly config: OcxConfig;
   readonly draining: boolean;
   readonly server?: Parameters<typeof disableResponsesRequestTimeout>[1];
+  readonly requestMetrics?: RequestMetricsRecorder;
 }
 
 const GOOGLE_STATUS: Record<number, string> = {
@@ -765,12 +768,30 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   const { config } = ctx;
   const requestId = nextRequestLogId();
   const arrivedAt = Date.now();
-  const refuseLocal = (status: number, message: string, reason: string, headers: Record<string, string> = {}): Response => {
-    logLocalRefusal(requestId, status, reason, arrivedAt);
-    return refuse(status, message, headers);
-  };
   const url = new URL(req.url);
   const parts = splitAgyPath(url.pathname);
+  const metricsProtocol: "agy" | "agy_rpc" = parts && PROJECT_REQUIRED.test(parts.method) ? "agy" : "agy_rpc";
+  const recordLocalMetric = (status: number, reason: string): void => {
+    if (!ctx.requestMetrics) return;
+    // Idle recheck probes return HTTP 409 by design (agy-recheck contract); exclude them from failure counters.
+    const isRecheckIdle = reason === "recheck-idle";
+    const failureCause = isRecheckIdle || status < 400
+      ? undefined
+      : status === 499
+        ? "client-cancelled" as const
+        : "local-refusal" as const;
+    ctx.requestMetrics.recordFinalRequest({
+      protocol: metricsProtocol,
+      status: isRecheckIdle ? 200 : status,
+      durationMs: Math.max(0, Date.now() - arrivedAt),
+      ...(failureCause ? { failureCause } : {}),
+    });
+  };
+  const refuseLocal = (status: number, message: string, reason: string, headers: Record<string, string> = {}, skipMetric = false): Response => {
+    logLocalRefusal(requestId, status, reason, arrivedAt);
+    if (!skipMetric) recordLocalMetric(status, reason);
+    return refuse(status, message, headers);
+  };
   if (!parts || !CLOUD_CODE_METHOD.test(parts.method)) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
   if (ctx.draining) return refuseLocal(503, "hub is restarting", "draining");
   const keySecret = parts.key ?? (req.headers.get("x-opencodex-api-key")?.trim() ?? "");
@@ -814,6 +835,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     disableResponsesRequestTimeout(req, ctx.server);
     const abandonLocal = (response: Response, reason: string): Response => {
       logLocalRefusal(requestId, response.status, reason, arrivedAt);
+      recordLocalMetric(response.status, reason);
       return response;
     };
     const abandon = (status: number, message: string, reason: string, headers: Record<string, string> = {}): Response =>
@@ -834,7 +856,10 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }, agyUploadDeadlineMs);
     let bytes: Uint8Array<ArrayBuffer> | null;
     try {
-      bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES, uploadAbort.signal);
+      bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES, uploadAbort.signal, {
+        chunkIdleTimeoutMs: Math.min(20_000, agyUploadDeadlineMs),
+        onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
+      });
     } finally {
       clearTimeout(uploadDeadline);
       req.signal.removeEventListener("abort", abortUploadOnClientAbort);
@@ -869,11 +894,12 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     });
     if (choice.kind !== "account") return abandonLocal(choiceRefusal(choice), choice.kind);
     // Captured with the account choice: a roster change or another sign-in in the slot fences the quota write.
+    let activeAccountId = choice.accountId;
     const quotaWriterGeneration = captureConfigGeneration();
-    const quotaLogin = agyLogin(choice.accountId);
+    let quotaLogin = agyLogin(activeAccountId);
     let snapshot: Awaited<ReturnType<typeof getValidAccessSnapshotForAccount>>;
     try {
-      snapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, choice.accountId, { requireUsableAccount: true });
+      snapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, activeAccountId, { requireUsableAccount: true });
     } catch {
       // A client that left during the refresh is a cancellation, not a pool failure.
       if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
@@ -888,14 +914,16 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       }
     }
     headers.set("authorization", `Bearer ${snapshot.accessToken}`);
-    const responseMask = createPassthroughMask(headers, snapshot.accessToken);
+    let responseMask = createPassthroughMask(headers, snapshot.accessToken);
 
     const start = Date.now();
     const logCtx: RequestLogContext = {
       model: parts.method.slice("/v1internal:".length),
       provider: ANTIGRAVITY_OAUTH_STORE_KEY,
       cacheHistoryModel: null,
-      accountLogLabel: oauthAccountLogLabel(choice.accountId, ANTIGRAVITY_OAUTH_STORE_KEY),
+      accountLogLabel: oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY),
+      ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
+      metricsProtocol,
       ...admissionFields(admission),
       ...(admission.attribution
         ? withHubWorkloadOperation(withBodyHarnessSession(admission.attribution, body.session, body.agent), sessionlessOperation(parts.method, body))
@@ -905,11 +933,14 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     const onClientAbort = () => controller.abort(req.signal.reason);
     req.signal.addEventListener("abort", onClientAbort, { once: true });
     lease.bindAbortController(controller);
+    let releaseInFlight: (() => void) | undefined;
     let settled = false;
     let upstreamStatus = 0;
     const settle = (status: number | "complete") => {
       if (settled) return;
       settled = true;
+      releaseInFlight?.();
+      releaseInFlight = undefined;
       req.signal.removeEventListener("abort", onClientAbort);
       lease.unbindAbortController(controller);
       lease.release();
@@ -931,28 +962,33 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     const refuseAbortedOrUnreachable = () => {
       const cancelled = req.signal.aborted || controller.signal.aborted;
       settle(isDraining() ? 503 : cancelled ? 499 : 502);
-      if (isDraining()) return refuseLocal(503, "hub is restarting", "draining");
-      return cancelled ? refuseLocal(499, "request cancelled", "client-abort") : refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable");
+      if (isDraining()) return refuseLocal(503, "hub is restarting", "draining", {}, true);
+      return cancelled ? refuseLocal(499, "request cancelled", "client-abort", {}, true) : refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable", {}, true);
     };
 
     const origin = cloudCodeOrigin(config);
     if (!origin) {
       settle(502);
-      return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked");
+      return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
     }
     const targetUrl = new URL(origin + parts.method + url.search);
+    let pinnedAddress: { address: string; family: number } | undefined;
     try {
-      await resolvePublicAddresses(targetUrl.toString(), {
+      const resolved = await resolvePublicAddresses(targetUrl.toString(), {
         context: "Antigravity upstream",
         allowPrivateNetwork: config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.allowPrivateNetwork === true,
+        cacheTtlMs: 60_000,
       });
+      pinnedAddress = resolved.addresses[0];
     } catch {
       settle(502);
-      return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked");
+      return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
     }
     const method = parts.method.slice("/v1internal:".length);
     let upstream: ExactResponse | undefined;
     for (let attempt = 0; attempt < MAX_AGY_503_SENDS; attempt += 1) {
+      releaseInFlight?.();
+      releaseInFlight = beginAgyAccountInFlight(activeAccountId);
       const inferenceAttempt = beginInferenceAttempt(logCtx, {
         provider: ANTIGRAVITY_OAUTH_STORE_KEY,
         model: logCtx.model,
@@ -969,13 +1005,14 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           undefined,
           "POST",
           () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
+          pinnedAddress,
         );
       } catch (error) {
         failLog("unknown", error);
         return refuseAbortedOrUnreachable();
       }
       upstreamStatus = upstream.status;
-      noteAgySent(choice.accountId, quotaLogin);
+      noteAgySent(activeAccountId, quotaLogin);
 
       const retryCause = upstream.status === 503 ? deriveRequestFailureCause({ status: upstream.status }) : undefined;
       const retryAllowed = upstream.status === 503
@@ -1007,7 +1044,23 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           }
           if (isDraining()) {
             settle(503);
-            return refuseLocal(503, "hub is restarting", "draining");
+            return refuseLocal(503, "hub is restarting", "draining", {}, true);
+          }
+          // When another healthy seat can serve this call (same project owner, or project-less loadCodeAssist),
+          // rotate off the 503 seat for the bounded pre-header retry.
+          if (parts.recheckRun === undefined) {
+            const alternateId = chooseAgy503RetryAccount(activeAccountId, project);
+            if (alternateId) {
+              try {
+                const altSnapshot = await getValidAccessSnapshotForAccount(ANTIGRAVITY_OAUTH_STORE_KEY, alternateId, { requireUsableAccount: true });
+                activeAccountId = alternateId;
+                quotaLogin = agyLogin(activeAccountId);
+                snapshot = altSnapshot;
+                headers.set("authorization", `Bearer ${snapshot.accessToken}`);
+                responseMask = createPassthroughMask(headers, snapshot.accessToken);
+                logCtx.accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
+              } catch { /* fall back to retrying the current seat */ }
+            }
           }
           continue;
         }
@@ -1016,7 +1069,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }
     if (!upstream) {
       settle(503);
-      return refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable");
+      return refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable", {}, true);
     }
 
     // Cool at once, so agy's next loadCodeAssist already moves the caller; holdSpentAccountOn429 may lengthen it.
@@ -1026,10 +1079,10 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       const header = upstream.headers.get("retry-after");
       const now = Date.now();
       const statedMs = parseRetryAfterMs(header, now, { preserveServerDelay: true });
-      const seconds = statedMs === undefined ? remainingAgyHoldSeconds(choice.accountId, now)
-        : extendAgyHold(choice.accountId, Math.ceil(statedMs / 1000), now);
+      const seconds = statedMs === undefined ? remainingAgyHoldSeconds(activeAccountId, now)
+        : extendAgyHold(activeAccountId, Math.ceil(statedMs / 1000), now);
       // A parsed immediate delay (zero or a past HTTP date) is not a seat release.
-      coolAgyAccount(config, choice.accountId, seconds ?? (parseRetryAfterMs(header, now, { preserveImmediate: true }) !== undefined ? 0 : null));
+      coolAgyAccount(config, activeAccountId, seconds ?? (parseRetryAfterMs(header, now, { preserveImmediate: true }) !== undefined ? 0 : null));
     }
     // A token Google rejected before its recorded expiry: mint a fresh one for the next request.
     if (upstream.status === 401) void forceRefreshOAuthAccessSnapshot(snapshot).catch(() => {});
@@ -1037,15 +1090,15 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     if (upstream.status >= 200 && upstream.status < 300 && (method === "loadCodeAssist" || isQuotaMethod(method))) {
       const [forClient, forObserver] = upstream.body.tee();
       clientBody = forClient;
-      void observeRelayedAnswer(forObserver, upstream.headers.get("content-encoding"), choice.accountId, method, quotaWriterGeneration, quotaLogin, config);
+      void observeRelayedAnswer(forObserver, upstream.headers.get("content-encoding"), activeAccountId, method, quotaWriterGeneration, quotaLogin, config);
     } else if (upstream.status === 429) {
       const [forClient, forObserver] = upstream.body.tee();
       clientBody = forClient;
-      void holdSpentAccountOn429(forObserver, upstream.headers.get("content-encoding"), choice.accountId, config);
+      void holdSpentAccountOn429(forObserver, upstream.headers.get("content-encoding"), activeAccountId, config);
     } else if (upstream.status === 403) {
       const [forClient, forObserver] = upstream.body.tee();
       clientBody = forClient;
-      void quarantineVerifyRefusal(forObserver, upstream.headers.get("content-encoding"), choice.accountId, snapshot.generation, quotaWriterGeneration);
+      void quarantineVerifyRefusal(forObserver, upstream.headers.get("content-encoding"), activeAccountId, snapshot.generation, quotaWriterGeneration);
     }
     const finalUpstream = upstream;
     const respHeaders = scrubbedPassthroughHeaders(finalUpstream.headers, responseMask);
@@ -1056,6 +1109,10 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       try {
         const scrubbed = await maskNonOkPassthroughBody(clientBody, finalUpstream.headers, respHeaders, responseMask, controller.signal);
         if (scrubbed.buffered !== undefined) {
+          try {
+            const text = utf8Decoder.decode(scrubbed.buffered.subarray(0, 16_384));
+            recordUpstreamProviderErrorDetail(logCtx, finalUpstream.status, text, new Response(null, { status: finalUpstream.status, headers: finalUpstream.headers }));
+          } catch { /* non-UTF8 or unparsable error body */ }
           settle("complete");
           handedOff = true;
           return new Response(scrubbed.buffered, { status: finalUpstream.status, statusText: finalUpstream.statusText, headers: respHeaders });
@@ -1067,12 +1124,20 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         return refuseAbortedOrUnreachable();
       }
     }
+    const recordAgyFirstOutput = finalUpstream.status >= 200 && finalUpstream.status < 300;
+    let agyFirstOutputSeen = false;
     const response = new Response(
       createSettledPassthroughBody({
         source: clientBody,
         // The log write and the turn lease must not depend on the usage reader: a fault there settles anyway.
         settle: status => { if (usageObserver) void usageObserver.finish(status === "complete").catch(() => {}).then(() => settle(status)); else settle(status); },
-        onChunk: usageObserver?.observe,
+        onChunk: chunk => {
+          if (recordAgyFirstOutput && !agyFirstOutputSeen && chunk.byteLength > 0) {
+            agyFirstOutputSeen = true;
+            recordFirstOutput(logCtx, start);
+          }
+          usageObserver?.observe(chunk);
+        },
         abort: () => controller.abort(),
         isAborted: () => req.signal.aborted,
         onError: error => failLog("body", error, finalUpstream.reusedSocket),
