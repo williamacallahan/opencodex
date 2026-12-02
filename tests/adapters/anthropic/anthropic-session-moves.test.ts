@@ -23,6 +23,10 @@ import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests } from
 import { clearResponseStateForTests } from "../../../src/responses/state";
 import { handleResponses } from "../../../src/server/responses";
 import { handleClaudeMessages } from "../../../src/server/claude-messages";
+import { handleStrictNativeMessages } from "../../../src/server/messages-native";
+import { oauthSessionKeyFromParts } from "../../../src/oauth/session-affinity-key";
+import { createTranslatorBudget } from "../../../src/lib/translator-budget";
+import type { RequestLogContext } from "../../../src/server/request-log";
 import { clearUpstreamHostHealth } from "../../../src/codex/upstream-host-health";
 import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
 
@@ -334,4 +338,78 @@ test("through native Messages, the sibling takes the chat's next request and the
   gate.resolve(answer());
   expect((await pending).status).toBe(200);
   expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b!, reason: "affinity" });
+});
+
+test("a pre-proposal 2xx from the original account does not void an active move proposal", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig();
+  bindAnthropicSessionAffinity(SESSION, a!);
+  const credA = getAccountCredential("anthropic", a!)!;
+  const earlierOwner = {
+    ...captureAnthropicPhysicalSendOwnership({ provider: "anthropic", accountId: a!, accessToken: credA.access, generation: credentialGeneration(credA) }, SESSION)!,
+    startedAt: Date.now() - 5_000,
+  };
+  await refuseTwice(config, a!);
+  bindAnthropicRefusalCredentialForSend(new Response("{}", { status: 200 }), earlierOwner);
+  expect(resolveAnthropicAccountForSession(SESSION, config)).toMatchObject({ accountId: b!, detour: true });
+});
+
+test("strict count_tokens and Claude subagent requests read parent affinity without mutating it, and strict /v1/messages populates claudeRequestShape", async () => {
+  const [a, b] = await seed(2, "oauth");
+  const config: OcxConfig = {
+    port: 0,
+    defaultProvider: "anthropic",
+    anthropicAccountPool: { enabled: true },
+    claudeCode: { strictPassthrough: true },
+    protocols: { rollout: { managedMessagesNative: true, managedMessagesNativeOAuth: true } } as OcxConfig["protocols"],
+    providers: { anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth", models: ["claude-sonnet-4-5"] } },
+  };
+  saveConfig(config);
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const account = Number(/access-(\d+)$/.exec(new Headers(init?.headers).get("authorization") ?? "")?.[1]);
+    sent.push(account);
+    return answer();
+  }) as typeof fetch;
+  const longSession = "s".repeat(160);
+  const hashedSession = oauthSessionKeyFromParts({ sessionIdHeader: longSession })!;
+  expect(hashedSession.length).toBe(64);
+
+  // count_tokens before any parent bind must not bind the session.
+  const countBody = JSON.stringify({ model: "claude-sonnet-4-5", messages: [{ role: "user", content: "count me" }] });
+  const countBudget = createTranslatorBudget();
+  try {
+    const countLog: RequestLogContext = { model: "", provider: "" };
+    const countRes = await handleStrictNativeMessages({
+      req: new Request("http://localhost/v1/messages/count_tokens", {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": "claude-cli/2.1.0", "x-claude-code-session-id": longSession },
+        body: countBody,
+      }),
+      config, logCtx: countLog, translatorBudget: countBudget,
+    });
+    expect(countRes.status).toBe(200);
+    expect(countLog.claudeRequestShape).toBeUndefined();
+  } finally { countBudget.dispose(); }
+  expect(resolveAnthropicAccountForSession(hashedSession, config).reason).not.toBe("affinity");
+
+  // Bind parent explicitly to b, then verify a subagent uses b without mutating affinity, and strict /v1/messages records claudeRequestShape.
+  bindAnthropicSessionAffinity(hashedSession, b!);
+  const subBody = JSON.stringify({ model: "claude-sonnet-4-5", max_tokens: 32, stream: false, messages: [{ role: "user", content: "subagent turn" }] });
+  const subBudget = createTranslatorBudget();
+  try {
+    const subLog: RequestLogContext = { model: "", provider: "" };
+    const subRes = await handleStrictNativeMessages({
+      req: new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": "claude-cli/2.1.0", "x-claude-code-session-id": longSession, "x-claude-code-agent-id": "agent-sub-1" },
+        body: subBody,
+      }),
+      config, logCtx: subLog, translatorBudget: subBudget,
+    });
+    expect(subRes.status).toBe(200);
+    expect(sent.at(-1)).toBe(1);
+    expect(subLog.claudeRequestShape).toBeDefined();
+    expect(resolveAnthropicAccountForSession(hashedSession, config)).toMatchObject({ accountId: b!, reason: "affinity" });
+  } finally { subBudget.dispose(); }
+  expect(a).not.toBe(b);
 });

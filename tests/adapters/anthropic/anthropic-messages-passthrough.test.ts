@@ -139,4 +139,11 @@ describe("buildAnthropicMessagesPassthroughRequest", () => {
     // Compatible endpoints keep the caller's TTLs as sent.
     expect(ttls(buildAnthropicMessagesPassthroughRequest(provider(), "m", source).wireBody)).toEqual(ttls(source));
   });
+
+  test("preserves top-level cache_control in the managed native Messages allowlist", () => {
+    const topLevel = { ...SOURCE, cache_control: { type: "ephemeral", ttl: "1h" } };
+    const built = buildAnthropicMessagesPassthroughRequest(provider({ baseUrl: "https://api.anthropic.com" }), "claude-wire", topLevel);
+    expect(built.wireBody.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(JSON.parse(built.body).cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+  });
 });

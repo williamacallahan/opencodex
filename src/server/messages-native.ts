@@ -48,7 +48,9 @@ import {
 import { requestAttributionLogFields } from "./request-attribution";
 import { isEventStream, MessagesIntegrityError, NativeMessagesIntegrity, publicStrictMessagesResponse, type NativeMessagesRequest } from "./messages-native-integrity";
 import { decodeRequestBody, readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError } from "./request-decompress";
-import { effortFromOutputConfig, nativeAnthropicProjection, resolveInboundModel } from "../claude/inbound";
+import { claudeCodeAgentId, effortFromOutputConfig, nativeAnthropicProjection, resolveInboundModel } from "../claude/inbound";
+import { oauthSessionKeyFromParts } from "../oauth/session-affinity-key";
+import { claudeRequestShape } from "./claude-request-shape";
 import { anthropicErrorBody, anthropicErrorResponse, claudeOverflowSsePayload, claudePromptTooLongMessage, collectAnthropicMessage, isContextOverflowText, isThroughputLimitText } from "../claude/outbound";
 import type { AdmissionLease } from "../lib/admission";
 import { readBoundedResponseBody } from "../lib/bounded-body";
@@ -251,11 +253,16 @@ export async function handleStrictNativeMessages(
       options.logCtx.spendInputEstimateTokens = 0;
       options.logCtx.spendOutputCeilingTokens = 0;
     }
-    const sessionKey = req.headers.get("session_id")?.trim()
+    const rawSessionId = req.headers.get("session_id")?.trim()
       || req.headers.get("x-claude-code-session-id")?.trim()
       || conversationIdFromClaudeMetadata(isRec(body.metadata) ? body.metadata : undefined)
       || null;
-    options.logCtx.conversationId ??= normalizeLogConversationId(sessionKey);
+    const sessionKey = oauthSessionKeyFromParts({
+      sessionIdHeader: req.headers.get("session_id")?.trim() || req.headers.get("x-claude-code-session-id"),
+      threadIdHeader: req.headers.get("thread-id"),
+      clientThreadId: conversationIdFromClaudeMetadata(isRec(body.metadata) ? body.metadata : undefined),
+    });
+    options.logCtx.conversationId ??= normalizeLogConversationId(rawSessionId);
     return await handleNativeMessages({ ...options, route, body, requestedModel: body.model, selector, integrity, sessionKey, strictWireBytes: wire.byteLength });
   } catch (error) {
     if (error instanceof AdmissionModelDeniedError) return refuse(admissionModelDeniedResponse(error));
@@ -442,6 +449,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   logCtx.providerAdapter = route.provider.adapter;
   logCtx.requestedModel = requestedModel;
   if (route.routeReason === "model-alias" || route.modelId !== requestedModel) logCtx.requestedAlias = requestedModel;
+  if (!options.integrity?.countTokens) logCtx.claudeRequestShape ??= claudeRequestShape(req.headers, body);
   logCtx.requestedServiceTier = typeof body.service_tier === "string" ? body.service_tier : undefined;
   if (logCtx.requestedEffort === undefined) {
     const effort = effortFromOutputConfig(body.output_config);
@@ -568,11 +576,14 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   let localUpstream = false;
   // An OAuth route is served by the account the existing OAuth selection commits now, at
   // dispatch; the token lives on this lane's provider copy only, never on the shared route.
+  const isCountTokens = options.integrity?.countTokens === true;
+  const isSubagent = claudeCodeAgentId(req.headers) !== undefined;
+  const readOnlyAffinity = isCountTokens || isSubagent;
   let oauthBinding: NativeOAuthBinding | undefined;
   const oauthProvider = (binding: NativeOAuthBinding): OcxProviderConfig => ({ ...route.provider, apiKey: binding.snapshot.accessToken });
   if (route.provider.authMode === "oauth") {
     try {
-      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey: options.sessionKey, model: route.modelId });
+      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey: options.sessionKey, model: route.modelId, readOnlyAffinity });
     } catch (error) {
       cleanupAbort();
       upstream.abort();
@@ -745,7 +756,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
               for (let attempt = 0; !nativeOAuthBindingIsCurrent(oauthBinding); attempt++) {
                 if (attempt >= 3 || (oauthBinding.sameAccountRetry && oauthBinding.manualSelectionGeneration === anthropicRoutingFor(oauthBinding.instance).captureAnthropicManualSelectionGeneration())) throw new NativeOAuthSelectionChangedError();
                 try {
-                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey: options.sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration });
+                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey: options.sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, readOnlyAffinity });
                 } catch (error) {
                   if (error instanceof OAuthAccountPausedError || error instanceof OAuthLoginRequiredError
                     || error instanceof AnthropicAccountCooldownError || error instanceof NativeOAuthModelRouteError) throw error;
@@ -805,7 +816,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
             let sent = false;
             const commitSend = () => {
               if (init.signal?.aborted) throw init.signal.reason;
-              sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot, options.sessionKey) : null;
+              sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot, readOnlyAffinity ? null : options.sessionKey) : null;
               if (snapshot && !sendOwner) throw new NativeOAuthSelectionChangedError();
               // Capture before either accounting path so this request retains its start policy.
               if (spendReport.beforeSend && !spendReport.beforeSend()) {
@@ -904,13 +915,16 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   let response: Response;
   try {
     response = await send();
-    if (options.integrity && oauthBinding) {
+    if (options.integrity && !isCountTokens && oauthBinding) {
       // Settle the actual send for future turns only: no refresh, selection or resend.
       try {
         const binding = oauthBinding;
+        if (response.status === 529 && !readOnlyAffinity && binding.sessionKey) {
+          anthropicRoutingFor(binding.instance).releaseUnconfirmedAnthropicSessionAffinity(binding.sessionKey, binding.snapshot.accountId);
+        }
         await rotateAnthropicAccountOnResponseForInstance(binding.instance, response, {
           config, accountId: binding.snapshot.accountId, model: route.modelId,
-          sessionKey: binding.sessionKey, decision: binding.routeDecision,
+          sessionKey: readOnlyAffinity ? null : binding.sessionKey, decision: binding.routeDecision,
           signal: upstream.signal, canRetry: false, decodeBody: decodeRequestBody,
           currentDecision: () => {
             if (!nativeOAuthRouteIsCurrent(binding)) throw new NativeOAuthSelectionChangedError();
@@ -1017,6 +1031,9 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       let nextAccountId: string | null = null;
       if (response.status === 529) {
         const routing = anthropicRoutingFor(sendingBinding.instance);
+        if (!readOnlyAffinity && sendingBinding.sessionKey) {
+          routing.releaseUnconfirmedAnthropicSessionAffinity(sendingBinding.sessionKey, sendingBinding.snapshot.accountId);
+        }
         if (transientSendAvailable()) {
           const alternate = routing.pickAlternateAnthropicAccount(
             config, sendingBinding.snapshot.accountId, Date.now(), sendingBinding.routeDecision, route.modelId, triedAccountIds,
@@ -1026,7 +1043,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       } else {
         nextAccountId = await rotateAnthropicAccountOnResponseForInstance(sendingBinding.instance, response, {
           config, accountId: sendingBinding.snapshot.accountId, model: route.modelId,
-          sessionKey: sendingBinding.sessionKey, decision: sendingBinding.routeDecision,
+          sessionKey: readOnlyAffinity ? null : sendingBinding.sessionKey, decision: sendingBinding.routeDecision,
           excludedAccountIds: triedAccountIds,
           currentDecision: () => {
             if (!nativeOAuthRouteIsCurrent(sendingBinding)) throw new NativeOAuthSelectionChangedError();
@@ -1050,6 +1067,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
           sessionKey: options.sessionKey, model: route.modelId, candidateAccountId: nextAccountId,
           previousAccountId: sendingBinding.snapshot.accountId, expectedRecoverySelection: sendingBinding.selection,
           expectedRecoveryRouteDecision: sendingBinding.routeDecision, expectedAffinityResetGeneration: sendingBinding.affinityResetGeneration,
+          readOnlyAffinity,
         });
         oauthFailovers++;
         rebuildFor(oauthProvider(oauthBinding));

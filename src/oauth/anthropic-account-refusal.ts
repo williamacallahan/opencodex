@@ -42,8 +42,10 @@ export function bindAnthropicRefusalCredentialForSend(response: Response, owner:
   }
   anthropicRatePolicyFor(owner.provider).noteAnthropicRateSuccess(owner.accountId);
   // The one 2xx site: a chat's proposed move off a refusing account is settled by the account that answered it.
-  const move = owner.sessionKey ? anthropicSessionMovesFor(owner.provider).served(owner.sessionKey, owner.accountId, Date.now()) : undefined;
-  if (move) anthropicRoutingFor(owner.provider).moveAnthropicSessionAffinity(owner.sessionKey, move.from, move.to, move.resetGeneration);
+  const move = owner.sessionKey ? anthropicSessionMovesFor(owner.provider).served(owner.sessionKey, owner.accountId, Date.now(), owner.startedAt) : undefined;
+  const routing = anthropicRoutingFor(owner.provider);
+  if (move) routing.moveAnthropicSessionAffinity(owner.sessionKey, move.from, move.to, move.resetGeneration);
+  if (owner.sessionKey) routing.confirmAnthropicSessionAffinity(owner.sessionKey, owner.accountId);
 }
 
 /** Preserve the original send proof across internal error normalization, without renewing it. */
@@ -232,6 +234,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       });
       const moveOwed = refuseSession(countStrike && !!alternate);
       if (!options.canRetry) {
+        if (sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(sessionKey, sent.accountId);
         const route = decision ? `route:#${decision.position} ` : "";
         // Never back to the account this request began on: after a detour that account just refused it.
         const beganOn = options.requestKey ? retryStatesByInstance.get(instance)?.get(options.requestKey)?.firstAccountId : undefined;
@@ -273,9 +276,8 @@ export async function rotateAnthropicAccountOnResponseForInstance(
         options.currentDecision?.();
         return sent.accountId;
       }
-      // A session on its own second refused request (or one that already spent its same-account throttle wait)
-      // leaves even when other sessions' successes reset the account's strikes.
-      if ((kind === "transient-rate" || repeated || steered || moveOwed || state.sameAccount) && !state.detour) {
+      // A session on its own second refused request leaves even when other sessions' successes reset the account's strikes.
+      if ((kind === "transient-rate" || repeated || steered || moveOwed) && !state.detour) {
         state.detour = true;
         const detour = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), routeNow(), options.model, options.excludedAccountIds);
         // The session's own second refusal proposes its move; any other detour keeps its binding for the next turn.
@@ -314,6 +316,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
   const decision = routeNow();
   const status = response.status === 429 ? 429 : 403;
   if (!options.canRetry) {
+    if (options.sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, sent.accountId);
     recordAnthropicAccountRefusal(options.config, options.accountId, status,
       response.headers.get("retry-after"), Date.now(), response.headers);
     return null;
