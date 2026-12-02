@@ -105,12 +105,8 @@ import { jevChoiceEfforts } from "./jev-combo-choice";
 import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default";
 import { isPlainObject } from "../../lib/plain-data";
 import {
-  clientCancelledResponse,
-  previousResponseReplayRefusal,
-  comboQuotaCooldownResponse,
-  comboUnavailable,
-  comboUnavailableResponse,
-  targetIncompatibleResponse,
+  clientCancelledResponse, previousResponseReplayRefusal, comboQuotaCooldownResponse,
+  comboUnavailable, comboUnavailableResponse, targetIncompatibleResponse,
   unreadableEncryptedAgentTaskResponse,
 } from "./core-errors";
 import {
@@ -859,6 +855,10 @@ export async function executeComboResponses(
     }
   }
   if (!pick && (handleOwner || boundTargetKey && !unreadableEncryptedAgentTask)) return unavailableOwner();
+  const unavailableFor = (eligible: Parameters<typeof comboExclusionReasons>[2], extra?: Parameters<typeof comboExclusionReasons>[4]) =>
+    comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, eligible, Date.now(), extra), {
+      quotaCooled: comboExhaustedByQuota(config, comboId, eligible),
+    });
   if (unreadableEncryptedAgentTask && !pick) {
     pick = await pickWithWait({
       eligible: recoveryEligible,
@@ -871,11 +871,7 @@ export async function executeComboResponses(
       if (!options.abortSignal?.aborted && onlyMuseToolIncompatible()) {
         return comboUnavailableResponse("No available targets for combo; targets cannot preserve mandatory tool_choice");
       }
-      return options.abortSignal?.aborted
-        ? clientCancelledResponse()
-        : comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, recoveryEligible), {
-          quotaCooled: comboExhaustedByQuota(config, comboId, recoveryEligible),
-        });
+      return options.abortSignal?.aborted ? clientCancelledResponse() : unavailableFor(recoveryEligible);
     }
     if (!(await recoverUnreadableEncryptedTask())) {
       return options.abortSignal?.aborted
@@ -894,11 +890,7 @@ export async function executeComboResponses(
     }
     const reserveExclusion = skippedEmptyReserve && lunaLegs
       ? { targetKey: lunaLegs.nativeKey, reason: skippedEmptyReserve } : undefined;
-    return options.abortSignal?.aborted
-      ? clientCancelledResponse()
-      : comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, targetEligible, Date.now(), reserveExclusion), {
-        quotaCooled: comboExhaustedByQuota(config, comboId, targetEligible),
-      });
+    return options.abortSignal?.aborted ? clientCancelledResponse() : unavailableFor(targetEligible, reserveExclusion);
   }
   // OCX-11: an ordered failover combo that starts on a later target than its first one, for any
   // reason (cooling down, provider disabled, cached quota spent, ineligible for this request),
@@ -931,11 +923,8 @@ export async function executeComboResponses(
     const choices = eligibleJevComboChoices(config, comboId, targetEligible, Date.now(), pick.cooldownReprobeTargets);
     const first = choices[0];
     if (!first) {
-      const jevEligible = (target: Parameters<typeof targetEligible>[0]) =>
-        targetEligible(target) && target.provider !== JEV_PROVIDER_ID && jevChoiceEfforts(config, target, false) !== undefined;
-      return comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, jevEligible), {
-        quotaCooled: comboExhaustedByQuota(config, comboId, jevEligible),
-      });
+      return unavailableFor(target =>
+        targetEligible(target) && target.provider !== JEV_PROVIDER_ID && jevChoiceEfforts(config, target, false) !== undefined);
     }
     const fallbackFor = (choice: JevComboChoice): Pick<JevDecision, "targetKey" | "effort"> => {
       const effort = resolveEffortAtOrBelow("medium", choice.candidate.reasoningEfforts);

@@ -51,28 +51,11 @@ import { HISTORY_DIR_NAME } from "../routing/history/schema";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { didRunOptionalShutdownHooks } from "../lib/optional-shutdown-hooks";
 import { isPassiveRead } from "../lib/passive-read";
-import {
-  assertPrivateSqliteEntryOrMissing,
-  assertPrivateSqliteSidecars,
-  preparePrivateSqliteDatabase,
-  SQLITE_SIDECAR_SUFFIXES,
-  UnsafeSqlitePathError,
-} from "../lib/private-sqlite-path";
+import { assertPrivateSqliteEntryOrMissing, assertPrivateSqliteSidecars, preparePrivateSqliteDatabase, SQLITE_SIDECAR_SUFFIXES, UnsafeSqlitePathError } from "../lib/private-sqlite-path";
 import { hardenSecretPath } from "../lib/windows-secret-acl";
 import { baseProviderLabel } from "../providers/label";
-import {
-  currentUsageLogRevision,
-  usageLogIdentityKey,
-  usageLogRevisionKey,
-  type PersistedUsageEntry,
-  type UsageLogRevision,
-} from "./log";
-import {
-  readUsageLedgerRowsAtOffsets,
-  scanUsageLedgerCooperatively,
-  UsageLedgerRebuildRequiredError,
-  type UsageLedgerScanResult,
-} from "./ledger-scanner";
+import { currentUsageLogRevision, usageLogIdentityKey, usageLogRevisionKey, type PersistedUsageEntry, type UsageLogRevision } from "./log";
+import { readUsageLedgerRowsAtOffsets, scanUsageLedgerCooperatively, UsageLedgerRebuildRequiredError, type UsageLedgerScanResult } from "./ledger-scanner";
 import { currentLedgerPublication, ledgerCutoverInFlight, type LedgerPublication } from "./ledger-publication";
 import { filterIndexCutProof } from "./adjacent-cut-read";
 import { usageCandidateStatements } from "./filter-index-candidate-plan";
@@ -302,17 +285,14 @@ export function usageFilterIndexPath(configDir: string): string {
 function sweepLegacyVersionedFilterIndexes(dir: string, indexDir: string): void {
   if (legacyUsageFilterIndexSweepDone.has(dir)) return;
   legacyUsageFilterIndexSweepDone.add(dir);
-  for (let version = 7; version <= USAGE_FILTER_INDEX_SCHEMA_VERSION; version += 1) {
-    const rootLegacy = join(dir, `usage-filter-index-v${version}.sqlite`);
+  const removeSqlite = (base: string) => {
     for (const suffix of ["", ...SQLITE_SIDECAR_SUFFIXES]) {
-      try { rmSync(`${rootLegacy}${suffix}`, { force: true }); } catch { /* best effort */ }
+      try { rmSync(`${base}${suffix}`, { force: true }); } catch { /* best effort */ }
     }
-    if (version < USAGE_FILTER_INDEX_SCHEMA_VERSION) {
-      const subLegacy = join(indexDir, `usage-filter-index-v${version}.sqlite`);
-      for (const suffix of ["", ...SQLITE_SIDECAR_SUFFIXES]) {
-        try { rmSync(`${subLegacy}${suffix}`, { force: true }); } catch { /* best effort */ }
-      }
-    }
+  };
+  for (let version = 7; version <= USAGE_FILTER_INDEX_SCHEMA_VERSION; version += 1) {
+    removeSqlite(join(dir, `usage-filter-index-v${version}.sqlite`));
+    if (version < USAGE_FILTER_INDEX_SCHEMA_VERSION) removeSqlite(join(indexDir, `usage-filter-index-v${version}.sqlite`));
   }
 }
 

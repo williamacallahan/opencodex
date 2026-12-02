@@ -401,10 +401,8 @@ async function anthropicNativePassthrough(
   const result = await fetchWithHeaderDeadline(
     `${base}${pathname}${search}`,
     { method: "POST", headers, body: JSON.stringify(body) },
-    // Local Anthropic-compatible endpoints (a self-hosted base URL) disable the header deadline
-    // when the operator sets none; remote native Messages allows up to 180s for long Opus prefills.
-    isLocalUpstream(base)
-      ? resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: true })
+    // Local Anthropic-compatible endpoints disable the header deadline when unset; remote native Messages allows 180s for long Opus prefills.
+    isLocalUpstream(base) ? resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: true })
       : Math.max(resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: false }), 180_000),
     req.signal,
   );
@@ -427,10 +425,7 @@ async function anthropicNativePassthrough(
     const frames = new MessagesSseFrameContext();
     const firstOutput = logIds ? () => recordFirstOutput(logCtx, logIds.start) : undefined;
     const tapped = tapAnthropicSseForLog(upstream.body, logCtx, finalize, firstOutput ? { ...bodyGuard, onFirstOutput: firstOutput } : bodyGuard, frames, createMessagesSseErrorFilter(frames));
-    const streamed = firstOutput
-      ? observeFirstChunk(tapped, firstOutput, () => logCtx.generationStartedAt !== undefined)
-      : tapped;
-    return new Response(streamed, {
+    return new Response(firstOutput ? observeFirstChunk(tapped, firstOutput, () => logCtx.generationStartedAt !== undefined) : tapped, {
       status: upstream.status,
       headers: {
         ...rateLimitHeaders,
@@ -649,12 +644,7 @@ export async function handleClaudeMessages(
 }
 
 /** The client answer for a Messages body the translation (or the direct decode) refused. */
-function translationFailure(
-  err: unknown,
-  logCtx: RequestLogContext,
-  logIds: { requestId: string; start: number } | undefined,
-  aborted = false,
-): Response {
+function translationFailure(err: unknown, logCtx: RequestLogContext, logIds: { requestId: string; start: number } | undefined, aborted = false): Response {
   if (aborted) {
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
     return anthropicErrorResponse(499, "Client cancelled request", "api_error");
@@ -1602,10 +1592,7 @@ async function handleClaudeMessagesWithBudget(
       ? { directRequest: messagesDirectRequestOption(directPlan, anthropicBody, cc, translatorBudget) }
       : {}),
   }).finally(() => {
-    if (internalBodyBytes > 0) {
-      translatorBudget.releaseRetained(internalBodyBytes, { kind: "request_copies" });
-      internalBodyBytes = 0;
-    }
+    if (internalBodyBytes > 0) { translatorBudget.releaseRetained(internalBodyBytes, { kind: "request_copies" }); internalBodyBytes = 0; }
     translatorBudget.releaseObservedRequestCopies();
   });
   // Native combo children report through gated callbacks, not the Responses log inspector.

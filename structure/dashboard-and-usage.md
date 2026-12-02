@@ -373,7 +373,7 @@ log scan, or persistence. Restart creates a fresh owner, resets every counter/hi
 `opencodex_metrics_process_start_time_seconds`.
 The opt-in owner also renders bounded runtime telemetry (memory segments, active turns/session lanes, inbound body admission, event-loop delay/stalls, response continuation hot/spilled state and spill events, storage write latency/failures, usage ledger pressure, upstream failures, and 15-second-memoized passive pool account states) via `src/server/runtime-metrics-collector.ts` and `src/lib/runtime-telemetry-store.ts` with no scrape-time upstream calls.
 
-The label vocabularies are closed: protocol is `responses`, `chat`, `messages`, or `unknown`; result
+The label vocabularies are closed: protocol is `responses`, `chat`, `messages`, `agy`, `agy_rpc`, `vibe`, `devin`, or `unknown`; result
 is `completed`, `failed`, `incomplete`, or `aborted`; recovery is one of the coarse classes listed in
 `REQUEST_METRICS_RECOVERY_CLASSES`, and cause is one of the shared failure causes in
 `REQUEST_METRICS_FAILURE_CAUSES`, which aliases the dictionary rather than copying it. Each is the
