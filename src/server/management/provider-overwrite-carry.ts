@@ -117,7 +117,7 @@ export function sampleProviderOverwrite(provider: object): ProviderOverwriteSamp
   };
 }
 
-function normalizedDestinationUrl(value: unknown): string {
+export function normalizedDestinationUrl(value: unknown): string {
   if (typeof value !== "string") return "";
   const trimmed = value.trim();
   try {

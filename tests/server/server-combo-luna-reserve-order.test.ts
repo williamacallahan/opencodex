@@ -1833,6 +1833,7 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
     clearComboTargetCooldowns();
     calls.length = 0;
     const bearerCfg = twoTarget();
+    bearerCfg.apiKeys = [{ id: "proxy", name: "proxy", key: "ocx_data_proxy_secret", createdAt: "2026-01-01T00:00:00.000Z" }];
     const bearerCtx: RequestLogContext = { model: "", provider: "" };
     const bearerResp = await handleResponses(new Request("http://localhost/v1/responses", {
       method: "POST",

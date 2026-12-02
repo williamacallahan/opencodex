@@ -17,7 +17,10 @@
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { brotliDecompress, gunzip, inflate, zstdDecompress } from "node:zlib";
-import { admissionFields, resolveDataPlaneAdmissionSecret, withRequestAttribution, type DataPlaneAdmission } from "./auth-cors";
+import { admissionFields, isLoopbackHostname, resolveDataPlaneAdmissionSecret, withRequestAttribution, type DataPlaneAdmission } from "./auth-cors";
+import { admissionScopeDenial, resolveAdmissionModelScope, scopeAllowsProvider } from "./admission-model-scope";
+import { createPassthroughMask, maskNonOkPassthroughBody, scrubbedPassthroughHeaders } from "./passthrough-response-scrub";
+import { resolvePublicAddresses } from "../lib/destination-policy";
 import { logUnlabelledGenerateShape, type JsonScanners } from "./agy-unlabelled-shape";
 import { observeAgyUsage } from "./agy-passthrough-usage";
 import { withBodyHarnessSession, withHubWorkloadOperation } from "./request-attribution";
@@ -143,7 +146,7 @@ export interface AgyPassthroughContext {
 const GOOGLE_STATUS: Record<number, string> = {
   400: "FAILED_PRECONDITION", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND",
   405: "METHOD_NOT_ALLOWED", 408: "DEADLINE_EXCEEDED", 413: "INVALID_ARGUMENT", 415: "INVALID_ARGUMENT",
-  429: "RESOURCE_EXHAUSTED", 499: "CANCELLED", 503: "UNAVAILABLE",
+  429: "RESOURCE_EXHAUSTED", 499: "CANCELLED", 502: "UNAVAILABLE", 503: "UNAVAILABLE",
 };
 
 /** A refusal in Google's own error shape, so agy shows the message; it never reaches Google. */
@@ -190,8 +193,17 @@ const RECHECK_PATH = /^\/recheck\/([A-Za-z0-9-]{8,64})(\/.*)$/;
  */
 const RECHECK_METHOD = /^\/v1internal:(?:loadCodeAssist|fetchAdminControls|fetchUserInfo|retrieveUserQuotaSummary|fetchAvailableModels|listExperiments)$/;
 
-function splitAgyPath(pathname: string): { key: string; method: string; recheckRun: string | undefined } | undefined {
+function splitAgyPath(pathname: string): { key: string | undefined; method: string; recheckRun: string | undefined } | undefined {
+  if (!pathname.startsWith("/agy/")) return undefined;
   const rest = pathname.slice("/agy/".length);
+  if (!rest) return undefined;
+  if (rest.startsWith("v1internal:")) {
+    return { key: undefined, method: `/${rest}`, recheckRun: undefined };
+  }
+  const directRecheck = RECHECK_PATH.exec(`/${rest}`);
+  if (directRecheck && CLOUD_CODE_METHOD.test(directRecheck[2]!)) {
+    return { key: undefined, method: directRecheck[2]!, recheckRun: directRecheck[1] };
+  }
   const slash = rest.indexOf("/");
   if (slash <= 0) return undefined;
   const tail = rest.slice(slash);
@@ -563,15 +575,22 @@ export async function decodeBoundedPayload(bytes: Uint8Array, contentEncoding: s
  * Read-only view of the body, decoded once and walked once (`scanAgyBody`). The forwarded bytes stay the
  * originals; null for a content coding this lane does not read.
  */
-async function agyBodyView(bytes: Uint8Array, contentEncoding: string | null, method: string): Promise<ReturnType<typeof scanAgyBody> | null> {
+async function agyBodyView(
+  bytes: Uint8Array,
+  contentEncoding: string | null,
+  method: string,
+): Promise<(ReturnType<typeof scanAgyBody> & { model?: string }) | null> {
   const plain = await decodeBoundedPayload(bytes, contentEncoding);
   if (plain === null) return null;
   if (plain.byteLength === 0) return {};
   const scanned = scanAgyBody(plain, method);
+  const model = GENERATE_METHOD.test(method) || method === "/v1internal:countTokens"
+    ? extractTopLevelJsonStringField(plain, "model")
+    : undefined;
   // The shape diagnostic walks the body again, so it runs only for a generate call that names no session and
   // is not a monitoring call, whose shape is known.
   if (GENERATE_METHOD.test(method) && scanned.session === undefined && !scanned.monitoring) logUnlabelledGenerateShape(plain, AGY_JSON_SCANNERS);
-  return scanned;
+  return model !== undefined ? { ...scanned, model } : scanned;
 }
 
 /** The fixed workload operation of a call that names no session, or undefined to keep the hub's own label. */
@@ -583,18 +602,21 @@ function sessionlessOperation(method: string, body: ReturnType<typeof scanAgyBod
 
 /**
  * agy's default Cloud Code origin from the registry. An operator's `google-antigravity` row may
- * name another HTTPS origin, or a loopback one; nothing else may receive a pooled token.
+ * name another HTTPS origin, or an explicit `allowPrivateNetwork` loopback origin; anything else fails closed.
  */
-function cloudCodeOrigin(config: OcxConfig): string {
+function cloudCodeOrigin(config: OcxConfig): string | null {
   const row = config.providers[ANTIGRAVITY_OAUTH_STORE_KEY];
   if (!row?.baseUrl) return REGISTRY_ORIGIN;
   try {
     const url = new URL(row.baseUrl);
-    const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
-    if (url.username || url.password) return REGISTRY_ORIGIN;
-    return url.protocol === "https:" || (url.protocol === "http:" && loopback) ? url.origin : REGISTRY_ORIGIN;
+    if (url.username || url.password) return null;
+    if (url.protocol === "https:") return url.origin;
+    if (row.allowPrivateNetwork === true && url.protocol === "http:" && isLoopbackHostname(url.hostname)) {
+      return url.origin;
+    }
+    return null;
   } catch {
-    return REGISTRY_ORIGIN;
+    return null;
   }
 }
 
@@ -733,10 +755,10 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   const parts = splitAgyPath(url.pathname);
   if (!parts || !CLOUD_CODE_METHOD.test(parts.method)) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
   if (ctx.draining) return refuseLocal(503, "hub is restarting", "draining");
-  const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(parts.key, config, "dedicated"));
-  if (!admission) return refuseLocal(401, "opencodex API key required in CLOUD_CODE_URL (/agy/<key>)", "key-required");
-  const keyEntry = admission.kind === "configured" ? config.apiKeys?.find(entry => entry.id === admission.keyId) : undefined;
-  if (keyEntry?.allowedProviders?.length && !keyEntry.allowedProviders.includes(ANTIGRAVITY_OAUTH_STORE_KEY)) {
+  const keySecret = parts.key ?? (req.headers.get("x-opencodex-api-key")?.trim() ?? "");
+  const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(keySecret, config, "dedicated"));
+  if (!admission) return refuseLocal(401, "opencodex API key required for /agy pass-through", "key-required");
+  if (!scopeAllowsProvider(resolveAdmissionModelScope(config, admission), ANTIGRAVITY_OAUTH_STORE_KEY)) {
     return refuseLocal(403, "this opencodex key may not use the Antigravity pool", "key-providers");
   }
   const authorization = req.headers.get("authorization") ?? "";
@@ -747,7 +769,6 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   if (!nativeHarnessOnly()) return refuseLocal(503, "the agy pass-through requires nativeHarnessOnly on this hub", "harness-switch");
   if (req.method !== "POST") return refuseLocal(405, "Cloud Code calls are POST", "method");
 
-  disableResponsesRequestTimeout(req, ctx.server);
   if (agyUploadsInFlight >= agyMaxConcurrentUploads) {
     return refuseLocal(503, "too many Antigravity uploads are in flight; retry", "upload-capacity");
   }
@@ -772,6 +793,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   // A throw anywhere between admission and the send must not keep the turn: the finally below owns it
   // until the streamed response hands it to settlement.
   try {
+    disableResponsesRequestTimeout(req, ctx.server);
     const abandonLocal = (response: Response, reason: string): Response => {
       logLocalRefusal(requestId, response.status, reason, arrivedAt);
       return response;
@@ -809,6 +831,13 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     const caller = callerKey(admission, authorization);
     const body = await agyBodyView(bytes, req.headers.get("content-encoding"), parts.method);
     if (body === null) return abandon(415, "unsupported request content-encoding", "content-encoding");
+    if (GENERATE_METHOD.test(parts.method) || body.model !== undefined) {
+      const denial = admissionScopeDenial(config, admission, body.model, {
+        providerName: ANTIGRAVITY_OAUTH_STORE_KEY,
+        modelId: body.model,
+      });
+      if (denial) return abandonLocal(denial, "key-scope");
+    }
     const project = body.project;
     // A recheck run reads quota only: a turn on a held account would spend what the check exists to protect.
     if (parts.recheckRun !== undefined && !RECHECK_METHOD.test(parts.method)) {
@@ -835,9 +864,12 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
 
     const headers = messagesEndToEndHeaders(req.headers, true);
     for (const name of [...headers.keys()]) {
-      if (name === "authorization" || name === "cookie" || name.startsWith("x-opencodex-")) headers.delete(name);
+      if (name === "authorization" || name === "cookie" || name === "x-api-key" || name === "referer" || name.startsWith("x-opencodex-")) {
+        headers.delete(name);
+      }
     }
     headers.set("authorization", `Bearer ${snapshot.accessToken}`);
+    const responseMask = createPassthroughMask(headers, snapshot.accessToken);
 
     const start = Date.now();
     const logCtx: RequestLogContext = {
@@ -884,7 +916,21 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       return cancelled ? refuseLocal(499, "request cancelled", "client-abort") : refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable");
     };
 
-    const targetUrl = new URL(cloudCodeOrigin(config) + parts.method + url.search);
+    const origin = cloudCodeOrigin(config);
+    if (!origin) {
+      settle(502);
+      return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked");
+    }
+    const targetUrl = new URL(origin + parts.method + url.search);
+    try {
+      await resolvePublicAddresses(targetUrl.toString(), {
+        context: "Antigravity upstream",
+        allowPrivateNetwork: config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.allowPrivateNetwork === true,
+      });
+    } catch {
+      settle(502);
+      return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked");
+    }
     const method = parts.method.slice("/v1internal:".length);
     let upstream: ExactResponse | undefined;
     for (let attempt = 0; attempt < MAX_AGY_503_SENDS; attempt += 1) {
@@ -983,8 +1029,25 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       void quarantineVerifyRefusal(forObserver, upstream.headers.get("content-encoding"), choice.accountId, snapshot.generation, quotaWriterGeneration);
     }
     const finalUpstream = upstream;
+    const respHeaders = scrubbedPassthroughHeaders(finalUpstream.headers, responseMask);
     const usageObserver = upstream.status >= 200 && upstream.status < 300 && GENERATE_METHOD.test(parts.method)
       ? observeAgyUsage(upstream.headers.get("content-type"), upstream.headers.get("content-encoding"), logCtx) : undefined;
+    if (finalUpstream.status < 200 || finalUpstream.status >= 300) {
+      respHeaders.delete("content-length");
+      try {
+        const scrubbed = await maskNonOkPassthroughBody(clientBody, finalUpstream.headers, respHeaders, responseMask, controller.signal);
+        if (scrubbed.buffered !== undefined) {
+          settle("complete");
+          handedOff = true;
+          return new Response(scrubbed.buffered, { status: finalUpstream.status, statusText: finalUpstream.statusText, headers: respHeaders });
+        }
+        clientBody = scrubbed.stream;
+      } catch (error) {
+        failLog("body", error, finalUpstream.reusedSocket);
+        void clientBody.cancel().catch(() => {});
+        return refuseAbortedOrUnreachable();
+      }
+    }
     const response = new Response(
       createSettledPassthroughBody({
         source: clientBody,
@@ -995,7 +1058,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         isAborted: () => req.signal.aborted,
         onError: error => failLog("body", error, finalUpstream.reusedSocket),
       }),
-      { status: finalUpstream.status, statusText: finalUpstream.statusText, headers: messagesEndToEndHeaders(finalUpstream.headers) },
+      { status: finalUpstream.status, statusText: finalUpstream.statusText, headers: respHeaders },
     );
     handedOff = true;
     return response;

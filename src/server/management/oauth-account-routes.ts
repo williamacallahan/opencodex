@@ -42,6 +42,7 @@ import { parseKiroIamOptions } from "../../oauth/kiro-iam-identity-center";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { accountDisplayLabel, emailMaskingEnabled, maskedAccountLabel } from "../../lib/privacy";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
+import { closeRevokedKeyWebSockets } from "../ws-revocation";
 import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
 import { deriveProviderPresets } from "../../providers/derive";
 import { providerCodexAccountMode } from "../../providers/registry";
@@ -96,6 +97,7 @@ import type { MetricUnavailableReason, TokPerSecondResult, CostEstimateReason, C
 import type { ManagementContext } from "./context";
 import { readManagementJsonBody, readManagementJsonBodyOr, rethrowManagementBodyTooLarge } from "./body";
 import { codexAccountNamespaceProviderCollisionError } from "../../codex/account-namespace-match";
+import { isReferenceApiKeyMaterial } from "./provider-security-guards";
 
 /**
  * Provider ids that share the Devin cloud-direct client, and therefore share its
@@ -209,6 +211,7 @@ export function revokeApiKeyInProcess(config: OcxConfig, id: string): boolean {
   try {
     saveConfigPreservingClaudeCode(config);
     reconcileLiveStateStores();
+    closeRevokedKeyWebSockets(id);
   } catch (error) {
     config.apiKeys = before;
     throw error;
@@ -1207,6 +1210,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     const name = (body.name ?? "").trim();
     if (!name || !isValidProviderName(name) || !hasOwnProvider(config.providers, name)) return jsonResponse({ error: "unknown provider" }, 404);
     if (typeof body.key !== "string" || !body.key.trim()) return jsonResponse({ error: "key is required" }, 400);
+    if (isReferenceApiKeyMaterial(body.key)) return jsonResponse({ error: "environment and keychain key references cannot be configured over HTTP" }, 400);
     const { addProviderApiKey } = await import("../../providers/api-keys");
     const result = addProviderApiKey(config, name, body.key, body.label);
     if ("error" in result) return jsonResponse({ error: result.error }, 400);

@@ -1,7 +1,7 @@
 import { providerRelativeSendPathConfigError } from "../config/provider-relative-send-path";
 import { contextTierRecordConfigError, modelCapabilitiesConfigError, providerInputModalitiesConfigError } from "../config/provider-validation";
 import { rejectsSamplingDefaults } from "../adapters/sampling-defaults";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { affinityDigest } from "../codex/routing/thread-affinity-store";
 import { initialModelSelection } from "../providers/initial-model-selection";
 import { extractAccountId } from "../oauth/chatgpt";
@@ -222,17 +222,17 @@ export function managementRequestOrigin(req: Request, config: OcxConfig): string
   const host = req.headers.get("Host");
   const parsedHost = parseHttpHost(host);
   if (!host || !parsedHost) return null;
-  if (isLoopbackHostname(parsedHost.hostname)) {
-    try {
-      const protocol = new URL(req.url).protocol;
-      if (protocol !== "http:" && protocol !== "https:") return null;
-      return new URL(`${protocol}//${host}`).origin;
-    } catch {
-      return null;
-    }
-  }
   if (trustedHubManagementRequests.has(req)) {
     if (config.runtimeRole !== "hub") return null;
+    if (!isApiAuthRequired(config) && isLoopbackHostname(parsedHost.hostname)) {
+      try {
+        const protocol = new URL(req.url).protocol;
+        if (protocol !== "http:" && protocol !== "https:") return null;
+        return new URL(`${protocol}//${host}`).origin;
+      } catch {
+        return null;
+      }
+    }
     const canonical = canonicalHubManagementOrigin(config.hub?.managementPublicOrigin);
     if (!canonical) return null;
     try {
@@ -249,19 +249,35 @@ export function managementRequestOrigin(req: Request, config: OcxConfig): string
       return null;
     }
   }
-  if (!isApiAuthRequired(config)) return null;
-  if (config.runtimeRole === "hub" && config.hub?.managementPublicOrigin) {
+  if (!isApiAuthRequired(config)) {
+    if (!isLoopbackHostname(parsedHost.hostname)) return null;
     try {
-      const configured = new URL(config.hub.managementPublicOrigin);
-      if (
-        (configured.protocol === "http:" || configured.protocol === "https:")
-        && !configured.username
-        && !configured.password
-        && configured.pathname === "/"
-        && !configured.search
-        && !configured.hash
-      ) return configured.origin;
-    } catch { /* malformed direct fixture: fall through to observed origin */ }
+      const protocol = new URL(req.url).protocol;
+      if (protocol !== "http:" && protocol !== "https:") return null;
+      return new URL(`${protocol}//${host}`).origin;
+    } catch {
+      return null;
+    }
+  }
+  if (config.runtimeRole === "hub") {
+    if (isLoopbackHostname(parsedHost.hostname)) return null;
+    if (config.hub?.managementIngress?.enabled) return null;
+    if (config.hub?.managementPublicOrigin) {
+      try {
+        const configured = new URL(config.hub.managementPublicOrigin);
+        const requestAuthority = new URL(`https://${host}`);
+        if (
+          (configured.protocol === "http:" || configured.protocol === "https:")
+          && !configured.username
+          && !configured.password
+          && configured.pathname === "/"
+          && !configured.search
+          && !configured.hash
+          && requestAuthority.host === configured.host
+        ) return configured.origin;
+        return null;
+      } catch { /* malformed direct fixture: fall through to observed origin */ }
+    }
   }
   try {
     const protocol = new URL(req.url).protocol;
@@ -285,6 +301,7 @@ export function browserSecurityHeaders(): Record<string, string> {
   return {
     "X-Frame-Options": "DENY",
     "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
   };
 }
 
@@ -459,10 +476,10 @@ export function assertServerAuthConfig(config: OcxConfig): void {
 
 function secretEquals(actual: string, expected: string | undefined): boolean {
   if (!expected) return false;
-  const enc = new TextEncoder();
-  const actualBytes = enc.encode(actual);
-  const expectedBytes = enc.encode(expected);
-  return expectedBytes.length === actualBytes.length && timingSafeEqual(actualBytes, expectedBytes);
+  return timingSafeEqual(
+    createHash("sha256").update(actual).digest(),
+    createHash("sha256").update(expected).digest(),
+  );
 }
 
 /**
@@ -693,7 +710,7 @@ export function isManagementAdmissionSecret(token: string): boolean {
 export function isProxyAdmissionSecret(token: string, config: OcxConfig): boolean {
   const actual = token.trim();
   if (!actual) return false;
-  if (/^ocx_(?:data|admin|session)_/.test(actual) || /^ocx_[0-9a-f]{40}$/.test(actual)) return true;
+  if (/^ocx_(?:data|admin|session|catalog|device|proof|pair)_/.test(actual) || /^ocx_[0-9a-f]{40}$/.test(actual)) return true;
   return isDataPlaneAdmissionSecret(actual, config) || isManagementAdmissionSecret(actual);
 }
 
@@ -705,6 +722,8 @@ export class ForwardAdmissionCredentialError extends Error {
 }
 
 export function validateForwardAdmissionCredential(headers: Headers, config: OcxConfig): void {
+  const raw = headers.get("authorization");
+  if (raw && raw.includes(",")) throw new ForwardAdmissionCredentialError();
   const bearer = authorizationCredential(headers);
   if (bearer && isProxyAdmissionSecret(bearer, config)) throw new ForwardAdmissionCredentialError();
 }
@@ -1329,8 +1348,8 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   location: "editor",
   mcpServers: "redacted",
   desktopExecutor: "redacted",
-  unsafeAllowNativeLocalExec: "editor",
-  nativeLocalExec: "editor",
+  unsafeAllowNativeLocalExec: "redacted",
+  nativeLocalExec: "redacted",
   messagePhaseInference: "editor",
   tlsProfile: "editor",
 } as const satisfies Record<keyof OcxProviderConfig, ProviderConfigFieldPolicy>;

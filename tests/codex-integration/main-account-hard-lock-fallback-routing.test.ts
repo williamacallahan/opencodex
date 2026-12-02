@@ -128,11 +128,13 @@ describe("Direct hard-lock fallback caller identity", () => {
         output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
         usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } });
     }) as typeof fetch;
+    const cfg = directConfig();
+    if (source) cfg.apiKeys = [{ id: "fixture-admission", name: "fixture-admission", key: "ocx_data_fixture_admission", createdAt: "2026-01-01T00:00:00.000Z" }];
     const response = await handleResponses(new Request("http://localhost/v1/responses", {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${callerToken}`, "chatgpt-account-id": accountId },
       body: JSON.stringify({ model: "gpt-5.3", stream: false, input: "hello" }),
-    }), directConfig(), { model: "", provider: "" }, source ? {
+    }), cfg, { model: "", provider: "" }, source ? {
       admission: { kind: "configured", keyId: "fixture-admission", source },
     } : {});
     expect(response.status).toBe(200);

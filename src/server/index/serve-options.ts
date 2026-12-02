@@ -1,4 +1,5 @@
 import { messagesUnknownEndpointMessage } from "../../lib/messages-error-body";
+import { isHubPublicBlockedManagementPath, isHubPublicDataOnly, isUnmatchedDataPlaneNamespace, rawUrlTraversalError, safeCompatiblePathname } from "./public-ingress-guard";
 import type { Server, ServerWebSocket } from "bun";
 import { modelAliasIdPromoter } from "./model-alias-id";
 import type { StartServerDeps } from "./startup-warnings";
@@ -340,7 +341,12 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // #8338: the kernel-observed peer, for dashboard-proxy verification and request attribution.
         markDashboardProxyPeer(req, requestServer.requestIP(req)?.address, config);
       }
+      const traversalError = rawUrlTraversalError(req.url);
+      if (traversalError) return withCors(formatErrorResponse(400, "invalid_request_error", traversalError), req, config);
       const requestUrl = codexCompatibleUrl(req.url);
+      if (isHubPublicDataOnly(ingress, config) && isHubPublicBlockedManagementPath(requestUrl.pathname)) {
+        return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, config);
+      }
       const linkPolicyView = ingress === "hub-link" ? linkPolicy() : undefined;
       // The unauthenticated loopback listener (#1102) serves a fixed allowlist and nothing
       // else. Rejecting here, before any handler runs, is what keeps the surface from growing
@@ -1903,7 +1909,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // GUI static handler (extensionless paths would get index.html with HTTP 200 and codex-rs
       // endpoint clients — memories/*, realtime/* — would surface confusing
       // serde decode errors instead of a clean not-found).
-      if (url.pathname.startsWith("/v1/")) {
+      if (isUnmatchedDataPlaneNamespace(url.pathname) || isHubPublicDataOnly(ingress, config)) {
         return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, policy);
       }
 
@@ -1967,13 +1973,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           trustedTailscaleIngress: ingress === "hub-management",
         })
         : null;
-      const guiFile = serveGuiFile(
-        url.pathname,
-        undefined,
-        guiSessionCandidate ?? undefined,
-        config.runtimeRole ?? "standalone",
-        isApiAuthRequired(policy),
-      );
+      const guiFile = req.method === "GET" || req.method === "HEAD"
+        ? serveGuiFile(url.pathname, undefined, guiSessionCandidate ?? undefined, config.runtimeRole ?? "standalone", isApiAuthRequired(policy))
+        : null;
       if (guiFile) return guiFile;
       if (url.pathname === "/" && req.method === "GET") {
         return jsonResponse(rootFallbackPayload());
@@ -1987,5 +1989,5 @@ export function createServeOptions(ctx: ServeOptionsContext) {
   // x-opencodex-served-by on GET /v1/models, whichever branch answered (src/remote/served-by.ts).
   // Each request runs with its own caller slot, which admission fills for turn-state handle binding.
   return { ...serveOptions, fetch: (req: Request, requestServer: Server<WsData>): Promise<Response> => runTurnStateCallerScope(async () =>
-    stampServedBy(req.method, codexCompatibleUrl(req.url).pathname, await routeFetch(req, requestServer))) } as const;
+    stampServedBy(req.method, safeCompatiblePathname(req.url), await routeFetch(req, requestServer))) } as const;
 }

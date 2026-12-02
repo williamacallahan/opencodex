@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir } from "../config";
 import { ConfigUninstallInProgressError, recordOwnedConfigPath } from "./config-ownership";
@@ -230,7 +230,8 @@ function record(kind: string, err: unknown, promise?: unknown): void {
     const summary = `\n[${new Date(now).toISOString()}] benign-abort-teardown x${benignSuppressed}`
       + ` (Bun fetch-body abort; proxy unaffected)${diagnose(err)}${diagnosePromise(promise)}${breadcrumb()}\n`;
     benignSuppressed = 0;
-    try { appendFileSync(crashLogPath(), summary); } catch { /* logging must never throw */ }
+    const logPath = crashLogPath();
+    try { appendFileSync(logPath, summary, { mode: 0o600 }); chmodSync(logPath, 0o600); } catch { /* logging must never throw */ }
     return; // no stderr banner — this is expected noise, not a crash
   }
   const line = formatCrashEntry(kind, err, promise);
@@ -239,7 +240,9 @@ function record(kind: string, err: unknown, promise?: unknown): void {
   console.error(`⚠️  ${kind} (proxy stayed up; logged to crash.log)`);
   console.error(line.trimStart());
   try {
-    appendFileSync(crashLogPath(), line);
+    const logPath = crashLogPath();
+    appendFileSync(logPath, line, { mode: 0o600 });
+    chmodSync(logPath, 0o600);
   } catch {
     /* logging must never throw */
   }

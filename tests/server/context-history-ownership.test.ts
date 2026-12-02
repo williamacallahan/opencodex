@@ -43,6 +43,7 @@ function config(): OcxConfig {
     autoSwitchThreshold: 95, accountPoolStrategy: "fill-first", emptyCompletionRetry: false,
     codexAccountNamespaces: { side: "pool-a" },
     codexAccounts: [{ id: "pool-a", isMain: false }, { id: "pool-b", isMain: false }],
+    apiKeys: [{ id: "k1", name: "k1", key: "ocx_data_k1", createdAt: "2026-01-01T00:00:00.000Z" }],
     providers: { openai: { adapter: "openai-responses", baseUrl: destination,
       authMode: "forward", codexAccountMode: "pool" } } };
 }

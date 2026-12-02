@@ -102,6 +102,7 @@ export interface ResidentResponseState {
   kind: "resident";
   createdAt: number;
   clientThreadId?: string;
+  clientPrincipalId?: string;
   items: unknown[];
   /** Index in `items` where provider output begins; see clientCarriedPrefixLength. */
   providerOutputStart?: number;
@@ -115,6 +116,7 @@ export interface SpilledResponseState {
   kind: "spill";
   createdAt: number;
   clientThreadId?: string;
+  clientPrincipalId?: string;
   /** Mirrors the spilled payload boundary so a spilled entry keeps its anchor. */
   providerOutputStart?: number;
   providers?: OcxProviderContinuationState;
@@ -306,6 +308,7 @@ function measureResidentEntry(id: string, entry: ResidentInput): ResidentRespons
     responseId: id,
     createdAt: entry.createdAt,
     ...(entry.clientThreadId ? { clientThreadId: entry.clientThreadId } : {}),
+    ...(entry.clientPrincipalId ? { clientPrincipalId: entry.clientPrincipalId } : {}),
     items: entry.items,
     selfContained: entry.selfContained,
     ...(entry.providerOutputStart !== undefined ? { providerOutputStart: entry.providerOutputStart } : {}),
@@ -423,6 +426,7 @@ function swapResidentForSpill(id: string, expected: ResidentResponseState, ref: 
     kind: "spill",
     createdAt: expected.createdAt,
     ...(expected.clientThreadId ? { clientThreadId: expected.clientThreadId } : {}),
+    ...(expected.clientPrincipalId ? { clientPrincipalId: expected.clientPrincipalId } : {}),
     ...(expected.providerOutputStart !== undefined ? { providerOutputStart: expected.providerOutputStart } : {}),
     ...(expected.providers ? { providers: expected.providers } : {}),
     selfContained: expected.selfContained,
@@ -968,6 +972,7 @@ function materializeEntry(
     createdAt: result.payload.createdAt,
     selfContained: entry.selfContained,
     ...(result.payload.clientThreadId ? { clientThreadId: result.payload.clientThreadId } : {}),
+    ...(result.payload.clientPrincipalId ? { clientPrincipalId: result.payload.clientPrincipalId } : {}),
     items: result.payload.items,
     ...(result.payload.providerOutputStart !== undefined
       ? { providerOutputStart: result.payload.providerOutputStart }
@@ -988,7 +993,12 @@ function normalizedClientThreadId(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-export function expandPreviousResponseInput(body: unknown, clientThreadId?: string, acceptsLegacyOwner?: (owner: OcxProviderContinuationOwner) => boolean): unknown {
+export function expandPreviousResponseInput(
+  body: unknown,
+  clientThreadId?: string,
+  acceptsLegacyOwner?: (owner: OcxProviderContinuationOwner) => boolean,
+  clientPrincipalId?: string,
+): unknown {
   if (!body || typeof body !== "object" || Array.isArray(body)) return body;
   const request = body as Record<string, unknown>;
   const previousId = typeof request.previous_response_id === "string" ? request.previous_response_id : undefined;
@@ -1005,9 +1015,11 @@ export function expandPreviousResponseInput(body: unknown, clientThreadId?: stri
   }
   const requestThreadId = normalizedClientThreadId(clientThreadId);
   const storedThreadId = normalizedClientThreadId(materialized.state.clientThreadId);
-  // A Codex task must never inherit another task's continuation, nor a legacy unscoped entry.
+  const requestPrincipalId = normalizedClientThreadId(clientPrincipalId);
+  const storedPrincipalId = normalizedClientThreadId(materialized.state.clientPrincipalId);
+  // A Codex task or caller principal must never inherit another caller's continuation.
   // Unscoped callers retain backward-compatible replay only with other unscoped entries.
-  if (requestThreadId !== storedThreadId) {
+  if (requestThreadId !== storedThreadId || requestPrincipalId !== storedPrincipalId) {
     replayFailures.set(request, { code: "previous_response_not_found", reason: "scope_mismatch" });
     replayScopeMismatchDrops += 1;
     return body;
@@ -1084,12 +1096,14 @@ export function previousResponseConversationId(responseId: string | undefined): 
   return previousResponseProviderState(responseId)?.cursor?.conversationId;
 }
 
-export function previousResponseProviderState(responseId: string | undefined): OcxProviderContinuationState | undefined {
+export function previousResponseProviderState(responseId: string | undefined, clientPrincipalId?: string): OcxProviderContinuationState | undefined {
   if (!responseId) return undefined;
   ensureLoaded();
   pruneResponses();
   const state = states.get(responseId);
-  const providers = state?.kind === "spill-failed" ? undefined : state?.providers;
+  if (!state || state.kind === "spill-failed") return undefined;
+  if (normalizedClientThreadId(clientPrincipalId) !== normalizedClientThreadId(state.clientPrincipalId)) return undefined;
+  const providers = state.providers;
   return providers ? structuredClone(providers) : undefined;
 }
 
@@ -1144,7 +1158,7 @@ export function rememberResponseState(
   requestBody: unknown,
   response: { id?: unknown; output?: unknown; status?: unknown; incomplete_details?: unknown },
   providerState?: OcxProviderContinuationState | string,
-  opts?: { force?: boolean; clientThreadId?: string; retainForToolContinuation?: boolean },
+  opts?: { force?: boolean; clientThreadId?: string; clientPrincipalId?: string; retainForToolContinuation?: boolean },
 ): void {
   if (!requestBody || typeof requestBody !== "object" || Array.isArray(requestBody)) return;
   const request = requestBody as Record<string, unknown>;
@@ -1175,12 +1189,14 @@ export function rememberResponseState(
     });
   }
   const clientThreadId = normalizedClientThreadId(opts?.clientThreadId);
+  const clientPrincipalId = normalizedClientThreadId(opts?.clientPrincipalId);
   // Compute the normalized array once and reuse it for both fields, so the recorded
   // boundary can never disagree with the items it indexes.
   const requestItems = inputItems(request.input);
   setResidentEntry(response.id, {
     createdAt: now(),
     ...(clientThreadId ? { clientThreadId } : {}),
+    ...(clientPrincipalId ? { clientPrincipalId } : {}),
     items: [...requestItems, ...response.output],
     selfContained: legacyIssuer ? undefined : isCompleteResponseTranscript(request),
     // Where response.output begins. A replay skip requires a matched item at or past this

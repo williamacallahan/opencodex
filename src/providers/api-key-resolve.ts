@@ -124,21 +124,126 @@ function readKeychain(account: string, quiet = false): string | undefined {
   return undefined;
 }
 
+const SENSITIVE_ENV_VAR_NAMES = new Set([
+  "OPENCODEX_API_AUTH_TOKEN",
+  "OPENCODEX_ADMIN_AUTH_TOKEN",
+  "OPENCODEX_RESPONSE_TURN_SIGNING_KEY",
+  "OPENCODEX_GATEWAY_TOKEN",
+  "OPENCODEX_GATEWAY_SECRET",
+  "OPENCODEX_MANAGEMENT_TOKEN",
+  "OPENCODEX_HOME",
+  "OPENCODEX_GATE_STATUS_URL",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GCP_SERVICE_ACCOUNT_KEY",
+  "AZURE_CLIENT_SECRET",
+  "AZURE_CLIENT_ID",
+  "AZURE_TENANT_ID",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITLAB_TOKEN",
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "DOPPLER_TOKEN",
+  "INFISICAL_TOKEN",
+  "INFISICAL_CLIENT_ID",
+  "INFISICAL_CLIENT_SECRET",
+  "OP_SERVICE_ACCOUNT_TOKEN",
+  "STRIPE_SECRET_KEY",
+  "STRIPE_WEBHOOK_SECRET",
+  "DATABASE_URL",
+  "POSTGRES_PASSWORD",
+  "PGPASSWORD",
+  "REDIS_URL",
+  "REDIS_PASSWORD",
+  "JWT_SECRET",
+  "SESSION_SECRET",
+  "COOKIE_SECRET",
+  "SSH_AUTH_SOCK",
+  "HOME",
+  "PATH",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "BUN_INSTALL",
+]);
+
+const SENSITIVE_ENV_VAR_PATTERNS = [
+  /^OPENCODEX_(?:API_AUTH|ADMIN_AUTH|GATEWAY|MANAGEMENT|RESPONSE_TURN_SIGNING|SESSION|DEVICE|PAIR|PROOF|SERVICE_SECRET|OAUTH_STATE|ENCRYPTION|MASTER|SIGNING)/i,
+  /^AWS_(?:SECRET|SESSION|ACCESS_KEY)/i,
+  /^INFISICAL_/i,
+  /^DOPPLER_/i,
+  /^OP_SERVICE_ACCOUNT/i,
+];
+
+const LOCAL_PROXY_SECRET_PATTERN = /^ocx_(?:admin|session|catalog|device|proof|pair)_/;
+const ENV_RESOLVED_PROXY_SECRET_PATTERN = /^ocx_(?:data|admin|session|catalog|device|proof|pair)_/;
+
+function envReferenceName(raw: string): string | undefined {
+  if (!raw.startsWith("$")) return undefined;
+  return /^\$\{(\w+)\}$/.exec(raw)?.[1] ?? (raw.slice(1).trim() || undefined);
+}
+
+function isSensitiveEnvVarName(name: string): boolean {
+  const normalized = name.trim();
+  return SENSITIVE_ENV_VAR_NAMES.has(normalized.toUpperCase())
+    || SENSITIVE_ENV_VAR_PATTERNS.some(pattern => pattern.test(normalized));
+}
+
+function isOwnProxyRuntimeToken(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const apiToken = process.env.OPENCODEX_API_AUTH_TOKEN?.trim();
+  const adminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN?.trim();
+  return (Boolean(apiToken) && trimmed === apiToken) || (Boolean(adminToken) && trimmed === adminToken);
+}
+
+function resolveKeyMaterial(
+  value: string,
+  options: { quiet: boolean; providerName?: string },
+): string | undefined {
+  if (value.startsWith(KEYCHAIN_REFERENCE_PREFIX) && value.length > KEYCHAIN_REFERENCE_PREFIX.length) {
+    if (options.providerName !== undefined && !keychainReferenceBelongsToProvider(value, options.providerName)) {
+      return undefined;
+    }
+    return readKeychain(keychainAccount(value), options.quiet);
+  }
+  const envName = envReferenceName(value);
+  if (envName) {
+    if (isSensitiveEnvVarName(envName)) return undefined;
+    const resolved = resolveEnvValue(value);
+    if (!resolved) return resolved;
+    const trimmed = resolved.trim();
+    if (ENV_RESOLVED_PROXY_SECRET_PATTERN.test(trimmed) || isOwnProxyRuntimeToken(trimmed)) {
+      return undefined;
+    }
+    return resolved;
+  }
+  const trimmed = value.trim();
+  if (LOCAL_PROXY_SECRET_PATTERN.test(trimmed) || isOwnProxyRuntimeToken(trimmed)) {
+    return undefined;
+  }
+  return value;
+}
+
 /**
  * Single resolver for provider key material: env references, keychain references, or the
  * literal value. Every request-time read of `apiKey` goes through here.
  */
-export function resolveProviderApiKey(value: string | undefined): string | undefined {
+export function resolveProviderApiKey(value: string | undefined, providerName?: string): string | undefined {
   if (!value) return undefined;
-  const resolved = isKeychainReference(value) ? readKeychain(keychainAccount(value)) : resolveEnvValue(value);
+  const resolved = resolveKeyMaterial(value, { quiet: false, providerName });
   observeDecisionKeyCredential(value, resolved);
   return resolved;
 }
 
 /** The same resolution without the unreadable-reference warning, for observe-only callers. */
-export function resolveProviderApiKeyQuietly(value: string | undefined): string | undefined {
+export function resolveProviderApiKeyQuietly(value: string | undefined, providerName?: string): string | undefined {
   if (!value) return undefined;
-  const resolved = isKeychainReference(value) ? readKeychain(keychainAccount(value), true) : resolveEnvValue(value);
+  const resolved = resolveKeyMaterial(value, { quiet: true, providerName });
   // A quiet read still sees a replaced secret; advisory key evidence published under the old one must not outlive it.
   observeDecisionKeyCredential(value, resolved);
   return resolved;

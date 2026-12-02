@@ -101,14 +101,14 @@ function warnIfBaseUrlDiscarded(providerName: string, userBaseUrl: string, effec
   );
 }
 
-function usableResolvedApiKey(apiKey: string | undefined): string | undefined {
+function usableResolvedApiKey(apiKey: string | undefined, providerName: string): string | undefined {
   // A `gcp-sa:` marker must pass through UNCHANGED: it resolves to `undefined` here (it is not a
   // keychain/env ref, and the marker itself is not a literal), and replacing it would silently
   // drop the marker from the routed config — the vertex adapter would then read
   // `gcpCredentialMarkerAccount(undefined)` and fall back to host ADC instead of the configured
   // service account. Return the marker verbatim so the adapter passes its account per request.
   if (typeof apiKey === "string" && apiKey.startsWith(GCP_CREDENTIAL_MARKER_PREFIX)) return apiKey;
-  const resolved = resolveProviderApiKey(apiKey);
+  const resolved = resolveProviderApiKey(apiKey, providerName);
   return typeof resolved === "string" && resolved.trim().length > 0 ? resolved : undefined;
 }
 
@@ -155,7 +155,7 @@ export function routedProviderConfig(providerName: string, provider: OcxProvider
     return withAnthropicModelOutputCaps(snapshotVertexEnvironment({
       ...provider,
       ...(inputModalities ? { inputModalities } : {}),
-      apiKey: usableResolvedApiKey(provider.apiKey),
+      apiKey: usableResolvedApiKey(provider.apiKey, providerName),
       ...(destination?.modelDefaultReasoningEfforts ? {
         modelDefaultReasoningEfforts: mapFill(destination.modelDefaultReasoningEfforts, provider.modelDefaultReasoningEfforts)[0],
       } : {}),
@@ -170,7 +170,7 @@ export function routedProviderConfig(providerName: string, provider: OcxProvider
         : {}),
     }));
   }
-  const resolvedApiKey = usableResolvedApiKey(provider.apiKey);
+  const resolvedApiKey = usableResolvedApiKey(provider.apiKey, providerName);
   const staticModelCatalog = !providerSupportsLiveModelDiscovery(providerName, provider);
   const repairLegacyMimoFreeAuth = providerName === "mimo-free"
     && staticModelCatalog

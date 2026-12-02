@@ -150,6 +150,7 @@ describe("compact handoff route admission namespacing", () => {
         apiKey: "openai-test-key",
         models: ["gpt-5.6-sol"],
       };
+      config.apiKeys = [{ id: "compact-client", name: "compact-client", key: "ocx_data_compact_client", createdAt: "2026-01-01T00:00:00.000Z" }];
       const headers = { "x-codex-parent-thread-id": "compact-handoff-admission-thread" };
       const owner = {
         kind: "configured",

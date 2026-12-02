@@ -296,7 +296,7 @@ describe("vibe pass-through public HTTP lane", () => {
     expect((await rawRequest("GET", "/vibe/v1/models/..")).status).toBe(404);
     expect((await rawRequest("GET", "/vibe/v1/models/.")).status).toBe(404);
     expect((await rawRequest("GET", "/vibe/v1/%2f/models")).status).toBe(404);
-    expect((await rawRequest("GET", "/vibe/v1/models/%00")).status).toBe(404);
+    expect((await rawRequest("GET", "/vibe/v1/models/%00")).status).toBe(400);
     expect((await rawRequest("GET", "/vibe/v1//models")).status).toBe(404);
     expect((await rawRequest("OPTIONS", "/vibe/v1/models", { headers: { origin: "https://evil.example" } })).status).toBe(403);
     expect((await rawRequest("OPTIONS", "/vibe/v1/models")).status).toBe(405);

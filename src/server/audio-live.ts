@@ -15,7 +15,7 @@ import { finishAudioUpstream, type AudioSocketTarget } from "./audio-dictation";
 import { LIVE_AUDIO_MODEL, resolveAudioUpstream, type AudioUpstream } from "./audio-upstream";
 import { registerTurn, unregisterTurn } from "./lifecycle";
 import {
-  backendJsonBodyFromApiMultipart, buildLiveSidebandUpstreamWsUrl, forwardLiveUrl, keyedLiveUrl,
+  backendJsonBodyFromApiMultipart, buildLiveSidebandUpstreamWsUrl, forwardLiveUrl, hasDuplicateLiveQueryModel, keyedLiveUrl,
   LIVE_CLIENT_PROTOCOL_HEADERS, LIVE_REQUEST_MAX_BYTES, LIVE_RESPONSE_MAX_BYTES, liveSidebandModel,
   readBodyCapped,
   type LiveSidebandTarget,
@@ -157,6 +157,9 @@ export async function resolveExternalLiveSocket(
   client: AudioClient, config: OcxConfig, log: RequestLogContext, target: LiveSidebandTarget,
   options: { lease: AdmissionLease; bindings: LiveCallBindings; signal?: AbortSignal },
 ): Promise<AudioSocketTarget | Response> {
+  if (hasDuplicateLiveQueryModel(target)) {
+    return formatErrorResponse(400, "invalid_request_error", "Duplicate model query parameter");
+  }
   const binding = "callId" in target ? options.bindings.get(target.callId, client.owner) : undefined;
   if ("callId" in target && !binding) return formatErrorResponse(404, "not_found", "Live call is unavailable for this key");
   if (binding?.callerOwned && !captureExplicitOpenAiCallerAuth(client.headers, config)) {

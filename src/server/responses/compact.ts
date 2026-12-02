@@ -939,7 +939,7 @@ export async function handleResponsesCompact(
       }
       if (warmKeyProvider?.apiKey) compactProvider = warmKeyProvider;
       if (compactProvider.apiKey) {
-        headers.set("authorization", `Bearer ${resolveProviderApiKey(compactProvider.apiKey)}`);
+        headers.set("authorization", `Bearer ${resolveProviderApiKey(compactProvider.apiKey, route.providerName)}`);
         stampApiKeyAccountLabel(logCtx, route.providerName, compactProvider);
       }
     }
@@ -1006,7 +1006,7 @@ export async function handleResponsesCompact(
     // Responses transport for custom paths, static auth and explicitly forwarded client metadata.
     const gatewayTransport = !isCanonicalOpenAiForwardProvider(compactProvider)
       && compactProvider.supportsNativeCompactEndpoint === true
-      ? buildResponsesTransport({ ...compactProvider, apiKey: compactProvider.apiKey ? resolveProviderApiKey(compactProvider.apiKey) : undefined }, { headers: req.headers, attribution: admission?.attribution })
+      ? buildResponsesTransport({ ...compactProvider, apiKey: compactProvider.apiKey ? resolveProviderApiKey(compactProvider.apiKey, route.providerName) : undefined }, { headers: req.headers, attribution: admission?.attribution })
       : undefined;
     if (gatewayTransport) {
       headers = new Headers(gatewayTransport.headers);
@@ -1289,9 +1289,9 @@ export async function handleResponsesCompact(
                 const rebuilt = new Headers(sendHeaders);
                 for (const name of Object.keys(sendProvider.headers ?? {})) rebuilt.delete(name);
                 for (const [name, value] of Object.entries(current.headers ?? {})) rebuilt.set(name, value);
-                rebuilt.set("authorization", `Bearer ${resolveProviderApiKey(current.apiKey)}`);
+                rebuilt.set("authorization", `Bearer ${resolveProviderApiKey(current.apiKey, route.providerName)}`);
                 const currentGateway = gatewayTransport
-                  ? buildResponsesTransport({ ...current, apiKey: resolveProviderApiKey(current.apiKey) }, { headers: req.headers, attribution: admission?.attribution })
+                  ? buildResponsesTransport({ ...current, apiKey: resolveProviderApiKey(current.apiKey, route.providerName) }, { headers: req.headers, attribution: admission?.attribution })
                   : undefined;
                 sendHeaders = wireHeaders = headers = currentGateway ? new Headers(currentGateway.headers) : rebuilt;
                 sendProvider = compactProvider = current;

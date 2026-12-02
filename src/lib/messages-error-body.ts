@@ -6,6 +6,7 @@ import {
   CLIENT_ERROR_CONTRACTS, clientErrorCodeMessage, upstreamContinuationMessage, actionableRefusalMessage, isProxyError, attachComboFailureEvidence, carryProxyError, proxyErrorPresentation, comboFailureEvidence, markProxyError, type ProxyErrorPresentation, type ClientErrorContract,
 } from "./client-error-body";
 import { classifyUpstreamCondition, upstreamConditionMessage, type UpstreamCondition, type UpstreamConditionEvidence } from "./upstream-condition";
+import { redactSecretString } from "./redact";
 
 type Rec = Record<string, unknown>;
 const STATUS_TYPES: ReadonlyMap<number, string> = new Map([
@@ -108,10 +109,12 @@ const METHOD: ReadonlyMap<string, string> = new Map(["GET", "HEAD", "POST", "PUT
 const MESSAGES_PATH: ReadonlyMap<string, string> = new Map([["/v1/messages", "/v1/messages"], ["/v1/messages/count_tokens", "/v1/messages/count_tokens"]]);
 /** Other listeners retain their own endpoint diagnostics. */
 export function messagesUnknownEndpointMessage(req: Request): string {
+  const method = METHOD.get(req.method) ?? "unsupported";
   const path = new URL(req.url).pathname;
   const localPath = MESSAGES_PATH.get(path);
-  return localPath ? `Unknown endpoint: ${METHOD.get(req.method) ?? "unsupported"} ${localPath}`
-    : `Unknown endpoint: ${req.method} ${path}`;
+  if (localPath) return `Unknown endpoint: ${method} ${localPath}`;
+  const safePath = redactSecretString(path.replace(/[\u0000-\u001f\u007f]/g, "")).slice(0, 120);
+  return `Unknown endpoint: ${method} ${safePath}`;
 }
 
 /** Surface projection uses construction metadata; shared producer bodies retain their own wire. */

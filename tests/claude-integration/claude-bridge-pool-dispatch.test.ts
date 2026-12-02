@@ -59,6 +59,7 @@ beforeEach(() => {
   cfg = { defaultProvider: "openai", activeCodexAccountId: "fixture-a", autoSwitchThreshold: 0,
     accountPoolStrategy: "round-robin", accountPoolStickyLimit: 1,
     codexAccounts: [{ id: "fixture-a", label: "a" }, { id: "fixture-b", label: "b" }],
+    apiKeys: [{ id: "fixture", name: "fixture", key: "ocx_data_fixture", createdAt: "2026-01-01T00:00:00.000Z" }],
     providers: { openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool", upstreamWebsocket: false } },
   } as unknown as OcxConfig;
   wires = [];

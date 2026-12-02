@@ -196,6 +196,7 @@ function spillPayloadForResident(candidate: ResidentResponseState): Parameters<t
   return {
     createdAt: candidate.createdAt,
     ...(candidate.clientThreadId ? { clientThreadId: candidate.clientThreadId } : {}),
+    ...(candidate.clientPrincipalId ? { clientPrincipalId: candidate.clientPrincipalId } : {}),
     items: candidate.items,
     ...(candidate.providerOutputStart !== undefined ? { providerOutputStart: candidate.providerOutputStart } : {}),
     ...(candidate.providers ? { providers: candidate.providers } : {}),

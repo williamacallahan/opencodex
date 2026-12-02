@@ -97,6 +97,11 @@ import { resolveInboundBodyLimitBytes } from "../request-decompress";
 import { responseToolOwnership } from "../responses/response-tool-ownership";
 import { noteTurnStateCaller, runTurnStateCallerScope } from "../turn-state-handles";
 import { admitHttpWorkflowTurn, workflowDecisionRefusalResponse } from "../workflow-refusal";
+import {
+  isAdmissionStillActive,
+  trackKeyWebSocket,
+  untrackKeyWebSocket,
+} from "../ws-revocation";
 
 /**
  * The WebSocket half of the Bun.serve options, split out of serve-options.ts to keep that file
@@ -134,6 +139,11 @@ export function createWebsocketHandler(
             closeLiveSideband(ws, 1013, "server busy");
             return;
           }
+          if (!isAdmissionStillActive(config, ws.data.admission)) {
+            closeLiveSideband(ws, 4001, "API key revoked");
+            return;
+          }
+          trackKeyWebSocket(ws);
           attachLiveSidebandUpstream(ws, deps.liveSidebandWebSocketFactory);
           return;
         }
@@ -141,8 +151,15 @@ export function createWebsocketHandler(
           ws.close(1013, "server busy");
           return;
         }
+        if (!isAdmissionStillActive(config, ws.data.admission)) {
+          ws.data.admissionLease.release();
+          ws.data.admissionLease = undefined;
+          ws.close(4001, "API key revoked");
+          return;
+        }
         ws.data.admissionLease.bind(ws);
         registerCodexWebSocket(ws);
+        trackKeyWebSocket(ws);
       },
       message(ws: ServerWebSocket<WsData>, raw: string | Buffer) {
         if (ws.data.kind === "remote-workspace-agent") {
@@ -230,6 +247,11 @@ export function createWebsocketHandler(
           return;
         }
         if (frame.type === "response.inject" || frame.type === "response.steer" || (frame.type === "response.create" && ws.data.nativeControl)) {
+          if (!isAdmissionStillActive(config, ws.data.admission)) {
+            sendJsonFrame(ws, buildWsErrorFrame(401, { type: "authentication_error", message: "API key has been revoked" }));
+            ws.close(4001, "API key revoked");
+            return;
+          }
           try {
             if (frame.type === "response.inject") {
               if (!ws.data.nativeControl?.inject) throw new NativeSteeringError("injection_not_supported", "Native injection is disabled or unavailable on this route.");
@@ -297,6 +319,12 @@ export function createWebsocketHandler(
         }
 
         const wsAdmission = ws.data.admission;
+        if (!isAdmissionStillActive(config, wsAdmission)) {
+          sendJsonFrame(ws, buildWsErrorFrame(401, { type: "authentication_error", message: "API key has been revoked" }));
+          ws.close(4001, "API key revoked");
+          if (ws.data.cancel === cancelTurn) ws.data.cancel = undefined;
+          return;
+        }
         const logCtx: RequestLogContext = {
           model: "unknown", provider: "unknown", inboundProtocol: "responses",
           client: ws.data.client ?? "unknown",
@@ -464,12 +492,14 @@ export function createWebsocketHandler(
           return;
         }
         if (ws.data.kind === "live-sideband") {
+          untrackKeyWebSocket(ws);
           // Carry the client's own close through to the upstream instead of reporting every
           // hang-up as a plain 1000.
           const forwarded = clientCloseForUpstream(code, reason);
           closeLiveSideband(ws, forwarded.code, forwarded.reason);
           return;
         }
+        untrackKeyWebSocket(ws);
         unregisterCodexWebSocket(ws);
         ws.data.admissionLease?.release();
         ws.data.admissionLease = undefined;

@@ -263,7 +263,10 @@ async function readAnthropicBody(req: Request, budget: TranslatorBudget, maxByte
 const PASSTHROUGH_STRIP_HEADERS = new Set([
   "connection", "keep-alive", "transfer-encoding", "upgrade", "te", "trailer",
   "proxy-authenticate", "proxy-authorization", "host", "content-length",
-  "accept-encoding", "x-opencodex-api-key", "origin",
+  "accept-encoding", "x-opencodex-api-key", "origin", "cookie", "referer",
+  "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded",
+  "x-real-ip", "cf-connecting-ip", "true-client-ip",
+  "tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic",
 ]);
 
 function singleCredentialToken(name: "authorization" | "x-api-key", value: string | null): string | null {
@@ -1257,8 +1260,9 @@ async function handleClaudeMessagesWithBudget(
     const { planWebSearch, shouldResolveOpenAiWebSearchSidecar } = await import("../web-search");
     const replayConfig = buildClaudeReplayConfig(config);
     const parsed = parseRequest(internalBody);
+    const sidecarScope = resolveAdmissionModelScope(config, logIds?.admission);
     let openAiSidecar: import("../providers/openai-sidecar").ResolvedOpenAiForwardSidecar | undefined;
-    if (shouldResolveOpenAiWebSearchSidecar(replayConfig, parsed, false)) {
+    if (shouldResolveOpenAiWebSearchSidecar(replayConfig, parsed, false, { admission: logIds?.admission, admissionScope: sidecarScope })) {
       const { listOpenAiForwardSidecarCandidates, captureExplicitOpenAiCallerAuth, resolveFirstUsableOpenAiSidecar } = await import("../providers/openai-sidecar");
       const candidates = listOpenAiForwardSidecarCandidates(replayConfig);
       const headers = new Headers();
@@ -1323,7 +1327,7 @@ async function handleClaudeMessagesWithBudget(
     }
     try {
       nativeSelector.webSearchBackendAvailable ??= !!planWebSearch(replayConfig, parsed, false, settledRoute.provider, settledRoute.modelId, openAiSidecar, {
-        admission: logIds?.admission, codexAuthPolicy: config, providerName: settledRoute.providerName,
+        admission: logIds?.admission, admissionScope: sidecarScope, codexAuthPolicy: config, providerName: settledRoute.providerName,
       });
     } finally {
       openAiSidecar?.releaseProbeLease?.();

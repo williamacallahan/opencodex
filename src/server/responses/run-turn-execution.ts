@@ -1,4 +1,5 @@
 import { formatClientRetryAfter } from "../../lib/client-retry-after";
+import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { mapSpendLedgerStorageError } from "./spend-storage-error";
 import type { ResponsesRequestContext, ResponsesAdmissionState } from "./core-options";
 import type { PreparedResponsesRequest } from "./request-prepare";
@@ -98,7 +99,7 @@ export async function executeResponsesRunTurn(
     | "clientToolCatalogRestriction"
     | "rememberKiroDeliveredFinalAnswer"
     | "responseStateOptions"
-  >,
+  > & Partial<Pick<PreparedResponsesRequest, "admissionScope">>,
   transportState: Pick<
     ResponsesTransport,
     | "selectionIsCurrent"
@@ -222,11 +223,14 @@ export async function executeResponsesRunTurn(
   // the routed model through the same search interception the fetch-path loop
   // runs — injected as a function tool, calls intercepted, results appended to
   // the message history between runTurn dispatches.
+  const runTurnAdmissionScope = requestState.admissionScope
+    ?? options.admissionScope
+    ?? resolveAdmissionModelScope(config, options.admission);
   let wsPlan: ReturnType<typeof planWebSearch>;
   try {
     wsPlan = !routedCompaction
       ? planWebSearch(config, parsed, false, route.provider, route.modelId, sidecarState.openAiSidecar, {
-        admission: options.admission, codexAuthPolicy: options.codexAuthPolicy, providerName: route.providerName,
+        admission: options.admission, admissionScope: runTurnAdmissionScope, codexAuthPolicy: options.codexAuthPolicy, providerName: route.providerName,
       })
       : undefined;
   } catch (error) {

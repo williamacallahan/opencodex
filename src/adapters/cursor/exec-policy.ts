@@ -1,4 +1,5 @@
 import type { OcxProviderConfig } from "../../types";
+import type { OcxRuntimeRole } from "../../types/config";
 import type { CursorClientMessage } from "./types";
 
 export type CursorNativeExecMode = "off" | "codex-sandbox" | "on";
@@ -38,7 +39,12 @@ export function cursorRequestDeclaresFullAccess(
 }
 
 /** Effective per-request allowance: only server-local config opt-in enables native exec. */
-export function effectiveCursorNativeExecAllow(provider: OcxProviderConfig, requestDeclaresFullAccess: boolean): boolean {
+export function effectiveCursorNativeExecAllow(
+  provider: OcxProviderConfig,
+  requestDeclaresFullAccess: boolean,
+  runtimeRole?: OcxRuntimeRole,
+): boolean {
+  if (runtimeRole === "hub") return false;
   const mode = resolveCursorNativeExecMode(provider);
   void requestDeclaresFullAccess;
   return mode === "on";

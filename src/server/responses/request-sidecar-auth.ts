@@ -15,6 +15,7 @@ import {
 } from "../../vision";
 import { shouldResolveOpenAiWebSearchSidecar } from "../../web-search";
 import { shouldResolveOpenAiPassthroughWebSearchBridge } from "../../web-search/passthrough-bridge";
+import { resolveAdmissionModelScope, type AdmissionModelScope } from "../admission-model-scope";
 import {
   listOpenAiForwardSidecarCandidates,
   captureExplicitOpenAiCallerAuth,
@@ -41,12 +42,15 @@ export async function prepareResponsesSidecarAuth(
     | "route"
     | "selectedForwardHeaders"
     | "translatorBudget"
-  >,
+  > & Partial<Pick<PreparedResponsesRequest, "admissionScope">>,
   transportState: Pick<ResponsesTransport, "adapter" | "isPassthrough">,
 ) {
   const { options, config, req } = requestContext;
   const { parsed, route, translatorBudget } = requestState;
   const { isPassthrough } = transportState;
+  const admissionScope: AdmissionModelScope | undefined = requestState.admissionScope
+    ?? options.admissionScope
+    ?? resolveAdmissionModelScope(config, options.admission);
 
 
   let openAiSidecar: ResolvedOpenAiForwardSidecar | undefined;
@@ -56,14 +60,17 @@ export async function prepareResponsesSidecarAuth(
   const preserveCompactionPrefix = routedCompaction && transportState.adapter.name === "anthropic";
   if (routedCompaction) parsed.context.messages = omitEarlierCompactionImages(parsed.context.messages);
   const needsOpenAiVision = !visionDescribeTerminal
-    && shouldResolveOpenAiVisionSidecar(config, route.provider, route.modelId, parsed, route.providerName);
+    && shouldResolveOpenAiVisionSidecar(config, route.provider, route.modelId, parsed, route.providerName, {
+      admission: options.admission,
+      admissionScope,
+    });
   // LOCAL PATCH (runturn-websearch): runTurn adapters can run the web-search
   // sidecar through src/web-search/run-turn-loop.ts, so resolve the helper
   // credential for them too. The passthrough bridge stays fetch-only.
   const needsOpenAiSearch = !routedCompaction
     && (transportState.adapter.runTurn
-      ? shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
-      : (shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
+      ? shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough, { admission: options.admission, admissionScope })
+      : (shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough, { admission: options.admission, admissionScope })
         || shouldResolveOpenAiPassthroughWebSearchBridge(route.provider, parsed, isPassthrough)));
   if (needsOpenAiVision || needsOpenAiSearch) {
     try {
@@ -132,7 +139,7 @@ export async function prepareResponsesSidecarAuth(
   const visionPlan = visionDescribeTerminal
     ? undefined
     : planVisionSidecar(config, route.provider, route.modelId, parsed, openAiSidecar, {
-      admission: options.admission, codexAuthPolicy: options.codexAuthPolicy, providerName: route.providerName,
+      admission: options.admission, admissionScope, codexAuthPolicy: options.codexAuthPolicy, providerName: route.providerName,
       advisorAdmissionPolicy: options.advisorAdmissionPolicy,
     });
   const recordSidecarOutcome = openAiSidecar?.recordOutcome;

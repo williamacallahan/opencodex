@@ -34,10 +34,12 @@ import {
 import {
   buildModelsRequest,
   getModelsOAuthAccessSnapshot,
+  modelDiscoveryTransportSeed,
   observeActiveOAuthAccessToken,
   resolveModelsAuthToken,
   type OAuthActiveTokenObservation,
 } from "../../oauth";
+import { providerAllowsPrivateNetwork } from "../../lib/destination-policy";
 import { mayResolveModelsOAuth } from "../../oauth/model-discovery-auth";
 import type { OcxConfig, OcxProviderConfig } from "../../types";
 import { modelInList } from "../../types";
@@ -153,7 +155,7 @@ export function observedModelsAuthResolver(
     resolve(name, provider) {
       if (provider.authMode === "forward") return { apiKey: undefined, observed: true };
       if (provider.authMode !== "oauth") {
-        return { apiKey: resolveProviderApiKey(provider.apiKey), observed: true };
+        return { apiKey: resolveProviderApiKey(provider.apiKey, name), observed: true };
       }
 
       const observation: OAuthActiveTokenObservation = mayResolveModelsOAuth(name, provider)
@@ -607,11 +609,13 @@ export async function fetchProviderModelsWithAuth(
         "degraded",
       );
     }
+    const cursorSeed = modelDiscoveryTransportSeed(name, prov);
     const cursorFetch = (prov as OcxProviderConfig & { fetch?: typeof globalThis.fetch }).fetch;
     const liveResult = await fetchCursorUsableModels({
       apiKey,
-      baseUrl: prov.baseUrl,
-      upstreamHttpVersion: prov.upstreamHttpVersion,
+      baseUrl: cursorSeed.baseUrl,
+      upstreamHttpVersion: cursorSeed.upstreamHttpVersion,
+      ...(providerAllowsPrivateNetwork(name, cursorSeed) ? { allowPrivateNetwork: true } : {}),
       ...(cursorFetch ? { fetch: cursorFetch } : {}),
     });
     if (liveResult.ok) {

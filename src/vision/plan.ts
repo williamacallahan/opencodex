@@ -2,6 +2,8 @@ import type { OcxConfig, OcxContentPart, OcxParsedRequest, OcxProviderConfig } f
 import { modelRecordValue, type VisionReasoningEffort } from "../reasoning-effort";
 import type { VisionSettings } from "./describe";
 import type { ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
+import { listOpenAiForwardSidecarCandidates } from "../providers/openai-sidecar";
+import { resolveAdmissionModelScope, routeAllowedByScope, scopeAllowsProvider, type AdmissionModelScope } from "../server/admission-model-scope";
 import type { CodexAuthPolicyConfig } from "../codex/auth-context";
 import { isCodexReserveRequestEligible } from "../codex/loopback-target";
 import type { DataPlaneAdmission } from "../server/auth-cors";
@@ -51,10 +53,15 @@ export interface AnthropicVisionProvider {
  * First enabled Anthropic OAuth provider whose active stored account is not marked for reauth.
  * Delegates to the shared sidecar auth module (#2188) — same predicate as web-search.
  */
-export function findAnthropicVisionProvider(config: OcxConfig, parentProviderName?: string): AnthropicVisionProvider | undefined {
+export function findAnthropicVisionProvider(
+  config: OcxConfig,
+  parentProviderName?: string,
+  admissionScope?: AdmissionModelScope,
+): AnthropicVisionProvider | undefined {
   const instance = resolveAnthropicHelperInstance(config, { backendFamily: "anthropic", anthropicInstance: config.visionSidecar?.anthropicInstance, parentProviderName });
   const auth = resolveSidecarAuth(config, instance);
   if (!auth.isAnthropicAuth || !auth.anthropicProviderName || !auth.anthropicProvider) return undefined;
+  if (!scopeAllowsProvider(admissionScope, auth.anthropicProviderName)) return undefined;
   return { providerName: auth.anthropicProviderName, provider: auth.anthropicProvider, config };
 }
 
@@ -71,13 +78,24 @@ export function resolveVisionBackend(
 }
 
 /** Existing family preference, with a builtin parent contributing its own auth availability. */
-function preferredVisionBackend(config: OcxConfig, parentProviderName?: string): "openai" | "anthropic" {
+function preferredVisionBackend(
+  config: OcxConfig,
+  parentProviderName?: string,
+  admissionScope?: AdmissionModelScope,
+): "openai" | "anthropic" {
   const cfg = config.visionSidecar ?? {};
   const requested = cfg.anthropicInstance ?? inheritedAnthropicInstance(config, parentProviderName);
   const exact = requested ? resolveAnthropicSidecarAuth(config, requested) : undefined;
-  const legacy = findAnthropicVisionProvider({ ...config, visionSidecar: { ...cfg, anthropicInstance: undefined } });
-  return resolveVisionBackend(cfg.backend, exact
-    ? { providerName: exact.anthropicProviderName, provider: exact.anthropicProvider, config } : legacy);
+  const exactScoped = exact
+    && scopeAllowsProvider(admissionScope, exact.anthropicProviderName)
+    && routeAllowedByScope(admissionScope, {
+      providerName: exact.anthropicProviderName,
+      modelId: resolveEffectiveVisionModel(config, "anthropic"),
+    })
+    ? { providerName: exact.anthropicProviderName, provider: exact.anthropicProvider, config }
+    : undefined;
+  const legacy = findAnthropicVisionProvider({ ...config, visionSidecar: { ...cfg, anthropicInstance: undefined } }, undefined, admissionScope);
+  return resolveVisionBackend(cfg.backend, exactScoped ?? legacy);
 }
 
 /** Native model used by the OpenAI vision helper, including its bounded default. */
@@ -155,7 +173,7 @@ export function requiresVisionPreprocessing(
 }
 
 /** Shared by auth admission and planning so a routed describer never borrows OpenAI auth. */
-function usableRoutedVisionModel(config: OcxConfig): string | undefined {
+function usableRoutedVisionModel(config: OcxConfig, admissionScope?: AdmissionModelScope): string | undefined {
   const cfg = config.visionSidecar;
   if (cfg?.backend !== "routed") return undefined;
   const routedModel = cfg.model;
@@ -163,6 +181,7 @@ function usableRoutedVisionModel(config: OcxConfig): string | undefined {
   if (!routedModel || sep <= 0) return undefined;
   const targetProvider = routedModel.slice(0, sep);
   const targetId = routedModel.slice(sep + 1);
+  if (!routeAllowedByScope(admissionScope, { providerName: targetProvider, modelId: targetId })) return undefined;
   // `modelAcceptsImageInput` is the one predicate here: it resolves the whole capability chain,
   // custom row included. The provider-only `isModelTextOnly` that used to be ANDed in could only
   // subtract — it never saw a custom row, so a describer the operator had declared image-capable
@@ -171,18 +190,39 @@ function usableRoutedVisionModel(config: OcxConfig): string | undefined {
     ? routedModel : undefined;
 }
 
+function effectiveVisionScope(
+  config: OcxConfig,
+  options?: { admission?: Pick<DataPlaneAdmission, "source"> | DataPlaneAdmission; admissionScope?: AdmissionModelScope },
+): AdmissionModelScope | undefined {
+  if (options?.admissionScope) return options.admissionScope;
+  if (options?.admission && "kind" in options.admission) {
+    return resolveAdmissionModelScope(config, options.admission);
+  }
+  return undefined;
+}
+
 export function shouldResolveOpenAiVisionSidecar(
   config: OcxConfig,
   provider: OcxProviderConfig,
   modelId: string,
   parsed: OcxParsedRequest,
   providerName?: string,
+  options?: {
+    admission?: Pick<DataPlaneAdmission, "source"> | DataPlaneAdmission;
+    admissionScope?: AdmissionModelScope;
+  },
 ): boolean {
   if (!requiresVisionPreprocessing(config, provider, modelId, providerName) || !messagesHaveImage(parsed)) return false;
   const cfg = config.visionSidecar ?? {};
   if (cfg.enabled === false) return false;
-  if (usableRoutedVisionModel(config)) return false;
-  return preferredVisionBackend(config, providerName) === "openai";
+  const scope = effectiveVisionScope(config, options);
+  if (scope?.denyAll) return false;
+  if (usableRoutedVisionModel(config, scope)) return false;
+  if (preferredVisionBackend(config, providerName, scope) !== "openai") return false;
+  if (!scope) return true;
+  const openAiModel = resolveOpenAiVisionModel(config);
+  return listOpenAiForwardSidecarCandidates(config).some(candidate =>
+    routeAllowedByScope(scope, { providerName: candidate.providerName, modelId: openAiModel }));
 }
 
 export interface VisionPlan {
@@ -213,7 +253,8 @@ export function planVisionSidecar(
   parsed: OcxParsedRequest,
   openAiSidecar?: ResolvedOpenAiForwardSidecar,
   options: {
-    admission?: Pick<DataPlaneAdmission, "source">;
+    admission?: Pick<DataPlaneAdmission, "source"> | DataPlaneAdmission;
+    admissionScope?: AdmissionModelScope;
     codexAuthPolicy?: CodexAuthPolicyConfig;
     providerName?: string;
     advisorAdmissionPolicy?: CapturedAdmissionPolicy;
@@ -223,13 +264,15 @@ export function planVisionSidecar(
   if (!messagesHaveImage(parsed)) return undefined;
   const cfg = config.visionSidecar ?? {};
   if (cfg.enabled === false) return undefined;
+  const admissionScope = effectiveVisionScope(config, options);
+  if (admissionScope?.denyAll) return undefined;
 
   // Routed arm (roadmap 180 revised): explicit backend + NAMESPACED explicit
   // model only — never inferred from credential availability. Plan-time
   // fence: the target must not be provably blind, and must not itself be a
   // model this planner would re-enter for (belt; the terminal marker on the
   // loopback request is the braces).
-  const routedModel = usableRoutedVisionModel(config);
+  const routedModel = usableRoutedVisionModel(config, admissionScope);
   if (routedModel) {
     return {
       backend: "routed",
@@ -256,10 +299,10 @@ export function planVisionSidecar(
   }
   // A non-dispatchable routed configuration keeps the legacy backend fallback below.
 
-  const backend = preferredVisionBackend(config, options.providerName);
+  const backend = preferredVisionBackend(config, options.providerName, admissionScope);
   // An unavailable selected pool degrades to "no plan" (images stripped); it never fails the request.
   const anthropicSidecar = backend === "anthropic"
-    ? withAnthropicHelperRefusal("vision", () => findAnthropicVisionProvider(config, options.providerName)) : undefined;
+    ? withAnthropicHelperRefusal("vision", () => findAnthropicVisionProvider(config, options.providerName, admissionScope)) : undefined;
   // A namespaced routed model must never reach the forward/OAuth executors
   // (they POST the string verbatim); the effective-model resolver falls back
   // to each side's default in that case.
@@ -267,7 +310,9 @@ export function planVisionSidecar(
   const maxDescriptionsPerTurn = resolveMaxDescriptionsPerTurn(cfg.maxDescriptionsPerTurn);
 
   if (backend === "anthropic") {
-    if (!anthropicSidecar) return undefined;
+    if (!anthropicSidecar || !routeAllowedByScope(admissionScope, { providerName: anthropicSidecar.providerName, modelId: model })) {
+      return undefined;
+    }
     return {
       backend,
       anthropicSidecar,
@@ -280,7 +325,9 @@ export function planVisionSidecar(
     };
   }
 
-  if (!openAiSidecar) return undefined;
+  if (!openAiSidecar || !routeAllowedByScope(admissionScope, { providerName: openAiSidecar.providerName, modelId: model })) {
+    return undefined;
+  }
   return {
     backend,
     forwardSidecar: openAiSidecar,
