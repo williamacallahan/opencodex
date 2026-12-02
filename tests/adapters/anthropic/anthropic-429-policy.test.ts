@@ -352,7 +352,7 @@ test("a detour commit that lands after a repeat's pause has expired leaves the s
   // The sibling's credential arrives after the 15 s pause is over; the commit must still see a detour.
   const clock = spyOn(Date, "now").mockImplementation(() => pausedUntil + 1_000);
   try {
-    expect(await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), { config, sessionKey: "late-commit-session" })).not.toBeNull();
+    expect(await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), { config, sessionKey: "late-commit-session", intent: "serve" })).not.toBeNull();
     expect(resolveAnthropicAccountForSession("late-commit-session", config).accountId).toBe(a!);
   } finally { clock.mockRestore(); }
 });
@@ -590,7 +590,8 @@ test.each([
   bindAnthropicSessionAffinity("over-threshold-sticky", a!, now - idleMinutes * 60_000);
   expect(recordAnthropicAccount429(config, a!, "0.01", now)).toBe(false);
   expect(await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), {
-    config, sessionKey: "over-threshold-sticky", model: "claude-opus-5-5",
+    // Past the cache lifetime the resolver leaves an over-threshold account, so that turn is a placement.
+    config, sessionKey: "over-threshold-sticky", model: "claude-opus-5-5", intent: idleMinutes > 60 ? "place" : "serve",
   })).not.toBeNull();
   expect(resolveAnthropicAccountForSession("over-threshold-sticky", config, now + nextMinutes * 60_000 + 50, null, "claude-opus-5-5").accountId).toBe(stays ? a! : b!);
 });

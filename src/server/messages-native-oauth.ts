@@ -185,9 +185,15 @@ export async function resolveNativeOAuthBindingForInstance(
     if (committed) {
       if (!routeIsCurrent(instance, config, model, routeDecision)
         || manualSelectionGeneration !== routing.captureAnthropicManualSelectionGeneration()) continue;
+      // A recovery candidate other than the resolver's pick, or a pick that detours around a live binding,
+      // is served without moving the session off its binding.
+      // The last clause covers a pause that ended between the dispatch pick and this resolve: the binding is back.
+      const detours = proposed.detour === true || (recoveryAccountId !== undefined && accountId !== proposed.accountId)
+        || (proposed.reason === "affinity" && proposed.accountId !== accountId);
       if (!retainsAffinity && !retriesSameAccount && !routing.commitAnthropicSelectionRouting(candidate.accountId, selection, committed, {
         config, sessionKey, model, routeDecision,
         reason: accountId === proposed.accountId ? proposed.reason : undefined,
+        intent: detours ? "serve" : "place",
         expectedCredentialGeneration: candidate.generation,
       })) continue;
       const row = getAccountCredentialWithStatus(instance, candidate.accountId);

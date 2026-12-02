@@ -39,7 +39,7 @@ async function admitAnthropic(sessionKey: string, config: OcxConfig) {
   if (choice.accountId) {
     const snapshot = await getAnthropicPoolAccessSnapshot(choice.accountId);
     expect(await promoteAnthropicActiveAccount(choice.accountId, expected, {
-      config, sessionKey, reason: choice.reason, expectedCredentialGeneration: snapshot.generation,
+      config, sessionKey, reason: choice.reason, intent: choice.detour ? "serve" : "place", expectedCredentialGeneration: snapshot.generation,
     })).not.toBeNull();
   }
   return choice;
@@ -415,7 +415,7 @@ describe("anthropic account pool", () => {
       const choice = resolveAnthropicAccountForSession(sessionKey, config, Date.now(), null, model);
       const snapshot = await getAnthropicPoolAccessSnapshot(choice.accountId!);
       expect(await promoteAnthropicActiveAccount(choice.accountId!, expected, {
-        config, sessionKey, reason: choice.reason, model, expectedCredentialGeneration: snapshot.generation,
+        config, sessionKey, reason: choice.reason, intent: choice.detour ? "serve" : "place", model, expectedCredentialGeneration: snapshot.generation,
       })).not.toBeNull();
       picks.push(choice.accountId);
     }

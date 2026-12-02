@@ -298,7 +298,12 @@ export interface AnthropicAccountSelection {
   accountId: string | null;
   reason: AnthropicAccountSelectionReason;
   routePosition?: number;
+  /** The session's live binding stays on another account: this pick serves a detour and must be committed as "serve". */
+  detour?: true;
 }
+
+/** "serve" is a recovery or detour answered by an account other than the session's binding, which must stay put; default "place". */
+export type AnthropicCommitIntent = "place" | "serve";
 
 export interface AnthropicSelectionRoutingOptions {
   config: OcxConfig;
@@ -307,6 +312,7 @@ export interface AnthropicSelectionRoutingOptions {
   expectedCredentialGeneration?: string;
   routeDecision?: AnthropicRouteDecision | null;
   model?: string;
+  intent?: AnthropicCommitIntent;
 }
 
 /** No health/affinity bucket is allocated by a read or an event for a dormant instance. */
@@ -369,7 +375,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const PROVIDER = instance;
   const poolKey = anthropicPoolKey(instance);
   const { anthropicFamilyRejected, anthropicFamilyRetryAt, anthropicFamilyHoldState, anthropicModelExhausted, clearAnthropicFamilyQuota } = anthropicModelQuotaFor(instance);
-  const { anthropicRatePauseUntil, anthropicRatePausedRecently, clearAnthropicRatePauses, pauseAnthropicRateAdmission } = anthropicRatePolicyFor(instance);
+  const { anthropicRatePauseUntil, clearAnthropicRatePauses, pauseAnthropicRateAdmission } = anthropicRatePolicyFor(instance);
   const { anthropicCooldownGeneration, clearAnthropicCooldownGenerations, noteAnthropicCooldownMutation } = anthropicCooldownRecoveryFor(instance);
   // Request-owned config authorizes selection/commit. Namespace-only credential and roster
   // methods carry no ambient disk authority; physical consumers recheck their captured config/target.
@@ -1138,6 +1144,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
 
     const key = affinityKey(sessionKey);
+    let detour = false;
     if (key) {
       const affined = sessionAffinity.get(key, set, now);
       if (affined && now - affined.lastUsedAt <= AFFINITY_IDLE_TTL_MS) {
@@ -1151,13 +1158,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
           && !isActiveUnderFillFirstThreshold(config, affined.accountId, model)
           && eligible.some(id => id !== affined.accountId && hasKnownUsage(config, id, model)
             && isActiveUnderFillFirstThreshold(config, id, model) && (!model || !anthropicModelExhausted(id, model)));
-        if (!leavesIdle && stillUsable && eligible.includes(affined.accountId) && (!model || !anthropicModelExhausted(affined.accountId, model))) {
+        const bindingKept = !leavesIdle && stillUsable && (!model || !anthropicModelExhausted(affined.accountId, model));
+        if (bindingKept && eligible.includes(affined.accountId)) {
           sessionAffinity.set(key, { ...affined, lastUsedAt: now }, set);
           return { accountId: affined.accountId, reason: "affinity", routePosition: decision?.position };
         }
         // A model route may exclude a healthy binding only for this request. Keep it for
         // another model; remove bindings only when the account itself became unusable.
         if (!stillUsable) sessionAffinity.delete(key);
+        detour = bindingKept;
       }
     }
 
@@ -1170,7 +1179,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
 
     const strategyPick = pickUnboundStrategyAccount(config, decision, model, set, eligible);
     if (strategyPick) {
-      return { accountId: strategyPick.accountId, reason: strategyPick.reason, routePosition: decision?.position };
+      return { accountId: strategyPick.accountId, reason: strategyPick.reason, routePosition: decision?.position, ...(detour ? { detour } : {}) };
     }
 
     const threshold = anthropicAccountAutoSwitchThreshold(config, set.activeAccountId);
@@ -1212,7 +1221,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       return { accountId: null, reason: anyCooled ? "all-cooled" : "none", routePosition: decision?.position };
     }
 
-    return { accountId, reason, routePosition: decision?.position };
+    return { accountId, reason, routePosition: decision?.position, ...(detour ? { detour } : {}) };
   }
 
   /** Shared local refusal policy for Responses and native Messages after asynchronous waits. */
@@ -1446,23 +1455,13 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       }
       const key = affinityKey(options.sessionKey);
       const bound = key ? sessionAffinity.get(key, set, now) : undefined;
-      const eligibleAtCommit = options.routeDecision && bound ? getEligibleAnthropicAccounts(now, undefined, set) : [];
-      const preserveExcludedAffinity = options.routeDecision && bound && bound.accountId !== accountId
-        && now - bound.lastUsedAt <= AFFINITY_IDLE_TTL_MS
-        && eligibleAtCommit.includes(bound.accountId)
-        && !routeCandidates(eligibleAtCommit, options.routeDecision).includes(bound.accountId);
-      // A transient detour must not become a rebinding just because the pause expired while
-      // the alternate's credential and this commit were awaited (#7813). Shared-quota and
-      // entitlement refusals clear the binding explicitly before any alternate is committed,
-      // and measured exhaustion of the bound account always outranks a recent throttle.
-      const preservePausedAffinity = bound && bound.accountId !== accountId
-        && !(options.model && anthropicModelExhausted(bound.accountId, options.model))
-        && (now - bound.lastUsedAt <= PROMPT_CACHE_MAX_LIFETIME_MS
-          || !hasKnownUsage(options.config, bound.accountId, options.model) || isActiveUnderFillFirstThreshold(options.config, bound.accountId, options.model))
-        && (anthropicRatePauseUntil(bound.accountId) !== undefined || anthropicRatePausedRecently(bound.accountId)
-          || anthropicFamilyRejected(bound.accountId, options.model));
-      // A turn sent to a different account does not extend the bound account's cache lifetime.
-      if (!preserveExcludedAffinity && !preservePausedAffinity) bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
+      // A turn served elsewhere neither extends the bound account's cache lifetime nor, once its pause lapsed
+      // while the alternate's credential was awaited, becomes a rebinding (#7813). A binding that cannot serve
+      // this request (cooled, unusable, model-exhausted) is not kept; shared-quota refusals clear theirs earlier.
+      const keepsBinding = options.intent === "serve" && bound !== undefined && bound.accountId !== accountId
+        && anthropicBindingSurvives(anthropicAdmissionFor(bound.accountId, now, options.model, set))
+        && !(options.model && anthropicModelExhausted(bound.accountId, options.model));
+      if (!keepsBinding) bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
     }
     if (manualPreference === undefined || (manualPreference?.accountId === expectedSelection.accountId
       && manualPreference.revision === expectedSelection.revision)) manualPreference = null;

@@ -584,7 +584,7 @@ test("a routed pick preserves an excluded session affinity for a later unrouted 
   expect(routed.accountId).not.toBe(ids[0]);
   const snapshot = await getAnthropicPoolAccessSnapshot(routed.accountId!);
   expect(await promoteAnthropicActiveAccount(routed.accountId!, expected, {
-    config: cfg, sessionKey: "same-session", reason: routed.reason,
+    config: cfg, sessionKey: "same-session", reason: routed.reason, intent: routed.detour ? "serve" : "place",
     routeDecision: route, expectedCredentialGeneration: snapshot.generation,
   })).not.toBeNull();
 
