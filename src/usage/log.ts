@@ -2,7 +2,7 @@ import type { FailureDetail } from "../lib/failure-detail";
 import { boundedModelIdentity, knownModelIdentity } from "../lib/model-identity";
 import { boundedServiceTier } from "../lib/response-service-tier";
 import { createHash, type Hash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, appendFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, read, readFileSync, readSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir } from "../config";
 import type { CodexAffinityMove, CodexAffinityReason } from "../codex/routing";
@@ -1399,19 +1399,42 @@ const RETAINED_USAGE_DIGEST_CHUNK_BYTES = 1024 * 1024;
  * window, and bytes below the retained start describe no retained row, so reading them
  * would prove nothing.
  */
-function updateUsageDigest(hash: Hash, fd: number, from: number, to: number): boolean {
+const readAsync = (
+  fd: number,
+  buffer: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+): Promise<number> => new Promise((resolve, reject) => {
+  read(fd, buffer, offset, length, position, (error, bytesRead) => {
+    if (error) reject(error);
+    else resolve(bytesRead);
+  });
+});
+
+async function updateUsageDigest(
+  hash: Hash,
+  fd: number,
+  from: number,
+  to: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
   if (to <= from) return true;
   const buffer = Buffer.allocUnsafe(Math.min(RETAINED_USAGE_DIGEST_CHUNK_BYTES, to - from));
   for (let position = from; position < to;) {
+    if (signal?.aborted) throw signal.reason;
     const length = Math.min(buffer.byteLength, to - position);
     let offset = 0;
     while (offset < length) {
-      const read = readSync(fd, buffer, offset, length - offset, position + offset);
-      if (read === 0) return false;
-      offset += read;
+      const bytesRead = await readAsync(fd, buffer, offset, length - offset, position + offset);
+      if (bytesRead === 0) return false;
+      offset += bytesRead;
     }
     hash.update(buffer.subarray(0, length));
     position += length;
+    if (position < to) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
   }
   return true;
 }
@@ -1422,10 +1445,15 @@ function updateUsageDigest(hash: Hash, fd: number, from: number, to: number): bo
  * The range is bound into the digest so a region cannot be confused with an equal-length
  * region at a different offset.
  */
-function usageRegionDigest(fd: number, from: number, to: number): string | null {
+async function usageRegionDigest(
+  fd: number,
+  from: number,
+  to: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
   if (to <= from) return `${from}:${to}:empty`;
   const hash = createHash("sha256");
-  if (!updateUsageDigest(hash, fd, from, to)) return null;
+  if (!(await updateUsageDigest(hash, fd, from, to, signal))) return null;
   return `${from}:${to}:${hash.digest("hex")}`;
 }
 
@@ -1643,7 +1671,7 @@ async function readUsageEntriesFullCooperatively(
     const rowsBeginAtBytes = truncatedPrefixBytes + parsed.cappedPrefixBytes;
     // Digest the exact prefix these rows describe, so a later incremental read can
     // prove the file was appended to rather than rewritten under the same inode.
-    const prefixDigest = usageRegionDigest(fd, rowsBeginAtBytes, Number(stat.size));
+    const prefixDigest = await usageRegionDigest(fd, rowsBeginAtBytes, Number(stat.size), signal);
     if (prefixDigest === null) throw new Error("usage log changed while it was being read");
     return {
       entries: parsed.entries,
@@ -1700,7 +1728,7 @@ async function readUsageEntriesIncrementally(
     // this optimization into a pessimization on exactly the growth curve an append-only
     // ledger follows. Bytes before the retained start are not described by any retained
     // row, so re-reading them proves nothing.
-    const covered = usageRegionDigest(fd, retained.rowsBeginAtBytes, retained.coveredThroughBytes);
+    const covered = await usageRegionDigest(fd, retained.rowsBeginAtBytes, retained.coveredThroughBytes, signal);
     if (covered === null || covered !== retained.prefixDigest) return null;
     // Read and parse ONLY the appended bytes.
     let appendedEntries: PersistedUsageEntry[] = [];
@@ -1812,7 +1840,7 @@ async function readUsageEntriesIncrementally(
       // Reuse this read's verified digest only for identical bounds. Growth or trimming
       // needs a new digest of the returned region; metadata alone never proves reuse.
       prefixDigest: rowsBeginAtBytes === retained.rowsBeginAtBytes && size === retained.coveredThroughBytes
-        ? covered : usageRegionDigest(fd, rowsBeginAtBytes, size) ?? "",
+        ? covered : (await usageRegionDigest(fd, rowsBeginAtBytes, size, signal)) ?? "",
       entryLengths: lengths,
       trailingSkippedBytes: appendedTrailingSkipped,
       rowsBeginAtBytes,

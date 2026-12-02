@@ -11,7 +11,7 @@ import { fetchWithTransientRetry, isNonReplayableResponse } from "../../src/lib/
 import { codexWsExchange } from "../../src/server/responses/codex-ws-exchange";
 import { shouldRetryCodexPoolAccountModel400 } from "../../src/server/responses/core-codex-account";
 import { CodexWsSession } from "../../src/server/responses/codex-ws-session";
-import { prepareCodexWsRequest } from "../../src/server/responses/codex-ws-request";
+import { prepareCodexWsRequest, withPreParsedCodexBody } from "../../src/server/responses/codex-ws-request";
 import { readCodexWsStage } from "../../src/server/responses/codex-ws-wire";
 import { CodexWsMetadata, CODEX_WS_METADATA_MAX_BYTES, CODEX_WS_METADATA_MAX_VALUE_BYTES } from "../../src/server/responses/codex-ws-metadata";
 import {
@@ -1994,5 +1994,57 @@ describe("oversized Codex create frames", () => {
     expect(line).toBeDefined();
     const payload = JSON.parse(line!.slice(5).trim()) as { response: { usage: unknown } };
     expect(payload.response.usage).toEqual(usage);
+  });
+
+  test("releases pre-parsed body object and fallback init once ws.send commits while stream stays open", async () => {
+    let activeWs: FakeWebSocket | undefined;
+    installFake(ws => {
+      activeWs = ws;
+      ws.emit("open", {});
+      ws.emit("message", { data: JSON.stringify({ type: "response.created", response: { id: "r-gc" } }) });
+    });
+
+    const createInit = (): {
+      init: RequestInit;
+      parsedRef: WeakRef<Record<string, unknown>>;
+      initRef: WeakRef<RequestInit>;
+    } => {
+      const parsedObj: Record<string, unknown> = {
+        model: "gpt-5.4",
+        input: [{ role: "user", content: [{ type: "input_text", text: "y".repeat(8192) }] }],
+        stream: true,
+      };
+      const bodyText = JSON.stringify(parsedObj);
+      const init = withPreParsedCodexBody({
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer test-token" },
+        body: bodyText,
+      }, bodyText, parsedObj);
+      return { init, parsedRef: new WeakRef(parsedObj), initRef: new WeakRef(init) };
+    };
+
+    const { parsedRef, initRef, response } = await (async () => {
+      const built = createInit();
+      const res = await codexWsUpstreamFetch(CODEX_URL, built.init, (() => {
+        throw new Error("fallback must not run after open");
+      }) as unknown as typeof fetch);
+      return { parsedRef: built.parsedRef, initRef: built.initRef, response: res };
+    })();
+
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+
+    // The WS stream is still open; outbound init & pre-parsed object must not stay pinned.
+    await Bun.sleep(0);
+    Bun.gc(true);
+    await Bun.sleep(0);
+    Bun.gc(true);
+    expect(initRef.deref()).toBeUndefined();
+    expect(parsedRef.deref()).toBeUndefined();
+
+    activeWs!.emit("message", { data: JSON.stringify({ type: "response.completed", response: { id: "r-gc" } }) });
+    while (!(await reader.read()).done) { /* drain */ }
   });
 });

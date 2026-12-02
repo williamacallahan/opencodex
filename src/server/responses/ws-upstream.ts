@@ -19,12 +19,19 @@ import { codexWsReuseAcrossTurnsEnabled } from "../../config/codex-ws-reuse-sett
 import { compareBunVersions } from "../../lib/bun-stream-caps";
 import { resolveProxyRoute, socks5ProxyFromEnv } from "../../lib/proxy-env";
 import type { CodexWsQuotaObserver } from "./codex-ws-metadata";
-import { CODEX_RESPONSES_HTTP_URL, CODEX_RESPONSES_WS_URL, CODEX_WS_FRAME_HEADERS, prepareCodexHttpInit, prepareCodexWsRequest } from "./codex-ws-request";
+import {
+  CODEX_RESPONSES_HTTP_URL,
+  CODEX_RESPONSES_WS_URL,
+  CODEX_WS_FRAME_HEADERS,
+  getPreParsedCodexBody,
+  prepareCodexHttpInit,
+  prepareCodexWsRequest,
+} from "./codex-ws-request";
 import { codexWsExchange } from "./codex-ws-exchange";
 import { CodexTurnStateOwnerUnavailableError, TURN_STATE_OWNER, TURN_STATE_BINDING_INIT, TURN_STATE_OBSERVER_INIT, type TurnStateConstrained } from "../turn-state-handles";
 import { CodexWsSession } from "./codex-ws-session";
 import { codexWsPool, codexWsReuseIdentity } from "./codex-ws-pool";
-import { codexWsCreateFrameExceedsLimit, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
+import { CODEX_WS_CREATE_FRAME_LIMIT_BYTES, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import { isLoopbackUrl, rewriteWebSocketDial } from "../../plugins/upstream-hooks";
 import { attachCredentialMask, outboundCredentials, type CredentialMask } from "../../lib/outbound-credential-registry";
 export { CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS, MAX_CODEX_WS_FRAME_BYTES, MAX_CODEX_WS_QUEUE_BYTES,
@@ -140,6 +147,8 @@ export function shouldUseCodexWsUpstream(
   if ((init?.method ?? "GET").toUpperCase() !== "POST") return false;
   const body = init?.body;
   if (typeof body !== "string") return false;
+  const preParsed = getPreParsedCodexBody(init);
+  if (preParsed) return preParsed.stream === true;
   // Only root-level stream:true selects WS: JSON-mode calls keep the HTTP path
   // because the WS path only speaks the event protocol, and a nested
   // {"metadata":{"stream":true}} must not flip the transport. Parsing (not
@@ -184,10 +193,13 @@ export async function codexWsUpstreamFetch(
     return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
   }
 
-  const { frameText, headers } = prepared;
+  const { headers } = prepared;
+  let dispatchFrameText: string | undefined = prepared.frameText;
   // Never infer backend support from a model name or enable controls on a gateway.
   const control = nativeControl?.kind === "injection"
-    ? ((prepared.canonical || url === OPENAI_API_RESPONSES_URL) && isInjectionRequest(JSON.parse(frameText)) ? nativeControl : undefined)
+    ? ((prepared.canonical || url === OPENAI_API_RESPONSES_URL)
+      && isInjectionRequest(prepared.parsedFrame ?? JSON.parse(prepared.frameText))
+      ? nativeControl : undefined)
     : prepared.canonical ? nativeControl : undefined;
   if (control?.kind === "injection" && url === OPENAI_API_RESPONSES_URL) {
     const beta = headers["openai-beta"];
@@ -201,7 +213,7 @@ export async function codexWsUpstreamFetch(
   // streaming Response, so the oversized close can only be surfaced as a stream
   // error — and a resend at that point could double-generate. Measuring the
   // frame we are about to send keeps the whole failure mode unreachable.
-  if (codexWsCreateFrameExceedsLimit(frameText)) {
+  if (prepared.frameTextBytes >= CODEX_WS_CREATE_FRAME_LIMIT_BYTES) {
     return sseFallback(url, init);
   }
 
@@ -239,7 +251,8 @@ export async function codexWsUpstreamFetch(
     const sentHeaders = new Headers(dialHeaders);
     for (const name of CODEX_WS_FRAME_HEADERS) if (headers[name]) sentHeaders.set(name, headers[name]!);
     mask = outboundCredentials().remember(sentHeaders, configuredHeaders);
-    const identity = control ? null : codexWsReuseIdentity(url, dial.headers, frameText, dial.proxy, dial.url);
+    const identity = control ? null : codexWsReuseIdentity(url, dial.headers, prepared.parsedFrame ?? prepared.frameText, dial.proxy, dial.url);
+    if (!control) prepared.parsedFrame = undefined;
     const reuseAcrossTurns = identity !== null && codexWsReuseAcrossTurnsEnabled();
     const pooled = identity
       ? reuseAcrossTurns
@@ -260,19 +273,26 @@ export async function codexWsUpstreamFetch(
   }
   const owner = init[TURN_STATE_OWNER];
   const turnStateBinding = init[TURN_STATE_BINDING_INIT]?.(dialHeaders);
+  const turnStateObserverInit = init[TURN_STATE_OBSERVER_INIT];
   const response = await codexWsExchange({
     session, url, init, prepared, sseFallback, onQuota, beforeDispatch: owner ? headers => {
       owner.assertHeaders(dialHeaders);
       beforeDispatch?.(headers);
     } : beforeDispatch,
     nativeControl: control,
-    beforeContinuation, onPhysicalDispatch: () => onPhysicalDispatch?.(frameText), onContinuationDispatch,
+    beforeContinuation,
+    onPhysicalDispatch: () => {
+      const sentText = dispatchFrameText;
+      dispatchFrameText = undefined;
+      onPhysicalDispatch?.(sentText);
+    },
+    onContinuationDispatch,
     preOutputRefusalHold,
     bunVersion: typeof runtime === "string" ? runtime : runtime.version,
     metadataContext: {
       turnStateBinding,
-      ...(init[TURN_STATE_OBSERVER_INIT] && turnStateBinding !== undefined
-        ? { onTurnState: value => init[TURN_STATE_OBSERVER_INIT]!(turnStateBinding, value) }
+      ...(turnStateObserverInit && turnStateBinding !== undefined
+        ? { onTurnState: value => turnStateObserverInit(turnStateBinding, value) }
         : {}),
       knownModels: prepared.model ? [prepared.model] : [],
       provider: "openai-codex",

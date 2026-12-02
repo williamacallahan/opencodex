@@ -950,14 +950,17 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       return abandon(413, "request body exceeds the pass-through limit", "body-too-large");
     }
     if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
-    const relayDecoded = await decodeRelayTransportBody(req, bytes, MAX_AGY_REQUEST_BYTES);
+    let relayDecoded: Awaited<ReturnType<typeof decodeRelayTransportBody>> | undefined =
+      await decodeRelayTransportBody(req, bytes, MAX_AGY_REQUEST_BYTES);
     bytes = null;
     if (!relayDecoded.ok) {
       bodyLease?.release();
       bodyLease = null;
       return abandon(relayDecoded.status, relayDecoded.message, relayDecoded.reason);
     }
+    const wasRelayDecoded = relayDecoded.decoded;
     let sendBytes: Uint8Array<ArrayBuffer> | null = relayDecoded.bytes;
+    relayDecoded = undefined;
     const caller = callerKey(admission, authorization);
     const body = await agyBodyView(sendBytes, req.headers.get("content-encoding"), parts.method);
     if (body === null) return abandon(415, "unsupported request content-encoding", "content-encoding");
@@ -1017,7 +1020,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       }
     }
     headers.set("authorization", `Bearer ${snapshot.accessToken}`);
-    if (relayDecoded.decoded) headers.set("content-length", String(sendBytes.byteLength));
+    if (wasRelayDecoded) headers.set("content-length", String(sendBytes.byteLength));
     let responseMask = createPassthroughMask(headers, snapshot.accessToken);
 
     const start = Date.now();
@@ -1166,7 +1169,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
                 quotaLogin = agyLogin(activeAccountId);
                 snapshot = altSnapshot;
                 headers.set("authorization", `Bearer ${snapshot.accessToken}`);
-    if (relayDecoded.decoded) headers.set("content-length", String(sendBytes.byteLength));
+    if (wasRelayDecoded) headers.set("content-length", String(sendBytes.byteLength));
                 responseMask = createPassthroughMask(headers, snapshot.accessToken);
                 logCtx.accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
                 logCtx.affinity = "detour";

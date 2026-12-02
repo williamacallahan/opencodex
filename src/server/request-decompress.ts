@@ -505,5 +505,5 @@ export function readJsonRequestBody(
   maxBytes: number = MAX_DECOMPRESSED_BODY_BYTES,
   onRead?: (wireBytes: number) => void,
 ): Promise<unknown> {
-  return readBoundedJsonRequestBody(req, maxBytes, budget, { onRead });
+  return readBoundedJsonRequestBody(req, maxBytes, budget, { onRead, offThread: true });
 }

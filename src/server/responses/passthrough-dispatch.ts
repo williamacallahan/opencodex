@@ -1,4 +1,5 @@
 import { clientFacingModelText } from "../../lib/error-destination";
+import { withPreParsedCodexBody } from "./codex-ws-request";
 import { markProxyError } from "../../lib/client-error-body";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
 import { passthroughBuildErrorResponse } from "./passthrough-build-error";
@@ -327,6 +328,7 @@ export async function preparePassthroughExchange(
     // recording it would let a later expansion rehydrate the chain Codex just replaced.
     const passthroughRecordEligible = inboundWire === "responses"
       && parsed._compactionRequest !== true
+      && !isBodyNonPersistable(parsed._rawBody)
       && (!parsed.previousResponseId || parsed._previousResponseInputExpanded === true);
     const rememberPassthroughResponse = passthroughRecordEligible
       ? (response: { id?: unknown; output?: unknown; status?: unknown }) =>
@@ -812,6 +814,12 @@ export async function preparePassthroughExchange(
     const nativeSendAccounting = (permit?: Parameters<typeof transientSendReporter>[0]) => physicalSendAccounting(
       transientSendReporter(permit), options.poolCapacityIntent === "reserve-only" || transportState.deferPhysicalAttribution || (options.comboAttempt && transportState.attemptSendDeferred())
         ? { permit, destination: () => errorDestinationLabel(request.url) } : undefined);
+    const passthroughFetchInit = (recovery?: Parameters<typeof applyUpstreamRecoveryInit>[1]): RequestInit =>
+      applyUpstreamRecoveryInit(withPreParsedCodexBody({
+        method: request.method,
+        headers: request.headers,
+        body: request.body,
+      }, request.body, request.wireBodyObject), recovery);
     const sendAmbiguousReplacement = (
       signal: AbortSignal = upstream.signal,
     ): Promise<Response> => {
@@ -822,11 +830,7 @@ export async function preparePassthroughExchange(
       let started = false;
       const run = () => fetchWithHeaderTimeout(
       request.url,
-      applyUpstreamRecoveryInit({
-        method: request.method,
-        headers: request.headers,
-        body: request.body,
-      }, "connection-reset"),
+      passthroughFetchInit("connection-reset"),
       signal,
       sendConnectMs(),
       true,
@@ -1020,11 +1024,7 @@ export async function preparePassthroughExchange(
           // would throttle recovery on a busy proxy exactly as hard as on an idle one (#4701).
           if (recovery === undefined && !options.reserveWalk) classifyPoolRecoveryDispatch("initial");
           noteAttemptSend(recovery);
-          return fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
-            method: request.method,
-            headers: request.headers,
-            body: request.body,
-          }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
+          return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
             providerFetch(route.provider, options.codexWsRuntimeIdentity, {
               httpOnly: streamOnlyBufferedJson,
               nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
@@ -1166,11 +1166,7 @@ export async function preparePassthroughExchange(
               throw new SendBudgetExhaustedError(errorDestinationLabel(request.url));
             }
             noteAttemptSend(innerRecovery ?? recovery);
-            return fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
-              method: request.method,
-              headers: request.headers,
-              body: request.body,
-            }, innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
+            return fetchWithHeaderTimeout(request.url, passthroughFetchInit(innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 httpOnly: streamOnlyBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
@@ -1325,11 +1321,7 @@ export async function preparePassthroughExchange(
             noteAttemptSend(recovery ?? "oauth-401");
             return fetchWithHeaderTimeout(
               request.url,
-              applyUpstreamRecoveryInit({
-                method: request.method,
-                headers: request.headers,
-                body: request.body,
-              }, recovery),
+              passthroughFetchInit(recovery),
               upstream.signal,
               sendConnectMs(),
               upstreamRequestsStream,
@@ -1439,11 +1431,7 @@ export async function preparePassthroughExchange(
         upstreamResponse = await fetchWithTransientRetry(
           recovery => {
             noteAttemptSend(recovery ?? "oauth-401");
-            return fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
-              method: request.method,
-              headers: request.headers,
-              body: request.body,
-            }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
+            return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 httpOnly: streamOnlyBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
@@ -1589,11 +1577,7 @@ export async function preparePassthroughExchange(
             // The first send of every replay is itself a rate-limit retry; inner transient-5xx
             // recoveries keep their own label (recovery is provided for those).
             noteAttemptSend(recovery ?? "rate-limit-429");
-            return fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
-              method: request.method,
-              headers: request.headers,
-              body: request.body,
-            }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
+            return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 httpOnly: streamOnlyBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt

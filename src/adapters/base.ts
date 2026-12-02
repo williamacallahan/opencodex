@@ -144,6 +144,8 @@ export interface AdapterRequest {
     hostedToolSubstitutions?: ReadonlyArray<{ name: string; namespace?: string; callType: string }>;
     /** Exact final wire model, captured before serialization for model-scoped transport gates. */
     outboundModelId?: string;
+    /** Already-built wire body object corresponding to {@link body}, cleared once final fetch settles. */
+    wireBodyObject?: Record<string, unknown>;
     /** Final upstream wire names of custom tools lowered to functions while building this request. */
     convertedRoutedCustomToolNames?: ReadonlySet<string>;
     /** Native custom-tool wire names authorized for representation-only response repair. */

@@ -588,17 +588,21 @@ export function createResponsesPassthroughAdapter(
         "passthrough_serialization",
         Buffer.byteLength(body, "utf8"),
       );
-      return {
+      const builtRequest: AdapterRequest = {
         url,
         method: "POST",
         headers,
         body,
+        ...(isPlainObject(wireBody) ? { wireBodyObject: wireBody } : {}),
         responsesEffortOmitted: !(isPlainObject(wireBody) && isPlainObject(wireBody.reasoning) && typeof wireBody.reasoning.effort === "string"),
         responsesCappedRung: effortMapping.cappedRung,
         reasoningLog: responsesReasoningLog(wireBody),
         hostedToolSubstitutions,
         ...(isPlainObject(wireBody) && typeof wireBody.model === "string" ? { outboundModelId: wireBody.model } : {}),
-        releaseBodyObservation,
+        releaseBodyObservation: () => {
+          builtRequest.wireBodyObject = undefined;
+          releaseBodyObservation();
+        },
         ...(convertedRoutedCustomToolNames ? { convertedRoutedCustomToolNames } : {}),
         ...(routedCustomToolRepairNames ? { routedCustomToolRepairNames } : {}),
         ...(convertedRoutedToolSearchNames ? { convertedRoutedToolSearchNames } : {}),
@@ -608,6 +612,7 @@ export function createResponsesPassthroughAdapter(
         ...(convertedMuseToolNameAliases ? { convertedMuseToolNameAliases } : {}),
         ...(tierLog ? { tierLog } : {}),
       };
+      return builtRequest;
     },
 
     // The passthrough normally relays the upstream stream verbatim and never parses.

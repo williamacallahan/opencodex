@@ -14,7 +14,7 @@ import type { NativeResponseControl } from "./native-response-control";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../sse-frame-buffer";
 import { isSafeResponseHeader, type ResponseMetadataContext } from "../safe-response-headers";
 import { CodexWsMetadata, type CodexWsQuotaObserver } from "./codex-ws-metadata";
-import { CODEX_RESPONSES_HTTP_URL, type PreparedCodexWsRequest } from "./codex-ws-request";
+import { CODEX_RESPONSES_HTTP_URL, clearPreParsedCodexBody, type PreparedCodexWsRequest } from "./codex-ws-request";
 import { CodexWsCorrelation } from "./codex-ws-correlation";
 import type { CodexWsSession } from "./codex-ws-session";
 import { UPGRADE_DEADLINE_MS, CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS,
@@ -127,13 +127,88 @@ function markFrameRefusal(response: Response, frame: Record<string, unknown>, au
       : confirmedCapacity === undefined ? "ordinary-refusal" : confirmedCapacity ? "confirmed-capacity" : "unconfirmed-capacity" });
 }
 
+interface ExchangeEphemeralState {
+  fallbackInit?: RequestInit;
+  pendingFrameText?: string;
+  initialBase?: Record<string, unknown>;
+}
+
+interface ResolvedExchangeParams {
+  session: CodexWsSession;
+  url: string;
+  ephemeral: ExchangeEphemeralState;
+  frameTextBytes: number;
+  headers: Record<string, string>;
+  signal: AbortSignal | undefined;
+  sseFallback: typeof globalThis.fetch;
+  onQuota?: CodexWsQuotaObserver;
+  beforeDispatch?: (headers: Headers) => void;
+  bunVersion?: string;
+  nativeControl?: NativeResponseControl;
+  beforeContinuation?: () => Promise<void>;
+  preOutputRefusalHold?: CodexWsPreOutputRefusalHold;
+  onPhysicalDispatch?: () => void;
+  onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
+  metadataContext: ResponseMetadataContext;
+}
+
 /** The sole SSE exchange state machine for both one-shot and retained sockets. */
 export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
-  const { session, url, init, prepared, sseFallback, onQuota, beforeDispatch, bunVersion, nativeControl, beforeContinuation,
-    preOutputRefusalHold } = options;
-  const metadataContext = options.metadataContext ?? {};
-  const { frameText, headers } = prepared;
-  const signal = init.signal ?? undefined;
+  const { prepared } = options;
+  const frameText = prepared.frameText;
+  const initialBase = options.nativeControl ? prepared.parsedFrame : undefined;
+  prepared.parsedFrame = undefined;
+  return runCodexWsExchange({
+    session: options.session,
+    url: options.url,
+    ephemeral: {
+      fallbackInit: options.init,
+      pendingFrameText: frameText,
+      initialBase,
+    },
+    frameTextBytes: prepared.frameTextBytes ?? Buffer.byteLength(frameText, "utf8"),
+    headers: prepared.headers,
+    signal: options.init.signal ?? undefined,
+    sseFallback: options.sseFallback,
+    onQuota: options.onQuota,
+    beforeDispatch: options.beforeDispatch,
+    bunVersion: options.bunVersion,
+    nativeControl: options.nativeControl,
+    beforeContinuation: options.beforeContinuation,
+    preOutputRefusalHold: options.preOutputRefusalHold,
+    onPhysicalDispatch: options.onPhysicalDispatch,
+    onContinuationDispatch: options.onContinuationDispatch,
+    metadataContext: options.metadataContext ?? {},
+  });
+}
+
+function runCodexWsExchange({
+  session,
+  url,
+  ephemeral,
+  frameTextBytes,
+  headers,
+  signal,
+  sseFallback,
+  onQuota,
+  beforeDispatch,
+  bunVersion,
+  nativeControl,
+  beforeContinuation,
+  preOutputRefusalHold,
+  onPhysicalDispatch,
+  onContinuationDispatch,
+  metadataContext,
+}: ResolvedExchangeParams): Promise<Response> {
+  const clearFallbackInit = (): void => {
+    clearPreParsedCodexBody(ephemeral.fallbackInit);
+    ephemeral.fallbackInit = undefined;
+  };
+  const takeFallbackInit = (): RequestInit => {
+    const next = ephemeral.fallbackInit!;
+    ephemeral.fallbackInit = undefined;
+    return next;
+  };
   return new Promise<Response>((resolve, reject) => {
     const ws = session.socket;
 
@@ -172,6 +247,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     let detachOwner = () => {};
     let detachSteering = () => {};
     let continuationBase: Record<string, unknown> | undefined;
+    let base: Record<string, unknown> | undefined;
     // Liveness while waiting for the first response event (metadata path only): the
     // silence timer is re-armed by every inbound frame or pong; the pinger runs on a fixed
     // interval so a peer that answers pings can never trip the silence bound while alive.
@@ -209,6 +285,10 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     }, new ByteLengthQueuingStrategy({ highWaterMark: MAX_CODEX_WS_QUEUE_BYTES }));
 
     const cleanup = () => {
+      ephemeral.pendingFrameText = undefined;
+      ephemeral.initialBase = undefined;
+      base = undefined;
+      continuationBase = undefined;
       clearTimeout(upgradeTimer);
       clearTimeout(silenceTimer);
       clearTimeout(pingTimer);
@@ -245,7 +325,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       terminalErrorStatus,
     });
 
-    const failureStage = () => stageRecord(Buffer.byteLength(frameText, "utf8"));
+    const failureStage = () => stageRecord(frameTextBytes);
     const commitResponse = () => {
       if (responseCommitted) return;
       responseCommitted = true;
@@ -374,7 +454,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       // A body failure replaces the success-shaped record commitResponse wrote:
       // this settle is a failure, and the frame size is evidence again.
       if (committedResponse) {
-        markCodexWsStage(committedResponse, stageRecord(Buffer.byteLength(frameText, "utf8")));
+        markCodexWsStage(committedResponse, stageRecord(frameTextBytes));
       }
     };
 
@@ -432,7 +512,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       settledPreOpen = true;
       cleanup();
       session.dispose();
-      resolve(sseFallback(url, init));
+      resolve(sseFallback(url, takeFallbackInit()));
     }, UPGRADE_DEADLINE_MS);
 
     const cancelExchange = (reason: unknown) => {
@@ -440,6 +520,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       if (!sent) {
         settledPreOpen = true;
         terminal = true;
+        clearFallbackInit();
         cleanup();
         session.dispose();
         reject(reason);
@@ -503,7 +584,8 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
           // Parsed once: the base body is immutable for this exchange, and a
           // full-replay frame runs to megabytes. It seeds continuationBase on
           // the first create frame.
-          let base: Record<string, unknown> | undefined;
+          base = ephemeral.initialBase;
+          ephemeral.initialBase = undefined;
           detachSteering = nativeControl.attach(frame => {
             // Build, serialize and bound-check the reconstructed frame synchronously in the
             // channel callback: a typed refusal must reach the channel's synchronous rollback
@@ -514,8 +596,10 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
               if (frame.type === "response.create") {
                 // Generation overrides have passed route policy; identity/tools remain pinned.
                 // Keep the last explicit wire settings for later explicit and automatic successors.
-                base ??= JSON.parse(frameText) as Record<string, unknown>;
-                continuationBase ??= base;
+                if (!continuationBase) {
+                  continuationBase = base ?? (JSON.parse(ephemeral.pendingFrameText!) as Record<string, unknown>);
+                  base = undefined;
+                }
                 outgoing = nativeControl.kind === "steering"
                   ? mergeSteeringContinuation(continuationBase, frame)
                   : { ...continuationBase, input: frame.input, previous_response_id: frame.previous_response_id };
@@ -527,7 +611,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
               }
               return { outgoing, text };
             };
-            const prepared = prepare();
+            const steeringPrepared = prepare();
             const sendControl = () => {
               if (terminal || signal?.aborted || session.closed || ws.readyState !== WebSocket.OPEN) {
                 throw new Error("Native steering connection is no longer available");
@@ -537,10 +621,10 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
                 // The exact serialized successor and its body, so admission can price the
                 // reconstructed input and the successor's own output ceiling — never the
                 // opening request's stale estimate.
-                options.onContinuationDispatch?.({ body: prepared.outgoing, text: prepared.text });
-                continuationBase = prepared.outgoing;
+                onContinuationDispatch?.({ body: steeringPrepared.outgoing, text: steeringPrepared.text });
+                continuationBase = steeringPrepared.outgoing;
               }
-              try { ws.send(prepared.text); } catch {
+              try { ws.send(steeringPrepared.text); } catch {
                 // A send failure has unknown delivery. Never replay or fall back.
                 failStream("Native steering send failed; delivery is unknown");
                 throw new Error("Native steering send failed; delivery is unknown");
@@ -568,20 +652,27 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         failStream(error);
         return;
       }
-      try { options.onPhysicalDispatch?.(); } catch (error) {
+      try { onPhysicalDispatch?.(); } catch (error) {
         // Admission refused before the frame left. This is a pre-open rejection,
         // not a transport failure and not an authorization to replay over SSE.
         settledPreOpen = true;
         sent = false;
         terminal = true;
+        clearFallbackInit();
         cleanup();
         session.dispose();
         reject(error);
         return;
       }
+      const outboundFrame = ephemeral.pendingFrameText!;
+      if (!nativeControl || base !== undefined) {
+        ephemeral.pendingFrameText = undefined;
+      }
       try {
-        ws.send(frameText);
+        ws.send(outboundFrame);
         sentAt = Date.now();
+        // Once the frame leaves the socket we cannot fall back to SSE; drop fallback init immediately.
+        clearFallbackInit();
       } catch {
         if (received || responseCommitted) {
           if (terminal) session.dispose();
@@ -596,7 +687,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         sent = false;
         cleanup();
         session.dispose();
-        resolve(sseFallback(url, init));
+        resolve(sseFallback(url, takeFallbackInit()));
         return;
       }
       if (!metadata) commitResponse();
@@ -830,7 +921,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         // Upgrade rejected (401/403/429/5xx). Retry over plain SSE so the real
         // HTTP status reaches the existing refresh/rotation handlers. No turn
         // started upstream, so the resend cannot double-generate.
-        resolve(sseFallback(url, init));
+        resolve(sseFallback(url, takeFallbackInit()));
         return;
       }
       if (sent && !terminal) {
@@ -845,7 +936,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         terminal = true;
         cleanup();
         session.dispose();
-        resolve(sseFallback(url, init));
+        resolve(sseFallback(url, takeFallbackInit()));
       } else {
         const message = `codex websocket transport error${codexWsFailureDetail(failureStage())}`;
         failStream(message, 502, { socketDied: true });

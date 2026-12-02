@@ -30,10 +30,20 @@ function digest(input: unknown): string {
 }
 
 /** Identity comes from the selected outgoing request, never a model label or caller hint. */
-export function codexWsReuseIdentity(url: string, headers: Record<string, string>, frameText: string, proxy?: string, dialUrl?: string): CodexWsReuseIdentity | null {
+export function codexWsReuseIdentity(
+  url: string,
+  headers: Record<string, string>,
+  frameOrBody: string | Record<string, unknown>,
+  proxy?: string,
+  dialUrl?: string,
+): CodexWsReuseIdentity | null {
   if (url !== CODEX_RESPONSES_HTTP_URL) return null;
   let body: unknown;
-  try { body = JSON.parse(frameText); } catch { return null; }
+  if (typeof frameOrBody === "string") {
+    try { body = JSON.parse(frameOrBody); } catch { return null; }
+  } else {
+    body = frameOrBody;
+  }
   if (!record(body) || !record(body.client_metadata)) return null;
   // Reuse complete HTTP creates only. Cache-dependent continuation, warmup and
   // named WS lanes need a different lifecycle/recovery contract.

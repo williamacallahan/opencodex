@@ -1451,4 +1451,74 @@ describe("agy pass-through public HTTP lane", () => {
       clearPoolSeatReleases();
     }
   });
+
+  test("releases decoded request bytes as soon as upstream headers commit while SSE stays open", async () => {
+    await launch();
+    let sentBytesRef: WeakRef<Uint8Array> | undefined;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin === upstream!.url.origin && init?.body instanceof Uint8Array) {
+        sentBytesRef = new WeakRef(init.body);
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(new TextEncoder().encode('data: {"ok":true}\n\n'));
+          },
+        });
+        return Promise.resolve(new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }));
+      }
+      return prevFetch(input, init);
+    }, { preconnect() {} }) as typeof fetch;
+
+    try {
+      const compressed = gzipSync(Buffer.from(JSON.stringify({
+        project: "synthetic-project-two",
+        requestId: "gc-release-check",
+        model: "gemini-3.8-flash-low",
+        request: { contents: [{ role: "user", parts: [{ text: "x".repeat(64 * 1024) }] }] },
+      })));
+      await new Promise<void>((resolve, reject) => {
+        const outgoing = request({
+          host: "127.0.0.1",
+          port: proxy!.port,
+          path: `/agy/${hubKey}/v1internal:streamGenerateContent?alt=sse`,
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "content-encoding": "gzip",
+            "user-agent": agyAgent,
+            authorization: "Bearer caller-own-token",
+          },
+        }, message => {
+          expect(message.statusCode).toBe(200);
+          let chunked = false;
+          message.on("data", () => {
+            if (chunked) return;
+            chunked = true;
+            void (async () => {
+              expect(sentBytesRef).toBeDefined();
+              await Bun.sleep(0);
+              Bun.gc(true);
+              await Bun.sleep(0);
+              Bun.gc(true);
+              expect(sentBytesRef?.deref()).toBeUndefined();
+              streamController?.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+              streamController?.close();
+            })().catch(reject);
+          });
+          message.on("end", () => resolve());
+          message.on("error", reject);
+        });
+        outgoing.on("error", reject);
+        outgoing.end(compressed);
+      });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });

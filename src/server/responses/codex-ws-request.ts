@@ -10,10 +10,46 @@ export const CODEX_WS_FRAME_HEADERS = ["x-codex-turn-state", "x-codex-turn-metad
 export const CODEX_RESPONSES_HTTP_URL = "https://chatgpt.com/backend-api/codex/responses";
 export const CODEX_RESPONSES_WS_URL = "wss://chatgpt.com/backend-api/codex/responses";
 export const WS_BETA = "responses_websockets=2026-02-06";
+export const CODEX_PRE_PARSED_BODY = Symbol("ocx.codex.preParsedBody");
+
+interface PreParsedCodexBodyEntry {
+  bodyText: string;
+  parsed: Record<string, unknown>;
+}
+
+/**
+ * Attach an already-built wire payload object alongside its serialized `init.body` so Codex
+ * HTTP/WS preparation and pool-identity checks skip redundant multi-MB `JSON.parse` passes.
+ */
+export function withPreParsedCodexBody<T extends RequestInit>(
+  init: T,
+  bodyText: string,
+  parsed: Record<string, unknown> | undefined,
+): T {
+  if (!parsed) return init;
+  return Object.assign(init, { [CODEX_PRE_PARSED_BODY]: { bodyText, parsed } satisfies PreParsedCodexBodyEntry });
+}
+
+/** Return the attached parsed wire object only when `init.body` still equals the serialized string it came from. */
+export function getPreParsedCodexBody(init: RequestInit | undefined): Record<string, unknown> | undefined {
+  if (!init || typeof init.body !== "string") return undefined;
+  const entry = (init as Record<symbol, unknown>)[CODEX_PRE_PARSED_BODY] as PreParsedCodexBodyEntry | undefined;
+  return entry && entry.bodyText === init.body ? entry.parsed : undefined;
+}
+
+/** Drop the attached parsed wire object once HTTP serialization/fallback can no longer run. */
+export function clearPreParsedCodexBody(init: RequestInit | undefined): void {
+  if (!init) return;
+  delete (init as Record<symbol, unknown>)[CODEX_PRE_PARSED_BODY];
+}
 
 export interface PreparedCodexWsRequest {
   /** Fully synthesized frame; the transport measures this exact text before dialing. */
   frameText: string;
+  /** Exact UTF-8 byte length of {@link frameText}, measured once at preparation. */
+  frameTextBytes: number;
+  /** Already-constructed outbound frame object for same-turn routing/control checks without re-parsing. */
+  parsedFrame?: Record<string, unknown>;
   headers: Record<string, string>;
   /** Original HTTP body/framing/options with only the canonical routing hint re-derived. */
   httpInit: RequestInit;
@@ -51,8 +87,10 @@ function applyLiteMetadata(body: Record<string, unknown>, headers: Headers): boo
 export function prepareCodexHttpInit(url: string, init: RequestInit): RequestInit {
   if (url !== CODEX_RESPONSES_HTTP_URL || typeof init.body !== "string") return init;
   const headers = new Headers(init.headers);
-  let body: unknown;
-  try { body = JSON.parse(init.body); } catch { /* malformed body cannot authorize a hint */ }
+  let body: unknown = getPreParsedCodexBody(init);
+  if (body === undefined) {
+    try { body = JSON.parse(init.body); } catch { /* malformed body cannot authorize a hint */ }
+  }
   applyCodexRoutingHint(headers, body);
   return { ...init, headers };
 }
@@ -61,19 +99,21 @@ export function prepareCodexHttpInit(url: string, init: RequestInit): RequestIni
 export function prepareCodexWsRequest(url: string, init: RequestInit): PreparedCodexWsRequest | null {
   if (typeof init.body !== "string") return null;
   try {
-    const parsed: unknown = JSON.parse(init.body);
+    const parsed: unknown = getPreParsedCodexBody(init) ?? JSON.parse(init.body);
     if (!isRecord(parsed)) return null;
-    const body = { ...parsed };
+    const body: Record<string, unknown> = { ...parsed };
     const canonical = url === CODEX_RESPONSES_HTTP_URL;
     const httpHeaders = new Headers(init.headers);
     if (canonical) {
       if (!applyLiteMetadata(body, httpHeaders)) return null;
       applyCodexRoutingHint(httpHeaders, body);
     }
-    const httpInit = { ...init, headers: httpHeaders };
+    const httpInit = withPreParsedCodexBody({ ...init, headers: httpHeaders }, init.body, parsed);
     // WS is implicitly streaming; retain every other caller field except type.
     delete body.stream;
-    const frameText = JSON.stringify({ ...body, type: "response.create" });
+    body.type = "response.create";
+    const frameText = JSON.stringify(body);
+    const frameTextBytes = Buffer.byteLength(frameText, "utf8");
     const headers: Record<string, string> = {};
     httpHeaders.forEach((value, key) => {
       if (key === "content-type" || key === "content-length" || key === "accept" || key === "accept-encoding") return;
@@ -85,7 +125,15 @@ export function prepareCodexWsRequest(url: string, init: RequestInit): PreparedC
         ? headers["openai-beta"]
         : `${headers["openai-beta"]}, ${WS_BETA}`
       : WS_BETA;
-    return { frameText, headers, httpInit, canonical, ...(typeof body.model === "string" ? { model: body.model } : {}) };
+    return {
+      frameText,
+      frameTextBytes,
+      parsedFrame: body,
+      headers,
+      httpInit,
+      canonical,
+      ...(typeof body.model === "string" ? { model: body.model } : {}),
+    };
   } catch {
     return null;
   }
