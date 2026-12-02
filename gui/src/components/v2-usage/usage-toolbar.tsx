@@ -102,6 +102,26 @@ export function UsageAppliedWindow({ window, locale, t }: { window: UsageTimeWin
   );
 }
 
+/** Visible summary of the active client IP filter with a quick clear control. */
+export function UsageAppliedClientIp({
+  clientAddress,
+  onClear,
+  t,
+}: {
+  clientAddress: string;
+  onClear: () => void;
+  t: TFn;
+}) {
+  return (
+    <div className="usage-client-ip-applied flex basis-full flex-wrap items-center gap-2 text-[13px] text-fg-muted">
+      <span>{t("usageV2.clientIpApplied", { ip: clientAddress })}</span>
+      <Button variant="outline" size="sm" onClick={onClear}>
+        {t("usageV2.clearClientIp")}
+      </Button>
+    </div>
+  );
+}
+
 function RangeField({ label, value, invalid, describedBy, onChange }: {
   label: string; value: string; invalid: boolean; describedBy: string; onChange: (value: string) => void;
 }) {

@@ -56,9 +56,13 @@ export function usageCandidateStatements(
     attrClauses.push("a.model = ?");
     attrValues.push(query.model);
   }
-  if (query.apiKeyId !== null) {
+  if (query.apiKeyId !== null && query.apiKeyId !== undefined) {
     rowClauses.push("r.api_key_id = ?");
     rowValues.push(query.apiKeyId);
+  }
+  if (query.clientAddress) {
+    rowClauses.push("r.client_address = ?");
+    rowValues.push(query.clientAddress);
   }
   const device = query.sourceFilter?.device;
   if (device?.kind === "no-key") rowClauses.push("r.api_key_id IS NULL");
@@ -128,7 +132,9 @@ export function usageCandidateStatements(
     const baseIndex = rowAccessIndexWithoutClient(query);
     const cursor = paged ? " AND r.byte_offset > ?" : "";
     const branches = clientAlternatives.map((alternative, ordinal) => {
-      const index = alternative.clauses.length > 0 ? "idx_usage_rows_client" : baseIndex;
+      const index = alternative.clauses.length > 0
+        ? (query.clientAddress ? "idx_usage_rows_client_address" : "idx_usage_rows_client")
+        : baseIndex;
       const clauses = [...rowClauses, ...alternative.clauses];
       return {
         label: `row[${ordinal}]${index ? ` ${index}` : " primary key"}`,
@@ -177,9 +183,10 @@ export function usageCandidateStatements(
 
 /** The index that answers the non-client part of a row-only filter. */
 function rowAccessIndexWithoutClient(query: UsageFilterIndexQuery): string | null {
-  if (query.apiKeyId !== null) return "idx_usage_rows_key";
+  if (query.apiKeyId !== null && query.apiKeyId !== undefined) return "idx_usage_rows_key";
   const device = query.sourceFilter?.device;
   if (device?.kind === "no-key" || device?.kind === "key") return "idx_usage_rows_key";
+  if (query.clientAddress) return "idx_usage_rows_client_address";
   if (device?.kind === "unconfigured") return "idx_usage_rows_admission";
   // The window is a residual predicate over a byte-offset-ordered index rather than a seek into
   // a timestamp-ordered one. A timestamp prefix cannot also deliver ascending `byte_offset`

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { TokenBreakdown } from "../token-breakdown";
+import type { TokenBreakdownSource } from "../../../../src/usage/token-breakdown";
 import type { Locale, TFn } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
 import { formatEstimatedUsdValue as formatUsdEstimate } from "../../intl-formatters";
@@ -8,8 +9,9 @@ import { modelLabel } from "../../model-display";
 import { IconSearch } from "../../icons";
 import { cn } from "@/lib/utils";
 import {
+  CLIENT_ADDRESS_OVERFLOW_KEY,
   cacheHitRateTitle, formatOptionalPct, formatOptionalTokens, formatPct, hasThroughput, throughputTitle,
-  type UsageApp, type UsageModel, type UsageProvider, type UsageSummaryTotals,
+  type UsageApp, type UsageClientAddress, type UsageModel, type UsageProvider, type UsageSummaryTotals,
 } from "./usage-model";
 
 /*
@@ -244,6 +246,149 @@ export function UsageAppsTable({ apps, locale, t }: { apps?: UsageApp[]; locale:
         </div>
         <p id={disclaimerId} className="m-0 text-xs text-fg-subtle">{t("usage.cost.disclaimer")}</p>
       </>}
+    </UsageWorkspaceSection>
+  );
+}
+
+const hasClientIpTokenDetails = (row: UsageClientAddress): row is UsageClientAddress & TokenBreakdownSource =>
+  row.inputTokens !== undefined && row.outputTokens !== undefined
+  && row.cacheReadInputTokens !== undefined && row.cacheCreationInputTokens !== undefined;
+
+export function UsageClientAddressesTable({
+  clientAddresses,
+  unattributedRequests,
+  query,
+  onQuery,
+  selectedIp,
+  onSelectIp,
+  locale,
+  t,
+}: {
+  clientAddresses?: UsageClientAddress[];
+  unattributedRequests?: number;
+  query: string;
+  onQuery: (query: string) => void;
+  selectedIp: string | null;
+  onSelectIp: (ip: string | null) => void;
+  locale: Locale;
+  t: TFn;
+}) {
+  const disclaimerId = "usage-client-ips-list-price-disclaimer";
+  const normalizedQuery = query.trim().toLowerCase();
+  const realRows = (clientAddresses ?? [])
+    .filter(row => row.key !== CLIENT_ADDRESS_OVERFLOW_KEY)
+    .toSorted((a, b) => b.totalTokens - a.totalTokens || b.requests - a.requests || a.key.localeCompare(b.key));
+  const overflowRow = (clientAddresses ?? []).find(row => row.key === CLIENT_ADDRESS_OVERFLOW_KEY);
+  const otherLabel = t("usageV2.otherClientIps");
+  const visibleReal = realRows.filter(row => !normalizedQuery || row.key.toLowerCase().includes(normalizedQuery));
+  const visibleOverflow = overflowRow
+    && (!normalizedQuery || overflowRow.key.toLowerCase().includes(normalizedQuery) || otherLabel.toLowerCase().includes(normalizedQuery))
+    ? overflowRow : undefined;
+  const visibleRows = visibleOverflow ? [...visibleReal, visibleOverflow] : visibleReal;
+  const fallbackDenominator = (clientAddresses ?? []).reduce((sum, row) => sum + row.totalTokens, 0);
+  const unattributedNotice = unattributedRequests !== undefined && unattributedRequests > 0 ? (
+    <p className="m-0 text-xs text-fg-muted">
+      {unattributedRequests === 1
+        ? t("usageV2.clientIpUnrecordedOne")
+        : t("usageV2.clientIpUnrecorded", { count: new Intl.NumberFormat(locale).format(unattributedRequests) })}
+    </p>
+  ) : null;
+
+  const searchLabel = t("usageV2.searchClientIps");
+  return (
+    <UsageWorkspaceSection
+      title={t("usageV2.clientIps")}
+      titleId="usage-client-ips-title"
+      meta={clientAddresses ? String(clientAddresses.length) : undefined}
+      actions={clientAddresses && clientAddresses.length > 0 ? (
+        <label className="usw-section-toolbar relative m-0 flex w-full max-w-60 items-center">
+          <span className="pointer-events-none absolute left-2.5 text-fg-subtle [&_svg]:size-3.5" aria-hidden="true"><IconSearch /></span>
+          <input
+            type="search"
+            className="input h-[var(--ocx-control-h)] w-full rounded-control pl-8 text-[13px]"
+            aria-label={searchLabel}
+            placeholder={searchLabel}
+            value={query}
+            onChange={event => onQuery(event.target.value)}
+          />
+        </label>
+      ) : undefined}
+    >
+      {!clientAddresses || clientAddresses.length === 0 ? (
+        <>
+          <p className="m-0 text-[13px] text-fg-muted" role="status">
+            {t(clientAddresses ? "usageV2.clientIpsEmpty" : "usageV2.clientIpsUnavailable")}
+          </p>
+          {unattributedNotice}
+        </>
+      ) : (
+        <>
+          {visibleRows.length === 0 ? (
+            <p className="m-0 text-[13px] text-fg-muted" role="status">{t("usageV2.clientIpsNoMatch")}</p>
+          ) : (
+            <>
+              <div className="tbl-wrap usage-v2-tbl">
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th>{t("usageV2.clientIp")}</th>
+                      <th>{t("usage.col.share")}</th>
+                      <th className="num">{t("usage.col.tokens")}</th>
+                      <th className="num" aria-describedby={disclaimerId}>{t("usage.col.apiListPrice")}</th>
+                      <th className="num">{t("usage.col.requests")}</th>
+                      <th className="num">{t("usage.col.measured")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleRows.map(row => {
+                      const isOverflow = row.key === CLIENT_ADDRESS_OVERFLOW_KEY;
+                      const selected = !isOverflow && selectedIp === row.key;
+                      const ratio = row.shareRatio ?? (fallbackDenominator > 0 ? row.totalTokens / fallbackDenominator : 0);
+                      return (
+                        <tr key={row.key}>
+                          <td className="font-medium">
+                            {isOverflow ? (
+                              <span className="text-fg-muted">{otherLabel}</span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => onSelectIp(selected ? null : row.key)}
+                                aria-pressed={selected}
+                                aria-label={selected ? t("usageV2.clearClientIp") : t("usageV2.filterByClientIp", { ip: row.key })}
+                                className={cn(
+                                  "mono cursor-pointer rounded-control px-1.5 py-0.5 text-left font-medium transition-colors",
+                                  "hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-highlight",
+                                  selected ? "bg-surface text-accent ring-1 ring-inset ring-line-strong" : "text-fg",
+                                )}
+                              >
+                                {row.key}
+                              </button>
+                            )}
+                          </td>
+                          <td><ShareBar ratio={ratio} /></td>
+                          <td className="num mono">
+                            {formatTokens(row.totalTokens, locale)}
+                            {hasClientIpTokenDetails(row) && <TokenBreakdown source={row} locale={locale} variant="stack" />}
+                          </td>
+                          <td className="num">
+                            {row.pricedRequests !== undefined && row.unpricedRequests !== undefined
+                              ? <UsageListPrice row={{ estimatedCostUsd: row.estimatedCostUsd, pricedRequests: row.pricedRequests, unpricedRequests: row.unpricedRequests }} locale={locale} t={t} />
+                              : "—"}
+                          </td>
+                          <td className="num">{row.requests}</td>
+                          <td className="num">{row.measuredRequests ?? "—"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <p id={disclaimerId} className="m-0 text-xs text-fg-subtle">{t("usage.cost.disclaimer")}</p>
+            </>
+          )}
+          {unattributedNotice}
+        </>
+      )}
     </UsageWorkspaceSection>
   );
 }

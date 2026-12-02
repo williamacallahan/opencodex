@@ -139,6 +139,37 @@ describe("client link HTTP relay", () => {
     expect((await call(own)).status).toBe(200);
   });
 
+  test("clientAddress-filtered usage reads fail closed on HEAD, bad queries, and unconfirmed Home echoes", async () => {
+    let calls = 0;
+    let payload: unknown = {};
+    const ingress: LinkIngress = { tunnelPort: 12000, apiKeyId: "Key-A", linkId: "lnk_aaaaaaaaaaaaaaaa",
+      policy: {}, linkKey: () => LINK_KEY, relay: { tunnel: connectedTunnel,
+        fetchImpl: (async () => { calls++; return Response.json(payload); }) as typeof fetch } };
+    const call = (query: string, method = "GET") => relayLinkManagementRead(
+      new Request("http://127.0.0.1/api/machine/hub-relay/api/usage", { method }), `/api/usage?${query}`, ingress, "Home");
+    const own = "client=codex&device=key&apiKeyId=Key-A&clientAddress=192.0.2.10";
+    expect((await call(own, "HEAD")).status).toBe(405);
+    expect((await call("clientAddress=192.0.2.10", "HEAD")).status).toBe(405);
+    for (const invalidQuery of [
+      "client=codex&device=key&apiKeyId=Key-A&clientAddress=192.0.2.10&clientAddress=192.0.2.11",
+      "clientAddress=",
+      "clientAddress=%20%20",
+      "clientAddress=%20192.0.2.10",
+      "clientAddress=not-an-ip",
+      "clientAddress=(other)",
+    ]) {
+      expect((await call(invalidQuery, "GET")).status).toBe(400);
+      expect((await call(invalidQuery, "HEAD")).status).toBe(400);
+    }
+    expect(calls).toBe(0);
+    payload = { sourceFilter: { client: "codex", device: { kind: "key", id: "Key-A" } } };
+    expect((await call(own)).status).toBe(502);
+    payload = { sourceFilter: { client: "codex", device: { kind: "key", id: "Key-A" } }, filter: { clientAddress: "192.0.2.99" } };
+    expect((await call(own)).status).toBe(502);
+    payload = { sourceFilter: { client: "codex", device: { kind: "key", id: "Key-A" } }, filter: { clientAddress: "192.0.2.10" } };
+    expect((await call(own)).status).toBe(200);
+  });
+
   test("source-filtered reads reject SSE and time out a stalled JSON body", async () => {
     let stalledCancelled = false;
     let release!: () => void;

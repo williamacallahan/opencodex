@@ -627,7 +627,7 @@ describe("filtered usage index crash and multi-writer safety", () => {
           const otherId = registerGeneration(other, "other-writer");
           const stagedId = "(SELECT generation_id FROM usage_filter_index_generations WHERE generation = ?)";
           other.query(
-            `INSERT OR REPLACE INTO usage_rows SELECT ?, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable FROM usage_rows WHERE generation_id = ${stagedId}`,
+            `INSERT OR REPLACE INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, client_address, unattributable) SELECT ?, byte_offset, timestamp, api_key_id, client, surface, admission_kind, client_address, unattributable FROM usage_rows WHERE generation_id = ${stagedId}`,
           ).run(otherId, stagedGeneration);
           other.query(
             `INSERT OR REPLACE INTO usage_attributions SELECT ?, byte_offset, provider, model FROM usage_attributions WHERE generation_id = ${stagedId}`,
@@ -1821,6 +1821,8 @@ describe("filtered usage index selection evidence", () => {
     // index cannot also return ascending offsets, so it would sort the whole match set per page.
     expect(plan({ provider: null, model: null, apiKeyId: null, window: { since: NOW - 60_000, until: NOW } }))
       .toContain("idx_usage_rows_window");
+    expect(plan({ provider: null, model: null, apiKeyId: null, clientAddress: "192.0.2.10" }))
+      .toContain("idx_usage_rows_client_address");
   });
 
   test("the paged candidate select seeks each branch from the page cursor", async () => {
@@ -1845,6 +1847,8 @@ describe("filtered usage index selection evidence", () => {
       .toContain("idx_usage_attr_provider (generation_id=? AND provider=? AND model=? AND byte_offset>");
     expect(paged({ provider: null, model: null, apiKeyId: null }))
       .toContain("idx_usage_rows_window (generation_id=? AND byte_offset>");
+    expect(paged({ provider: null, model: null, apiKeyId: null, clientAddress: "192.0.2.10" }))
+      .toContain("idx_usage_rows_client_address (generation_id=? AND client_address=? AND byte_offset>");
   });
 
   test("every source filter selects exactly the rows matchesUsageSource keeps", async () => {

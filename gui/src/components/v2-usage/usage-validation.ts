@@ -1,4 +1,4 @@
-import type { UsageResponse } from "./usage-model";
+import { CLIENT_ADDRESS_OVERFLOW_KEY, type UsageResponse } from "./usage-model";
 import { USAGE_APPS } from "../../../../src/usage/app-breakdown";
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -8,6 +8,84 @@ const optional = (row: Record<string, unknown>, names: string[], check: (value: 
 const flag = (value: unknown) => typeof value === "boolean";
 const numeric = (row: Record<string, unknown>, names: string[]) => names.every(name => integer(row[name]));
 const appClients = new Set<string>(USAGE_APPS);
+
+const isIpv4Literal = (value: string) => {
+  const parts = value.split(".");
+  return parts.length === 4 && parts.every(part => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+};
+
+export function canonicalizeClientIp(value: string): string | null {
+  if (!value || value !== value.trim()) return null;
+  if (isIpv4Literal(value)) return value;
+  if (!/^[0-9a-fA-F:.]+$/.test(value) || !value.includes(":")) return null;
+  const lastColon = value.lastIndexOf(":");
+  const tail = value.slice(lastColon + 1);
+  if (tail.includes(".") && !isIpv4Literal(tail)) return null;
+  let host: string;
+  try {
+    const hostname = new URL(`http://[${value}]/`).hostname;
+    if (!hostname.startsWith("[") || !hostname.endsWith("]")) return null;
+    host = hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mapped) {
+    const high = Number.parseInt(mapped[1]!, 16);
+    const low = Number.parseInt(mapped[2]!, 16);
+    return [high >> 8, high & 255, low >> 8, low & 255].join(".");
+  }
+  return host;
+}
+
+export const isClientIpLiteral = (value: string) => canonicalizeClientIp(value) !== null;
+
+const validBucketList = (value: unknown) =>
+  value === undefined || (Array.isArray(value) && value.every(row =>
+    record(row) && typeof row.key === "string" && row.key.length > 0 && integer(row.requests) && finite(row.totalTokens)));
+
+const validClientAddressRow = (value: unknown): value is Record<string, unknown> =>
+  record(value)
+  && typeof value.key === "string"
+  && (value.key === CLIENT_ADDRESS_OVERFLOW_KEY || isClientIpLiteral(value.key))
+  && integer(value.requests)
+  && finite(value.totalTokens)
+  && optional(value, ["measuredRequests", "pricedRequests", "unpricedRequests"], integer)
+  && optional(value, ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"], finite)
+  && ((value.estimatedCostUsd === undefined && (value.pricedRequests === undefined || value.pricedRequests === 0)) || finite(value.estimatedCostUsd))
+  && optional(value, ["shareRatio"], ratio => finite(ratio) && (ratio as number) <= 1)
+  && optional(value, ["cacheCreationReported"], flag);
+
+const validClientAddresses = (value: unknown) => {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || value.length > 50) return false;
+  const seen = new Set<string>();
+  return value.every(row => {
+    if (!validClientAddressRow(row)) return false;
+    const rawKey = row.key as string;
+    const canonical = rawKey === CLIENT_ADDRESS_OVERFLOW_KEY ? CLIENT_ADDRESS_OVERFLOW_KEY : canonicalizeClientIp(rawKey);
+    if (!canonical || seen.has(canonical)) return false;
+    seen.add(canonical);
+    return true;
+  });
+};
+
+const validAttribution = (value: unknown) => {
+  if (value === undefined) return true;
+  if (!record(value)) return false;
+  return validBucketList(value.byHarness)
+    && validBucketList(value.byWorkloadSource)
+    && validBucketList(value.byWorkload)
+    && validBucketList(value.byClientHost)
+    && validClientAddresses(value.byClientAddress)
+    && (value.unattributedClientAddressRequests === undefined || integer(value.unattributedClientAddressRequests));
+};
+
+const validFilter = (value: unknown) => {
+  if (value === undefined) return true;
+  if (!record(value)) return false;
+  return value.clientAddress === undefined || (typeof value.clientAddress === "string" && isClientIpLiteral(value.clientAddress));
+};
 
 function validApps(value: unknown): boolean {
   if (value === undefined) return true;
@@ -34,7 +112,8 @@ function safeNumbers(value: unknown, depth = 0): boolean {
 
 /** Validate every field consumed by the Usage report before publishing a shared resource. */
 export function isUsageReport(value: unknown): value is UsageResponse {
-  if (!record(value) || !validApps(value.apps) || !safeNumbers(value) || !record(value.summary) || !Array.isArray(value.days) || !Array.isArray(value.models) || !Array.isArray(value.providers)
+  if (!record(value) || !validApps(value.apps) || !validAttribution(value.attribution) || !validFilter(value.filter)
+    || !safeNumbers(value) || !record(value.summary) || !Array.isArray(value.days) || !Array.isArray(value.models) || !Array.isArray(value.providers)
     || !integer(value.generatedAt) || (value.since !== null && !integer(value.since))
     || typeof value.historyTruncated !== "boolean" || typeof value.entriesTruncated !== "boolean"
     || !integer(value.truncatedPrefixBytes) || !integer(value.entriesDropped) || !integer(value.legacyUnclassifiedRequests)

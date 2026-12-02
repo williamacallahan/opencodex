@@ -22,9 +22,10 @@ import type { UsageLogRevision } from "./log";
  * version is a new file, built by the ordinary fresh-create path. This build never opens, reads or
  * deletes the file a previous version used; leaving it is the operator's to clean up.
  * Version 8 builds the timestamp index during ordinary ingest rather than blocking on a populated v7 file.
+ * Version 9 adds `client_address` and `idx_usage_rows_client_address` for indexed client-IP filtering.
  */
-export const USAGE_FILTER_INDEX_SCHEMA_VERSION = 8;
-/** The stamp is compared as the exact string: "08" or "8.0" is not the current stamp. */
+export const USAGE_FILTER_INDEX_SCHEMA_VERSION = 9;
+/** The stamp is compared as the exact string: "09" or "9.0" is not the current stamp. */
 export const USAGE_FILTER_INDEX_SCHEMA_STAMP = String(USAGE_FILTER_INDEX_SCHEMA_VERSION);
 export const META_TABLE = "usage_filter_index_meta";
 
@@ -69,6 +70,7 @@ CREATE TABLE IF NOT EXISTS usage_rows (
   client         TEXT,
   surface        TEXT,
   admission_kind TEXT,
+  client_address TEXT,
   unattributable INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (generation_id, byte_offset)
 ) WITHOUT ROWID;
@@ -78,6 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_rows_timestamp ON usage_rows(generation_id,
 CREATE INDEX IF NOT EXISTS idx_usage_rows_key ON usage_rows(generation_id, api_key_id, byte_offset);
 CREATE INDEX IF NOT EXISTS idx_usage_rows_client ON usage_rows(generation_id, client, byte_offset, surface);
 CREATE INDEX IF NOT EXISTS idx_usage_rows_admission ON usage_rows(generation_id, admission_kind, byte_offset, api_key_id);
+CREATE INDEX IF NOT EXISTS idx_usage_rows_client_address ON usage_rows(generation_id, client_address, byte_offset);
 CREATE INDEX IF NOT EXISTS idx_usage_rows_unattributable ON usage_rows(generation_id, unattributable, byte_offset);
 
 CREATE TABLE IF NOT EXISTS usage_attributions (
@@ -299,8 +302,8 @@ export function copySurvivingRowsBatch(
   const last = bounds.length > 0 ? Math.min(...bounds) : below - 1;
   if (last <= after) return { rows: 0, last: null };
   const rows = db.query(
-    "INSERT INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable)"
-    + " SELECT ?, byte_offset - ?, timestamp, api_key_id, client, surface, admission_kind, unattributable"
+    "INSERT INTO usage_rows (generation_id, byte_offset, timestamp, api_key_id, client, surface, admission_kind, client_address, unattributable)"
+    + " SELECT ?, byte_offset - ?, timestamp, api_key_id, client, surface, admission_kind, client_address, unattributable"
     + " FROM usage_rows WHERE generation_id = ? AND byte_offset > ? AND byte_offset <= ?",
   ).run(target, archivedBytes, source, after, last).changes;
   db.query(

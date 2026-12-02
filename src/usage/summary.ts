@@ -2,7 +2,7 @@ import { baseProviderLabel } from "../providers/label";
 import { canonicalAntigravityUsageModel } from "../providers/antigravity-models";
 import { usageDisplayTotalTokens } from "./totals";
 import { usageApp, type UsageApp, type UsageAppSummary } from "./app-breakdown";
-import { addAttributionCounts, blankAttributionCounts, cloneAttributionCounts, mergeAttributionCounts, summarizeAttribution, type UsageAttributionBreakdown, type UsageAttributionCounts } from "./attribution-breakdown";
+import { addAttributionCounts, blankAttributionCounts, cloneAttributionCounts, mergeAttributionCounts, summarizeAttribution, type UsageAttributionBreakdown, type UsageAttributionCounts, type UsageClientAddressMetrics } from "./attribution-breakdown";
 import { matchesAttributionFilter, type RequestAttributionFilter } from "../server/request-attribution";
 import { isLegacyCodexUsage, matchesUsageSource, snapshotConfiguredKeyIds, type UsageSourceFilter } from "./source-filter";
 import type { UsageTimeWindow } from "./time-range";
@@ -252,6 +252,7 @@ export interface UsageFilterEcho {
   provider: string | null;
   model: string | null;
   apiKeyId: string | null;
+  clientAddress?: string;
   matched: boolean;
   /**
    * True when a retained row came from a combo attribution. Cost partitions
@@ -638,7 +639,10 @@ function addTokens(
   totals: UsageSummaryTotals,
   entry: Pick<PersistedUsageEntry, "usage" | "totalTokens">,
 ): void {
-  if (!entry.usage) return;
+  if (!entry.usage) {
+    totals.totalTokens += usageDisplayTotalTokens(undefined, entry.totalTokens) ?? 0;
+    return;
+  }
   totals.inputTokens += entry.usage.inputTokens;
   totals.outputTokens += entry.usage.outputTokens;
   const { read, creation } = cacheTokensFromUsage(entry.usage);
@@ -719,21 +723,32 @@ function finalizeThroughput(totals: UsageSummaryTotals): void {
   totals.throughputTokensPerSec = tokensPerSecond(totals.throughputOutputTokens ?? 0, totals.throughputDurationMs!) ?? undefined;
 }
 
-export function addEstimatedCost(
-  totals: Pick<UsageSummaryTotals, "estimatedCostUsd" | "pricedRequests" | "unpricedRequests" | "unmeteredRequests">,
+function entryPricingOutcome(
   entry: Pick<PersistedUsageEntry, "usageStatus" | "usage" | "attempts">,
   costInfo: EntryCostInfo,
-): void {
+): "unmetered" | "unpriced" | "priced" {
   // A row of attempts reads `unreported` when any leg lacks usage. Once one leg is measured the row
   // is metered and the attempt-level pricing decides, matching the model and provider breakdowns.
   const measuredAttempt = entry.attempts?.some(attempt => attempt.usage && isMeasuredStatus(attempt.usageStatus));
   if (!measuredAttempt
     && (entry.usageStatus === "unreported" || entry.usageStatus === "unsupported"
       || (!entry.usage && !entry.attempts?.length))) {
+    return "unmetered";
+  }
+  return costInfo.isPriced ? "priced" : "unpriced";
+}
+
+export function addEstimatedCost(
+  totals: Pick<UsageSummaryTotals, "estimatedCostUsd" | "pricedRequests" | "unpricedRequests" | "unmeteredRequests">,
+  entry: Pick<PersistedUsageEntry, "usageStatus" | "usage" | "attempts">,
+  costInfo: EntryCostInfo,
+): void {
+  const outcome = entryPricingOutcome(entry, costInfo);
+  if (outcome === "unmetered") {
     totals.unmeteredRequests += 1;
     return;
   }
-  if (!costInfo.isPriced) {
+  if (outcome === "unpriced") {
     totals.unpricedRequests += 1;
     return;
   }
@@ -1696,7 +1711,22 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
     bumpStatus(app, entry.usageStatus);
     addTokens(app, entry);
     addEstimatedCost(app, entry, costInfo);
-    this.estimatedRetainedBytes += ESTIMATED_BREAKDOWN_BYTES * addAttributionCounts(partition.attribution, entry, entry.totalTokens ?? 0);
+    const displayTotalTokens = usageDisplayTotalTokens(entry.usage, entry.totalTokens) ?? 0;
+    const cache = cacheTokensFromUsage(entry.usage);
+    const pricing = entryPricingOutcome(entry, costInfo);
+    const clientAddressMetrics: UsageClientAddressMetrics = {
+      measuredRequests: isMeasuredStatus(entry.usageStatus) ? 1 : 0,
+      inputTokens: entry.usage?.inputTokens ?? 0,
+      outputTokens: entry.usage?.outputTokens ?? 0,
+      cacheReadInputTokens: typeof cache.read === "number" ? cache.read : 0,
+      cacheCreationInputTokens: typeof cache.creation === "number" ? cache.creation : 0,
+      cacheCreationReported: typeof cache.creation === "number",
+      totalTokens: displayTotalTokens,
+      pricedRequests: pricing === "priced" ? 1 : 0,
+      unpricedRequests: pricing === "priced" ? 0 : 1,
+      ...(pricing === "priced" ? { estimatedCostUsd: costInfo.costTotal } : {}),
+    };
+    this.estimatedRetainedBytes += ESTIMATED_BREAKDOWN_BYTES * addAttributionCounts(partition.attribution, entry, displayTotalTokens, clientAddressMetrics);
 
     const requestKey = this.mode === "exact" ? this.requestKey(entry.requestId) : null;
     const attributions = attributionsWithEstimates(entry, costInfo);
@@ -1855,7 +1885,7 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
         inputTokens: app.inputTokens, outputTokens: app.outputTokens, cacheReadInputTokens: app.cacheReadInputTokens,
         cacheCreationInputTokens: app.cacheCreationInputTokens, cacheCreationReported: app.cacheCreationReported, totalTokens: app.totalTokens, ...(app.pricedRequests ? { estimatedCostUsd: app.estimatedCostUsd } : {}), pricedRequests: app.pricedRequests,
         unpricedRequests: app.unpricedRequests + app.unmeteredRequests, shareRatio: totals.totalTokens === 0 ? 0 : Math.min(1, app.totalTokens / totals.totalTokens) })),
-      attribution: summarizeAttribution(attribution),
+      attribution: summarizeAttribution(attribution, totals.totalTokens),
       accounts: buildUsageAccounts(accounts),
       ...(this.filter?.sourceFilter ? { sourceFilter: { client: this.filter.sourceFilter.client,
         device: { ...this.filter.sourceFilter.device } }, legacyUnclassifiedRequests } : {}),
@@ -1880,6 +1910,7 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
         provider: this.filter.provider,
         model: this.filter.model,
         apiKeyId: this.filter.apiKeyId,
+        ...(this.filter.attribution?.clientAddress ? { clientAddress: this.filter.attribution.clientAddress } : {}),
         matched: summary.summary.requests > 0,
         comboOverlap: this.comboOverlap,
       },

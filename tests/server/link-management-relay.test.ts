@@ -289,6 +289,35 @@ describe("Remote Link management relay on the Home", () => {
     expect((await handleLinkManagementRequest(new Request(url), url, config(), {}, undefined, undefined)).status).toBe(403);
   });
 
+  test("relayed /api/usage filters by clientAddress inside the admitted link key, echoes filter.clientAddress, and rejects repeated params", async () => {
+    const base = await linkBase();
+    const now = Date.now();
+    const usage = (requestId: string, apiKeyId: string, clientAddress: string) => ({
+      requestId, apiKeyId, clientAddress, timestamp: now,
+      provider: "mock", model: "test-model", status: 200, durationMs: 1, usageStatus: "unreported", client: "codex_cli",
+    });
+    writeFileSync(join(testHome, "usage.jsonl"), [
+      usage("own-a", LINKED_ID, "198.51.100.4"),
+      usage("own-b", LINKED_ID, "203.0.113.9"),
+      usage("other-a", "other-key", "198.51.100.4"),
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    const filtered = await settledUsageResponse(() => get(
+      base,
+      "/v1/link-management/api/usage?client=codex&device=key&apiKeyId=linked-key&clientAddress=198.51.100.4",
+      LINKED_KEY,
+    ));
+    expect(filtered.status).toBe(200);
+    const body = await filtered.json() as { summary: { requests: number }; filter?: { clientAddress?: string } };
+    expect(body.summary.requests).toBe(1);
+    expect(body.filter?.clientAddress).toBe("198.51.100.4");
+    const repeated = await get(
+      base,
+      "/v1/link-management/api/usage?client=codex&device=key&apiKeyId=linked-key&clientAddress=198.51.100.4&clientAddress=203.0.113.9",
+      LINKED_KEY,
+    );
+    expect(repeated.status).toBe(400);
+  });
+
   test("a pending usage read keeps its Retry-After through the relay", async () => {
     const base = await linkBase();
     writeFileSync(join(testHome, "usage.jsonl"), `${JSON.stringify({

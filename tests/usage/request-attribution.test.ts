@@ -246,6 +246,129 @@ describe("attribution in the usage summary", () => {
     expect((await summary("&clientAddress=203.0.113.9")).summary.requests).toBe(1);
     expect((await summary("&workload=claude-oc%3Asession-1")).attribution.byWorkload).toEqual([{ key: "claude-oc:session-1", requests: 2, totalTokens: 20 }]);
   });
+
+  test("byClientAddress carries enriched usage metrics, overflows past 49 IPs into (other), tracks unrecorded IPs, and echoes canonical clientAddress filters", async () => {
+    const now = Date.now();
+    // Priced model + explicit cache tokens on IPv4, unpriced + missing stored totalTokens on IPv6, plus unattributed row.
+    appendUsageEntry({
+      ...log({
+        requestId: "priced-ip",
+        timestamp: now,
+        provider: "anthropic",
+        model: "claude-3-haiku-20240307",
+        usageStatus: "reported",
+        usage: { inputTokens: 100, outputTokens: 50, cacheReadInputTokens: 20, cacheCreationInputTokens: 10 },
+      }),
+      clientAddress: "198.51.100.4",
+    });
+    appendUsageEntry({
+      ...log({
+        requestId: "unpriced-ipv6",
+        timestamp: now,
+        provider: "mock",
+        model: "unpriced-model",
+        usageStatus: "estimated",
+        usage: { inputTokens: 30, outputTokens: 20 },
+      }),
+      clientAddress: "2001:db8::1",
+    });
+    appendUsageEntry({ ...log({ requestId: "no-ip", timestamp: now, usageStatus: "unreported", totalTokens: 5 }) });
+
+    const allResp = await managementGet("/api/usage?range=1d");
+    expect(allResp.status).toBe(200);
+    const all = await allResp.json() as {
+      summary: { totalTokens: number; estimatedCostUsd: number };
+      attribution: UsageAttributionBreakdown;
+      filter?: { clientAddress?: string };
+    };
+    expect(all.filter?.clientAddress).toBeUndefined();
+    expect(all.attribution.unattributedClientAddressRequests).toBe(1);
+    const ipv4Row = all.attribution.byClientAddress.find(row => row.key === "198.51.100.4");
+    expect(ipv4Row).toMatchObject({
+      key: "198.51.100.4",
+      requests: 1,
+      measuredRequests: 1,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadInputTokens: 20,
+      cacheCreationInputTokens: 10,
+      cacheCreationReported: true,
+      totalTokens: 150,
+      pricedRequests: 1,
+      unpricedRequests: 0,
+    });
+    expect(ipv4Row!.estimatedCostUsd).toBeGreaterThan(0);
+    expect(ipv4Row!.shareRatio).toBeCloseTo(150 / all.summary.totalTokens, 10);
+
+    const ipv6Row = all.attribution.byClientAddress.find(row => row.key === "2001:db8::1");
+    expect(ipv6Row).toMatchObject({
+      key: "2001:db8::1",
+      requests: 1,
+      measuredRequests: 1,
+      inputTokens: 30,
+      outputTokens: 20,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      cacheCreationReported: false,
+      totalTokens: 50,
+      pricedRequests: 0,
+      unpricedRequests: 1,
+    });
+    expect(ipv6Row).not.toHaveProperty("estimatedCostUsd");
+
+    // Mapped IPv6 query canonicalizes to IPv4, sets filter.clientAddress, and omits unattributedClientAddressRequests.
+    const filteredResp = await managementGet("/api/usage?range=1d&clientAddress=::ffff:198.51.100.4");
+    expect(filteredResp.status).toBe(200);
+    const filtered = await filteredResp.json() as typeof all;
+    expect(filtered.filter?.clientAddress).toBe("198.51.100.4");
+    expect(filtered.summary.totalTokens).toBe(150);
+    expect(filtered.attribution.unattributedClientAddressRequests).toBeUndefined();
+    expect(filtered.attribution.byClientAddress.map(row => row.key)).toEqual(["198.51.100.4"]);
+
+    const repeated = await managementGet("/api/usage?range=1d&clientAddress=198.51.100.4&clientAddress=2001:db8::1");
+    expect(repeated.status).toBe(400);
+    for (const bad of [
+      "/api/usage?range=1d&clientAddress=",
+      "/api/usage?range=1d&clientAddress=%20%20",
+      "/api/usage?range=1d&clientAddress=%20198.51.100.4",
+      "/api/usage?range=1d&clientAddress=not-an-ip",
+      "/api/usage?range=1d&clientAddress=(other)",
+      "/api/usage?jev=1&clientAddress=198.51.100.4",
+      "/api/usage?failures=1&clientAddress=198.51.100.4",
+    ]) {
+      expect((await managementGet(bad)).status).toBe(400);
+    }
+  });
+
+  test("byClientAddress folds rows past the top 49 into (other) while summing tokens, cost, and counts", async () => {
+    const now = Date.now();
+    for (let i = 1; i <= 52; i += 1) {
+      appendUsageEntry({
+        ...log({
+          requestId: `ip-${i}`,
+          timestamp: now,
+          provider: "mock",
+          model: "unpriced-model",
+          usageStatus: i <= 50 ? "reported" : "unreported",
+          totalTokens: i <= 49 ? 100 : 10,
+        }),
+        clientAddress: `192.0.2.${i}`,
+      });
+    }
+    const resp = await managementGet("/api/usage?range=1d");
+    expect(resp.status).toBe(200);
+    const body = await resp.json() as { attribution: UsageAttributionBreakdown };
+    expect(body.attribution.byClientAddress).toHaveLength(50);
+    const overflow = body.attribution.byClientAddress.find(row => row.key === "(other)");
+    expect(overflow).toMatchObject({
+      key: "(other)",
+      requests: 3,
+      measuredRequests: 1,
+      totalTokens: 30,
+      pricedRequests: 0,
+      unpricedRequests: 3,
+    });
+  });
 });
 
 describe("Reserve in the usage summary", () => {
