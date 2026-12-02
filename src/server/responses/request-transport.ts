@@ -295,7 +295,8 @@ export async function prepareResponsesTransport(
       requireAnthropicAdmission();
       if (candidate.provider !== route.providerName) return null;
       if (anthropicInstance) anthropicRouteDecision = currentAnthropicRouteDecision();
-      if (anthropicRouteDecision && !anthropicRouting!.isAnthropicAccountAdmitted(candidate.accountId, { model: route.modelId, decision: anthropicRouteDecision })) return null;
+      if (anthropicInstance && (anthropicRouteDecision || proactiveEnabled || callerIntent === "serve")
+        && !anthropicRouting!.isAnthropicAccountAdmitted(candidate.accountId, { model: route.modelId, decision: anthropicRouteDecision })) return null;
       // #7500: no admission, initial or a recovery/failover rebind, may land on an Antigravity
       // account whose own roster omits the model. Callers abandon the send on null.
       if (antigravityModelRefusal(config, route.providerName, candidate.accountId, route.modelId)) return null;
@@ -647,7 +648,7 @@ export async function prepareResponsesTransport(
     if (binding.snapshot.provider !== route.providerName) return false;
     if (anthropicInstance) {
       anthropicRouteDecision = currentAnthropicRouteDecision();
-      if (anthropicRouteDecision && !anthropicRouting!.isAnthropicAccountAdmitted(binding.snapshot.accountId, { model: route.modelId, decision: anthropicRouteDecision })) return false;
+      if (!anthropicRouting!.isAnthropicAccountAdmitted(binding.snapshot.accountId, { model: route.modelId, decision: anthropicRouteDecision })) return false;
       // A send on a bound account that is not the active one is authorized only by that binding,
       // so a reset or a move of the session since admission withdraws it.
       if (binding.selection.accountId !== binding.snapshot.accountId) {
@@ -660,7 +661,6 @@ export async function prepareResponsesTransport(
     const row = getAccountCredentialWithStatus(route.providerName, binding.snapshot.accountId);
     return selected?.accountId === binding.selection.accountId && selected?.revision === binding.selection.revision
       && !!row && !row.paused && !row.needsReauth && row.credential.expires > Date.now()
-      && (anthropicInstance === undefined || anthropicRouting!.anthropicAdmissionFor(binding.snapshot.accountId, Date.now(), route.modelId).kind !== "held")
       && (!genericAffinityMode
         || genericSessionAccountEligible(config, route.providerName, binding.snapshot.accountId, route.modelId, Date.now(), true))
       && credentialGeneration(row.credential) === binding.snapshot.generation;

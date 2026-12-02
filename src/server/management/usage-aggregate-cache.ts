@@ -28,7 +28,7 @@ import {
 import { carriedAcrossAdjacentCut, revisionBirthNs } from "../../usage/adjacent-cut-read";
 import { isPassiveRead } from "../../lib/passive-read";
 import { getConfigDir } from "../../config/paths";
-import { currentLedgerPublication, type LedgerPublication } from "../../usage/ledger-publication";
+import { currentLedgerPublication, ledgerCutoverInFlight, type LedgerPublication } from "../../usage/ledger-publication";
 import {
   createUsageSummaryAccumulator,
   type UsageSummaryAccumulator,
@@ -530,7 +530,8 @@ function startFilteredBuild(key: string, build: () => Promise<unknown>): "starte
     if (reservation === "created") deliverySlots.delete(key);
     throw error;
   }
-  if (state === "busy" && reservation === "created") deliverySlots.delete(key);
+  if (state === "started") deliverySlots.set(key, null);
+  else if (state === "busy" && reservation === "created") deliverySlots.delete(key);
   return state;
 }
 
@@ -870,6 +871,7 @@ function backgroundFilteredAnswer(
       startFilteredBuildCarryingIndex(key, filter, window, onBuilt);
       return { ...resultFrom(state, "dated"), snapshotAt: state.retainedAt };
     }
+    if (ledgerCutoverInFlight(getConfigDir)) throw new UsageColdReadPendingError("running");
     retainedFilteredAggregates.delete(key);
     releaseDeliverySlot(key);
     return admitFilteredBuild(key, filter, window, onBuilt);

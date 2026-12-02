@@ -248,7 +248,6 @@ export function nativeOAuthBindingIsCurrent(binding: NativeOAuthBinding): boolea
     || (!binding.requiresAffinity && selected?.accountId === binding.selection.accountId && selected?.revision === binding.selection.revision);
   return selectionCurrent
     && !!row && !row.paused && !row.needsReauth && row.credential.expires > Date.now()
-    && !routing.getAnthropicAccountHealthSnapshot(binding.snapshot.accountId)
     && routing.isAnthropicAccountAdmitted(binding.snapshot.accountId, { model: binding.model, decision: binding.routeDecision })
     && row.credential.access === binding.snapshot.accessToken
     && credentialGeneration(row.credential) === binding.snapshot.generation

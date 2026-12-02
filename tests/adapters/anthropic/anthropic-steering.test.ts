@@ -3,7 +3,7 @@
  * sessions already bound to it keep being served by it, and only a stated delay excludes it for everyone.
  * Each case reads the account (the Bearer) that serves the NEXT request through handleResponses.
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -164,12 +164,23 @@ test("a repeat's resend goes to the sibling, not back to the account, even after
 test("a pending manual pick is not spent on a steered account and is honored once the steer ends", async () => {
   const [a, b] = await seed(2);
   const config = poolConfig();
-  resetAnthropicRoutingForManualSelection(a!);
-  await repeat(config, a!);
-  expect(resolveAnthropicAccountForSession("new-session", config)).toMatchObject({ accountId: b! });
-  expect(resolveAnthropicAccountForSession("new-session", config).reason).not.toBe("manual");
-  // Two minutes is past the longest steer step.
-  expect(resolveAnthropicAccountForSession("new-session", config, Date.now() + 130_000)).toMatchObject({ accountId: a!, reason: "manual" });
+  let currentNow = Date.now();
+  const nowSpy = spyOn(Date, "now").mockImplementation(() => currentNow);
+  try {
+    resetAnthropicRoutingForManualSelection(a!);
+    await repeat(config, a!);
+    expect(resolveAnthropicAccountForSession("new-session", config, currentNow)).toMatchObject({ accountId: b! });
+    expect(resolveAnthropicAccountForSession("new-session", config, currentNow).reason).not.toBe("manual");
+    expect((await post(config, "new-session")).status).toBe(200);
+    expect(sent).toEqual([1]);
+    // Two minutes is past the longest steer step; real dispatch honors the preserved manual pick.
+    currentNow += 130_000;
+    expect(resolveAnthropicAccountForSession("after-steer", config, currentNow)).toMatchObject({ accountId: a!, reason: "manual" });
+    expect((await post(config, "after-steer")).status).toBe(200);
+    expect(sent).toEqual([1, 0]);
+  } finally {
+    nowSpy.mockRestore();
+  }
 });
 
 test("a fallback route widens past a steered declared account", async () => {

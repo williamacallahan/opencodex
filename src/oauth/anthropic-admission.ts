@@ -58,6 +58,16 @@ export type AnthropicAdmission =
     readonly reason: "missing" | "paused" | "reauth" | "credential";
   });
 
+export function anthropicRecoverable(
+  accountId: string,
+  account: AnthropicAdmissionAccount | undefined,
+  credentialUsable: (accountId: string, now: number) => boolean,
+  now: number,
+): boolean {
+  return account !== undefined && account.paused !== true && account.needsReauth !== true
+    && credentialUsable(accountId, now);
+}
+
 /**
  * Holds are tested before reauth, credential and missing so that a held account that is also
  * unusable still reports its hold to the pool-off active check; `recoverable` carries the
@@ -70,8 +80,7 @@ export function anthropicAdmission(
   now: number,
   model: string | undefined,
 ): AnthropicAdmission {
-  const recoverable = account !== undefined && account.paused !== true && account.needsReauth !== true
-    && probes.credentialUsable(accountId, now);
+  const recoverable = anthropicRecoverable(accountId, account, probes.credentialUsable, now);
   if (account?.paused === true) return { kind: "excluded", reason: "paused", recoverable };
   const reason = probes.cooled(accountId, now) ? "cooled"
     : probes.ratePauseUntil(accountId, now) ? "rate-paused"

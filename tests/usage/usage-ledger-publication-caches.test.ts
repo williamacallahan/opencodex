@@ -749,4 +749,37 @@ describe("the filter index carried across a real trim", () => {
       expect(afterExact).toEqual(exact((await fresh(fixture)).aggregate, fixture));
     }, malformedAt === null ? undefined : `${catalogRows(0, malformedAt)}{malformed\n${catalogRows(malformedAt, 1300 - malformedAt)}`), 60_000);
   }
+
+  test("an unconsumed background delivery slot is re-armed by a carried rebuild across an adjacent cut", () => withTrimHome(async fixture => {
+    expect((await getJson(FILTERED)).status).toBe(503);
+    await settleUsageColdRebuildForTests();
+    // Slot now holds an unconsumed published deadline; an adjacent cut must still protect the replacement build.
+    await trimOnce(fixture);
+    const dated = await getJson<{ snapshotAt?: string }>(FILTERED);
+    expect(dated.status).toBe(200);
+    expect(dated.body.snapshotAt).toBeString();
+    await settleUsageColdRebuildForTests();
+    const settled = await getJson<{ snapshotAt?: string }>(FILTERED);
+    expect(settled.status).toBe(200);
+    expect(settled.body.snapshotAt).toBeUndefined();
+  }), 60_000);
+
+  test("a filtered HTTP read during an in-flight cutover preserves the retained aggregate so post-cutover polls serve dated", () => withTrimHome(async fixture => {
+    expect((await getJson(FILTERED)).status).toBe(503);
+    await settleUsageColdRebuildForTests();
+    expect((await getJson(FILTERED)).status).toBe(200);
+    const withheld: LedgerCutover[] = [];
+    const publish = spyOn(publicationModule, "publishLedgerCutover").mockImplementationOnce(change => { withheld.push(change); });
+    await trimOnce(fixture);
+    markLedgerCutoverInFlight(fixture.home, fixture.home, true);
+    expect(await getJson(FILTERED)).toMatchObject({ status: 503, body: { error: "usage_rebuilding" } });
+    await settleUsageColdRebuildForTests();
+    publish.mockRestore();
+    publishLedgerCutover(withheld[0]!);
+    markLedgerCutoverInFlight(fixture.home, fixture.home, false);
+    const dated = await getJson<{ snapshotAt?: string }>(FILTERED);
+    expect(dated.status).toBe(200);
+    expect(dated.body.snapshotAt).toBeString();
+    await settleUsageColdRebuildForTests();
+  }), 60_000);
 });

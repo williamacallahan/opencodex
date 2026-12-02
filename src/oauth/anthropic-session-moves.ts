@@ -58,9 +58,10 @@ function createAnthropicSessionMoves(instance: AnthropicInstanceId) {
   function served(sessionKey: string, accountId: string, now: number): AnthropicSessionMove | undefined {
     const proposal = proposals?.get(sessionKey);
     if (!proposal) return undefined;
+    if (now - proposal.lastAt > ANTHROPIC_MOVE_PROPOSAL_TTL_MS) { drop(sessionKey, proposal); return undefined; }
     if (proposal.to !== accountId) { proposals!.delete(sessionKey); return undefined; }
     drop(sessionKey, proposal);
-    return now - proposal.lastAt > ANTHROPIC_MOVE_PROPOSAL_TTL_MS ? undefined : proposal;
+    return proposal;
   }
 
   /** The sibling failed the chat (a 429, or a 5xx response): nothing is owed to it and the refusals that proposed it are spent. */
