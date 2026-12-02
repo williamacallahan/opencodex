@@ -7,6 +7,7 @@ import { statfsSync } from "node:fs";
 import { dirname } from "node:path";
 import { usageBindingMarkerPresent } from "../lib/config-ownership-removal";
 import { activateFencedLedgerAppends, heldLedgerAppends } from "../usage/ledger-append";
+import { sweepLegacyVersionedFilterIndexes } from "../usage/filter-index";
 import { currentUsageLogRevision, usageLedgerAppendFailureStats, usageLogPath } from "../usage/log";
 import { cancelLedgerTrim, runLedgerStartup, settleLedgerTrim, usageLedgerLimitApplies, type LedgerTrimTestOptions } from "../usage/ledger-retention";
 import {
@@ -157,6 +158,7 @@ export function startUsageLedgerRetention(home: string, maxBytes: number | undef
   boundActivated = false;
   setUsageLedgerSchedulerLimit(maxBytes);
   const allowBind = usageLedgerLimitApplies(maxBytes);
+  sweepLegacyVersionedFilterIndexes(home);
   startup = undefined;
   const generation = ++startupGeneration;
   if (!allowBind && !usageBindingMarkerPresent(home)) {

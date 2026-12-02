@@ -61,6 +61,7 @@ import {
   addFinalRequestLog,
   httpStatusForRequestLogTerminal,
   inspectResponseLogSsePayload,
+  markLocalRequestLogRefusal,
   nextRequestLogId,
   recordFirstOutput,
   type RequestLogContext,
@@ -333,6 +334,10 @@ export function createWebsocketHandler(
         };
         const turnAdmissionLease = tryAdmitTurn(ws.data.sessionLaneId, undefined, logCtx);
         if (!turnAdmissionLease) {
+          const rejectedAt = Date.now();
+          markLocalRequestLogRefusal(logCtx, isDraining() ? "draining" : "server_busy");
+          logCtx.errorCode = "server_busy";
+          addFinalRequestLog(nextRequestLogId(rejectedAt), rejectedAt, logCtx, 503, { closeReason: "non_stream" });
           sendJsonFrame(ws, buildWsErrorFrame(503, {
             type: "server_error",
             code: "server_busy",

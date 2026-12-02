@@ -29,7 +29,7 @@ import {
   type UpstreamFailureCounterRow,
 } from "../lib/runtime-telemetry-store";
 
-export const REQUEST_METRICS_PROTOCOLS = Object.freeze(["responses", "chat", "messages", "agy", "agy_rpc", "vibe", "devin", "unknown"] as const);
+export const REQUEST_METRICS_PROTOCOLS = Object.freeze(["responses", "chat", "messages", "agy", "agy_rpc", "vibe", "devin", "ollama", "images", "audio", "live", "unknown"] as const);
 export const REQUEST_METRICS_RESULTS = REQUEST_OUTCOME_CLASSES;
 export const REQUEST_METRICS_RECOVERY_CLASSES = Object.freeze([
   "transient", "connection", "credential", "rate_limit", "quota", "policy",

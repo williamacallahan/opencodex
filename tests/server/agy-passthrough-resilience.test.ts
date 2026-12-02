@@ -11,7 +11,7 @@ import { clearGenericFailoverHealth, rotateGenericOAuthAccountOn429 } from "../.
 import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
-import { extractTopLevelJsonStringField, handleAgyPassthrough, setAgyMaxConcurrentUploadsForTests, setAgyUploadDeadlineMsForTests } from "../../src/server/agy-passthrough";
+import { extractTopLevelJsonStringField, handleAgyPassthrough, scanAgyBody, setAgyMaxConcurrentUploadsForTests, setAgyUploadDeadlineMsForTests } from "../../src/server/agy-passthrough";
 import {
   beginShutdownDrain,
   getActiveTurnCount,
@@ -24,10 +24,16 @@ import {
   createSettledPassthroughBody,
   DEFAULT_AGY_CONNECT_TIMEOUT_MS,
   DEFAULT_AGY_HEADER_TIMEOUT_MS,
+  DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
   describeUpstreamTransportError,
   sendExactly,
   setAgyIdleSocketTimeoutMsForTests,
 } from "../../src/server/agy-passthrough-send";
+import { clearPoolSeatReleases, poolSeatReleaseAt } from "../../src/lib/pool-seat-release";
+import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
+import { oauthAccountLogLabel } from "../../src/codex/account-label";
+import { antigravityLoginIdentity } from "../../src/providers/antigravity-quota-identity";
+import { clearAccountQuotaCache, recordPassiveAccountQuota } from "../../src/providers/quota";
 
 type UpstreamFailureLogFields = {
   method?: unknown;
@@ -56,7 +62,6 @@ async function waitForActiveTurns(count: number, timeoutMs = 2_000): Promise<voi
   while (getActiveTurnCount() !== count && Date.now() < deadline) await Bun.sleep(5);
 }
 import { readBoundedRequestBytes } from "../../src/server/index/bounded-request";
-import { clearAccountQuotaCache } from "../../src/providers/quota";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -1005,5 +1010,121 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       warnSpy.mockRestore();
       await upstream.stop(true);
     }
+  });
+
+  test("falls back to an alternate healthy same-project owner when pre-send refresh fails and tags RPC header timeout", async () => {
+    expect(DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS).toBe(30_000);
+    const seenAuths: string[] = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        seenAuths.push(req.headers.get("authorization") ?? "");
+        return new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const [acctA, acctB] = getAccountSet("google-antigravity")!.accounts;
+    await saveCredential("google-antigravity", {
+      access: "expired-a-access",
+      refresh: "",
+      expires: 1,
+      accountId: "acct-shared-a",
+      projectId: "proj-shared",
+    }, { accountId: acctA!.id });
+    recordPassiveAccountQuota("google-antigravity", acctB!.id, {
+      customWindows: [{ label: "Gemini 5h", percent: 45, resetAt: Date.now() + 3_600_000 }],
+    }, captureConfigGeneration(), antigravityLoginIdentity(acctB!.id, acctB!.credential!));
+
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    clearRequestLogsForTests();
+    try {
+      const response = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        body: '{"project":"proj-shared","model":"gemini-3-pro"}',
+      }), { config, draining: false });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe('{"candidates":[]}');
+      expect(seenAuths).toEqual(["Bearer synthetic-b-access"]);
+      expect(getRequestLogEntries().at(-1)?.affinity).toBe("detour");
+    } finally {
+      await upstream.stop(true);
+    }
+  });
+
+  test("records pool seat release when an idle pinned session rebalances to a less-used owner", () => {
+    clearPoolSeatReleases();
+    bindNativeHarnessConfig({ port: 0, nativeHarnessOnly: true, providers: {} } as unknown as OcxConfig);
+    const [acctA, acctB] = getAccountSet("google-antigravity")!.accounts;
+    const gen = captureConfigGeneration();
+    const t0 = Date.now();
+    recordPassiveAccountQuota("google-antigravity", acctA!.id, {
+      updatedAt: t0,
+      customWindows: [{ label: "Gemini 5h", percent: 10, resetAt: t0 + 7_200_000 }],
+    }, gen, antigravityLoginIdentity(acctA!.id, acctA!.credential!));
+    recordPassiveAccountQuota("google-antigravity", acctB!.id, {
+      updatedAt: t0,
+      customWindows: [{ label: "Gemini 5h", percent: 50, resetAt: t0 + 7_200_000 }],
+    }, gen, antigravityLoginIdentity(acctB!.id, acctB!.credential!));
+
+    const first = chooseAgyAccount({
+      project: "proj-shared",
+      callerKey: "caller-1",
+      mayRotate: false,
+      session: "sess-rebalance-release",
+    }, t0);
+    expect(first).toEqual({ kind: "account", accountId: acctA!.id });
+
+    recordPassiveAccountQuota("google-antigravity", acctA!.id, {
+      updatedAt: t0,
+      customWindows: [{ label: "Gemini 5h", percent: 80, resetAt: t0 + 7_200_000 }],
+    }, gen, antigravityLoginIdentity(acctA!.id, acctA!.credential!));
+    recordPassiveAccountQuota("google-antigravity", acctB!.id, {
+      updatedAt: t0,
+      customWindows: [{ label: "Gemini 5h", percent: 5, resetAt: t0 + 7_200_000 }],
+    }, gen, antigravityLoginIdentity(acctB!.id, acctB!.credential!));
+
+    const movedAt = t0 + 31 * 60_000;
+    const second = chooseAgyAccount({
+      project: "proj-shared",
+      callerKey: "caller-1",
+      mayRotate: false,
+      session: "sess-rebalance-release",
+    }, movedAt);
+    expect(second).toEqual({ kind: "account", accountId: acctB!.id });
+    expect(poolSeatReleaseAt(oauthAccountLogLabel(acctA!.id, "google-antigravity"), movedAt)).toBe(movedAt);
+    clearPoolSeatReleases();
+  });
+
+  test("scanAgyBody single-pass model extraction flags duplicates, skips escaped quotes cleanly, and stays opt-in", () => {
+    const enc = (value: string) => new TextEncoder().encode(value);
+    const uuid = "12345678-1234-4abc-8def-1234567890ab";
+    const single = enc(`{"project":"p1","request":{"labels":{"trajectory_id":"${uuid}"},"contents":[{"parts":[{"text":"escaped \\"quote\\" and trailing slash \\\\"}]}]},"model":"gemini-3-pro"}`);
+    expect(scanAgyBody(single, "/v1internal:generateContent")).toEqual({ project: "p1", session: uuid });
+    expect(scanAgyBody(single, "/v1internal:generateContent", { extractModel: true })).toEqual({
+      project: "p1",
+      session: uuid,
+      model: "gemini-3-pro",
+    });
+
+    const dup = enc(`{"model":"gemini-3-pro","project":"p1","request":{"labels":{"trajectory_id":"${uuid}"},"contents":[{"parts":[{"text":"${"x".repeat(4096)}"}]}]},"model":"gemini-3-flash"}`);
+    expect(scanAgyBody(dup, "/v1internal:streamGenerateContent", { extractModel: true })).toEqual({
+      project: "p1",
+      session: uuid,
+      duplicateModel: true,
+    });
+
+    const truncated = enc('{"project":"p1","model":"gemini-3-pro"');
+    expect(scanAgyBody(truncated, "/v1internal:generateContent", { extractModel: true })).toEqual({ project: "p1" });
   });
 });

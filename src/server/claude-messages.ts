@@ -796,7 +796,7 @@ async function handleClaudeMessagesWithBudget(
     }
     if (strict) {
       const { handleStrictNativeMessages } = await import("./messages-native");
-      return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget,
+      return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget, sizes,
         preRead: { wire: wire!, body: hybridBody },
         modelScope: resolveAdmissionModelScope(config, logIds?.admission ?? ingress.admission) });
     }
@@ -807,7 +807,7 @@ async function handleClaudeMessagesWithBudget(
 
   if (config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false) {
     const { handleStrictNativeMessages } = await import("./messages-native");
-    return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget,
+    return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget, sizes,
       modelScope: resolveAdmissionModelScope(config, logIds?.admission ?? ingress.admission) });
   }
 
@@ -1910,7 +1910,7 @@ async function handleClaudeCountTokensInner(
   if ((ingress.hybridMessages && !ingress.parsedBody) || (!ingress.hybridMessages && config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false)) {
     const start = Date.now();
     return handleClaudeMessages(req, config, {
-      model: "unknown", provider: "unknown", ...(ingress.admission ? admissionFields(ingress.admission) : {}),
+      model: "unknown", provider: "unknown", inboundProtocol: "messages", ...(ingress.admission ? admissionFields(ingress.admission) : {}),
     }, { requestId: nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
   }
   const cc = claudeCodeForIngress(config.claudeCode, ingress.claudeIntercept === true);

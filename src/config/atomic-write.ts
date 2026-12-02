@@ -569,6 +569,7 @@ export async function atomicWriteFileNoFollowAsync(
   path: string,
   content: string,
   ownershipRoot: string = getConfigDir(),
+  options: { durable?: boolean } = {},
 ): Promise<void> {
   if (windowsHardeningApplies()) {
     atomicWriteFileNoFollow(path, content);
@@ -576,7 +577,7 @@ export async function atomicWriteFileNoFollowAsync(
   }
   await atomicWriteFileAsync(path, content, undefined, undefined, {
     noFollowTarget: true,
-    durable: true,
+    durable: options.durable ?? true,
     ownershipRoot,
   });
 }

@@ -82,7 +82,7 @@ import {
   type ActiveTurnLease,
 } from "../lifecycle";
 import {
-  addFinalRequestLog,
+  addFinalRequestLog, markLocalRequestLogRefusal,
   httpStatusForRequestLogTerminal,
   inspectResponseLogSsePayload,
   nextRequestLogId,
@@ -1365,7 +1365,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "image_gen",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, metricsProtocol: "images",
           ...admissionFields(admission),
         };
         const endpoint = url.pathname.endsWith("/edits") ? "edits" as const : "generations" as const;
@@ -1664,7 +1664,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: TRANSCRIPTION_MODEL,
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, metricsProtocol: "audio",
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async lease => {
@@ -1697,7 +1697,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, metricsProtocol: "live",
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1745,7 +1745,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, metricsProtocol: dictationSocket ? "audio" : "live",
           ...admissionFields(admission),
         };
         let liveRequestFinalized = false;
@@ -1759,7 +1759,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         };
         const turnAdmissionLease = tryAdmitTurn(sessionLaneIdFromRequest(req.headers));
         if (!turnAdmissionLease) {
-          finalizeLiveRequest(503);
+          markLocalRequestLogRefusal(logCtx, isDraining() ? "draining" : "server_busy");
+          logCtx.errorCode = "server_busy";
+          finalizeLiveRequest(503, { closeReason: "non_stream" });
           return serverBusyResponse(req, "active turns", policy);
         }
         const audioController = audioClient ? new AbortController() : undefined;

@@ -263,7 +263,7 @@ describe("the exporter stays bounded", () => {
     }
     const snapshot = metrics.snapshot();
     const labels = [...new Set([...snapshot.matchAll(/([a-z_]+)="/g)].map(match => match[1]!))];
-    expect(labels.sort()).toEqual(["cause", "le", "protocol", "recovery", "result"]);
+    expect(labels.sort()).toEqual(["cause", "le", "location", "outcome", "pool", "protocol", "recovery", "result", "segment", "state", "store"]);
   });
 
   /**

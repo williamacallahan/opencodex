@@ -107,6 +107,7 @@ import { POLICY_NAMESPACE, resolvePolicyProfileId } from "../routing/profile";
 import type { AnthropicClientIdentity } from "../adapters/anthropic/client-identity";
 import { logDroppedAnthropicBetas } from "../adapters/anthropic/beta-allowlist";
 import type { OcxConfig, OcxProviderConfig, OcxUsage } from "../types";
+import { TurnStringSizes } from "../lib/turn-string-sizes";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import {
   anthropicUsageToOcx,
@@ -217,11 +218,12 @@ export interface HandleNativeMessagesOptions {
   modelScope?: AdmissionModelScope;
   integrity?: NativeMessagesIntegrity;
   strictWireBytes?: number;
+  sizes?: TurnStringSizes;
 }
 
 /** Enter the same managed lifecycle before any Messages transformation, for either endpoint. */
 export async function handleStrictNativeMessages(
-  options: Pick<HandleNativeMessagesOptions, "req" | "config" | "logCtx" | "logIds" | "translatorBudget" | "modelScope"> & {
+  options: Pick<HandleNativeMessagesOptions, "req" | "config" | "logCtx" | "logIds" | "translatorBudget" | "modelScope" | "sizes"> & {
     preRead?: { wire: Uint8Array; body: unknown };
   },
 ): Promise<Response> {
@@ -237,6 +239,7 @@ export async function handleStrictNativeMessages(
       retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
       onRead: wireBytes => recordRequestBodyRead(options.logCtx, wireBytes),
       offThread: true,
+      sizes: options.sizes,
     });
     if (!wire || !isRec(body) || typeof body.model !== "string" || !body.model) {
       return refuse(anthropicErrorResponse(400, "Strict Messages requires a JSON object with a model"));
@@ -462,7 +465,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   // Reserve spend the way native Chat does: an input estimate that never enters usage, and the
   // caller's own output ceiling.
   if (!options.integrity?.countTokens && logCtx.usageLogInputTokens === undefined) {
-    logCtx.spendInputEstimateTokens = estimateClaudeRequestTokens(body, requestedModel);
+    logCtx.spendInputEstimateTokens = estimateClaudeRequestTokens(body, requestedModel, undefined, options.sizes ?? TurnStringSizes.of(translatorBudget));
   }
   if (!options.integrity?.countTokens && typeof body.max_tokens === "number" && body.max_tokens > 0) {
     logCtx.spendOutputCeilingTokens = Math.trunc(body.max_tokens);

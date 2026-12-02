@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
 import {
-  CodexTurnStateOwnerUnavailableError, issueTurnStateHandle, noteTurnStateCaller, redeemOutboundTurnState, requiredTurnStateOwner,
-  resetTurnStateHandlesForTests, TURN_STATE_HEADER, TURN_STATE_OWNER,
+  CodexTurnStateOwnerUnavailableError, issueTurnStateHandle, lookupAdvisoryTurnState, noteTurnStateCaller, redeemOutboundTurnState,
+  rememberAdvisoryTurnState, requiredTurnStateOwner, resetTurnStateHandlesForTests, TURN_STATE_HEADER, TURN_STATE_OWNER,
   resolveTurnStateHandle, runTurnStateCallerScope, TURN_STATE_MISMATCH_NOTICE, turnStateBinding,
 } from "../../src/server/turn-state-handles";
 import type { OcxConfig } from "../../src/types";
@@ -116,6 +116,15 @@ describe("turn-state handles", () => {
     // A send without a handle is returned as is, bytes and all.
     const plain = { headers: { "x-codex-turn-state": "raw" }, body: "{\"a\":1}" };
     expect(redeemOutboundTurnState(plain, "send-a")).toBe(plain);
+  });
+
+  test("advisory turn-state keys isolate entries across different bindings", () => {
+    const now = Date.now();
+    rememberAdvisoryTurnState("thread-shared", "binding-a", "state-alpha", now);
+    rememberAdvisoryTurnState("thread-shared", "binding-b", "state-beta", now);
+    expect(lookupAdvisoryTurnState("thread-shared", "binding-a", now + 100)).toBe("state-alpha");
+    expect(lookupAdvisoryTurnState("thread-shared", "binding-b", now + 100)).toBe("state-beta");
+    expect(lookupAdvisoryTurnState("thread-shared", "binding-c", now + 100)).toBeUndefined();
   });
 });
 

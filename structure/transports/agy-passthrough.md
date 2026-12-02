@@ -25,10 +25,10 @@ prefix on the public listener only, through one dynamic-import line in
   included, and the request bytes go to agy's default origin
   (`https://daily-cloudcode-pa.googleapis.com`, from the registry) unchanged. Google's status,
   headers and body return unchanged except for hop-by-hop framing; SSE streams pass through as bytes.
-- **Single bounded 503 resend.** No translation. An unstarted headers-only upstream HTTP 503
+- **Single bounded 503 resend and refresh fallback.** No translation. If pre-send OAuth token refresh fails on the chosen account (outside `/recheck`), the lane tries an alternate healthy same-project owner (`chooseAlternateAgyOwnerOnRefreshFailure`, tagged as a transient detour) before refusing with HTTP 503. An unstarted headers-only upstream HTTP 503
   (`upstream-declined`, authorized by `authorizeResend("headers-only", …)` and not carrying
   `x-should-retry: false`) gets at most one bounded jittered resend (`RETRY_AFTER_CEILING_MS` cap
-  honoring `Retry-After`), while transport throws, non-503 statuses, client aborts, and draining stop
+  honoring `Retry-After`) rotating across resolved upstream IP addresses (`resolvedAddresses`), while transport throws, non-503 statuses, client aborts, and draining stop
   without resending. Warm pinned sessions resend to the **same** account because Google scopes Gemini
   implicit prompt caches per credential; cold or sessionless calls rotate to another healthy
   same-project seat (tagged as a transient detour). A 429 cools the account in the generic OAuth pool
@@ -116,15 +116,17 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   least-used owner that is not cooling down (falling back to the first usable owner). An unowned
   project is a local 400; a project whose owners are all paused or reauth-marked is a local 503.
 - **Per-session persisted affinity (`src/server/agy-session-affinity-store.ts`).** Every request carrying
-  a session identifier (`trajectory_id`, `sessionId`, or top-level `trajectoryId` from `agyBodyView`) is
+  a session identifier (`trajectory_id`, `sessionId`, or top-level `trajectoryId` from `agyBodyView`, which also extracts top-level `model` / duplicate-`model` in that same single walk) is
   pinned to its serving account by a SHA-256 session digest in `agy-session-affinity.json` under the
   config directory (bounded to `MAX_AGY_AFFINITY_ENTRIES = 2_000` / 1 MiB, `AGY_AFFINITY_IDLE_TTL_MS`
   24-hour disk TTL, and fenced by `antigravityLoginIdentity` so changing the Google login in a slot
   voids its pins; flushed on shutdown via `flushAgySessionAffinity`). Within the 30-minute Gemini implicit
   cache lifetime (`AGY_CACHE_LIFETIME_MS = 30 * 60_000`), a warm session stays pinned across hourly
   local-bearer rotations (`callerKey` changes), sibling sessions' `loadCodeAssist` rebalances, and hub
-  restarts, without touching the shared `callerAccounts` map. An idle session past 30 minutes rebalances
-  only if another eligible same-project owner is at least `BALANCE_MARGIN_PERCENT` (10) points less used;
+  restarts, without touching the shared `callerAccounts` map. An idle session past 30 minutes (or an
+  unbound caller at `loadCodeAssist`) rebalances via `rebalancedAccount`
+  only if another eligible same-project owner is at least `BALANCE_MARGIN_PERCENT` (10) points less used,
+  recording `recordPoolSeatRelease` on move so `prompt_cache.outcome` attributes the change instead of reporting `unknown`;
   otherwise it keeps its pinned account. A session leaves its account early only if that account cools
   (HTTP 429 or spent hold), is paused or marked for reauth, or no longer owns `request.project` (with
   `writeTrajectoryAcls` staying on the pinned/usable account even while cooling). Calling
@@ -247,10 +249,10 @@ other sessionless call, and a generate call that is neither labelled nor a monit
 
 `src/server/agy-passthrough-send.ts` sends with the Node HTTP client because `fetch` adds a wildcard
 `Accept` to a request that has none; the Node client adds only `Host` and connection framing, follows
-no redirect, reuses a bounded LIFO HTTP/HTTPS agent pool (`AGENT_OPTIONS`) with idle-only 20-second
+no redirect, reuses a bounded LIFO HTTP/HTTPS agent pool (`AGENT_OPTIONS`) with idle-only 10-second
 keep-alive socket eviction (`DEFAULT_AGY_IDLE_SOCKET_TIMEOUT_MS`), enforces separate 15-second connect and
-200-second response-header deadlines (`AgyUpstreamSendError`), and decodes nothing. Compressed ingress payloads
-for the one-pass body scan (`scanAgyBody`: routing project and agy session, zero-AST UTF-8 byte walk; the trajectory UUID is preferred and the decimal `request.sessionId` is used only when no trajectory id is present) and relayed quota
+200-second generation / 30-second non-generation RPC (`DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS`) response-header deadlines (`AgyUpstreamSendError`), and decodes nothing. Compressed ingress payloads
+for the one-pass body scan (`scanAgyBody` with SIMD `Buffer.indexOf` string skipping: routing project, agy session, and single-pass `model` / duplicate-`model`; the trajectory UUID is preferred and the decimal `request.sessionId` is used only when no trajectory id is present) and relayed quota
 answers decode asynchronously via promisified `node:zlib` helpers. Caught transport errors on send and mid-stream body reads emit a single-line JSON redacted
 `[agy-passthrough] upstream failure` warning (recording `phase`, `code`, `syscall`, sanitized
 `message`, `reusedSocket`, and `elapsedMs`, omitting clean client-aborted streams); non-cancelled pre-header

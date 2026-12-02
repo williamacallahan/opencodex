@@ -68,6 +68,7 @@ export async function dispatchOllamaRoute(req: Request, url: URL, deps: OllamaRo
     model: "unknown",
     provider: "unknown",
     ...deps.requestMetricsLogContext,
+    metricsProtocol: "ollama",
     ...admissionFields(admission),
   };
   const sessionReq = withCallerSessionIdentity(req, admission);
