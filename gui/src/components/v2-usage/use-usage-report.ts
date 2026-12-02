@@ -3,7 +3,7 @@ import { denyUsageSession, usageSessionSnapshot, USAGE_SOURCE_INVENTORY_CHANGED,
 import { useDataSurface } from "../../data-surface";
 import { readUsageResponseJson, UsageRebuildingError } from "../../usage-summary-resource";
 import { matchesSource, noStore, sourceQuery, type SourceFilter } from "./usage-source";
-import { isUsageReport } from "./usage-validation";
+import { canonicalizeClientIp, isUsageReport } from "./usage-validation";
 import type { Range, UsageResponse } from "./usage-model";
 
 export class UsageWindowMismatchError extends Error {}
@@ -19,13 +19,15 @@ export function useUsageReport(
   until?: number,
   clientAddress?: string | null,
 ) {
-  const normalizedClientAddress = clientAddress || null;
+  const rawClientAddress = clientAddress ?? "";
+  const normalizedClientAddress = rawClientAddress === "" ? null : canonicalizeClientIp(rawClientAddress);
+  const invalidClientAddress = rawClientAddress !== "" && normalizedClientAddress === null;
   const filterKey = JSON.stringify(filter);
-  const key = `ocx.usage.resource:${JSON.stringify([apiBase, range, filter, since, until, normalizedClientAddress, session.generation])}`;
+  const key = `ocx.usage.resource:${JSON.stringify([apiBase, range, filter, since, until, invalidClientAddress ? rawClientAddress : normalizedClientAddress, session.generation])}`;
   const volatile = filter?.device.kind === "unconfigured";
   const load = useCallback(async (signal: AbortSignal): Promise<UsageResponse> => {
     const requested = JSON.parse(filterKey) as SourceFilter | null;
-    if (!requested) throw new UsageWindowMismatchError();
+    if (!requested || invalidClientAddress) throw new UsageWindowMismatchError();
     const query = sourceQuery(requested);
     query.set("range", range); query.set("surface", "all");
     if (since !== undefined && until !== undefined) { query.set("since", String(since)); query.set("until", String(until)); }
@@ -35,12 +37,17 @@ export function useUsageReport(
     if (response.status === 401) { denyUsageSession(session.generation); throw new UsageWindowMismatchError(); }
     if (response.status === 403) throw new UsageAccessDeniedError();
     const next = await readUsageResponseJson<unknown>(response);
+    const echoedClientAddress = next && typeof next === "object" && "filter" in next
+      && next.filter && typeof next.filter === "object" && "clientAddress" in next.filter
+      && typeof next.filter.clientAddress === "string"
+      ? canonicalizeClientIp(next.filter.clientAddress)
+      : null;
     if (signal.aborted || usageSessionSnapshot().generation !== session.generation || !isUsageReport(next)
       || !matchesSource(next.sourceFilter, requested) || next.range !== range || next.surface !== "all" || (volatile && !noStore(response))
       || (since !== undefined && (next.customWindow !== true || next.since !== since || next.until !== until))
-      || ((next.filter?.clientAddress ?? null) !== normalizedClientAddress)) throw new UsageWindowMismatchError();
+      || (echoedClientAddress !== normalizedClientAddress)) throw new UsageWindowMismatchError();
     return next;
-  }, [apiBase, filterKey, normalizedClientAddress, range, session.generation, since, until, volatile]);
+  }, [apiBase, filterKey, invalidClientAddress, normalizedClientAddress, range, session.generation, since, until, volatile]);
   const resource = useDataSurface<UsageResponse>(key, [key], load, { isEmpty: () => false, enabled: !session.blocked });
   const refresh = resource.refresh;
   const refreshing = resource.state.refreshing;

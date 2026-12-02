@@ -14,20 +14,35 @@ const isIpv4Literal = (value: string) => {
   return parts.length === 4 && parts.every(part => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
 };
 
-const isIpv6Literal = (value: string) => {
-  if (!/^[0-9a-fA-F:.]+$/.test(value) || !value.includes(":")) return false;
+export function canonicalizeClientIp(value: string): string | null {
+  if (!value || value !== value.trim()) return null;
+  if (isIpv4Literal(value)) return value;
+  if (!/^[0-9a-fA-F:.]+$/.test(value) || !value.includes(":")) return null;
+  const lastColon = value.lastIndexOf(":");
+  const tail = value.slice(lastColon + 1);
+  if (tail.includes(".") && !isIpv4Literal(tail)) return null;
+  let host: string;
   try {
-    return new URL(`http://[${value}]/`).hostname.startsWith("[");
+    const hostname = new URL(`http://[${value}]/`).hostname;
+    if (!hostname.startsWith("[") || !hostname.endsWith("]")) return null;
+    host = hostname.slice(1, -1);
   } catch {
-    return false;
+    return null;
   }
-};
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mapped) {
+    const high = Number.parseInt(mapped[1]!, 16);
+    const low = Number.parseInt(mapped[2]!, 16);
+    return [high >> 8, high & 255, low >> 8, low & 255].join(".");
+  }
+  return host;
+}
 
-export const isClientIpLiteral = (value: string) => isIpv4Literal(value) || isIpv6Literal(value);
+export const isClientIpLiteral = (value: string) => canonicalizeClientIp(value) !== null;
 
 const validBucketList = (value: unknown) =>
   value === undefined || (Array.isArray(value) && value.every(row =>
-    record(row) && typeof row.key === "string" && row.key.length > 0 && numeric(row, ["requests", "totalTokens"])));
+    record(row) && typeof row.key === "string" && row.key.length > 0 && integer(row.requests) && finite(row.totalTokens)));
 
 const validClientAddressRow = (value: unknown): value is Record<string, unknown> =>
   record(value)
@@ -47,9 +62,10 @@ const validClientAddresses = (value: unknown) => {
   const seen = new Set<string>();
   return value.every(row => {
     if (!validClientAddressRow(row)) return false;
-    const key = row.key as string;
-    if (seen.has(key)) return false;
-    seen.add(key);
+    const rawKey = row.key as string;
+    const canonical = rawKey === CLIENT_ADDRESS_OVERFLOW_KEY ? CLIENT_ADDRESS_OVERFLOW_KEY : canonicalizeClientIp(rawKey);
+    if (!canonical || seen.has(canonical)) return false;
+    seen.add(canonical);
     return true;
   });
 };

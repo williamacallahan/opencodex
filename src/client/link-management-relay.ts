@@ -11,7 +11,7 @@
 import { HUB_RELAY_DEFAULT_TIMEOUT_MS, HUB_RELAY_RESPONSE_BODY_MAX_BYTES } from "./hub-relay";
 import type { LinkIngress } from "./link-ingress";
 import { relayLinkDataRequest } from "./link-relay";
-import { parseAttributionFilter } from "../server/request-attribution";
+import { parseUsageClientAddressQuery } from "../server/request-attribution";
 import { parseUsageSource } from "../usage/source-filter";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
 import {
@@ -45,13 +45,14 @@ export async function relayLinkManagementRead(
     return linkChildRefusalResponse(homePhrase, linkId, `${req.method.toUpperCase()} ${pathname}`);
   }
   const usageParams = pathname === "/api/usage" ? new URLSearchParams(search.slice(1)) : null;
-  if (usageParams && usageParams.getAll("clientAddress").length > 1) {
+  const clientAddressQuery = usageParams ? parseUsageClientAddressQuery(usageParams) : { kind: "absent" as const };
+  if (clientAddressQuery.kind === "invalid") {
     return req.method.toUpperCase() === "HEAD"
       ? new Response(null, { status: 400, headers: { "cache-control": "no-store" } })
       : Response.json({ error: "invalid clientAddress filter" }, { status: 400, headers: { "cache-control": "no-store" } });
   }
   const source = usageParams ? parseUsageSource(usageParams) : { kind: "legacy" as const };
-  const requestedClientAddress = usageParams ? parseAttributionFilter(usageParams).clientAddress : undefined;
+  const requestedClientAddress = clientAddressQuery.kind === "valid" ? clientAddressQuery.clientAddress : undefined;
   if (source.kind !== "legacy") {
     if (source.kind !== "filtered" || source.filter.device.kind !== "key"
       || !ingress.apiKeyId || source.filter.device.id !== ingress.apiKeyId) {

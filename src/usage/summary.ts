@@ -639,7 +639,10 @@ function addTokens(
   totals: UsageSummaryTotals,
   entry: Pick<PersistedUsageEntry, "usage" | "totalTokens">,
 ): void {
-  if (!entry.usage) return;
+  if (!entry.usage) {
+    totals.totalTokens += usageDisplayTotalTokens(undefined, entry.totalTokens) ?? 0;
+    return;
+  }
   totals.inputTokens += entry.usage.inputTokens;
   totals.outputTokens += entry.usage.outputTokens;
   const { read, creation } = cacheTokensFromUsage(entry.usage);

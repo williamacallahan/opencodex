@@ -221,6 +221,22 @@ export function parseAttributionFilter(params: URLSearchParams): RequestAttribut
   };
 }
 
+export type ParsedUsageClientAddress =
+  | { kind: "absent" }
+  | { kind: "valid"; clientAddress: string }
+  | { kind: "invalid" };
+
+/** Parse `/api/usage` `clientAddress`: absent, or a single untrimmed-free canonical IP literal. */
+export function parseUsageClientAddressQuery(params: URLSearchParams): ParsedUsageClientAddress {
+  if (!params.has("clientAddress")) return { kind: "absent" };
+  const values = params.getAll("clientAddress");
+  if (values.length !== 1) return { kind: "invalid" };
+  const raw = values[0]!;
+  if (!raw || raw !== raw.trim()) return { kind: "invalid" };
+  const normalized = normalizeProxyAddress(raw);
+  return normalized ? { kind: "valid", clientAddress: normalized } : { kind: "invalid" };
+}
+
 /** The suffix that marks a workload label the hub derived for an undeclared caller. */
 export const UNDECLARED_WORKLOAD_SUFFIX = `:${HUB_WORKLOAD_OPERATION}`;
 

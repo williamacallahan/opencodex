@@ -56,7 +56,7 @@ export function usageCandidateStatements(
     attrClauses.push("a.model = ?");
     attrValues.push(query.model);
   }
-  if (query.apiKeyId !== null) {
+  if (query.apiKeyId !== null && query.apiKeyId !== undefined) {
     rowClauses.push("r.api_key_id = ?");
     rowValues.push(query.apiKeyId);
   }
@@ -183,7 +183,7 @@ export function usageCandidateStatements(
 
 /** The index that answers the non-client part of a row-only filter. */
 function rowAccessIndexWithoutClient(query: UsageFilterIndexQuery): string | null {
-  if (query.apiKeyId !== null) return "idx_usage_rows_key";
+  if (query.apiKeyId !== null && query.apiKeyId !== undefined) return "idx_usage_rows_key";
   const device = query.sourceFilter?.device;
   if (device?.kind === "no-key" || device?.kind === "key") return "idx_usage_rows_key";
   if (query.clientAddress) return "idx_usage_rows_client_address";

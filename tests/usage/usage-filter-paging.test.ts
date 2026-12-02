@@ -184,22 +184,34 @@ describe("filtered usage index paging contract", () => {
       ["clientAddress only", {
         provider: null,
         model: null,
+        apiKeyId: null,
         clientAddress: "192.0.2.10",
       }],
       ["provider and clientAddress", {
         provider: "openai",
         model: null,
+        apiKeyId: null,
         clientAddress: "192.0.2.10",
       }],
       ["client and clientAddress", {
         provider: null,
         model: null,
-        client: "codex_cli",
+        apiKeyId: null,
+        sourceFilter: { client: "codex", device: { kind: "all" } },
+        clientAddress: "192.0.2.10",
+      }],
+      ["unconfigured and clientAddress", {
+        provider: null,
+        model: null,
+        apiKeyId: null,
+        sourceFilter: { client: "all", device: { kind: "unconfigured" } },
+        configuredApiKeyIds: ["key-a"],
         clientAddress: "192.0.2.10",
       }],
       ["clientAddress and window", {
         provider: null,
         model: null,
+        apiKeyId: null,
         clientAddress: "192.0.2.10",
         window: { since: NOW - 60_000, until: NOW },
       }],
@@ -212,6 +224,8 @@ describe("filtered usage index paging contract", () => {
       // A plan that reported no branches would pass the sort check vacuously.
       expect(details.filter(detail => detail.startsWith("-- ")).length).toBeGreaterThan(0);
     }
+    expect(usageFilterCandidatePlan({ provider: null, model: null, apiKeyId: null, clientAddress: "192.0.2.10" }, { paged: true }).join("\n"))
+      .toContain("idx_usage_rows_client_address");
   });
 
   test("every branch cursor advances in byte order across page boundaries", async () => {

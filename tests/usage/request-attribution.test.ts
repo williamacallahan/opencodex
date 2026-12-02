@@ -327,6 +327,17 @@ describe("attribution in the usage summary", () => {
 
     const repeated = await managementGet("/api/usage?range=1d&clientAddress=198.51.100.4&clientAddress=2001:db8::1");
     expect(repeated.status).toBe(400);
+    for (const bad of [
+      "/api/usage?range=1d&clientAddress=",
+      "/api/usage?range=1d&clientAddress=%20%20",
+      "/api/usage?range=1d&clientAddress=%20198.51.100.4",
+      "/api/usage?range=1d&clientAddress=not-an-ip",
+      "/api/usage?range=1d&clientAddress=(other)",
+      "/api/usage?jev=1&clientAddress=198.51.100.4",
+      "/api/usage?failures=1&clientAddress=198.51.100.4",
+    ]) {
+      expect((await managementGet(bad)).status).toBe(400);
+    }
   });
 
   test("byClientAddress folds rows past the top 49 into (other) while summing tokens, cost, and counts", async () => {

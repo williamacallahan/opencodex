@@ -6,7 +6,7 @@ import Usage from "../src/pages/Usage";
 import { LanguageProvider } from "../src/i18n/provider";
 import { LOCALES } from "../src/i18n/shared";
 import { usageV2Copy } from "../src/i18n/v2-pages/usage-copy";
-import { isUsageReport } from "../src/components/v2-usage/usage-validation";
+import { canonicalizeClientIp, isUsageReport } from "../src/components/v2-usage/usage-validation";
 import { CLIENT_ADDRESS_OVERFLOW_KEY, type UsageClientAddress } from "../src/components/v2-usage/usage-model";
 import { OVERFLOW_KEY } from "../../src/usage/attribution-breakdown";
 import { resetApiAuthFetchForTests } from "../src/api";
@@ -354,8 +354,11 @@ test("fails closed when server omits or mismatches filter.clientAddress on filte
 
 test("isUsageReport rejects invalid attribution, duplicate or over-limit IPs, and invalid filter.clientAddress", () => {
   expect(CLIENT_ADDRESS_OVERFLOW_KEY).toBe(OVERFLOW_KEY);
+  expect(canonicalizeClientIp("::ffff:198.51.100.4")).toBe("198.51.100.4");
+  expect(canonicalizeClientIp("2001:0DB8::1")).toBe("2001:db8::1");
+  expect(canonicalizeClientIp(" 198.51.100.4")).toBeNull();
   const base = report();
-  expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow("198.51.100.4"), ipRow("2001:db8::1")] }, filter: { clientAddress: "198.51.100.4" } })).toBe(true);
+  expect(isUsageReport({ ...base, attribution: { byHarness: [{ key: "codex", requests: 1, totalTokens: 12.5 }], byClientAddress: [ipRow("198.51.100.4"), ipRow("2001:db8::1")] }, filter: { clientAddress: "198.51.100.4" } })).toBe(true);
   expect(isUsageReport({ ...base, attribution: { byClientAddress: [{ key: "198.51.100.4", requests: 1, totalTokens: 10 }] } })).toBe(true);
   expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow(CLIENT_ADDRESS_OVERFLOW_KEY)] } })).toBe(true);
 
@@ -363,6 +366,8 @@ test("isUsageReport rejects invalid attribution, duplicate or over-limit IPs, an
   expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow("not-an-ip")] } })).toBe(false);
   expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow("999.0.0.1")] } })).toBe(false);
   expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow("198.51.100.4"), ipRow("198.51.100.4")] } })).toBe(false);
+  expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow("198.51.100.4"), ipRow("::ffff:198.51.100.4")] } })).toBe(false);
+  expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow("2001:db8::1"), ipRow("2001:0DB8::1")] } })).toBe(false);
   expect(isUsageReport({ ...base, attribution: { byClientAddress: Array.from({ length: 51 }, (_, i) => ipRow(`192.0.2.${i + 1}`)) } })).toBe(false);
   expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow("198.51.100.4", { shareRatio: 1.5 })] } })).toBe(false);
   expect(isUsageReport({ ...base, attribution: { byClientAddress: [ipRow("198.51.100.4", { pricedRequests: 1, estimatedCostUsd: undefined })] } })).toBe(false);

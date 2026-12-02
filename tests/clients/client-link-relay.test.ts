@@ -150,7 +150,17 @@ describe("client link HTTP relay", () => {
     const own = "client=codex&device=key&apiKeyId=Key-A&clientAddress=192.0.2.10";
     expect((await call(own, "HEAD")).status).toBe(405);
     expect((await call("clientAddress=192.0.2.10", "HEAD")).status).toBe(405);
-    expect((await call("client=codex&device=key&apiKeyId=Key-A&clientAddress=192.0.2.10&clientAddress=192.0.2.11")).status).toBe(400);
+    for (const invalidQuery of [
+      "client=codex&device=key&apiKeyId=Key-A&clientAddress=192.0.2.10&clientAddress=192.0.2.11",
+      "clientAddress=",
+      "clientAddress=%20%20",
+      "clientAddress=%20192.0.2.10",
+      "clientAddress=not-an-ip",
+      "clientAddress=(other)",
+    ]) {
+      expect((await call(invalidQuery, "GET")).status).toBe(400);
+      expect((await call(invalidQuery, "HEAD")).status).toBe(400);
+    }
     expect(calls).toBe(0);
     payload = { sourceFilter: { client: "codex", device: { kind: "key", id: "Key-A" } } };
     expect((await call(own)).status).toBe(502);

@@ -1139,7 +1139,7 @@ function normalizeUsageEntry(entry: PersistedUsageEntry, projectDiagnostics = up
     ...(isNonNegativeFiniteNumber(entry.bodyBytes) && Number.isInteger(entry.bodyBytes) ? { bodyBytes: entry.bodyBytes } : {}),
     usageStatus: entry.usageStatus,
     ...(entry.usage ? { usage: normalizeUsageValue(entry.usage) } : {}),
-    ...(typeof entry.totalTokens === "number" ? { totalTokens: entry.totalTokens } : {}),
+    ...(isNonNegativeFiniteNumber(entry.totalTokens) ? { totalTokens: entry.totalTokens } : {}),
     ...(Array.isArray(entry.attempts) ? { attempts } : {}),
     ...(entry.attemptNormalizationDropped === true
       && Object.prototype.propertyIsEnumerable.call(entry, "attemptNormalizationDropped")

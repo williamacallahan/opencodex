@@ -208,7 +208,7 @@ export function summarizeAttribution(counts: UsageAttributionCounts, totalTokens
     ...(current.pricedRequests > 0 ? { estimatedCostUsd: current.estimatedCostUsd ?? 0 } : {}),
     pricedRequests: current.pricedRequests,
     unpricedRequests: current.unpricedRequests,
-    shareRatio: totalTokens === 0 ? 0 : Math.min(1, current.totalTokens / totalTokens),
+    shareRatio: totalTokens <= 0 ? 0 : Math.max(0, Math.min(1, current.totalTokens / totalTokens)),
   }));
 
   return {
