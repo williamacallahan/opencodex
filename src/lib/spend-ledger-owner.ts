@@ -367,7 +367,12 @@ export function spendLedgerStoragePath(storage: SpendLedgerStorage): string {
  */
 export function assertStorageOwned(storage: SpendLedgerStorage): void {
   const entry = trustedStorage(storage);
-  assertSpendLedgerOwnerGeneration(entry.generation, entry.home);
+  if (!activeOwner || activeOwner.references < 1 || activeOwner.home !== entry.home || entry.generation !== ownerGeneration) {
+    throw new SpendLedgerOwnerError(
+      "SPEND_LEDGER_OWNER_NOT_HELD",
+      "Spend-ledger ownership is required before the shared ledger can be used.",
+    );
+  }
 }
 
 /**
@@ -388,6 +393,7 @@ export function assertSpendLedgerOwnerGeneration(generation: number, configDir =
 
 /** The singleton journal may be touched only while its matching state directory is owned. */
 export function assertSpendLedgerOwnerHeld(configDir = getConfigDir()): void {
+  if (activeOwner && activeOwner.references >= 1 && configDir === activeOwner.home) return;
   let home: string;
   try {
     const canonical = realpathSync.native(resolve(configDir));

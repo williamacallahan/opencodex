@@ -1412,7 +1412,7 @@ export async function executeComboResponses(
         // Undefined child fields must preserve metadata already inspected by WS.
         const httpStatus = consumedChildFailure?.response.status ?? childLog.terminalHttpStatus;
         if (httpStatus !== undefined) logCtx.terminalHttpStatus = httpStatus;
-        if (restoredRefusal && childLog.usage) logCtx.usage = childLog.usage;
+        if (childLog.usage && (restoredRefusal || !logCtx.usage)) logCtx.usage = childLog.usage;
         if (childLog.terminalIncompleteReason !== undefined) logCtx.terminalIncompleteReason = childLog.terminalIncompleteReason;
         if (childLog.terminalErrorCode !== undefined) logCtx.terminalErrorCode = childLog.terminalErrorCode;
         if (childLog.upstreamError !== undefined) logCtx.upstreamError = childLog.upstreamError;

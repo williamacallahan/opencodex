@@ -1520,7 +1520,15 @@ function writeFinalRequestLog(
   // The one seam every request passes exactly once, whatever transport served it and however
   // it ended. The terminal usage belongs to the last send that left; the ledger resolves every
   // earlier send of this request as unresolved spend rather than handing its tokens back.
-  logCtx.spendTracker?.settle(logCtx.usage);
+  const hasTerminalTokenCount = (usage: OcxUsage | undefined): boolean =>
+    usage !== undefined && (typeof usage.inputTokens === "number" || typeof usage.outputTokens === "number");
+  const terminalAttempt = logCtx.activeAttempt ?? logCtx.attempts?.at(-1);
+  const terminalSpendUsage = hasTerminalTokenCount(logCtx.usage)
+    ? logCtx.usage
+    : hasTerminalTokenCount(terminalAttempt?.usage)
+      ? terminalAttempt!.usage
+      : logCtx.usage;
+  logCtx.spendTracker?.settle(terminalSpendUsage);
   const existing = finalizedUsage(
     logCtx.providerAdapter ?? logCtx.provider,
     logCtx.usage,

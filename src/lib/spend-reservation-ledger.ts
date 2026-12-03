@@ -1792,12 +1792,8 @@ export function sharedSpendLedger(): SpendReservationLedger {
     // ownership they were minted under. Nothing here chooses a path or supplies its own guard.
     const journalStorage = mintSpendLedgerStorage(SPEND_LEDGER_JOURNAL_FILENAME);
     const saltStorage = mintSpendLedgerStorage(SPEND_LEDGER_SALT_FILENAME);
-    const journalPath = spendLedgerStoragePath(journalStorage);
-    const saltPath = spendLedgerStoragePath(saltStorage);
     const assertOwnedAccounting = (): void => {
       assertStorageOwned(journalStorage);
-      inspectSafeLedgerFile(journalPath, "journal");
-      inspectSafeLedgerFile(saltPath, "salt");
     };
     sharedLedger = createSpendReservationLedger({
       journal: createOwnedFileSpendJournal(journalStorage),

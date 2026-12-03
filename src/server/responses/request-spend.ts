@@ -120,6 +120,7 @@ export function createRequestSpendTracker(
   // Abandoned capabilities retain cleanup ownership, never admission lookup.
   const retiredSeeds = new Set<SpendSeed>();
   const resolvedSendIds = new Set<string>();
+  const resolvedOrdinarySendIds = new Set<string>();
   const completedSeeds = new Set<SpendSeed>();
   const physical = new Map<number, { seed: SpendSeed; sendId?: string; reportPending?: boolean; reportComplete?: boolean; estimate?: { inputTokens: number; outputCeilingTokens: number } }>();
   const selectedScopes = (target: SpendTargetIdentity = {}): SpendScopes => ({
@@ -166,7 +167,9 @@ export function createRequestSpendTracker(
       ids.push(state.seed.sendId);
     }
     if (!cleanupRetiredSeeds()) return false;
+    for (const sendId of resolvedOrdinarySendIds) ids.push(sendId);
     if (!ledger().forgetResolved(ids, tracker)) return false;
+    resolvedOrdinarySendIds.clear();
     for (const state of seeds.values()) if (!completedSeeds.has(state.seed)) {
       if (!ledger().finishSeed(state.seed, tracker)) return false;
       completedSeeds.add(state.seed);
@@ -271,18 +274,28 @@ export function createRequestSpendTracker(
     return false;
   };
   function settleOrdinary(usage: TerminalSpendUsage | undefined): void {
+    if (live.length === 0 && resolvedOrdinarySendIds.size === 0) return;
+    const activeLedger = ledger();
     if (!terminalProcessed && live.length > 0) {
       const terminalIndex = live.findLastIndex(sendId => !auxiliarySendIds.has(sendId));
       const terminal = live[terminalIndex];
-      if (terminal && (typeof usage?.inputTokens === "number" || typeof usage?.outputTokens === "number")) {
-        ledger().settle(terminal, { inputTokens: usage?.inputTokens ?? 0, outputTokens: usage?.outputTokens ?? 0 });
-      } else if (terminal) ledger().markLost(terminal);
+      if (terminal) {
+        const resolvedOk = typeof usage?.inputTokens === "number" || typeof usage?.outputTokens === "number"
+          ? activeLedger.settle(terminal, { inputTokens: usage?.inputTokens ?? 0, outputTokens: usage?.outputTokens ?? 0 })
+          : activeLedger.markLost(terminal);
+        if (resolvedOk) resolvedOrdinarySendIds.add(terminal);
+      }
       if (terminalIndex >= 0) live.splice(terminalIndex, 1);
       terminalProcessed = true;
     }
     while (live.length > 0) {
-      ledger().markLost(live[live.length - 1]!);
+      const sendId = live[live.length - 1]!;
+      if (activeLedger.markLost(sendId)) resolvedOrdinarySendIds.add(sendId);
       live.pop();
+    }
+    if (resolvedOrdinarySendIds.size > 0 && !seededAccounting) {
+      const forgotten = [...resolvedOrdinarySendIds];
+      if (activeLedger.forgetResolved?.(forgotten, tracker)) resolvedOrdinarySendIds.clear();
     }
   }
   const tracker: RequestSpendTracker = {
@@ -507,7 +520,10 @@ export function createRequestSpendTracker(
       pendingDispatch.delete(sendId);
       // Undispatched, so this returns the tokens. If the send was already confirmed by a later
       // one, `abandon` refuses and unresolved is the only honest outcome left.
-      if (!ledger().abandon(sendId)) ledger().markLost(sendId);
+      const activeLedger = ledger();
+      if (!activeLedger.abandon(sendId)) activeLedger.markLost(sendId);
+      if (!seededAccounting) activeLedger.forgetResolved?.([sendId], tracker);
+      else resolvedOrdinarySendIds.add(sendId);
     },
     settle(usage: TerminalSpendUsage | undefined): void {
       if (resolved) return;
@@ -518,9 +534,10 @@ export function createRequestSpendTracker(
       } catch (error) {
         // A deferred final log may arrive after server.stop released this ledger's lease.
         // Only that ended ownership can discard sends already reserved by this tracker.
-        if (live.length === 0 || !(error instanceof SpendLedgerOwnerError)
+        if ((live.length === 0 && resolvedOrdinarySendIds.size === 0) || !(error instanceof SpendLedgerOwnerError)
           || error.code !== "SPEND_LEDGER_OWNER_NOT_HELD") throw error;
         live.length = 0;
+        resolvedOrdinarySendIds.clear();
         resolved = true;
       }
     },

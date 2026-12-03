@@ -21,7 +21,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { parseRequest } from "../../src/responses/parser";
 import { routeModel } from "../../src/router";
 import { applyFinalRouteRequestNormalization } from "../../src/server/responses/core-normalize";
-import type { RequestLogContext } from "../../src/server/request-log";
+import { addFinalRequestLog, type RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { executeComboResponses } from "../../src/server/responses/core-combo";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
@@ -603,5 +603,84 @@ describe("explicit native-continuation spend identity", () => {
     expect(abandons()).not.toContain(sendAlias(explicit.sendId));
     expect(f.tracker.ensureSeed!(explicitTarget())).toBe(explicit);
     f.tracker.settle(undefined);
+  });
+
+  test("addFinalRequestLog settles from terminal attempt usage when logCtx.usage is unset", () => {
+    const journal = memoryJournal();
+    const ledger = createSpendReservationLedger({
+      journal,
+      policy: { ...DEFAULT_SPEND_RESERVATION_POLICY, root: { maxTokens: 1_000 }, maxTrackedSends: 1 },
+    });
+    const tracker = createRequestSpendTracker(logContext(), "root-attempt-fallback", ledger);
+    const budget = createRequestExecutionBudget(undefined, "lr-attempt-fallback", tracker);
+    const booking = budget.reserveDispatch({ sendClass: "initial", targetKey: "p|m", countedExternally: true });
+    if (!booking.allowed) throw new Error("expected reservation");
+    booking.permit.assumeCharge();
+
+    const activeAttempt = {
+      ordinal: 1,
+      provider: "openai",
+      model: "gpt-6.2-sol",
+      adapter: "openai-responses",
+      status: 200,
+      durationMs: 25,
+      sendCount: 1,
+      usageStatus: "reported" as const,
+      usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250 },
+      recoveryKinds: [],
+    };
+    const logCtx: RequestLogContext = {
+      model: "combo/test",
+      provider: "combo",
+      comboId: "test",
+      spendTracker: tracker,
+      executionBudget: budget,
+      usageLogInputTokens: 100,
+      spendOutputCeilingTokens: 400,
+      activeAttempt,
+      attempts: [activeAttempt],
+    };
+    addFinalRequestLog("ocx-combo-fallback", Date.now(), logCtx, 200, undefined, () => {});
+    expect(ledger.snapshot("root", "root-attempt-fallback")).toMatchObject({ settled: 250, reserved: 0, unresolved: 0 });
+    const kinds = journal.lines.map(line => (JSON.parse(line) as { kind: string }).kind);
+    expect(kinds).toContain("settle");
+    expect(kinds).not.toContain("lost");
+    expect(kinds).toContain("forget");
+    // Tracking slot was released immediately on settlement so maxTrackedSends=1 admits a follow-up.
+    expect(ledger.reserve({ sendId: "follow-up", scopes: { rootId: "root-other" }, inputTokens: 10, outputCeilingTokens: 0 }).reserved).toBe(true);
+  });
+
+  test("ordinary settlement and refund release resolved send slots immediately", () => {
+    const journal = memoryJournal();
+    const ledger = createSpendReservationLedger({
+      journal,
+      policy: { ...DEFAULT_SPEND_RESERVATION_POLICY, maxTrackedSends: 1 },
+    });
+    for (let i = 0; i < 3; i++) {
+      const tracker = createRequestSpendTracker(logContext(), `root-ord-${i}`, ledger);
+      const budget = createRequestExecutionBudget(undefined, `lr-ord-${i}`, tracker);
+      const first = budget.reserveDispatch({ sendClass: "initial", targetKey: "p|m" });
+      if (!first.allowed) throw new Error(`expected reserve before release on turn ${i}`);
+      first.permit.release();
+      const second = budget.reserveDispatch({ sendClass: "initial", targetKey: "p|m" });
+      if (!second.allowed) throw new Error(`expected reserve after refund forget on turn ${i}`);
+      second.permit.use();
+      tracker.settle({ inputTokens: 40, outputTokens: 10 });
+      expect(ledger.snapshot("root", `root-ord-${i}`)).toMatchObject({ settled: 50, reserved: 0, unresolved: 0 });
+    }
+  });
+
+  test("settling an uncharged tracker never opens the shared spend ledger", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ocx-spend-lazy-settle-"));
+    const previousHome = process.env.OPENCODEX_HOME;
+    process.env.OPENCODEX_HOME = dir;
+    try {
+      const tracker = createRequestSpendTracker(logContext(), "root-uncharged");
+      expect(() => tracker.settle(undefined)).not.toThrow();
+    } finally {
+      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousHome;
+      removeTreeWithRetry(dir);
+    }
   });
 });
