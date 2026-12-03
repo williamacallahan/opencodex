@@ -653,6 +653,42 @@ describe("request-history index (RI-02)", () => {
         args: [5000, "tie-b"],
         expectedIndex: "idx_requests_ts",
       },
+      {
+        name: "requested_model+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE requested_model = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["m1", 5000, "tie-b"],
+        expectedIndex: "idx_requests_requested_model",
+      },
+      {
+        name: "profile_id+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE profile_id = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["prof-1", 5000, "tie-b"],
+        expectedIndex: "idx_requests_profile",
+      },
+      {
+        name: "client_address+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE client_address = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["127.0.0.1", 5000, "tie-b"],
+        expectedIndex: "idx_requests_client_address",
+      },
+      {
+        name: "workload+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE workload = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["wl-1", 5000, "tie-b"],
+        expectedIndex: "idx_requests_workload",
+      },
+      {
+        name: "client_host+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE client_host = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["host-1", 5000, "tie-b"],
+        expectedIndex: "idx_requests_client_host",
+      },
+      {
+        name: "harness+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE client = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["codex", 5000, "tie-b"],
+        expectedIndex: "idx_requests_client",
+      },
     ];
     for (const check of plans) {
       const steps = db.query(check.sql).all(...check.args) as Array<{ detail: string }>;

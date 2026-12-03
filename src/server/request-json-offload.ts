@@ -175,7 +175,10 @@ function nextFreeSlot(): WorkerSlot | undefined {
 function pump(): void {
   while (queue.length > 0) {
     const target = nextFreeSlot();
-    if (!target) return;
+    if (!target) {
+      if (slots.size === 0) rejectPendingQueue(new Error("request json worker unavailable"));
+      break;
+    }
     while (queue.length > 0) {
       const job = queue.shift()!;
       if (job.signal?.aborted) {

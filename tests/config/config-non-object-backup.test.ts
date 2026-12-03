@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { protectedHomeForTests } from "../../src/lib/test-home-guard";
 import { getDefaultConfig, loadConfig } from "../../src/config";
 import { pruneStaleInvalidConfigBackups } from "../../src/config/salvage";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -73,4 +74,10 @@ test("prunes stale and excess config.json.invalid-* backups while keeping active
   ]);
   expect(existsSync(configPath)).toBe(true);
   expect(existsSync(bakPath)).toBe(true);
+});
+
+test("pruneStaleInvalidConfigBackups refuses the real OpenCodex home under test", () => {
+  expect(() => pruneStaleInvalidConfigBackups(join(protectedHomeForTests(), "config.json"))).toThrow(
+    "refusing to write the real OpenCodex home",
+  );
 });

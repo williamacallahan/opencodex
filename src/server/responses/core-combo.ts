@@ -67,7 +67,7 @@ import {
 } from "../../combos";
 import { formatErrorResponse } from "../../bridge";
 import { SEND_BUDGET_EXHAUSTED_CODE } from "../../lib/errors";
-import { measureComboBaseBodyBytes, measureComboChildBodyBytes } from "./combo-body-size";
+import { createComboBodySizeTracker } from "./combo-body-size";
 import { isScopedSpendRefusal, takeScopedSpendDenial } from "./request-spend";
 import {
   expandPreviousResponseInputAsync,
@@ -769,6 +769,7 @@ export async function executeComboResponses(
   let evaluatedStrictReserve = false;
 
   let lunaStage: "off" | "reserve" | "relay" | "done" = "off";
+  const comboBodySize = createComboBodySizeTracker(body);
   let encryptedTaskRecoveryAttempted = false;
   let recoveryFailureReason: AgentTaskRecoveryFailureReason | undefined;
   let storedPool401ReplayDispatched = false;
@@ -801,6 +802,7 @@ export async function executeComboResponses(
     }
     comboPayloadReadable = true;
     comboReplaySnapshot.recoveredPlaintext = true;
+    comboBodySize.refresh();
     return true;
   };
   const pickWithWait = (pickOptions: {
@@ -1172,7 +1174,8 @@ export async function executeComboResponses(
   const ladderPolicy = comboExecutionBudgetPolicy(comboLegCount, walkHeadroom);
   expandInferenceSendBudget(options.sendBudget, ladderPolicy.maxTotalModelSends, ladderPolicy.baseSendAllowance);
   let comboSendScope = isRequestExecutionBudget(options.sendBudget) ? deriveSendBudgetScope(options.sendBudget, ladderPolicy) : undefined;
-  const { baseBodyBytes, stringSizes: bodyStringSizes } = measureComboBaseBodyBytes(body), anthropicStrikeKey = options.anthropicStrikeKey ?? {};
+  const anthropicStrikeKey = options.anthropicStrikeKey ?? {};
+  try {
   while (pick) {
     if (options.abortSignal?.aborted) return clientCancelledResponse();
     const firstComboTarget = comboTargetsDispatched === 0;
@@ -1477,7 +1480,7 @@ export async function executeComboResponses(
         },
       }) : withComboTurnStateOwner(handleOwner, () => requestDispatchers.handleResponses(childRequest, config, childLog, {
         ...options,
-        preParsedBody: childBody, preParsedBodyBytes: measureComboChildBodyBytes(body, baseBodyBytes, childBody, bodyStringSizes), preParsedStringSizes: bodyStringSizes, preParsedBodyCharged: false,
+        preParsedBody: childBody, preParsedBodyBytes: comboBodySize.measureChild(childBody), preParsedStringSizes: comboBodySize.stringSizes, preParsedBodyCharged: false,
         replayPrincipal,
         // A bridge child is a concrete route; the native source belongs to this loop only.
         ...(options.protocolSource ? { protocolSource: undefined } : {}),
@@ -1978,7 +1981,8 @@ export async function executeComboResponses(
       }
     }
   }
-    const failure = exhaustedFailure(true);
+  } finally { comboBodySize.release(); }
+  const failure = exhaustedFailure(true);
   if (
     failure === lastFailure && lastFailure?.status === 413
     && lastFailureClassifiesOverflow

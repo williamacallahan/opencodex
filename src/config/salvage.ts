@@ -5,6 +5,7 @@ import * as z from "zod/v4";
 import { CODEX_ACCOUNT_NAMESPACE_COMBO_ALIAS_COLLISION_ERROR } from "../codex/account-namespace-match";
 import { redactSecretString } from "../lib/redact";
 import { isPassiveRead } from "../lib/passive-read";
+import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
 import { hasWarnedConfigFallback, markWarnedConfigFallback } from "./warn-memo";
 import { configSchema } from "./schema/config-schema";
 import type { OcxConfig } from "../types";
@@ -253,6 +254,7 @@ export function pruneStaleInvalidConfigBackups(
   const maxAgeMs = options?.maxAgeMs ?? MAX_INVALID_CONFIG_AGE_MS;
   const now = options?.now ?? Date.now();
   const dir = dirname(configPath);
+  assertNotRealHomeUnderTest(dir);
   const prefix = `${basename(configPath)}.invalid-`;
   const backups: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
   try {
@@ -296,6 +298,7 @@ export function backupInvalidConfig(configPath: string): string | null {
   // A passive read leaves a malformed file for the Home's own load to back up (#6959).
   if (!existsSync(configPath) || isPassiveRead()) return null;
   const dir = dirname(configPath);
+  assertNotRealHomeUnderTest(dir);
   const prefix = `${basename(configPath)}.invalid-`;
   const sourceHash = sha256FileBounded(configPath);
   let existingBackups: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
