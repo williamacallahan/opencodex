@@ -99,3 +99,86 @@ export function resetKeyCooldownsForTests(providerName?: string): void {
     if (key.startsWith(prefix)) keyCooldowns.delete(key);
   }
 }
+
+export const MAX_QUOTA_COOLDOWN_MS = 32 * 24 * 60 * 60_000;
+
+export function startOfNextUtcDayMs(now = Date.now()): number {
+  const current = new Date(now);
+  return Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), current.getUTCDate() + 1, 0, 0, 0, 0);
+}
+
+export function morphUltraDailyAllowanceResetAt(
+  headers: Headers | null | undefined,
+  now = Date.now(),
+): number | undefined {
+  const value = headers?.get("x-morph-ultra-daily-allowance");
+  if (typeof value !== "string" || !value.toLowerCase().includes("exceeded")) return undefined;
+  const nextMidnight = startOfNextUtcDayMs(now);
+  return nextMidnight > now ? Math.min(nextMidnight, now + MAX_QUOTA_COOLDOWN_MS) : undefined;
+}
+
+export function parseSyntheticQuotasHeader(
+  headerValue: string | null | undefined,
+  now = Date.now(),
+): { percentRemaining: number; resetAt?: number } | undefined {
+  if (typeof headerValue !== "string" || !headerValue.trim() || headerValue.length > 16_384) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(headerValue);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const weekly = (parsed as { planWeeklyLimit?: unknown }).planWeeklyLimit;
+  if (!weekly || typeof weekly !== "object" || Array.isArray(weekly)) return undefined;
+  const percentRemaining = (weekly as { percentRemaining?: unknown }).percentRemaining;
+  if (typeof percentRemaining !== "number" || !Number.isFinite(percentRemaining)) return undefined;
+  const nextRegenRaw = (weekly as { nextRegenAt?: unknown }).nextRegenAt;
+  let resetAt: number | undefined;
+  if (typeof nextRegenRaw === "string" && nextRegenRaw.trim()) {
+    const parsedTs = Date.parse(nextRegenRaw.trim());
+    if (Number.isFinite(parsedTs) && parsedTs > now) {
+      resetAt = Math.min(parsedTs, now + MAX_QUOTA_COOLDOWN_MS);
+    }
+  }
+  return {
+    percentRemaining,
+    ...(resetAt !== undefined ? { resetAt } : {}),
+  };
+}
+
+export function responseHeaderQuotaResetAt(
+  headers: Headers | null | undefined,
+  now = Date.now(),
+): number | undefined {
+  const morphReset = morphUltraDailyAllowanceResetAt(headers, now);
+  if (morphReset !== undefined) return morphReset;
+  const synthetic = parseSyntheticQuotasHeader(headers?.get("x-synthetic-quotas"), now);
+  if (synthetic && synthetic.percentRemaining <= 0 && synthetic.resetAt !== undefined) {
+    return synthetic.resetAt;
+  }
+  return undefined;
+}
+
+/**
+ * Cool the active key immediately when response headers (including HTTP 200 Morph Ultra list-rate
+ * transitions or exhausted Synthetic headers) signal an exhausted renewable quota window.
+ */
+export function observeProviderResponseQuotaHeaders(
+  providerName: string,
+  provider: {
+    apiKey?: string;
+    apiKeyPool?: ReadonlyArray<{ id: string; key: string; disabled?: boolean }>;
+    _apiKeyAttempt?: { entryId?: string };
+  } | undefined,
+  response: Pick<Response, "headers">,
+  now = Date.now(),
+): number | undefined {
+  const resetAt = responseHeaderQuotaResetAt(response.headers, now);
+  if (resetAt === undefined || !provider) return undefined;
+  const entryId = provider._apiKeyAttempt?.entryId
+    ?? (provider.apiKeyPool ?? []).find(entry => !entry.disabled && entry.key === provider.apiKey)?.id;
+  if (!entryId) return resetAt;
+  setKeyCooldown(providerName, entryId, resetAt);
+  return resetAt;
+}

@@ -32,7 +32,7 @@ const ALLOWED_FORWARDED_CLIENT_HEADERS = new Set([
   "originator", "x-client-request-id", "x-codex-app-version", "user-agent", "x-lgw-cache-key", "x-user-id",
   // Preserve caller-supplied identifiers only when the provider explicitly opts in.
   // Do not admit arbitrary x-codex-* fields or authentication evidence.
-  "x-codex-window-id", "x-codex-installation-id",
+  "x-codex-window-id", "x-codex-installation-id", "x-session-id",
 ]);
 const MAX_FORWARDED_CLIENT_HEADERS = 64;
 

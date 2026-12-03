@@ -1192,7 +1192,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
           const fcc = (existing.functionCallingConfig ?? {}) as Record<string, unknown>;
           draftRequest.toolConfig = { ...existing, functionCallingConfig: { ...fcc, mode: "VALIDATED" } };
         }
-        const compiled = compileGoogleWireBody(draftRequest, toolSchemaProfile, toolSchemaPolicy);
+        const compiled = compileGoogleWireBody(draftRequest, toolSchemaProfile, toolSchemaPolicy, wireModelId);
         reportToolSchemaLoss(compiled.toolSchemaLossReport);
         const request = compiled.body;
         restoreGoogleToolName = compiled.restoreToolName;
@@ -1246,7 +1246,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
 
       if (provider.googleMode === "vertex") {
         if (provider.authMode === "forward") throw new Error("Vertex does not support forward authentication");
-        const compiled = compileGoogleWireBody(body, toolSchemaProfile, toolSchemaPolicy);
+        const compiled = compileGoogleWireBody(body, toolSchemaProfile, toolSchemaPolicy, routedModelId);
         reportToolSchemaLoss(compiled.toolSchemaLossReport);
         restoreGoogleToolName = compiled.restoreToolName;
         const apiKey = resolveVertexApiKey(provider.apiKey);
@@ -1318,7 +1318,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         headers["x-goog-api-key"] = apiKey;
       }
 
-      const compiled = compileGoogleWireBody(body, toolSchemaProfile, toolSchemaPolicy);
+      const compiled = compileGoogleWireBody(body, toolSchemaProfile, toolSchemaPolicy, routedModelId);
       reportToolSchemaLoss(compiled.toolSchemaLossReport);
       restoreGoogleToolName = compiled.restoreToolName;
       // A functionCall issued by another model (a combo hop, #7298) has no Gemini signature, and

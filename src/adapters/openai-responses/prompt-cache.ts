@@ -10,22 +10,21 @@ export function supportsOpenAi24hPromptCacheRetention(modelId: string): boolean 
 }
 
 /**
- * GPT-5.6 retired the legacy 24-hour retention field, and the ChatGPT backend 400s the whole
- * request when that field is present (issue #2092).
+ * Legacy 24-hour `prompt_cache_retention` was retired starting with GPT-5.6 (`5.6..5.9` and `6+`),
+ * and the canonical ChatGPT backend 400s the whole request when that field is present (issue #2092).
  *
- * The retired field is NOT translated to the replacement: 5.6 carries a different TTL contract,
- * and implicit caching still applies when the caller sent no replacement options. Inventing a
- * value here would silently change a caching decision the caller never made.
+ * The retired field is NOT translated to the replacement: newer families carry a different TTL
+ * contract, and implicit caching still applies when the caller sent no replacement options. Inventing
+ * a value here would silently change a caching decision the caller never made.
  *
- * Deliberately narrow on both axes, because a wider strip is a behavior change rather than a fix:
- * only the gpt-5.6 family (an older model may still honor the field), and only on the canonical
- * ChatGPT backend, which is the deployment that rejects it. Matching is exact-or-dashed-prefix so
- * a future `gpt-5.60` is not swept up by a bare `startsWith`.
+ * Keeps `4.1` / `5.1..5.5` (which may still honor the field) and `gpt-5.60` untouched, and limits
+ * stripping to canonical ChatGPT forward destinations that reject it.
  */
+const DEPRECATED_PROMPT_CACHE_RETENTION_MODEL = /^gpt-(?:5\.[6-9](?:$|-)|(?:[6-9]|\d{2,})(?:$|[.-]))/;
+
 export function stripDeprecatedPromptCacheRetention(body: unknown, modelId: unknown): unknown {
   if (!isPlainObject(body)) return body;
-  if (typeof modelId !== "string") return body;
-  if (modelId !== "gpt-5.6" && !modelId.startsWith("gpt-5.6-")) return body;
+  if (typeof modelId !== "string" || !DEPRECATED_PROMPT_CACHE_RETENTION_MODEL.test(modelId)) return body;
   if (!Object.hasOwn(body, "prompt_cache_retention")) return body;
   const { prompt_cache_retention: _retention, ...rest } = body;
   return rest;

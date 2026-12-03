@@ -1,5 +1,5 @@
 import { isNonReplayableResponse } from "../../lib/upstream-retry";
-import { hasKeyPoolFailover, rotateProviderTransportOn429 } from "../../providers/key-failover";
+import { hasKeyPoolFailover, readQuotaResetAt, rotateProviderTransportOn429 } from "../../providers/key-failover";
 import type { RouteResult } from "../../router";
 import type { OcxConfig, OcxParsedRequest } from "../../types";
 import { bindRouteReasoningReplayScope } from "./core-replay";
@@ -23,17 +23,22 @@ export async function rotatePassthroughKeyOn429<T>(options: {
   adapterName: string;
   budgetSpent: () => boolean;
   refetch: () => Promise<T>;
+  onResponse?: (response: Response) => void;
 }): Promise<T | undefined> {
-  const { config, route, parsed, response, adapterName, refetch } = options;
+  const { config, route, parsed, response, adapterName, refetch, onResponse } = options;
   if (response.status !== 429 || isNonReplayableResponse(response) || !hasKeyPoolFailover(route.provider)
     || route.provider._apiKeyAttempt?.distributed || options.budgetSpent()) return;
+  const peeked = await readQuotaResetAt(response);
+  const targetResponse = peeked.response;
+  if (targetResponse !== response) onResponse?.(targetResponse);
   const rotated = rotateProviderTransportOn429(config, route.providerName, route.provider, {
-    retryAfter: response.headers.get("retry-after"),
+    retryAfter: targetResponse.headers.get("retry-after"),
+    quotaResetAt: peeked.at,
     attemptedKey: route.provider.apiKey,
     promptCacheKey: parsed.options.promptCacheKey,
   });
   if (!rotated) return;
-  try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
+  try { void targetResponse.body?.cancel().catch(() => {}); } catch { /* already closed */ }
   route.provider = rotated;
   bindRouteReasoningReplayScope({ parsed, providerName: route.providerName, provider: rotated, adapterName });
   return refetch();

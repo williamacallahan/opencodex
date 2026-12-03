@@ -1,6 +1,16 @@
 import type { OcxProviderConfig, OpenRouterProviderRouting } from "../types";
 
-const ROUTING_KEYS = new Set(["order", "only", "allowFallbacks"]);
+const ROUTING_KEYS = new Set([
+  "order",
+  "only",
+  "allowFallbacks",
+  "requireParameters",
+  "sort",
+  "preferredMinThroughput",
+  "preferredMaxLatency",
+  "zdr",
+]);
+const SORT_VALUES = new Set(["price", "throughput", "latency"]);
 const MAX_PROVIDER_SLUGS = 64;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -46,7 +56,33 @@ function routingPreferenceError(value: unknown, field: string): string | null {
   if (value.allowFallbacks !== undefined && typeof value.allowFallbacks !== "boolean") {
     return `${field}.allowFallbacks must be a boolean`;
   }
-  if (value.order === undefined && value.only === undefined && value.allowFallbacks === undefined) {
+  if (value.requireParameters !== undefined && typeof value.requireParameters !== "boolean") {
+    return `${field}.requireParameters must be a boolean`;
+  }
+  if (value.sort !== undefined && (typeof value.sort !== "string" || !SORT_VALUES.has(value.sort))) {
+    return `${field}.sort must be "price", "throughput", or "latency"`;
+  }
+  if (value.preferredMinThroughput !== undefined
+    && (typeof value.preferredMinThroughput !== "number" || !Number.isFinite(value.preferredMinThroughput) || value.preferredMinThroughput < 0)) {
+    return `${field}.preferredMinThroughput must be a non-negative finite number`;
+  }
+  if (value.preferredMaxLatency !== undefined
+    && (typeof value.preferredMaxLatency !== "number" || !Number.isFinite(value.preferredMaxLatency) || value.preferredMaxLatency < 0)) {
+    return `${field}.preferredMaxLatency must be a non-negative finite number`;
+  }
+  if (value.zdr !== undefined && typeof value.zdr !== "boolean") {
+    return `${field}.zdr must be a boolean`;
+  }
+  if (
+    value.order === undefined
+    && value.only === undefined
+    && value.allowFallbacks === undefined
+    && value.requireParameters === undefined
+    && value.sort === undefined
+    && value.preferredMinThroughput === undefined
+    && value.preferredMaxLatency === undefined
+    && value.zdr === undefined
+  ) {
     return `${field} must define order, only, or allowFallbacks`;
   }
   return null;
@@ -98,5 +134,10 @@ export function openRouterProviderPayload(
     ...(preference.order ? { order: [...preference.order] } : {}),
     ...(preference.only ? { only: [...preference.only] } : {}),
     ...(preference.allowFallbacks !== undefined ? { allow_fallbacks: preference.allowFallbacks } : {}),
+    ...(preference.requireParameters !== undefined ? { require_parameters: preference.requireParameters } : {}),
+    ...(preference.sort !== undefined ? { sort: preference.sort } : {}),
+    ...(preference.preferredMinThroughput !== undefined ? { preferred_min_throughput: preference.preferredMinThroughput } : {}),
+    ...(preference.preferredMaxLatency !== undefined ? { preferred_max_latency: preference.preferredMaxLatency } : {}),
+    ...(preference.zdr !== undefined ? { zdr: preference.zdr } : {}),
   };
 }

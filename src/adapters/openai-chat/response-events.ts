@@ -223,14 +223,93 @@ export function unnamedToolCallEvent(usage?: OcxUsage): Extract<AdapterEvent, { 
   };
 }
 
-export function usageFromOpenAIChat(usage: Record<string, unknown> | undefined): OcxUsage | undefined {
-  if (!usage) return undefined;
-  const promptDetails = usage.prompt_tokens_details as Record<string, number> | undefined;
-  const completionDetails = usage.completion_tokens_details as Record<string, number> | undefined;
+const finiteNonNeg = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+const isUsageRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+export function extractOpenAIChatUsage(
+  usage: unknown,
+  timings?: unknown,
+  requireTokens = false,
+): OcxUsage | undefined {
+  if (!isUsageRecord(usage)) return undefined;
+  const opencode = isUsageRecord(usage.opencode) ? usage.opencode : undefined;
+  const opencodeTokens = opencode && isUsageRecord(opencode.tokens) ? opencode.tokens : undefined;
+  const rawPrompt = finiteNonNeg(usage.prompt_tokens) ?? finiteNonNeg(usage.input_tokens);
+  const rawOutput = finiteNonNeg(usage.completion_tokens) ?? finiteNonNeg(usage.output_tokens);
+  if (requireTokens && rawPrompt === undefined && rawOutput === undefined && !opencodeTokens) return undefined;
+
+  const promptDetails = isUsageRecord(usage.prompt_tokens_details) ? usage.prompt_tokens_details : undefined;
+  const completionDetails = isUsageRecord(usage.completion_tokens_details) ? usage.completion_tokens_details : undefined;
+
+  const ocInput = opencodeTokens ? finiteNonNeg(opencodeTokens.input) : undefined;
+  const ocOutput = opencodeTokens ? finiteNonNeg(opencodeTokens.output) : undefined;
+  const ocRead = opencodeTokens ? finiteNonNeg(opencodeTokens.cache_read) : undefined;
+  const ocWrite5m = opencodeTokens ? finiteNonNeg(opencodeTokens.cache_write_5m) : undefined;
+  const ocWrite1h = opencodeTokens ? finiteNonNeg(opencodeTokens.cache_write_1h) : undefined;
+  const ocWriteTotal = ocWrite5m !== undefined || ocWrite1h !== undefined
+    ? (ocWrite5m ?? 0) + (ocWrite1h ?? 0)
+    : undefined;
+  const ocReasoning = opencodeTokens ? finiteNonNeg(opencodeTokens.reasoning) : undefined;
+
+  // OpenCode Go/Zen excludes cache reads and writes from opencode.tokens.input; sum them back into
+  // inclusive inputTokens to uphold normalizeCostTokens's invariant (cacheRead + cacheWrite <= inputTokens).
+  const inputTokens = ocInput !== undefined
+    ? ocInput + (ocRead ?? 0) + (ocWriteTotal ?? 0)
+    : (rawPrompt ?? 0);
+  const outputTokens = ocOutput ?? rawOutput ?? 0;
+
+  const detailCached = finiteNonNeg(promptDetails?.cached_tokens);
+  const deepSeekHitCached = finiteNonNeg(usage.prompt_cache_hit_tokens);
+  const validatedHitCached = deepSeekHitCached !== undefined
+    && (rawPrompt === undefined || deepSeekHitCached <= rawPrompt)
+    ? deepSeekHitCached
+    : undefined;
+  const rawTimingsCached = isUsageRecord(timings) ? finiteNonNeg(timings.cache_n) : undefined;
+  const timingsCached = rawTimingsCached !== undefined && rawTimingsCached > 0
+    && (rawPrompt === undefined || rawTimingsCached <= rawPrompt)
+    ? rawTimingsCached
+    : undefined;
+
+  const cachedFallback = (validatedHitCached !== undefined && validatedHitCached > 0
+    ? validatedHitCached
+    : undefined) ?? timingsCached;
+  const cachedInputTokens = ocRead !== undefined
+    ? ocRead
+    : detailCached !== undefined && (detailCached > 0 || cachedFallback === undefined)
+      ? detailCached
+      : (cachedFallback ?? validatedHitCached);
+
+  const cacheCreationInputTokens = ocWriteTotal !== undefined
+    ? ocWriteTotal
+    : (finiteNonNeg(promptDetails?.cache_write_tokens) ?? finiteNonNeg(usage.cache_creation_input_tokens));
+  const reasoningOutputTokens = ocReasoning ?? finiteNonNeg(completionDetails?.reasoning_tokens);
+  const billedCost = opencode && opencode.estimated === true
+    ? undefined
+    : (finiteNonNeg(opencode?.cost) ?? finiteNonNeg(usage.cost));
+
+  const extraRaw: Record<string, unknown> = {};
+  if (usage.cache_discount !== undefined) extraRaw.cache_discount = usage.cache_discount;
+  if (isUsageRecord(usage.cost_details)) extraRaw.cost_details = usage.cost_details;
+
   return {
-    inputTokens: typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0,
-    outputTokens: typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0,
-    ...(promptDetails?.cached_tokens !== undefined ? { cachedInputTokens: promptDetails.cached_tokens } : {}),
-    ...(completionDetails?.reasoning_tokens !== undefined ? { reasoningOutputTokens: completionDetails.reasoning_tokens } : {}),
+    inputTokens,
+    outputTokens,
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(ocRead !== undefined ? { cacheReadInputTokens: ocRead } : {}),
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+    ...(ocWrite1h !== undefined ? { cacheCreation1hInputTokens: ocWrite1h } : {}),
+    ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
+    ...(billedCost !== undefined ? { providerCredits: billedCost } : {}),
+    ...(Object.keys(extraRaw).length > 0 ? { rawUsage: extraRaw } : {}),
   };
+}
+
+export function usageFromOpenAIChat(
+  usage: Record<string, unknown> | undefined,
+  timings?: Record<string, unknown>,
+): OcxUsage | undefined {
+  return extractOpenAIChatUsage(usage, timings, false);
 }

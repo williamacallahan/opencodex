@@ -162,6 +162,63 @@ describe("raw usage passthrough (openai/codex#41980 parity)", () => {
       .toMatchObject({ cache_write_tokens: 40, cache_write_1h_tokens: 40 });
   });
 
+  test("OpenAI cache_write_tokens_details (ttl_30m_tokens / ttl_12h_tokens) survives the round trip", async () => {
+    const adapter = createAdapter(provider as never);
+    const events = await collect(adapter.parseStream!(completedSse({
+      input_tokens: 100,
+      output_tokens: 5,
+      total_tokens: 105,
+      input_tokens_details: {
+        cached_tokens: 10,
+        cache_write_tokens: 50,
+        cache_write_tokens_details: { ttl_30m_tokens: 20, ttl_12h_tokens: 30 },
+      },
+    })));
+    const done = events.find(event => event.type === "done");
+    expect(done?.usage).toMatchObject({ cacheCreationInputTokens: 50, cacheCreation12hInputTokens: 30 });
+    expect(done?.usage?.rawUsage).toBeUndefined();
+    const json = buildResponseJSON([{ type: "text_delta", text: "hi" }, done!], "gpt-live");
+    expect((json.usage as { input_tokens_details: unknown }).input_tokens_details).toEqual({
+      cached_tokens: 10,
+      cache_write_tokens: 50,
+      cache_write_tokens_details: { ttl_30m_tokens: 20, ttl_12h_tokens: 30 },
+    });
+
+    const derived = await collect(adapter.parseStream!(completedSse({
+      input_tokens: 40,
+      output_tokens: 2,
+      input_tokens_details: { cache_write_tokens_details: { ttl_30m_tokens: 12, ttl_12h_tokens: 8 } },
+    })));
+    expect(derived.find(event => event.type === "done")?.usage).toMatchObject({
+      cacheCreationInputTokens: 20,
+      cacheCreation12hInputTokens: 8,
+    });
+
+    const dirtyRaw = buildResponseJSON([{
+      type: "text_delta",
+      text: "hi",
+    }, {
+      type: "done",
+      endTurn: true,
+      usage: {
+        inputTokens: 10,
+        outputTokens: 2,
+        rawUsage: {
+          input_tokens: 10,
+          output_tokens: 2,
+          input_tokens_details: {
+            cached_tokens: 0,
+            cache_write_tokens_details: { ttl_12h_tokens: "bad", vendor_note: "keep" },
+          },
+        },
+      },
+    }], "gpt-live");
+    expect((dirtyRaw.usage as { input_tokens_details: unknown }).input_tokens_details).toEqual({
+      cached_tokens: 0,
+      cache_write_tokens_details: { vendor_note: "keep" },
+    });
+  });
+
   test("empty-completion retry merge keeps the content attempt's raw usage", async () => {
     const { mergeUsage } = await import("../../src/server/responses/empty-completion-guard");
     const first = { inputTokens: 0, outputTokens: 0, rawUsage: { marker: "first" } };
@@ -171,5 +228,27 @@ describe("raw usage passthrough (openai/codex#41980 parity)", () => {
     expect(mergeUsage(second, undefined)?.rawUsage).toEqual(second.rawUsage);
     expect(mergeUsage(first, undefined)?.rawUsage).toEqual(first.rawUsage);
     expect(mergeUsage({ inputTokens: 1, outputTokens: 1 }, { inputTokens: 1, outputTokens: 1 })?.rawUsage).toBeUndefined();
+  });
+
+  test("forward mode strips deprecated prompt_cache_retention across gpt-5.7..5.9 and gpt-6+ while keeping gpt-5.60 and gpt-5.5", () => {
+    const adapter = createAdapter({
+      adapter: "openai-responses",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      authMode: "forward",
+    });
+    const parsedBase = { modelId: "gpt-5.5", context: { messages: [] }, stream: true, options: {} };
+    const meta = { headers: new Headers({ authorization: "Bearer token" }) };
+    for (const modelId of ["gpt-5.6-sol", "gpt-5.7", "gpt-5.9-mini", "gpt-6", "gpt-6.2-sol"]) {
+      const built = JSON.parse(adapter.buildRequest({
+        ...parsedBase, modelId, _rawBody: { model: modelId, prompt_cache_retention: "24h", input: "hi" },
+      }, meta).body) as { prompt_cache_retention?: string };
+      expect(built.prompt_cache_retention).toBeUndefined();
+    }
+    for (const modelId of ["gpt-5.5", "gpt-5.60"]) {
+      const built = JSON.parse(adapter.buildRequest({
+        ...parsedBase, modelId, _rawBody: { model: modelId, prompt_cache_retention: "24h", input: "hi" },
+      }, meta).body) as { prompt_cache_retention?: string };
+      expect(built.prompt_cache_retention).toBe("24h");
+    }
   });
 });

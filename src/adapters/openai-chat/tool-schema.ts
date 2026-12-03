@@ -1,4 +1,5 @@
 import { isDeepseekArtifactTarget, relaxDeepseekArtifactSchema } from "./deepseek-artifact-schema";
+import { isCanonicalCerebrasUrl } from "./prompt-cache-control";
 import { isNativeOpenAIChatTarget } from "./wire";
 import { createOpenAIChatToolNameRegistry, type OpenAIChatToolNameRegistry } from "./tool-name-registry";
 import { isXaiSchemaTarget, lookupLocalJsonPointer, normalizeXaiToolParameters } from "../xai-tool-schema";
@@ -646,17 +647,46 @@ export function toolsToChatFormat(
   return formatted.length > 0 ? formatted : undefined;
 }
 
+export function normalizeCerebrasMixedStrictTools(tools: unknown[]): unknown[] {
+  let hasStrictTrue = false;
+  let hasNonStrict = false;
+  for (const tool of tools) {
+    if (!tool || typeof tool !== "object") continue;
+    const fn = (tool as { type?: unknown; function?: unknown }).type === "function"
+      ? (tool as { function?: unknown }).function
+      : undefined;
+    if (!fn || typeof fn !== "object" || Array.isArray(fn)) continue;
+    if ((fn as { strict?: unknown }).strict === true) hasStrictTrue = true;
+    else hasNonStrict = true;
+    if (hasStrictTrue && hasNonStrict) break;
+  }
+  if (!hasStrictTrue || !hasNonStrict) return tools;
+  return tools.map(tool => {
+    if (!tool || typeof tool !== "object") return tool;
+    const fn = (tool as { type?: unknown; function?: unknown }).type === "function"
+      ? (tool as { function?: unknown }).function
+      : undefined;
+    if (!fn || typeof fn !== "object" || Array.isArray(fn) || !Object.hasOwn(fn, "strict")) return tool;
+    const { strict: _omitted, ...restFn } = fn as Record<string, unknown>;
+    return { ...tool, function: restFn };
+  });
+}
+
 export function toolsToChatFormatForProvider(
   parsed: OcxParsedRequest,
   provider: OcxProviderConfig,
   registry: OpenAIChatToolNameRegistry = createOpenAIChatToolNameRegistry(parsed.context.tools),
 ): unknown[] | undefined {
   const base = toolsToChatFormat(parsed, provider, registry);
+  if (!base) return base;
+  const cerebrasNormalized = isCanonicalCerebrasUrl(provider.baseUrl)
+    ? normalizeCerebrasMixedStrictTools(base)
+    : base;
   const azureChat = isAzureOpenAiChatTarget(provider);
   const zenChat = shouldSanitizeZenToolParameters(provider);
   const claudeChat = isClaudeModelId(parsed._wireModelOverride ?? parsed.modelId);
-  if (!base || (!zenChat && !azureChat && !claudeChat)) return base;
-  return base.map(tool => {
+  if (!zenChat && !azureChat && !claudeChat) return cerebrasNormalized;
+  return cerebrasNormalized.map(tool => {
     if (!tool || typeof tool !== "object") return tool;
     const functionDef = (tool as { function?: Record<string, unknown> }).function;
     if (!functionDef || typeof functionDef !== "object") return tool;

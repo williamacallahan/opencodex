@@ -32,7 +32,7 @@ import {
   type ProviderEgressBinding,
 } from "../../lib/provider-egress";
 import { redactSecretString } from "../../lib/redact";
-import { clearApiKeyProbeLease } from "../../providers/api-key-cooldowns";
+import { clearApiKeyProbeLease, observeProviderResponseQuotaHeaders } from "../../providers/api-key-cooldowns";
 import { attachCredentialMask, outboundCredentials, physicalCredentialMasks } from "../../lib/outbound-credential-registry";
 import { compressUpstreamRequestBody, isCanonicalCodexResponsesUrl } from "./request-compression";
 import {
@@ -285,11 +285,21 @@ export function sendWithConnectionPolicy(
   if (!deferDispatchReceipt && !ownsDispatchReceipt(egress?.provider)) settlePhysicalDispatch(init);
   (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_OBSERVER]?.(target, headers);
   // Remember only credentials that passed the final dispatch invariant.
-  const mask = outboundCredentials().remember(headers, egress?.provider.headers);
-  const apiKeyEntryId = (egress?.provider as Pick<OcxProviderConfig, "_apiKeyAttempt"> | undefined)?._apiKeyAttempt?.entryId;
+  // An inner execute() pass inside a reselecting dispatchOverride carries the pre-rotation egress
+  // binding; the outer sendWithConnectionPolicy owns quota headers and probe-lease clearing.
+  const activeEgress = alreadyDecided ? undefined : egress;
+  const mask = outboundCredentials().remember(headers, activeEgress?.provider.headers);
+  const apiKeyEntryId = (activeEgress?.provider as Pick<OcxProviderConfig, "_apiKeyAttempt"> | undefined)?._apiKeyAttempt?.entryId;
   return physicalFetch(input, physicalInit).then(response => {
-    if (response.ok && egress && apiKeyEntryId) {
-      clearApiKeyProbeLease(egress.providerName, apiKeyEntryId);
+    const quotaCooldownAt = activeEgress
+      ? observeProviderResponseQuotaHeaders(
+        activeEgress.providerName,
+        activeEgress.provider as Pick<OcxProviderConfig, "apiKey" | "apiKeyPool" | "_apiKeyAttempt">,
+        response,
+      )
+      : undefined;
+    if (response.ok && activeEgress && apiKeyEntryId && quotaCooldownAt === undefined) {
+      clearApiKeyProbeLease(activeEgress.providerName, apiKeyEntryId);
     }
     return attachCredentialMask(response, mask);
   });

@@ -143,3 +143,57 @@ describe("auto mode server review: dangerous-tool-use beta and safeguards", () =
     expect(built.wireBody).not.toHaveProperty("safeguards");
   });
 });
+
+describe("server-side compaction betas and fields", () => {
+  const COMPACT = "compact-2026-01-12";
+  const COMPACT_ON_DEMAND = "compact-2026-09-04";
+  const compactSource = Object.freeze({
+    ...source,
+    context_management: Object.freeze({
+      edits: [{ type: "clear_tool_uses_20250919" }, { type: "compact_20260112", trigger: { type: "input_tokens", value: 120000 } }],
+    }),
+    compaction: Object.freeze({ enabled: true, pause_after_compaction: false }),
+  });
+
+  test("pairs compact_* edits with compact-2026-01-12 and top-level compaction with compact-2026-09-04", () => {
+    const both = buildAnthropicMessagesPassthroughRequest(
+      provider, "claude-opus-5-5", compactSource, undefined,
+      { callerAnthropicBeta: `${CONTEXT},${COMPACT},${COMPACT_ON_DEMAND}`, clientIdentity: observed },
+    );
+    expect(new Headers(both.headers).get("anthropic-beta")?.split(",")).toEqual([CONTEXT, COMPACT, COMPACT_ON_DEMAND]);
+    expect(both.wireBody.context_management).toEqual(compactSource.context_management);
+    expect(both.wireBody.compaction).toEqual(compactSource.compaction);
+
+    const ctxOnly = buildAnthropicMessagesPassthroughRequest(
+      provider, "claude-opus-5-5", compactSource, undefined,
+      { callerAnthropicBeta: CONTEXT, clientIdentity: observed },
+    );
+    expect(ctxOnly.wireBody.context_management).toEqual({ edits: [{ type: "clear_tool_uses_20250919" }] });
+    expect(ctxOnly.wireBody).not.toHaveProperty("compaction");
+
+    const compactOnly = buildAnthropicMessagesPassthroughRequest(
+      provider, "claude-opus-5-5", compactSource, undefined,
+      { callerAnthropicBeta: COMPACT, clientIdentity: observed },
+    );
+    expect(compactOnly.wireBody.context_management).toEqual({
+      edits: [{ type: "compact_20260112", trigger: { type: "input_tokens", value: 120000 } }],
+    });
+
+    const compactOnlyEditBody = {
+      ...source,
+      context_management: { edits: [{ type: "compact_20260112" }] },
+    };
+    const stripped = buildAnthropicMessagesPassthroughRequest(
+      provider, "claude-opus-5-5", compactOnlyEditBody, undefined,
+      { callerAnthropicBeta: CONTEXT, clientIdentity: observed },
+    );
+    expect(stripped.wireBody).not.toHaveProperty("context_management");
+
+    const compatible = buildAnthropicMessagesPassthroughRequest(
+      { ...provider, baseUrl: "https://compatible.example" }, "claude-opus-5-5", compactSource, undefined,
+      { callerAnthropicBeta: `${CONTEXT},${COMPACT},${COMPACT_ON_DEMAND}`, clientIdentity: observed },
+    );
+    expect(compatible.wireBody).not.toHaveProperty("context_management");
+    expect(compatible.wireBody).not.toHaveProperty("compaction");
+  });
+});

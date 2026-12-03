@@ -13,6 +13,7 @@ type JsonObject = Record<string, unknown>;
 
 const GOOGLE_TOOL_NAME = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const GOOGLE_THINKING_LEVELS = new Set(["minimal", "low", "medium", "high"]);
+const GOOGLE_NO_MINIMAL_THINKING_MODEL = /^(?:models\/)?gemini-(?:4(?:-|$)|3\.8-flash(?:-|$))/i;
 
 export class GoogleToolSchemaPolicyError extends Error {
   readonly phase = "initial" as const;
@@ -148,7 +149,7 @@ function finiteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-function compileGenerationConfig(value: unknown): JsonObject | undefined {
+function compileGenerationConfig(value: unknown, modelId?: string): JsonObject | undefined {
   if (!isObject(value)) return undefined;
   const out: JsonObject = {};
   const maxOutputTokens = finiteNumber(value.maxOutputTokens);
@@ -167,9 +168,12 @@ function compileGenerationConfig(value: unknown): JsonObject | undefined {
     const thinking: JsonObject = {};
     if (typeof value.thinkingConfig.thinkingLevel === "string") {
       const raw = value.thinkingConfig.thinkingLevel.toLowerCase();
-      const thinkingLevel = GOOGLE_THINKING_LEVELS.has(raw)
+      let thinkingLevel = GOOGLE_THINKING_LEVELS.has(raw)
         ? raw
         : (["xhigh", "max", "ultra"].includes(raw) ? "high" : undefined);
+      if (thinkingLevel === "minimal" && modelId && GOOGLE_NO_MINIMAL_THINKING_MODEL.test(modelId.trim())) {
+        thinkingLevel = "low";
+      }
       if (thinkingLevel) thinking.thinkingLevel = thinkingLevel;
     }
     const rawBudget = finiteNumber(value.thinkingConfig.thinkingBudget ?? value.thinkingConfig.thinking_budget);
@@ -221,6 +225,7 @@ export function compileGoogleWireBody(
   input: unknown,
   profile: GoogleToolSchemaProfile = { endpointClass: "ai-studio" },
   policy: GoogleToolSchemaPolicy = "compatible",
+  modelId?: string,
 ): {
   body: JsonObject;
   restoreToolName: (name: string) => string;
@@ -240,7 +245,7 @@ export function compileGoogleWireBody(
   if (policy === "reject-lossy" && (toolSchemaLossReport.lossy || toolSchemaLossReport.uncertainComparisons > 0)) {
     throw new GoogleToolSchemaPolicyError(toolSchemaLossReport);
   }
-  const generationConfig = compileGenerationConfig(source.generationConfig);
+  const generationConfig = compileGenerationConfig(source.generationConfig, modelId);
   if (generationConfig) body.generationConfig = generationConfig;
   const toolConfig = compileToolConfig(source.toolConfig, names.toWire);
   if (toolConfig) body.toolConfig = toolConfig;

@@ -9,6 +9,12 @@ import {
   providerFetch,
   sendWithConnectionPolicy,
 } from "../../src/server/responses/fetch-helpers";
+import {
+  claimApiKeyProbeIfExpired,
+  getKeyCooldownUntil,
+  resetKeyCooldownsForTests,
+  setKeyCooldown,
+} from "../../src/providers/api-key-cooldowns";
 import { PROXY_ENV_KEYS } from "../../src/lib/proxy-env";
 import type { OcxProviderConfig } from "../../src/types";
 import { BOUNDED_WS_RUNTIME, streamingInit } from "../helpers/ws-upstream-fixtures";
@@ -31,6 +37,7 @@ afterEach(() => {
     else process.env[key] = previous;
   }
   __resetEgressWebsocketDowngradeNotices();
+  resetKeyCooldownsForTests();
 });
 
 const TARGET = "https://api.provider.example/v1/responses";
@@ -279,6 +286,51 @@ describe("per-provider egress on the inference dispatch", () => {
       expect(captured.calls).toEqual([{ url: TARGET, proxy: false }]);
     } finally {
       captured.restore();
+    }
+  });
+
+  test("an override rotating to a fresh API key leaves the pre-rotation key cooldown and probe lease isolated", async () => {
+    for (const key of proxyKeys) delete process.env[key];
+    const originalFetch = globalThis.fetch;
+    let nextResponse = () => new Response("{}", { status: 200 });
+    globalThis.fetch = mock(async () => nextResponse()) as unknown as typeof globalThis.fetch;
+    try {
+      const expiredAt = Date.now() - 1_000;
+      setKeyCooldown("vendor-pool", "key-a", expiredAt);
+      expect(claimApiKeyProbeIfExpired("vendor-pool", "key-a")).toBe(true);
+
+      const keyA: OcxProviderConfig = {
+        ...provider({ apiKey: "sk-a" }),
+        _apiKeyAttempt: { entryId: "key-a" },
+      };
+      const keyB: OcxProviderConfig = {
+        ...provider({ apiKey: "sk-b" }),
+        _apiKeyAttempt: { entryId: "key-b" },
+      };
+      await providerFetch(keyA, undefined, {
+        providerName: "vendor-pool",
+        dispatchOverride: (input, init, execute) =>
+          sendWithConnectionPolicy(execute, input, init, { providerName: "vendor-pool", provider: keyB }),
+      })(TARGET, { method: "POST", body: "{}" });
+      expect(getKeyCooldownUntil("vendor-pool", "key-a")).not.toBeNull();
+
+      resetKeyCooldownsForTests("vendor-pool");
+      const futureIso = new Date(Date.now() + 3_600_000).toISOString();
+      nextResponse = () => new Response("{}", {
+        status: 200,
+        headers: {
+          "x-synthetic-quotas": JSON.stringify({ planWeeklyLimit: { percentRemaining: 0, nextRegenAt: futureIso } }),
+        },
+      });
+      await providerFetch(keyA, undefined, {
+        providerName: "vendor-pool",
+        dispatchOverride: (input, init, execute) =>
+          sendWithConnectionPolicy(execute, input, init, { providerName: "vendor-pool", provider: keyB }),
+      })(TARGET, { method: "POST", body: "{}" });
+      expect(getKeyCooldownUntil("vendor-pool", "key-a")).toBeNull();
+      expect(getKeyCooldownUntil("vendor-pool", "key-b")).not.toBeNull();
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

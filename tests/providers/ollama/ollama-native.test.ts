@@ -649,4 +649,21 @@ describe("ollama-native commentary validation and replay ownership", () => {
     expect(messages[4].thinking).toBe("Checking.");
     expect(messages[0].tool_calls[0].function.arguments).toEqual({ cmd: "pwd" });
   });
+
+  test("emits configured keepAlive duration or numeric value as keep_alive on native /api/chat bodies", () => {
+    const withDuration = createOllamaNativeAdapter(ollamaProvider({ keepAlive: "30m" })).buildRequest(parsedWith([
+      { role: "user", content: "hi" },
+    ]));
+    expect(JSON.parse(withDuration.body as string).keep_alive).toBe("30m");
+
+    const withPermanent = createOllamaNativeAdapter(ollamaProvider({ keepAlive: -1 })).buildRequest(parsedWith([
+      { role: "user", content: "hi" },
+    ]));
+    expect(JSON.parse(withPermanent.body as string).keep_alive).toBe(-1);
+
+    const withoutKeepAlive = createOllamaNativeAdapter(ollamaProvider()).buildRequest(parsedWith([
+      { role: "user", content: "hi" },
+    ]));
+    expect(JSON.parse(withoutKeepAlive.body as string)).not.toHaveProperty("keep_alive");
+  });
 });

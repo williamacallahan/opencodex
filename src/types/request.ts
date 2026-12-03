@@ -588,6 +588,8 @@ export interface OcxUrlCitation {
  *   the provider reports both; reads mirror `cachedInputTokens`.
  * - `cacheCreation1hInputTokens` is the 1-hour-TTL subset of `cacheCreationInputTokens`
  *   (Anthropic `cache_creation.ephemeral_1h_input_tokens`), priced at the 1h write tier.
+ * - `cacheCreation12hInputTokens` is the 12-hour-TTL subset of `cacheCreationInputTokens`
+ *   (OpenAI `input_tokens_details.cache_write_tokens_details.ttl_12h_tokens`), priced at 2.5x input.
  * - `totalTokens` = inputTokens + outputTokens. Never re-add cache detail on top.
  */
 export interface OcxUsage {
@@ -606,6 +608,7 @@ export interface OcxUsage {
   cacheReadInputTokens?: number;
   cacheCreationInputTokens?: number;
   cacheCreation1hInputTokens?: number;
+  cacheCreation12hInputTokens?: number;
   reasoningOutputTokens?: number;
   estimated?: boolean;
   /**

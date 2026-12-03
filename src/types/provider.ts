@@ -26,6 +26,16 @@ export interface OpenRouterProviderRouting {
   only?: string[];
   /** Whether OpenRouter may use providers outside `order`. Defaults to OpenRouter's policy. */
   allowFallbacks?: boolean;
+  /** Only route to providers supporting all parameters supplied in the request. */
+  requireParameters?: boolean;
+  /** OpenRouter routing priority when ordering eligible providers. */
+  sort?: "price" | "throughput" | "latency";
+  /** Minimum throughput floor (tokens/s) preferred when selecting OpenRouter endpoints. */
+  preferredMinThroughput?: number;
+  /** Maximum latency ceiling (seconds) preferred when selecting OpenRouter endpoints. */
+  preferredMaxLatency?: number;
+  /** Restrict OpenRouter routing to Zero Data Retention endpoints. */
+  zdr?: boolean;
 }
 
 export interface VercelGatewayRouting {
@@ -1254,4 +1264,6 @@ export interface OcxProviderConfig {
    * loopback-origin or origin-less callers.
    */
   nativeLocalExec?: "off" | "codex-sandbox" | "on";
+  /** Ollama native `/api/chat` `keep_alive` duration or number (e.g. `"30m"` or `-1`). */
+  keepAlive?: string | number;
 }

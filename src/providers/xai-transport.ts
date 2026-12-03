@@ -54,7 +54,6 @@ export type OcxProviderTransport = OcxProviderConfig & {
 const XAI_GROK_CLI_HEADERS: Readonly<Record<string, string>> = {
   [XAI_GROK_COMPATIBILITY.headers.clientIdentifier]: "opencodex",
   [XAI_GROK_COMPATIBILITY.headers.clientVersion]: XAI_GROK_CLIENT_VERSION,
-  [XAI_GROK_COMPATIBILITY.headers.tokenAuth]: "xai-grok-cli",
   [XAI_GROK_COMPATIBILITY.headers.authenticateResponse]: "authenticate-response",
 };
 

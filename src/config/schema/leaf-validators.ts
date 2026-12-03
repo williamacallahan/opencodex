@@ -468,6 +468,7 @@ export const providerConfigSchema = z.object({
   xaiResponsesXSearch: z.boolean().optional(),
   xaiResponsesDefaultVersion: z.number().int().positive().optional().catch(undefined),
   zaiResponsesDefaultVersion: z.number().int().positive().optional().catch(undefined),
+  keepAlive: z.union([z.string().min(1), z.number().finite()]).optional(),
 }).passthrough().superRefine((provider, ctx) => {
   if (provider.projectContext !== undefined && provider.adapter !== "command-code") {
     ctx.addIssue({ code: "custom", path: ["projectContext"], message: "projectContext is supported only by the command-code adapter" });

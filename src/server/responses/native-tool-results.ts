@@ -51,7 +51,14 @@ function output(value: unknown): void {
     if (!record(part)) invalid();
     if (part.prompt_cache_breakpoint !== undefined) {
       if (!record(part.prompt_cache_breakpoint) || part.prompt_cache_breakpoint.mode !== "explicit") invalid();
-      keys(part.prompt_cache_breakpoint, ["mode"]);
+      keys(part.prompt_cache_breakpoint, ["mode", "ttl"]);
+      if (
+        part.prompt_cache_breakpoint.ttl !== undefined
+        && part.prompt_cache_breakpoint.ttl !== "30m"
+        && part.prompt_cache_breakpoint.ttl !== "12h"
+      ) {
+        invalid();
+      }
     }
     if (part.type === "input_text") {
       keys(part, ["type", "text", "prompt_cache_breakpoint"]);
