@@ -21,7 +21,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { parseRequest } from "../../src/responses/parser";
 import { routeModel } from "../../src/router";
 import { applyFinalRouteRequestNormalization } from "../../src/server/responses/core-normalize";
-import type { RequestLogContext } from "../../src/server/request-log";
+import { addFinalRequestLog, noteProviderAttemptSend, recordKeyAttemptUsage, type RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { executeComboResponses } from "../../src/server/responses/core-combo";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
@@ -603,5 +603,225 @@ describe("explicit native-continuation spend identity", () => {
     expect(abandons()).not.toContain(sendAlias(explicit.sendId));
     expect(f.tracker.ensureSeed!(explicitTarget())).toBe(explicit);
     f.tracker.settle(undefined);
+  });
+
+  test("addFinalRequestLog settles from key-rotated attempt usage when logCtx.usage is unset, and marks usage-less or stale-retry failures lost", () => {
+    const journal = memoryJournal();
+    const ledger = createSpendReservationLedger({
+      journal,
+      policy: { ...DEFAULT_SPEND_RESERVATION_POLICY, root: { maxTokens: 1_000 }, maxTrackedSends: 2 },
+    });
+    // 1. Key-rotated real attempt usage settles cleanly when logCtx.usage wasn't populated.
+    const tracker = createRequestSpendTracker(logContext(), "root-attempt-fallback", ledger);
+    const budget = createRequestExecutionBudget(undefined, "lr-attempt-fallback", tracker);
+    const booking = budget.reserveDispatch({ sendClass: "initial", targetKey: "p|m", countedExternally: true });
+    if (!booking.allowed) throw new Error("expected reservation");
+    booking.permit.assumeCharge();
+
+    const activeAttempt = {
+      ordinal: 1,
+      provider: "openai",
+      model: "gpt-6.2-sol",
+      adapter: "openai-responses",
+      status: 200,
+      durationMs: 25,
+      sendCount: 0,
+      usageStatus: "unreported" as const,
+      recoveryKinds: [],
+    };
+    const keyCtx: RequestLogContext = {
+      model: "openai/gpt-6.2-sol",
+      provider: "openai",
+      spendTracker: tracker,
+      executionBudget: budget,
+      usageLogInputTokens: 100,
+      spendOutputCeilingTokens: 400,
+      activeAttempt,
+      attempts: [activeAttempt],
+    };
+    noteProviderAttemptSend(keyCtx, "openai", {
+      adapter: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+      authMode: "key",
+      apiKey: "k1",
+      apiKeyPool: [{ id: "k1", key: "k1" }],
+    }, 100);
+    recordKeyAttemptUsage(keyCtx, { inputTokens: 200, outputTokens: 50, totalTokens: 250 });
+    addFinalRequestLog("ocx-key-fallback", Date.now(), keyCtx, 200, undefined, () => {});
+    expect(ledger.snapshot("root", "root-attempt-fallback")).toMatchObject({ settled: 250, reserved: 0, unresolved: 0 });
+    const kinds = journal.lines.map(line => (JSON.parse(line) as { kind: string }).kind);
+    expect(kinds).toContain("settle");
+    expect(kinds).not.toContain("lost");
+    expect(kinds).toContain("forget");
+    expect(ledger.reserve({ sendId: "follow-up", scopes: { rootId: "root-other" }, inputTokens: 10, outputCeilingTokens: 0 }).reserved).toBe(true);
+
+    // 2. Failed usage-less send with inputTokenEstimate must resolve as markLost, NEVER settle on synthetic estimate.
+    const lostTracker = createRequestSpendTracker({ ...logContext(), usageLogInputTokens: 120, spendOutputCeilingTokens: 400 }, "root-estim-lost", ledger);
+    const lostBudget = createRequestExecutionBudget(undefined, "lr-estim-lost", lostTracker);
+    const lostBooking = lostBudget.reserveDispatch({ sendClass: "initial", targetKey: "p|m", countedExternally: true });
+    if (!lostBooking.allowed) throw new Error("expected reservation");
+    lostBooking.permit.assumeCharge();
+    const failedAttempt = {
+      ordinal: 1,
+      provider: "combo",
+      model: "gpt-6.2-sol",
+      adapter: "openai-responses",
+      status: 502,
+      durationMs: 25,
+      sendCount: 1,
+      inputTokenEstimate: 120,
+      usageStatus: "unreported" as const,
+      recoveryKinds: [],
+    };
+    addFinalRequestLog("ocx-estim-lost", Date.now(), {
+      model: "combo/test",
+      provider: "combo",
+      comboId: "test",
+      spendTracker: lostTracker,
+      executionBudget: lostBudget,
+      usageLogInputTokens: 120,
+      spendOutputCeilingTokens: 400,
+      activeAttempt: failedAttempt,
+      attempts: [failedAttempt],
+    }, 502, undefined, () => {});
+    expect(ledger.snapshot("root", "root-estim-lost")).toMatchObject({ settled: 0, reserved: 0, unresolved: 520 });
+
+    // 3. Same-key combo retry (sendCount > 1) where adoptFailedChildLog cleared logCtx.usage
+    //    must markLost even if attempts.at(-1).usage carries an earlier send's childLog.usage.
+    const retryTracker = createRequestSpendTracker({ ...logContext(), usageLogInputTokens: 150, spendOutputCeilingTokens: 300 }, "root-retry-lost", ledger);
+    const retryBudget = createRequestExecutionBudget(undefined, "lr-retry-lost", retryTracker);
+    const retryBooking = retryBudget.reserveDispatch({ sendClass: "initial", targetKey: "p|m", countedExternally: true });
+    if (!retryBooking.allowed) throw new Error("expected reservation");
+    retryBooking.permit.assumeCharge();
+    addFinalRequestLog("ocx-retry-lost", Date.now(), {
+      model: "combo/test",
+      provider: "combo",
+      comboId: "test",
+      spendTracker: retryTracker,
+      executionBudget: retryBudget,
+      usageLogInputTokens: 150,
+      spendOutputCeilingTokens: 300,
+      attempts: [{
+        ordinal: 1,
+        provider: "openai",
+        model: "gpt-6.2-sol",
+        adapter: "openai-responses",
+        status: 502,
+        durationMs: 25,
+        sendCount: 2,
+        usageStatus: "reported",
+        usage: { inputTokens: 80, outputTokens: 10, totalTokens: 90 },
+        recoveryKinds: [],
+      }],
+    }, 502, undefined, () => {});
+    expect(ledger.snapshot("root", "root-retry-lost")).toMatchObject({ settled: 0, reserved: 0, unresolved: 450 });
+  });
+
+  test("failed ordinary resolve append queues before forgetResolved and retries on subsequent ledger activity", () => {
+    const rawLines: string[] = [];
+    let failOnce = true;
+    const flakyJournal: SpendJournal = {
+      read: () => [...rawLines],
+      append: (line: string) => {
+        const parsed = JSON.parse(line) as { kind: string };
+        if (failOnce && parsed.kind === "settle") {
+          failOnce = false;
+          throw new Error("ENOSPC: transient");
+        }
+        rawLines.push(line);
+      },
+      rewrite: (next: string[]) => { rawLines.splice(0, rawLines.length, ...next); },
+    };
+    const ledger = createSpendReservationLedger({ journal: flakyJournal, policy: DEFAULT_SPEND_RESERVATION_POLICY });
+    const tracker = createRequestSpendTracker(logContext(), "root-flaky", ledger);
+    const budget = createRequestExecutionBudget(undefined, "lr-flaky", tracker);
+    const booking = budget.reserveDispatch({ sendClass: "initial", targetKey: "p|m" });
+    if (!booking.allowed) throw new Error("expected reservation");
+    booking.permit.use();
+    // Inject a second failing append right at settle -> forgetResolved fails, settle is queued ahead of forget.
+    let failSecondSettle = true;
+    flakyJournal.append = (line: string) => {
+      const parsed = JSON.parse(line) as { kind: string };
+      if (failSecondSettle && parsed.kind === "settle") {
+        failSecondSettle = false;
+        throw new Error("ENOSPC: transient on settle");
+      }
+      rawLines.push(line);
+    };
+    const tracker2 = createRequestSpendTracker(logContext(), "root-flaky-2", ledger);
+    const budget2 = createRequestExecutionBudget(undefined, "lr-flaky-2", tracker2);
+    const b2 = budget2.reserveDispatch({ sendClass: "initial", targetKey: "p|m" });
+    if (!b2.allowed) throw new Error("expected reserve b2");
+    b2.permit.use();
+    tracker2.settle({ inputTokens: 40, outputTokens: 10 });
+    // Now force another reserve+settle where forget fails too so flushPending ordering is proved on disk.
+    let blockForgetOnce = true;
+    let failSettleOnce = true;
+    flakyJournal.append = (line: string) => {
+      const parsed = JSON.parse(line) as { kind: string };
+      if (failSettleOnce && parsed.kind === "settle") {
+        failSettleOnce = false;
+        throw new Error("ENOSPC: settle fail");
+      }
+      if (blockForgetOnce && parsed.kind === "forget") {
+        blockForgetOnce = false;
+        throw new Error("ENOSPC: forget fail");
+      }
+      rawLines.push(line);
+    };
+    const beforeLines = rawLines.length;
+    const t3 = createRequestSpendTracker(logContext(), "root-flaky-3", ledger);
+    const bud3 = createRequestExecutionBudget(undefined, "lr-flaky-3", t3);
+    const b3 = bud3.reserveDispatch({ sendClass: "initial", targetKey: "p|m" });
+    if (!b3.allowed) throw new Error("expected reserve b3");
+    b3.permit.use();
+    t3.settle({ inputTokens: 60, outputTokens: 20 });
+    const preFlushSlice = rawLines.slice(beforeLines).map(l => JSON.parse(l) as { kind: string; send?: string });
+    const t3Send = preFlushSlice.find(r => r.kind === "reserve")?.send;
+    expect(t3Send).toBeDefined();
+    expect(preFlushSlice.some(r => r.send === t3Send && r.kind === "forget")).toBe(false);
+    // Next ledger activity flushes settle -> forget in order.
+    ledger.reserve({ sendId: "trigger-cleanup", scopes: { rootId: "root-other" }, inputTokens: 1, outputCeilingTokens: 0 });
+    const replayed = createSpendReservationLedger({ journal: flakyJournal, policy: DEFAULT_SPEND_RESERVATION_POLICY });
+    expect(replayed.snapshot("root", "root-flaky-3")).toMatchObject({ settled: 80, reserved: 0, unresolved: 0 });
+    const r3Records = rawLines.slice(beforeLines).map(l => JSON.parse(l) as { kind: string; send?: string }).filter(r => r.send === t3Send);
+    const settleIdx = r3Records.findIndex(r => r.kind === "settle");
+    const forgetIdx = r3Records.findIndex(r => r.kind === "forget");
+    expect(settleIdx).toBeGreaterThanOrEqual(0);
+    expect(forgetIdx).toBeGreaterThan(settleIdx);
+  });
+
+  test("ordinary settlement and refund release resolved send slots immediately", () => {
+    const journal = memoryJournal();
+    const ledger = createSpendReservationLedger({
+      journal,
+      policy: { ...DEFAULT_SPEND_RESERVATION_POLICY, maxTrackedSends: 1 },
+    });
+    for (let i = 0; i < 3; i++) {
+      const tracker = createRequestSpendTracker(logContext(), `root-ord-${i}`, ledger);
+      const budget = createRequestExecutionBudget(undefined, `lr-ord-${i}`, tracker);
+      const first = budget.reserveDispatch({ sendClass: "initial", targetKey: "p|m" });
+      if (!first.allowed) throw new Error(`expected reserve before release on turn ${i}`);
+      first.permit.release();
+      const second = budget.reserveDispatch({ sendClass: "initial", targetKey: "p|m" });
+      if (!second.allowed) throw new Error(`expected reserve after refund forget on turn ${i}`);
+      second.permit.use();
+      tracker.settle({ inputTokens: 40, outputTokens: 10 });
+      expect(ledger.snapshot("root", `root-ord-${i}`)).toMatchObject({ settled: 50, reserved: 0, unresolved: 0 });
+    }
+  });
+
+  test("settling an uncharged tracker never opens the shared spend ledger", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ocx-spend-lazy-settle-"));
+    const previousHome = process.env.OPENCODEX_HOME;
+    process.env.OPENCODEX_HOME = dir;
+    try {
+      const tracker = createRequestSpendTracker(logContext(), "root-uncharged");
+      expect(() => tracker.settle(undefined)).not.toThrow();
+    } finally {
+      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousHome;
+      removeTreeWithRetry(dir);
+    }
   });
 });
