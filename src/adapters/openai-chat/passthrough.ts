@@ -5,6 +5,7 @@ import {
   applyMorphSessionAffinity,
   applyOpenRouterAutoRequireParameters,
   applyZaiPreservedThinking,
+  dashScopeWireControlPermissions,
   isCanonicalCerebrasUrl,
   isCanonicalDashScopeUrl,
   isCanonicalOpenRouterUrl,
@@ -154,10 +155,11 @@ export function buildOpenAIChatPassthroughRequest(
     body,
   });
   let reasoningLog = explicitReasoning.handled ? explicitReasoning.reasoningLog : undefined;
+  const capabilities = resolveReasoningCapabilities(provider, modelId);
   // A native caller's own thinking object is already in the upstream wire shape. Forward it only
   // on a provider-declared toggle wire, below an explicit reasoning.enabled but above a default.
   if (!reasoningDisabled && toggleWire && independentControls
-    && resolveReasoningCapabilities(provider, modelId).supportsThinkingToggle !== false
+    && capabilities.supportsThinkingToggle !== false
     && explicitThinkingEnabled === undefined
     && rawBody.thinking !== undefined) {
     body.thinking = rawBody.thinking;
@@ -166,23 +168,25 @@ export function buildOpenAIChatPassthroughRequest(
   if (isCanonicalOpenRouterUrl(provider.baseUrl)) {
     const sessionId = sanitizeSessionId(rawBody.session_id) ?? sanitizeSessionId(incomingHeaders?.get("x-session-id"));
     if (sessionId !== undefined) body.session_id = sessionId;
-    if (!reasoningDisabled && rawBody.reasoning !== null && typeof rawBody.reasoning === "object" && !Array.isArray(rawBody.reasoning)) {
-      const existingReasoning = body.reasoning !== null && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
-        ? body.reasoning as Record<string, unknown>
-        : undefined;
-      body.reasoning = existingReasoning
-        ? { ...(rawBody.reasoning as Record<string, unknown>), ...existingReasoning }
+    const openRouterBodyReasoning = body.reasoning !== null && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
+      ? body.reasoning as Record<string, unknown>
+      : undefined;
+    if (!reasoningDisabled && (!explicitReasoning.handled || openRouterBodyReasoning !== undefined)
+      && rawBody.reasoning !== null && typeof rawBody.reasoning === "object" && !Array.isArray(rawBody.reasoning)) {
+      body.reasoning = openRouterBodyReasoning
+        ? { ...(rawBody.reasoning as Record<string, unknown>), ...openRouterBodyReasoning }
         : { ...(rawBody.reasoning as Record<string, unknown>) };
     }
   }
   if (isCanonicalDashScopeUrl(provider.baseUrl)) {
-    if (!reasoningDisabled) {
-      if (typeof rawBody.enable_thinking === "boolean" && body.enable_thinking === undefined) {
-        body.enable_thinking = rawBody.enable_thinking;
-      }
-      if (typeof rawBody.thinking_budget === "number" && body.thinking_budget === undefined) {
-        body.thinking_budget = rawBody.thinking_budget;
-      }
+    const { allowToggle, allowBudget } = dashScopeWireControlPermissions({
+      provider, modelId, hasTools, reasoningDisabled, body,
+    });
+    if (allowToggle && typeof rawBody.enable_thinking === "boolean" && body.enable_thinking === undefined) {
+      body.enable_thinking = rawBody.enable_thinking;
+    }
+    if (allowBudget && typeof rawBody.thinking_budget === "number" && body.thinking_budget === undefined) {
+      body.thinking_budget = rawBody.thinking_budget;
     }
     if (rawBody.cache_control !== undefined) body.cache_control = rawBody.cache_control;
   }

@@ -240,6 +240,8 @@ describe("Responses fetch-helper import boundary", () => {
       "../../lib/upstream-http-version",
       // Import-free plugin rewrite slot (src/plugins/upstream-hooks.ts).
       "../../plugins/upstream-hooks",
+      // Import-free in-memory API-key cooldown registry.
+      "../../providers/api-key-cooldowns",
       "../../providers/request-pacing",
       // Turn-state handle redemption at the send (src/server/turn-state-handles.ts); node: built-ins only.
       "../turn-state-handles",
