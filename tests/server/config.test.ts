@@ -3196,6 +3196,15 @@ describe("config.ts – Windows ACL hardening integration", () => {
     expect(readFileSync(occupiedTemp, "utf8")).toBe("pre-existing");
   });
 
+  test("leftover low-sequence temp from an earlier deterministic-PID run does not cause EEXIST", () => {
+    const destination = join(testDir, "atomic-restart-collision.json");
+    const staleTemp = `${destination}.ocx.${process.pid}.1401.tmp`;
+    writeFileSync(staleTemp, "stale-previous-container", { encoding: "utf8", mode: 0o600 });
+    atomicWriteFile(destination, "fresh-after-restart");
+    expect(readFileSync(destination, "utf8")).toBe("fresh-after-restart");
+    expect(readFileSync(staleTemp, "utf8")).toBe("stale-previous-container");
+  });
+
   test("Windows ACL hardening completes before secret temp bytes are observable", () => {
     const originalPlatform = process.platform;
     Object.defineProperty(process, "platform", { value: "win32", configurable: true });

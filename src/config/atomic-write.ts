@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import {
   type BigIntStats,
   chmodSync,
@@ -39,7 +40,9 @@ import {
 import { getConfigDir } from "./paths";
 import { classifyAtomicWriteStore, recordStorageWrite } from "../lib/runtime-telemetry-store";
 
-let atomicSequence = 0;
+// Seed from a random positive integer so deterministic-PID container restarts never collide
+// with leftover `.ocx.<pid>.<seq>.tmp` files from an earlier container lifetime.
+let atomicSequence = randomInt(1_000_000, 1_000_000_000);
 const aclDestinations = new Map<string, Set<string>>();
 
 /** Track overlapping writes, refusing only children retained past their timeout belt. */
