@@ -1,5 +1,6 @@
 import { applyChatSamplingDefaults } from "./sampling-defaults";
 import { applyChatDestinationPolicy } from "./openai-chat/destination-policy";
+import { applyChatCacheControlBreakpoints, applyProviderChatWireControls } from "./openai-chat/prompt-cache-control";
 import { withRequiredChatToolResult } from "./openai-chat/required-tool-result";
 import { copyForwardedClientHeaders } from "../lib/provider-client-headers";
 import { prepareOpenAIChatImages } from "./openai-chat-images";
@@ -118,7 +119,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
 
         const body: Record<string, unknown> = {
           model: parsed._wireModelOverride ?? (provider.modelSuffixBracketStrip ? stripBracketedModelSuffix(parsed.modelId) : parsed.modelId),
-          messages,
+          messages: applyChatCacheControlBreakpoints(messages, provider, parsed.modelId),
           stream: parsed.stream,
         };
         // A policy-produced canonical decision has already passed capability validation. Without
@@ -236,6 +237,9 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           const parallelToolCalls = chatParallelToolCallsWireValue(provider, parsed.options.parallelToolCalls);
           if (parallelToolCalls !== undefined) body.parallel_tool_calls = parallelToolCalls;
         }
+        applyProviderChatWireControls({
+          provider, body, headers, incomingHeaders: incoming?.headers, promptCacheKey: parsed.options.promptCacheKey, thinkingEnabled: parsed.options.thinkingEnabled, requestedEffort, reasoningDisabled, requireParameters: openRouterRouting?.requireParameters,
+        });
         if (parsed.stream) body.stream_options = { include_usage: true };
         applyChatDestinationPolicy(body, provider);
         const bodyJson = JSON.stringify(applyGithubCopilotContextTier(body, provider, parsed.modelId, incoming?.providerName));
@@ -402,7 +406,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           return yield* terminateWithError(event);
         }
 
-        if (chunk.usage) pendingUsage = usageFromOpenAIChat(chunk.usage as Record<string, unknown>);
+        if (chunk.usage) pendingUsage = usageFromOpenAIChat(chunk.usage as Record<string, unknown>, (chunk as Record<string, unknown>).timings as Record<string, unknown> | undefined);
 
         const choices = chunk.choices;
         if (choices === undefined) return "continue";
@@ -707,7 +711,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
       budget.chargeRetained(responseBytes, { kind: "retained_collectors" });
       try {
         const payload = unwrapChatCompletionPayload(json);
-        const usage = usageFromOpenAIChat(payload.usage as Record<string, unknown> | undefined);
+        const usage = usageFromOpenAIChat(payload.usage as Record<string, unknown> | undefined, (payload as Record<string, unknown>).timings as Record<string, unknown> | undefined);
         if (json.success === false && payload.error === undefined) {
           return [{
             type: "error",

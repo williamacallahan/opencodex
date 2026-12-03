@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { buildOpenAIChatPassthroughRequest, createOpenAIChatAdapter as createOpenAIChatAdapterProduction } from "../../../src/adapters/openai-chat";
+import { extractOpenAIChatUsage, usageFromOpenAIChat } from "../../../src/adapters/openai-chat/response-events";
+import { isKimiCodingResponsesUrl } from "../../../src/adapters/openai-responses/empty-assistant";
+import { buildResponsesTransport } from "../../../src/adapters/openai-responses/transport";
 import { stripResponsesOnlyEncryptedMarker, stripUnicodePropertyPatterns } from "../../../src/adapters/responses-tool-schema";
+import { KIMI_CODE_CLI_VERSION } from "../../../src/oauth/kimi";
+import { normalizeCostTokens } from "../../../src/usage/cost";
+import { usageFromChat } from "../../../src/server/chat-native-sse";
 import { getDebugLogEntries, resetDebugLogBufferForTests } from "../../../src/lib/debug-log-buffer";
 import { resetDebugSettingsForTests } from "../../../src/lib/debug-settings";
 import { routeModel } from "../../../src/router";
@@ -1545,5 +1551,236 @@ describe("native Chat raw reasoning declarations", () => {
   test("honors noReasoningModels over a nonempty model ladder without mutating input", () => {
     expect(wire({ noReasoningModels: ["target"], modelReasoningEfforts: { target: ["high"] } }).reasoning_effort).toBeUndefined();
     expect(raw.reasoning_effort).toBe("enabled");
+  });
+});
+
+describe("Related provider protocol, caching, and usage telemetry parity", () => {
+  test("extracts DeepSeek prompt_cache_hit_tokens, llama.cpp timings.cache_n, OpenCode tokens, and OpenRouter usage metadata", () => {
+    // DeepSeek cache hits without prompt_tokens_details.cached_tokens, bounded to prompt_tokens.
+    expect(usageFromOpenAIChat({
+      prompt_tokens: 120,
+      completion_tokens: 30,
+      prompt_cache_hit_tokens: 80,
+    })).toEqual({
+      inputTokens: 120,
+      outputTokens: 30,
+      cachedInputTokens: 80,
+    });
+    expect(usageFromOpenAIChat({
+      prompt_tokens: 50,
+      completion_tokens: 10,
+      prompt_cache_hit_tokens: 999,
+    })).toEqual({
+      inputTokens: 50,
+      outputTokens: 10,
+    });
+
+    // llama.cpp timings.cache_n overrides absent or placeholder cached_tokens=0.
+    expect(usageFromOpenAIChat(
+      { prompt_tokens: 200, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 0 } },
+      { cache_n: 150 },
+    )).toEqual({
+      inputTokens: 200,
+      outputTokens: 20,
+      cachedInputTokens: 150,
+    });
+
+    // OpenCode Go/Zen additive tokens reconstruct inclusive inputTokens so normalizeCostTokens holds.
+    const ocUsage = extractOpenAIChatUsage({
+      prompt_tokens: 100,
+      completion_tokens: 40,
+      opencode: {
+        tokens: { input: 20, cache_read: 60, cache_write_5m: 15, cache_write_1h: 5, output: 40, reasoning: 12 },
+        cost: 0.0125,
+      },
+    }, undefined, true);
+    expect(ocUsage).toEqual({
+      inputTokens: 100,
+      outputTokens: 40,
+      cachedInputTokens: 60,
+      cacheReadInputTokens: 60,
+      cacheCreationInputTokens: 20,
+      cacheCreation1hInputTokens: 5,
+      reasoningOutputTokens: 12,
+      providerCredits: 0.0125,
+    });
+    expect(normalizeCostTokens(ocUsage!)).toEqual({
+      input: 20,
+      output: 40,
+      cacheRead: 60,
+      cacheWrite: 20,
+      cacheWrite1h: 5,
+    });
+
+    // Estimated OpenCode cost must not populate providerCredits.
+    expect(usageFromChat({
+      prompt_tokens: 10,
+      completion_tokens: 5,
+      cost: 0.99,
+      opencode: { estimated: true, tokens: { input: 10, output: 5 } },
+    })?.providerCredits).toBeUndefined();
+
+    // OpenRouter cache_write_tokens, cost, cache_discount, and cost_details.
+    expect(usageFromChat({
+      prompt_tokens: 100,
+      completion_tokens: 25,
+      prompt_tokens_details: { cached_tokens: 40, cache_write_tokens: 10 },
+      cost: 0.0042,
+      cache_discount: -0.001,
+      cost_details: { upstream_inference_cost: 0.0052 },
+    })).toEqual({
+      inputTokens: 100,
+      outputTokens: 25,
+      cachedInputTokens: 40,
+      cacheCreationInputTokens: 10,
+      providerCredits: 0.0042,
+      rawUsage: {
+        cache_discount: -0.001,
+        cost_details: { upstream_inference_cost: 0.0052 },
+      },
+    });
+  });
+
+  test("injects Kimi Coding inference headers on global .com and regional .ai endpoints without clobbering overrides", () => {
+    for (const baseUrl of ["https://api.kimi.com/coding/v1", "https://api.kimi.ai/coding/v1"]) {
+      const chatReq = createOpenAIChatAdapter({
+        adapter: "openai-chat", baseUrl, apiKey: "k-kimi",
+      }).buildRequest({
+        modelId: "kimi-for-coding",
+        stream: false,
+        context: { messages: [{ role: "user", content: "hi" }], tools: [] },
+        options: {},
+      }, { headers: new Headers({ "user-agent": "unrelated-caller/1.0" }) });
+      expect(chatReq.headers["User-Agent"]).toBe(`kimi-code-cli/${KIMI_CODE_CLI_VERSION}`);
+      expect(chatReq.headers["X-Msh-Platform"]).toBe("kimi_code_cli");
+      expect(chatReq.headers["X-Msh-Device-Id"]).toMatch(/^[0-9a-f]{32}$/i);
+
+      const transport = buildResponsesTransport(
+        { adapter: "openai-responses", baseUrl, apiKey: "k-kimi" },
+        { headers: new Headers({ "user-agent": "unrelated-caller/1.0" }), attribution: undefined },
+      );
+      expect(transport.headers["User-Agent"]).toBe(`kimi-code-cli/${KIMI_CODE_CLI_VERSION}`);
+      expect(transport.headers["X-Msh-Platform"]).toBe("kimi_code_cli");
+      // Explicit user override wins case-insensitively on Chat wire.
+      const overrideReq = createOpenAIChatAdapter({
+        adapter: "openai-chat",
+        baseUrl,
+        apiKey: "k-kimi",
+        headers: { "user-agent": "custom-kimi-ua/9.9" },
+      }).buildRequest({
+        modelId: "kimi-for-coding",
+        stream: false,
+        context: { messages: [{ role: "user", content: "hi" }], tools: [] },
+        options: {},
+      });
+      expect(overrideReq.headers["user-agent"]).toBe("custom-kimi-ua/9.9");
+      expect(overrideReq.headers["User-Agent"]).toBeUndefined();
+    }
+    expect(isKimiCodingResponsesUrl("https://api.kimi.ai/coding/v1/responses")).toBe(true);
+    expect(isKimiCodingResponsesUrl("https://api.kimi.com/coding/v1/responses")).toBe(true);
+    expect(isKimiCodingResponsesUrl("https://api.kimi.ai.evil.test/coding/v1/responses")).toBe(false);
+  });
+
+  test("applies Morph x-session-id, Mistral random_seed, Cerebras mixed strict normalization, Z.ai clear_thinking, and DashScope controls", () => {
+    // Morph: strips prompt_cache_key and derives x-session-id.
+    const morphReq = buildOpenAIChatPassthroughRequest({
+      adapter: "openai-chat",
+      baseUrl: "https://api.morphllm.com/v1",
+      apiKey: "k-morph",
+      promptCacheKey: true,
+    }, {
+      messages: [{ role: "user", content: "hi" }],
+      prompt_cache_key: "morph-conv-42",
+    }, "morph-v3-fast", false);
+    const morphBody = JSON.parse(morphReq.body as string) as Record<string, unknown>;
+    expect(morphBody).not.toHaveProperty("prompt_cache_key");
+    expect(morphReq.headers["x-session-id"]).toBe("morph-conv-42");
+
+    // Mistral: renames seed -> random_seed on Chat bodies.
+    const mistralReq = buildOpenAIChatPassthroughRequest({
+      adapter: "openai-chat",
+      baseUrl: "https://api.mistral.ai/v1",
+      apiKey: "k-mistral",
+    }, {
+      messages: [{ role: "user", content: "hi" }],
+      seed: 12345,
+    }, "mistral-large-latest", false);
+    const mistralBody = JSON.parse(mistralReq.body as string) as Record<string, unknown>;
+    expect(mistralBody).not.toHaveProperty("seed");
+    expect(mistralBody.random_seed).toBe(12345);
+
+    // Cerebras: normalizes mixed strict tool definitions and merges leading system turns.
+    const cerebrasReq = buildOpenAIChatPassthroughRequest({
+      adapter: "openai-chat",
+      baseUrl: "https://api.cerebras.ai/v1",
+      apiKey: "k-cerebras",
+      singleLeadingSystemMessage: true,
+    }, {
+      messages: [
+        { role: "system", content: "One" },
+        { role: "system", content: "Two" },
+        { role: "user", content: "Go" },
+      ],
+      tools: [
+        { type: "function", function: { name: "a", strict: true, parameters: { type: "object" } } },
+        { type: "function", function: { name: "b", parameters: { type: "object" } } },
+      ],
+    }, "gpt-oss-120b", false);
+    const cerebrasBody = JSON.parse(cerebrasReq.body as string) as {
+      messages: Array<{ role: string; content: string }>;
+      tools: Array<{ function: Record<string, unknown> }>;
+    };
+    expect(cerebrasBody.messages).toHaveLength(2);
+    expect(cerebrasBody.messages[0].content).toBe("One\n\nTwo");
+    expect(cerebrasBody.tools[0].function).not.toHaveProperty("strict");
+
+    // Z.ai: sets clear_thinking: false when thinking toggle is active unless caller already set it.
+    const zaiReq = buildOpenAIChatPassthroughRequest({
+      adapter: "openai-chat",
+      baseUrl: "https://api.z.ai/api/coding/paas/v4",
+      apiKey: "k-zai",
+      thinkingToggleModels: ["glm-5.3"],
+      modelCapabilities: {
+        "glm-5.3": { supportsReasoning: true, supportsThinkingToggle: true, supportsReasoningEffort: false },
+      },
+    }, {
+      messages: [{ role: "user", content: "hi" }],
+      reasoning_effort: "high",
+    }, "glm-5.3", false);
+    expect(JSON.parse(zaiReq.body as string).thinking).toEqual({ type: "enabled", clear_thinking: false });
+
+    const zaiExplicitClearReq = buildOpenAIChatPassthroughRequest({
+      adapter: "openai-chat",
+      baseUrl: "https://api.z.ai/api/coding/paas/v4",
+      apiKey: "k-zai",
+      thinkingToggleModels: ["glm-5.3"],
+      modelCapabilities: {
+        "glm-5.3": { supportsReasoning: true, supportsThinkingToggle: true, supportsReasoningEffort: false },
+      },
+    }, {
+      messages: [{ role: "user", content: "hi" }],
+      thinking: { type: "enabled", clear_thinking: true },
+    }, "glm-5.3", false);
+    expect(JSON.parse(zaiExplicitClearReq.body as string).thinking).toEqual({ type: "enabled", clear_thinking: true });
+
+    // DashScope / Qwen Cloud: preserves enable_thinking + injects explicit cache_control breakpoints.
+    const qwenReq = buildOpenAIChatPassthroughRequest({
+      adapter: "openai-chat",
+      baseUrl: "https://coding-intl.dashscope.aliyuncs.com/v1",
+      apiKey: "k-qwen",
+    }, {
+      messages: [
+        { role: "system", content: "System" },
+        { role: "user", content: "Question" },
+      ],
+      enable_thinking: true,
+    }, "qwen3-coder-plus", false);
+    const qwenBody = JSON.parse(qwenReq.body as string) as {
+      enable_thinking?: boolean;
+      messages: Array<{ content: Array<{ cache_control?: unknown }> }>;
+    };
+    expect(qwenBody.enable_thinking).toBe(true);
+    expect(qwenBody.messages[0].content[0].cache_control).toEqual({ type: "ephemeral" });
+    expect(qwenBody.messages[1].content[0].cache_control).toEqual({ type: "ephemeral" });
   });
 });

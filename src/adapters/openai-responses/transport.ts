@@ -18,6 +18,7 @@ import { isThreadSpawnRequest } from "../../server/effort-policy";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, safeCallerSessionId, scopedWireHash } from "../../server/caller-session-identity";
 import { agentServingThreadKey } from "../../oauth/session-affinity-key";
 import { applyCodexLbAttributionHeaders, type RequestAttribution } from "../../server/request-attribution";
+import { kimiCodingInferenceHeadersFor } from "../../oauth/kimi";
 
 export { responsesTransportUrl };
 export { FORWARD_HEADERS } from "../../codex/forward-transport-headers";
@@ -257,6 +258,8 @@ export function buildResponsesTransport(provider: OcxProviderConfig, incoming: P
     if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
     if (provider.headers) Object.assign(headers, provider.headers);
   }
+  const kimiDefaults = kimiCodingInferenceHeadersFor(provider.baseUrl, headers);
+  if (kimiDefaults) Object.assign(headers, kimiDefaults);
   copyForwardedClientHeaders(provider.forwardClientHeaders, headers, incoming.headers, incoming.attribution);
   if (!Object.keys(headers).some(name => name.toLowerCase() === "user-agent")) {
     const userAgent = incoming.headers.get("user-agent");

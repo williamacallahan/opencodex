@@ -1,5 +1,16 @@
 import { resolveSamplingDefaults } from "../sampling-defaults";
 import { applyChatDestinationPolicy, mistralNativeChatEffort } from "./destination-policy";
+import {
+  applyChatCacheControlBreakpoints,
+  applyMorphSessionAffinity,
+  applyOpenRouterAutoRequireParameters,
+  applyZaiPreservedThinking,
+  isCanonicalCerebrasUrl,
+  isCanonicalDashScopeUrl,
+  isCanonicalOpenRouterUrl,
+  sanitizeSessionId,
+} from "./prompt-cache-control";
+import { normalizeCerebrasMixedStrictTools } from "./tool-schema";
 import { protectGlmSummaryBudget } from "./summary-budget";
 import { openAIChatTransport, stripBracketedModelSuffix } from "./wire";
 import { copyForwardedClientHeaders } from "../../lib/provider-client-headers";
@@ -89,14 +100,21 @@ export function buildOpenAIChatPassthroughRequest(
     // repaired below using the same preserve policy as the translated Chat builder.
     // The explicit single-system policy can then merge instruction slots, and Mistral's
     // per-request image cap applies as it does to translated Chat.
-    messages: limitMistralChatImages(singleLeadingSystemMessages(applyExplicitChatDeveloperRole(
-      frameAgentRouterMessages(provider.baseUrl, rawBody.messages),
+    messages: applyChatCacheControlBreakpoints(
+      limitMistralChatImages(singleLeadingSystemMessages(applyExplicitChatDeveloperRole(
+        frameAgentRouterMessages(provider.baseUrl, rawBody.messages),
+        provider,
+      ), provider), provider, modelId),
       provider,
-    ), provider), provider, modelId),
+      modelId,
+    ),
     stream,
   };
   for (const field of CHAT_PASSTHROUGH_FIELDS) {
     if (rawBody[field] !== undefined) body[field] = rawBody[field];
+  }
+  if (Array.isArray(body.tools) && isCanonicalCerebrasUrl(provider.baseUrl)) {
+    body.tools = normalizeCerebrasMixedStrictTools(body.tools);
   }
   const replayPlan = planNativeChatReasoningReplay(body.messages, provider, modelId, replayScope,
     Array.isArray(rawBody.tools) && rawBody.tools.length > 0, maxSerializedBytes);
@@ -145,6 +163,30 @@ export function buildOpenAIChatPassthroughRequest(
     body.thinking = rawBody.thinking;
     reasoningLog = undefined;
   }
+  if (isCanonicalOpenRouterUrl(provider.baseUrl)) {
+    const sessionId = sanitizeSessionId(rawBody.session_id) ?? sanitizeSessionId(incomingHeaders?.get("x-session-id"));
+    if (sessionId !== undefined) body.session_id = sessionId;
+    if (!reasoningDisabled && rawBody.reasoning !== null && typeof rawBody.reasoning === "object" && !Array.isArray(rawBody.reasoning)) {
+      const existingReasoning = body.reasoning !== null && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
+        ? body.reasoning as Record<string, unknown>
+        : undefined;
+      body.reasoning = existingReasoning
+        ? { ...(rawBody.reasoning as Record<string, unknown>), ...existingReasoning }
+        : { ...(rawBody.reasoning as Record<string, unknown>) };
+    }
+  }
+  if (isCanonicalDashScopeUrl(provider.baseUrl)) {
+    if (!reasoningDisabled) {
+      if (typeof rawBody.enable_thinking === "boolean" && body.enable_thinking === undefined) {
+        body.enable_thinking = rawBody.enable_thinking;
+      }
+      if (typeof rawBody.thinking_budget === "number" && body.thinking_budget === undefined) {
+        body.thinking_budget = rawBody.thinking_budget;
+      }
+    }
+    if (rawBody.cache_control !== undefined) body.cache_control = rawBody.cache_control;
+  }
+  applyZaiPreservedThinking(body, provider.baseUrl);
 
   const openRouterRouting = resolveOpenRouterRouting(provider, modelId);
   if (openRouterRouting) body.provider = openRouterProviderPayload(openRouterRouting);
@@ -196,6 +238,11 @@ export function buildOpenAIChatPassthroughRequest(
   if (provider.promptCacheKey && rawBody.prompt_cache_key !== undefined) {
     body.prompt_cache_key = rawBody.prompt_cache_key;
   }
+  applyMorphSessionAffinity(body, headers, provider.baseUrl, [
+    incomingHeaders?.get("x-session-id"),
+    rawBody.session_id,
+    rawBody.prompt_cache_key,
+  ]);
   if (hasTools) {
     // Same three provider states as the translated path, and the same defect in the unset one:
     // a caller's explicit false was dropped here too (#5211). The native route reads the bit off
@@ -204,6 +251,7 @@ export function buildOpenAIChatPassthroughRequest(
     const parallelToolCalls = chatParallelToolCallsWireValue(provider, requested);
     if (parallelToolCalls !== undefined) body.parallel_tool_calls = parallelToolCalls;
   }
+  applyOpenRouterAutoRequireParameters(body, provider.baseUrl, openRouterRouting?.requireParameters);
   if (stream) {
     const callerOptions = rawBody.stream_options !== null
         && typeof rawBody.stream_options === "object"
@@ -237,7 +285,7 @@ export function buildOpenAIChatPassthroughRequest(
   let bodyJson: string;
   try {
     if (replayPlan.hasChanges) {
-      body.messages = replayPlan.apply();
+      body.messages = applyChatCacheControlBreakpoints(replayPlan.apply(), provider, modelId);
     }
     bodyJson = JSON.stringify(transformedBody());
   } finally {

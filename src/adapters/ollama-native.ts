@@ -1255,6 +1255,7 @@ export function createOllamaNativeAdapter(provider: OcxProviderConfig): Provider
         ...(tools ? { tools } : {}),
         ...(format !== undefined ? { format } : {}),
         ...(Object.keys(options).length > 0 ? { options } : {}),
+        ...(provider.keepAlive !== undefined ? { keep_alive: provider.keepAlive } : {}),
       };
       const bodyJson = JSON.stringify(body);
       debugProviderDiagnostic("ollama-native", "request", {

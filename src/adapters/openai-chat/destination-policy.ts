@@ -3,7 +3,7 @@ import { configuredReasoningEfforts, resolveEffortAtOrBelow } from "../../reason
 import type { OcxProviderConfig } from "../../types";
 
 const MISTRAL_CHAT_POLICY = {
-  rename: { max_completion_tokens: "max_tokens" },
+  rename: { max_completion_tokens: "max_tokens", seed: "random_seed" },
   omit: ["user", "store", "thinking", "include_reasoning", "reasoning", "top_k"],
   /** Replayed inside message history by reasoning-capable Chat clients; Mistral's schema rejects them. */
   omitMessageFields: ["reasoning_content"],

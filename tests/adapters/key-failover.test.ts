@@ -15,10 +15,16 @@ import {
   clearKeyCooldowns,
   getKeyCooldownUntil,
   hasKeyPoolFailover,
+  morphUltraDailyAllowanceResetAt,
+  observeProviderResponseQuotaHeaders,
+  parseQuotaResetAt,
+  parseSyntheticQuotasHeader,
+  readQuotaResetAt,
   rotateKeyOn429,
   rotateKeyOn401,
   rotateProviderTransportOn429,
   rotateProviderTransportOn401,
+  startOfNextUtcDayMs,
 } from "../../src/providers/key-failover";
 import {
   forgetApiKeyRotationCursor,
@@ -815,5 +821,67 @@ describe("rotateKeyOn401", () => {
       }
     });
 
+  });
+
+  describe("Morph Ultra, Synthetic header, and ClinePass reset parsing", () => {
+    test("morphUltraDailyAllowanceResetAt cools the active key on HTTP 200 and 429 until next UTC midnight", () => {
+      const now = Date.UTC(2026, 11, 3, 18, 30, 0, 0);
+      const expectedReset = Date.UTC(2026, 11, 4, 0, 0, 0, 0);
+      expect(startOfNextUtcDayMs(now)).toBe(expectedReset);
+
+      const okRes = new Response("{}", {
+        status: 200,
+        headers: { "x-morph-ultra-daily-allowance": "exceeded; billed at list" },
+      });
+      const providerConfig: OcxProviderConfig = {
+        adapter: "openai-chat",
+        baseUrl: "https://api.morphllm.com/v1",
+        apiKey: "morph-k1",
+        apiKeyPool: [
+          { id: "mk1", key: "morph-k1" },
+          { id: "mk2", key: "morph-k2" },
+        ],
+      };
+      expect(morphUltraDailyAllowanceResetAt(okRes.headers, now)).toBe(expectedReset);
+      expect(observeProviderResponseQuotaHeaders("morph-test", providerConfig, okRes, now)).toBe(expectedReset);
+      expect(getKeyCooldownUntil("morph-test", "mk1")).toBe(expectedReset);
+      clearKeyCooldowns("morph-test");
+    });
+
+    test("parseSyntheticQuotasHeader parses planWeeklyLimit reset when remaining reaches zero", () => {
+      const now = Date.UTC(2026, 11, 3, 18, 0, 0, 0);
+      const regen = "2026-12-03T19:00:00Z";
+      const header = JSON.stringify({ planWeeklyLimit: { percentRemaining: 0, nextRegenAt: regen } });
+      expect(parseSyntheticQuotasHeader(header, now)).toEqual({
+        percentRemaining: 0,
+        resetAt: Date.parse(regen),
+      });
+      const res = new Response("{}", { status: 429, headers: { "x-synthetic-quotas": header } });
+      const prov: OcxProviderConfig = {
+        adapter: "openai-chat",
+        baseUrl: "https://api.synthetic.new/openai/v1",
+        apiKey: "syn-1",
+        apiKeyPool: [{ id: "sk1", key: "syn-1" }, { id: "sk2", key: "syn-2" }],
+      };
+      expect(observeProviderResponseQuotaHeaders("synthetic-test", prov, res, now)).toBe(Date.parse(regen));
+      clearKeyCooldowns("synthetic-test");
+    });
+
+    test("parseQuotaResetAt and readQuotaResetAt decode Clinepass limit durations in JSON and plain text", async () => {
+      const now = Date.UTC(2026, 11, 3, 12, 0, 0, 0);
+      const jsonBody = JSON.stringify({
+        error: {
+          code: "plan_exhausted",
+          message: "You have reached your 5-hour Clinepass limit. The limit resets in 5h, please try again later.",
+        },
+      });
+      expect(parseQuotaResetAt(jsonBody, now)).toBe(now + 5 * 3_600_000);
+
+      const textBody = "You have reached your weekly Clinepass limit. The limit resets in 1d 12h, please try again later.";
+      const res = new Response(textBody, { status: 429 });
+      const peeked = await readQuotaResetAt(res, now);
+      expect(peeked.at).toBe(now + 36 * 3_600_000);
+      expect(await peeked.response.text()).toBe(textBody);
+    });
   });
 });

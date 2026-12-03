@@ -1140,6 +1140,11 @@ export function providerManagementConfigError(
   if (openRouterError) return `provider ${name} ${openRouterError}`;
   const vercelError = vercelGatewayRoutingConfigError(typed);
   if (vercelError) return `provider ${name} ${vercelError}`;
+  if (typed.keepAlive !== undefined) {
+    const validKeepAlive = (typeof typed.keepAlive === "string" && typed.keepAlive.trim().length > 0)
+      || (typeof typed.keepAlive === "number" && Number.isFinite(typed.keepAlive));
+    if (!validKeepAlive) return `provider ${name} keepAlive must be a non-empty string or finite number`;
+  }
   if (typed.authMode === "local") {
     // "local" bypasses key-requirement enforcement (api-keys/key-failover treat non-oauth/
     // forward as key auth; openai-chat skips credential checks for local). Only providers
@@ -1367,6 +1372,7 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   nativeLocalExec: "redacted",
   messagePhaseInference: "editor",
   tlsProfile: "editor",
+  keepAlive: "editor",
 } as const satisfies Record<keyof OcxProviderConfig, ProviderConfigFieldPolicy>;
 
 type ProviderFieldWithPolicy<Policy extends ProviderConfigFieldPolicy> = {

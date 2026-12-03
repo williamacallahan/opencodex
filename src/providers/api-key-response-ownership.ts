@@ -2,7 +2,7 @@ import type { OcxConfig, OcxProviderConfig } from "../types";
 import { isEgressTransparentExecutor, markEgressTransparentExecutor } from "../lib/provider-egress";
 import { isNonReplayableResponse } from "../lib/upstream-retry";
 import { providerApiKeySelectionOwnsFailure } from "./api-key-selection";
-import { recordDistributedKeyFailure } from "./key-failover";
+import { recordDistributedKeyFailure, responseHeaderQuotaResetAt } from "./key-failover";
 import { registerProviderResponseProvenance } from "./request-pacing";
 
 interface KeyResponseOwner {
@@ -53,5 +53,5 @@ export function recordDistributedResponseFailure(
   const owner = distributedKeyResponseOwner(response, config, providerName);
   if (!owner) return;
   recordDistributedKeyFailure(config, providerName, owner._apiKeyAttempt,
-    response.status, Date.now(), response.headers.get("retry-after"));
+    response.status, Date.now(), response.headers.get("retry-after"), responseHeaderQuotaResetAt(response.headers));
 }

@@ -8,8 +8,29 @@
  *
  * Modelled after src/codex/routing.ts cooldown logic but scoped to plain API-key pools.
  */
-import { claimApiKeyProbeIfExpired, isKeyInCooldown, getKeyCooldownUntil, setKeyCooldown } from "./api-key-cooldowns";
-export { clearApiKeyProbeLease, clearKeyCooldowns, getKeyCooldownUntil, sweepExpiredApiKeyCooldowns } from "./api-key-cooldowns";
+import {
+  claimApiKeyProbeIfExpired,
+  getKeyCooldownUntil,
+  isKeyInCooldown,
+  MAX_QUOTA_COOLDOWN_MS,
+  morphUltraDailyAllowanceResetAt,
+  observeProviderResponseQuotaHeaders,
+  parseSyntheticQuotasHeader,
+  responseHeaderQuotaResetAt,
+  setKeyCooldown,
+  startOfNextUtcDayMs,
+} from "./api-key-cooldowns";
+export {
+  clearApiKeyProbeLease,
+  clearKeyCooldowns,
+  getKeyCooldownUntil,
+  morphUltraDailyAllowanceResetAt,
+  observeProviderResponseQuotaHeaders,
+  parseSyntheticQuotasHeader,
+  responseHeaderQuotaResetAt,
+  startOfNextUtcDayMs,
+  sweepExpiredApiKeyCooldowns,
+} from "./api-key-cooldowns";
 import { commitProviderApiKeySelection, providerApiKeySelectionIsCurrent } from "./api-key-selection";
 import { RequestPacingQueueOverloadError } from "./request-pacing";
 import { isCanonicalMistralChat } from "./mistral-transport";
@@ -64,7 +85,6 @@ export const ANTHROPIC_BILLING_COOLDOWN_MS = 60 * 60_000;
  * hostile `reset at 2999-01-01` must not park a working key past any horizon an
  * operator would think to look at.
  */
-const MAX_QUOTA_COOLDOWN_MS = 32 * 24 * 60 * 60_000;
 const QUOTA_RESET_PEEK_TIMEOUT_MS = 250;
 
 interface QuotaResetReadOptions {
@@ -102,9 +122,11 @@ export async function readQuotaResetAt(
   response: Response,
   nowOrOptions: number | QuotaResetReadOptions = {},
 ): Promise<{ at: number | undefined; response: Response }> {
-  if (!response.body) return { at: undefined, response };
   const options = typeof nowOrOptions === "number" ? { now: nowOrOptions } : nowOrOptions;
   const now = options.now ?? Date.now();
+  const headerReset = responseHeaderQuotaResetAt(response.headers, now);
+  if (headerReset !== undefined) return { at: headerReset, response };
+  if (!response.body) return { at: undefined, response };
   let reader: ReadableStreamDefaultReader<Uint8Array>;
   try {
     reader = response.body.getReader();
@@ -238,6 +260,30 @@ function isRealCalendarDate(value: string): boolean {
   return day <= lengths[month - 1]!;
 }
 
+const CLINEPASS_LIMIT_RESET_RE = /reached your (?:5-hour|weekly|monthly) clinepass limit\b[\s\S]{0,120}?limit resets in\s+((?:\d{1,4}\s*[dhms]\s*)+)/i;
+const DURATION_PART_RE = /(\d{1,4})\s*([dhms])/gi;
+const DURATION_UNIT_MS: Readonly<Record<string, number>> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+};
+
+function parseClinepassResetAt(text: string, now: number): number | undefined {
+  const match = CLINEPASS_LIMIT_RESET_RE.exec(text);
+  if (!match?.[1]) return undefined;
+  let totalMs = 0;
+  for (const part of match[1].matchAll(DURATION_PART_RE)) {
+    const amount = Number(part[1]);
+    const unit = part[2]?.toLowerCase() ?? "";
+    const unitMs = DURATION_UNIT_MS[unit];
+    if (!Number.isFinite(amount) || !unitMs) continue;
+    totalMs += amount * unitMs;
+  }
+  if (!(totalMs > 0) || !Number.isFinite(totalMs)) return undefined;
+  return now + Math.min(totalMs, MAX_QUOTA_COOLDOWN_MS);
+}
+
 export function parseQuotaResetAt(body: string | null | undefined, now = Date.now()): number | undefined {
   const text = body?.slice(0, QUOTA_RESET_SCAN_BYTES);
   if (!text) return undefined;
@@ -245,13 +291,17 @@ export function parseQuotaResetAt(body: string | null | undefined, now = Date.no
   try {
     parsed = JSON.parse(text);
   } catch {
-    return undefined;
+    return parseClinepassResetAt(text, now);
   }
-  if (!parsed || typeof parsed !== "object") return undefined;
+  if (!parsed || typeof parsed !== "object") return parseClinepassResetAt(text, now);
   const error = (parsed as { error?: unknown }).error;
-  if (!error || typeof error !== "object") return undefined;
+  if (!error || typeof error !== "object") return parseClinepassResetAt(text, now);
   const code = (error as { code?: unknown }).code;
   const message = (error as { message?: unknown }).message;
+  if (typeof message === "string") {
+    const clineReset = parseClinepassResetAt(message, now);
+    if (clineReset !== undefined) return clineReset;
+  }
   if ((code !== "rate_limit_error" && code !== 429) || typeof message !== "string") return undefined;
   if (!/^(?:Weekly|Monthly) Limit Exhausted\b/i.test(message.trim())) return undefined;
   // `will reset at 2026-09-09 03:30:06` / `... at 2026-09-09T03:30:06Z` / `resets at <date>`

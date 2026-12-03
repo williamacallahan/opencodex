@@ -63,6 +63,7 @@ import {
   selectProactiveApiKeyTransport,
   rateLimitRetryDelayMs,
   rateLimitRetryPolicyFor,
+  readQuotaResetAt,
   rotateProviderTransportOn429,
   rotateProviderTransportOn401,
   transientRetryPolicyFor,
@@ -680,9 +681,16 @@ export async function runNativeChatAttempt(
     while ((response.status === 429 || (response.status === 401 && activeProvider._apiKeyAttempt?.distributed))
       && responseOwnsDistributedKey && !isNonReplayableResponse(response) && hasKeyPoolFailover(activeProvider)) {
       const failureStatus = response.status;
+      let quotaResetAt: number | undefined;
+      if (failureStatus === 429) {
+        const peeked = await readQuotaResetAt(response, { signal: upstream.signal });
+        response = peeked.response;
+        quotaResetAt = peeked.at;
+      }
       const rotate = failureStatus === 401 ? rotateProviderTransportOn401 : rotateProviderTransportOn429;
       const rotated = rotate(config, route.providerName, activeProvider, {
         retryAfter: response.headers.get("retry-after"),
+        ...(quotaResetAt !== undefined ? { quotaResetAt } : {}),
         now: Date.now(),
         attemptedKey: activeProvider.apiKey,
         attemptedSelection: activeProvider._apiKeyAttempt,
@@ -974,7 +982,7 @@ export async function runNativeChatAttempt(
   } catch {
     return failUpstream(502, "upstream returned malformed Chat Completions JSON", "upstream_error");
   }
-  const usage = isRec(parsedJson) ? usageFromChat(parsedJson.usage) : undefined;
+  const usage = isRec(parsedJson) ? usageFromChat(parsedJson.usage, parsedJson.timings) : undefined;
   if (usage) {
     if (!recordKeyWireAttemptUsage(logCtx, usage)) {
       logCtx.usage = usage;

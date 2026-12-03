@@ -116,8 +116,8 @@ describe("xAI auth-mode transport selection", () => {
       Authorization: "Bearer oauth-token",
       "x-grok-client-identifier": "opencodex",
       "x-grok-client-version": XAI_GROK_CLIENT_VERSION,
-      "x-xai-token-auth": "xai-grok-cli",
     });
+    expect(request.headers).not.toHaveProperty("x-xai-token-auth");
   });
 
   test("OAuth model discovery uses the subscription transport", () => {
@@ -128,8 +128,8 @@ describe("xAI auth-mode transport selection", () => {
       Authorization: "Bearer oauth-token",
       "x-grok-client-identifier": "opencodex",
       "x-grok-client-version": XAI_GROK_CLIENT_VERSION,
-      "x-xai-token-auth": "xai-grok-cli",
     });
+    expect(request.headers).not.toHaveProperty("x-xai-token-auth");
   });
 
   test("API key keeps the xAI API transport without subscription headers", () => {
@@ -157,8 +157,8 @@ describe("xAI auth-mode transport selection", () => {
       "x-grok-client-version": "0.2.94",
       "x-custom": "kept",
       "x-grok-client-identifier": "opencodex",
-      "x-xai-token-auth": "xai-grok-cli",
     });
+    expect(resolveProviderTransport("xai", custom).headers).not.toHaveProperty("x-xai-token-auth");
   });
 
   test("omits a CLI union whose properties are only on some branches; api.x.ai keeps the native union", () => {
@@ -551,8 +551,8 @@ describe("xAI outbound compatibility headers", () => {
       "x-grok-conv-id": deriveXaiConvId("codex-session-abc"),
       "x-grok-req-id": expect.stringMatching(UUID_V4),
       "x-grok-session-id": deriveXaiConvId("codex-session-abc"),
-      "x-xai-token-auth": "xai-grok-cli",
     });
+    expect(seen[0].has("x-xai-token-auth")).toBe(false);
     for (const name of OMITTED) expect(seen[0].has(name)).toBe(false);
   });
 

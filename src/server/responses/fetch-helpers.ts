@@ -32,7 +32,7 @@ import {
   type ProviderEgressBinding,
 } from "../../lib/provider-egress";
 import { redactSecretString } from "../../lib/redact";
-import { clearApiKeyProbeLease } from "../../providers/api-key-cooldowns";
+import { clearApiKeyProbeLease, observeProviderResponseQuotaHeaders } from "../../providers/api-key-cooldowns";
 import { attachCredentialMask, outboundCredentials, physicalCredentialMasks } from "../../lib/outbound-credential-registry";
 import { compressUpstreamRequestBody, isCanonicalCodexResponsesUrl } from "./request-compression";
 import {
@@ -288,7 +288,14 @@ export function sendWithConnectionPolicy(
   const mask = outboundCredentials().remember(headers, egress?.provider.headers);
   const apiKeyEntryId = (egress?.provider as Pick<OcxProviderConfig, "_apiKeyAttempt"> | undefined)?._apiKeyAttempt?.entryId;
   return physicalFetch(input, physicalInit).then(response => {
-    if (response.ok && egress && apiKeyEntryId) {
+    const quotaCooldownAt = egress
+      ? observeProviderResponseQuotaHeaders(
+        egress.providerName,
+        egress.provider as Pick<OcxProviderConfig, "apiKey" | "apiKeyPool" | "_apiKeyAttempt">,
+        response,
+      )
+      : undefined;
+    if (response.ok && egress && apiKeyEntryId && quotaCooldownAt === undefined) {
       clearApiKeyProbeLease(egress.providerName, apiKeyEntryId);
     }
     return attachCredentialMask(response, mask);

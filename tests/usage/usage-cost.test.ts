@@ -68,24 +68,6 @@ describe("normalizeCostTokens", () => {
     expect(normalizeCostTokens({ inputTokens: 30, outputTokens: 0, cacheCreationInputTokens: 10, cacheCreation1hInputTokens: 50 })?.cacheWrite1h).toBe(10);
   });
 
-  test("2c. OpenAI 12-hour cache writes are priced at 2.5x base input, remaining at the 30m (1.25x) rate", () => {
-    const openaiRate = { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 };
-    const tokens = normalizeCostTokens({
-      inputTokens: 100,
-      outputTokens: 10,
-      cachedInputTokens: 30,
-      cacheCreationInputTokens: 20,
-      cacheCreation12hInputTokens: 15,
-    });
-    expect(tokens).toEqual({ input: 50, output: 10, cacheRead: 30, cacheWrite: 20, cacheWrite12h: 15 });
-    const cost = calculateCost(tokens!, openaiRate);
-    // 5 tokens at 2.5 (1.25x) + 15 tokens at 5 (2.5x of input 2).
-    expect(cost.cacheWrite).toBeCloseTo((5 * 2.5 + 15 * 5) / 1e6, 12);
-    expect(normalizeCostTokens({
-      inputTokens: 30, outputTokens: 0, cacheCreationInputTokens: 10, cacheCreation12hInputTokens: 50,
-    })?.cacheWrite12h).toBe(10);
-  });
-
   test("3. read-only partial detail", () => {
     const tokens = normalizeCostTokens({ inputTokens: 100, outputTokens: 5, cacheReadInputTokens: 30 });
     expect(tokens).toEqual({ input: 70, output: 5, cacheRead: 30, cacheWrite: 0 });

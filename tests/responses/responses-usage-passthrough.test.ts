@@ -229,4 +229,26 @@ describe("raw usage passthrough (openai/codex#41980 parity)", () => {
     expect(mergeUsage(first, undefined)?.rawUsage).toEqual(first.rawUsage);
     expect(mergeUsage({ inputTokens: 1, outputTokens: 1 }, { inputTokens: 1, outputTokens: 1 })?.rawUsage).toBeUndefined();
   });
+
+  test("forward mode strips deprecated prompt_cache_retention across gpt-5.7..5.9 and gpt-6+ while keeping gpt-5.60 and gpt-5.5", () => {
+    const adapter = createAdapter({
+      adapter: "openai-responses",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      authMode: "forward",
+    });
+    const parsedBase = { modelId: "gpt-5.5", context: { messages: [] }, stream: true, options: {} };
+    const meta = { headers: new Headers({ authorization: "Bearer token" }) };
+    for (const modelId of ["gpt-5.6-sol", "gpt-5.7", "gpt-5.9-mini", "gpt-6", "gpt-6.2-sol"]) {
+      const built = JSON.parse(adapter.buildRequest({
+        ...parsedBase, modelId, _rawBody: { model: modelId, prompt_cache_retention: "24h", input: "hi" },
+      }, meta).body) as { prompt_cache_retention?: string };
+      expect(built.prompt_cache_retention).toBeUndefined();
+    }
+    for (const modelId of ["gpt-5.5", "gpt-5.60"]) {
+      const built = JSON.parse(adapter.buildRequest({
+        ...parsedBase, modelId, _rawBody: { model: modelId, prompt_cache_retention: "24h", input: "hi" },
+      }, meta).body) as { prompt_cache_retention?: string };
+      expect(built.prompt_cache_retention).toBe("24h");
+    }
+  });
 });

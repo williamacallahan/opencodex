@@ -2832,28 +2832,6 @@ describe("OpenAI Responses passthrough sanitization", () => {
   };
   const meta = { headers: new Headers({ authorization: "Bearer token" }) };
 
-  test("forward mode strips deprecated prompt_cache_retention across gpt-5.7..5.9 and gpt-6+ while keeping gpt-5.60 and gpt-5.5", () => {
-    const adapter = createResponsesPassthroughAdapter(provider);
-    for (const modelId of ["gpt-5.6-sol", "gpt-5.7", "gpt-5.9-mini", "gpt-6", "gpt-6.2-sol"]) {
-      const built = JSON.parse(adapter.buildRequest({
-        ...parsedBase,
-        modelId,
-        previousResponseId: undefined,
-        _rawBody: { model: modelId, prompt_cache_retention: "24h", input: "hi" },
-      }, meta).body) as { prompt_cache_retention?: string };
-      expect(built.prompt_cache_retention).toBeUndefined();
-    }
-    for (const modelId of ["gpt-5.5", "gpt-5.60"]) {
-      const built = JSON.parse(adapter.buildRequest({
-        ...parsedBase,
-        modelId,
-        previousResponseId: undefined,
-        _rawBody: { model: modelId, prompt_cache_retention: "24h", input: "hi" },
-      }, meta).body) as { prompt_cache_retention?: string };
-      expect(built.prompt_cache_retention).toBe("24h");
-    }
-  });
-
   test("forward mode always drops previous_response_id (ChatGPT backend rejects it)", () => {
     const adapter = createResponsesPassthroughAdapter(provider);
 

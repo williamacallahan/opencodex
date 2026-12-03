@@ -1,4 +1,5 @@
 import { assertNativeHarnessSend, VIBE_PROVIDER_ID } from "../../lib/native-harness";
+import { kimiCodingInferenceHeadersFor } from "../../oauth/kimi";
 import { agentRouterDefaultHeaders } from "../agentrouter";
 import { openaiChatCompletionsUrl } from "../openai-chat-url";
 import type { OcxProviderConfig } from "../../types";
@@ -29,6 +30,7 @@ export function openAIChatTransport(provider: OcxProviderConfig, providerName?: 
   }
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
+    ...(kimiCodingInferenceHeadersFor(provider.baseUrl, provider.headers) ?? {}),
     ...agentRouterDefaultHeaders(provider.baseUrl, provider.headers),
   };
   if (hasCredential) headers.Authorization = `Bearer ${provider.apiKey}`;

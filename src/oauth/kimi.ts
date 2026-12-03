@@ -15,6 +15,7 @@ const DEFAULT_POLL_INTERVAL_MS = 5000;
 const DEFAULT_DEVICE_FLOW_TTL_MS = 15 * 60 * 1000;
 const OAUTH_EXPIRY_SKEW_MS = 5 * 60 * 1000;
 const KIMI_CLI_VERSION = "0.14.0";
+export const KIMI_CODE_CLI_VERSION = "1.24.0";
 
 interface DeviceAuthorizationResponse {
   user_code?: string;
@@ -114,6 +115,64 @@ function getDeviceId(): string {
   writeFileSync(p, id + "\n", { mode: 0o600 });
   deviceIdCache = id;
   return id;
+}
+
+let inferenceDeviceIdCache: string | undefined;
+function readOrEphemeralDeviceId(): string {
+  if (deviceIdCache) return deviceIdCache;
+  if (inferenceDeviceIdCache) return inferenceDeviceIdCache;
+  const p = join(getConfigDir(), DEVICE_ID_FILENAME);
+  try {
+    const existing = readFileSync(p, "utf-8").trim();
+    if (existing) { inferenceDeviceIdCache = existing; return existing; }
+  } catch {
+    // Inference calls must never write device-id files or trigger home guards under tests.
+  }
+  inferenceDeviceIdCache = randomUUID().replace(/-/g, "");
+  return inferenceDeviceIdCache;
+}
+
+export function isKimiCodingBaseUrl(baseUrl: string | undefined): boolean {
+  if (typeof baseUrl !== "string" || !baseUrl.trim()) return false;
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === "https:"
+      && url.port === ""
+      && (url.hostname === "api.kimi.com" || url.hostname === "api.kimi.ai")
+      && /^\/coding\/v1(?:\/|$)/.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function getKimiCodingInferenceHeaders(): Record<string, string> {
+  return {
+    "User-Agent": `kimi-code-cli/${KIMI_CODE_CLI_VERSION}`,
+    "X-Msh-Platform": "kimi_code_cli",
+    "X-Msh-Version": KIMI_CODE_CLI_VERSION,
+    "X-Msh-Device-Name": os.hostname(),
+    "X-Msh-Device-Model": getDeviceModel(),
+    "X-Msh-Os-Version": os.version(),
+    "X-Msh-Device-Id": readOrEphemeralDeviceId(),
+  };
+}
+
+/** Return missing Kimi Coding inference headers for a Kimi Coding endpoint, preserving overrides case-insensitively. */
+export function kimiCodingInferenceHeadersFor(
+  baseUrl: string | undefined,
+  existingHeaders: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  if (!isKimiCodingBaseUrl(baseUrl)) return undefined;
+  const present = new Set(Object.keys(existingHeaders ?? {}).map(k => k.toLowerCase()));
+  const out: Record<string, string> = {};
+  let any = false;
+  for (const [name, value] of Object.entries(getKimiCodingInferenceHeaders())) {
+    if (!present.has(name.toLowerCase())) {
+      out[name] = value;
+      any = true;
+    }
+  }
+  return any ? out : undefined;
 }
 
 function getKimiCommonHeaders(): Record<string, string> {

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { normalizeForwardedClientHeaderName } from "../../src/lib/provider-client-headers";
 import { saveConfig } from "../../src/config";
 import { buildOpenAIChatPassthroughRequest, createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
 import {
@@ -289,5 +290,76 @@ describe("OpenRouter provider-routing validation", () => {
     });
     expect(dto.providers.openrouter.defaultMaxOutputTokens).toBe(32_000);
     expect(dto.providers.openrouter.modelMaxOutputTokens).toEqual({ "anthropic/claude-sonnet-5": 64_000 });
+  });
+
+  test("validates and serializes extended routing controls, require_parameters automation, session_id, reasoning object, and cache_control breakpoints", () => {
+    expect(normalizeForwardedClientHeaderName("x-session-id")).toBe("x-session-id");
+
+    const extended = provider("https://openrouter.ai/api/v1", {
+      openRouterRouting: {
+        order: ["alibaba", "anthropic"],
+        requireParameters: true,
+        sort: "latency",
+        preferredMinThroughput: 80,
+        preferredMaxLatency: 1.5,
+        zdr: true,
+      },
+    });
+    expect(openRouterRoutingConfigError(extended)).toBeNull();
+    expect(openRouterProviderPayload(extended.openRouterRouting!)).toEqual({
+      order: ["alibaba", "anthropic"],
+      require_parameters: true,
+      sort: "latency",
+      preferred_min_throughput: 80,
+      preferred_max_latency: 1.5,
+      zdr: true,
+    });
+    expect(openRouterRoutingConfigError(provider("https://openrouter.ai/api/v1", {
+      openRouterRouting: { sort: "cost" as unknown as "price" },
+    }))).toContain("sort");
+    expect(openRouterRoutingConfigError(provider("https://openrouter.ai/api/v1", {
+      openRouterRouting: { preferredMinThroughput: -1 },
+    }))).toContain("preferredMinThroughput");
+
+    // Auto require_parameters when tools + parallel_tool_calls: false are sent unless explicitly opted out.
+    const tool = [{ type: "function", function: { name: "ping", parameters: { type: "object" } } }];
+    const autoRequire = passthroughBody(provider("https://openrouter.ai/api/v1"), "anthropic/claude-sonnet-5", {
+      tools: tool,
+      parallel_tool_calls: false,
+      reasoning: { effort: "high", exclude: true },
+      session_id: "conv-session-123",
+    });
+    expect(autoRequire.provider).toEqual({ require_parameters: true });
+    expect(autoRequire.reasoning).toEqual({ effort: "high", exclude: true });
+    expect(autoRequire.session_id).toBe("conv-session-123");
+
+    const optOutRequire = passthroughBody(provider("https://openrouter.ai/api/v1", {
+      openRouterRouting: { order: ["deepseek"], requireParameters: false },
+    }), "deepseek/deepseek-v3.2", { tools: tool, parallel_tool_calls: false });
+    expect(optOutRequire.provider).toEqual({ order: ["deepseek"], require_parameters: false });
+
+    // Injects explicit cache_control breakpoints for anthropic/* and non-snapshot Alibaba models.
+    for (const modelId of ["anthropic/claude-sonnet-5", "deepseek/deepseek-v3.2", "qwen/qwen3-max"]) {
+      const injected = passthroughBody(provider("https://openrouter.ai/api/v1"), modelId, {
+        messages: [
+          { role: "system", content: "System rules" },
+          { role: "user", content: "User turn" },
+        ],
+      });
+      const msgs = injected.messages as Array<{ role: string; content: Array<{ type: string; cache_control?: unknown }> }>;
+      expect(msgs[0].content[0].cache_control).toEqual({ type: "ephemeral" });
+      expect(msgs[1].content[0].cache_control).toEqual({ type: "ephemeral" });
+    }
+
+    // Skips snapshot slugs and strips message cache_control on google/* targets.
+    const snapshot = passthroughBody(provider("https://openrouter.ai/api/v1"), "qwen/qwen3-max-02-23", {
+      messages: [{ role: "user", content: "Hello" }],
+    });
+    expect((snapshot.messages as Array<{ content: unknown }>)[0].content).toBe("Hello");
+
+    const googleCleared = passthroughBody(provider("https://openrouter.ai/api/v1"), "google/gemini-3.8-pro", {
+      messages: [{ role: "user", content: [{ type: "text", text: "Hello", cache_control: { type: "ephemeral" } }] }],
+    });
+    expect((googleCleared.messages as Array<{ content: Array<Record<string, unknown>> }>)[0].content[0]).not.toHaveProperty("cache_control");
   });
 });

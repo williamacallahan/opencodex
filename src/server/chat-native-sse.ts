@@ -1,4 +1,5 @@
 import { normalizeNativeChatContent } from "../adapters/openai-chat/native-content";
+import { extractOpenAIChatUsage } from "../adapters/openai-chat/response-events";
 import type { OcxProviderConfig } from "../types";
 import { ownedChatErrorPayload, canonicalSseErrorBlock } from "../lib/client-error-body";
 import { legacyFailureVerdict, type FailureVerdictSink } from "../chat/failure-verdict";
@@ -53,21 +54,8 @@ export function chatResponseHasUndeclaredToolCalls(value: Rec, declared: Readonl
   return false;
 }
 
-export function usageFromChat(value: unknown): OcxUsage | undefined {
-  if (!isRec(value)) return undefined;
-  const prompt = typeof value.prompt_tokens === "number" ? value.prompt_tokens : undefined;
-  const completion = typeof value.completion_tokens === "number" ? value.completion_tokens : undefined;
-  if (prompt === undefined && completion === undefined) return undefined;
-  const promptDetails = isRec(value.prompt_tokens_details) ? value.prompt_tokens_details : undefined;
-  const completionDetails = isRec(value.completion_tokens_details) ? value.completion_tokens_details : undefined;
-  return {
-    inputTokens: prompt ?? 0,
-    outputTokens: completion ?? 0,
-    ...(typeof promptDetails?.cached_tokens === "number" ? { cachedInputTokens: promptDetails.cached_tokens } : {}),
-    ...(typeof completionDetails?.reasoning_tokens === "number"
-      ? { reasoningOutputTokens: completionDetails.reasoning_tokens }
-      : {}),
-  };
+export function usageFromChat(value: unknown, timings?: unknown): OcxUsage | undefined {
+  return extractOpenAIChatUsage(value, timings, true);
 }
 
 function namedErrorControlBlock(data: string | null): string {
@@ -373,7 +361,7 @@ export function nativeChatSse(
       fail(controller, "upstream returned an invalid SSE event", "upstream_sse_invalid");
       return;
     }
-    const usage = usageFromChat(parsed.usage);
+    const usage = usageFromChat(parsed.usage, parsed.timings);
     if (usage) options.onUsage(usage);
     const chunk = normalizeNativeChatContent(parsed, options.provider);
     const error = structuredError(chunk);
