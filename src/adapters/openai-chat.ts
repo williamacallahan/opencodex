@@ -7,6 +7,7 @@ import { prepareOpenAIChatImages } from "./openai-chat-images";
 import { registryEntryForProviderDestination } from "../providers/registry";
 import { protectGlmSummaryBudget, resolveMaxTokens } from "./openai-chat/summary-budget";
 import { chatParallelToolCallsWireValue } from "./openai-chat/parallel-tool-calls";
+import { reasoningControlsAreUnsupported } from "./reasoning-controls";
 import { applyExplicitChatReasoningWirePolicy, declaresIndependentChatReasoningEffort } from "./openai-chat/reasoning-wire";
 import type { AdapterRequest, IncomingMeta, ProviderAdapter } from "./base";
 import { modelIdsInList, modelInList, type AdapterEvent, type OcxParsedRequest, type OcxProviderConfig, type OcxUsage } from "../types";
@@ -34,8 +35,7 @@ import {
 import {
   chatContentEvents, createChatContentSplitter, splitChatContentEvents,
   createReasoningDetailSnapshotTracker,
-  invalidChoicesEvent,
-  invalidToolCallsEvent,
+  invalidChoicesEvent, invalidToolCallsEvent,
   reasoningDetailSegmentsFrom,
   reasoningTextFrom,
   stopReasonFor,
@@ -153,7 +153,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         if (parsed.options.stopSequences !== undefined && !modelIdsInList(provider.noStopModels, [parsed.modelId, String(body.model)])) {
           body.stop = parsed.options.stopSequences;
         }
-        const reasoningDisabled = modelInList(provider.noReasoningModels, parsed.modelId);
+        const reasoningDisabled = modelInList(provider.noReasoningModels, parsed.modelId) || reasoningControlsAreUnsupported(provider, parsed.modelId);
         const requestedEffort = protectGlmSummaryBudget(body, provider.baseUrl, parsed.options.reasoning)
           ? "low" : parsed.options.reasoning;
         const reasoningEffort = mapReasoningEffort(provider, parsed.modelId, requestedEffort);
@@ -238,7 +238,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           if (parallelToolCalls !== undefined) body.parallel_tool_calls = parallelToolCalls;
         }
         applyProviderChatWireControls({
-          provider, body, headers, incomingHeaders: incoming?.headers, promptCacheKey: parsed.options.promptCacheKey, thinkingEnabled: parsed.options.thinkingEnabled, requestedEffort, reasoningDisabled, requireParameters: openRouterRouting?.requireParameters,
+          provider, modelId: parsed.modelId, body, headers, incomingHeaders: incoming?.headers, promptCacheKey: parsed.options.promptCacheKey, thinkingEnabled: parsed.options.thinkingEnabled, requestedEffort, reasoningDisabled: reasoningDisabled || (explicitReasoning.handled && body.thinking === undefined && body.reasoning === undefined && body.reasoning_effort === undefined), requireParameters: openRouterRouting?.requireParameters,
         });
         if (parsed.stream) body.stream_options = { include_usage: true };
         applyChatDestinationPolicy(body, provider);

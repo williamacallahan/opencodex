@@ -1556,7 +1556,7 @@ describe("native Chat raw reasoning declarations", () => {
 
 describe("Related provider protocol, caching, and usage telemetry parity", () => {
   test("extracts DeepSeek prompt_cache_hit_tokens, llama.cpp timings.cache_n, OpenCode tokens, and OpenRouter usage metadata", () => {
-    // DeepSeek cache hits without prompt_tokens_details.cached_tokens, bounded to prompt_tokens.
+    // DeepSeek cache hits without prompt_tokens_details.cached_tokens or with placeholder 0.
     expect(usageFromOpenAIChat({
       prompt_tokens: 120,
       completion_tokens: 30,
@@ -1565,6 +1565,16 @@ describe("Related provider protocol, caching, and usage telemetry parity", () =>
       inputTokens: 120,
       outputTokens: 30,
       cachedInputTokens: 80,
+    });
+    expect(usageFromOpenAIChat({
+      prompt_tokens: 120,
+      completion_tokens: 30,
+      prompt_tokens_details: { cached_tokens: 0 },
+      prompt_cache_hit_tokens: 90,
+    })).toEqual({
+      inputTokens: 120,
+      outputTokens: 30,
+      cachedInputTokens: 90,
     });
     expect(usageFromOpenAIChat({
       prompt_tokens: 50,
@@ -1762,6 +1772,25 @@ describe("Related provider protocol, caching, and usage telemetry parity", () =>
       thinking: { type: "enabled", clear_thinking: true },
     }, "glm-5.3", false);
     expect(JSON.parse(zaiExplicitClearReq.body as string).thinking).toEqual({ type: "enabled", clear_thinking: true });
+
+    for (const nonCanonicalBaseUrl of [
+      "http://api.z.ai/api/coding/paas/v4",
+      "https://api.z.ai:8443/api/coding/paas/v4",
+    ]) {
+      const nonCanonicalReq = buildOpenAIChatPassthroughRequest({
+        adapter: "openai-chat",
+        baseUrl: nonCanonicalBaseUrl,
+        apiKey: "k-zai",
+        thinkingToggleModels: ["glm-5.3"],
+        modelCapabilities: {
+          "glm-5.3": { supportsReasoning: true, supportsThinkingToggle: true, supportsReasoningEffort: false },
+        },
+      }, {
+        messages: [{ role: "user", content: "hi" }],
+        reasoning_effort: "high",
+      }, "glm-5.3", false);
+      expect(JSON.parse(nonCanonicalReq.body as string).thinking).toEqual({ type: "enabled" });
+    }
 
     // DashScope / Qwen Cloud: preserves enable_thinking + injects explicit cache_control breakpoints.
     const qwenReq = buildOpenAIChatPassthroughRequest({

@@ -273,11 +273,14 @@ export function extractOpenAIChatUsage(
     ? rawTimingsCached
     : undefined;
 
+  const cachedFallback = (validatedHitCached !== undefined && validatedHitCached > 0
+    ? validatedHitCached
+    : undefined) ?? timingsCached;
   const cachedInputTokens = ocRead !== undefined
     ? ocRead
-    : detailCached !== undefined && (detailCached > 0 || timingsCached === undefined)
+    : detailCached !== undefined && (detailCached > 0 || cachedFallback === undefined)
       ? detailCached
-      : (validatedHitCached ?? timingsCached);
+      : (cachedFallback ?? validatedHitCached);
 
   const cacheCreationInputTokens = ocWriteTotal !== undefined
     ? ocWriteTotal

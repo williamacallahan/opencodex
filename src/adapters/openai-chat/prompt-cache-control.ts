@@ -1,4 +1,5 @@
 import { isCanonicalOpenRouterTarget } from "../../providers/openrouter-routing";
+import { resolveReasoningCapabilities } from "../../providers/reasoning-capabilities";
 import type { OcxProviderConfig } from "../../types";
 
 type Rec = Record<string, unknown>;
@@ -29,7 +30,8 @@ const CONTROL_CHAR_RE = /[\r\n\0]/;
 function parsedHttpsUrl(baseUrl: string | undefined): URL | null {
   if (typeof baseUrl !== "string" || !baseUrl.trim()) return null;
   try {
-    return new URL(baseUrl);
+    const url = new URL(baseUrl);
+    return url.protocol === "https:" && url.port === "" ? url : null;
   } catch {
     return null;
   }
@@ -204,7 +206,8 @@ export function applyMorphSessionAffinity(
 }
 
 export function applyProviderChatWireControls(options: {
-  provider: Pick<OcxProviderConfig, "baseUrl">;
+  provider: OcxProviderConfig;
+  modelId?: string;
   body: Record<string, unknown>;
   headers: Record<string, string>;
   incomingHeaders?: Headers;
@@ -215,7 +218,7 @@ export function applyProviderChatWireControls(options: {
   requireParameters?: boolean;
 }): void {
   const {
-    provider, body, headers, incomingHeaders, promptCacheKey,
+    provider, modelId, body, headers, incomingHeaders, promptCacheKey,
     thinkingEnabled, requestedEffort, reasoningDisabled, requireParameters,
   } = options;
   if (isCanonicalOpenRouterUrl(provider.baseUrl)) {
@@ -223,7 +226,10 @@ export function applyProviderChatWireControls(options: {
       ?? sanitizeSessionId(promptCacheKey);
     if (sessionId !== undefined) body.session_id = sessionId;
   }
-  if (isCanonicalDashScopeUrl(provider.baseUrl) && !reasoningDisabled && body.thinking_budget === undefined) {
+  const thinkingToggleUnsupported = modelId !== undefined
+    && resolveReasoningCapabilities(provider, modelId).supportsThinkingToggle === false;
+  if (isCanonicalDashScopeUrl(provider.baseUrl) && !reasoningDisabled && !thinkingToggleUnsupported
+    && body.thinking_budget === undefined && body.thinking === undefined) {
     if (thinkingEnabled !== undefined) body.enable_thinking = thinkingEnabled;
     else if (requestedEffort === "none") body.enable_thinking = false;
   }
