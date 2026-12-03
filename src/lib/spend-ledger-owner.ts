@@ -359,11 +359,34 @@ export function spendLedgerStoragePath(storage: SpendLedgerStorage): string {
   return trustedStorage(storage).path;
 }
 
+function assertActiveHomeIdentity(
+  home: string,
+  expected: { readonly dev: bigint; readonly ino: bigint },
+): void {
+  let stat;
+  try {
+    stat = lstatSync(home, { bigint: true });
+  } catch (cause) {
+    throw new SpendLedgerOwnerError(
+      "SPEND_LEDGER_OWNER_NOT_HELD",
+      "Spend-ledger ownership is required before the shared ledger can be used.",
+      { cause },
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory() || stat.dev !== expected.dev || stat.ino !== expected.ino) {
+    throw new SpendLedgerOwnerError(
+      "SPEND_LEDGER_OWNER_NOT_HELD",
+      "Spend-ledger ownership is required before the shared ledger can be used.",
+    );
+  }
+}
+
 /**
  * Refuse unless this exact token was minted here and its ownership is still current.
  *
  * Both halves matter: identity rules out a copy or a look-alike, and the generation rules out a
- * token minted before the lock was dropped and taken again.
+ * token minted before the lock was dropped and taken again. Re-checking the canonical home's
+ * device/inode rejects post-lease directory deletion or symlink replacement.
  */
 export function assertStorageOwned(storage: SpendLedgerStorage): void {
   const entry = trustedStorage(storage);
@@ -373,6 +396,7 @@ export function assertStorageOwned(storage: SpendLedgerStorage): void {
       "Spend-ledger ownership is required before the shared ledger can be used.",
     );
   }
+  assertActiveHomeIdentity(entry.home, entry.homeIdentity);
 }
 
 /**
@@ -393,7 +417,6 @@ export function assertSpendLedgerOwnerGeneration(generation: number, configDir =
 
 /** The singleton journal may be touched only while its matching state directory is owned. */
 export function assertSpendLedgerOwnerHeld(configDir = getConfigDir()): void {
-  if (activeOwner && activeOwner.references >= 1 && configDir === activeOwner.home) return;
   let home: string;
   try {
     const canonical = realpathSync.native(resolve(configDir));
@@ -411,6 +434,7 @@ export function assertSpendLedgerOwnerHeld(configDir = getConfigDir()): void {
       "Spend-ledger ownership is required before the shared ledger can be used.",
     );
   }
+  assertActiveHomeIdentity(home, activeOwner.homeIdentity);
 }
 
 /** Permanently bind the live process-wide singleton to its first constructed home. */

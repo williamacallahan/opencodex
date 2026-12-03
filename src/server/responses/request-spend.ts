@@ -110,6 +110,7 @@ export function createRequestSpendTracker(
   let refusals = 0;
   let lastRefusal: RequestSpendTracker["lastRefusal"];
   let resolved = false;
+  let ordinarySettleRequested = false;
   let terminalProcessed = false;
   let seededAccounting = false;
   let finalRequested = false;
@@ -182,6 +183,12 @@ export function createRequestSpendTracker(
   };
   const deferCleanup = (): void => ledger().deferCleanup(tracker, () => {
     if (resolved) return true;
+    if (!seededAccounting) {
+      if (!ordinarySettleRequested) return forgetOrdinaryResolved();
+      if (!settleOrdinary(undefined)) return false;
+      resolved = true;
+      return true;
+    }
     retryPhysicalReports();
     if (finalRequested && reporters === 0) return tryFinalizeSeeds();
     return cleanupRetiredSeeds() && reporters === 0;
@@ -273,8 +280,15 @@ export function createRequestSpendTracker(
     recordWorkflowRefusalEvent(rootId, "workflow-sends-exhausted");
     return false;
   };
-  function settleOrdinary(usage: TerminalSpendUsage | undefined): void {
-    if (live.length === 0 && resolvedOrdinarySendIds.size === 0) return;
+  function forgetOrdinaryResolved(): boolean {
+    if (resolvedOrdinarySendIds.size === 0 || seededAccounting) return true;
+    const forgotten = [...resolvedOrdinarySendIds];
+    if (!ledger().forgetResolved?.(forgotten, tracker)) return false;
+    resolvedOrdinarySendIds.clear();
+    return true;
+  }
+  function settleOrdinary(usage: TerminalSpendUsage | undefined): boolean {
+    if (live.length === 0 && resolvedOrdinarySendIds.size === 0) return true;
     const activeLedger = ledger();
     if (!terminalProcessed && live.length > 0) {
       const terminalIndex = live.findLastIndex(sendId => !auxiliarySendIds.has(sendId));
@@ -293,10 +307,7 @@ export function createRequestSpendTracker(
       if (activeLedger.markLost(sendId)) resolvedOrdinarySendIds.add(sendId);
       live.pop();
     }
-    if (resolvedOrdinarySendIds.size > 0 && !seededAccounting) {
-      const forgotten = [...resolvedOrdinarySendIds];
-      if (activeLedger.forgetResolved?.(forgotten, tracker)) resolvedOrdinarySendIds.clear();
-    }
+    return forgetOrdinaryResolved();
   }
   const tracker: RequestSpendTracker = {
     recordWorkflowSend() { chargeWorkflowSends(rootId, 1); },
@@ -522,15 +533,20 @@ export function createRequestSpendTracker(
       // one, `abandon` refuses and unresolved is the only honest outcome left.
       const activeLedger = ledger();
       if (!activeLedger.abandon(sendId)) activeLedger.markLost(sendId);
-      if (!seededAccounting) activeLedger.forgetResolved?.([sendId], tracker);
-      else resolvedOrdinarySendIds.add(sendId);
+      if (!seededAccounting) {
+        if (!activeLedger.forgetResolved?.([sendId], tracker)) {
+          resolvedOrdinarySendIds.add(sendId);
+          deferCleanup();
+        }
+      } else resolvedOrdinarySendIds.add(sendId);
     },
     settle(usage: TerminalSpendUsage | undefined): void {
       if (resolved) return;
       if (seededAccounting) { tracker.requestFinalSettlement(usage); return; }
+      ordinarySettleRequested = true;
       try {
-        settleOrdinary(usage);
-        resolved = true;
+        if (settleOrdinary(usage)) resolved = true;
+        else deferCleanup();
       } catch (error) {
         // A deferred final log may arrive after server.stop released this ledger's lease.
         // Only that ended ownership can discard sends already reserved by this tracker.

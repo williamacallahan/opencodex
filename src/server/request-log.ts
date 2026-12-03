@@ -1486,14 +1486,17 @@ function writeFinalRequestLog(
   const closeReason = effectiveStatus === 499
     ? "client_cancel"
     : meta?.closeReason;
+  // Capture key-rotation attempt usage before finishRequestAttempt synthesizes a local estimate
+  // fallback onto activeAttempt.usage for usage-less failures.
+  const preFinishKeyAttemptUsage = logCtx.activeAttempt && keyUsageOwners.has(logCtx.activeAttempt)
+    ? logCtx.activeAttempt.usage
+    : undefined;
   if (logCtx.activeAttempt) {
     finishRequestAttempt(
       logCtx.activeAttempt,
       attemptStatus ?? effectiveStatus,
       Date.now() - (logCtx.activeAttemptStartedAt ?? start),
-      keyUsageOwners.has(logCtx.activeAttempt)
-        ? logCtx.activeAttempt.usage
-        : logCtx.usage,
+      preFinishKeyAttemptUsage ?? logCtx.usage,
     );
     // The final row and its active physical attempt describe the same terminal. Preserve the
     // semantic code on both so detailed attempt telemetry cannot regress to a generic status code.
@@ -1518,16 +1521,15 @@ function writeFinalRequestLog(
   });
   if (attemptStatus !== undefined && logCtx.activeAttempt) attributePhysicalAttempt(logCtx.activeAttempt);
   // The one seam every request passes exactly once, whatever transport served it and however
-  // it ended. The terminal usage belongs to the last send that left; the ledger resolves every
-  // earlier send of this request as unresolved spend rather than handing its tokens back.
+  // it ended. Never settle on finishRequestAttempt's synthetic estimate fallback or an earlier
+  // same-key retry's attempt usage: usage-less sends must resolve as markLost.
   const hasTerminalTokenCount = (usage: OcxUsage | undefined): boolean =>
     usage !== undefined && (typeof usage.inputTokens === "number" || typeof usage.outputTokens === "number");
-  const terminalAttempt = logCtx.activeAttempt ?? logCtx.attempts?.at(-1);
   const terminalSpendUsage = hasTerminalTokenCount(logCtx.usage)
     ? logCtx.usage
-    : hasTerminalTokenCount(terminalAttempt?.usage)
-      ? terminalAttempt!.usage
-      : logCtx.usage;
+    : hasTerminalTokenCount(preFinishKeyAttemptUsage)
+      ? preFinishKeyAttemptUsage
+      : undefined;
   logCtx.spendTracker?.settle(terminalSpendUsage);
   const existing = finalizedUsage(
     logCtx.providerAdapter ?? logCtx.provider,

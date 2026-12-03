@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   acquireSpendLedgerOwner,
+  assertSpendLedgerOwnerHeld,
   SPEND_LEDGER_OWNER_FILENAME,
   mintSpendLedgerStorage,
   onSpendLedgerOwnerReleasing,
@@ -631,6 +632,33 @@ describe("backing file identity", () => {
       // A lock leaked by the failed attempt would make this one report the home as busy.
       const lease = acquireSpendLedgerOwner(home);
       expect(spendLedgerOwnerSnapshot().ownership).toBe("held");
+      lease.release();
+    }
+  });
+
+  test("rejects held-ownership and minted-storage assertions when the directory is replaced after lock acquisition", () => {
+    const lease = acquireSpendLedgerOwner(home);
+    const storage = mintSpendLedgerStorage(SPEND_LEDGER_JOURNAL_FILENAME);
+    try {
+      assertSpendLedgerOwnerHeld(home);
+      assertStorageOwned(storage);
+
+      const moved = join(root, "moved-after-lock");
+      const otherTarget = join(root, "symlink-target");
+      mkdirSync(otherTarget, { recursive: true });
+      renameSync(home, moved);
+      try {
+        expect(() => assertSpendLedgerOwnerHeld(home)).toThrow(expect.objectContaining({ code: "SPEND_LEDGER_OWNER_NOT_HELD" }));
+        expect(() => assertStorageOwned(storage)).toThrow(expect.objectContaining({ code: "SPEND_LEDGER_OWNER_NOT_HELD" }));
+
+        symlinkSync(otherTarget, home);
+        expect(() => assertSpendLedgerOwnerHeld(home)).toThrow(expect.objectContaining({ code: "SPEND_LEDGER_OWNER_NOT_HELD" }));
+        expect(() => assertStorageOwned(storage)).toThrow(expect.objectContaining({ code: "SPEND_LEDGER_OWNER_NOT_HELD" }));
+      } finally {
+        rmSync(home, { force: true, recursive: true });
+        renameSync(moved, home);
+      }
+    } finally {
       lease.release();
     }
   });
