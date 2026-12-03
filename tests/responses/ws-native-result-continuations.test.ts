@@ -44,6 +44,8 @@ function unit() {
 }
 
 const outputs = ["", [], [{ type: "input_text", text: "" }], rich(),
+  [{ type: "input_text", text: "ttl30", prompt_cache_breakpoint: { mode: "explicit", ttl: "30m" } }],
+  [{ type: "input_text", text: "ttl12", prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" } }],
   [{ type: "input_image", image_url: "https://example.invalid/fixture.png", detail: "auto" }],
   [{ type: "input_file", file_id: "file-fixture" }],
   [{ type: "input_file", file_url: "https://example.invalid/fixture.pdf", detail: "high" }]];
@@ -62,6 +64,7 @@ const invalidResults = [null, {}, [], [{ role: "system", content: "no" }],
   [customResult({ output: [{ type: "input_file", file_id: "a", file_url: "b" }] })],
   [customResult({ output: [{ type: "input_text", text: "a", extra: true }] })],
   [customResult({ output: [{ type: "input_text", text: "a", prompt_cache_breakpoint: { mode: "other" } }] })],
+  [customResult({ output: [{ type: "input_text", text: "a", prompt_cache_breakpoint: { mode: "explicit", ttl: "1h" } }] })],
   [customResult({ output: Array.from({ length: MAX_NATIVE_RESULT_PARTS + 1 }, () => ({ type: "input_text", text: "" })) })],
   [customResult({ caller: { type: "program", caller_id: "x", extra: true } })],
   [customResult(), customResult()], [customResult({ call_id: "bad\nidentity" })],

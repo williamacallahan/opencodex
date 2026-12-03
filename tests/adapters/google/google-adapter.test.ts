@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createGoogleAdapter } from "../../../src/adapters/google";
+import { compileGoogleWireBody } from "../../../src/adapters/google-wire-compiler";
 import { summarizeGoogleWireShape } from "../../../src/adapters/google-wire-shape";
 import { chatCompletionsToResponsesBody } from "../../../src/chat/inbound";
 import { bridgeToResponsesSSE, buildResponseJSON } from "../../../src/bridge";
@@ -935,6 +936,29 @@ describe("google adapter — Vertex and direct Gemini thought-text opt-in", () =
       .toEqual({ thinkingLevel: "high" });
     expect(await wireThinkingConfig(vertexOptIn, "gemini-4-argon", undefined, true))
       .toBeUndefined();
+  });
+
+  test("clamps minimal thinkingLevel to low for gemini-4-argon and gemini-3.8-flash while preserving others", async () => {
+    const minimalDirect = {
+      ...directBase,
+      reasoningEffortMap: { minimal: "minimal" },
+      modelReasoningEfforts: {
+        "gemini-4-argon": ["minimal", "low", "medium", "high"],
+        "gemini-3.8-flash": ["minimal", "low", "medium", "high"],
+        "gemini-2.5-flash": ["minimal", "low", "medium", "high"],
+      },
+    };
+    expect(await wireThinkingConfig(minimalDirect, "gemini-4-argon", "minimal"))
+      .toEqual({ thinkingLevel: "low" });
+    expect(await wireThinkingConfig(minimalDirect, "gemini-3.8-flash", "minimal"))
+      .toEqual({ thinkingLevel: "low" });
+    expect(await wireThinkingConfig(minimalDirect, "gemini-2.5-flash", "minimal"))
+      .toEqual({ thinkingLevel: "minimal" });
+    const compiled = (modelId: string) =>
+      compileGoogleWireBody({ generationConfig: { thinkingConfig: { thinkingLevel: "minimal" } } }, undefined, undefined, modelId).body;
+    expect((compiled("gemini-4-argon") as { generationConfig: { thinkingConfig: { thinkingLevel: string } } }).generationConfig.thinkingConfig.thinkingLevel).toBe("low");
+    expect((compiled("gemini-3.8-flash") as { generationConfig: { thinkingConfig: { thinkingLevel: string } } }).generationConfig.thinkingConfig.thinkingLevel).toBe("low");
+    expect((compiled("gemini-3.5-flash") as { generationConfig: { thinkingConfig: { thinkingLevel: string } } }).generationConfig.thinkingConfig.thinkingLevel).toBe("minimal");
   });
 
   test("excludes unladdered Vertex models and image-capable models from includeThoughts", async () => {

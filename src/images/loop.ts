@@ -448,6 +448,9 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       ...(a.cacheCreation1hInputTokens !== undefined || b.cacheCreation1hInputTokens !== undefined
         ? { cacheCreation1hInputTokens: (a.cacheCreation1hInputTokens ?? 0) + (b.cacheCreation1hInputTokens ?? 0) }
         : {}),
+      ...(a.cacheCreation12hInputTokens !== undefined || b.cacheCreation12hInputTokens !== undefined
+        ? { cacheCreation12hInputTokens: (a.cacheCreation12hInputTokens ?? 0) + (b.cacheCreation12hInputTokens ?? 0) }
+        : {}),
       ...(a.reasoningOutputTokens !== undefined || b.reasoningOutputTokens !== undefined
         ? { reasoningOutputTokens: (a.reasoningOutputTokens ?? 0) + (b.reasoningOutputTokens ?? 0) }
         : {}),

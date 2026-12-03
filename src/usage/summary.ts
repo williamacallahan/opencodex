@@ -560,21 +560,11 @@ export function attributionsWithEstimates(
 function projectedComboUsage(
   attempts: readonly NonNullable<PersistedUsageEntry["attempts"]>[number][],
 ): { usage?: PersistedUsageEntry["usage"]; totalTokens?: number } {
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cachedInputTokens = 0;
-  let cacheReadInputTokens = 0;
-  let cacheCreationInputTokens = 0;
-  let hasCacheCreation = false;
-  let cacheCreation1hInputTokens = 0;
-  let hasCacheWrite1h = false;
-  let reasoningOutputTokens = 0;
-  let hasUsage = false;
-  let hasCacheTelemetry = false;
-  let hasReasoningTelemetry = false;
-  let totalTokens = 0;
-  let hasTotalTokens = false;
-  let estimated = false;
+  let inputTokens = 0, outputTokens = 0, cachedInputTokens = 0, cacheReadInputTokens = 0;
+  let cacheCreationInputTokens = 0, cacheCreation1hInputTokens = 0, cacheCreation12hInputTokens = 0;
+  let reasoningOutputTokens = 0, totalTokens = 0;
+  let hasCacheCreation = false, hasCacheWrite1h = false, hasCacheWrite12h = false;
+  let hasUsage = false, hasCacheTelemetry = false, hasReasoningTelemetry = false, hasTotalTokens = false, estimated = false;
 
   for (const attempt of attempts) {
     if (attempt.usage) {
@@ -594,6 +584,10 @@ function projectedComboUsage(
       if (typeof attempt.usage.cacheCreation1hInputTokens === "number") {
         hasCacheWrite1h = true;
         cacheCreation1hInputTokens += attempt.usage.cacheCreation1hInputTokens;
+      }
+      if (typeof attempt.usage.cacheCreation12hInputTokens === "number") {
+        hasCacheWrite12h = true;
+        cacheCreation12hInputTokens += attempt.usage.cacheCreation12hInputTokens;
       }
       if (typeof attempt.usage.reasoningOutputTokens === "number") {
         hasReasoningTelemetry = true;
@@ -616,6 +610,7 @@ function projectedComboUsage(
       ...(hasCacheTelemetry ? { cachedInputTokens, cacheReadInputTokens } : {}),
       ...(hasCacheCreation ? { cacheCreationInputTokens } : {}),
       ...(hasCacheWrite1h ? { cacheCreation1hInputTokens } : {}),
+      ...(hasCacheWrite12h ? { cacheCreation12hInputTokens } : {}),
       ...(hasReasoningTelemetry ? { reasoningOutputTokens } : {}),
       ...(estimated ? { estimated: true } : {}),
     }

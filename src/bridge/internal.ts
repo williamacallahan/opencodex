@@ -70,9 +70,14 @@ export function responsesUsage(usage: OcxUsage | undefined): Record<string, unkn
   // cache_write_tokens is a KNOWN key: it is emitted only from the validated normalized
   // value below, never copied through raw (an unknown-shaped value must not leak into the
   // normalized contract).
-  const rawInputDetails = isRecord(raw.input_tokens_details)
-    ? Object.fromEntries(Object.entries(raw.input_tokens_details as Record<string, unknown>)
-      .filter(([key]) => key !== "cache_write_tokens" && key !== "cache_write_1h_tokens"))
+  const rawInputDetailsObj = isRecord(raw.input_tokens_details) ? raw.input_tokens_details : undefined;
+  const rawInputDetails = rawInputDetailsObj
+    ? Object.fromEntries(Object.entries(rawInputDetailsObj)
+      .filter(([key]) => key !== "cache_write_tokens" && key !== "cache_write_1h_tokens" && key !== "cache_write_tokens_details"))
+    : {} as Record<string, unknown>;
+  const rawCacheWriteDetails = rawInputDetailsObj && isRecord(rawInputDetailsObj.cache_write_tokens_details)
+    ? Object.fromEntries(Object.entries(rawInputDetailsObj.cache_write_tokens_details)
+      .filter(([key]) => key !== "ttl_30m_tokens" && key !== "ttl_12h_tokens"))
     : {} as Record<string, unknown>;
   const rawOutputDetails = isRecord(raw.output_tokens_details)
     ? raw.output_tokens_details as Record<string, unknown>
@@ -96,15 +101,28 @@ export function responsesUsage(usage: OcxUsage | undefined): Record<string, unkn
   };
   if (usage.cacheCreationInputTokens !== undefined) {
     const cacheRead = typeof inputDetails.cached_tokens === "number" ? inputDetails.cached_tokens : 0;
-    inputDetails.cache_write_tokens = Math.min(
+    const totalWrite = Math.min(
       usage.cacheCreationInputTokens,
       Math.max(0, inputTokens - cacheRead),
     );
+    inputDetails.cache_write_tokens = totalWrite;
     // The 1-hour-TTL share of the write (Anthropic cache_creation split), only when reported,
     // so a translated Messages client can price it at the 1h rate.
     if (usage.cacheCreation1hInputTokens !== undefined) {
-      inputDetails.cache_write_1h_tokens = Math.min(usage.cacheCreation1hInputTokens, inputDetails.cache_write_tokens as number);
+      inputDetails.cache_write_1h_tokens = Math.min(usage.cacheCreation1hInputTokens, totalWrite);
     }
+    if (usage.cacheCreation12hInputTokens !== undefined) {
+      const ttl12h = Math.min(usage.cacheCreation12hInputTokens, totalWrite);
+      inputDetails.cache_write_tokens_details = {
+        ...rawCacheWriteDetails,
+        ttl_30m_tokens: Math.max(0, totalWrite - ttl12h),
+        ttl_12h_tokens: ttl12h,
+      };
+    } else if (Object.keys(rawCacheWriteDetails).length > 0) {
+      inputDetails.cache_write_tokens_details = rawCacheWriteDetails;
+    }
+  } else if (Object.keys(rawCacheWriteDetails).length > 0) {
+    inputDetails.cache_write_tokens_details = rawCacheWriteDetails;
   }
   out.input_tokens_details = inputDetails;
   out.output_tokens_details = { ...rawOutputDetails, reasoning_tokens: usage.reasoningOutputTokens ?? 0 };

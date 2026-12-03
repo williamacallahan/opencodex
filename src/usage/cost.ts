@@ -67,6 +67,8 @@ export interface CostTokens {
   cacheWrite: number;
   /** The 1-hour-TTL subset of `cacheWrite`, when the provider reports the split. */
   cacheWrite1h?: number;
+  /** The OpenAI 12-hour-TTL subset of `cacheWrite`, when reported via `cache_write_tokens_details`. */
+  cacheWrite12h?: number;
 }
 
 export interface CostBreakdown {
@@ -166,13 +168,20 @@ export function normalizeCostTokens(usage: OcxUsage): CostTokens | null {
     if (![input, output, cacheRead, cacheWrite].every(finiteNonNegative)) return null;
     if (cacheRead + cacheWrite > input) continue;
     const cacheWrite1h = usage.cacheCreation1hInputTokens;
+    const cacheWrite12h = usage.cacheCreation12hInputTokens;
+    const bounded1h = typeof cacheWrite1h === "number" && finiteNonNegative(cacheWrite1h) && cacheWrite1h > 0
+      ? Math.min(cacheWrite1h, cacheWrite)
+      : undefined;
+    const bounded12h = typeof cacheWrite12h === "number" && finiteNonNegative(cacheWrite12h) && cacheWrite12h > 0
+      ? Math.min(cacheWrite12h, Math.max(0, cacheWrite - (bounded1h ?? 0)))
+      : undefined;
     return {
       input: Math.max(0, input - cacheRead - cacheWrite),
       output,
       cacheRead,
       cacheWrite,
-      ...(typeof cacheWrite1h === "number" && finiteNonNegative(cacheWrite1h) && cacheWrite1h > 0
-        ? { cacheWrite1h: Math.min(cacheWrite1h, cacheWrite) } : {}),
+      ...(bounded1h !== undefined ? { cacheWrite1h: bounded1h } : {}),
+      ...(bounded12h !== undefined ? { cacheWrite12h: bounded12h } : {}),
     };
   }
   return null;
@@ -186,14 +195,25 @@ export function normalizeCostTokens(usage: OcxUsage): CostTokens | null {
  */
 export const CACHE_WRITE_1H_OVER_5M = 2 / 1.25;
 
+/**
+ * Price of an OpenAI 12-hour cache write relative to the 30-minute rate (1.25x base input) that
+ * OpenAI Cost4.cacheWrite rows record: 2.5x / 1.25x = 2x.
+ */
+export const CACHE_WRITE_12H_OVER_30M = 2.5 / 1.25;
+
 /** jawcode unit convention: USD per 1M tokens (jawcode stats/db.ts calculateCatalogCost). */
 export function calculateCost(tokens: CostTokens, cost4: Cost4): CostBreakdown {
   const input = cost4.input * tokens.input / 1_000_000;
   const output = cost4.output * tokens.output / 1_000_000;
   const cacheRead = cost4.cacheRead * tokens.cacheRead / 1_000_000;
   const write1h = Math.min(tokens.cacheWrite1h ?? 0, tokens.cacheWrite);
-  const cacheWrite = (cost4.cacheWrite * (tokens.cacheWrite - write1h)
-    + cost4.cacheWrite * CACHE_WRITE_1H_OVER_5M * write1h) / 1_000_000;
+  const write12h = Math.min(tokens.cacheWrite12h ?? 0, Math.max(0, tokens.cacheWrite - write1h));
+  const writeShort = tokens.cacheWrite - write1h - write12h;
+  const cacheWrite = (
+    cost4.cacheWrite * writeShort
+    + cost4.cacheWrite * CACHE_WRITE_1H_OVER_5M * write1h
+    + cost4.cacheWrite * CACHE_WRITE_12H_OVER_30M * write12h
+  ) / 1_000_000;
   return { input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite };
 }
 
@@ -672,6 +692,7 @@ export function estimateComboCost(
     tokens.cacheRead += est.tokens.cacheRead;
     tokens.cacheWrite += est.tokens.cacheWrite;
     if (est.tokens.cacheWrite1h) tokens.cacheWrite1h = (tokens.cacheWrite1h ?? 0) + est.tokens.cacheWrite1h;
+    if (est.tokens.cacheWrite12h) tokens.cacheWrite12h = (tokens.cacheWrite12h ?? 0) + est.tokens.cacheWrite12h;
     cost.input += est.cost.input;
     cost.output += est.cost.output;
     cost.cacheRead += est.cost.cacheRead;

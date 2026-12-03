@@ -5,6 +5,8 @@ function isRec(value: unknown): value is Rec {
 }
 
 export const CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27";
+export const COMPACT_BETA = "compact-2026-01-12";
+export const COMPACT_ON_DEMAND_BETA = "compact-2026-09-04";
 export const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
 /** Claude Code auto mode: server-side review of tool calls; the review context rides in the
  * top-level `safeguards` field and the verdicts come back in `message_delta.delta.safeguard_results`. */
@@ -14,8 +16,9 @@ interface BetaBodyPair {
   beta: string;
   path: readonly string[];
   nativeClientOnly: boolean;
+  hasBeta?: (sentBetas: ReadonlySet<string>) => boolean;
   accepts?: (body: Rec) => boolean;
-  forWire?: (value: unknown, toolNames?: ReadonlyMap<string, string>) => unknown;
+  forWire?: (value: unknown, toolNames?: ReadonlyMap<string, string>, sentBetas?: ReadonlySet<string>) => unknown;
 }
 
 /** Both schemas are supported on the first-party Messages endpoint (key and OAuth).
@@ -24,7 +27,11 @@ interface BetaBodyPair {
 export const ANTHROPIC_BETA_BODY_PAIRS: readonly BetaBodyPair[] = [
   {
     beta: CONTEXT_MANAGEMENT_BETA, path: ["context_management"], nativeClientOnly: true,
+    hasBeta: sentBetas => sentBetas.has(CONTEXT_MANAGEMENT_BETA) || sentBetas.has(COMPACT_BETA),
     forWire: contextManagementForWire,
+  },
+  {
+    beta: COMPACT_ON_DEMAND_BETA, path: ["compaction"], nativeClientOnly: true,
   },
   {
     beta: DANGEROUS_TOOL_USE_BETA, path: ["safeguards"], nativeClientOnly: true,
@@ -35,24 +42,50 @@ export const ANTHROPIC_BETA_BODY_PAIRS: readonly BetaBodyPair[] = [
   },
 ];
 
-/** OAuth edit exclusions name the same prefixed client tools as declarations. Copy-on-write. */
-export function contextManagementForWire(value: unknown, oauthToolNames?: ReadonlyMap<string, string>): unknown {
-  if (!oauthToolNames?.size || !isRec(value) || !Array.isArray(value.edits)) return value;
-  const callerToWire = new Map([...oauthToolNames].map(([wire, caller]) => [caller, wire]));
+/** Filter `compact_*` vs non-compact edits to match admitted betas and rewrite OAuth `exclude_tools`. Copy-on-write. */
+export function contextManagementForWire(
+  value: unknown,
+  oauthToolNames?: ReadonlyMap<string, string>,
+  sentBetas?: ReadonlySet<string>,
+): unknown {
+  if (!isRec(value) || !Array.isArray(value.edits)) return value;
+  const allowCompact = !sentBetas || sentBetas.has(COMPACT_BETA);
+  const allowContextManagement = !sentBetas || sentBetas.has(CONTEXT_MANAGEMENT_BETA);
+  const callerToWire = oauthToolNames?.size
+    ? new Map([...oauthToolNames].map(([wire, caller]) => [caller, wire]))
+    : undefined;
   let changed = false;
-  const edits = value.edits.map((edit: unknown) => {
-    if (!isRec(edit) || !Array.isArray(edit.exclude_tools)) return edit;
+  const edits: unknown[] = [];
+  for (const edit of value.edits) {
+    if (isRec(edit) && typeof edit.type === "string") {
+      const isCompact = edit.type.startsWith("compact_");
+      if (isCompact ? !allowCompact : !allowContextManagement) {
+        changed = true;
+        continue;
+      }
+    } else if (!allowContextManagement) {
+      changed = true;
+      continue;
+    }
+    if (!callerToWire || !isRec(edit) || !Array.isArray(edit.exclude_tools)) {
+      edits.push(edit);
+      continue;
+    }
     let renamed = false;
     const exclude_tools = edit.exclude_tools.map((name: unknown) => {
       const wire = typeof name === "string" ? callerToWire.get(name) ?? name : name;
       if (wire !== name) renamed = true;
       return wire;
     });
-    if (!renamed) return edit;
-    changed = true;
-    return { ...edit, exclude_tools };
-  });
-  return changed ? { ...value, edits } : value;
+    if (renamed) {
+      changed = true;
+      edits.push({ ...edit, exclude_tools });
+    } else {
+      edits.push(edit);
+    }
+  }
+  if (!changed) return value;
+  return value.edits.length > 0 && edits.length === 0 ? undefined : { ...value, edits };
 }
 
 function valueAt(body: Rec, path: readonly string[]): unknown {
@@ -91,9 +124,15 @@ export function pairAnthropicBetaBody(
   const sentBetas = new Set((betaHeader ?? "").split(",").map(beta => beta.trim().toLowerCase()));
   let out = wireBody;
   for (const pair of ANTHROPIC_BETA_BODY_PAIRS) {
-    const allowed = firstParty && sentBetas.has(pair.beta) && (!pair.accepts || pair.accepts(wireBody));
+    const allowed = firstParty
+      && (pair.hasBeta ? pair.hasBeta(sentBetas) : sentBetas.has(pair.beta))
+      && (!pair.accepts || pair.accepts(wireBody));
     const value = allowed ? valueAt(source, pair.path) : undefined;
-    out = withValue(out, pair.path, pair.forWire && value !== undefined ? pair.forWire(value, oauthToolNames) : value);
+    out = withValue(
+      out,
+      pair.path,
+      pair.forWire && value !== undefined ? pair.forWire(value, oauthToolNames, sentBetas) : value,
+    );
   }
   return out;
 }

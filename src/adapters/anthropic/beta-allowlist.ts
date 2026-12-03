@@ -17,8 +17,13 @@
  * Imports only the leaf schema-pairing table; no provider, credential or transport code.
  */
 
-import { ANTHROPIC_BETA_BODY_PAIRS } from "./beta-body-pairs";
-export { CONTEXT_MANAGEMENT_BETA, THINKING_BINDING_BETA } from "./beta-body-pairs";
+import { ANTHROPIC_BETA_BODY_PAIRS, COMPACT_BETA } from "./beta-body-pairs";
+export {
+  COMPACT_BETA,
+  COMPACT_ON_DEMAND_BETA,
+  CONTEXT_MANAGEMENT_BETA,
+  THINKING_BINDING_BETA,
+} from "./beta-body-pairs";
 
 /** Where the native lane sends: Anthropic's own API, or an Anthropic-compatible third party. */
 export type AnthropicProviderClass = "first-party" | "compatible";
@@ -83,6 +88,7 @@ const NATIVE_CLIENT_BETAS: readonly string[] = [
   "advanced-tool-use-2025-11-20",
   "effort-2025-11-24",
   "extended-cache-ttl-2025-04-11",
+  COMPACT_BETA,
   ...ANTHROPIC_BETA_BODY_PAIRS.filter(pair => pair.nativeClientOnly).map(pair => pair.beta),
 ];
 const NATIVE_CLIENT_ALLOWLIST = new Map(NATIVE_CLIENT_BETAS.map(beta => [beta.toLowerCase(), beta]));

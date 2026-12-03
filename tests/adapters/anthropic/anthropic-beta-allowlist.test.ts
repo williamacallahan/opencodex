@@ -207,6 +207,16 @@ describe("dropped beta names (#7042)", () => {
     expect(allowlistAnthropicBetas(CONTEXT_MANAGEMENT_BETA, "first-party").droppedNames).toEqual([CONTEXT_MANAGEMENT_BETA]);
   });
 
+  test("a compatible destination receives neither, and observed native clients allow server-side compaction betas", () => {
+    const compact = ["compact-2026-01-12", "compact-2026-09-04"];
+    expect(allowlistAnthropicBetas(compact.join(","), "first-party", { observedNativeClient: true }))
+      .toMatchObject({ betas: compact, dropped: false });
+    expect(allowlistAnthropicBetas(compact.join(","), "first-party"))
+      .toMatchObject({ betas: [], dropped: true, droppedNames: compact });
+    expect(allowlistAnthropicBetas(compact.join(","), "compatible", { observedNativeClient: true }))
+      .toMatchObject({ betas: [], dropped: true, droppedNames: compact });
+  });
+
   test("the log line names each distinct set once and never echoes unshaped values", () => {
     const lines: string[] = [];
     const warn = (line: string) => lines.push(line);
