@@ -5,6 +5,7 @@ import {
   applyMorphSessionAffinity,
   applyOpenRouterAutoRequireParameters,
   applyZaiPreservedThinking,
+  dashScopeWireControlPermissions,
   isCanonicalCerebrasUrl,
   isCanonicalDashScopeUrl,
   isCanonicalOpenRouterUrl,
@@ -178,15 +179,14 @@ export function buildOpenAIChatPassthroughRequest(
     }
   }
   if (isCanonicalDashScopeUrl(provider.baseUrl)) {
-    if (!reasoningDisabled && !explicitReasoning.handled) {
-      if (typeof rawBody.enable_thinking === "boolean" && body.enable_thinking === undefined
-        && capabilities.supportsThinkingToggle !== false) {
-        body.enable_thinking = rawBody.enable_thinking;
-      }
-      if (typeof rawBody.thinking_budget === "number" && body.thinking_budget === undefined
-        && capabilities.supportsReasoningEffort !== false) {
-        body.thinking_budget = rawBody.thinking_budget;
-      }
+    const { allowToggle, allowBudget } = dashScopeWireControlPermissions({
+      provider, modelId, hasTools, reasoningDisabled, body,
+    });
+    if (allowToggle && typeof rawBody.enable_thinking === "boolean" && body.enable_thinking === undefined) {
+      body.enable_thinking = rawBody.enable_thinking;
+    }
+    if (allowBudget && typeof rawBody.thinking_budget === "number" && body.thinking_budget === undefined) {
+      body.thinking_budget = rawBody.thinking_budget;
     }
     if (rawBody.cache_control !== undefined) body.cache_control = rawBody.cache_control;
   }

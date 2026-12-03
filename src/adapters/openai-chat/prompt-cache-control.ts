@@ -1,6 +1,7 @@
+import { declaresIndependentChatReasoningControls } from "./reasoning-wire";
 import { isCanonicalOpenRouterTarget } from "../../providers/openrouter-routing";
 import { resolveReasoningCapabilities } from "../../providers/reasoning-capabilities";
-import type { OcxProviderConfig } from "../../types";
+import { modelInList, type OcxProviderConfig } from "../../types";
 
 type Rec = Record<string, unknown>;
 
@@ -205,9 +206,29 @@ export function applyMorphSessionAffinity(
   }
 }
 
+export function dashScopeWireControlPermissions(options: {
+  provider: OcxProviderConfig;
+  modelId: string | undefined;
+  hasTools: boolean;
+  reasoningDisabled: boolean;
+  body: Record<string, unknown>;
+}): { allowToggle: boolean; allowBudget: boolean } {
+  const { provider, modelId, hasTools, reasoningDisabled, body } = options;
+  if (reasoningDisabled || body.thinking !== undefined) return { allowToggle: false, allowBudget: false };
+  if (modelId === undefined) return { allowToggle: true, allowBudget: true };
+  const capabilities = resolveReasoningCapabilities(provider, modelId);
+  const toolsOmitEffort = hasTools && modelInList(provider.omitReasoningEffortWithToolsModels, modelId);
+  const suppressToggleForTools = toolsOmitEffort && !declaresIndependentChatReasoningControls(provider, modelId);
+  return {
+    allowToggle: !suppressToggleForTools && capabilities.supportsThinkingToggle !== false,
+    allowBudget: !toolsOmitEffort && capabilities.supportsReasoningEffort !== false,
+  };
+}
+
 export function applyProviderChatWireControls(options: {
   provider: OcxProviderConfig;
   modelId?: string;
+  hasTools?: boolean;
   body: Record<string, unknown>;
   headers: Record<string, string>;
   incomingHeaders?: Headers;
@@ -218,7 +239,7 @@ export function applyProviderChatWireControls(options: {
   requireParameters?: boolean;
 }): void {
   const {
-    provider, modelId, body, headers, incomingHeaders, promptCacheKey,
+    provider, modelId, hasTools = false, body, headers, incomingHeaders, promptCacheKey,
     thinkingEnabled, requestedEffort, reasoningDisabled, requireParameters,
   } = options;
   if (isCanonicalOpenRouterUrl(provider.baseUrl)) {
@@ -226,10 +247,10 @@ export function applyProviderChatWireControls(options: {
       ?? sanitizeSessionId(promptCacheKey);
     if (sessionId !== undefined) body.session_id = sessionId;
   }
-  const thinkingToggleUnsupported = modelId !== undefined
-    && resolveReasoningCapabilities(provider, modelId).supportsThinkingToggle === false;
-  if (isCanonicalDashScopeUrl(provider.baseUrl) && !reasoningDisabled && !thinkingToggleUnsupported
-    && body.thinking_budget === undefined && body.thinking === undefined) {
+  const { allowToggle } = dashScopeWireControlPermissions({
+    provider, modelId, hasTools, reasoningDisabled, body,
+  });
+  if (isCanonicalDashScopeUrl(provider.baseUrl) && allowToggle && body.thinking_budget === undefined) {
     if (thinkingEnabled !== undefined) body.enable_thinking = thinkingEnabled;
     else if (requestedEffort === "none") body.enable_thinking = false;
   }

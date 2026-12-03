@@ -605,6 +605,7 @@ describe("legacy mapped thinking discriminator wires", () => {
       omitReasoningEffortWithToolsModels: ["qwen-tools"],
       modelCapabilities: {
         "qwen-no-toggle": { supportsReasoning: true, supportsThinkingToggle: false, supportsReasoningEffort: true },
+        "qwen-toggle-only": { supportsReasoning: true, supportsThinkingToggle: true, supportsReasoningEffort: false },
         "qwen-unsupported": { supportsReasoning: false },
       },
     };
@@ -626,6 +627,26 @@ describe("legacy mapped thinking discriminator wires", () => {
     }, "qwen-no-toggle", false).body) as Record<string, unknown>;
     expect(dsNoToggle.enable_thinking).toBeUndefined();
     expect(dsNoToggle.thinking_budget).toBe(2048);
+
+    const dsToggleOnly = JSON.parse(buildOpenAIChatPassthroughRequest(dashScopeTarget, {
+      model: "qwen-toggle-only",
+      messages: [{ role: "user", content: "hi" }],
+      enable_thinking: true,
+      thinking_budget: 2048,
+    }, "qwen-toggle-only", false).body) as Record<string, unknown>;
+    expect(dsToggleOnly.enable_thinking).toBe(true);
+    expect(dsToggleOnly.thinking_budget).toBeUndefined();
+
+    const parsedToggleOnly = parseRequest(chatCompletionsToResponsesBody({
+      model: "qwen-toggle-only",
+      messages: [{ role: "user", content: "hi" }],
+      reasoning_effort: "none",
+    }));
+    const translatedToggleOnly = JSON.parse(
+      createOpenAIChatAdapter(dashScopeTarget).buildRequest(parsedToggleOnly).body,
+    ) as Record<string, unknown>;
+    expect(translatedToggleOnly.enable_thinking).toBe(false);
+    expect(translatedToggleOnly.reasoning_effort).toBeUndefined();
 
     const parsedUnsupported = parseRequest(chatCompletionsToResponsesBody({
       model: "qwen-unsupported",

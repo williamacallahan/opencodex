@@ -238,7 +238,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           if (parallelToolCalls !== undefined) body.parallel_tool_calls = parallelToolCalls;
         }
         applyProviderChatWireControls({
-          provider, modelId: parsed.modelId, body, headers, incomingHeaders: incoming?.headers, promptCacheKey: parsed.options.promptCacheKey, thinkingEnabled: parsed.options.thinkingEnabled, requestedEffort, reasoningDisabled: reasoningDisabled || (explicitReasoning.handled && body.thinking === undefined && body.reasoning === undefined && body.reasoning_effort === undefined), requireParameters: openRouterRouting?.requireParameters,
+          provider, modelId: parsed.modelId, hasTools: !!tools, body, headers, incomingHeaders: incoming?.headers, promptCacheKey: parsed.options.promptCacheKey, thinkingEnabled: parsed.options.thinkingEnabled, requestedEffort, reasoningDisabled, requireParameters: openRouterRouting?.requireParameters,
         });
         if (parsed.stream) body.stream_options = { include_usage: true };
         applyChatDestinationPolicy(body, provider);
