@@ -1,19 +1,23 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getDefaultConfig, loadConfig } from "../../src/config";
+import { pruneStaleInvalidConfigBackups } from "../../src/config/salvage";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
+let savedHome: string | undefined;
 let testDir = "";
 
 beforeEach(() => {
+  savedHome = process.env.OPENCODEX_HOME;
   testDir = mkdtempSync(join(tmpdir(), "ocx-config-non-object-"));
   process.env.OPENCODEX_HOME = testDir;
 });
 
 afterEach(() => {
-  delete process.env.OPENCODEX_HOME;
+  if (savedHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = savedHome;
   if (testDir && existsSync(testDir)) removeTreeWithRetry(testDir);
   testDir = "";
 });
@@ -39,4 +43,34 @@ test.each([
   } finally {
     errorSpy.mockRestore();
   }
+});
+
+test("prunes stale and excess config.json.invalid-* backups while keeping active config and .bak", () => {
+  const configPath = join(testDir, "config.json");
+  const bakPath = join(testDir, "config.json.bak");
+  writeFileSync(configPath, "{}");
+  writeFileSync(bakPath, "{}");
+
+  const now = 2_000_000_000_000;
+  const names = [
+    { name: "config.json.invalid-oldest", ageMs: 20_000 },
+    { name: "config.json.invalid-old", ageMs: 5_000 },
+    { name: "config.json.invalid-mid", ageMs: 500 },
+    { name: "config.json.invalid-newest", ageMs: 100 },
+  ];
+  for (const entry of names) {
+    const file = join(testDir, entry.name);
+    writeFileSync(file, "{}");
+    const mtime = new Date(now - entry.ageMs);
+    utimesSync(file, mtime, mtime);
+  }
+
+  const removed = pruneStaleInvalidConfigBackups(configPath, { maxKeep: 2, maxAgeMs: 1_000, now });
+  expect(removed).toBe(2);
+  expect(readdirSync(testDir).filter(name => name.startsWith("config.json.invalid-")).sort()).toEqual([
+    "config.json.invalid-mid",
+    "config.json.invalid-newest",
+  ]);
+  expect(existsSync(configPath)).toBe(true);
+  expect(existsSync(bakPath)).toBe(true);
 });

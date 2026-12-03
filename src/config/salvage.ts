@@ -237,7 +237,49 @@ export function warnAndBackupInvalidConfig(configPath: string, error: unknown): 
 }
 
 const MAX_INVALID_CONFIG_BACKUPS = 5;
+const MAX_INVALID_CONFIG_AGE_MS = 14 * 24 * 60 * 60_000;
 const MAX_INVALID_CONFIG_DEDUP_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Prune historical `config.json.invalid-*` backups older than `maxAgeMs` or beyond the `maxKeep`
+ * newest entries; leaves active configs and legitimate `.bak*` backups untouched.
+ */
+export function pruneStaleInvalidConfigBackups(
+  configPath: string,
+  options?: { maxKeep?: number; maxAgeMs?: number; now?: number },
+): number {
+  if (isPassiveRead()) return 0;
+  const maxKeep = options?.maxKeep ?? MAX_INVALID_CONFIG_BACKUPS;
+  const maxAgeMs = options?.maxAgeMs ?? MAX_INVALID_CONFIG_AGE_MS;
+  const now = options?.now ?? Date.now();
+  const dir = dirname(configPath);
+  const prefix = `${basename(configPath)}.invalid-`;
+  const backups: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const fullPath = join(dir, name);
+      try {
+        const stat = statSync(fullPath);
+        if (stat.isFile()) backups.push({ name, fullPath, mtimeMs: stat.mtimeMs });
+      } catch { /* ignore unreadable sibling */ }
+    }
+  } catch {
+    return 0;
+  }
+  backups.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+  let removed = 0;
+  for (let i = 0; i < backups.length; i += 1) {
+    const candidate = backups[i]!;
+    if (i >= maxKeep || now - candidate.mtimeMs > maxAgeMs) {
+      try {
+        unlinkSync(candidate.fullPath);
+        removed += 1;
+      } catch { /* best-effort retention */ }
+    }
+  }
+  return removed;
+}
 
 function sha256FileBounded(path: string): { size: number; digest: string } | null {
   try {

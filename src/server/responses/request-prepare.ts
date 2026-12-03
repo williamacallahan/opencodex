@@ -264,7 +264,7 @@ export async function prepareResponsesRequest(
   try {
     const maxInboundBytes = resolveInboundBodyLimitBytes(config.maxInboundBodyBytes);
     if (options.preParsedBody !== undefined) {
-      const bodyBytes = options.preParsedBodyBytes ?? serializedJsonByteLength(options.preParsedBody);
+      const bodyBytes = options.preParsedBodyBytes ?? serializedJsonByteLength(options.preParsedBody, options.preParsedStringSizes);
       if (bodyBytes > maxInboundBytes) {
         throw new DecompressedBodyTooLargeError(bodyBytes, maxInboundBytes, "decoded_exact");
       }

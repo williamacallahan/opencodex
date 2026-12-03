@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
@@ -152,5 +152,23 @@ describe("Codex quota snapshot persistence", () => {
     advance(2_000);
     await settleQuotaPersistenceForTests();
     expect(existsSync(join(home, FILE))).toBe(false);
+  });
+
+  test("skips redundant disk writes for unchanged quota touches inside the touch interval", async () => {
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    const inoBefore = statSync(join(home, FILE)).ino;
+
+    advance(10_000);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25 });
+    advance(15_000);
+    await settleQuotaPersistenceForTests();
+    expect(statSync(join(home, FILE)).ino).toBe(inoBefore);
+
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 26 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(26);
   });
 });

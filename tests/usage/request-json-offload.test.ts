@@ -187,4 +187,14 @@ describe("large JSON request bodies parse off the serving thread", () => {
     expect(results).toHaveLength(3);
     expect(offThreadParseStats().offloaded).toBe(beforeParallel.offloaded + 3);
   });
+
+  test("keeps bodies below the 4 MiB threshold inline even when offThread is enabled", async () => {
+    expect(OFF_THREAD_PARSE_MIN_BYTES).toBe(4 * 1024 * 1024);
+    const small = new TextEncoder().encode(JSON.stringify(messagesBody(1024 * 1024)));
+    expect(small.byteLength).toBeLessThan(OFF_THREAD_PARSE_MIN_BYTES);
+    const before = offThreadParseStats();
+    const parsed = await read(small, true);
+    expect(parsed.value).toEqual(JSON.parse(new TextDecoder().decode(small)));
+    expect(offThreadParseStats()).toEqual(before);
+  });
 });

@@ -13,6 +13,8 @@
  * paths, hostnames, or tokens.
  */
 
+import { existsSync, readFileSync } from "node:fs";
+
 export type MemorySampleBase = {
   /** Epoch ms. */
   at: number;
@@ -52,7 +54,39 @@ export type MemoryWatchdog = {
 
 const DEFAULT_INTERVAL_MS = 60_000;
 const DEFAULT_WARN_THRESHOLD_BYTES = 4 * 1024 ** 3; // 4 GiB
+const MIN_CGROUP_WARN_THRESHOLD_BYTES = 256 * 1024 * 1024;
+const CGROUP_MAX_PLAUSIBLE_BYTES = 2 ** 50;
+const CGROUP_WARN_RATIO = 0.7;
 const DEFAULT_RING_SIZE = 360; // ≈6h at 60s
+
+function readLinuxCgroupMemoryLimitBytes(): number | null {
+  if (process.platform !== "linux") return null;
+  for (const path of ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]) {
+    try {
+      if (!existsSync(path)) continue;
+      const raw = readFileSync(path, "utf8").trim();
+      if (!raw || raw === "max") continue;
+      const parsed = Number(raw);
+      if (Number.isSafeInteger(parsed) && parsed > 0 && parsed < CGROUP_MAX_PLAUSIBLE_BYTES) return parsed;
+    } catch { /* ignore unreadable cgroup file */ }
+  }
+  return null;
+}
+
+/**
+ * Derive the default RSS warning threshold from the container's cgroup memory ceiling when lower
+ * than 4 GiB (70% of limit, floored at 256 MiB), so containerized hubs warn before OOM kill.
+ */
+export function resolveDefaultMemoryWarnThresholdBytes(options?: { cgroupLimitBytes?: number | null }): number {
+  const limit = options?.cgroupLimitBytes !== undefined ? options.cgroupLimitBytes : readLinuxCgroupMemoryLimitBytes();
+  if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0 || limit >= CGROUP_MAX_PLAUSIBLE_BYTES) {
+    return DEFAULT_WARN_THRESHOLD_BYTES;
+  }
+  const scaled = Math.floor(limit * CGROUP_WARN_RATIO);
+  return scaled < DEFAULT_WARN_THRESHOLD_BYTES
+    ? Math.max(MIN_CGROUP_WARN_THRESHOLD_BYTES, scaled)
+    : DEFAULT_WARN_THRESHOLD_BYTES;
+}
 const WARN_INTERVAL_MS = 30 * 60_000;
 const DOCS_URL = "https://opencodex.me/troubleshooting/windows-memory/";
 
@@ -109,7 +143,7 @@ export function startMemoryWatchdog(opts?: {
 }): MemoryWatchdog {
   active?.stop();
   const intervalMs = opts?.intervalMs ?? DEFAULT_INTERVAL_MS;
-  const warnThresholdBytes = opts?.warnThresholdBytes ?? DEFAULT_WARN_THRESHOLD_BYTES;
+  const warnThresholdBytes = opts?.warnThresholdBytes ?? resolveDefaultMemoryWarnThresholdBytes();
   const ringSize = opts?.ringSize ?? DEFAULT_RING_SIZE;
   const now = opts?.now ?? Date.now;
   const sample = opts?.sample ?? (() => defaultSample(now));

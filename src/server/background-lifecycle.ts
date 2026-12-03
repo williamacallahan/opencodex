@@ -119,6 +119,11 @@ function startProcessLoops(applyPolicy: PolicyApply): ProcessLoops {
     stateStoreSweeper = startStateStoreSweeper();
     setLivePolicyOwner(applyPolicy);
     startStorageCleanupScheduler();
+    void Promise.all([import("../config/paths"), import("../config/salvage")])
+      .then(([{ getConfigPath }, { pruneStaleInvalidConfigBackups }]) => {
+        pruneStaleInvalidConfigBackups(getConfigPath());
+      })
+      .catch(() => { /* best-effort cleanup */ });
     // Opt-in: the tick itself is a no-op unless config.quotaResetNotify is enabled with a
     // sink, and the interval is unref'd, so a default install pays one dormant timer.
     startQuotaResetPoller();

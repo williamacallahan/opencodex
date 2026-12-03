@@ -268,7 +268,7 @@ function open(s: Scope): void {
   try {
     const before = prepareAffinityFile(s.home, s.token);
     db = new Database(path);
-    db.exec("PRAGMA busy_timeout = 0; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000; BEGIN IMMEDIATE");
+    db.exec("PRAGMA busy_timeout = 0; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 64; BEGIN IMMEDIATE");
     const version = (
       db.query("PRAGMA user_version").get() as { user_version: number }
     ).user_version;
@@ -349,8 +349,19 @@ function open(s: Scope): void {
     db.exec("COMMIT");
     const after = checkFile(path);
     if (!sameFileIdentity(before, after)) throw new Error("replaced");
+    const pageCount = db.query<{ page_count: number }, []>("PRAGMA page_count").get()?.page_count ?? 0;
+    const freelistCount = db.query<{ freelist_count: number }, []>("PRAGMA freelist_count").get()?.freelist_count ?? 0;
+    if (freelistCount > 64 && freelistCount * 2 >= pageCount) {
+      try {
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {
+        // Best-effort compaction on open; WAL and database remain usable if skipped.
+      }
+    }
+    const finalFile = checkFile(path);
+    if (!sameFileIdentity(after, finalFile)) throw new Error("replaced");
     s.db = db;
-    s.file = after;
+    s.file = finalFile;
     s.secret = secret;
     s.snapshotGeneration = snapshotGeneration;
     s.pruneTimer = setInterval(() => {
@@ -583,7 +594,12 @@ function prune(db: Database, now: number, capRows = true): void {
     db.query(`DELETE FROM ${table} WHERE last_used_at < ? OR last_used_at > ?`).run(now - TTL, now);
   db.query("DELETE FROM threads WHERE created_at > ?").run(now);
   if (capRows) {
-    db.exec("DELETE FROM threads WHERE rowid IN (SELECT rowid FROM threads ORDER BY (scope LIKE 'model-detour:%') ASC, last_used_at DESC, row_key, scope LIMIT -1 OFFSET 2048); DELETE FROM issuers WHERE rowid IN (SELECT rowid FROM issuers ORDER BY last_used_at DESC, row_key LIMIT -1 OFFSET 2048)");
+    if ((db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM threads").get()?.n ?? 0) > 2048) {
+      db.exec("DELETE FROM threads WHERE rowid IN (SELECT rowid FROM threads ORDER BY (scope LIKE 'model-detour:%') ASC, last_used_at DESC, row_key, scope LIMIT -1 OFFSET 2048)");
+    }
+    if ((db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM issuers").get()?.n ?? 0) > 2048) {
+      db.exec("DELETE FROM issuers WHERE rowid IN (SELECT rowid FROM issuers ORDER BY last_used_at DESC, row_key LIMIT -1 OFFSET 2048)");
+    }
   }
 }
 function pruneOnly(s: Scope): boolean {

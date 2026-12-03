@@ -67,7 +67,7 @@ import {
 } from "../../combos";
 import { formatErrorResponse } from "../../bridge";
 import { SEND_BUDGET_EXHAUSTED_CODE } from "../../lib/errors";
-import { serializedJsonByteLength } from "../json-serialized-bytes";
+import { measureComboBaseBodyBytes, measureComboChildBodyBytes } from "./combo-body-size";
 import { isScopedSpendRefusal, takeScopedSpendDenial } from "./request-spend";
 import {
   expandPreviousResponseInputAsync,
@@ -1172,7 +1172,7 @@ export async function executeComboResponses(
   const ladderPolicy = comboExecutionBudgetPolicy(comboLegCount, walkHeadroom);
   expandInferenceSendBudget(options.sendBudget, ladderPolicy.maxTotalModelSends, ladderPolicy.baseSendAllowance);
   let comboSendScope = isRequestExecutionBudget(options.sendBudget) ? deriveSendBudgetScope(options.sendBudget, ladderPolicy) : undefined;
-  const baseBodyBytes = serializedJsonByteLength(body), anthropicStrikeKey = options.anthropicStrikeKey ?? {};
+  const { baseBodyBytes, stringSizes: bodyStringSizes } = measureComboBaseBodyBytes(body), anthropicStrikeKey = options.anthropicStrikeKey ?? {};
   while (pick) {
     if (options.abortSignal?.aborted) return clientCancelledResponse();
     const firstComboTarget = comboTargetsDispatched === 0;
@@ -1477,7 +1477,7 @@ export async function executeComboResponses(
         },
       }) : withComboTurnStateOwner(handleOwner, () => requestDispatchers.handleResponses(childRequest, config, childLog, {
         ...options,
-        preParsedBody: childBody, preParsedBodyBytes: childBody === body ? baseBodyBytes : undefined, preParsedBodyCharged: false,
+        preParsedBody: childBody, preParsedBodyBytes: measureComboChildBodyBytes(body, baseBodyBytes, childBody, bodyStringSizes), preParsedStringSizes: bodyStringSizes, preParsedBodyCharged: false,
         replayPrincipal,
         // A bridge child is a concrete route; the native source belongs to this loop only.
         ...(options.protocolSource ? { protocolSource: undefined } : {}),

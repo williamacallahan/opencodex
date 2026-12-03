@@ -3,25 +3,25 @@ import { spawnWorker } from "../lib/worker-embed";
 import { DuplicateJsonKeyError, type JsonBodyParseRequest, type JsonBodyParseResult } from "./json-body-parse";
 
 /**
- * Parsing a large JSON request body on a worker thread.
+ * Parsing a very large JSON request body on a worker thread.
  *
- * `JSON.parse` of a 6 MB Claude Messages body holds the serving thread for about 22 ms, and a
- * 17 MB body for several times that; every health check and stream chunk behind it waits. Past
- * `OFF_THREAD_PARSE_MIN_BYTES` the decode, parse and sizing walk run on one resident worker, and
- * the serving thread receives only the finished tree. Measured on Bun 1.4.4 (Apple arm64, 14 warm
- * runs): the serving thread spends 0.93, 2.61 and 5.57 ms receiving the result of a 2, 6 and 12 MB
- * body, against 7.29, 22.40 and 42.21 ms parsing it inline. The body goes over as an owned copy
- * (about 0.1 ms per 6 MB), which keeps the original for the inline fallback. Jobs wait in a FIFO on
- * the serving thread and the copy is made only when a job is posted, so a burst of large bodies is
- * held once each, never twice, and a request cancelled while queued is never posted.
+ * `JSON.parse` of a 6+ MB body holds the serving thread while health checks and stream chunks wait,
+ * whereas Bun Linux x86_64 measurements show inline `JSON.parse`
+ * is ~2x faster than Worker `structuredClone` offload up through 4 MiB (512 KiB: 0.489ms vs 1.006ms;
+ * 1 MiB: 0.767ms vs 1.631ms; 2 MiB: 1.416ms vs 2.674ms; 4 MiB: 3.106ms vs 5.985ms) without pinning
+ * multi-hundred-MB worker JSC arenas. Past `OFF_THREAD_PARSE_MIN_BYTES` (4 MiB) the decode, parse and
+ * sizing walk run on a bounded, periodically recycled worker pool, and the serving thread receives
+ * the finished tree.
  *
  * The worker never decides an outcome. When it is unavailable (spawn failure, crash, shutdown,
  * a tree that cannot be cloned) the caller parses inline and the request is unaffected. A worker
  * that failed is not respawned for `FAULT_BACKOFF_MS`.
  */
-export const OFF_THREAD_PARSE_MIN_BYTES = 512 * 1024;
+export const OFF_THREAD_PARSE_MIN_BYTES = 4 * 1024 * 1024;
 const IDLE_TERMINATE_MS = 60_000;
 const FAULT_BACKOFF_MS = 30_000;
+const WORKER_RECYCLE_MAX_JOBS = 250;
+const WORKER_RECYCLE_MAX_BYTES = 512 * 1024 * 1024;
 const DEFAULT_MAX_WORKERS = 4;
 let maxWorkers = DEFAULT_MAX_WORKERS;
 
@@ -49,6 +49,8 @@ interface Job {
 interface WorkerSlot {
   worker: Worker;
   current: Job | undefined;
+  jobsCompleted: number;
+  bytesParsed: number;
 }
 
 const slots = new Set<WorkerSlot>();
@@ -124,14 +126,21 @@ function spawnSlot(): WorkerSlot | undefined {
   if (didRunOptionalShutdownHooks() || performance.now() < retryAt) return undefined;
   try {
     const created = spawnWorker(new URL("./request-json-worker.ts", import.meta.url).href, "request-json-worker");
-    const slot: WorkerSlot = { worker: created, current: undefined };
+    const slot: WorkerSlot = { worker: created, current: undefined, jobsCompleted: 0, bytesParsed: 0 };
     // A terminated worker's late events must not touch active pool state.
     created.onmessage = (event: MessageEvent<JsonParseReply>) => {
       if (!slots.has(slot)) return;
       const job = slot.current;
       if (!job || job.id !== event.data.id) return;
       slot.current = undefined;
+      slot.jobsCompleted += 1;
+      slot.bytesParsed += job.decoded.byteLength;
       if (!job.cancelled) job.resolve(event.data);
+      // Retire saturated workers between jobs so JSC structured-clone arenas return to the OS.
+      if (slot.jobsCompleted >= WORKER_RECYCLE_MAX_JOBS || slot.bytesParsed >= WORKER_RECYCLE_MAX_BYTES) {
+        slots.delete(slot);
+        slot.worker.terminate();
+      }
       pump();
     };
     created.onerror = () => faultSlot(slot, new Error("request json worker error"));
