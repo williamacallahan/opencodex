@@ -525,6 +525,8 @@ export function chooseAgyRecheckAccount(request: { readonly project: string | un
   return { kind: "account", accountId };
 }
 
+const inFlightProjectWrites = new Map<string, string>();
+
 /**
  * Record the project Google returned on a relayed `loadCodeAssist`, and store it, only while the slot
  * still holds `login`, the sign-in whose token the request was sent with.
@@ -533,11 +535,16 @@ export function learnAgyAccountProject(accountId: string, project: string, login
   const account = listAccounts(ANTIGRAVITY_OAUTH_STORE_KEY).find(row => row.id === accountId);
   if (!login || !account?.credential || antigravityLoginIdentity(accountId, account.credential) !== login) return;
   rememberLearnedProject(accountId, project, login);
-  if (account.credential.projectId === project) return;
+  if (account.credential.projectId === project || inFlightProjectWrites.get(accountId) === project) return;
+  inFlightProjectWrites.set(accountId, project);
   void mergeAccountCredential(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, { ...account.credential, projectId: project },
-    { expectedGeneration: credentialGeneration(account.credential) }).catch(() => {
-    // The in-memory ownership still serves this process; the next relayed answer retries the write.
-  });
+    { expectedGeneration: credentialGeneration(account.credential) })
+    .catch(() => {
+      // The in-memory ownership still serves this process; the next relayed answer retries the write.
+    })
+    .finally(() => {
+      if (inFlightProjectWrites.get(accountId) === project) inFlightProjectWrites.delete(accountId);
+    });
 }
 
 /** Record that `accountId` sent an agy request to Google (whatever Google answered) with `login`'s token. */
@@ -558,6 +565,7 @@ export function agyServing(accountId: string, now = Date.now()): { active: boole
 
 /** Test seam: forget process-local ownership, manual selection, and (unless preserved) persisted session pins. */
 export function resetAgyAccountState(options?: { readonly preservePersisted?: boolean }): void {
+  inFlightProjectWrites.clear();
   learnedProjects.clear();
   callerAccounts.clear();
   lastServed.clear();

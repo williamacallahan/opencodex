@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   getActiveMemoryWatchdog,
   observedMemoryCounter,
+  resolveDefaultMemoryWarnThresholdBytes,
   startMemoryWatchdog,
   type MemorySampleBase,
 } from "../../src/server/memory-watchdog";
@@ -389,6 +390,14 @@ describe("GET /api/system/memory", () => {
     expect(wire).not.toContain(privatePath);
     expect(wire).not.toContain("prompt-text");
     expect(wire).not.toContain("model/provider-id");
+  });
+
+  test("resolveDefaultMemoryWarnThresholdBytes scales 70% of small cgroup limits with a 256 MiB floor", () => {
+    const mib = 1024 * 1024;
+    expect(resolveDefaultMemoryWarnThresholdBytes({ cgroupLimitBytes: 512 * mib })).toBe(Math.floor(512 * mib * 0.7));
+    expect(resolveDefaultMemoryWarnThresholdBytes({ cgroupLimitBytes: 128 * mib })).toBe(256 * mib);
+    expect(resolveDefaultMemoryWarnThresholdBytes({ cgroupLimitBytes: 16 * 1024 * mib })).toBe(4 * 1024 ** 3);
+    expect(resolveDefaultMemoryWarnThresholdBytes({ cgroupLimitBytes: null })).toBe(4 * 1024 ** 3);
   });
 });
 import { ManagementRequest as Request } from "../helpers/management-auth";

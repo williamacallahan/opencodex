@@ -15,12 +15,24 @@ export function isAntigravityArgonIdentity(identity: string): boolean { return A
  */
 export const ANTIGRAVITY_OAUTH_STORE_KEY = "google-antigravity";
 
+const cachedLoginIdentities = new WeakMap<
+  OAuthCredentials,
+  { accountId: string; credAccountId: string | undefined; refresh: string; digest: string }
+>();
+
 /**
  * The sign-in behind a pooled slot. An access-token refresh keeps it; another login placed in the
  * same slot changes it, so an observation never moves to a different Google account.
  */
 export function antigravityLoginIdentity(accountId: string, credential: OAuthCredentials): string {
-  return createHash("sha256").update(JSON.stringify(["agy-login", accountId, credential.accountId ?? null, credential.refresh])).digest("hex");
+  const cached = cachedLoginIdentities.get(credential);
+  if (cached && cached.accountId === accountId && cached.credAccountId === credential.accountId
+    && cached.refresh === credential.refresh) {
+    return cached.digest;
+  }
+  const digest = createHash("sha256").update(JSON.stringify(["agy-login", accountId, credential.accountId ?? null, credential.refresh])).digest("hex");
+  cachedLoginIdentities.set(credential, { accountId, credAccountId: credential.accountId, refresh: credential.refresh, digest });
+  return digest;
 }
 
 /** Accounting and inference must refer to the same OAuth store entry and the supported Antigravity destination. */

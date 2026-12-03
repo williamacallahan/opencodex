@@ -132,6 +132,7 @@ export let explicitAccountEpoch = 0;
 let allAccountQuotaEpoch = 0;
 const providerAccountQuotaEpochs = new Map<string, number>();
 const ANTHROPIC_HEADER_PERSIST_TOUCH_INTERVAL_MS = 60_000;
+const PASSIVE_QUOTA_PERSIST_TOUCH_INTERVAL_MS = 10 * 60_000;
 const lastPersistedAnthropicHeaderQuota = new Map<string, { signature: string; updatedAt: number }>();
 
 function anthropicHeaderPersistSignature(quota: ProviderQuota | null, generation: string | null | undefined): string {
@@ -522,7 +523,7 @@ export function recordPassiveAccountQuota(
     && previousPersisted !== undefined
     && previousPersisted.signature === signature
     && observedAt >= previousPersisted.updatedAt
-    && observedAt - previousPersisted.updatedAt < ANTHROPIC_HEADER_PERSIST_TOUCH_INTERVAL_MS;
+    && observedAt - previousPersisted.updatedAt < PASSIVE_QUOTA_PERSIST_TOUCH_INTERVAL_MS;
   // Persisted so a restart keeps the last observation: with no probe to re-establish it,
   // a forgotten row stays forgotten until the user happens to run another streaming turn.
   if (!withinTouchCooldown) {

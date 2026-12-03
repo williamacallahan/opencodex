@@ -4,7 +4,7 @@ import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
 import { DuplicateJsonKeyError, readBoundedJsonRequestBody } from "../../src/server/request-decompress";
 import { resetOptionalShutdownHooksForTests, runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
-import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStateForTests as offThreadParseStats, setOffThreadWorkerLimitForTests } from "../../src/server/request-json-offload";
+import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStateForTests as offThreadParseStats, parseJsonBodyOffThread, setOffThreadWorkerLimitForTests } from "../../src/server/request-json-offload";
 
 const MAX = 64 * 1024 * 1024;
 afterAll(() => { runOptionalShutdownHooks(); resetOptionalShutdownHooksForTests(); });
@@ -186,5 +186,70 @@ describe("large JSON request bodies parse off the serving thread", () => {
     const results = await Promise.all([p1, p2, p3]);
     expect(results).toHaveLength(3);
     expect(offThreadParseStats().offloaded).toBe(beforeParallel.offloaded + 3);
+  });
+
+  test("keeps bodies below the 4 MiB threshold inline even when offThread is enabled", async () => {
+    expect(OFF_THREAD_PARSE_MIN_BYTES).toBe(4 * 1024 * 1024);
+    const small = new TextEncoder().encode(JSON.stringify(messagesBody(1024 * 1024)));
+    expect(small.byteLength).toBeLessThan(OFF_THREAD_PARSE_MIN_BYTES);
+    const before = offThreadParseStats();
+    const parsed = await read(small, true);
+    expect(parsed.value).toEqual(JSON.parse(new TextDecoder().decode(small)));
+    expect(offThreadParseStats()).toEqual(before);
+  });
+
+  test("queued jobs fall back inline instead of hanging if the last worker recycles during spawn backoff", async () => {
+    stopWorkerNow();
+    const OrigWorker = globalThis.Worker;
+    let shouldFailSpawn = false;
+    let holdInFlight: (() => void) | undefined;
+    let postCount = 0;
+
+    class MockWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      constructor() {
+        if (shouldFailSpawn) throw new Error("spawn refused");
+      }
+      addEventListener() {}
+      terminate() {}
+      postMessage(data: { id: number; bytes: Uint8Array }) {
+        postCount += 1;
+        const reply = { id: data.id, ok: true, result: { value: { ok: true }, byteLength: data.bytes.byteLength, stringSizes: [] } };
+        if (postCount === 250) {
+          holdInFlight = () => this.onmessage?.({ data: reply } as MessageEvent);
+        } else {
+          queueMicrotask(() => this.onmessage?.({ data: reply } as MessageEvent));
+        }
+      }
+    }
+
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    setOffThreadWorkerLimitForTests(2);
+    try {
+      const tiny = new Uint8Array([123, 125]);
+      for (let i = 0; i < 249; i++) {
+        await parseJsonBodyOffThread(tiny, { maxBytes: 1024 });
+      }
+      const recyclingJob = parseJsonBodyOffThread(tiny, { maxBytes: 1024 });
+      await until(() => holdInFlight !== undefined);
+
+      // Next request sees live slot 1, enters queue, triggers spawnSlot() on slot 2 -> fails -> retryAt backoff.
+      shouldFailSpawn = true;
+      const beforeInline = offThreadParseStats().inline;
+      const queuedBehind = parseJsonBodyOffThread(tiny, { maxBytes: 1024 });
+      await until(() => offThreadParseStats().queued === 1);
+
+      // Slot 1 completes its 250th job and recycles to 0 slots while retryAt blocks respawn.
+      holdInFlight!();
+      expect(await recyclingJob).toBeDefined();
+      expect(await queuedBehind).toBeUndefined();
+      expect(offThreadParseStats().queued).toBe(0);
+      expect(offThreadParseStats().inline).toBe(beforeInline + 1);
+    } finally {
+      globalThis.Worker = OrigWorker;
+      setOffThreadWorkerLimitForTests(undefined);
+      stopWorkerNow();
+    }
   });
 });

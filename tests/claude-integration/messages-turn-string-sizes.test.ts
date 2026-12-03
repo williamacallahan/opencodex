@@ -12,6 +12,7 @@ import {
 import { messagesToResponsesTranslation } from "../../src/protocols/codecs/messages";
 import { encodeReasoningEnvelope, OCX_REASONING_PREFIX } from "../../src/responses/reasoning-envelope";
 import { serializedJsonByteLength } from "../../src/server/json-serialized-bytes";
+import { createComboBodySizeTracker, measureComboBaseBodyBytes, measureComboChildBodyBytes } from "../../src/server/responses/combo-body-size";
 import { estimateClaudeRequestTokens } from "../../src/server/messages-shared";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
 
@@ -399,5 +400,73 @@ describe("projectedJsonMeasure counts plain JSON exactly like serializing it", (
     const sizes = TurnStringSizes.open(createTestTranslatorBudget());
     serializedJsonByteLength(JSON.parse(JSON.stringify(body)), sizes);
     expect(estimateClaudeRequestTokens(body, MODEL, undefined, sizes)).toBe(estimateClaudeRequestTokens(body, MODEL));
+  });
+});
+
+describe("combo child body byte diffing", () => {
+  test("matches full serializedJsonByteLength across unchanged, edited, added, removed, and empty keys", () => {
+    const sharedText = "a".repeat(MIN_REUSED_STRING_UNITS + 32) + "日本語é\"\\";
+    const base = {
+      model: "claude-sonnet-4-5",
+      input: [{ role: "user", content: [{ type: "input_text", text: sharedText }] }],
+      reasoning: { effort: "medium" },
+      metadata: { trace: "1" },
+    };
+    const { baseBodyBytes, stringSizes } = measureComboBaseBodyBytes(base);
+    expect(stringSizes).toBeDefined();
+    expect(measureComboChildBodyBytes(base, baseBodyBytes, base, stringSizes)).toBe(baseBodyBytes);
+
+    const cases: unknown[] = [
+      { ...base, model: "gpt-6.2-sol", reasoning: { effort: "high" }, store: false },
+      { model: base.model, input: base.input },
+      {},
+      [base.input],
+      "primitive",
+    ];
+    for (const variant of cases) {
+      expect(measureComboChildBodyBytes(base, baseBodyBytes, variant, stringSizes))
+        .toBe(serializedJsonByteLength(variant));
+    }
+
+    const emptyBase = {};
+    const { baseBodyBytes: emptyBytes, stringSizes: smallSizes } = measureComboBaseBodyBytes(emptyBase);
+    expect(smallSizes).toBeUndefined();
+    expect(measureComboChildBodyBytes(emptyBase, emptyBytes, { a: 1 })).toBe(serializedJsonByteLength({ a: 1 }));
+    expect(measureComboChildBodyBytes({ a: 1 }, serializedJsonByteLength({ a: 1 }), {})).toBe(2);
+  });
+
+  test("combo body tracker refreshes after in-place encrypted task recovery, avoids stale bytes, and releases on unwind", () => {
+    const sharedText = "b".repeat(MIN_REUSED_STRING_UNITS + 64) + "é";
+    const body: Record<string, unknown> = {
+      model: "combo/test",
+      input: [{ type: "reasoning", id: "rs_1", encrypted_content: "c".repeat(2048) }, { role: "user", content: sharedText }],
+      tools: [{ type: "function", name: "t1", parameters: { type: "object" } }],
+    };
+    const tracker = createComboBodySizeTracker(body);
+    // Lazy before first child dispatch.
+    expect(tracker.stringSizes).toBeUndefined();
+
+    const firstChild = structuredClone(body);
+    firstChild.model = "codex-lb/gpt-6.2-sol";
+    expect(tracker.measureChild(firstChild)).toBe(serializedJsonByteLength(firstChild));
+    const retainedSizes = tracker.stringSizes;
+    expect(retainedSizes).toBeDefined();
+    expect(retainedSizes!.empty).toBe(false);
+
+    // Cloned repeat attempt keeps exact byte parity while reusing base measurements.
+    const secondChild = structuredClone(body);
+    secondChild.model = "openrouter/model";
+    expect(tracker.measureChild(secondChild)).toBe(serializedJsonByteLength(secondChild));
+
+    // In-place encrypted recovery replaces input[0]; refresh invalidates cached base byte totals.
+    (body.input as unknown[])[0] = { type: "input_text", text: "short" };
+    tracker.refresh();
+    const recoveredChild = structuredClone(body);
+    recoveredChild.model = "deepseek/v4";
+    expect(tracker.measureChild(recoveredChild)).toBe(serializedJsonByteLength(recoveredChild));
+
+    tracker.release();
+    expect(tracker.stringSizes).toBeUndefined();
+    expect(retainedSizes!.empty).toBe(true);
   });
 });

@@ -2,6 +2,7 @@ import type { CodexWsPreludeVerdict } from "./codex-ws-wire";
 import type { IssuedReasoningProof, LookupItemIssuer } from "../../responses/reasoning-replay-cache";
 import type { ClientFacingModelLabel } from "../../lib/error-destination";
 import type { CodexAccountModelRefusal } from "../../combos/failover";
+import type { TurnStringSizes } from "../../lib/turn-string-sizes";
 import type { NativeResponseControl } from "./native-response-control";
 import type { AdapterEvent, OcxUsage, OcxProviderContinuationState, OcxConfig } from "../../types";
 import type { RouteResult } from "../../router";
@@ -247,6 +248,8 @@ export interface HandleResponsesOptions {
   preParsedBody?: unknown;
   /** Exact UTF-8 JSON byte size of {@link preParsedBody}, when already measured. */
   preParsedBodyBytes?: number;
+  /** Memoized leaf-string JSON sizes shared from combo sizing onto concrete request preparation. */
+  preParsedStringSizes?: TurnStringSizes;
   /** True when {@link translatorBudget} already accounts for {@link preParsedBodyBytes} as a retained or observed request copy. */
   preParsedBodyCharged?: boolean;
   /**

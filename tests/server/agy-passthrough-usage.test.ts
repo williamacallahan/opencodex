@@ -263,4 +263,14 @@ describe("agy generation usage", () => {
     expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
     expect(answer.line).toContain("served_model=gemini-3.8-flash");
   });
+
+  test("skips prompt_cache.outcome telemetry for agy_rpc metadata calls such as loadCodeAssist", async () => {
+    reply = () => new Response(JSON.stringify({ cloudaicompanionProject: "synthetic-project" }), {
+      headers: { "content-type": "application/json" },
+    });
+    const answer = await send("loadCodeAssist");
+    expect(answer.status).toBe(200);
+    expect(answer.row.model).toBe("loadCodeAssist");
+    expect(answer.line).toBeUndefined();
+  });
 });

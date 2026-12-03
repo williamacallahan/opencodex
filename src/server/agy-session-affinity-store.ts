@@ -157,13 +157,14 @@ function loadPersistedEntries(
   return entries;
 }
 
-function evictOldest(entries: Map<string, AgyAffinityEntry>): boolean {
+function evictOldest(entries: Map<string, AgyAffinityEntry>, onDelete?: (digest: string) => void): boolean {
   if (entries.size <= MAX_AGY_AFFINITY_ENTRIES) return false;
   const oldestFirst = [...entries.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
   let removed = false;
   for (const [digest] of oldestFirst) {
     if (entries.size <= MAX_AGY_AFFINITY_ENTRIES) break;
     entries.delete(digest);
+    onDelete?.(digest);
     removed = true;
   }
   return removed;
@@ -184,6 +185,7 @@ export class AgySessionAffinityStore {
   private cachedFenceKey: string | null = null;
   private cachedFences = new Map<string, string>();
   private lastPruneAt = -Infinity;
+  private persistedTouchAt = new Map<string, number>();
 
   constructor(private readonly write?: (path: string, content: string) => void | Promise<void>) {
     stores.add(this);
@@ -215,6 +217,8 @@ export class AgySessionAffinityStore {
       this.loadedHome = home;
       this.lastPruneAt = now;
       this.entries = loadPersistedEntries(agyAffinityPath(home), fences, now, Math.max(Date.now(), now));
+      this.persistedTouchAt.clear();
+      for (const [digest, entry] of this.entries) this.persistedTouchAt.set(digest, entry.lastUsedAt);
       return { home, fences, entries: this.entries };
     }
     if (allowFullPrune && (fencesChanged || now - this.lastPruneAt >= PRUNE_INTERVAL_MS || now < this.lastPruneAt)) {
@@ -223,6 +227,7 @@ export class AgySessionAffinityStore {
       for (const [digest, entry] of this.entries) {
         if (now - entry.lastUsedAt > AGY_AFFINITY_IDLE_TTL_MS || fences.get(entry.accountId) !== entry.loginFence) {
           this.entries.delete(digest);
+          this.persistedTouchAt.delete(digest);
           pruned = true;
         }
       }
@@ -255,6 +260,7 @@ export class AgySessionAffinityStore {
     if (!entry) return undefined;
     if (now - entry.lastUsedAt > AGY_AFFINITY_IDLE_TTL_MS || fences.get(entry.accountId) !== entry.loginFence) {
       entries.delete(digest);
+      this.persistedTouchAt.delete(digest);
       this.scheduleWrite(WRITE_DELAY_MS);
       return undefined;
     }
@@ -271,14 +277,20 @@ export class AgySessionAffinityStore {
     const { fences, entries } = this.ensureLoaded(snapshot, now, true);
     const fence = fences.get(accountId);
     if (!fence) {
-      if (entries.delete(digest)) this.scheduleWrite(WRITE_DELAY_MS);
+      if (entries.delete(digest)) {
+        this.persistedTouchAt.delete(digest);
+        this.scheduleWrite(WRITE_DELAY_MS);
+      }
       return;
     }
     const prior = entries.get(digest);
     const bindingChanged = !prior || prior.accountId !== accountId || prior.loginFence !== fence;
     entries.set(digest, { accountId, lastUsedAt: now, loginFence: fence });
-    evictOldest(entries);
-    this.scheduleWrite(bindingChanged ? WRITE_DELAY_MS : TOUCH_WRITE_DELAY_MS);
+    const evicted = evictOldest(entries, removed => this.persistedTouchAt.delete(removed));
+    const lastPersistedAt = this.persistedTouchAt.get(digest);
+    const touchPersistDue = lastPersistedAt === undefined || now < lastPersistedAt || now - lastPersistedAt >= TOUCH_WRITE_DELAY_MS;
+    if (bindingChanged || evicted) this.scheduleWrite(WRITE_DELAY_MS);
+    else if (touchPersistDue) this.scheduleWrite(TOUCH_WRITE_DELAY_MS);
   }
 
   /** Test seam: discard in-memory state while keeping any persisted affinity file on disk. */
@@ -294,6 +306,7 @@ export class AgySessionAffinityStore {
     this.cachedFences.clear();
     this.lastPruneAt = -Infinity;
     this.entries.clear();
+    this.persistedTouchAt.clear();
   }
 
   async flush(): Promise<void> {
@@ -308,7 +321,11 @@ export class AgySessionAffinityStore {
     }
     const home = this.loadedHome;
     const snapshotEntries: Record<string, AgyAffinityEntry> = {};
-    for (const [digest, entry] of this.entries) snapshotEntries[digest] = { ...entry };
+    this.persistedTouchAt.clear();
+    for (const [digest, entry] of this.entries) {
+      snapshotEntries[digest] = { ...entry };
+      this.persistedTouchAt.set(digest, entry.lastUsedAt);
+    }
     const payload = `${JSON.stringify({ version: 1, entries: snapshotEntries })}\n`;
     this.dirty = false;
     const write = this.writeChain.then(async () => {

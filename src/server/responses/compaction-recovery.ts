@@ -285,7 +285,7 @@ export async function runWithCompactionRecovery(
         options.accountLoad.lease = null;
       }
       fallback = await dispatch(child, config, logCtx, {
-        ...options, preParsedBody: undefined, preParsedBodyBytes: undefined, preParsedBodyCharged: false,
+        ...options, preParsedBody: undefined, preParsedBodyBytes: undefined, preParsedStringSizes: undefined, preParsedBodyCharged: false,
         clientModelLabel: firstOptions.clientModelLabel, compactionRecoveryAttempted: true, compactionRecoveryPermit: recoveryPermit,
         compactionRoutingOverride: { sourceModel: originalModel },
         onRequestBodyRead: undefined, onRequestBodyParsed: undefined, onRequestBodyAsSent: undefined,

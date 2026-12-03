@@ -59,8 +59,12 @@ interface ObservedSend {
   outcome?: NativeCacheReuse;
 }
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+const utf8Encoder = new TextEncoder();
 
 const handoffLimits = { binaryChunkBytes: 1048576, stringChunkUnits: 262144, chunkOverheadBytes: 256 };
+const WORKER_IDLE_TERMINATE_MS = 60_000;
+const WORKER_RECYCLE_MAX_JOBS = 250;
+const WORKER_RECYCLE_MAX_BYTES = 512 * 1024 * 1024;
 // A worker faults only after deadlineMs without a completion while the main loop stays responsive:
 // a check more than maxTimerLagMs late restarts the window, because a stalled main thread (CPU quota,
 // GC) is not evidence against the worker. Lag never extends a window past maxNoProgressMs of wall time,
@@ -77,6 +81,10 @@ class NativeCacheObserver {
   worker?: Worker;
   workerProgress?: { completed: Uint32Array<SharedArrayBuffer>; posted: number };
   deadline?: ReturnType<typeof setTimeout>;
+  workerIdleTimer?: ReturnType<typeof setTimeout>;
+  workerInFlight = 0;
+  workerJobs = 0;
+  workerBytes = 0;
   workerRetryAt = 0;
   workerFaults = 0;
   nextId = 0;
@@ -149,7 +157,6 @@ class NativeCacheObserver {
     if (!this.pending.has(send.id) || send.body === undefined) return;
     const body = send.body;
     const chunks: Uint8Array[] = [];
-    const encoder = new TextEncoder();
     let copied = 0;
     for (let offset = 0; offset < body.length;) {
       let chunk: Uint8Array;
@@ -157,7 +164,7 @@ class NativeCacheObserver {
         let end = Math.min(offset + handoffLimits.stringChunkUnits, body.length);
         const last = body.charCodeAt(end - 1);
         if (end < body.length && last >= 0xd800 && last <= 0xdbff) end--;
-        chunk = encoder.encode(body.slice(offset, end));
+        chunk = utf8Encoder.encode(body.slice(offset, end));
         offset = end;
       } else {
         chunk = new Uint8Array(body.subarray(offset, offset + handoffLimits.binaryChunkBytes));
@@ -170,20 +177,51 @@ class NativeCacheObserver {
     }
     if (copied !== send.wireBytes) { this.failSend(send, "bytes_changed", `copied=${copied} wire=${send.wireBytes}`); return; }
     send.body = undefined;
+    if (this.workerIdleTimer) { clearTimeout(this.workerIdleTimer); this.workerIdleTimer = undefined; }
     if (!this.worker) {
       const worker = spawnWorker(new URL("./prompt-cache-observation-worker.ts", import.meta.url).href, "prompt-cache-observation-worker");
       this.worker = worker;
       this.workerProgress = { completed: new Uint32Array(new SharedArrayBuffer(Uint32Array.BYTES_PER_ELEMENT)), posted: 0 };
+      this.workerInFlight = 0;
+      this.workerJobs = 0;
+      this.workerBytes = 0;
       // A terminated worker's late events must not fault its replacement.
       worker.onmessage = (event: MessageEvent<PrefixWorkerReply>) => { if (this.worker === worker) this.accept(event.data); };
       worker.onerror = event => { if (this.worker === worker) this.failWorker("worker_error", String(event.message || event.type).slice(0, 200)); };
     }
     const progress = this.workerProgress!;
+    this.workerInFlight += 1;
     // The shared counter is cloned by reference, never transferred.
     this.worker.postMessage({ id: send.id, chunks, encoding: send.encoding ?? null, completed: progress.completed.buffer } satisfies PrefixWorkerRequest,
       chunks.map(chunk => chunk.buffer));
     progress.posted = (progress.posted + 1) >>> 0;
     this.armDeadline();
+  }
+  stopWorkerClean(): void {
+    if (this.deadline) clearTimeout(this.deadline);
+    this.deadline = undefined;
+    if (this.workerIdleTimer) clearTimeout(this.workerIdleTimer);
+    this.workerIdleTimer = undefined;
+    this.workerProgress = undefined;
+    this.workerInFlight = 0;
+    this.workerJobs = 0;
+    this.workerBytes = 0;
+    this.worker?.terminate();
+    this.worker = undefined;
+  }
+  armWorkerIdle(): void {
+    if (this.workerIdleTimer) clearTimeout(this.workerIdleTimer);
+    this.workerIdleTimer = undefined;
+    if (!this.worker || this.workerInFlight > 0) return;
+    if (this.workerJobs >= WORKER_RECYCLE_MAX_JOBS || this.workerBytes >= WORKER_RECYCLE_MAX_BYTES) {
+      this.stopWorkerClean();
+      return;
+    }
+    this.workerIdleTimer = setTimeout(() => {
+      this.workerIdleTimer = undefined;
+      if (this.workerInFlight === 0) this.stopWorkerClean();
+    }, WORKER_IDLE_TERMINATE_MS);
+    this.workerIdleTimer.unref();
   }
   // The log tap sees client-facing rewrites. This bounded raw prefill observation cannot
   // use that transformed model identity, and its budget must not consume the relay's budget.
@@ -240,15 +278,19 @@ class NativeCacheObserver {
     });
   }
   accept(reply: PrefixWorkerReply): void {
+    this.workerInFlight = Math.max(0, this.workerInFlight - 1);
+    this.workerJobs += 1;
     const send = this.pending.get(reply.id);
-    if (!send?.ticket) return;
+    this.workerBytes += send?.wireBytes ?? 0;
+    if (!send?.ticket) { this.armWorkerIdle(); return; }
     send.hashPending = undefined;
     // The worker survives a failed walk; only that turn's reuse becomes unknown.
-    if ("failed" in reply) { this.failSend(send, "reply_failed", reply.error); return; }
+    if ("failed" in reply) { this.failSend(send, "reply_failed", reply.error); this.armWorkerIdle(); return; }
     this.workerFaults = 0;
     this.ledger.resolvePrefix(send.ticket, reply.prefix);
     if (send.finished) this.release(send);
     this.armDeadline();
+    this.armWorkerIdle();
   }
   // Reads the worker's shared completion counter, which advances even while its replies wait
   // behind a stalled main thread. New posts never extend a running window.
@@ -290,11 +332,7 @@ class NativeCacheObserver {
     console.warn(`[prompt-cache] observation fault=${fault} detail=${JSON.stringify(detail)}; this turn's cache reuse is unknown`);
   }
   failWorker(fault: ObservationFault, detail: string): void {
-    if (this.deadline) clearTimeout(this.deadline);
-    this.deadline = undefined;
-    this.workerProgress = undefined;
-    this.worker?.terminate();
-    this.worker = undefined;
+    this.stopWorkerClean();
     let affected = 0;
     for (const send of this.pending.values()) {
       send.failure = "worker_failed";
@@ -331,11 +369,7 @@ class NativeCacheObserver {
   }
   close(): void {
     this.detachShutdown();
-    if (this.deadline) clearTimeout(this.deadline);
-    this.deadline = undefined;
-    this.workerProgress = undefined;
-    this.worker?.terminate();
-    this.worker = undefined;
+    this.stopWorkerClean();
     for (const send of this.pending.values()) this.release(send);
     this.ledger.close();
   }

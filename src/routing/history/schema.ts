@@ -22,7 +22,9 @@
 // LF-inclusive length in `usage.jsonl` and readers hydrate from there. Routing health reads `top_mode`
 // and the `request_attempts` projection instead of parsing JSON, and `idx_health_account` serves its
 // account-scoped read.
-export const HISTORY_SCHEMA_VERSION = 8;
+// Version 9 prunes 2 unqueried secondary indexes on `requests` (`user_agent`, `conversation_key`)
+// to cut B-tree write amplification and index size while keeping all health and active query indexes.
+export const HISTORY_SCHEMA_VERSION = 9;
 export const HISTORY_DB_FILENAME = "routing-history.sqlite";
 
 export const HISTORY_META_KEYS = {
@@ -93,11 +95,9 @@ CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status, timestamp DES
 CREATE INDEX IF NOT EXISTS idx_requests_conversation ON requests(conversation_id, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_api_key ON requests(api_key_id, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_profile ON requests(profile_id, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_user_agent ON requests(user_agent, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_client_address ON requests(client_address, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_workload ON requests(workload, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_client_host ON requests(client_host, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_conversation_key ON requests(conversation_key, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_client ON requests(client, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_workload_source ON requests(workload_source, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_harness_session ON requests(harness_session_id, timestamp DESC, request_id DESC);

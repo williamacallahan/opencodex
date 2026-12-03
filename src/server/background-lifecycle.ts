@@ -40,6 +40,7 @@ import { isTelemetryEnvOptOut } from "../telemetry/consent";
 // The state module alone: the scheduler and its aggregation stay behind the dynamic import below.
 import { TELEMETRY_ENV_OPT_OUT_REFRESH_MS, endTelemetryEnvOptOut, recordTelemetryEnvOptOut } from "../telemetry/state";
 import { telemetryProfilePath } from "../telemetry/profile/paths";
+import { getConfigPath } from "../config/paths";
 
 type PolicyApply = (policy: StorageCleanupPolicy) => void;
 
@@ -119,6 +120,14 @@ function startProcessLoops(applyPolicy: PolicyApply): ProcessLoops {
     stateStoreSweeper = startStateStoreSweeper();
     setLivePolicyOwner(applyPolicy);
     startStorageCleanupScheduler();
+    const generation = ++telemetryLoopGeneration;
+    const startupConfigPath = getConfigPath();
+    void import("../config/salvage")
+      .then(({ pruneStaleInvalidConfigBackups }) => {
+        if (generation !== telemetryLoopGeneration || owners.length === 0) return;
+        pruneStaleInvalidConfigBackups(startupConfigPath);
+      })
+      .catch(() => { /* best-effort cleanup */ });
     // Opt-in: the tick itself is a no-op unless config.quotaResetNotify is enabled with a
     // sink, and the interval is unref'd, so a default install pays one dormant timer.
     startQuotaResetPoller();
@@ -150,7 +159,6 @@ function startProcessLoops(applyPolicy: PolicyApply): ProcessLoops {
       .catch(() => {
         // The next poll tick retries.
       });
-    const generation = ++telemetryLoopGeneration;
     if (isTelemetryEnvOptOut(process.env) === null) {
       void import("../telemetry/scheduler")
         .then(scheduler => {

@@ -1018,14 +1018,15 @@ function queryRows(
     where.push("(timestamp, request_id) < (?, ?)");
     values.push(cursor.t, cursor.i);
   } else if (filters.to !== undefined) add("timestamp <= ?", filters.to);
-  const order = "ORDER BY timestamp DESC, requestId DESC LIMIT ?";
+  const innerOrder = "ORDER BY timestamp DESC, request_id DESC LIMIT ?";
+  const outerOrder = "ORDER BY timestamp DESC, requestId DESC LIMIT ?";
   const select = (clauses: string[]) =>
-    `SELECT byte_offset AS byteOffset, byte_length AS byteLength, request_id AS requestId, timestamp FROM requests${clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""} ${order}`;
+    `SELECT byte_offset AS byteOffset, byte_length AS byteLength, request_id AS requestId, timestamp FROM requests${clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""} ${innerOrder}`;
   // `undeclared` is one equality branch per source, each walking (workload_source, timestamp DESC)
   // in order, merged by a final sort of at most limit+1 rows per branch. An IN list would seek but
   // then sort every matching row, which is most of the table when few callers declare a workload.
   const rows = (filters.undeclared
-    ? handle.query(`${UNDECLARED_WORKLOAD_SOURCES.map(() => `SELECT * FROM (${select(["workload_source = ?", ...where])})`).join(" UNION ALL ")} ${order}`)
+    ? handle.query(`${UNDECLARED_WORKLOAD_SOURCES.map(() => `SELECT * FROM (${select(["workload_source = ?", ...where])})`).join(" UNION ALL ")} ${outerOrder}`)
       .all(...UNDECLARED_WORKLOAD_SOURCES.flatMap(source => [source, ...values, limit + 1]), limit + 1)
     : handle.query(select(where)).all(...values, limit + 1)) as HistoryRowLocator[];
   return { rows, fetched: rows.length };

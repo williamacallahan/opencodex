@@ -57,7 +57,9 @@ let queuedPersist: (() => Promise<void>) | undefined;
 /** Bumped by a full clear so a fired callback still waiting for ACL admission writes nothing. */
 let persistGeneration = 0;
 const CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS = 60_000;
+const CODEX_HEADER_HISTORY_TOUCH_INTERVAL_MS = 5 * 60_000;
 const lastPersistedCodexQuota = new Map<string, { signature: string; updatedAt: number }>();
+let lastPersistedContent: { dir: string; content: string } | null = null;
 
 function historyWindowsEqual(a: readonly QuotaHistoryWindow[], b: readonly QuotaHistoryWindow[]): boolean {
   if (a.length !== b.length) return false;
@@ -468,7 +470,7 @@ export function setAccountQuotaFromParsed(
       && previousSample.source === "response-header"
       && previousSample.credentialGeneration === historyEvidence.writer.credentialGeneration
       && historyEvidence.observedAt >= previousSample.observedAt
-      && historyEvidence.observedAt - previousSample.observedAt < CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS
+      && historyEvidence.observedAt - previousSample.observedAt < CODEX_HEADER_HISTORY_TOUCH_INTERVAL_MS
       && historyWindowsEqual(previousSample.windows, windows);
     if (!duplicateRecentHeaderSample) {
       quotaHistory.append(historyEvidence.writer, { observedAt: historyEvidence.observedAt, source: historyEvidence.source,
@@ -1029,12 +1031,23 @@ function schedulePersistAccountQuotas(): void {
       };
       const path = join(dir, QUOTA_CACHE_FILENAME);
       const content = `${JSON.stringify(body)}\n`;
+      if (lastPersistedContent?.dir === dir && lastPersistedContent.content === content) return;
       // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
-      if (windowsHardeningApplies()) return atomicWriteFile(path, content);
+      if (windowsHardeningApplies()) {
+        atomicWriteFile(path, content);
+        lastPersistedContent = { dir, content };
+        return;
+      }
+      let committed = false;
       return atomicWriteFileAsync(path, content, undefined, undefined, {
         atomicSyncRename: true,
         ownershipRoot: dir,
-        shouldCommit: () => generation === persistGeneration,
+        shouldCommit: () => {
+          committed = generation === persistGeneration;
+          return committed;
+        },
+      }).then(() => {
+        if (committed && generation === persistGeneration) lastPersistedContent = { dir, content };
       });
     }).then(() => undefined);
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
@@ -1130,6 +1143,7 @@ export function clearAccountQuota(accountId?: string): void {
   }
   accountQuota.clear();
   lastPersistedCodexQuota.clear();
+  lastPersistedContent = null;
   forgetCodexQuotaBaseline();
   mainPolicyQuota = null;
   diskHydrated = false;

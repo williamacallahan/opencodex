@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { antigravityCliUserAgent, antigravityUserAgent } from "../../src/adapters/client-fingerprint";
+import { antigravityLoginIdentity } from "../../src/providers/antigravity-quota-identity";
 import { probeAntigravityUsageQuota, setAntigravityAccountQuotaTransportForTests } from "../../src/providers/quota/antigravity";
 
 import { PROXY_ENV_KEYS } from "../../src/lib/proxy-env";
@@ -137,4 +138,16 @@ describe("Antigravity quota summary 403 compatibility retry (#5940)", () => {
       expect(calls).toEqual([expectedCall(summaryUrl), expectedCall(modelsUrl)]);
     });
   }
+
+  test("antigravityLoginIdentity memoizes identical credentials and invalidates on accountId or refresh change", () => {
+    const cred = { access: "a1", refresh: "r1", expires: 1_000, accountId: "acct-1" };
+    const baseline = antigravityLoginIdentity("slot-1", cred);
+    expect(antigravityLoginIdentity("slot-1", { ...cred, access: "a2", expires: 2_000 })).not.toBe("invalid");
+    expect(antigravityLoginIdentity("slot-1", { ...cred, access: "a2", expires: 2_000 })).toBe(baseline);
+    expect(antigravityLoginIdentity("slot-2", cred)).not.toBe(baseline);
+    expect(antigravityLoginIdentity("slot-1", { ...cred, accountId: "acct-2" })).not.toBe(baseline);
+    expect(antigravityLoginIdentity("slot-1", { ...cred, refresh: "r2" })).not.toBe(baseline);
+    // Repeated lookup on the exact credential object returns the memoized digest consistently.
+    expect(antigravityLoginIdentity("slot-1", cred)).toBe(baseline);
+  });
 });

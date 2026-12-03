@@ -25,6 +25,7 @@ export const RESPONSES_CORE_MODULES = [
   "native-steering-policy.ts",
   "native-steering-replay.ts",
   "codex-ws-correlation.ts",
+  "codex-ws-request.ts",
   "core-lifetime.ts",
   "core-replay.ts",
   "core-errors.ts",
@@ -37,6 +38,8 @@ export const RESPONSES_CORE_MODULES = [
   "deferred-send-reporter.ts",
   "combo-requested-effort.ts",
   "core-combo-native.ts",
+  // Reached from core-combo.ts: turn-scoped byte sizing and recovery refresh across attempts.
+  "combo-body-size.ts",
   // Reached from core-combo.ts: a continuing conversation stays on the lane's previous target (#7298).
   "combo-conversation-pin.ts",
   // Reached from core-combo.ts: the Luna Reserve leg order across the native pool and codex-lb.

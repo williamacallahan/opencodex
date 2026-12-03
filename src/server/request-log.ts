@@ -1697,7 +1697,7 @@ function writeFinalRequestLog(
   // on a failover combo (166 requests in one 18-minute sample, 94.2% read from cache against 98.5%
   // on the direct route) was outside every cache alert.
   const comboAnswer = isCombo ? answering : undefined;
-  console.info(promptCacheOutcomeLine({
+  if (logCtx.metricsProtocol !== "agy_rpc") console.info(promptCacheOutcomeLine({
     provider: isCombo ? comboAnswer?.provider ?? "combo" : logCtx.provider,
     requestedModel: logCtx.requestedModel ?? logCtx.model,
     // The Antigravity pass-through keeps the RPC method as its ledger model, so the cache line
