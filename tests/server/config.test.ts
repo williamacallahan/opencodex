@@ -3198,10 +3198,21 @@ describe("config.ts – Windows ACL hardening integration", () => {
 
   test("leftover low-sequence temp from an earlier deterministic-PID run does not cause EEXIST", () => {
     const destination = join(testDir, "atomic-restart-collision.json");
+    const staleOne = `${destination}.ocx.${process.pid}.1.tmp`;
     const staleTemp = `${destination}.ocx.${process.pid}.1401.tmp`;
+    writeFileSync(staleOne, "stale-seq-1", { encoding: "utf8", mode: 0o600 });
     writeFileSync(staleTemp, "stale-previous-container", { encoding: "utf8", mode: 0o600 });
-    atomicWriteFile(destination, "fresh-after-restart");
+    let observedTempPath = "";
+    atomicWriteFile(destination, "fresh-after-restart", undefined, {
+      afterTempWrite: tempPath => {
+        observedTempPath = tempPath;
+      },
+    });
+    const match = observedTempPath.match(new RegExp(`\\.ocx\\.${process.pid}\\.([1-9]\\d*)\\.tmp$`));
+    expect(match).not.toBeNull();
+    expect(Number(match![1])).toBeGreaterThanOrEqual(1_000_000);
     expect(readFileSync(destination, "utf8")).toBe("fresh-after-restart");
+    expect(readFileSync(staleOne, "utf8")).toBe("stale-seq-1");
     expect(readFileSync(staleTemp, "utf8")).toBe("stale-previous-container");
   });
 
