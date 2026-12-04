@@ -622,6 +622,13 @@
       "documents": ["src/server/vibe-passthrough.ts", "src/server/vibe-passthrough-keys.ts", "src/lib/native-harness.ts"]
     },
     {
+      "path": "transports/devin-passthrough.md",
+      "tier": 3,
+      "title": "Devin CLI Pass-through",
+      "scope": "The /devin Connect-RPC lane for the native Devin CLI: header-only data-plane key admission, the allowed RPC set, and the pooled-account credential swap.",
+      "documents": ["src/server/devin-passthrough.ts"]
+    },
+    {
       "path": "providers/anthropic-progress.md",
       "tier": 4,
       "title": "Anthropic progress updates",

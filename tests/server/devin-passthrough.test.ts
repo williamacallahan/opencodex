@@ -22,6 +22,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 type Captured = { path: string; headers: Headers; bytes: Buffer };
 const hubKey = `ocx_data_${"d".repeat(40)}`;
+const hubKeyHeader = { "x-opencodex-api-key": hubKey };
 
 function buildSampleProto(apiKey: string, userJwt?: string): Buffer {
   const metaParts = [
@@ -193,7 +194,7 @@ describe("devin pass-through public HTTP lane", () => {
 
   test("forwards unary application/proto (including gzip) and strips sensitive headers", async () => {
     const body = gzipSync(buildSampleProto("synthetic-placeholder-key"));
-    const res = await fetch(`http://127.0.0.1:${proxy!.port}/devin/${hubKey}/exa.seat_management_pb.SeatManagementService/GetUserStatus`, {
+    const res = await fetch(`http://127.0.0.1:${proxy!.port}/devin/exa.seat_management_pb.SeatManagementService/GetUserStatus`, {
       method: "POST",
       headers: {
         "content-type": "application/proto",
@@ -245,11 +246,12 @@ describe("devin pass-through public HTTP lane", () => {
       });
     };
 
-    const url = `http://127.0.0.1:${proxy!.port}/devin/${hubKey}/exa.api_server_pb.ApiServerService/GetChatMessage`;
+    const url = `http://127.0.0.1:${proxy!.port}/devin/exa.api_server_pb.ApiServerService/GetChatMessage`;
     const headers = {
       "content-type": "application/connect+proto",
       "connect-protocol-version": "1",
       authorization: "Basic synthetic-placeholder-key-synthetic-placeholder-key",
+      ...hubKeyHeader,
     };
 
     const first = await fetch(url, { method: "POST", headers, body: framed });
@@ -271,48 +273,53 @@ describe("devin pass-through public HTTP lane", () => {
   test("never rewrites unauthenticated analytics payloads even with field-1/field-3 and balances distinct callers", async () => {
     const analyticsBody = Buffer.concat([encodeMessage(1, encodeString(3, "event-id-must-not-be-overwritten")), encodeString(2, "payload")]);
     const analyticsRes = await fetch(
-      `http://127.0.0.1:${proxy!.port}/devin/${hubKey}/exa.product_analytics_pb.ProductAnalyticsService/BatchRecordAnalyticsEvents`,
-      { method: "POST", headers: { "content-type": "application/proto" }, body: analyticsBody },
+      `http://127.0.0.1:${proxy!.port}/devin/exa.product_analytics_pb.ProductAnalyticsService/BatchRecordAnalyticsEvents`,
+      { method: "POST", headers: { "content-type": "application/proto", ...hubKeyHeader }, body: analyticsBody },
     );
     expect(analyticsRes.status).toBe(200);
     expect(calls[0]!.headers.get("authorization")).toBeNull();
     expect(calls[0]!.bytes.equals(analyticsBody)).toBe(true);
 
-    const url = `http://127.0.0.1:${proxy!.port}/devin/${hubKey}/exa.seat_management_pb.SeatManagementService/GetUserStatus`;
+    const url = `http://127.0.0.1:${proxy!.port}/devin/exa.seat_management_pb.SeatManagementService/GetUserStatus`;
     const body = buildSampleProto("synthetic-placeholder-key");
-    const r1 = await fetch(url, { method: "POST", headers: { "content-type": "application/proto", authorization: "Basic host-a" }, body });
-    const r2 = await fetch(url, { method: "POST", headers: { "content-type": "application/proto", authorization: "Basic host-b" }, body });
+    const r1 = await fetch(url, { method: "POST", headers: { "content-type": "application/proto", authorization: "Basic host-a", ...hubKeyHeader }, body });
+    const r2 = await fetch(url, { method: "POST", headers: { "content-type": "application/proto", authorization: "Basic host-b", ...hubKeyHeader }, body });
     expect(r1.status).toBe(200);
     expect(r2.status).toBe(200);
     expect(extractMetadataStrings(calls[1]!.bytes).get(3)).not.toBe(extractMetadataStrings(calls[2]!.bytes).get(3));
   });
 
   test("rejects browser Origin, unsupported content types, invalid paths, unauthorized keys, and paused pools", async () => {
-    const base = `http://127.0.0.1:${proxy!.port}/devin/${hubKey}/exa.seat_management_pb.SeatManagementService/GetUserStatus`;
+    const base = `http://127.0.0.1:${proxy!.port}/devin/exa.seat_management_pb.SeatManagementService/GetUserStatus`;
     const auth = "Basic synthetic-placeholder-key-synthetic-placeholder-key";
 
-    const badKey = await fetch(`http://127.0.0.1:${proxy!.port}/devin/wrong-key/exa.seat_management_pb.SeatManagementService/GetUserStatus`, {
-      method: "POST", headers: { "content-type": "application/proto", authorization: auth }, body: buildSampleProto("synthetic-placeholder-key"),
+    const badKey = await fetch(base, {
+      method: "POST", headers: { "content-type": "application/proto", authorization: auth, "x-opencodex-api-key": "wrong-key" }, body: buildSampleProto("synthetic-placeholder-key"),
     });
     expect(badKey.status).toBe(401);
 
-    const badPath = await fetch(`http://127.0.0.1:${proxy!.port}/devin/${hubKey}/etc/passwd`, {
-      method: "POST", headers: { "content-type": "application/proto", authorization: auth }, body: Buffer.alloc(0),
+    const missingKey = await fetch(base, {
+      method: "POST", headers: { "content-type": "application/proto", authorization: auth }, body: buildSampleProto("synthetic-placeholder-key"),
+    });
+    expect(missingKey.status).toBe(401);
+
+    const badPath = await fetch(`http://127.0.0.1:${proxy!.port}/devin/etc/passwd`, {
+      method: "POST", headers: { "content-type": "application/proto", authorization: auth, ...hubKeyHeader }, body: Buffer.alloc(0),
     });
     expect(badPath.status).toBe(404);
 
     const browserReq = await fetch(base, {
-      method: "POST", headers: { "content-type": "application/proto", origin: "https://evil.example", authorization: auth }, body: buildSampleProto("synthetic-placeholder-key"),
+      method: "POST", headers: { "content-type": "application/proto", origin: "https://evil.example", authorization: auth, ...hubKeyHeader }, body: buildSampleProto("synthetic-placeholder-key"),
     });
     expect(browserReq.status).toBe(403);
 
     const badCt = await fetch(base, {
-      method: "POST", headers: { "content-type": "application/json", authorization: auth }, body: "{}",
+      method: "POST", headers: { "content-type": "application/json", authorization: auth, ...hubKeyHeader }, body: "{}",
     });
     expect(badCt.status).toBe(415);
 
     const badGrpcWeb = await fetch(base, {
-      method: "POST", headers: { "content-type": "application/grpc-web+proto", authorization: auth }, body: Buffer.from([0, 0, 0, 0, 0]),
+      method: "POST", headers: { "content-type": "application/grpc-web+proto", authorization: auth, ...hubKeyHeader }, body: Buffer.from([0, 0, 0, 0, 0]),
     });
     expect(badGrpcWeb.status).toBe(415);
     expect(calls).toHaveLength(0);
@@ -322,8 +329,20 @@ describe("devin pass-through public HTTP lane", () => {
       await setAccountPaused("devin", row.id, true);
     }
     const pausedRes = await fetch(base, {
-      method: "POST", headers: { "content-type": "application/proto", authorization: auth }, body: buildSampleProto("synthetic-placeholder-key"),
+      method: "POST", headers: { "content-type": "application/proto", authorization: auth, ...hubKeyHeader }, body: buildSampleProto("synthetic-placeholder-key"),
     });
     expect(pausedRes.status).toBe(503);
+  });
+
+  test("refuses a key carried in the URL path instead of admitting it", async () => {
+    const urlKeyed = `http://127.0.0.1:${proxy!.port}/devin/${hubKey}/exa.seat_management_pb.SeatManagementService/GetUserStatus`;
+    const headers = { "content-type": "application/proto", authorization: "Basic synthetic-placeholder-key-synthetic-placeholder-key" };
+    const body = buildSampleProto("synthetic-placeholder-key");
+
+    const urlKeyOnly = await fetch(urlKeyed, { method: "POST", headers, body });
+    expect(urlKeyOnly.status).toBe(404);
+    const urlKeyBesideHeader = await fetch(urlKeyed, { method: "POST", headers: { ...headers, ...hubKeyHeader }, body });
+    expect(urlKeyBesideHeader.status).toBe(404);
+    expect(calls).toHaveLength(0);
   });
 });

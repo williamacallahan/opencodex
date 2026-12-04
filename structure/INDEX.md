@@ -74,6 +74,7 @@ The wire surfaces a client actually talks to.
 | [`transports/strict-messages.md`](transports/strict-messages.md) | Opt-in byte-preserving managed Messages transport, final dispatch integrity, and account lifecycle boundaries. |
 | [`transports/agy-passthrough.md`](transports/agy-passthrough.md) | The /agy byte-preserving Cloud Code lane, its pooled account choice, and the nativeHarnessOnly subscription-account boundary. |
 | [`transports/vibe-passthrough.md`](transports/vibe-passthrough.md) | The /vibe byte-preserving Mistral Vibe CLI lane, pooled CHAT-plan key rotation with affinity/cooldowns/monthly 402 parks, and nativeHarnessOnly enforcement. |
+| [`transports/devin-passthrough.md`](transports/devin-passthrough.md) | The /devin Connect-RPC lane for the native Devin CLI: header-only data-plane key admission, the allowed RPC set, and the pooled-account credential swap. |
 | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) | Per-account Pool wire installation identity, private secret, existence gates and fail-closed delivery. |
 | [`providers/codex-request-owned-affinity.md`](providers/codex-request-owned-affinity.md) | Opt-in conversation affinity for a caller's own ChatGPT bearer in Pool mode, honest selection-time affinity labels, and the persistence exclusion contract. |
 | [`fallback-policy.md`](fallback-policy.md) | OCX-11 fallback off: what is a model or provider fallback (and what intra-pool rotation is not), scope precedence, the guarded hop sites, the fallback_refused and home_unreachable contracts, and the ocx.fallback/1 state. |
@@ -461,6 +462,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/capture-admission-policy.ts` | [`advisor.md`](advisor.md) |
 | `src/server/claude-messages.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md)<br>[`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/context-history.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
+| `src/server/devin-passthrough.ts` | [`transports/devin-passthrough.md`](transports/devin-passthrough.md) |
 | `src/server/gui-pair-delivery.ts` | [`remote-link.md`](remote-link.md) |
 | `src/server/hub-usage.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/server/images.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |

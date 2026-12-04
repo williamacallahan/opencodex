@@ -1,7 +1,9 @@
 /**
- * Devin CLI pass-through: `devin` with `WINDSURF_API_SERVER_URL=<hub>/devin/<key>` talks to
- * Cognition/Windsurf Connect-RPC (`server.codeium.com`, or per-account EU/FedStart tenant)
- * through the hub's pooled `devin` accounts.
+ * Devin CLI pass-through: `devin` with `WINDSURF_API_SERVER_URL` set to a loopback relay that adds
+ * `X-OpenCodex-API-Key` and forwards to `<hub>/devin/exa.*` talks to Cognition/Windsurf Connect-RPC
+ * (`server.codeium.com`, or per-account EU/FedStart tenant) through the hub's pooled `devin`
+ * accounts. The key is admitted only from that header: an ingress access log records every request
+ * path, so no path segment is ever read as a key.
  */
 import { createHash, randomInt } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -95,18 +97,10 @@ function refuse(status: number, message: string, headers: Record<string, string>
   });
 }
 
-function splitDevinPath(pathname: string): { key: string | undefined; rpcPath: string } | undefined {
+/** `/devin/exa.<service>/<method>` becomes `/exa.<service>/<method>`; any other first segment, a key included, is no RPC path. */
+function devinRpcPath(pathname: string): string | undefined {
   const rest = pathname.slice("/devin/".length);
-  if (rest.startsWith("exa.")) {
-    return { key: undefined, rpcPath: `/${rest}` };
-  }
-  const slash = rest.indexOf("/");
-  if (slash <= 0) return undefined;
-  try {
-    return { key: decodeURIComponent(rest.slice(0, slash)), rpcPath: rest.slice(slash) };
-  } catch {
-    return undefined;
-  }
+  return rest.startsWith("exa.") ? `/${rest}` : undefined;
 }
 
 function callerKey(admission: DataPlaneAdmission, authorization: string): string {
@@ -375,11 +369,11 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     return refuse(status, message, headers);
   };
   const url = new URL(req.url);
-  const parts = splitDevinPath(url.pathname);
-  if (!parts || !isAllowedDevinRpcPath(parts.rpcPath)) return refuseLocal(404, "unknown Devin pass-through RPC path");
+  const rpcPath = devinRpcPath(url.pathname);
+  if (!rpcPath || !isAllowedDevinRpcPath(rpcPath)) return refuseLocal(404, "unknown Devin pass-through RPC path");
   if (ctx.draining) return refuseLocal(503, "hub is restarting");
 
-  const keySecret = parts.key ?? (req.headers.get("x-opencodex-api-key")?.trim() ?? "");
+  const keySecret = req.headers.get("x-opencodex-api-key")?.trim() ?? "";
   const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(keySecret, config, "dedicated"));
   if (!admission) return refuseLocal(401, "opencodex API key required");
   if (admissionScopeDenial(config, admission, undefined, { providerName: DEVIN_PROVIDER, modelId: undefined })) {
@@ -394,7 +388,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     return refuseLocal(503, "too many Devin uploads are in flight; retry");
   }
   const logCtx: RequestLogContext = {
-    model: parts.rpcPath.slice(parts.rpcPath.lastIndexOf("/") + 1),
+    model: rpcPath.slice(rpcPath.lastIndexOf("/") + 1),
     provider: DEVIN_PROVIDER,
     ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
     metricsProtocol: "devin",
@@ -498,7 +492,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     const failLog = (defaultPhase: "unknown" | "body", error: unknown, reusedSocket?: boolean) => logPassthroughUpstreamFailure({
       prefix: "[devin-passthrough]",
       targetKey: "rpcPath",
-      target: parts.rpcPath,
+      target: rpcPath,
       account: logCtx.accountLogLabel,
       defaultPhase,
       startedAt: start,
@@ -510,7 +504,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     let targetUrl: URL;
     let pinnedAddress: { address: string; family: number } | undefined;
     try {
-      targetUrl = new URL(resolveDevinPassthroughBaseUrl(config, choice.apiBaseUrl) + parts.rpcPath + url.search);
+      targetUrl = new URL(resolveDevinPassthroughBaseUrl(config, choice.apiBaseUrl) + rpcPath + url.search);
       const resolved = await resolvePublicAddresses(targetUrl.toString(), {
         context: "Devin upstream",
         allowPrivateNetwork: config.providers[DEVIN_PROVIDER]?.allowPrivateNetwork === true,
