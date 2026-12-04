@@ -407,6 +407,11 @@ function canonicalHome(acquiredHome?: string): string | undefined {
     return undefined;
   }
 }
+/** An unresolvable home keeps its spelling, so a change made during an outage still marks that home's database stale. */
+function configuredHome(): string {
+  const home = canonicalHome() ?? resolve(getConfigDir());
+  return process.platform === "win32" ? home.toLowerCase() : home;
+}
 function scope(acquiredHome?: string): Scope | undefined {
   if (!acquiredHome && isPassiveRead()) return undefined;
   const home = canonicalHome(acquiredHome);
@@ -480,7 +485,7 @@ function scope(acquiredHome?: string): Scope | undefined {
  */
 function writableScope(persistable: boolean): Scope | undefined {
   const s = usable();
-  if (!s && persistable && persistedHome !== undefined && !isPassiveRead() && persistedHome === canonicalHome())
+  if (!s && persistable && persistedHome !== undefined && !isPassiveRead() && persistedHome === configuredHome())
     needsClear = true;
   return s;
 }
