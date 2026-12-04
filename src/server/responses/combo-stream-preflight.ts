@@ -23,7 +23,10 @@ import { createSseInspector } from "../relay";
 import { sseDataPayload } from "../sse-payload-rewrite";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../sse-frame-buffer";
 import { REQUIRED_TOOL_CONTRACT_CODE } from "../../lib/errors";
-import { attachComboFailureEvidence, isPausedTurn } from "../../lib/client-error-body";
+import {
+  attachComboFailureEvidence, isPausedTurn,
+} from "../../lib/client-error-body";
+import { recordUpstreamProviderErrorDetail } from "../request-log-failure-detail";
 import { requiredToolReasoningPrelude } from "./combo-required-tool-stream";
 import { ProtocolPreOutputEof, isNonReplayableResponse } from "../../lib/upstream-retry";
 import { CodexWsMetadata } from "./codex-ws-metadata";
@@ -462,13 +465,19 @@ function failedTerminalResponse(
   headers.delete("content-length");
   headers.delete("content-encoding");
   const usage = terminalResponse.usage;
+  const rootCode =
+    typeof terminalPayload.code === "string" || typeof terminalPayload.code === "number"
+      ? terminalPayload.code
+      : undefined;
   return new Response(JSON.stringify({
+    ...(rootCode !== undefined ? { code: rootCode } : {}),
     error,
     ...(typeof terminalPayload.detail === "string" ? { detail: terminalPayload.detail } : {}),
     // The combo classifier needs only the error and optional usage. Do not carry
     // response ids, provider metadata, or future terminal fields into the client
     // error envelope merely because they shared the terminal snapshot.
     response: {
+      ...(rootCode !== undefined ? { code: rootCode } : {}),
       error,
       ...(usage && typeof usage === "object" && !Array.isArray(usage) ? { usage } : {}),
     },
@@ -507,7 +516,7 @@ export function preflightReserveFirstResponse(
 export type ComboStreamPreflightResult =
   | { kind: "accepted"; response: Response }
   | { kind: "hard-stop"; response: Response; status: number }
-  | { kind: "failed"; response: Response; codexModelRefusal?: CodexAccountModelRefusal }
+  | { kind: "failed"; response: Response; terminalStatus?: "failed" | "incomplete"; codexModelRefusal?: CodexAccountModelRefusal }
   /**
    * The body errored mid-stream and `replayReadErrors` asked for the prefix back rather than
    * a rethrow. `stage` is how far the inspection actually got; whether that permits a
@@ -580,25 +589,65 @@ export async function preflightComboStreamResponse(
     onFrame: frame => {
       if (reserveQuota) quotaFrame = frame;
       if (semanticCommit !== undefined && ambiguousSseFrame(frame)) semanticCommit = undefined;
-      if (terminalStatus === undefined && !outputCommitted && !retryableTerminalPayload
-        && ambiguousSseFrame(frame)) outputCommitted = true;
+      if (terminalStatus === undefined && !outputCommitted
+        && !retryableTerminalPayload
+        && ambiguousSseFrame(frame)) {
+        outputCommitted = true;
+        retryableTerminalPayload = undefined;
+        quotaStatus = undefined;
+      }
     },
     // A payload the inspector could not parse still reached this proxy, and it may be output.
     // Committing on it is what keeps an unreadable frame from reading as an empty prelude.
-    onOpaquePayload: () => { outputCommitted = true; semanticCommit = undefined; },
+    onOpaquePayload: () => {
+      outputCommitted = true;
+      semanticCommit = undefined;
+      retryableTerminalPayload = undefined;
+      quotaStatus = undefined;
+    },
     onParsedPayload: payload => {
-      if (terminalStatus !== undefined || outputCommitted || retryableTerminalPayload) return;
+      if (terminalStatus !== undefined || outputCommitted) return;
+      if (retryableTerminalPayload && retryableTerminalPayload.type !== "error") return;
+      if (!reserveQuota && retryableTerminalPayload?.type === "error") {
+        // Only a genuine terminal supersedes a provisional bare `error`; trailing deltas or
+        // non-terminal events after a bare `error` keep the provisional retry verdict intact.
+        if (!isRecord(payload) || typeof payload.type !== "string" || !TERMINAL_EVENTS.has(payload.type)) return;
+        if (payload.type === "response.completed") {
+          retryableTerminalPayload = undefined;
+          quotaStatus = undefined;
+          return;
+        }
+        const terminalRetryable = retryableTerminalFor(payload);
+        if (terminalRetryable) {
+          retryableTerminalPayload = payload;
+        } else {
+          retryableTerminalPayload = undefined;
+          quotaStatus = undefined;
+        }
+        return;
+      }
       if (reserveQuota) {
         let controlFrame = false;
         if (isRecord(payload) && typeof payload.type === "string" && CODEX_METADATA_CONTROL_EVENTS.has(payload.type)) {
           quotaMetadata ??= new CodexWsMetadata();
           try { controlFrame = quotaMetadata.consume(payload, Buffer.byteLength(quotaFrame)) !== null; }
-          catch { outputCommitted = true; return; } // Outside the native metadata limits: relay the original SSE.
+          catch {
+            outputCommitted = true;
+            retryableTerminalPayload = undefined;
+            quotaStatus = undefined;
+            return;
+          } // Outside the native metadata limits: relay the original SSE.
         }
         quotaFrame = "";
         const verdict = reserveQuota(payload, controlFrame);
-        if (verdict === undefined) outputCommitted = true;
-        else if (verdict !== "hold" && isRecord(payload)) { quotaStatus = verdict; retryableTerminalPayload = payload; }
+        if (verdict === undefined) {
+          outputCommitted = true;
+          retryableTerminalPayload = undefined;
+          quotaStatus = undefined;
+        } else if (verdict !== "hold" && isRecord(payload)) {
+          quotaStatus = verdict;
+          retryableTerminalPayload = payload;
+        }
         return;
       }
       if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) {
@@ -614,14 +663,16 @@ export async function preflightComboStreamResponse(
       const retryable = (!reserveAccepted || toolContractFailure) && retryableTerminalFor(payload);
       const matchedBareError = retryable && payload !== null && typeof payload === "object"
         && !Array.isArray(payload) && (payload as { type?: unknown }).type === "error";
-      // A zero-output bare error is terminal evidence. Explicit client errors stay
-      // committed; unknown and retryable upstream failures may advance the combo.
+      // A zero-output bare error is provisional terminal evidence until a genuine terminal
+      // or committed output supersedes it. Explicit client errors stay committed.
       const heldReasoning = options?.requiredToolPrelude && requiredToolReasoningPrelude(payload);
       if (heldReasoning) holdDeadline ??= new Promise(resolve => {
         holdTimer = setTimeout(() => resolve("hold-expired"), COMBO_REQUIRED_TOOL_REASONING_HOLD_MS);
       });
       if (comboStreamPayloadCommitsOutput(payload) && !matchedBareError && !heldReasoning) {
         outputCommitted = true;
+        retryableTerminalPayload = undefined;
+        quotaStatus = undefined;
         if (nativeEvidence) semanticCommit = comboWsOpener(payload);
       }
       if (options?.requiredToolPrelude && payload && typeof payload === "object") {
@@ -633,12 +684,29 @@ export async function preflightComboStreamResponse(
             && ["message", "reasoning"].includes((item as { type: string }).type));
         // Other lifecycle/terminal snapshots can hide effects too. Only our checked contract
         // failure may discard a terminal-only text snapshot that was held in its entirety.
-        if (output !== undefined && (!Array.isArray(output) || output.length > 0) && !contractFailure) outputCommitted = true;
+        if (output !== undefined && (!Array.isArray(output) || output.length > 0) && !contractFailure) {
+          outputCommitted = true;
+          retryableTerminalPayload = undefined;
+          quotaStatus = undefined;
+        }
       }
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
-      if (retryable) retryableTerminalPayload = payload as Record<string, unknown>;
+      const payloadType = (payload as { type?: unknown }).type;
+      if (retryable) {
+        retryableTerminalPayload = payload as Record<string, unknown>;
+      } else if (payloadType === "response.failed" || payloadType === "response.incomplete" || payloadType === "response.completed") {
+        // A genuine terminal that does not permit retry supersedes an earlier bare error diagnostic.
+        retryableTerminalPayload = undefined;
+        quotaStatus = undefined;
+      }
     },
-    onTerminal: status => { terminalStatus = status; },
+    onTerminal: status => {
+      terminalStatus = status;
+      if (status === "completed") {
+        retryableTerminalPayload = undefined;
+        quotaStatus = undefined;
+      }
+    },
   });
 
   try {
@@ -677,7 +745,7 @@ export async function preflightComboStreamResponse(
       }
       if (next.done) {
         inspector.finish();
-        if (options?.replayCleanEof && !outputCommitted && terminalStatus === undefined) {
+        if (options?.replayCleanEof && !outputCommitted && terminalStatus === undefined && !retryableTerminalPayload) {
           return {
             kind: "pre-output-eof",
             response: replayBufferedResponse(response, reader, buffered),
@@ -702,10 +770,13 @@ export async function preflightComboStreamResponse(
         inspector.feed(retained);
       }
 
-      // A bare error event is not a protocol terminal (terminalStatus stays undefined),
-      // so its retryable classification doubles as the terminal evidence.
+      // A genuine terminal (or reserve quota hold) fails immediately once observed. A bare
+      // `error` event stays provisional until EOF or preflight buffer cap so a trailing
+      // `response.completed` or `response.failed` supersedes it.
+      const bareErrorSettled = retryableTerminalPayload?.type === "error"
+        && (next.done || bufferedBytes >= COMBO_STREAM_PREFLIGHT_MAX_BYTES || buffered.length >= COMBO_STREAM_PREFLIGHT_MAX_CHUNKS);
       if ((terminalStatus === "failed" || terminalStatus === "incomplete"
-        || retryableTerminalPayload?.type === "error")
+        || quotaStatus !== undefined || bareErrorSettled)
         && !outputCommitted && retryableTerminalPayload) {
         const hardStatus = readCodexWsResponseEvidence(response)?.hardStopStatus;
         if (hardStatus !== undefined) {
@@ -716,6 +787,10 @@ export async function preflightComboStreamResponse(
         if (!options?.read) await canceled;
         if (quotaStatus !== undefined) logCtx.terminalHttpStatus = quotaStatus;
         const failed = failedTerminalResponse(response, retryableTerminalPayload, logCtx);
+        const rawUpstreamRecord = isRecord(retryableTerminalPayload.response)
+          ? retryableTerminalPayload.response
+          : retryableTerminalPayload;
+        recordUpstreamProviderErrorDetail(logCtx, failed.status, rawUpstreamRecord, response);
         if (quotaStatus !== undefined) markCodexWsPreOutputRefusal(failed, () => replayBufferedResponse(response, reader, buffered));
         // The rebuilt envelope keeps only the record. When either the whole frame or that slim
         // envelope reads as a moderation verdict, the combo loop must judge the whole frame: a
@@ -728,9 +803,13 @@ export async function preflightComboStreamResponse(
             attachComboFailureEvidence(failed, whole);
           }
         }
-        return { kind: "failed", response: failed,
+        return {
+          kind: "failed",
+          response: failed,
+          terminalStatus: terminalStatus === "incomplete" ? "incomplete" : "failed",
           ...(failed.status === 400
-            ? { codexModelRefusal: terminalModelRefusal(failed.status, retryableTerminalPayload) } : {}) };
+            ? { codexModelRefusal: terminalModelRefusal(failed.status, retryableTerminalPayload) } : {}),
+        };
       }
       if (next.done || terminalStatus !== undefined || outputCommitted
         || bufferedBytes >= COMBO_STREAM_PREFLIGHT_MAX_BYTES

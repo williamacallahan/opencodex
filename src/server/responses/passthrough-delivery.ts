@@ -21,6 +21,7 @@ import type { PreparedResponsesRequest } from "./request-prepare";
 import type { ResponsesTransport } from "./request-transport";
 import type { ResponsesSidecarAuth } from "./request-sidecar-auth";
 import type { ResponsesEffects } from "./response-effects";
+import type { RequestLogContext } from "../request-log";
 import type { PassthroughExchange } from "./passthrough-dispatch";
 import type { AuxiliaryModelSend } from "../../lib/request-execution-budget";
 import {
@@ -1018,13 +1019,20 @@ export async function deliverPassthroughResponse(
         ), BUFFERED_RESPONSES_TOTAL_TIMEOUT_MS, bufferedResetSelectionStartedAt(nativeExchange.upstreamResponse) ?? Date.now());
         // A JSON fold must not turn a stream failure into an apparent HTTP acceptance or refusal.
         const reportComboFailure = options.onConsumedComboFailure;
+        const preflightLog: RequestLogContext = { model: logCtx.model, provider: logCtx.provider };
         const preflight = options.comboAttempt && reportComboFailure
           && options.poolCapacityIntent !== "reserve-only" && !isNonReplayableResponse(upstreamResponse)
-          ? await preflightBufferedComboSse(passthroughSseBody, { model: logCtx.model, provider: logCtx.provider }, { headers, signal, read: bufferedRead })
+          ? await preflightBufferedComboSse(passthroughSseBody, preflightLog, { headers, signal, read: bufferedRead })
           : undefined;
         if (preflight?.kind === "failed") {
           upstream.abort(new Error("retrying zero-output combo stream terminal"));
-          if (recordTerminalOutcomes) terminalRecorder?.("failed", preflight.response.status);
+          if (recordTerminalOutcomes) terminalRecorder?.(preflight.terminalStatus ?? "failed", preflight.response.status);
+          if (preflightLog.upstreamError !== undefined) logCtx.upstreamError = preflightLog.upstreamError;
+          if (preflightLog.upstreamErrorType !== undefined) logCtx.upstreamErrorType = preflightLog.upstreamErrorType;
+          if (preflightLog.failureDetail !== undefined) logCtx.failureDetail = preflightLog.failureDetail;
+          if (preflightLog.terminalHttpStatus !== undefined) logCtx.terminalHttpStatus = preflightLog.terminalHttpStatus;
+          if (preflightLog.terminalErrorCode !== undefined) logCtx.terminalErrorCode = preflightLog.terminalErrorCode;
+          if (preflightLog.terminalIncompleteReason !== undefined) logCtx.terminalIncompleteReason = preflightLog.terminalIncompleteReason;
           const failure = await consumeComboFailure(preflight.response, signal, undefined, logCtx, false, maskCredential);
           reportComboFailure?.({ ...failure, origin: "sse-preflight", codexModelRefusal: preflight.codexModelRefusal ?? failure.codexModelRefusal });
           return failure.response;

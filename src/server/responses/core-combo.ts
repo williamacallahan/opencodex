@@ -1572,7 +1572,7 @@ export async function executeComboResponses(
       }
       if (preflight.kind === "failed") {
         callbackGate.discard();
-        terminalRecorder?.("failed", preflight.response.status);
+        terminalRecorder?.(preflight.terminalStatus ?? "failed", preflight.response.status);
         response = preflight.response;
         preflightModelRefusal = preflight.codexModelRefusal;
         failedInPreflight = true;

@@ -246,7 +246,7 @@ describe("loopback companion listener configuration", () => {
   });
 
   test("a port-less listener is accepted on a specific non-loopback bind and survives the parse", () => {
-    for (const hostname of ["100.76.170.81", "192.168.1.40", "fd7a:115c:a1e0::1", "hub.example.test"]) {
+    for (const hostname of ["198.51.100.81", "192.0.2.40", "2001:db8::1", "hub.example.test"]) {
       const result = validateConfigCandidate(candidate({ hostname }));
       expect({ hostname, ok: result.ok }).toEqual({ hostname, ok: true });
       // The absent port must SURVIVE. A schema that helpfully filled in the proxy port would

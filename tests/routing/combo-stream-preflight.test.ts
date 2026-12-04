@@ -8,6 +8,12 @@ import {
 } from "../../src/server/responses/combo-stream-preflight";
 import { stageCommitment, type RequestFailureStage } from "../../src/lib/request-failure-model";
 import type { RequestLogContext } from "../../src/server/request-log";
+import type { ConsumedComboFailure } from "../../src/server/responses/core-options";
+import { deliverPassthroughResponse } from "../../src/server/responses/passthrough-delivery";
+import { clearCodexUpstreamHealth } from "../../src/codex/routing";
+import { getAccountHealth } from "../../src/codex/routing/health-store";
+import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
+import { getDefaultConfig } from "../../src/config";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../../src/server/sse-frame-buffer";
 import type { AdapterEvent } from "../../src/types";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
@@ -1618,6 +1624,206 @@ describe("combo stream preflight", () => {
         usage: { input_tokens: 25, output_tokens: 0 },
       },
     });
+  });
+
+  test("supersedes a provisional bare error when response.completed follows in streaming or single-chunk SSE", async () => {
+    const frames = [
+      { type: "response.created", response: { id: "r1", status: "in_progress" } },
+      {
+        type: "error",
+        status: 429,
+        error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "try again" },
+      },
+      {
+        type: "response.completed",
+        response: {
+          id: "r1",
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        },
+      },
+    ];
+    for (const singleChunk of [false, true]) {
+      const encoded = frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`);
+      const chunks = singleChunk ? [encoded.join("")] : encoded;
+      let chunkIndex = 0;
+      const source = new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = chunks[chunkIndex++];
+          if (next === undefined) controller.close();
+          else controller.enqueue(new TextEncoder().encode(next));
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+      const result = await preflightComboStreamResponse(source, { model: "m1", provider: "a" });
+      expect(result.kind).toBe("accepted");
+      const replayed = await result.response.text();
+      expect(replayed).toContain('"type":"response.completed"');
+      expect(replayed).toContain('"text":"ok"');
+    }
+  });
+
+  test("preserves root origin_rejected code when projecting a zero-output response.failed carrying nested server_error", async () => {
+    const logCtx: RequestLogContext = { model: "m1", provider: "a" };
+    const result = await preflightComboStreamResponse(sse(
+      { type: "response.created", response: { id: "r1", status: "in_progress" } },
+      {
+        type: "response.failed",
+        code: "origin_rejected",
+        response: {
+          id: "r1",
+          status: "failed",
+          error: { type: "server_error", code: "upstream_server_error", message: "rejected" },
+          usage: { input_tokens: 7, output_tokens: 0, total_tokens: 7 },
+        },
+      },
+    ), logCtx);
+
+    expect(result.kind).toBe("failed");
+    const body = await result.response.json() as { code?: unknown; response?: { code?: unknown } };
+    expect(body.code).toBe("origin_rejected");
+    expect(body.response?.code).toBe("origin_rejected");
+  });
+
+  test("records closed upstream provider error detail and distinct terminalStatus on failed preflight", async () => {
+    const failedCtx: RequestLogContext = { model: "m1", provider: "a" };
+    const failedResult = await preflightComboStreamResponse(sse(
+      { type: "response.created", response: { id: "r1", status: "in_progress" } },
+      {
+        type: "response.failed",
+        response: {
+          id: "r1",
+          status: "failed",
+          error: { type: "overloaded_error", code: "server_is_overloaded", message: "overloaded" },
+        },
+      },
+    ), failedCtx);
+
+    expect(failedResult.kind).toBe("failed");
+    if (failedResult.kind === "failed") expect(failedResult.terminalStatus).toBe("failed");
+    expect(failedCtx.failureDetail).toEqual({ code: "provider_error", type: "overloaded_error" });
+    expect(failedCtx.upstreamErrorType).toBe("overloaded_error");
+
+    const incompleteResult = await preflightComboStreamResponse(sse(
+      { type: "response.created", response: { id: "r1", status: "in_progress" } },
+      {
+        type: "response.incomplete",
+        response: {
+          id: "r1",
+          status: "incomplete",
+          incomplete_details: { reason: "max_output_tokens" },
+          output: [],
+        },
+      },
+    ), { model: "m1", provider: "a" });
+    expect(incompleteResult.kind).toBe("failed");
+    if (incompleteResult.kind === "failed") expect(incompleteResult.terminalStatus).toBe("incomplete");
+  });
+
+  test("buffered passthrough propagates incomplete terminal status and upstream provider error class", async () => {
+    const config = getDefaultConfig();
+    const runCase = async (accountId: string, payload: unknown) => {
+      clearCodexUpstreamHealth();
+      const logCtx: RequestLogContext = { model: "m1", provider: "a" };
+      let consumed: ConsumedComboFailure | undefined;
+      const budget = createTestTranslatorBudget();
+      try {
+        const request = new Request("http://127.0.0.1/v1/responses", { method: "POST" });
+        const generation = captureConfigGeneration();
+        const response = await deliverPassthroughResponse(
+          {
+            req: request,
+            config,
+            logCtx,
+            options: {
+              admission: { kind: "loopback", source: "loopback" },
+              inboundWire: "responses",
+              comboAttempt: true,
+              onConsumedComboFailure: (value: ConsumedComboFailure) => { consumed = value; },
+            },
+          } as unknown as Parameters<typeof deliverPassthroughResponse>[0],
+          {
+            authCtx: {
+              kind: "pool",
+              accountId,
+              accessToken: "test-token",
+              chatgptAccountId: "test-acct",
+              generation,
+              writerGeneration: generation,
+            },
+          } as unknown as Parameters<typeof deliverPassthroughResponse>[1],
+          {
+            parsed: { stream: true, modelId: "m1", _rawBody: {} },
+            clientRequestedStream: false,
+            translatorBudget: budget,
+            route: {
+              provider: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", responsesStreamOnly: true },
+              providerName: "a",
+              modelId: "m1",
+              staticPolicy: { model: {} },
+            },
+          } as unknown as Parameters<typeof deliverPassthroughResponse>[2],
+          { requestBindings: new Map() } as Parameters<typeof deliverPassthroughResponse>[3],
+          {} as Parameters<typeof deliverPassthroughResponse>[4],
+          {
+            plaintextV2AgentMessageToolNames: new Set(),
+            plaintextV2AgentMessageAliasedToolNames: new Set(),
+            routedMuseToolNameAliases: new Map(),
+            routedNamespaceToolAliases: new Map(),
+            recordTerminalOutcomes: true,
+            commitReasoningReplayServingRoute() {},
+          } as unknown as Parameters<typeof deliverPassthroughResponse>[5],
+          {
+            upstreamResponse: sse({ type: "response.created", response: { id: "r1", status: "in_progress" } }, payload),
+            upstream: new AbortController(),
+            request,
+            connectMs: 0,
+            imageGenCallAliases: new Map(),
+            selfNamedNamespaceScrubAuthorization: new Set(),
+            authorizedBareNamespaceToolAliases: new Map(),
+            routedCustomToolNames: new Set(),
+            routedCustomToolRepairNames: new Set(),
+            declaredWireToolNames: new Set(),
+            routedToolSearchNames: new Set(),
+            functionRepairSchemas: new Map(),
+            declaredNamelessClientCallTypes: new Set(),
+            providerExecutedCallTypes: new Set(),
+            declaredBareWireToolNames: new Set(),
+            recoverableBareCustomWireToolNames: new Set(),
+            undeclaredToolGuardActive: false,
+            rememberPassthroughResponse: false,
+            rememberPassthroughResponseChecked() {},
+            noteInspectedPayload() {},
+            normalizeFunctionCompletionJson: (value: string) => value,
+            outboundRequestBody: "{}",
+          } as unknown as Parameters<typeof deliverPassthroughResponse>[6],
+        );
+        return { response, logCtx, consumed, health: getAccountHealth(accountId) };
+      } finally {
+        clearCodexUpstreamHealth();
+        budget.dispose();
+      }
+    };
+
+    const incompleteCase = await runCase("acct-incomplete-buffered", {
+      type: "response.incomplete",
+      response: { id: "r1", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [] },
+    });
+    expect(incompleteCase.consumed).toBeDefined();
+    expect(incompleteCase.health?.consecutiveFailures ?? 0).toBe(0);
+    expect(incompleteCase.health?.softAvoidUntil).toBeUndefined();
+
+    const failedCase = await runCase("acct-failed-buffered", {
+      type: "response.failed",
+      response: {
+        id: "r1",
+        status: "failed",
+        error: { type: "overloaded_error", code: "server_is_overloaded", message: "overloaded" },
+      },
+    });
+    expect(failedCase.response.status).toBe(503);
+    expect(failedCase.health?.consecutiveFailures).toBe(1);
+    expect(failedCase.logCtx.failureDetail).toEqual({ code: "provider_error", type: "overloaded_error" });
+    expect(failedCase.logCtx.upstreamErrorType).toBe("overloaded_error");
   });
 
 });

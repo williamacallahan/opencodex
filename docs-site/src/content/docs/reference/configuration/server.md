@@ -395,13 +395,13 @@ Omitting `port` selects the **companion** form — the listener binds the proxy 
 
 ```json
 {
-  "hostname": "100.76.170.81",
+  "hostname": "198.51.100.81",
   "port": 10100,
   "unauthenticatedLoopbackListener": { "enabled": true }
 }
 ```
 
-Remote clients dial `100.76.170.81:10100` with a credential; local processes dial
+Remote clients dial `198.51.100.81:10100` with a credential; local processes dial
 `127.0.0.1:10100` without one. That is the address every local integration already writes, so
 `ocx claude`, Claude Desktop, Cursor and the system-env injection keep working on a host whose
 public bind they cannot reach. The companion form is accepted only when `hostname` is a specific
