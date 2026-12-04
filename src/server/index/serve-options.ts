@@ -414,7 +414,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       }
       const url = requestUrl;
       const admissionOptions = { linkIngress: policy.linkIngress?.allowedKeyIds };
-      markActivity(`${req.method} ${url.pathname.replace(/^\/(agy|devin)\/[^/]+/, "/$1/<key>")}`);
+      markActivity(`${req.method} ${url.pathname.replace(/^\/(agy|devin)\/.*/, "/$1/<redacted>")}`);
 
       // Readiness is exact-GET on the literal /readyz path. Compare the DECODED
       // pathname so an encoded variant like /readyz%2F (which decodes to

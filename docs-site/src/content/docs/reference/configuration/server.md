@@ -810,7 +810,7 @@ accounts. `agy` cannot add a header, so run it behind a loopback relay that adds
 `X-OpenCodex-API-Key` and forwards to `https://<hub>/agy`, then point `agy` at the relay:
 
 ```bash
-CLOUD_CODE_URL="http://127.0.0.1:<relay port>" agy
+CLOUD_CODE_URL="<the full URL the relay prints, path included>" agy
 ```
 
 The hub forwards each Cloud Code call exactly as `agy` sent it and changes only the bearer to a
