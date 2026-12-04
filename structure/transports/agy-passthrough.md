@@ -2,13 +2,17 @@
 
 ## The `/agy` lane
 
-`agy` reaches the hub with `CLOUD_CODE_URL=<hub>/agy/<key>`; the CLI keeps that path prefix on every
-Cloud Code call (`POST /agy/<key>/v1internal:<method>`). `src/server/agy-passthrough.ts` serves the
+`agy` reaches the hub with `CLOUD_CODE_URL=<hub>/agy`; the CLI keeps that path prefix on every
+Cloud Code call (`POST /agy/v1internal:<method>`). The CLI cannot add a header, so a loopback relay between
+agy and the hub adds the data-plane key as `X-OpenCodex-API-Key`; the key is never part of a URL. `src/server/agy-passthrough.ts` serves the
 prefix on the public listener only, through one dynamic-import line in
 `src/server/index/serve-options.ts`.
 
-- **Admission.** The path segment after `/agy/` is the data-plane key, resolved by
-  `resolveDataPlaneAdmissionSecret`; the CLI cannot add a header. A key whose `allowedProviders` omits
+- **Admission.** The `X-OpenCodex-API-Key` header is the data-plane key, resolved by
+  `resolveDataPlaneAdmissionSecret`; a missing or wrong key is 401. A key in the URL path is never read: the
+  first segment after `/agy/` must be `v1internal:<method>` or `recheck/<run id>`, so a keyed URL is a local 404
+  that reaches no account. A reverse proxy still logs a stale client's request path, so a client that places a
+  key in a URL discloses it to that log even though the hub refuses the request. A key whose `allowedProviders` omits
   `google-antigravity` is refused. The inbound `User-Agent` must start with `antigravity/`. Only
   `POST /v1internal:<method>` paths exist; anything else is a local 404. The active-turn lease is taken
   after those checks and before the request body is read, so a request already uploading when a hub drain
@@ -22,9 +26,8 @@ prefix on the public listener only, through one dynamic-import line in
   compression (`X-OpenCodex-Relay-Encoding: gzip|zstd`, advertised on `/readyz` as `relay-body-encoding/1`)
   before forwarding uncompressed bytes with an updated `Content-Length`. Every refusal the
   lane decides before sending logs one `[agy-passthrough] local refusal` line carrying the request id,
-  status, a reason slug and elapsed milliseconds; it never carries the path (which holds the hub key),
-  the body or the account.
-- **What changes.** The bearer becomes a pooled account's access token. The `/agy/<key>` prefix,
+  status, a reason slug and elapsed milliseconds; it never carries the path, the body or the account.
+- **What changes.** The bearer becomes a pooled account's access token. The `/agy` prefix,
   hop-by-hop fields, Host, cookies, `x-opencodex-*` and the ingress forwarding headers
   (`messagesEndToEndHeaders(…, true)`) are removed. Everything else agy sent, its own `User-Agent`
   included, and the request bytes go to agy's default origin
@@ -162,7 +165,7 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   `callerAccounts` is process-local (rebuilt by `loadCodeAssist` on restart or hourly bearer refreshes),
   per-session conversation pins in `agy-session-affinity.json` persist across both restarts and bearer
   rotations until 24 hours idle or a slot login change.
-- A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/<key>/recheck/<run id>`, scheduled outside the
+- A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/recheck/<run id>`, scheduled outside the
   hub (`agy-recheck`, which gives each invocation its own id). The path admits only the calls `agy models` was seen
   sending (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `fetchAvailableModels`,
   `listExperiments`) and refuses every other method, model turns and quota-changing calls included, with 403 before an

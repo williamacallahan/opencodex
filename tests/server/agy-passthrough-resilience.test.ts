@@ -199,9 +199,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
 
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const req = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const req = new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: {
+        headers: { "x-opencodex-api-key": hubKey,
           "user-agent": agyAgent,
           authorization: "Bearer synthetic-client-secret",
           "content-type": "application/json",
@@ -256,9 +256,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         { encoding: "br", body: brotliCompressSync(raw) },
       ] as const;
       for (const { encoding, body } of cases) {
-        const req = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+        const req = new Request(`http://localhost/agy/v1internal:generateContent`, {
           method: "POST",
-          headers: {
+          headers: { "x-opencodex-api-key": hubKey,
             "user-agent": agyAgent,
             authorization: "Bearer client-tok",
             "content-type": "application/json",
@@ -444,9 +444,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       // 1. Clean consumer cancellation while streaming must emit zero upstream failure logs.
-      const cancelReq = new Request(`http://localhost/agy/${hubKey}/v1internal:streamGenerateContent?cancelCase=1`, {
+      const cancelReq = new Request(`http://localhost/agy/v1internal:streamGenerateContent?cancelCase=1`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer client-cancel-secret", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer client-cancel-secret", "content-type": "application/json" },
         body: '{"project":"proj-shared"}',
       });
       const cancelRes = await handleAgyPassthrough(cancelReq, { config, draining: false });
@@ -457,9 +457,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(warnSpy.mock.calls.filter(c => String(c[0]).includes("upstream failure"))).toHaveLength(0);
 
       // 2. Premature upstream TCP close logs single-line JSON body-phase failure without secrets.
-      const req = new Request(`http://localhost/agy/${hubKey}/v1internal:streamGenerateContent`, {
+      const req = new Request(`http://localhost/agy/v1internal:streamGenerateContent`, {
         method: "POST",
-        headers: {
+        headers: { "x-opencodex-api-key": hubKey,
           "user-agent": agyAgent,
           authorization: "Bearer client-body-fail-secret",
           "content-type": "application/json",
@@ -600,9 +600,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const payload = '{"project":"proj-shared","prompt":"hello"}';
-      const req = new Request(`http://localhost/agy/${hubKey}/v1internal:streamGenerateContent?alt=sse`, {
+      const req = new Request(`http://localhost/agy/v1internal:streamGenerateContent?alt=sse`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer client-503-retry", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer client-503-retry", "content-type": "application/json" },
         body: payload,
       });
       const res = await handleAgyPassthrough(req, { config, draining: false });
@@ -679,9 +679,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         model: "gemini-4-hydrogen",
         request: { labels: { trajectory_id: "55555555-5555-4555-8555-555555555555" } },
       });
-      const sendTurn = () => handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:streamGenerateContent?alt=sse`, {
+      const sendTurn = () => handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:streamGenerateContent?alt=sse`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer client-warm-503", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer client-warm-503", "content-type": "application/json" },
         body: payload,
       }), { config, draining: false });
 
@@ -746,9 +746,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     };
     saveConfig(config);
     bindNativeHarnessConfig(config);
-    const makeReq = (signal?: AbortSignal) => new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+    const makeReq = (signal?: AbortSignal) => new Request(`http://localhost/agy/v1internal:generateContent`, {
       method: "POST",
-      headers: { "user-agent": agyAgent, authorization: "Bearer client-503-bounds", "content-type": "application/json" },
+      headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer client-503-bounds", "content-type": "application/json" },
       body: '{"project":"proj-shared"}',
       ...(signal ? { signal } : {}),
     });
@@ -861,9 +861,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         finish = () => controller.close();
       },
     });
-    const req = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+    const req = new Request(`http://localhost/agy/v1internal:generateContent`, {
       method: "POST",
-      headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+      headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
       body: pendingBody,
       duplex: "half",
     } as RequestInit & { duplex: "half" });
@@ -904,9 +904,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     beginShutdownDrain();
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const req = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const req = new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
         body: '{"project":"proj-shared"}',
       });
       const res = await handleAgyPassthrough(req, { config, draining: false });
@@ -950,9 +950,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     try {
       // This stream never sends a byte and never closes: only the deadline ends the read.
       const stalled = new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => {}) });
-      const req = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const req = new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
         body: stalled,
         duplex: "half",
       } as RequestInit & { duplex: "half" });
@@ -966,9 +966,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(line).toContain('"reason":"upload-timeout"');
 
       // The turn capacity is reusable right after the deadline refusal.
-      const ok = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const ok = new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
         body: '{"project":"proj-shared"}',
       });
       const okRes = await handleAgyPassthrough(ok, { config, draining: false });
@@ -1004,9 +1004,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       start(controller) { finish = () => controller.close(); },
       pull: () => new Promise<void>(() => {}),
     });
-    const held = new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+    const held = new Request(`http://localhost/agy/v1internal:generateContent`, {
       method: "POST",
-      headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+      headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
       body: stalled,
       duplex: "half",
     } as RequestInit & { duplex: "half" });
@@ -1014,9 +1014,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     try {
       await waitForActiveTurns(1);
       expect(getActiveTurnCount()).toBe(1);
-      const refused = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const refused = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
         body: '{"project":"proj-shared"}',
       }), { config, draining: false });
       expect(refused.status).toBe(503);
@@ -1069,9 +1069,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     bindNativeHarnessConfig(config);
     clearRequestLogsForTests();
     try {
-      const response = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const response = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
         body: '{"project":"proj-shared","model":"gemini-3-pro"}',
       }), { config, draining: false });
       expect(response.status).toBe(200);
@@ -1172,18 +1172,18 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       start(controller) { finish = () => controller.close(); },
       pull: () => new Promise<void>(() => {}),
     });
-    const heldPending = handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+    const heldPending = handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:generateContent`, {
       method: "POST",
-      headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+      headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
       body: stalled,
       duplex: "half",
     } as RequestInit & { duplex: "half" }), { config, draining: false });
     try {
       await waitForActiveTurns(1);
       const rpcBody = "{}";
-      const rpcRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:loadCodeAssist`, {
+      const rpcRes = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:loadCodeAssist`, {
         method: "POST",
-        headers: {
+        headers: { "x-opencodex-api-key": hubKey,
           "user-agent": agyAgent,
           authorization: "Bearer synthetic-client-secret",
           "content-type": "application/json",
@@ -1194,17 +1194,17 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(rpcRes.status).toBe(200);
       expect(await rpcRes.json()).toEqual({ cloudaicompanionProject: "proj-shared" });
 
-      const bulkOverflow = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const bulkOverflow = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: { "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer synthetic-client-secret", "content-type": "application/json" },
         body: '{"project":"proj-shared"}',
       }), { config, draining: false });
       expect(bulkOverflow.status).toBe(503);
 
       const gzippedRpc = gzipSync("{}");
-      const compressedRpcOverflow = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:loadCodeAssist`, {
+      const compressedRpcOverflow = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:loadCodeAssist`, {
         method: "POST",
-        headers: {
+        headers: { "x-opencodex-api-key": hubKey,
           "user-agent": agyAgent,
           authorization: "Bearer synthetic-client-secret",
           "content-type": "application/json",
@@ -1215,9 +1215,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       }), { config, draining: false });
       expect(compressedRpcOverflow.status).toBe(503);
 
-      const declaredOversized = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const declaredOversized = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: {
+        headers: { "x-opencodex-api-key": hubKey,
           "user-agent": agyAgent,
           authorization: "Bearer synthetic-client-secret",
           "content-type": "application/json",
@@ -1265,9 +1265,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         request: { contents: [{ role: "user", parts: [{ text: "hello ".repeat(6000) }] }] },
       });
       const gzipped = gzipSync(payload);
-      const gzRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const gzRes = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: {
+        headers: { "x-opencodex-api-key": hubKey,
           "user-agent": agyAgent,
           authorization: "Bearer synthetic-client-secret",
           "content-type": "application/json",
@@ -1279,9 +1279,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(gzRes.status).toBe(200);
 
       const zstded = zstdCompressSync(payload);
-      const zstRes = await handleAgyPassthrough(new Request(`http://localhost/agy/${hubKey}/v1internal:generateContent`, {
+      const zstRes = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:generateContent`, {
         method: "POST",
-        headers: {
+        headers: { "x-opencodex-api-key": hubKey,
           "user-agent": agyAgent,
           authorization: "Bearer synthetic-client-secret",
           "content-type": "application/json",

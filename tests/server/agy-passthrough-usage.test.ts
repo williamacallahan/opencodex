@@ -78,8 +78,8 @@ describe("agy generation usage", () => {
 
   async function send(method = "streamGenerateContent", requestBody = '{"sessionId":"123"}') {
     const response = await new Promise<{ bytes: Buffer; headers: import("node:http").IncomingHttpHeaders; status: number }>((resolve, reject) => {
-      const outgoing = request({ host: "127.0.0.1", port: proxy.port, path: `/agy/${hubKey}/v1internal:${method}?alt=sse`, method: "POST",
-        headers: { "content-type": "application/json", "accept-encoding": "gzip", "user-agent": "antigravity/cli/1.5.12", authorization: "Bearer caller" } }, message => {
+      const outgoing = request({ host: "127.0.0.1", port: proxy.port, path: `/agy/v1internal:${method}?alt=sse`, method: "POST",
+        headers: { "x-opencodex-api-key": hubKey, "content-type": "application/json", "accept-encoding": "gzip", "user-agent": "antigravity/cli/1.5.12", authorization: "Bearer caller" } }, message => {
         const chunks: Buffer[] = [];
         message.on("data", chunk => chunks.push(Buffer.from(chunk)));
         message.on("end", () => resolve({ bytes: Buffer.concat(chunks), headers: message.headers, status: message.statusCode ?? 0 }));

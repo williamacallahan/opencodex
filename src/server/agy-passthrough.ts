@@ -1,11 +1,11 @@
 /**
- * Antigravity CLI pass-through: `agy` with `CLOUD_CODE_URL=<hub>/agy/<key>` talks to Google through the hub.
+ * Antigravity CLI pass-through: `agy` with `CLOUD_CODE_URL=<hub>/agy` talks to Google through the hub.
  *
  * The hub forwards each Cloud Code call exactly as agy sent it: method, `v1internal` path, query,
  * every end-to-end header (agy's own `User-Agent` included) and the request bytes. It changes one
  * thing, the bearer, to a pooled account's token; that swap is the load balancing. It strips only
- * what agy did not send to Google: the `/agy/<key>` prefix (agy cannot add a header, so the hub key
- * rides in the path), hop-by-hop framing, Host, and the headers the hub's own ingress proxies add.
+ * what agy did not send to Google: the `/agy` prefix, the `X-OpenCodex-API-Key` hub key (a loopback
+ * relay adds it, because agy cannot; the key is never in the URL), hop-by-hop framing, Host, and the headers the hub's own ingress proxies add.
  * Google's answer, errors and SSE streams included, returns with its status and bytes unchanged.
  *
  * Same-account pass-through for agy (`agy-passthrough-send.ts`): no account failover mid-request
@@ -167,7 +167,7 @@ function refuse(status: number, message: string, headers: Record<string, string>
 /**
  * One line per refusal this lane decides before sending Google anything, so an episode can be
  * attributed from the record instead of from a response body's byte count. It carries no request
- * path (an `/agy/` path holds the hub key), no body, and no account.
+ * path, no body, and no account.
  */
 function logLocalRefusal(requestId: string, status: number, reason: string, arrivedAt: number): void {
   console.warn(`[agy-passthrough] local refusal ${JSON.stringify({ request: requestId, status, reason, elapsedMs: Date.now() - arrivedAt })}`);
@@ -189,9 +189,8 @@ function choiceRefusal(choice: Exclude<AgyAccountChoice, { kind: "account" }>): 
   }
 }
 
-/** The path after `/agy/<key>`, and the key; undefined when the path is not that shape. */
 /**
- * `CLOUD_CODE_URL=<hub>/agy/<key>/recheck/<run id>` marks one recheck run (`chooseAgyRecheckAccount`); agy keeps the
+ * `CLOUD_CODE_URL=<hub>/agy/recheck/<run id>` marks one recheck run (`chooseAgyRecheckAccount`); agy keeps the
  * prefix on every call, and the launcher (`agy-recheck`) gives each invocation its own id.
  */
 const RECHECK_PATH = /^\/recheck\/([A-Za-z0-9-]{8,64})(\/.*)$/;
@@ -201,26 +200,17 @@ const RECHECK_PATH = /^\/recheck\/([A-Za-z0-9-]{8,64})(\/.*)$/;
  */
 const RECHECK_METHOD = /^\/v1internal:(?:loadCodeAssist|fetchAdminControls|fetchUserInfo|retrieveUserQuotaSummary|fetchAvailableModels|listExperiments)$/;
 
-function splitAgyPath(pathname: string): { key: string | undefined; method: string; recheckRun: string | undefined } | undefined {
+/**
+ * The Cloud Code method (and recheck run id) after `/agy/`: `/agy/v1internal:<method>` or
+ * `/agy/recheck/<run id>/v1internal:<method>`. Any other first segment, a key included, is no agy path, so a
+ * credential placed in the URL is refused locally and never examined.
+ */
+function splitAgyPath(pathname: string): { method: string; recheckRun: string | undefined } | undefined {
   if (!pathname.startsWith("/agy/")) return undefined;
   const rest = pathname.slice("/agy/".length);
-  if (!rest) return undefined;
-  if (rest.startsWith("v1internal:")) {
-    return { key: undefined, method: `/${rest}`, recheckRun: undefined };
-  }
-  const directRecheck = RECHECK_PATH.exec(`/${rest}`);
-  if (directRecheck && CLOUD_CODE_METHOD.test(directRecheck[2]!)) {
-    return { key: undefined, method: directRecheck[2]!, recheckRun: directRecheck[1] };
-  }
-  const slash = rest.indexOf("/");
-  if (slash <= 0) return undefined;
-  const tail = rest.slice(slash);
-  const recheck = RECHECK_PATH.exec(tail);
-  try {
-    return { key: decodeURIComponent(rest.slice(0, slash)), method: recheck ? recheck[2]! : tail, recheckRun: recheck?.[1] };
-  } catch {
-    return undefined;
-  }
+  if (rest.startsWith("v1internal:")) return { method: `/${rest}`, recheckRun: undefined };
+  const recheck = RECHECK_PATH.exec(`/${rest}`);
+  return recheck ? { method: recheck[2]!, recheckRun: recheck[1] } : undefined;
 }
 
 const gunzipAsync = promisify(gunzip);
@@ -833,7 +823,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   };
   if (!parts || !CLOUD_CODE_METHOD.test(parts.method)) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
   if (ctx.draining) return refuseLocal(503, "hub is restarting", "draining");
-  const keySecret = parts.key ?? (req.headers.get("x-opencodex-api-key")?.trim() ?? "");
+  const keySecret = req.headers.get("x-opencodex-api-key")?.trim() ?? "";
   const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(keySecret, config, "dedicated"));
   if (!admission) return refuseLocal(401, "opencodex API key required for /agy pass-through", "key-required");
   if (!scopeAllowsProvider(resolveAdmissionModelScope(config, admission), ANTIGRAVITY_OAUTH_STORE_KEY)) {

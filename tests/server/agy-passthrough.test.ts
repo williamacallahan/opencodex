@@ -108,12 +108,12 @@ describe("agy pass-through public HTTP lane", () => {
     proxy = (await import("../../src/server")).startServer(0);
   }
 
-  function post(method: string, body: string | Uint8Array, headers: Record<string, string> = {}, key = hubKey, path = `/agy/${key}/v1internal:${method}`): Promise<Answer> {
+  function post(method: string, body: string | Uint8Array, headers: Record<string, string> = {}, key = hubKey, path = `/agy/v1internal:${method}`): Promise<Answer> {
     return new Promise((resolve, reject) => {
       const outgoing = request({ host: "127.0.0.1", port: proxy!.port, path, method: "POST", headers: {
         "content-type": "application/json", "accept-encoding": "gzip", "user-agent": agyAgent, authorization: "Bearer caller-own-token",
         "x-forwarded-for": "203.0.113.9", "x-request-id": "envoy-generated", "x-envoy-attempt-count": "1",
-        "x-opencodex-api-key": hubKey, cookie: "c=1", "x-future-client": "opaque", ...headers,
+        "x-opencodex-api-key": key, cookie: "c=1", "x-future-client": "opaque", ...headers,
       } }, message => {
         let text = "";
         message.setEncoding("utf8");
@@ -740,7 +740,7 @@ describe("agy pass-through public HTTP lane", () => {
       { customWindows: [{ label: "Gem (Weekly)", percent: 100, resetAt: Date.now() + 80 * 60 * 60_000 }], updatedAt: Date.now() - 9 * 60 * 60_000 },
       Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(spent.id, spent.credential));
     const spentBearer = `Bearer ${spent.credential.access}`;
-    const recheck = (method: string, run = "run-00000001") => `/agy/${hubKey}/recheck/${run}/v1internal:${method}`;
+    const recheck = (method: string, run = "run-00000001") => `/agy/recheck/${run}/v1internal:${method}`;
     let served = "";
     reply = captured => { served = captured.headers.get("authorization")!; return Response.json({}); };
     // A session on this sign-in is placed on an account with capacity.
@@ -879,7 +879,9 @@ describe("agy pass-through public HTTP lane", () => {
       [post("loadCodeAssist", "{}", { origin: "https://example.invalid" }), 403],
       [post("streamGenerateContent", '{"project":"someone-elses-project"}'), 400],
       [post("streamGenerateContent", '{"request":{}}'), 400],
-      [post("models", "{}", {}, hubKey, `/agy/${hubKey}/v1/models`), 404],
+      [post("models", "{}", {}, hubKey, `/agy/v1/models`), 404],
+      [post("loadCodeAssist", "{}", {}, hubKey, `/agy/${hubKey}/v1internal:loadCodeAssist`), 404],
+      [post("loadCodeAssist", "{}", { "x-opencodex-api-key": "" }, hubKey, `/agy/${hubKey}/v1internal:loadCodeAssist`), 404],
     ];
     for (const [pending, status] of refusals) {
       const response = await pending;
@@ -1486,11 +1488,12 @@ describe("agy pass-through public HTTP lane", () => {
         const outgoing = request({
           host: "127.0.0.1",
           port: proxy!.port,
-          path: `/agy/${hubKey}/v1internal:streamGenerateContent?alt=sse`,
+          path: `/agy/v1internal:streamGenerateContent?alt=sse`,
           method: "POST",
           headers: {
             "content-type": "application/json",
             "content-encoding": "gzip",
+            "x-opencodex-api-key": hubKey,
             "user-agent": agyAgent,
             authorization: "Bearer caller-own-token",
           },

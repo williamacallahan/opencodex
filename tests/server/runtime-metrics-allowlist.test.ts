@@ -181,9 +181,9 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     const metrics = createRequestMetricsOwner(123);
 
     const response = await handleAgyPassthrough(
-      new Request(`http://localhost/agy/${apiKey}/recheck/recheck-run-1234/v1internal:loadCodeAssist`, {
+      new Request(`http://localhost/agy/recheck/recheck-run-1234/v1internal:loadCodeAssist`, {
         method: "POST",
-        headers: {
+        headers: { "x-opencodex-api-key": apiKey,
           "user-agent": "antigravity/cli/1.0",
           authorization: "Bearer dummy-client-token",
           "content-type": "application/json",

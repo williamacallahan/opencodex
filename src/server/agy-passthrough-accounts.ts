@@ -490,7 +490,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
 }
 
 /**
- * The account a recheck run reads: genuine `agy models` on the `/agy/<key>/recheck` path, which sends agy's own
+ * The account a recheck run reads: genuine `agy models` on the `/agy/recheck/<run id>` path, which sends agy's own
  * start-up calls and its quota read but no turn. The hub sends Google nothing of its own, so this is how a held or
  * spent account learns that Google restored it early. Each run takes the due account that has waited longest; an
  * account is due once per `SPENT_RECHECK_MS` less its stagger, so a scheduled run checks one account at a time.

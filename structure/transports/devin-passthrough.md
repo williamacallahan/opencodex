@@ -25,8 +25,9 @@ listener only, dispatched from the pass-through branch in `src/server/index/serv
   valid `baseUrl` replaces it (`resolveDevinPassthroughBaseUrl`).
 - **Pool.** Accounts are balanced per caller (a hashed principal plus `Authorization`, 1,024 entries,
   6-hour TTL). An upstream HTTP 429, or a 200 whose Connect end-of-stream trailer reports
-  `resource_exhausted`, records a cooldown for that account when the pool holds two or more accounts, so
-  later calls take another one; a single-account pool records none. No account signed in is 503. When no
+  `resource_exhausted`, records a cooldown for that account only when the pool holds at least two accounts that are neither
+  paused nor awaiting sign-in; a pool with fewer records none. A later call takes another account only while
+  one is currently usable. No account signed in is 503. When no
   account is eligible the lane answers 429 with `Retry-After` if a cooldown is recorded, else 503.
 - **Limits.** A request with `Origin` or `sec-fetch-*` headers is 403, and a method other than `POST`
   that reaches the lane is 405 (a CORS preflight is answered earlier by the public dispatcher). A body over

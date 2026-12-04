@@ -806,15 +806,16 @@ must reach a subscription account through `/strict` or `/hybrid` (or with `claud
 set); the ordinary `/v1/messages` translation, which `ocx claude` uses by default, is refused.
 
 With the switch on, point `agy` at the hub and it load-balances across the hub's Antigravity
-accounts:
+accounts. `agy` cannot add a header, so run it behind a loopback relay that adds the data-plane key as
+`X-OpenCodex-API-Key` and forwards to `https://<hub>/agy`, then point `agy` at the relay:
 
 ```bash
-CLOUD_CODE_URL="https://<hub>/agy/<data-plane key>" agy
+CLOUD_CODE_URL="http://127.0.0.1:<relay port>" agy
 ```
 
 The hub forwards each Cloud Code call exactly as `agy` sent it and changes only the bearer to a
-pooled account's token. The data-plane key rides in the path because `agy` cannot add a header; a
-key whose `allowedProviders` omits `google-antigravity` is refused. Requests from anything other
+pooled account's token. The data-plane key is read only from the `X-OpenCodex-API-Key` header, never
+from the URL path (a keyed path is a 404); a key whose `allowedProviders` omits `google-antigravity` is refused. Requests from anything other
 than `agy` are refused. Live conversations stay pinned to their serving account across turns,
 hourly token refreshes, and hub restarts until 30 minutes idle (or rate-limited, spent, paused,
 or reauth-required), and selecting an active account in the dashboard steers the next new
