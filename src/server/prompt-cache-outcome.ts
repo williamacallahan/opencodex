@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { poolSeatRelease } from "../lib/pool-seat-release";
+import { poolSeatReleaseAt } from "../lib/pool-seat-release";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
 import {
   observePromptCacheBreakStreak, PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, PROMPT_CACHE_BREAK_MIN_STREAK, recordPromptCacheBreak,
@@ -173,16 +173,17 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   // Claude lanes); the estimate names it elsewhere.
   const moveFrom = estimate?.account_move_from ?? ledgerReuse.account_move_from;
   const moveSince = estimate?.account_move_since ?? ledgerReuse.account_move_since;
-  const release = moveFrom === undefined ? undefined : poolSeatRelease(moveFrom, finishedAt);
-  const releasedSinceMove = release !== undefined && moveSince !== undefined && release.at >= moveSince;
+  const releasedAt = moveFrom === undefined ? undefined : poolSeatReleaseAt(moveFrom, finishedAt);
   const transientDetourMove = (logCtx?.affinity === "detour" && logCtx.affinityReason === "transient")
     || (logCtx?.affinity === "rebound" && logCtx.affinityReason === "transient_hold_expired")
-    || logCtx?.returnedFromTransientDetourAccount === moveFrom
-    || (releasedSinceMove && release.reason === "transient");
+    || logCtx?.returnedFromTransientDetourAccount === moveFrom;
+  // A pool decision counts only when the resolve that made it moved this conversation off the same seat onto the serving one.
+  const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === accountLabel
+    ? logCtx.poolMove.cause : undefined;
   const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "credential_changed" | undefined = moveFrom === undefined ? undefined
-    : releasedSinceMove && release.reason === "usage_limit"
+    : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince
       ? "pool_usage_limit"
-      : transientDetourMove ? "pool_transient_detour" : "credential_changed";
+      : poolMove ?? (transientDetourMove ? "pool_transient_detour" : "credential_changed");
   const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,

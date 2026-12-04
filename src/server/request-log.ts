@@ -5,6 +5,7 @@ import { requestAttributionLogFields, type RequestAttribution } from "./request-
 import { normalizeRecordedClient, type UsageClient } from "../usage/client";
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
 import { KEY_ACCOUNT_LOG_LABEL_RE, codexPoolAccountLogLabel } from "../codex/account-label";
+import { MAIN_CODEX_ACCOUNT_ID } from "../codex/account-id";
 import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log-account-rotation";
 export { sealRequestAttemptIdentity };
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
@@ -169,6 +170,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   affinityMoveReasons?: CodexAffinityReason[];
   /** Pool log label (`main` or `p<hex6>`) of the transient detour account this request just returned home from. */
   returnedFromTransientDetourAccount?: string;
+  /** The pool decision that moved this request's conversation, by pool log label, from the resolve that made it. */
+  poolMove?: { from: string; to: string; cause: "pool_usage_limit" | "pool_transient_detour" };
   /** TTFT: ms from request start to the first non-empty model output delta (WP4, devlog 040). */
   firstOutputMs?: number;
   /** Epoch ms of the first output item and of the last output delta; see request-log-generation-window.ts. */
@@ -1340,6 +1343,9 @@ export function noteCodexSelectionAffinity(
   if (decision.returnedFromDetourAccountId && config) {
     logCtx.returnedFromTransientDetourAccount = codexPoolAccountLogLabel(decision.returnedFromDetourAccountId, config);
   }
+  const from = decision.poolMove && config ? codexPoolAccountLogLabel(decision.poolMove.fromAccountId, config) : undefined;
+  const to = from && config ? codexPoolAccountLogLabel(authCtx.accountId ?? MAIN_CODEX_ACCOUNT_ID, config) : undefined;
+  if (from && to && decision.poolMove) logCtx.poolMove = { from, to, cause: decision.poolMove.cause };
 }
 
 /**
@@ -1569,7 +1575,7 @@ function writeFinalRequestLog(
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
-    attemptErrorTypes: logCtx.attempts?.map(attemptProviderErrorTypeOf),
+    attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
     errorCode,
   });

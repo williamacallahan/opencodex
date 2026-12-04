@@ -1,6 +1,4 @@
-import { recordPoolSeatRelease, type PoolSeatReleaseReason } from "../../lib/pool-seat-release";
 import { getEffectiveCodexAutoSwitchThreshold } from "../account-auto-switch";
-import { codexPoolAccountLogLabel } from "../account-label";
 import { codexAccountUsesCreditsAfterLimit, isCodexAccountHeldForCredits } from "../account-credit-use";
 import { isCodexAccountPaused } from "../account-pause";
 import { pinnedCodexAccountId } from "../account-priority";
@@ -850,12 +848,6 @@ export function pickPriorityPreemption(
   );
 }
 
-/** A move the pool makes off `accountId` is recorded, so the account-move outcome names the pool and not a credential change. */
-function recordCodexPoolMove(config: OcxConfig, accountId: string, now: number, reason: PoolSeatReleaseReason): void {
-  const label = codexPoolAccountLogLabel(accountId, config);
-  if (label) recordPoolSeatRelease(label, now, reason);
-}
-
 export function applyQuotaAutoSwitch(
   config: OcxConfig,
   active: string,
@@ -879,7 +871,6 @@ export function applyQuotaAutoSwitch(
   if (activeUsage < threshold) return active;
   const best = pickLowerUsageAccount(config, active, activeUsage, now, quotaScope, selectionOptions);
   if (best !== active) {
-    recordCodexPoolMove(config, active, now, "usage_limit");
     if (commitSharedSelection && !isIndependentCodexQuotaScope(quotaScope)
       && sharesActiveSelection(best, selectionOptions)) {
       promoteActiveCodexAccount(config, best);
@@ -947,7 +938,6 @@ export function applyFailureFailover(
   if (!shouldFailover(config, active, now) && !failureWindowSteersNewThreads(config, active, now)) return active;
   const best = pickAlternateCodexAccount(config, active, now, quotaScope, selectionOptions);
   if (best) {
-    recordCodexPoolMove(config, active, now, "transient");
     // The scope still routes away from the failing account — that is this request's
     // own decision — but an independent one must not persist a new shared active
     // account. recordCodexUpstreamOutcome only suppresses the promotion it makes at

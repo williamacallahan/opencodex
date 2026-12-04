@@ -115,6 +115,22 @@ export interface CodexAffinityDecision {
   returnedFromDetourAccountId?: string;
   /** The local refusal that made the final check replace the selected seat with this one. */
   seatRefusal?: CodexLocalRefusalCode;
+  /** The seat a pool decision on this resolve moved the thread off, and why; set only where that decision is made. */
+  poolMove?: CodexPoolMove;
+}
+
+/** A pool-made move: the account-move outcome names the pool only when this matches the move it observed. */
+export interface CodexPoolMove { fromAccountId: string; cause: "pool_usage_limit" | "pool_transient_detour" }
+
+/**
+ * The pool cause of releasing a bound seat for `reason`, or none. A spent, refused, or rate-limited seat
+ * is a usage move; a transient block or a tripped failure streak is a transient one. Reauthentication,
+ * pause, plan, generation, and credit holds are not the pool's own decision.
+ */
+export function poolMoveCauseForRelease(reason: CodexAffinityReason, failoverReady: boolean): CodexPoolMove["cause"] | undefined {
+  if (reason === "transient" || (reason === "quota_headroom" && failoverReady)) return "pool_transient_detour";
+  return reason === "quota_refusal" || reason === "cooldown" || reason === "quota_avoided" || reason === "quota_headroom"
+    ? "pool_usage_limit" : undefined;
 }
 
 /** The decision to report once a binding has been released and selection starts over. */
@@ -122,11 +138,12 @@ export function affinityAfterRelease(
   threadId: string | null,
   releaseReason: CodexAffinityReason | undefined,
 ): CodexAffinityDecision {
+  const poolMove = threadId === null ? undefined : pendingPoolMoves.get(threadId);
   // Reported now, so it must not be reported again by the next request.
   clearPendingReleaseReason(threadId);
   return releaseReason === undefined
     ? { move: "new_bind", reason: "healthy" }
-    : { move: "rebound", reason: releaseReason };
+    : { move: "rebound", reason: releaseReason, ...(poolMove ? { poolMove } : {}) };
 }
 
 /**
@@ -343,7 +360,18 @@ export function peekConversationStateStoredIssuerAccount(bindingKey: string): st
  * is starting cold. Bounded, because it is a diagnostic and must not become a leak.
  */
 const pendingReleaseReasons = new Map<string, CodexAffinityReason>();
+/** The seat a resolve released for a pool cause, reported with that release by the same thread's resolve. */
+const pendingPoolMoves = new Map<string, CodexPoolMove>();
 const MAX_PENDING_RELEASE_REASONS = 4096;
+
+export function notePendingPoolMove(threadId: string | null, poolMove: CodexPoolMove): void {
+  if (threadId === null) return;
+  if (!pendingPoolMoves.has(threadId) && pendingPoolMoves.size >= MAX_PENDING_RELEASE_REASONS) {
+    const oldest = pendingPoolMoves.keys().next();
+    if (!oldest.done) pendingPoolMoves.delete(oldest.value);
+  }
+  pendingPoolMoves.set(threadId, poolMove);
+}
 
 export function notePendingReleaseReason(threadId: string | null, reason: CodexAffinityReason): void {
   if (threadId === null) return;
@@ -367,7 +395,9 @@ export function peekPendingReleaseReason(threadId: string | null): CodexAffinity
  * resolve claimed a fresh healthy bind (#4598). A release survives until some resolve reports it.
  */
 function clearPendingReleaseReason(threadId: string | null): void {
-  if (threadId !== null) pendingReleaseReasons.delete(threadId);
+  if (threadId === null) return;
+  pendingReleaseReasons.delete(threadId);
+  pendingPoolMoves.delete(threadId);
 }
 
 function threadAffinityScope(quotaScope?: CodexQuotaScope): BaseThreadAffinityScope {

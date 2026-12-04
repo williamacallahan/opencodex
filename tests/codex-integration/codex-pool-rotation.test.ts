@@ -36,7 +36,9 @@ import {
 } from "../../src/codex/routing";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { codexPoolAccountLogLabel } from "../../src/codex/account-label";
-import { clearPoolSeatReleases, poolSeatRelease } from "../../src/lib/pool-seat-release";
+import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../../src/codex/account-runtime-state";
+import type { CodexAuthContext } from "../../src/codex/auth-context";
+import { noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/account-id";
 import { clearAccountQuota, updateAccountQuota } from "../../src/codex/auth-api";
 import { setAccountQuotaFromParsed } from "../../src/codex/quota";
@@ -1147,17 +1149,25 @@ describe("selection order across rotation strategies", () => {
     expect(routed).toBe("b");
     expect(getEffectiveActiveCodexAccountId(config)).toBe("a");
     expect(config.activeCodexAccountId).toBe("a");
-    // The failover is the pool's move, so the account-move outcome must not read it as a credential change.
-    expect(poolSeatRelease(codexPoolAccountLogLabel("a", config)!, afterSoftAvoid)).toEqual({ at: afterSoftAvoid, reason: "transient" });
   });
 
-  test("a short Retry-After 429 records the cooldown as the pool's own move", () => {
-    clearPoolSeatReleases();
+  test("a conversation moved by reauthentication after a short 429 on the same seat carries no pool move", () => {
+    // The 429 cooled seat "a" for 5 s and kept this conversation's binding; the later 401 is what moves it.
     const config = makeThreeAccountConfig({ activeCodexAccountId: "a" });
     primeAllQuota();
-    const failedAt = Date.now();
-    recordCodexUpstreamOutcome(config, "a", 429, { now: failedAt, retryAfter: "10" });
-    expect(poolSeatRelease(codexPoolAccountLogLabel("a", config)!, failedAt)).toEqual({ at: failedAt, reason: "usage_limit" });
+    const threadId = "same-seat-429-then-401";
+    const start = Date.now();
+    expect(resolveCodexAccountForThread(threadId, config, start)).toBe("a");
+    recordCodexUpstreamOutcome(config, "a", 429, { now: start + 1, retryAfter: "5" });
+    markAccountNeedsReauth("a");
+    try {
+      const moved = resolveCodexAccountForThreadDetailed(threadId, config, start + 6_000);
+      expect(moved).toMatchObject({ status: "selected", affinity: { move: "rebound", reason: "unusable" } });
+      expect(moved.status === "selected" && moved.accountId).not.toBe("a");
+      expect(moved.affinity?.poolMove).toBeUndefined();
+    } finally {
+      clearAccountNeedsReauth("a");
+    }
   });
 
   test.each([
@@ -1429,7 +1439,14 @@ describe("selection order across rotation strategies", () => {
     updateAccountQuota("c", 50);
     const later = Date.now() + CODEX_THREAD_AFFINITY_REEVAL_INTERVAL_MS + 1;
     expect(previewCodexAccountForRequest(threadId, config, later)).toBe("b");
-    expect(resolveCodexAccountForThread(threadId, config, later)).toBe("b");
+    const moved = resolveCodexAccountForThreadDetailed(threadId, config, later);
+    expect(moved).toMatchObject({ status: "selected", accountId: "b" });
+    // The rebind is the pool's quota decision, so the request that made it carries the spent seat.
+    const logCtx = {} as RequestLogContext;
+    noteCodexSelectionAffinity(logCtx, { kind: "pool", accountId: "b", affinityDecision: moved.affinity } as CodexAuthContext, config);
+    expect(logCtx.poolMove).toEqual({
+      from: codexPoolAccountLogLabel("a", config), to: codexPoolAccountLogLabel("b", config), cause: "pool_usage_limit",
+    });
   });
 
   test("an install that never configured pool keeps a bound thread on its account (#4546)", () => {

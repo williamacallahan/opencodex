@@ -246,16 +246,22 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(held).not.toContain("account_move_cause=");
   });
 
-  test("a move off a seat the pool released around failures names the transient detour", () => {
-    const anthropic = (provider: string) => ({ model: "claude-sonnet-5-5", provider, claudeRequestShape: shape("a".repeat(16)) });
-    const served = (provider: string, startMinute: number) => turn({
-      provider, requestedModel: "claude-sonnet-5-5", servedModel: "claude-sonnet-5-5",
-      prompt: 60_000, cached: 0, startMinute, conversationId: "failover",
+  test("a pool move names its cause only when it matches the observed seats", () => {
+    const seat = (accountLogLabel: string, poolMove?: RequestLogContext["poolMove"]) => ({
+      model: "claude-sonnet-5-5", provider: "anthropic", accountLogLabel, claudeRequestShape: shape("a".repeat(16)), ...(poolMove ? { poolMove } : {}),
+    }) as RequestLogContext;
+    const served = (startMinute: number, conversationId: string) => turn({
+      provider: "anthropic", requestedModel: "claude-sonnet-5-5", servedModel: "claude-sonnet-5-5",
+      prompt: 60_000, cached: 0, startMinute, conversationId,
     });
-    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0), anthropic("anthropic-pa1b2c3"));
-    recordPoolSeatRelease("anthropic-pa1b2c3", T0 + 30_000, "transient");
-    const moved = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1), anthropic("anthropic-pd4e5f6"));
+    promptCacheOutcomeLine(served(0, "pool"), seat("pa1b2c3"));
+    const moved = promptCacheOutcomeLine(served(1, "pool"), seat("pd4e5f6", { from: "pa1b2c3", to: "pd4e5f6", cause: "pool_transient_detour" }));
     expect(field(moved, "account_move_cause")).toBe("pool_transient_detour");
+
+    // Evidence about another seat is not this move's cause.
+    promptCacheOutcomeLine(served(0, "other"), seat("pa1b2c3"));
+    const other = promptCacheOutcomeLine(served(1, "other"), seat("pd4e5f6", { from: "pf7a8b9", to: "pd4e5f6", cause: "pool_usage_limit" }));
+    expect(field(other, "account_move_cause")).toBe("credential_changed");
   });
 
   test("a move whose cache had expired still names its account change", () => {

@@ -731,7 +731,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
           return new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } });
         }
         if (mode === "abort-during-wait") {
-          return new Response('{"error":"wait"}', { status: 503, headers: { "retry-after": "5" } });
+          return new Response(googleBody, { status: 503, headers: { "content-type": "application/json", "retry-after": "5" } });
         }
         return new Response('{"error":"non-503"}', { status: mode === "status-500" ? 500 : 502 });
       },
@@ -806,6 +806,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(abortRow?.status).toBe(499);
       expect(abortRow?.attempts).toHaveLength(1);
       expect(abortRow?.attempts?.[0]?.status).toBe(503);
+      // The 503 body read before the backoff still names the class when the client leaves during the wait.
+      expect(warnSpy.mock.calls.map(args => String(args[0])).some(line => line.includes("attempt=1 provider=google-antigravity")
+        && line.includes("status=503 type=UNAVAILABLE") && line.includes("final=499"))).toBe(true);
 
       // 6. Non-503 5xx (500, 502) never resend on /agy.
       for (const non503 of ["status-500", "status-502"] as const) {

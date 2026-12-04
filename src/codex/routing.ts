@@ -93,7 +93,9 @@ import {
   getModelDetourAffinity,
   isThreadAffinityExpired,
   isThreadAffinityGenerationLive,
+  notePendingPoolMove,
   peekPendingReleaseReason,
+  poolMoveCauseForRelease,
   CODEX_THREAD_AFFINITY_REEVAL_INTERVAL_MS,
   CODEX_TRANSIENT_AFFINITY_HOLD_MS,
   type CodexAffinityReason,
@@ -987,7 +989,8 @@ export function resolveCodexAccountForThreadDetailed(
           promoteActiveCodexAccount(config, cooler);
         }
         bindThreadAffinity(threadId, cooler, now, quotaScope); // rebinds + resets clocks
-        return { status: "selected", accountId: cooler, affinity: { move: "rebound", reason: "quota_headroom" } };
+        const poolMove = { fromAccountId: entry.accountId, cause: "pool_usage_limit" } as const;
+        return { status: "selected", accountId: cooler, affinity: { move: "rebound", reason: "quota_headroom", poolMove } };
       }
       return { status: "selected", accountId: entry.accountId, affinity: { move: "reused", reason: "healthy", ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) } };
     }
@@ -1050,6 +1053,8 @@ export function resolveCodexAccountForThreadDetailed(
             ? "transient_hold_expired"
             : codexAccountBlockReason(config, entry.accountId, now, quotaScope, selectionOptions)
               ?? "quota_headroom";
+      const poolCause = poolMoveCauseForRelease(releaseReason, failoverReady);
+      if (poolCause) notePendingPoolMove(threadId, { fromAccountId: entry.accountId, cause: poolCause });
       deleteThreadAffinity(threadId, quotaScope);
     } else {
       preserveExistingModelScopedAffinity = true;
@@ -1526,9 +1531,6 @@ export function recordCodexUpstreamOutcome(
     if (!meta.fixedAccount && !shortBurstRetryAfter) {
       // An independent native quota request must not advance the shared RR ring or active cursor.
       releaseQuotaRefusedCodexSeat(config, accountId, now, quotaScope, meta, !isIndependentCodexQuotaScope(quotaScope));
-    } else if (!meta.fixedAccount) {
-      // A short burst keeps the seat's bindings, but a conversation the cooldown moves is still the pool's move.
-      recordCodexQuotaSeatRelease(config, accountId, now);
     }
     return () => { capacityEvidence.confirmed = true; };
   }

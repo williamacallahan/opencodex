@@ -153,8 +153,8 @@ export function warnUpstreamFailures(input: {
   attempts: readonly FailedAttemptView[] | undefined;
   /** The account-selection refusal that ended each attempt, by the same index, when the hub built the refusal itself. */
   localRefusals?: readonly (CodexLocalRefusalNote | undefined)[] | undefined;
-  /** The provider class each earlier attempt's discarded error body named, by the same index. */
-  attemptErrorTypes?: readonly (string | undefined)[] | undefined;
+  /** The provider class an attempt's own error body named, by attempt index; read only for a failed attempt. */
+  attemptErrorType?: (index: number) => string | undefined;
   diagnostics: UpstreamErrorDiagnostics;
   /** The request's attribution, for the synthetic attempt of a request that recorded none. */
   failureCause?: RequestFailureCause | undefined;
@@ -171,11 +171,11 @@ export function warnUpstreamFailures(input: {
     const failed = attempt.status >= 400 || (index === lastIndex && terminalFailed);
     if (!failed || attempt.status === 499) return;
     // Captured diagnostics describe the terminal, which belongs to the last attempt.
-    // An earlier attempt's own class, when its transport read it, passes the same projection.
-    const attemptType = input.attemptErrorTypes?.[index];
-    const { upstreamErrorCode: rawCode, upstreamErrorType: type } = index === lastIndex
-      ? upstreamDiagnosticLogFields(input.diagnostics)
-      : attemptType === undefined ? {} : upstreamDiagnosticLogFields({ upstreamErrorType: attemptType });
+    const { upstreamErrorCode: rawCode, upstreamErrorType: terminalType } = index === lastIndex
+      ? upstreamDiagnosticLogFields(input.diagnostics) : {};
+    // An attempt's own class, when its transport read it, passes the same projection; the terminal's wins.
+    const attemptType = terminalType === undefined ? input.attemptErrorType?.(index) : undefined;
+    const type = terminalType ?? (attemptType === undefined ? undefined : upstreamDiagnosticLogFields({ upstreamErrorType: attemptType }).upstreamErrorType);
     // Quota codes print too: cause says rate-limit for every 429, and only the code tells an
     // operator that the account is spent rather than briefly throttled.
     const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode))
