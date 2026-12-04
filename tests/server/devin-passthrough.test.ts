@@ -9,6 +9,7 @@ import { clearGenericFailoverHealth } from "../../src/oauth/generic-account-fail
 import { listAccounts, saveCredential, setAccountPaused } from "../../src/oauth/store";
 import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import {
+  isAllowedDevinRpcPath,
   resetDevinAccountState,
   resolveDevinPassthroughBaseUrl,
   rewriteDevinProtoCredentials,
@@ -168,6 +169,13 @@ describe("devin pass-through public HTTP lane", () => {
     // Overlong varint (>10 bytes) must fail closed (null), not DoS.
     const overlongVarint = Buffer.alloc(64, 0x80);
     expect(rewriteDevinProtoCredentials(overlongVarint, "devin-session-token$real.jwt.sig")).toBeNull();
+  });
+
+  test("allows the seat RPCs the Devin CLI calls at start-up and still blocks auth and credential RPCs", () => {
+    const seat = "/exa.seat_management_pb.SeatManagementService";
+    for (const method of ["GetUserStatus", "GetPlanStatus", "GetCliTeamSettings"]) expect(isAllowedDevinRpcPath(`${seat}/${method}`)).toBe(true);
+    for (const method of ["RegisterUser", "ExchangeDevinCLIPKCECode", "EnablePartnerProvider"]) expect(isAllowedDevinRpcPath(`${seat}/${method}`)).toBe(false);
+    expect(isAllowedDevinRpcPath("/exa.auth_pb.AuthService/GetCliTeamSettings")).toBe(false);
   });
 
   test("enforces Cognition host allowlist and preserves EU/FedStart tenant path prefixes", () => {

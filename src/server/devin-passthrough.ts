@@ -64,10 +64,7 @@ const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 /** Explicit Connect-RPC method allowlist; credential/auth/signup RPCs stay blocked. */
 export function isAllowedDevinRpcPath(rpcPath: string): boolean {
   if (rpcPath.startsWith("/exa.auth_pb.")) return false;
-  if (rpcPath === "/exa.seat_management_pb.SeatManagementService/GetUserStatus"
-    || rpcPath === "/exa.seat_management_pb.SeatManagementService/GetPlanStatus") {
-    return true;
-  }
+  if (/^\/exa\.seat_management_pb\.SeatManagementService\/(?:GetUserStatus|GetPlanStatus|GetCliTeamSettings)$/.test(rpcPath)) return true;
   const apiMatch = /^\/exa\.api_server_pb\.ApiServerService\/([A-Za-z0-9_]+)$/.exec(rpcPath);
   if (apiMatch) return !DEVIN_SENSITIVE_METHOD_RE.test(apiMatch[1]!);
   const analyticsMatch = /^\/exa\.product_analytics_pb\.ProductAnalyticsService\/([A-Za-z0-9_]+)$/.exec(rpcPath);
