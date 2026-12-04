@@ -32,3 +32,6 @@ export function streamingInit(body: Record<string, unknown> = {}): RequestInit {
     body: JSON.stringify({ model: "gpt-5.5", stream: true, ...body }),
   };
 }
+
+// Quota headers under families this proxy does not know: ten per family, all of them dropped.
+export const quotaFamilyHeaders = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`x-codex-family-${Math.floor(i / 10)}-${["primary-used-percent", "primary-window-minutes", "primary-reset-at", "secondary-used-percent", "secondary-window-minutes", "secondary-reset-at", "tertiary-used-percent", "tertiary-window-minutes", "tertiary-reset-at", "limit-name"][i % 10]}`, "1"]));

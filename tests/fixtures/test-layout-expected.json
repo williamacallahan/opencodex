@@ -1626,6 +1626,7 @@
   "codex-ws-pool-contention.test.ts": "responses",
   "codex-ws-handshake.test.ts": "responses", "codex-ws-handshake-validation.test.ts": "responses",
   "ws-upstream-socks5.test.ts": "responses",
+  "ws-upstream-metadata.test.ts": "responses",
   "ws-replay-refusal-attribution.test.ts": "responses",
   "combo-replay-refusal-attribution.test.ts": "responses",
   "ws-upstream.test.ts": "responses",

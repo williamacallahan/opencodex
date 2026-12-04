@@ -53,7 +53,7 @@
     "tests/responses/responses-custom-tool-repair.test.ts": 2143,
     "tests/responses/responses-state.test.ts": 3983,
     "tests/responses/responses-undeclared-tool-guard.test.ts": 2379,
-    "tests/responses/ws-upstream.test.ts": 2004,
+    "tests/responses/ws-upstream.test.ts": 1960,
     "tests/routing/subagent-fallback-handle-responses.test.ts": 2289,
     "tests/server/config.test.ts": 3828,
     "tests/server/management-provider-validation.test.ts": 5506,
