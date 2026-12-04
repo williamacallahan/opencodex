@@ -38,6 +38,7 @@ jobs:
        inputs.backfill_open_areas != true &&
        inputs.issue_number != '')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Serialize per-issue control-state RMW; workflow concurrency still cancels
     # superseded runs, but this queue avoids interleaved comment upserts.
     concurrency:
@@ -52,7 +53,7 @@ jobs:
       copilot-requests: write
     steps:
       - name: Checkout trusted workflow code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -443,6 +444,7 @@ jobs:
     name: Translate non-English issue comments
     if: github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.comment.user.type != 'Bot'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     concurrency:
       # Shares the per-issue queue with the `translate` job: both jobs RMW the
       # single per-issue control comment (attemptedAt / recent / sourceHashes).
@@ -457,7 +459,7 @@ jobs:
       copilot-requests: write
     steps:
       - name: Checkout trusted workflow code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -756,6 +758,7 @@ jobs:
         inputs.backfill_open_areas != true &&
         inputs.issue_number != ''))
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       # Required for issue closure, reopen, and bot comments.
@@ -763,7 +766,7 @@ jobs:
 
     steps:
       - name: Checkout trusted workflow code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Always load validator scripts from the repository default branch so
           # a branch-selected workflow_dispatch cannot execute untrusted code
@@ -1188,6 +1191,7 @@ jobs:
     name: Backfill open issue area labels
     if: github.event_name == 'workflow_dispatch' && inputs.backfill_open_areas == true
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       # Read-only checkout of trusted scripts from the default branch.
       contents: read
@@ -1195,7 +1199,7 @@ jobs:
       issues: write
     steps:
       - name: Checkout trusted workflow code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false

@@ -12,6 +12,7 @@ jobs:
   find-duplicates:
     name: Find similar issues
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       issues: read
@@ -20,7 +21,7 @@ jobs:
       matches: ${{ steps.parse.outputs.matches }}
     steps:
       - name: Checkout trusted triage scripts
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Issue events load this workflow from the default branch; keep scripts
           # aligned with that same trusted ref.
@@ -163,13 +164,14 @@ jobs:
     needs: find-duplicates
     if: needs.find-duplicates.outputs.matches
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       # Required to post triage results and close verified duplicate issues.
       issues: write
     steps:
       - name: Checkout trusted triage scripts
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false

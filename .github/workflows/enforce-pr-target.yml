@@ -43,6 +43,7 @@ jobs:
         github.event.label.name == 'dependency-change-approved' ||
         github.event.label.name == 'attribution-approved'))
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -168,6 +169,7 @@ jobs:
     needs: resolve-pr
     if: needs.resolve-pr.outputs.pull-number != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Job-scoped permissions replace, rather than extend, the workflow default.
     permissions:
       contents: write
@@ -180,7 +182,7 @@ jobs:
 
     steps:
       - name: Checkout trusted PR-quality scripts
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Source trusted scripts from an integration branch, never from the
           # PR's own base commit. A stacked child PR's base is another open

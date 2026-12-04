@@ -1123,8 +1123,10 @@ describe("GitHub Actions hardening", () => {
       "permissions",
       "runs-on",
       "steps",
+      "timeout-minutes",
     ]);
     expect(resolver?.["runs-on"]).toBe("ubuntu-latest");
+    expect(resolver?.["timeout-minutes"]).toBe(10);
     expect(resolver?.permissions).toEqual({
       contents: "read",
       "pull-requests": "read",
@@ -1167,8 +1169,10 @@ describe("GitHub Actions hardening", () => {
       "permissions",
       "runs-on",
       "steps",
+      "timeout-minutes",
     ]);
     expect(job?.["runs-on"]).toBe("ubuntu-latest");
+    expect(job?.["timeout-minutes"]).toBe(10);
     expect(job?.permissions).toEqual({
       contents: "write",
       "pull-requests": "write",
@@ -1186,7 +1190,7 @@ describe("GitHub Actions hardening", () => {
     const [checkout, scriptStep] = steps as [WorkflowStep, WorkflowStep];
     expect(Object.keys(checkout).sort()).toEqual(["name", "uses", "with"]);
     expect(checkout.uses).toBe(
-      "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
     );
     expect(Object.keys(checkout.with ?? {}).sort()).toEqual([
       "persist-credentials",
