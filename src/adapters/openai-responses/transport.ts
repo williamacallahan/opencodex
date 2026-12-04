@@ -44,7 +44,7 @@ export function withClaudeNativeSession(headers: Headers, provider: OcxProviderC
   if (!isCanonicalOpenAiForwardProvider(provider) || headers.get("session_id")) return headers;
   // A sanitized caller-header copy can still carry the original x-session-id. Do not turn
   // its distinct thread into a contradictory session alias before an account retry reads it.
-  const alias = ["session-id", "thread-id", ...EXTERNAL_SESSION_HEADERS].find(name => headers.get(name));
+  const alias = ["session-id", ...EXTERNAL_SESSION_HEADERS, "thread-id"].find(name => headers.get(name));
   const nativeSession = alias ? safeCallerSessionId(headers.get(alias)) : sessionId;
   // A non-empty invalid alias suppresses weaker metadata identity.
   if (!nativeSession) return headers;
