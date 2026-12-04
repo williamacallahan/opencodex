@@ -1,7 +1,7 @@
 # OAuth Preset Reconciliation
 
 `src/oauth/index.ts` refreshes registry-owned model rosters and capability lists at startup
-and OAuth upsert. Saved `contextWindow` and `defaultMaxOutputTokens` are operator limits;
+and OAuth upsert, applying the field rules in `src/oauth/preset-catalog.ts`. Saved `contextWindow` and `defaultMaxOutputTokens` are operator limits;
 presets fill them only when absent. Saved `modelContextWindows`, `modelMaxOutputTokens`,
 `modelInputModalities` and effort translation maps override preset
 entries, with missing keys filled from the preset. Model keys match case-insensitively;
