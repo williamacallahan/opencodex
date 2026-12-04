@@ -78,6 +78,8 @@ export interface ConsumedComboFailure {
    * marker, so the combo loop reads it here and stops instead of sending the turn to a later target.
    */
   nonReplayable?: boolean;
+  /** A projected SSE failure is not proof that the provider rejected the request at its HTTP head. */
+  origin?: "sse-preflight";
   /** The failed attempt was an adapter-normalized plan refusal; only this grants its combo hop. */
   verifiedPlanRefusal?: boolean;
 }

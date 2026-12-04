@@ -35,7 +35,7 @@ import {
   relayWithAbort,
 } from "../relay";
 import { isUsageDebugEnabled } from "../../usage/debug";
-import { inspectedPolicyRefusal, isNonReplayableResponse, isReplayRefusalResponse } from "../../lib/upstream-retry";
+import { inspectedPolicyRefusal, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable } from "../../lib/upstream-retry";
 import { sanitizeNonReplayableUpstreamError } from "./non-replayable-error";
 import { teeWithBoundedInspection } from "../inspection-tee";
 import {
@@ -185,6 +185,7 @@ import {
   BUFFERED_RESPONSES_TOTAL_TIMEOUT_MS,
   bufferedResponsesReadOptions,
   collectBufferedResponsesSse,
+  preflightBufferedComboSse,
   type BufferedResponsesSseFailure,
   type BufferedResponsesSseResult,
 } from "./buffered-sse-json";
@@ -1015,6 +1016,19 @@ export async function deliverPassthroughResponse(
           config.stallTimeoutSec,
           { localUpstream: nativeExchange.localUpstream },
         ), BUFFERED_RESPONSES_TOTAL_TIMEOUT_MS, bufferedResetSelectionStartedAt(nativeExchange.upstreamResponse) ?? Date.now());
+        // A JSON fold must not turn a stream failure into an apparent HTTP acceptance or refusal.
+        const reportComboFailure = options.onConsumedComboFailure;
+        const preflight = options.comboAttempt && reportComboFailure
+          && options.poolCapacityIntent !== "reserve-only" && !isNonReplayableResponse(upstreamResponse)
+          ? await preflightBufferedComboSse(passthroughSseBody, { model: logCtx.model, provider: logCtx.provider }, { headers, signal, read: bufferedRead })
+          : undefined;
+        if (preflight?.kind === "failed") {
+          upstream.abort(new Error("retrying zero-output combo stream terminal"));
+          if (recordTerminalOutcomes) terminalRecorder?.("failed", preflight.response.status);
+          const failure = await consumeComboFailure(preflight.response, signal, undefined, logCtx, false, maskCredential);
+          reportComboFailure?.({ ...failure, origin: "sse-preflight", codexModelRefusal: preflight.codexModelRefusal ?? failure.codexModelRefusal });
+          return failure.response;
+        }
         const failBufferedTurn = (
           message: string,
           failure?: BufferedResponsesSseFailure,
@@ -1068,7 +1082,7 @@ export async function deliverPassthroughResponse(
             failureHeaders.delete("content-encoding");
             if (upstreamRefusalCode !== undefined) failureHeaders.delete("retry-after");
             const error = presentation!.error;
-            return formatPassthroughUpstreamError(
+            const response = formatPassthroughUpstreamError(
               failureStatus,
               JSON.stringify({ error, ...(upstreamRefusalCode === undefined ? {} : { retryable: false }) }),
               {
@@ -1076,14 +1090,16 @@ export async function deliverPassthroughResponse(
                 suppressRetryAfter: upstreamRefusalCode !== undefined,
               },
             );
+            if (preflight?.kind === "accepted" || isNonReplayableResponse(upstreamResponse)) markResponseNonReplayable(response);
+            return response;
           }
           return formatErrorResponse(502, "upstream_error", message);
         };
-        let raw: BufferedResponsesSseResult | undefined = await collectBufferedResponsesSse(
-          passthroughSseBody,
-          upstream,
-          { signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true },
-        );
+        let raw: BufferedResponsesSseResult | undefined = preflight?.kind === "buffered-read-failed"
+          ? preflight.failure
+          : await collectBufferedResponsesSse(preflight?.response.body ?? passthroughSseBody, upstream, {
+            signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true,
+          });
         if (!raw.ok) {
           if (raw.kind === "aborted" || signal.aborted) {
             responseEffects.responseCompletionCancelled = true;

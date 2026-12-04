@@ -1862,7 +1862,8 @@ export async function executeComboResponses(
     );
     const codexLocalRefusal = isCodexAccountCooldownResponse(failure.response);
     if (lunaLegs && lunaStage === "relay" && failedTargetKey === lunaLegs.relayKey
-      && !relayProvedNotStarted(childLog, attempt.sendCount) && (failedInPreflight || ![401, 402, 403, 429].includes(failure.response.status))) {
+      && !relayProvedNotStarted(childLog, attempt.sendCount)
+      && (failedInPreflight || failure.origin === "sse-preflight" || ![401, 402, 403, 429].includes(failure.response.status))) {
       unavailableOrdinaryTarget = lunaLegs.nativeKey;
     }
     const activeLunaLegs = lunaLegs;

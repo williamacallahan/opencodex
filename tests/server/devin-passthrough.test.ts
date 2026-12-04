@@ -203,7 +203,7 @@ describe("devin pass-through public HTTP lane", () => {
         authorization: "Basic synthetic-placeholder-key-synthetic-placeholder-key",
         cookie: "session=secret",
         "x-api-key": "leaked",
-        referer: `https://opencodex.haiku.host/devin/${hubKey}/secret`,
+        referer: `https://hub.example.test/devin/${hubKey}/secret`,
         "x-opencodex-api-key": hubKey,
         "x-user-id": "claude-oc:session-1", "x-lgw-cache-key": "claude-oc:conversation-1",
         "x-lgw-client-host": "laptop-1", "x-lgw-client-address": "192.0.2.66",

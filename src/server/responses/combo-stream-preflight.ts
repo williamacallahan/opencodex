@@ -388,7 +388,7 @@ function replayBufferedResponse(
   response: Response,
   reader: ReadableStreamDefaultReader<Uint8Array>,
   buffered: Uint8Array[],
-  pendingRead?: ReturnType<typeof reader.read>,
+  pendingRead?: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>,
 ): Response {
   let index = 0;
   const body = new ReadableStream<Uint8Array>({
@@ -538,6 +538,7 @@ export async function preflightComboStreamResponse(
     reserveQuotaHold?: CodexWsPreOutputRefusalHold;
     signal?: AbortSignal;
     onUpstreamActivity?: () => void;
+    read?: (reader: ReadableStreamDefaultReader<Uint8Array>) => ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>;
   },
 ): Promise<ComboStreamPreflightResult> {
   const retryableTerminalFor = retryableTerminal ?? ((payload: unknown) => retryableZeroOutputTerminal(payload, logCtx));
@@ -643,9 +644,10 @@ export async function preflightComboStreamResponse(
   try {
     for (;;) {
       options?.signal?.throwIfAborted();
-      let next: Awaited<ReturnType<typeof reader.read>>;
+      let next: Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>;
       try {
-        const pendingRead = reader.read();
+        const pendingRead: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]> =
+          options?.read ? options.read(reader) : reader.read();
         const observed = await (holdDeadline ? Promise.race([pendingRead, holdDeadline]) : pendingRead);
         options?.signal?.throwIfAborted();
         if (observed === "hold-expired") {
@@ -655,7 +657,11 @@ export async function preflightComboStreamResponse(
         }
         next = observed;
       } catch (error) {
-        if (!options?.replayReadErrors) throw error;
+        if (!options?.replayReadErrors) {
+          // A bounded read can reject while the underlying read is still pending.
+          if (options?.read) void reader.cancel(error).catch(() => undefined);
+          throw error;
+        }
         // A rejected read can leave an output, terminal or opaque frame buffered
         // in the inspector. Flush it before deciding whether recovery is safe.
         inspector.finish();
@@ -706,7 +712,8 @@ export async function preflightComboStreamResponse(
           logCtx.terminalHttpStatus = hardStatus;
           return { kind: "hard-stop", status: hardStatus, response: replayBufferedResponse(response, reader, buffered) };
         }
-        await reader.cancel("retrying zero-output combo stream terminal").catch(() => undefined);
+        const canceled = reader.cancel("retrying zero-output combo stream terminal").catch(() => undefined);
+        if (!options?.read) await canceled;
         if (quotaStatus !== undefined) logCtx.terminalHttpStatus = quotaStatus;
         const failed = failedTerminalResponse(response, retryableTerminalPayload, logCtx);
         if (quotaStatus !== undefined) markCodexWsPreOutputRefusal(failed, () => replayBufferedResponse(response, reader, buffered));

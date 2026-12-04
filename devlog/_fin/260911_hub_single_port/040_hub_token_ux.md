@@ -138,14 +138,14 @@ its own port (`https://hub.tailnet.ts.net:8443`).
 
 `collectHubStatus(config, listen, env)` adds a nullable `hub` field to `CliStatusJson`
 (`schemaVersion` stays 1) and `hubStatusLines(hub)` renders it, so the sentences are testable
-without spawning the CLI. On the maintainer's live hub:
+without spawning the CLI. Example output:
 
 ```
    Hub:
      Data origin: http://localhost:10100 (derived from the bind address)
      Loopback listener: ported on http://127.0.0.1:10104 — a second port local clients must be pointed at
      Management ingress: http://127.0.0.1:10102
-     Management origin: https://macmini.tail19a2d7.ts.net
+     Management origin: https://hub.example.test
      Data token: present (file) at <home>/.opencodex/service-api-token
      Invite a machine: ocx hub invite
 ```

@@ -74,7 +74,7 @@ describe("loopback listener policy view", () => {
     expect(chatStart).toBeGreaterThan(messagesStart);
     expect(source.slice(countTokensStart, messagesStart)).toContain(
       // First-party bindings ride on the same call: only the intercept ingress sets the flag.
-      'await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, admission, turnAdmissionLease })',
+      'await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext })',
     );
     expect(source.slice(messagesStart, chatStart)).toContain(
       'await handleClaudeMessages(sessionReq, messagesConfig, logCtx, { requestId, start, turnAdmissionLease, admission, advisorAdmissionPolicy }, policy, {\n            claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath,',
@@ -246,7 +246,7 @@ describe("loopback companion listener configuration", () => {
   });
 
   test("a port-less listener is accepted on a specific non-loopback bind and survives the parse", () => {
-    for (const hostname of ["100.76.170.81", "192.168.1.40", "fd7a:115c:a1e0::1", "macmini.tail19a2d7.ts.net"]) {
+    for (const hostname of ["100.76.170.81", "192.168.1.40", "fd7a:115c:a1e0::1", "hub.example.test"]) {
       const result = validateConfigCandidate(candidate({ hostname }));
       expect({ hostname, ok: result.ok }).toEqual({ hostname, ok: true });
       // The absent port must SURVIVE. A schema that helpfully filled in the proxy port would

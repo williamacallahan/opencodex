@@ -8,7 +8,9 @@ import {
   type CodexSafetyBufferingFilterOptions,
   type SseInspector,
 } from "../relay";
+import type { RequestLogContext } from "../request-log";
 import { SseFrameCountLimitError, SseFrameTooLargeError } from "../sse-frame-buffer";
+import { preflightComboStreamResponse } from "./combo-stream-preflight";
 import {
   MAX_UPSTREAM_JSON_BODY_BYTES,
   UPSTREAM_JSON_BODY_INACTIVITY_TIMEOUT_MS,
@@ -206,6 +208,56 @@ async function deadlineRead(
   });
 }
 
+function bufferedResponseReader(options: { read?: BufferedReadOptions; signal?: AbortSignal }) {
+  const totalTimeoutMs = options.read?.totalTimeoutMs ?? UPSTREAM_JSON_BODY_TOTAL_TIMEOUT_MS;
+  const inactivityTimeoutMs = options.read?.inactivityTimeoutMs ?? UPSTREAM_JSON_BODY_INACTIVITY_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const totalDeadlineAt = options.read?.deadlineAt ?? startedAt + totalTimeoutMs;
+  if (!Number.isSafeInteger(totalDeadlineAt) || totalDeadlineAt < 0) throw new RangeError("deadlineAt must be a non-negative safe integer");
+  let inactivityDeadlineAt = startedAt + (options.read?.firstByteTimeoutMs ?? totalTimeoutMs);
+  return {
+    totalDeadlineAt,
+    async read(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<Uint8ReadResult> {
+      const deadline = totalDeadlineAt <= inactivityDeadlineAt ? "total" : "inactivity";
+      const deadlineAt = Math.min(totalDeadlineAt, inactivityDeadlineAt);
+      if (Date.now() >= deadlineAt) throw new BufferedSseTimeoutError(deadline);
+      const next = await deadlineRead(reader, options.signal, deadlineAt, deadline);
+      if (!next.done && next.value.byteLength > 0) inactivityDeadlineAt = Date.now() + inactivityTimeoutMs;
+      return next;
+    },
+  };
+}
+
+function bufferedReadFailure(error: unknown, signal?: AbortSignal): BufferedResponsesSseFailure {
+  return {
+    ok: false,
+    kind: signal?.aborted ? "aborted"
+      : error instanceof BufferedSseTimeoutError || error instanceof ResponseBodyInactivityError ? "timeout"
+      : error instanceof SseAggregateLimitError || error instanceof SseFrameTooLargeError || error instanceof SseFrameCountLimitError ? "oversized"
+      : "read_error",
+    error,
+  };
+}
+
+/** Apply the streaming replay decision before the JSON fold loses the original event order. */
+export async function preflightBufferedComboSse(
+  body: ReadableStream<Uint8Array>,
+  logCtx: RequestLogContext,
+  options: { headers: Headers; read: BufferedResponsesReadOptions; signal: AbortSignal },
+) {
+  const { read } = bufferedResponseReader(options);
+  const headers = new Headers(options.headers);
+  headers.set("content-type", "text/event-stream");
+  try {
+    return await preflightComboStreamResponse(
+      new Response(body, { headers }),
+      logCtx, undefined, { signal: options.signal, read },
+    );
+  } catch (error) {
+    return { kind: "buffered-read-failed" as const, failure: bufferedReadFailure(error, options.signal) };
+  }
+}
+
 /**
  * Consume through the first terminal, which must validate, with bounded framing and deadlines.
  * `retainTranscript:false` feeds the strict assembler directly and never materializes the second,
@@ -226,13 +278,7 @@ export async function collectBufferedResponsesSse(
     throw new RangeError("maxBytes must be a positive safe integer");
   }
   const maxFrames = options.read?.maxFrames ?? MAX_BUFFERED_RESPONSES_SSE_FRAMES;
-  const totalTimeoutMs = options.read?.totalTimeoutMs ?? UPSTREAM_JSON_BODY_TOTAL_TIMEOUT_MS;
-  const inactivityTimeoutMs = options.read?.inactivityTimeoutMs ?? UPSTREAM_JSON_BODY_INACTIVITY_TIMEOUT_MS;
-  const firstByteTimeoutMs = options.read?.firstByteTimeoutMs ?? totalTimeoutMs;
-  const absoluteDeadlineAt = options.read?.deadlineAt;
-  if (absoluteDeadlineAt !== undefined && (!Number.isSafeInteger(absoluteDeadlineAt) || absoluteDeadlineAt < 0)) {
-    throw new RangeError("deadlineAt must be a non-negative safe integer");
-  }
+  const { totalDeadlineAt, read } = bufferedResponseReader(options);
   const retainTranscript = options.retainTranscript === true;
   const reader = body.getReader();
   const boundary = createSseTerminalOutputBoundary({
@@ -248,9 +294,6 @@ export async function collectBufferedResponsesSse(
   const utf8 = new TextDecoder("utf-8", { fatal: true });
   let retained = retainTranscript ? new Uint8Array(Math.min(maxBytes, 64 * 1024)) : undefined;
   let retainedBytes = 0;
-  const startedAt = Date.now();
-  const totalDeadlineAt = absoluteDeadlineAt ?? startedAt + totalTimeoutMs;
-  let inactivityDeadlineAt = startedAt + firstByteTimeoutMs;
 
   const withBoundaryError = <T extends BufferedResponsesSseFailure>(failure: T): T => {
     const upstreamError = boundary.upstreamError();
@@ -286,16 +329,13 @@ export async function collectBufferedResponsesSse(
 
   try {
     for (;;) {
-      const deadlineAt = Math.min(totalDeadlineAt, inactivityDeadlineAt);
-      const deadline = totalDeadlineAt <= inactivityDeadlineAt ? "total" : "inactivity";
-      const { done, value } = await deadlineRead(reader, options.signal, deadlineAt, deadline);
+      const { done, value } = await read(reader);
       if (options.signal?.aborted) throw options.signal.reason;
       if (done) {
         inspect(boundary.finish());
         break;
       }
-      if (!value || value.byteLength === 0) continue;
-      inactivityDeadlineAt = Date.now() + inactivityTimeoutMs;
+      if (value.byteLength === 0) continue;
       // Slice the reader's chunk before framing. This keeps one oversized network read from
       // producing a transcript-sized array of frames/output buffers and gives the total deadline
       // and aggregate frame cap a checkpoint between bounded pieces of synchronous work.
@@ -325,20 +365,7 @@ export async function collectBufferedResponsesSse(
   } catch (error) {
     upstream.abort(error);
     cancelReader(reader, error);
-    return withBoundaryError({
-      ok: false,
-      kind: options.signal?.aborted
-        ? "aborted"
-        // A source guarded at its upstream reads reports its stall through the body it feeds us.
-        : error instanceof BufferedSseTimeoutError || error instanceof ResponseBodyInactivityError
-          ? "timeout"
-          : error instanceof SseAggregateLimitError
-            || error instanceof SseFrameTooLargeError
-            || error instanceof SseFrameCountLimitError
-            ? "oversized"
-            : "read_error",
-      error,
-    });
+    return withBoundaryError(bufferedReadFailure(error, options.signal));
   } finally {
     boundary.dispose();
     state.inspector.dispose();

@@ -828,8 +828,9 @@ On a non-combo Responses request, an allowlisted xAI policy 403 is rewritten to 
 classify the original HTTP 403 as a hop.
 :::
 
-For streaming requests, the upstream HTTP status is not the final decision. OpenCodex buffers a
-bounded pre-output prefix of the selected child's Responses SSE. If the stream reports a retryable
+When an upstream target streams, its HTTP status is not the final decision, even if the client asks
+for JSON. OpenCodex buffers a bounded pre-output prefix of the selected child's Responses SSE.
+If the stream reports a retryable
 `response.failed` terminal before any text, reasoning, tool call, or other output event, the child
 is recorded as failed and the combo may try its next eligible target. Run-turn combo targets buffer
 their pre-output reasoning for up to one second instead: if a
@@ -848,8 +849,8 @@ next one. Other explicit semantic reasons such as `content_filter` remain termin
 When every run-turn or SSE target ends with such a zero-output `max_output_tokens` limit, and no
 confirmed context refusal was seen (that one still takes precedence), the client receives the last
 attempt's HTTP 200 `incomplete` response (reason `max_output_tokens`) with that attempt's usage,
-rather than a 502 failure. Non-streaming native JSON is the exception: that body is never inspected,
-so its `incomplete` body, empty or not, is returned to you unchanged. A reasonless final snapshot
+rather than a 502 failure. If the upstream itself returns JSON rather than SSE, its `incomplete`
+body is returned to you unchanged. A reasonless final snapshot
 that already contains output items is also kept. The rate-limit and
 response-metadata frames that a native Codex (ChatGPT account) target sends over its WebSocket are
 not output, so an overload error that follows them with no output still moves to the next target.

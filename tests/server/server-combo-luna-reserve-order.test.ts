@@ -73,12 +73,13 @@ let relay: (request: Request, body: { model: string }) => Response | Promise<Res
 let native: (body: { model: string }) => Response | Promise<Response>;
 let metered: () => Response;
 
-function sse(model: string, frames: "ok" | "created-then-fail" | "created-then-quota" | "output-then-quota", quotaCode = "usage_limit_reached", rootCode?: string): Response {
+function sse(model: string, frames: "ok" | "created-then-fail" | "created-then-quota" | "output-then-quota" | "output-then-bare-quota", quotaCode = "usage_limit_reached", rootCode?: string): Response {
   const created = { type: "response.created", response: { id: "resp_1", object: "response", status: "in_progress", model, output: [] } };
   const delta = { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "hi" };
   const body = frames === "ok" ? [created, delta,
     { type: "response.completed", response: { ...created.response, status: "completed", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
       output: [{ id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "hi", annotations: [] }] }] } }]
+    : frames === "output-then-bare-quota" ? [created, delta, { type: "error", code: quotaCode, message: "Limit reached" }]
     : [created, ...(frames === "output-then-quota" ? [delta] : []), { type: "response.failed", code: rootCode, response: { ...created.response, status: "failed",
       error: frames === "created-then-fail" ? { code: "server_error", message: "boom" } : { code: quotaCode, message: "Limit reached" } } }];
   return new Response(body.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
@@ -670,6 +671,45 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
     seats(false); relay = () => sse("gpt-6-luna", "created-then-fail");
     await post(config());
     expect(calls).not.toContain("native:gpt-6-luna");
+  });
+  describe("a non-streaming client on a stream-only relay", () => {
+    function streamOnlyRelay(): OcxConfig {
+      const cfg = config();
+      cfg.providers.relay!.responsesStreamOnly = true;
+      return cfg;
+    }
+
+    test.each(["created-then-fail", "created-then-quota"] as const)(
+      "a zero-output relay terminal (%s) lets a later target answer without reopening native ordinary Luna",
+      async frames => {
+        seats();
+        native = body => body.model === "gpt-reserve" ? reserveRefused() : sse(body.model, "ok");
+        relay = () => sse("gpt-6-luna", frames);
+        metered = () => Response.json({ id: "resp_metered", object: "response", status: "completed", output: [] });
+        const result = await post(streamOnlyRelay(), { stream: false });
+        expect(result.status).toBe(200);
+        expect(JSON.parse(result.text)).toMatchObject({ id: "resp_metered", status: "completed" });
+        expect(calls).toEqual(["native:gpt-reserve", "relay:gpt-6-luna", "metered:gpt-6-luna"]);
+      },
+    );
+
+    test("a bare quota error after relay output never sends the turn again", async () => {
+      seats(false);
+      relay = () => sse("gpt-6-luna", "output-then-bare-quota");
+      const result = await post(streamOnlyRelay(), { stream: false });
+      expect(result.status).toBe(429);
+      expect(result.text).toContain("usage_limit_reached");
+      expect(calls).toEqual(["relay:gpt-6-luna"]);
+    });
+
+    test("a genuine relay HTTP 429 still lets native ordinary Luna answer", async () => {
+      seats();
+      native = body => body.model === "gpt-reserve" ? reserveRefused() : sse(body.model, "ok");
+      relay = reserveRefused;
+      const result = await post(streamOnlyRelay(), { stream: false });
+      expect(result.status).toBe(200);
+      expect(calls).toEqual(["native:gpt-reserve", "relay:gpt-6-luna", "native:gpt-6-luna"]);
+    });
   });
   test("a relay 200 JSON failure is the client's answer, never silently replayed", async () => {
     seats(false);
