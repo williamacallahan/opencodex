@@ -144,6 +144,18 @@ describe("security hardening regression contracts", () => {
     const errorText = `upstream rejected ${AGY_SECRET} and ${VIBE_SECRET}`;
     const toStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes); c.close(); } });
     const masked = await maskNonOkPassthroughBody(toStream(new TextEncoder().encode(errorText)), upstreamHeaders, scrubbed, mask, new AbortController().signal);
+    // An identity-encoded non-2xx body stays buffered so the caller can record the provider's
+    // own error class from it; a streamed body would reach the client unread.
+    expect(masked.buffered).toBeDefined();
+    const googleBody = JSON.stringify({ error: { code: 503, message: "unavailable", status: "UNAVAILABLE" } });
+    const googleOut = await maskNonOkPassthroughBody(
+      toStream(new TextEncoder().encode(googleBody)),
+      new Headers({ "content-type": "application/json" }),
+      new Headers(),
+      mask,
+      new AbortController().signal,
+    );
+    expect(JSON.parse(new TextDecoder().decode(googleOut.buffered!))).toEqual(JSON.parse(googleBody));
     const text = await new Response(masked.buffered ?? masked.stream).text();
     expect(text).not.toContain(AGY_SECRET);
     expect(text).not.toContain(VIBE_SECRET);
