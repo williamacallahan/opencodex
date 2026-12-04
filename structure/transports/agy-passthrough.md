@@ -125,8 +125,8 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   pinned to its serving account by a SHA-256 session digest in `agy-session-affinity.json` under the
   config directory (bounded to `MAX_AGY_AFFINITY_ENTRIES = 2_000` / 1 MiB, `AGY_AFFINITY_IDLE_TTL_MS`
   24-hour disk TTL, and fenced by `antigravityLoginIdentity` so changing the Google login in a slot
-  voids its pins; flushed on shutdown via `flushAgySessionAffinity`). Within the 30-minute Gemini implicit
-  cache lifetime (`AGY_CACHE_LIFETIME_MS = 30 * 60_000`), a warm session stays pinned across hourly
+  voids its pins; flushed on shutdown via `flushAgySessionAffinity`). Within the 30-minute session-account
+  pin (`AGY_CACHE_LIFETIME_MS = 30 * 60_000`, kept to catch tail hits past the 5-minute continuity horizon), a warm session stays pinned across hourly
   local-bearer rotations (`callerKey` changes), sibling sessions' `loadCodeAssist` rebalances, and hub
   restarts, without touching the shared `callerAccounts` map. An idle session past 30 minutes (or an
   unbound caller at `loadCodeAssist`) rebalances via `rebalancedAccount`

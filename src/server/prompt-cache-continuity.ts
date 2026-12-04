@@ -166,7 +166,7 @@ export class PromptCacheContinuity {
     const move = previous.provider === turn.provider && previous.account !== turn.account
       ? { account_move_from: previous.account, account_move_since: previous.startedAt }
       : {};
-    const horizon = CHATGPT_PROVIDERS.has(turn.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
+    const horizon = CHATGPT_PROVIDERS.has(previous.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
     if (turn.startedAt - previous.finishedAt > horizon) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move };
     if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...move };
     if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };

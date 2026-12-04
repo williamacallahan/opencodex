@@ -136,6 +136,20 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     const kimiLog = { ...context(), model: "k3.1-pro", provider: "kimi-code" };
     expect(afterIdle("kimi-4", 4, kimi, kimiLog)).toBe("reuse/token_continuity");
     expect(afterIdle("kimi-6", 6, kimi, kimiLog)).toBe("expired/ttl_elapsed");
+
+    // Cross-provider switches use the predecessor's cache horizon, not the arriving provider's.
+    const otherProvider = { provider: "google" };
+    const otherLog = { ...context(), provider: "google" };
+    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: "openai-to-other", tookMinutes: 0 }), context());
+    expect(outcome(promptCacheOutcomeLine(
+      turn({ prompt: 201_000, cached: 0, conversationId: "openai-to-other", startMinute: 10, ...otherProvider }),
+      otherLog,
+    ))).toBe("moved/cache_domain_changed");
+    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, conversationId: "other-to-openai", tookMinutes: 0, ...otherProvider }), otherLog);
+    expect(outcome(promptCacheOutcomeLine(
+      turn({ prompt: 201_000, cached: 0, conversationId: "other-to-openai", startMinute: 10 }),
+      context(),
+    ))).toBe("expired/ttl_elapsed");
   });
 
   test("a long generation is not idle time: the gap runs from the previous finish to this request's arrival", () => {
