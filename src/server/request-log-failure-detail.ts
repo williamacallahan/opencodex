@@ -132,6 +132,22 @@ export function recordUpstreamProviderErrorDetail(
   logCtx.upstreamErrorType ??= type;
 }
 
+// A resent attempt's body is discarded and its class never reaches the context's diagnostics, which
+// describe only the last attempt. The request log copies its attempts before it prints them, so the
+// class rides on the attempt object the transport created rather than on a persisted field.
+const attemptProviderTypes = new WeakMap<object, string>();
+
+/** Note the closed provider class an earlier attempt's discarded error body names. */
+export function noteAttemptProviderErrorType(attempt: object, payload: string): void {
+  if (payload.length > 256 * 1024) return;
+  let parsed: unknown;
+  try { parsed = JSON.parse(payload); } catch { return; }
+  const type = providerErrorTypeOf(parsed);
+  if (type !== undefined) attemptProviderTypes.set(attempt, type);
+}
+
+export const attemptProviderErrorTypeOf = (attempt: object): string | undefined => attemptProviderTypes.get(attempt);
+
 /** The provider detail each context last recorded, so a later success can retract exactly that one. */
 const providerDetails = new WeakMap<object, FailureDetail>();
 

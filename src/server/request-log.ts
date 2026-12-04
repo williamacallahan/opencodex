@@ -37,7 +37,7 @@ import { REASONING_LOOP_ERROR_CODE } from "../lib/upstream-retry";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import type { UpstreamCondition } from "../lib/upstream-condition";
 import { boundedServiceTier, errorDetailFor, projectErrorDetail } from "../usage/error-detail";
-import { incompleteReasonDetail, upstreamErrorIsLocal, type FailureDetail } from "./request-log-failure-detail";
+import { attemptProviderErrorTypeOf, incompleteReasonDetail, upstreamErrorIsLocal, type FailureDetail } from "./request-log-failure-detail";
 import {
   appendUsageEntry,
   classifyCacheTelemetryProvenance,
@@ -1569,6 +1569,7 @@ function writeFinalRequestLog(
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
+    attemptErrorTypes: logCtx.attempts?.map(attemptProviderErrorTypeOf),
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
     errorCode,
   });

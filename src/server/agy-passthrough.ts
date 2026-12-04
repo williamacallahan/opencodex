@@ -33,7 +33,8 @@ import { beginInferenceAttempt } from "./inference/attempt";
 import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, recordFirstOutput, type RequestLogContext } from "./request-log";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import { attributePhysicalAttempt } from "./request-log-failure-attribution";
-import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
+import { decodeRequestBody } from "./request-decompress";
+import { noteAttemptProviderErrorType, recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import {
   agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
   type AgyAccountChoice,
@@ -52,13 +53,13 @@ import { parseRetryAfterMs } from "../combos";
 import { oauthAccountLogLabel } from "../codex/account-label";
 import { nativeHarnessOnly } from "../lib/native-harness";
 import { recordPoolSeatRelease } from "../lib/pool-seat-release";
+import { readBoundedResponseBody } from "../lib/bounded-body";
 import { deriveRequestFailureCause } from "../lib/request-failure-attribution";
 import { authorizeResend } from "../lib/request-resend-gate";
 import {
   REPLAY_REFUSAL_NO_RETRY_HEADER,
   REPLAY_REFUSAL_NO_RETRY_VALUE,
   RETRY_AFTER_CEILING_MS,
-  releaseResponseBodyBestEffort,
   retryBackoffDelayMs,
   sleepWithAbort,
 } from "../lib/upstream-retry";
@@ -103,6 +104,8 @@ export function setAgyMaxConcurrentUploadsForTests(value: number | undefined): v
 const MAX_OBSERVED_ANSWER_BYTES = 4 * 1024 * 1024;
 const MAX_AGY_503_SENDS = 2;
 const AGY_503_RETRY_BASE_DELAY_MS = 400;
+const AGY_DISCARDED_ERROR_BYTES = 16_384;
+const AGY_DISCARDED_ERROR_READ_MS = 1_000;
 const AGY_503_RETRY_MAX_DELAY_MS = 5_000;
 /** agy's own quota calls; Google's answers to them are this pool's only quota reading. */
 const QUOTA_METHODS = new Set(["retrieveUserQuotaSummary", "fetchAvailableModels"] as const);
@@ -1138,7 +1141,12 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           delete logCtx.activeAttempt;
           delete logCtx.activeAttemptStartedAt;
           try {
-            await releaseResponseBodyBestEffort(upstream.body, controller.signal);
+            // The resend discards this body, so read its provider class now; a slow or oversized body is released unclassified.
+            const discarded = await readBoundedResponseBody(
+              new Response(upstream.body, { headers: { "content-encoding": upstream.headers.get("content-encoding") ?? "identity" } }),
+              { signal: controller.signal, maxBytes: AGY_DISCARDED_ERROR_BYTES, totalTimeoutMs: AGY_DISCARDED_ERROR_READ_MS, decodeBody: decodeRequestBody },
+            ).catch(() => undefined);
+            if (discarded && !discarded.truncated && !discarded.oversized) noteAttemptProviderErrorType(inferenceAttempt.attempt, discarded.text);
             await sleepWithAbort(delayMs, controller.signal);
           } catch {
             return refuseAbortedOrUnreachable();

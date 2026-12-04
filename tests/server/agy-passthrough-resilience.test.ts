@@ -631,7 +631,8 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       });
 
       const warnLines = warnSpy.mock.calls.map(call => String(call[0]));
-      expect(warnLines.some(line => line.includes("attempt=1 provider=google-antigravity model=streamGenerateContent status=503")
+      // The resent 503's body is discarded, so its provider class must be read before the resend.
+      expect(warnLines.some(line => line.includes("attempt=1 provider=google-antigravity model=streamGenerateContent status=503 type=UNAVAILABLE")
         && line.includes("cause=upstream-declined final=200"))).toBe(true);
       expect(warnLines.some(line => line.includes("final=503"))).toBe(false);
     } finally {
