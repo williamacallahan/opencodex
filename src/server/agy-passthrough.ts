@@ -1251,12 +1251,35 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }
     const recordAgyFirstOutput = finalUpstream.status >= 200 && finalUpstream.status < 300;
     let agyFirstOutputSeen = false;
+    // Keep the relayed body's provider error class for the request row and its failure warning.
+    // The prefix is captured as the stream delivers it, so the client never waits for EOF, and a
+    // body that does not complete is not classified.
+    const maxErrorDetailBytes = 16_384;
+    let errorBytes = finalUpstream.status >= 400 && finalUpstream.status < 600
+      ? new Uint8Array(maxErrorDetailBytes) : undefined;
+    let errorLength = 0;
+    const recordErrorDetail = () => {
+      if (!errorBytes || errorLength === 0) return;
+      try {
+        recordUpstreamProviderErrorDetail(logCtx, finalUpstream.status, utf8Decoder.decode(errorBytes.subarray(0, errorLength)));
+      } catch { /* non-UTF8 or unparsable error body */ }
+    };
     const response = new Response(
       createSettledPassthroughBody({
         source: clientBody,
         // The log write and the turn lease must not depend on the usage reader: a fault there settles anyway.
-        settle: status => { if (usageObserver) void usageObserver.finish(status === "complete").catch(() => {}).then(() => settle(status)); else settle(status); },
+        settle: status => {
+          if (status === "complete") recordErrorDetail();
+          if (usageObserver) void usageObserver.finish(status === "complete").catch(() => {}).then(() => settle(status)); else settle(status);
+        },
         onChunk: chunk => {
+          if (errorBytes) {
+            if (chunk.byteLength > errorBytes.byteLength - errorLength) errorBytes = undefined;
+            else {
+              errorBytes.set(chunk, errorLength);
+              errorLength += chunk.byteLength;
+            }
+          }
           if (recordAgyFirstOutput && !agyFirstOutputSeen && chunk.byteLength > 0) {
             agyFirstOutputSeen = true;
             recordFirstOutput(logCtx, start);

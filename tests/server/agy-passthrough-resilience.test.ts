@@ -705,7 +705,8 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
 
   test("handleAgyPassthrough caps 503 resends at one retry and respects non-retryable boundaries", async () => {
     clearRequestLogsForTests();
-    let mode: "always-503" | "no-retry-header" | "long-retry-after" | "short-retry-after" | "abort-during-wait" | "status-500" | "status-502" = "always-503";
+    let mode: "always-503" | "google-503" | "no-retry-header" | "long-retry-after" | "short-retry-after" | "abort-during-wait" | "status-500" | "status-502" = "always-503";
+    const googleBody = JSON.stringify({ error: { code: 503, message: "unavailable", status: "UNAVAILABLE" } });
     let calls = 0;
     const upstream = Bun.serve({
       hostname: "127.0.0.1",
@@ -714,6 +715,9 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         calls += 1;
         if (mode === "always-503") {
           return new Response(`{"attempt":${calls}}`, { status: 503, headers: { "content-type": "application/json" } });
+        }
+        if (mode === "google-503") {
+          return new Response(googleBody, { status: 503, headers: { "content-type": "application/json" } });
         }
         if (mode === "no-retry-header") {
           return new Response('{"error":"stop"}', { status: 503, headers: { "x-should-retry": "false" } });
@@ -811,6 +815,19 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         await res.text();
         expect(calls).toBe(1);
       }
+
+      // 7. An identity-encoded upstream 503 body records the provider's class on the row and in
+      // the failure warning, while the client still receives the body unchanged.
+      mode = "google-503";
+      calls = 0;
+      warnSpy.mockClear();
+      const google = await handleAgyPassthrough(makeReq(), { config, draining: false });
+      expect(google.status).toBe(503);
+      expect(await google.text()).toBe(googleBody);
+      expect(calls).toBe(2);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(getRequestLogEntries().at(-1)?.failureDetail).toEqual({ code: "provider_error", type: "UNAVAILABLE" });
+      expect(warnSpy.mock.calls.map(args => String(args[0])).join("\n")).toContain("type=UNAVAILABLE");
     } finally {
       warnSpy.mockRestore();
       clearRequestLogsForTests();

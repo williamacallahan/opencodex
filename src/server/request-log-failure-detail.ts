@@ -105,7 +105,7 @@ export function recordUpstreamValidationDetail(logCtx: { failureDetail?: Failure
  * it read from the original to `response`, which is preferred.
  */
 export function recordUpstreamProviderErrorDetail(
-  logCtx: { failureDetail?: FailureDetail },
+  logCtx: { failureDetail?: FailureDetail; upstreamErrorType?: string },
   status: number,
   payload: unknown,
   response?: object,
@@ -127,6 +127,9 @@ export function recordUpstreamProviderErrorDetail(
   const detail: FailureDetail = { code: "provider_error", type };
   logCtx.failureDetail = detail;
   providerDetails.set(logCtx, detail);
+  // The failure warning reads upstreamErrorType, not the row's detail; the warning's projection
+  // re-checks the closed vocabulary and credential safety before printing it.
+  logCtx.upstreamErrorType ??= type;
 }
 
 /** The provider detail each context last recorded, so a later success can retract exactly that one. */
@@ -138,10 +141,13 @@ const providerDetails = new WeakMap<object, FailureDetail>();
  * the same request (a retry or replay that succeeded) retracts a detail this path recorded, so a
  * successful row never names a provider failure it recovered from.
  */
-export function observeProviderFailureEvent(logCtx: { failureDetail?: FailureDetail }, event: { type: string }): void {
+export function observeProviderFailureEvent(logCtx: { failureDetail?: FailureDetail; upstreamErrorType?: string }, event: { type: string }): void {
   if (event.type === "done") {
     const recorded = providerDetails.get(logCtx);
-    if (recorded !== undefined && logCtx.failureDetail === recorded) delete logCtx.failureDetail;
+    if (recorded !== undefined && logCtx.failureDetail === recorded) {
+      delete logCtx.failureDetail;
+      if (logCtx.upstreamErrorType === recorded.type) delete logCtx.upstreamErrorType;
+    }
     providerDetails.delete(logCtx);
     return;
   }

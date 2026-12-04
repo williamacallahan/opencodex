@@ -41,10 +41,8 @@ function failClosedErrorBody(
 
 /**
  * Scrub non-2xx upstream error bodies so provider credentials never reach callers.
- * Buffers every error payload, identity included, before masking: the caller records the
- * provider's own error class from `buffered`, and a streamed identity body reaches the client
- * unread. Bounded-decodes gzip/deflate/br/zstd, and fails closed when a body exceeds limits or
- * cannot be decoded safely.
+ * Bounded-decodes gzip/deflate/br/zstd error payloads before masking, and fails closed
+ * when compressed error bodies exceed limits or cannot be decoded safely.
  */
 export async function maskNonOkPassthroughBody(
   body: ReadableStream<Uint8Array>,
@@ -55,15 +53,7 @@ export async function maskNonOkPassthroughBody(
 ): Promise<{ stream: ReadableStream<Uint8Array>; buffered?: Uint8Array<ArrayBuffer> }> {
   const encoding = (upstreamHeaders.get("content-encoding") ?? "").trim().toLowerCase();
   if (encoding === "" || encoding === "identity") {
-    const read = await readBoundedResponseBytes(new Response(mask.redirectBody(body)), {
-      maxBytes: MAX_DECOMPRESSED_ERROR_BYTES,
-      signal,
-    });
-    if (read.oversized) {
-      return failClosedErrorBody(cleanHeaders, "Upstream error response omitted after exceeding safe redaction limit.");
-    }
-    const encoded = new Uint8Array(read.bytes);
-    return { buffered: encoded, stream: new ReadableStream({ start(c) { c.enqueue(encoded); c.close(); } }) };
+    return { stream: mask.redirectBody(body) };
   }
   cleanHeaders.delete("content-encoding");
   cleanHeaders.delete("content-length");
