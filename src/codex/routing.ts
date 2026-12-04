@@ -1526,6 +1526,9 @@ export function recordCodexUpstreamOutcome(
     if (!meta.fixedAccount && !shortBurstRetryAfter) {
       // An independent native quota request must not advance the shared RR ring or active cursor.
       releaseQuotaRefusedCodexSeat(config, accountId, now, quotaScope, meta, !isIndependentCodexQuotaScope(quotaScope));
+    } else if (!meta.fixedAccount) {
+      // A short burst keeps the seat's bindings, but a conversation the cooldown moves is still the pool's move.
+      recordCodexQuotaSeatRelease(config, accountId, now);
     }
     return () => { capacityEvidence.confirmed = true; };
   }

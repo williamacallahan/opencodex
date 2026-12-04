@@ -35,6 +35,8 @@ import {
   resolveCodexAccountForThreadDetailed,
 } from "../../src/codex/routing";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { codexPoolAccountLogLabel } from "../../src/codex/account-label";
+import { clearPoolSeatReleases, poolSeatRelease } from "../../src/lib/pool-seat-release";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/account-id";
 import { clearAccountQuota, updateAccountQuota } from "../../src/codex/auth-api";
 import { setAccountQuotaFromParsed } from "../../src/codex/quota";
@@ -1145,6 +1147,17 @@ describe("selection order across rotation strategies", () => {
     expect(routed).toBe("b");
     expect(getEffectiveActiveCodexAccountId(config)).toBe("a");
     expect(config.activeCodexAccountId).toBe("a");
+    // The failover is the pool's move, so the account-move outcome must not read it as a credential change.
+    expect(poolSeatRelease(codexPoolAccountLogLabel("a", config)!, afterSoftAvoid)).toEqual({ at: afterSoftAvoid, reason: "transient" });
+  });
+
+  test("a short Retry-After 429 records the cooldown as the pool's own move", () => {
+    clearPoolSeatReleases();
+    const config = makeThreeAccountConfig({ activeCodexAccountId: "a" });
+    primeAllQuota();
+    const failedAt = Date.now();
+    recordCodexUpstreamOutcome(config, "a", 429, { now: failedAt, retryAfter: "10" });
+    expect(poolSeatRelease(codexPoolAccountLogLabel("a", config)!, failedAt)).toEqual({ at: failedAt, reason: "usage_limit" });
   });
 
   test.each([

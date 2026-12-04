@@ -246,6 +246,18 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(held).not.toContain("account_move_cause=");
   });
 
+  test("a move off a seat the pool released around failures names the transient detour", () => {
+    const anthropic = (provider: string) => ({ model: "claude-sonnet-5-5", provider, claudeRequestShape: shape("a".repeat(16)) });
+    const served = (provider: string, startMinute: number) => turn({
+      provider, requestedModel: "claude-sonnet-5-5", servedModel: "claude-sonnet-5-5",
+      prompt: 60_000, cached: 0, startMinute, conversationId: "failover",
+    });
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0), anthropic("anthropic-pa1b2c3"));
+    recordPoolSeatRelease("anthropic-pa1b2c3", T0 + 30_000, "transient");
+    const moved = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1), anthropic("anthropic-pd4e5f6"));
+    expect(field(moved, "account_move_cause")).toBe("pool_transient_detour");
+  });
+
   test("a move whose cache had expired still names its account change", () => {
     const anthropic = (provider: string) => ({ model: "claude-sonnet-5-5", provider, claudeRequestShape: shape("a".repeat(16)) });
     const served = (provider: string, startMinute: number, conversationId: string) => turn({

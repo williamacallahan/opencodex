@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { poolSeatReleaseAt } from "../lib/pool-seat-release";
+import { poolSeatRelease } from "../lib/pool-seat-release";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
 import {
   observePromptCacheBreakStreak, PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, PROMPT_CACHE_BREAK_MIN_STREAK, recordPromptCacheBreak,
@@ -173,12 +173,14 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   // Claude lanes); the estimate names it elsewhere.
   const moveFrom = estimate?.account_move_from ?? ledgerReuse.account_move_from;
   const moveSince = estimate?.account_move_since ?? ledgerReuse.account_move_since;
-  const releasedAt = moveFrom === undefined ? undefined : poolSeatReleaseAt(moveFrom, finishedAt);
+  const release = moveFrom === undefined ? undefined : poolSeatRelease(moveFrom, finishedAt);
+  const releasedSinceMove = release !== undefined && moveSince !== undefined && release.at >= moveSince;
   const transientDetourMove = (logCtx?.affinity === "detour" && logCtx.affinityReason === "transient")
     || (logCtx?.affinity === "rebound" && logCtx.affinityReason === "transient_hold_expired")
-    || logCtx?.returnedFromTransientDetourAccount === moveFrom;
+    || logCtx?.returnedFromTransientDetourAccount === moveFrom
+    || (releasedSinceMove && release.reason === "transient");
   const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "credential_changed" | undefined = moveFrom === undefined ? undefined
-    : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince
+    : releasedSinceMove && release.reason === "usage_limit"
       ? "pool_usage_limit"
       : transientDetourMove ? "pool_transient_detour" : "credential_changed";
   const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
