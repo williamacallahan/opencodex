@@ -398,18 +398,23 @@ function assertWritableFile(token: SpendLedgerStorage, file: FileIdentity | unde
   const now = checkFile(path);
   if (!file || !sameFileIdentity(now, file)) throw new Error("replaced");
 }
-function resolvedHome(acquiredHome?: string): string {
-  let home = resolve(acquiredHome ?? getConfigDir());
+/** The canonical state directory, or undefined when it cannot be resolved, which means it is not owned. */
+function canonicalHome(acquiredHome?: string): string | undefined {
   try {
-    home = realpathSync.native(home);
+    const home = realpathSync.native(resolve(acquiredHome ?? getConfigDir()));
+    return process.platform === "win32" ? home.toLowerCase() : home;
   } catch {
-    /* ownership check below refuses it */
+    return undefined;
   }
-  return process.platform === "win32" ? home.toLowerCase() : home;
 }
 function scope(acquiredHome?: string): Scope | undefined {
   if (!acquiredHome && isPassiveRead()) return undefined;
-  const home = resolvedHome(acquiredHome);
+  const home = canonicalHome(acquiredHome);
+  if (home === undefined) {
+    // A home that cannot be resolved is no longer the owned directory; the next resolvable call reopens.
+    retire();
+    return undefined;
+  }
   // A lease ends a store scope; only a change of home invalidates live maps.
   if (observedHome !== undefined && observedHome !== home) {
     retire();
@@ -475,7 +480,7 @@ function scope(acquiredHome?: string): Scope | undefined {
  */
 function writableScope(persistable: boolean): Scope | undefined {
   const s = usable();
-  if (!s && persistable && persistedHome !== undefined && !isPassiveRead() && persistedHome === resolvedHome())
+  if (!s && persistable && persistedHome !== undefined && !isPassiveRead() && persistedHome === canonicalHome())
     needsClear = true;
   return s;
 }
