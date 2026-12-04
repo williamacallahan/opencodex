@@ -29,18 +29,15 @@ const HELD_SHARE = 0.9;
 /** A prompt under this share of the previous one is a compaction: a new prefix, not a loss. */
 const REWRITTEN_SHARE = 0.5;
 /**
- * Providers whose implicit prompt caches survive up to 30 idle minutes: ChatGPT backend
- * (`ttl_30m_tokens` / `ttl_12h_tokens` on `openai` / `codex-lb`) and Google Gemini / Antigravity
- * (`AGY_CACHE_LIFETIME_MS`).
+ * The ChatGPT backend, reached directly or through codex-lb, reports its cache writes in two
+ * classes, `ttl_30m_tokens` and `ttl_12h_tokens`, and 53 of 57 measured turns still read 97% after
+ * 5 to 30 idle minutes. Google / Antigravity keeps the 5-minute continuity horizon below because
+ * its empirical hit rate drops steeply after 5 idle minutes (51% at 5-10m, 25% at 10-15m, 8% at
+ * 15-30m on `gemini-4-hydrogen`), even though `AGY_CACHE_LIFETIME_MS` keeps sessions pinned to the
+ * same account for 30 minutes to catch tail hits.
  */
-const THIRTY_MINUTE_HORIZON_PROVIDERS: ReadonlySet<string> = new Set([
-  "openai",
-  "codex-lb",
-  "google-antigravity",
-  "google",
-  "google-vertex",
-]);
-const THIRTY_MINUTE_REUSE_HORIZON_MS = 30 * 60_000;
+const CHATGPT_PROVIDERS: ReadonlySet<string> = new Set(["openai", "codex-lb"]);
+const CHATGPT_REUSE_HORIZON_MS = 30 * 60_000;
 /** The shortest lifetime elsewhere: a 5-minute Anthropic breakpoint. A later miss is not counted. */
 const DEFAULT_REUSE_HORIZON_MS = 5 * 60_000;
 /** Histories remembered, oldest evicted first: about 3 MB, the ledger's own record limit. */
@@ -138,22 +135,22 @@ export class PromptCacheContinuity {
     const key = `${turn.conversation}\0${turn.model}\0${turn.shape?.agentId ?? turn.harnessAgentId ?? ""}`;
     const previous = this.#previous.get(key);
     const overlapped = previous !== undefined && turn.startedAt < previous.finishedAt;
+    const warm = previous === undefined ? 0
+      : Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
+    const held = warm > 0 && turn.cachedTokens >= warm * HELD_SHARE;
     // Turns finish out of order: one that arrived before the remembered turn must not replace it.
     if (!previous || turn.startedAt >= previous.startedAt) {
       // Re-inserting keeps the map in recency order, so the first key is always the oldest.
       // A cache proved on one seat does not carry to another, so only the same seat inherits it.
       const inherited = previous !== undefined && previous.provider === turn.provider && previous.account === turn.account
         ? previous.hasHeldCache : false;
-      // The held test the verdict uses, so a partial read never arms a whole-prompt expectation.
-      const warmed = previous === undefined ? 0
-        : Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
       this.#previous.delete(key);
       this.#previous.set(key, {
         provider: turn.provider, account: turn.account, promptTokens: turn.promptTokens,
         // Both Anthropic pools cache only up to the client's breakpoints and report what they wrote,
         // so a turn leaves its reads plus its writes cached. Every other provider caches the whole prompt.
         warmTokens: turn.anthropicInstance !== undefined ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
-        hasHeldCache: inherited || (warmed > 0 && turn.cachedTokens >= warmed * HELD_SHARE),
+        hasHeldCache: inherited || held,
         startedAt: turn.startedAt, finishedAt: turn.finishedAt,
         ...(turn.shape ? { tools: turn.shape.tools, system: turn.shape.system, firstMessage: turn.shape.firstMessage } : {}),
       });
@@ -169,16 +166,15 @@ export class PromptCacheContinuity {
     const move = previous.provider === turn.provider && previous.account !== turn.account
       ? { account_move_from: previous.account, account_move_since: previous.startedAt }
       : {};
-    const horizon = THIRTY_MINUTE_HORIZON_PROVIDERS.has(turn.provider) ? THIRTY_MINUTE_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
+    const horizon = CHATGPT_PROVIDERS.has(turn.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
     if (turn.startedAt - previous.finishedAt > horizon) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move };
     if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...move };
     if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };
     if (turn.promptTokens < previous.promptTokens * REWRITTEN_SHARE) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
 
-    const warm = Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
     // The previous turn left nothing cached (an explicit-cache turn with no breakpoint).
     if (warm === 0) return { reuse_expectation: "fill", reuse_reason: "no_observed_predecessor" };
-    if (turn.cachedTokens >= warm * HELD_SHARE) {
+    if (held) {
       // A held turn expects what it read, capped at what was cached, so its ordinary shortfall is never loss.
       return { reuse_expectation: "reuse", reuse_reason: "token_continuity", expected_cached_tokens: Math.min(turn.cachedTokens, warm) };
     }

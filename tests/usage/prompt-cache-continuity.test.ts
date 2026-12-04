@@ -130,8 +130,8 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(afterIdle("chatgpt-31", 31)).toBe("expired/ttl_elapsed");
     const agy = { provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel: "gemini-4-hydrogen" };
     const agyLog = { ...context(), model: "streamGenerateContent", provider: "google-antigravity", cacheHistoryModel: "gemini-4-hydrogen" };
-    expect(afterIdle("agy-29", 29, agy, agyLog)).toBe("reuse/token_continuity");
-    expect(afterIdle("agy-31", 31, agy, agyLog)).toBe("expired/ttl_elapsed");
+    expect(afterIdle("agy-4", 4, agy, agyLog)).toBe("reuse/token_continuity");
+    expect(afterIdle("agy-6", 6, agy, agyLog)).toBe("expired/ttl_elapsed");
     const kimi = { provider: "kimi-code", requestedModel: "k3.1-pro", servedModel: "k3.1-pro" };
     const kimiLog = { ...context(), model: "k3.1-pro", provider: "kimi-code" };
     expect(afterIdle("kimi-4", 4, kimi, kimiLog)).toBe("reuse/token_continuity");
@@ -339,6 +339,27 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     const coldOnNewSeat = promptCacheOutcomeLine(agyTurn(203_000, 0, 3, "agy-move"), agy("o222222"));
     expect(outcome(coldOnNewSeat)).toBe("unknown/no_observed_cache_read");
     expect(coldOnNewSeat).not.toContain("lost_cached_tokens=");
+  });
+
+  test("an Antigravity cold read after >5 idle minutes expires instead of reaching break_streak=3", () => {
+    resetPromptCacheBreaks();
+    const agy = { model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o317038", cacheHistoryModel: "gemini-4-hydrogen" };
+    const agyTurn = (prompt: number, cached: number, startMinute: number) => turn({
+      provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel: "gemini-4-hydrogen",
+      prompt, cached, conversationId: "agy-idle-expire", startMinute, tookMinutes: 0,
+    });
+
+    expect(outcome(promptCacheOutcomeLine(agyTurn(200_000, 0, 0), agy))).toBe("fill/no_observed_predecessor");
+    expect(outcome(promptCacheOutcomeLine(agyTurn(201_000, 200_000, 1), agy))).toBe("reuse/token_continuity");
+    const miss1 = promptCacheOutcomeLine(agyTurn(202_000, 0, 2), agy);
+    expect(field(miss1, "break_streak")).toBe("1");
+    const miss2 = promptCacheOutcomeLine(agyTurn(203_000, 0, 3), agy);
+    expect(field(miss2, "break_streak")).toBe("2");
+    const expired = promptCacheOutcomeLine(agyTurn(204_000, 0, 13), agy);
+    expect(outcome(expired)).toBe("expired/ttl_elapsed");
+    expect(field(expired, "break_streak")).toBe("0");
+    expect(expired).not.toContain("lost_cached_tokens=");
+    expect(promptCacheBreakSnapshot(T0 + 14 * MINUTE).breaks).toEqual([]);
   });
 });
 

@@ -447,7 +447,8 @@ its own transcript), the previous turn's provider, serving account, prompt size,
 cached, arrival and finish times and request-shape hashes, for up to 16,384 histories. What a turn
 leaves cached is its reads plus its writes on either Anthropic account-pool instance, which cache only up to the client's breakpoints, and the whole prompt elsewhere. The instance is the one the request path resolved (`configuredAnthropicInstance`, carried as `anthropicInstance` on the request log context), never the provider's name: a custom provider named `anthropic2` is judged by the whole-prompt rule. A turn that arrives within the horizon of the previous
 finish (30 minutes on the ChatGPT backend, direct or through codex-lb, whose usage reports
-`ttl_30m_tokens` and `ttl_12h_tokens` write classes; 5 minutes elsewhere), from the same provider and
+`ttl_30m_tokens` and `ttl_12h_tokens` write classes; 5 minutes elsewhere, including Antigravity
+independently of its 30-minute session-account pin `AGY_CACHE_LIFETIME_MS`), from the same provider and
 account, with a prompt at least half the previous one, reports `reuse/token_continuity`. It expected
 the smaller of the cached amount and its own prompt, rounded down to 128 tokens; a turn that read
 under 90% of that reports the difference as `lost_cached_tokens` with a `break_cause`
