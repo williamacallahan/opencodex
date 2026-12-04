@@ -121,12 +121,13 @@ test("a hard link added to the open database stops every later write", () => inH
 test("a hot rollback journal from an interrupted writer is recovered, not refused", () => inHome(home => {
   seed(home);
   const file = join(home, names[0]!);
-  // A one-page cache makes the open transaction spill into the database file, so the killed writer
-  // leaves a hot journal that SQLite must roll back on the next open.
+  // The store opens in WAL mode, so the writer switches back to the rollback journal an older
+  // release used. A one-page cache makes the open transaction spill into the database file, so the
+  // killed writer leaves a hot journal that SQLite must roll back on the next open.
   const writer = Bun.spawnSync([process.execPath, "-e", [
     "const { Database } = require('bun:sqlite');",
     "const db = new Database(process.argv[1]);",
-    "db.exec('PRAGMA cache_size=1; BEGIN');",
+    "db.exec('PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; BEGIN');",
     "const insert = db.query(\"INSERT INTO issuers VALUES (?, 'b', 'fence', 0)\");",
     "for (let i = 0; i < 4000; i++) insert.run('interrupted-' + i);",
     "process.kill(process.pid, 'SIGKILL');",
