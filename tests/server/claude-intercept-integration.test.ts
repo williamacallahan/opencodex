@@ -15,7 +15,7 @@ import { claudeInterceptCaCertPath } from "../../src/claude/intercept/local-ca";
 import { getClaudeInterceptState } from "../../src/claude/intercept/runtime";
 import { ensureClaudeInterceptProxyToken, readClaudeInterceptProxyToken } from "../../src/claude/intercept/proxy-auth";
 import type { OcxConfig } from "../../src/types";
-import { SERVER_BUDGET_MS } from "../helpers/test-budget";
+import { INTERNAL_DEADLINE_MS, SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -60,7 +60,9 @@ function startInterceptServer(port: number, options?: Parameters<typeof startSer
 }
 
 async function waitForIntercept(): Promise<NonNullable<ReturnType<typeof getClaudeInterceptState>>> {
-  for (let i = 0; i < 100; i++) {
+  // A wall-clock deadline, not an iteration count: on a loaded Windows runner a count of 100
+  // 20 ms sleeps elapsed in 8 s and ended 60 ms before the proxy published its state.
+  for (const deadline = Date.now() + INTERNAL_DEADLINE_MS; Date.now() < deadline;) {
     const state = getClaudeInterceptState();
     if (state) return state;
     await Bun.sleep(20);

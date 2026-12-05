@@ -1003,7 +1003,8 @@ describe("registry configuration isolation", () => {
   test("a real npm call under the isolated argv leaves the operator HOME untouched", async () => {
     // Runs real npm exactly once: the first captured query executes for real with a
     // disposable HOME while the rest stay stubbed. npm_config_offline makes the
-    // registry leg fail fast without network; the residue assertions hold either way.
+    // registry leg fail fast without network; the residue assertions hold either way. The 30 s
+    // kill only guards a hung npm; the former 10 s was shorter than a cold, loaded Windows runner needs.
     const fakeHome = createCodexCliTestRoot("ocx-update-test-home-");
     try {
       const calls: CapturedCall[] = [];
@@ -1024,7 +1025,7 @@ describe("registry configuration isolation", () => {
         const offlineArgs = options.windowsVerbatimArguments
           ? [...args.slice(0, 3), args[3]!.slice(0, -1) + ' --offline --fetch-retries=0 --fetch-timeout=1000"']
           : [...args, "--offline", "--fetch-retries=0", "--fetch-timeout=1000"];
-        const result = spawnSync(bin, offlineArgs, { ...options, env, timeout: 10_000, windowsHide: true, encoding: "utf8" });
+        const result = spawnSync(bin, offlineArgs, { ...options, env, timeout: 30_000, windowsHide: true, encoding: "utf8" });
         realRan = true;
         // A spawn that never started (ENOENT, timeout kill) proves nothing; require
         // a real process exit so the residue assertions actually bound npm's writes.
@@ -1049,5 +1050,5 @@ describe("registry configuration isolation", () => {
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 45_000);
 });

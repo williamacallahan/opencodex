@@ -309,3 +309,88 @@ describe("the paths filter on a full run", () => {
     expect(filterStep?.uses).toBe("dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d");
   });
 });
+
+describe("every job on a full run", () => {
+  type FullEvent = { name: string; eventName: string; lane: string };
+  const fullEvents: FullEvent[] = [
+    { name: "schedule", eventName: "schedule", lane: "" },
+    { name: "dispatch with no lane", eventName: "workflow_dispatch", lane: "" },
+    { name: "dispatch with lane=all", eventName: "workflow_dispatch", lane: "all" },
+  ];
+  // Jobs a full run never requests: pull-request-only jobs and the diagnostic lanes that
+  // only an explicit dispatch lane selects.
+  const notRequested = ["test-changed", "privacy-gate", "windows-native-claim", "macos-control"];
+
+  // Evaluates the GitHub expression subset this workflow's conditions use. Anything outside it
+  // throws, so a new context or function cannot make a condition silently read as true.
+  const evaluate = (expression: string, event: FullEvent, outputs: Record<string, string>, filterOutputsEmpty: boolean): unknown => {
+    const body = expression.trim().replace(/^\$\{\{([\s\S]*)\}\}$/, "$1").trim();
+    const script = body
+      .replace(/needs\.changes\.outputs\.(\w+)/g, (_, name: string) => `OUT(${JSON.stringify(name)})`)
+      .replace(/steps\.filter\.outputs\.\w+/g, () => {
+        if (!filterOutputsEmpty) throw new Error(`cannot read a filter output in: ${body}`);
+        return "''";
+      })
+      .replace(/github\.event\.repository\.default_branch|github\.ref_name/g, "'main'")
+      .replace(/github\.event\.inputs\.lane/g, "LANE")
+      .replace(/github\.event_name/g, "EVENT")
+      .replace(/\balways\(\)/g, "true");
+    if (/\b(github|needs|steps|matrix|env|vars|secrets)\./.test(script)) throw new Error(`unsupported context in: ${body}`);
+    const OUT = (name: string): string => {
+      if (!(name in outputs)) throw new Error(`changes output ${name} has no modelled value (condition: ${body})`);
+      return outputs[name]!;
+    };
+    return new Function("OUT", "EVENT", "LANE", `return (${script});`)(OUT, event.eventName, event.lane);
+  };
+
+  // The changes job's outputs as a full run resolves them with the paths filter skipped (empty).
+  const changesOutputsOn = (event: FullEvent): Record<string, string> => {
+    const steps = changes?.steps ?? [];
+    const resolved: Record<string, string> = { fast: "false" };
+    for (const [name, expression] of Object.entries(changes?.outputs ?? {})) {
+      if (expression.includes("steps.filter.outputs.")) resolved[name] = String(evaluate(expression, event, {}, true));
+    }
+    // ci, desktop, native, setup_action, remote_helper, docker and keyring are re-emitted by a
+    // validation step from an env var that reads the filter output.
+    for (const step of steps) {
+      const emitted = [
+        ...(step.run ?? "").matchAll(/printf '(\w+)=%s\\n' "\$([A-Z_]+)"/g),
+        ...(step.run ?? "").matchAll(/"(\w+)=\$([A-Z_]+)"/g),
+      ];
+      for (const [, name, variable] of emitted) {
+        const expression = step.env?.[variable!];
+        if (expression?.includes("steps.filter.outputs.")) resolved[name!] = String(evaluate(expression, event, {}, true));
+      }
+    }
+    return resolved;
+  };
+
+  test("no filter-fed scope resolves to anything but true", () => {
+    for (const event of fullEvents) {
+      const outputs = changesOutputsOn(event);
+      const scopes = Object.keys(outputs).filter(name => name !== "fast");
+      expect(scopes.length).toBeGreaterThanOrEqual(11);
+      for (const name of scopes) expect(`${event.name}: ${name}=${outputs[name]}`).toBe(`${event.name}: ${name}=true`);
+    }
+  });
+
+  test("every requested job's own condition resolves true and the others resolve false", () => {
+    for (const event of fullEvents) {
+      const outputs = changesOutputsOn(event);
+      for (const [name, job] of Object.entries(jobs)) {
+        if (job?.if === undefined) continue;
+        const requested = !notRequested.includes(name) || (event.eventName === "schedule" && name === "macos-control");
+        expect(`${event.name}: ${name}=${evaluate(job.if, event, outputs, false)}`).toBe(`${event.name}: ${name}=${requested}`);
+      }
+    }
+  });
+
+  test("a job reading a changes output is covered by the evaluation above", () => {
+    const reading = Object.entries(jobs).filter(([, job]) => (job?.if ?? "").includes("needs.changes.outputs."));
+    expect(reading.length).toBeGreaterThanOrEqual(12);
+    for (const [name, job] of reading) {
+      if (notRequested.includes(name)) continue;
+      expect(`${name}=${evaluate(job!.if!, fullEvents[2]!, changesOutputsOn(fullEvents[2]!), false)}`).toBe(`${name}=true`);
+    }
+  });
+});
