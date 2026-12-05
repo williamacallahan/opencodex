@@ -568,8 +568,8 @@ jobs:
           PATH_SELECTED: ${{ steps.filter.outputs.windows }}
         run: bash scripts/ci/windows-sensitive-diff.sh
 
-      # A scheduled run starts from the default branch's head, which is `dev`.
-      # Resolve dev ONCE so the nine Windows shards, the macOS control and every
+      # A scheduled run starts from the default branch's head.
+      # Resolve that branch ONCE so the nine Windows shards, the macOS control and every
       # other job test one commit, however long the queue between them.
       # contents: read already covers it.
       - name: Resolve the commit a scheduled run tests
@@ -578,20 +578,21 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != "schedule" ]; then
             echo 'checkout_ref=' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/dev" --jq .sha)"
+          sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${DEFAULT_BRANCH}" --jq .sha)"
           if ! printf '%s' "$sha" | grep -Eqx '[0-9a-f]{40}'; then
-            printf '::error::could not resolve dev to a commit SHA\n'
+            printf '::error::could not resolve %s to a commit SHA\n' "$DEFAULT_BRANCH"
             exit 1
           fi
           printf 'checkout_ref=%s\n' "$sha" >> "$GITHUB_OUTPUT"
-          printf 'Scheduled run: workflow from %s, testing dev at %s\n' "$GITHUB_SHA" "$sha" >> "$GITHUB_STEP_SUMMARY"
-          printf 'scheduled run tests dev at %s (workflow %s)\n' "$sha" "$GITHUB_SHA"
+          printf 'Scheduled run: workflow from %s, testing %s at %s\n' "$GITHUB_SHA" "$DEFAULT_BRANCH" "$sha" >> "$GITHUB_STEP_SUMMARY"
+          printf 'scheduled run tests %s at %s (workflow %s)\n' "$DEFAULT_BRANCH" "$sha" "$GITHUB_SHA"
 
   # Bun runtime and test-runner roles both read their 1.4.4 defaults from package.json.
   # Keep role validation after the historical isolate preload and spawnSync failures

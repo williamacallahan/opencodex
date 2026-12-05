@@ -124,6 +124,8 @@ export type RunOptions = {
   statusSha?: string;
   /** Legacy commit-status context. Defaults to `CodeRabbit`. */
   statusContext?: string;
+  /** The repository default branch the payload carries, which the gate accepts as the only PR base. Defaults to `dev`. */
+  defaultBranch?: string;
   /** Legacy commit-status state. Defaults to `success`. */
   statusState?: string;
   /** Shorthand for a single associated-PR response page. */
@@ -1083,7 +1085,7 @@ export async function runEnforcePrTarget(
         id: 987654321,
         name: "opencodex",
         full_name: "lidge-jun/opencodex",
-        default_branch: "dev",
+        default_branch: options.defaultBranch ?? "dev",
         private: false,
         owner: { login: "lidge-jun", id: 12345, type: "User" },
         html_url: "https://github.com/lidge-jun/opencodex",

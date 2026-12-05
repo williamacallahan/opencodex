@@ -192,8 +192,9 @@ jobs:
           # `status` has no pull_request payload and runs the privileged
           # workflow from the repository default branch, so it sources from
           # that same boundary. Every pull_request event, including a stacked
-          # child's, resolves to `dev`, the single integration branch.
-          ref: ${{ github.event_name == 'status' && github.event.repository.default_branch || 'dev' }}
+          # child's, resolves to the repository default branch, the single
+          # integration branch.
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: |
             .github/scripts
@@ -292,8 +293,11 @@ jobs:
               ),
             );
 
-            const ALLOWED_BASES = ["dev"];
-            const DEFAULT_BASE = "dev";
+            const DEFAULT_BASE = context.payload.repository?.default_branch;
+            if (typeof DEFAULT_BASE !== "string" || DEFAULT_BASE === "") {
+              throw new Error("the event payload carries no repository default branch");
+            }
+            const ALLOWED_BASES = [DEFAULT_BASE];
             const TITLE_PREFIX = "[WRONG BRANCH] ";
             const LEGACY_COMMENT_MARKER = "<!-- wrong-branch-enforcer -->";
             const REVIEW_READY_LABEL = "review-ready";
@@ -719,8 +723,8 @@ jobs:
             if (baseAllowed) {
               const headSha = pr.head.sha;
               try {
-                // `dev` is the only integration branch now. This single
-                // compare feeds the review-readiness latest-dev claim; there
+                // The default branch is the only integration branch. This single
+                // compare feeds the review-readiness latest-base claim; there
                 // is no deleted `main` tip to compare against, so no
                 // wrong-ancestry verdict is derived here.
                 const { data: baseCompare } =
@@ -1059,7 +1063,7 @@ jobs:
             // local-CI box is an author attestation only — fork contributors
             // cannot start repository CI (a maintainer has to) — so the gate
             // never disproves it; head-drift still resets every box after a
-            // new push. The latest-dev box only counts while the head is at
+            // new push. The latest-base box only counts while the head is at
             // most READINESS_LATEST_DEV_BEHIND_MAX commits behind the base;
             // the findings box only counts while every Codex/CodeRabbit
             // review thread on the PR is resolved. A disproved claim unchecks
@@ -1199,7 +1203,8 @@ jobs:
                     claimViolations.filter(
                       code => code !== "review_findings"
                     ),
-                    freshPr.head.sha
+                    freshPr.head.sha,
+                    pr.base.ref
                   )
                 ];
                 if (freshReadiness.present) {

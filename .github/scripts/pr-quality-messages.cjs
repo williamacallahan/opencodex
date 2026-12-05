@@ -324,12 +324,12 @@ function failureSummary(failures, { pr }) {
 }
 
 /** The notice shown when the gate's own claim check disproves a ticked box. */
-function buildClaimCheckNotice(violations, _liveHeadSha) {
+function buildClaimCheckNotice(violations, _liveHeadSha, baseRef) {
   const lines = [];
   for (const code of violations) {
     if (code === "latest_dev") {
       lines.push(
-        `The PR is more than ${READINESS_LATEST_DEV_BEHIND_MAX} commits behind ${inlineCode("dev")}; the **latest dev** box has been unticked.`
+        `The PR is more than ${READINESS_LATEST_DEV_BEHIND_MAX} commits behind ${inlineCode(baseRef)}; the **latest dev** box has been unticked.`
       );
     }
   }

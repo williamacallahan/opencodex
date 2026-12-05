@@ -530,7 +530,7 @@ describe("installed-artifact gate workflow", () => {
     for (const [name, job] of Object.entries(jobs) as Array<[string, Job]>) {
       expect(job.environment, `${name} must declare the gated environment`).toBe("opencodex-desktop-gate");
       const checkout = (job.steps ?? []).find(step => step.uses?.startsWith("actions/checkout@"));
-      expect(checkout?.with?.ref, `${name} must check out the protected integration branch`).toBe("dev");
+      expect(checkout?.with?.ref, `${name} must check out the protected integration branch`).toBe("${{ github.event.repository.default_branch }}");
     }
   });
 

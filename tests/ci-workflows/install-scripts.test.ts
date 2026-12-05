@@ -244,11 +244,11 @@ exit 0
     const script = await readText("scripts/release.ts");
 
     expect(script).toContain("waitForReleaseWorkflowRun");
-    // Pin the workflow and dev branch without filtering by a mutable pre-dispatch SHA.
-    expect(script).toContain('"gh", "run", "list", "--workflow", "release.yml", "--branch"');
+    // Pin the workflow and the repository default branch without filtering by a mutable pre-dispatch SHA.
+    expect(script).toContain('"gh", "run", "list", "--workflow", "release.yml", "--branch", target.defaultBranch');
     expect(script).not.toContain('"--commit"');
     expect(script).toContain("createdAt,databaseId,headSha,status,url,headBranch,event,workflowDatabaseId");
-    expect(script).toContain("await watchRun(releaseRun.databaseId)");
+    expect(script).toContain("await watchRun(target, releaseRun.databaseId)");
   });
 
   test.skipIf(process.platform === "win32")(

@@ -44,10 +44,11 @@ jobs:
           # runs with this job's issues/pull-requests write token.
           #
           # `pull_request_target` loads this workflow from the default branch,
-          # and `dev` is the single integration line. A fixed `dev` keeps the
+          # and the default branch is the single integration line. Checking out
+          # that branch keeps the
           # scripts, workflow definition, and stacked children on one trusted
           # revision.
-          ref: dev
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: .github/scripts
 

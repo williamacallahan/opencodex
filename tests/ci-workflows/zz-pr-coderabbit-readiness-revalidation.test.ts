@@ -144,7 +144,7 @@ describe("workflow comment-spam hardening", () => {
     // owns the event; every pull_request event, including a stacked child's,
     // resolves to `dev`, the single integration branch.
     expect(checkoutStep?.with?.ref).toBe(
-      "${{ github.event_name == 'status' && github.event.repository.default_branch || 'dev' }}",
+      "${{ github.event.repository.default_branch }}",
     );
 
     const gateStep = job?.steps?.find(

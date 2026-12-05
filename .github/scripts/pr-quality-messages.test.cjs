@@ -218,8 +218,9 @@ describe("buildClaimCheckNotice", () => {
     const notice = buildClaimCheckNotice(
       ["latest_dev"],
       "3f1c0de0a6a4d0a3f9a1b2c3d4e5f60718293a4b",
+      "main",
     );
-    assert.match(notice[0], /more than 10 commits behind `dev`/);
+    assert.match(notice[0], /more than 10 commits behind `main`/);
     assert.match(notice[0], /\*\*latest dev\*\* box has been unticked/);
     assert.match(notice[1], /reset: re-test against the latest code/);
   });

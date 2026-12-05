@@ -26,10 +26,10 @@ describe("CI review lanes", () => {
     // `ci.yml` therefore carries no base filter at all. `service-lifecycle.yml`
     // keeps its list: it gates the release service path, not review.
     const gate = await readText(".github/workflows/enforce-pr-target.yml");
-    const allowed = gate.match(/const ALLOWED_BASES = \[([^\]]*)\];/);
-    expect(allowed).not.toBeNull();
-    const bases = [...(allowed?.[1] ?? "").matchAll(/"([^"]+)"/g)].map(m => m[1]);
-    expect(bases).toEqual(["dev"]);
+    // The accepted base is the repository default branch, read from the event
+    // payload, never a literal that can drift from the branch PRs really target.
+    expect(gate).toMatch(/const DEFAULT_BASE = context\.payload\.repository\?\.default_branch;/);
+    expect(gate).toMatch(/const ALLOWED_BASES = \[DEFAULT_BASE\];/);
 
     // The gate itself must stay unfiltered by base, or the stacked exemption it
     // implements would never be evaluated for the branches it exempts.

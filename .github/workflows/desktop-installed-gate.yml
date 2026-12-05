@@ -58,7 +58,7 @@ jobs:
     runs-on: [self-hosted, opencodex-gate-macos]
     timeout-minutes: 60
     # Required-review environment: no run reaches the GUI runner without a maintainer
-    # approval, and the checkout below pins the driver to the protected dev branch, so a
+    # approval, and the checkout below pins the driver to the protected default branch, so a
     # dispatched ref cannot smuggle modified gate code onto the machine.
     environment: opencodex-desktop-gate
     defaults:
@@ -68,8 +68,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
-          ref: dev
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+          clean: false
 
       - name: Setup project Bun
         uses: ./.github/actions/setup-project-bun
@@ -134,8 +135,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
-          ref: dev
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+          clean: false
 
       - name: Setup project Bun
         uses: ./.github/actions/setup-project-bun
@@ -209,8 +211,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
-          ref: dev
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+          clean: false
 
       - name: Setup project Bun
         uses: ./.github/actions/setup-project-bun

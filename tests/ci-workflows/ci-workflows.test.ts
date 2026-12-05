@@ -1205,7 +1205,7 @@ describe("GitHub Actions hardening", () => {
       // scripts from `dev`. A `status` event has no pull_request payload and
       // loads scripts from the default-branch trust boundary that owns the
       // event, spelled as the repository default rather than a literal.
-      ref: "${{ github.event_name == 'status' && github.event.repository.default_branch || 'dev' }}",
+      ref: "${{ github.event.repository.default_branch }}",
       "persist-credentials": false,
       // MAINTAINERS.md rides along so the completion ping reads the canonical
       // maintainer list from the same trusted base revision as the scripts.
@@ -1289,8 +1289,8 @@ describe("GitHub Actions hardening", () => {
     // The allow-list is the gate's whole policy, so it is pinned by value and
     // not just by shape: a widened list is the one edit that opens every base
     // at once while every behavioural scenario below still passes.
-    expect(script).toMatch(/const ALLOWED_BASES = \["dev"\];/);
-    expect(script).toMatch(/const DEFAULT_BASE = "dev";/);
+    expect(script).toMatch(/const DEFAULT_BASE = context\.payload\.repository\?\.default_branch;/);
+    expect(script).toMatch(/const ALLOWED_BASES = \[DEFAULT_BASE\];/);
 
     // The read-only resolver is the single authority for PR identity. The
     // write job consumes exactly that output, so its mutation target and
@@ -1597,6 +1597,15 @@ describe("GitHub Actions hardening", () => {
       // Reads only. If a rewrite adds a write here, it appears in this list.
       expect(methodsOf(result)).toEqual(readsAllowedBase());
       expect(result.logs.join(" ")).toContain("All PR quality gates passed");
+    });
+
+    test("the accepted base is the default branch the event reports, not a fixed name", async () => {
+      const accepted = await run({ defaultBranch: "main", pr: { base: { ref: "main" } }, authorPermission: "write" });
+      expect(methodsOf(accepted)).toEqual(readsAllowedBase());
+      expect(accepted.logs.join(" ")).toContain("All PR quality gates passed");
+
+      const rejected = await run({ defaultBranch: "main", pr: { base: { ref: "dev" }, draft: false } });
+      expect(lastEnforcerCommentBody(rejected)).toContain("Retarget this PR to `main`");
     });
 
     test("a contributor PR targeting dev is drafted with a readiness checklist", async () => {
