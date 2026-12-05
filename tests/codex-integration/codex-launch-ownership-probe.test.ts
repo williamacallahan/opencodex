@@ -47,8 +47,11 @@ describe("Windows ownership probe outcomes", () => {
     expect(probe({ exitCode: 4294967295, success: false })).toMatchObject({ owned: false, reasons: ["ownershipFailed"] });
   });
 
-  test("exit 1 is a plain not-owned result that leaves the caller's own reason in place", () => {
-    expect(probe({ exitCode: 1, success: false })).toMatchObject({ owned: false, reasons: [] });
+  test("the script's own refusal verdicts leave the caller's own reason in place", () => {
+    // Exit 2 is what a path chain writable by another principal returns outside namespace mode.
+    for (const exitCode of [1, 2, 3]) {
+      expect(probe({ exitCode, success: false })).toMatchObject({ owned: false, reasons: [] });
+    }
   });
 
   test("exit 0 is owned", () => {

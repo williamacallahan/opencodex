@@ -109,10 +109,13 @@ function windowsOwnershipCheck(home: string, namespace: boolean, fixtureDirector
     OCX_CODEX_OWNED_PATHS: JSON.stringify(paths) }, stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 5_000, windowsHide: true });
   if (result.exitedDueToTimeout) { report?.("ownershipTimeout"); return false; }
   if (result.success) return true;
+  // The script's own verdicts are exit 1 (not owned), 2 (another principal can write: also the verdict for a
+  // writable path chain outside namespace mode) and 3 (system configuration present). Anything else means the
+  // probe itself did not run to a verdict.
   if (namespace && result.exitCode === 2) report?.("systemNamespaceWritable");
   else if (namespace && result.exitCode === 3) report?.("systemConfig");
-  else if (result.exitCode === 1) { if (namespace) report?.("systemNamespace"); }
-  else report?.("ownershipFailed");
+  else if (namespace && result.exitCode === 1) report?.("systemNamespace");
+  else if (result.exitCode !== 1 && result.exitCode !== 2 && result.exitCode !== 3) report?.("ownershipFailed");
   return false;
 }
 
