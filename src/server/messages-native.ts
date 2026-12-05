@@ -1194,9 +1194,10 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       discard(response);
       cleanupAbort();
       logCtx.errorCode = accountRefused ? "account_refusal_retry" : "account_quota_retry";
-      const retryable = markProxyError(fail(429, accountRefused
+      const holdMessage = accountRefused
         ? "Anthropic refused the Claude account serving this session; retry to continue on another account."
-        : "The Claude account serving this session reached its usage limit; retry to continue on another account.", "rate_limit_error"));
+        : "The Claude account serving this session reached its usage limit; retry to continue on another account.";
+      const retryable = markProxyError(fail(429, holdMessage, "rate_limit_error"));
       retryable.headers.set("retry-after", formatClientRetryAfter(QUOTA_RETRY_HINT_DELAY_MS / 1000)!);
       return retainUpstreamMessagesRequestId(retryable, response.headers);
     }

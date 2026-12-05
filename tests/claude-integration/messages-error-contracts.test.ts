@@ -299,7 +299,7 @@ const nativeFailRows = [
     "disposition": "bounded typed local exception or producer-marked dispatch diagnostic"
   },
   {
-    "call": "const retryable = markProxyError(fail(429, \"The Claude account serving this session reached its usage limit; retry to continue on another account.\", \"rate_limit_error\"));",
+    "call": "const retryable = markProxyError(fail(429, holdMessage, \"rate_limit_error\"));",
     "disposition": "fixed local literal at the mapped native producer"
   },
   {

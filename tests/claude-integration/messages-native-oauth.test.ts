@@ -1267,8 +1267,8 @@ describe("strict Messages OAuth public HTTP transport", () => {
 
   for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
     for (const kind of ["revoked", "entitlement", "shared-quota", "transient-rate"] as const) {
-      // A generation request refused on shared quota is answered with a retryable hold (T1).
-      if (kind === "shared-quota" && !path.endsWith("count_tokens")) continue;
+      // A generation request refused on shared quota (T1) or by an account refusal (T11) is answered with a retryable hold.
+      if ((kind === "shared-quota" || kind === "entitlement") && !path.endsWith("count_tokens")) continue;
       test(`strict gzip ${kind} settles the sticky account only for the next request on ${path}`, async () => {
         await seed(2);
         const status = kind === "revoked" ? 401 : kind === "entitlement" ? 403 : 429;
@@ -1439,7 +1439,7 @@ describe("strict Messages OAuth public HTTP transport", () => {
       warn.mockRestore();
       expect(lines).toHaveLength(1);
       expect(lines[0]).toContain("status=403 type=permission_error code=oauth_not_allowed_for_organization");
-      expect(getRequestLogEntries().find(row => row.status === 403)).toMatchObject({ upstreamErrorType: "permission_error", upstreamErrorCode: "oauth_not_allowed_for_organization" });
+      expect(getRequestLogEntries().findLast(row => row.status === 403)).toMatchObject({ upstreamErrorType: "permission_error", upstreamErrorCode: "oauth_not_allowed_for_organization" });
       expect(getAccountSet("anthropic")!.accounts.find(account => account.id === refusedId)?.paused).not.toBe(true);
     });
 
