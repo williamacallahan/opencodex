@@ -12,6 +12,7 @@ import { buildClaudeDesktopState } from "../../src/server/management/shared";
 import * as systemEnv from "../../src/server/system-env";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { currentServerFixtureConfig } from "../helpers/server-auth-fixture";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { desktopFirstPartyTarget } from "../../src/claude/desktop-first-party";
@@ -31,6 +32,15 @@ let previousClaudeConfigDir: string | undefined;
 let previousDesktopConfigDir: string | undefined;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 
+const untouchedConfig = {
+  port: 0,
+  defaultProvider: "mock",
+  providers: {
+    mock: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", allowPrivateNetwork: true, liveModels: false, models: ["test-model"] },
+  },
+} satisfies OcxConfig;
+const currentConfig = currentServerFixtureConfig(untouchedConfig);
+
 // Keep the production SQLite kernel while each fixture owns its lock namespace.
 function startServer(port?: number, deps: NonNullable<Parameters<typeof startServerImpl>[1]> = {}) {
   return startServerImpl(port, {
@@ -42,6 +52,11 @@ function startServer(port?: number, deps: NonNullable<Parameters<typeof startSer
       ...deps.managementApi,
     },
   });
+}
+
+function startWithCurrentConfig(deps?: Parameters<typeof startServer>[1]) {
+  saveConfig(structuredClone(currentConfig));
+  return startServer(0, deps);
 }
 
 beforeEach(() => {
@@ -59,13 +74,6 @@ beforeEach(() => {
   // prune the developer's real ~/.claude/agents directory.
   process.env.CLAUDE_CONFIG_DIR = join(testDir, "claude");
   process.env.OPENCODEX_CLAUDE_DESKTOP_CONFIG_DIR = join(testDir, "claude-desktop");
-  saveConfig({
-    port: 0,
-    defaultProvider: "mock",
-    providers: {
-      mock: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", allowPrivateNetwork: true, liveModels: false, models: ["test-model"] },
-    },
-  } as OcxConfig);
 });
 
 afterEach(() => {
@@ -83,6 +91,7 @@ afterEach(() => {
 });
 
 test("GET /api/claude-code returns defaults + available + aliases", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const server = startServer(0);
   try {
     const r = await fetch(new URL("/api/claude-code", server.url));
@@ -105,7 +114,7 @@ test("GET /api/claude-code returns defaults + available + aliases", async () => 
 });
 
 test("CLI first-party rejects mixed bodies before saving", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const before = loadConfig().claudeCode;
     for (const body of [{ enabled: false, cliFirstParty: true },
@@ -121,7 +130,7 @@ test("CLI first-party rejects mixed bodies before saving", async () => {
 });
 
 test("GET classifies settings against the injected bound listener", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "gateway" };
   saveConfig(current);
@@ -160,7 +169,7 @@ test("GET classifies settings against the injected bound listener", async () => 
 });
 
 test("GET keeps ineligible bound, stale and stopped states distinct", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   const env = desktopFirstPartyTarget(current).env;
   current.claudeCode = { ...current.claudeCode, enabled: false, cliFirstParty: true, desktopMode: "gateway" };
@@ -184,7 +193,7 @@ test("GET keeps ineligible bound, stale and stopped states distinct", async () =
 });
 
 test("CLI-on refuses a disabled intercept without mutation", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   current.claudeCode = { ...current.claudeCode, intercept: { enabled: false } };
   saveConfig(current);
@@ -204,7 +213,7 @@ test("CLI-on refuses a disabled intercept without mutation", async () => {
 });
 
 test("CLI-on refuses foreign settings before writing config", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   saveConfig(current);
   const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
@@ -226,7 +235,7 @@ test("CLI-on refuses foreign settings before writing config", async () => {
 });
 
 test("CLI-on rechecks a drifted persisted port under the config lock", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   saveConfig(current);
   const server = startServer(0, { managementApi: { getClaudeInterceptState: () =>
@@ -254,7 +263,7 @@ test("CLI-on rechecks a drifted persisted port under the config lock", async () 
 });
 
 test("CLI-on saves standalone intent and applies settings for a matching bound listener", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   saveConfig(current);
   const server = startServer(0, { managementApi: { getClaudeInterceptState: () =>
@@ -273,7 +282,7 @@ test("CLI-on saves standalone intent and applies settings for a matching bound l
 });
 
 test("CLI-on failure rolls back only its own persisted leaves", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   current.fastMode = false;
   saveConfig(current);
@@ -303,7 +312,7 @@ test("CLI-on failure rolls back only its own persisted leaves", async () => {
 });
 
 test("CLI-on reports write_failed when rollback cannot persist", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   saveConfig(current);
   const server = startServer(0, { managementApi: {
@@ -325,7 +334,7 @@ test("CLI-on reports write_failed when rollback cannot persist", async () => {
 
 for (const cause of ["Claude disabled", "intercept disabled", "hub client"] as const) {
   test(`GET reports stale settings as broken with ${cause}`, async () => {
-    const current = loadConfig();
+    const current = structuredClone(currentConfig);
     current.port = 10100;
     const env = desktopFirstPartyTarget(current).env;
     current.claudeCode = { ...current.claudeCode, cliFirstParty: true,
@@ -355,7 +364,7 @@ for (const cause of ["Claude disabled", "intercept disabled", "hub client"] as c
 }
 
 test("CLI-off reports a tokenless local proxy with foreign CA as residue", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "gateway" };
   saveConfig(current);
@@ -380,6 +389,7 @@ test("CLI-off reports a tokenless local proxy with foreign CA as residue", async
 });
 
 test("CLI-off keeps a shared env Desktop could own, pinning first-party instead of removing it", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   // A legacy install can carry an owned shared proxy and cliFirstParty without a desktopMode
   // marker. The env is ambiguous while the flag is set, so opt-out must not pin gateway and
   // remove a connection Desktop may still be using.
@@ -407,7 +417,7 @@ test("CLI-off keeps a shared env Desktop could own, pinning first-party instead 
 });
 
 test("CLI-off pins gateway and clears the env when nothing on disk is ours", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   current.claudeCode = { ...current.claudeCode, cliFirstParty: true };
   saveConfig(current);
@@ -425,7 +435,7 @@ test("CLI-off pins gateway and clears the env when nothing on disk is ours", asy
 });
 
 test("CLI-off persists intent despite unreadable settings cleanup", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "gateway" };
   saveConfig(current);
   mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
@@ -443,7 +453,7 @@ test("CLI-off persists intent despite unreadable settings cleanup", async () => 
 });
 
 test("CLI-off retains a shared env while Desktop first-party remains desired", async () => {
-  const current = loadConfig();
+  const current = structuredClone(currentConfig);
   current.port = 10100;
   current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "first-party" };
   saveConfig(current);
@@ -465,7 +475,7 @@ test("CLI-off retains a shared env while Desktop first-party remains desired", a
 
 
 test("PUT round-trips classifier routing settings and clears them with null (#1697)", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const put = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -498,7 +508,7 @@ test("PUT round-trips classifier routing settings and clears them with null (#16
 });
 
 test("PUT rejects a malformed classifierFallbacks instead of persisting it (#1697)", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     for (const body of [{ classifierFallbacks: "mock/test-model" }, { classifierFallbacks: [1] }, { classifierFallbacks: [""] }]) {
       const res = await fetch(new URL("/api/claude-code", server.url), {
@@ -515,6 +525,7 @@ test("PUT rejects a malformed classifierFallbacks instead of persisting it (#169
   }
 });
 test("PUT round-trips settings and persists to config", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const server = startServer(0);
   try {
     const put = await fetch(new URL("/api/claude-code", server.url), {
@@ -561,7 +572,7 @@ test("PUT round-trips settings and persists to config", async () => {
 });
 
 test("a rejected PUT does not apply fastMode in memory", async () => {
-  const config = loadConfig();
+  const config = structuredClone(currentConfig);
   config.fastMode = false;
   saveConfig(config);
   const server = startServer(0);
@@ -582,6 +593,7 @@ test("a rejected PUT does not apply fastMode in memory", async () => {
 });
 
 test("PUT round-trips three-state authMode (devlog 260720 + 260726_claude_auth_auto)", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const server = startServer(0);
   try {
     // An absent config key is AUTO, not subscription: the old coercion turned every
@@ -633,6 +645,7 @@ test("PUT round-trips three-state authMode (devlog 260720 + 260726_claude_auth_a
 });
 
 test("GET exposes the resolved marker mode and its provenance", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const server = startServer(0);
   try {
     const get = await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>;
@@ -649,6 +662,7 @@ test("GET exposes the resolved marker mode and its provenance", async () => {
 // The auto-kill regression: saving an unrelated field must not convert auto into a
 // sticky manual mode (devlog 260726_claude_auth_auto/002 §3).
 test("an unrelated PUT leaves an auto config on auto", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const server = startServer(0);
   try {
     expect(loadConfig().claudeCode?.authMode).toBeUndefined();
@@ -672,6 +686,7 @@ test("an unrelated PUT leaves an auto config on auto", async () => {
 // sentinel written on every persist the next start converts Auto into a sticky manual
 // subscription — auto would survive exactly one proxy lifetime, with no way back.
 test("auto survives a restart instead of being migrated back to subscription", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const first = startServer(0);
   try {
     const put = await fetch(new URL("/api/claude-code", first.url), {
@@ -699,6 +714,7 @@ test("auto survives a restart instead of being migrated back to subscription", a
 // The same trap by a different door: the GUI's ON toggle PUTs `{enabled}` alone, which
 // creates the block for a user who never opened the auth-mode control at all.
 test("toggling Claude on does not pin a fresh install to subscription", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const first = startServer(0);
   try {
     await fetch(new URL("/api/claude-code", first.url), {
@@ -718,7 +734,7 @@ test("toggling Claude on does not pin a fresh install to subscription", async ()
 });
 
 test("PUT rejects an unknown authMode value", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const bad = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -732,7 +748,7 @@ test("PUT rejects an unknown authMode value", async () => {
 });
 
 test("PUT rejects invalid authMode values (invalid string + non-string)", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     for (const bad of ["x", 42]) {
       const r = await fetch(new URL("/api/claude-code", server.url), {
@@ -750,7 +766,7 @@ test("PUT rejects invalid authMode values (invalid string + non-string)", async 
 
 test("authMode-only PUT triggers system-env reconciliation (audit R2 #1)", async () => {
   const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const r = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -778,7 +794,7 @@ test.each([
   ["contextAccounting", "200k"],
 ] as const)("%s-only PUT triggers system-env reconciliation", async (field, value) => {
   const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const r = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -795,7 +811,7 @@ test.each([
 
 test("a PUT that touches no system-env input does not reconcile launchd", async () => {
   const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const r = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -811,7 +827,7 @@ test("a PUT that touches no system-env input does not reconcile launchd", async 
 });
 
 test("Claude sidecar overrides round-trip, partially update, clear, and reject unknown backends", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   const put = (body: unknown) => fetch(new URL("/api/claude-code", server.url), {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
@@ -891,6 +907,7 @@ test("Claude sidecar overrides round-trip, partially update, clear, and reject u
 });
 
 test("PUT immediately restores generated agents after re-enable and roster changes", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const server = startServer(0);
   const agentsDir = join(process.env.CLAUDE_CONFIG_DIR!, "agents");
   try {
@@ -931,7 +948,7 @@ test("PUT immediately restores generated agents after re-enable and roster chang
 });
 
 test("PUT/GET round-trips the context/effort levers (devlog 136 B6)", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const put = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -964,7 +981,7 @@ test("PUT/GET round-trips the context/effort levers (devlog 136 B6)", async () =
 
 test("PUT/GET round-trips contextAccounting; 1m drops the key, anything else is a 400", async () => {
   const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   const put = (contextAccounting: unknown) => fetch(new URL("/api/claude-code", server.url), {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contextAccounting }),
   });
@@ -985,7 +1002,7 @@ test("PUT/GET round-trips contextAccounting; 1m drops the key, anything else is 
 });
 
 test("PUT/GET round-trips auto-context (devlog 260712 020)", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     // Defaults: on, window null — the GUI renders the runtime default as the empty choice.
     let get = await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>;
@@ -1025,7 +1042,7 @@ test("PUT/GET round-trips auto-context (devlog 260712 020)", async () => {
 });
 
 test("PUT/GET round-trips tierModels and GET exposes contextWindows + effectiveModelEnv (devlog 260712 B2)", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const put = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -1063,7 +1080,7 @@ test("PUT/GET round-trips tierModels and GET exposes contextWindows + effectiveM
 });
 
 test("PUT validation rejects bad shapes", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const cases: [Record<string, unknown>, string][] = [
       [{ enabled: "yes" }, "enabled must be a boolean"],
@@ -1103,7 +1120,7 @@ test("PUT validation rejects bad shapes", async () => {
 });
 
 test("GET /api/claude-code reports Auto-connect support on Darwin", async () => {
-  const server = startServer(0, { managementApi: { platform: "darwin" } });
+  const server = startWithCurrentConfig({ managementApi: { platform: "darwin" } });
   try {
     const r = await fetch(new URL("/api/claude-code", server.url));
     expect(r.status).toBe(200);
@@ -1116,7 +1133,7 @@ test("GET /api/claude-code reports Auto-connect support on Darwin", async () => 
 
 test("GET /api/claude-code reports Auto-connect unsupported outside Darwin", async () => {
   saveConfig({
-    ...loadConfig(),
+    ...structuredClone(currentConfig),
     claudeCode: { systemEnv: true },
   } as OcxConfig);
   const server = startServer(0, { managementApi: { platform: "linux" } });
@@ -1132,7 +1149,7 @@ test("GET /api/claude-code reports Auto-connect unsupported outside Darwin", asy
 });
 
 test("Claude Desktop profile GET, PUT and apply round-trip four-family assignments", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const initial = await fetch(new URL("/api/claude-desktop", server.url)).then(r => r.json()) as Record<string, any>;
     expect(initial.profile.version).toBe(1);
@@ -1188,7 +1205,7 @@ test("Claude Desktop apply installs the alias registry in the serving process (#
   const { resolveDesktop3pAlias, activeDesktop3pAlias } = await import("../../src/claude/desktop-3p");
   // A provider unique to this test: no prior test can have populated its
   // alias, so resolution proves THIS apply built the registry in-process.
-  const seeded = loadConfig();
+  const seeded = structuredClone(currentConfig);
   seeded.providers = {
     ...seeded.providers,
     unique859: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", allowPrivateNetwork: true, models: ["test-model-x"] },
@@ -1212,7 +1229,7 @@ test("Claude Desktop apply installs the alias registry in the serving process (#
 });
 
 test("Claude Desktop apply honors the profile in the request body over daemon-stale config (#859)", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const current = await fetch(new URL("/api/claude-desktop", server.url)).then(r => r.json()) as Record<string, any>;
     const edited = structuredClone(current.profile);
@@ -1244,7 +1261,7 @@ test("Claude Desktop apply honors the profile in the request body over daemon-st
 });
 
 test("Claude Desktop apply validates the mode body", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const beforeMalformed = structuredClone(loadConfig());
     const malformed = await fetch(new URL("/api/claude-desktop/apply", server.url), {
@@ -1297,7 +1314,7 @@ test("Claude Desktop apply validates the mode body", async () => {
 });
 
 test("Claude Desktop apply rejects an oversized decompressed body without mutating config", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const before = structuredClone(loadConfig());
     const oversized = JSON.stringify({ pad: "x".repeat(MANAGEMENT_JSON_BODY_MAX_BYTES) });
@@ -1315,7 +1332,7 @@ test("Claude Desktop apply rejects an oversized decompressed body without mutati
 });
 
 test("Claude Desktop PUT rejects invalid JSON profile without mutating saved config", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const before = structuredClone(loadConfig());
     const put = await fetch(new URL("/api/claude-desktop", server.url), {
@@ -1331,7 +1348,7 @@ test("Claude Desktop PUT rejects invalid JSON profile without mutating saved con
 });
 
 test("Claude Desktop PUT clears applied markers when routing changes", async () => {
-  const server = startServer(0);
+  const server = startWithCurrentConfig();
   try {
     const apply = await fetch(new URL("/api/claude-desktop/apply", server.url), {
       method: "POST",
@@ -1363,6 +1380,7 @@ test("Claude Desktop PUT clears applied markers when routing changes", async () 
 });
 
 test("Claude Desktop PUT preserves a newer applied marker committed during profile rebuilding", async () => {
+  saveConfig(structuredClone(untouchedConfig));
   const seeded = loadConfig();
   const initialState = await buildClaudeDesktopState(seeded);
   seeded.claudeCode = {
@@ -1419,7 +1437,7 @@ test("Claude Desktop PUT preserves a newer applied marker committed during profi
 });
 
 test("Claude Desktop PUT retains but cannot move an unavailable route", async () => {
-  const seeded = loadConfig();
+  const seeded = structuredClone(currentConfig);
   seeded.claudeCode = {
     desktopProfile: {
       version: 1,
@@ -1452,7 +1470,7 @@ test("Claude Desktop PUT retains but cannot move an unavailable route", async ()
 });
 
 test("Claude Desktop PUT allows deleting an unavailable route, but rejects modifying or adding one", async () => {
-  const seeded = loadConfig();
+  const seeded = structuredClone(currentConfig);
   seeded.claudeCode = {
     desktopProfile: {
       version: 1,

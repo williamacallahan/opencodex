@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearComboTargetCooldowns, coolComboTarget } from "../../src/combos";
-import { loadConfig, saveConfig } from "../../src/config";
+import { loadConfig } from "../../src/config";
 import { buildDesktop3pRegistry, desktop3pAlias } from "../../src/claude/desktop-3p";
 import { clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum } from "../../src/oauth/anthropic-routing";
 import { getAccountSet, saveCredential, setActiveAccount, setAccountPaused } from "../../src/oauth/store";
@@ -14,6 +14,7 @@ import { MAX_ACTIVE_SESSION_LANES, tryAdmitTurn, type ActiveTurnLease } from "..
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
+import { saveMessagesListenerConfig } from "../helpers/messages-listener-config";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 type Captured = { path: string; query: string; headers: Headers; bytes: Uint8Array };
@@ -148,7 +149,7 @@ describe("hybrid Messages public HTTP transport", () => {
       claudeCode: { strictPassthrough, intercept: { enabled: false } },
     };
     configure?.(config);
-    saveConfig(config);
+    saveMessagesListenerConfig(config);
     proxy = (await import("../../src/server")).startServer(0);
   }
 

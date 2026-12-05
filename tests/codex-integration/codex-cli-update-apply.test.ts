@@ -9,7 +9,7 @@ import { applyCodexCliUpdate, verifyInstalledCodexVersion, type CodexCliApplyDep
 import { admitCodexCliUpdateJob, finishCodexCliUpdateJob, runCodexCliUpdateJob, type CodexCliUpdateJobDto } from "../../src/codex/cli-update-job";
 import { createCodexCliUpdatePlan } from "../../src/codex/cli-update-plan";
 import { acquireCodexCliApplyLease } from "../../src/codex/cli-update-lease";
-import { createCodexCliApplyFixture, fixtureNodeToolchain, waitForApplyAdmission, writeFixtureNpmWrapper } from "../helpers/codex-cli-apply-fixture";
+import { createCodexCliApplyFixture, fixtureNodeToolchain, waitForApplyAdmission, writeFixtureNpmWrapper, type FixturePackCache } from "../helpers/codex-cli-apply-fixture";
 import { fixtureArtifactSet } from "../helpers/codex-cli-apply-artifact";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -21,12 +21,13 @@ import {
   createWorkerCommitWindow,
 } from "../../src/codex/cli-update-selection-gate";
 
+const packCache: FixturePackCache = new Map();
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) removeTreeWithRetry(root); });
 const posix = process.platform !== "win32";
 function fixture(targetNativeSource?: string) {
   const root = createCodexCliTestRoot("ocx-apply-private-"); roots.push(root);
-  return createCodexCliApplyFixture(root, process.platform, process.arch, targetNativeSource);
+  return createCodexCliApplyFixture(root, process.platform, process.arch, targetNativeSource, packCache);
 }
 function depsFor(f: ReturnType<typeof fixture>, overrides: Partial<CodexCliApplyDeps> = {}): CodexCliApplyDeps {
   return { platform: process.platform, temporaryRoot: f.temporaryRoot,
@@ -56,7 +57,7 @@ function fixtureInWorkspaceScratch() {
     throw new Error("workspace .tmp is not a private local directory");
   }
   const root = mkdtempSync(join(scratch, "codex-cli-management-e2e-")); roots.push(root);
-  return createCodexCliApplyFixture(root, process.platform, process.arch);
+  return createCodexCliApplyFixture(root, process.platform, process.arch, undefined, packCache);
 }
 
 function managementTestEnv(f: ReturnType<typeof fixture>) {

@@ -1,5 +1,6 @@
 import { config, registerRelativeSendPathTests } from "../helpers/management-relative-send-paths";
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { currentServerFixtureConfig } from "../helpers/server-auth-fixture";
 import { managementFetch as fetch, ManagementRequest as Request } from "../helpers/management-auth";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -70,6 +71,15 @@ const originalGlobalFetch = globalThis.fetch;
 // the full failure mode; mkdtempSync also covers two concurrent runs of this file alone.
 const TEST_DIR = mkdtempSync(join(tmpdir(), "ocx-management-provider-validation-"));
 let isolatedCodexHome: IsolatedCodexHome | null = null;
+
+const loopbackProviderConfig = currentServerFixtureConfig(config("127.0.0.1"));
+
+function prepareProviderHome(seed?: OcxConfig): void {
+  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  mkdirSync(TEST_DIR, { recursive: true });
+  process.env.OPENCODEX_HOME = TEST_DIR;
+  saveConfig(seed ? currentServerFixtureConfig(seed) : structuredClone(loopbackProviderConfig));
+}
 
 const canonicalDirect = {
   adapter: "openai-responses",
@@ -630,10 +640,7 @@ describe("provider management validation", () => {
   // draft is now validated for every completed POST before live adoption.
 
   test("provider PATCH sets, clears, and rejects annotateEmptyToolOutputs", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -1141,10 +1148,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management rejects externally supplied forward auth providers", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -1170,10 +1174,7 @@ describe("provider management validation", () => {
   });
 
   test("provider POST overwrite preserves modelCosts when the payload omits it", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -1206,10 +1207,7 @@ describe("provider management validation", () => {
   });
 
   test("provider POST overwrite preserves modelDisplayNames when the payload omits it", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -1244,10 +1242,7 @@ describe("provider management validation", () => {
   });
 
   test("provider POST rejects unsafe submitted modelDisplayNames", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -1272,10 +1267,7 @@ describe("provider management validation", () => {
   });
 
   test("provider POST overwrite preserves the account-failover opt-out when the payload omits it (#2568d)", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -1318,10 +1310,7 @@ describe("provider management validation", () => {
     // transport seed, so a user-owned overlay must be stripped from the comparison candidate
     // the same way contextWindow and modelAutoCompactTokenLimits already are. Without that,
     // validation accepted this field and the seed check then refused the very same request.
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -1809,10 +1798,7 @@ describe("provider management validation", () => {
 
   // #1409: the add/edit form's payload type has no member for contextWindow or
   test("provider POST overwrite preserves an explicit annotateEmptyToolOutputs: false", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -1895,15 +1881,8 @@ describe("provider management validation", () => {
       });
     }
 
-    function freshHome(): void {
-      if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-      mkdirSync(TEST_DIR, { recursive: true });
-      process.env.OPENCODEX_HOME = TEST_DIR;
-      saveConfig(config("127.0.0.1"));
-    }
-
     test("an omitted modelContextWindows keeps the user's map, without registry seed keys", async () => {
-      freshHome();
+      prepareProviderHome();
       const server = startServer(0);
       try {
         expect((await seedProvider(server.url, {
@@ -1924,7 +1903,7 @@ describe("provider management validation", () => {
     });
 
     test("an omitted modelContextTiers keeps the saved map", async () => {
-      freshHome();
+      prepareProviderHome();
       const server = startServer(0);
       try {
         expect((await seedProvider(server.url, {
@@ -1939,7 +1918,7 @@ describe("provider management validation", () => {
     });
 
     test("a submitted modelContextWindows updates that key and keeps the others", async () => {
-      freshHome();
+      prepareProviderHome();
       const server = startServer(0);
       try {
         expect((await seedProvider(server.url, {
@@ -1961,7 +1940,7 @@ describe("provider management validation", () => {
     });
 
     test("an omitted contextWindow keeps the user's scalar", async () => {
-      freshHome();
+      prepareProviderHome();
       const server = startServer(0);
       try {
         expect((await seedProvider(server.url, { contextWindow: 777000 })).status).toBe(200);
@@ -1974,7 +1953,7 @@ describe("provider management validation", () => {
     });
 
     test("a submitted contextWindow still wins", async () => {
-      freshHome();
+      prepareProviderHome();
       const server = startServer(0);
       try {
         expect((await seedProvider(server.url, { contextWindow: 777000 })).status).toBe(200);
@@ -1987,7 +1966,7 @@ describe("provider management validation", () => {
     });
 
     test("a brand-new provider still receives the registry seed", async () => {
-      freshHome();
+      prepareProviderHome();
       const server = startServer(0);
       try {
         expect((await seedProvider(server.url, {})).status).toBe(200);
@@ -2000,7 +1979,7 @@ describe("provider management validation", () => {
     });
 
     test("PATCH can still delete a key with an explicit null", async () => {
-      freshHome();
+      prepareProviderHome();
       const server = startServer(0);
       try {
         expect((await seedProvider(server.url, { modelContextWindows: { "deepseek-v4-flash": 900000 } })).status).toBe(200);
@@ -2021,10 +2000,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management accepts modelCosts on the canonical openai provider", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2310,10 +2286,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management does not persist registry-only static auth headers for meta-muse", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2396,10 +2369,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management rejects namespace-breaking or reserved provider names", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2464,10 +2434,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management rejects base URLs with embedded credentials", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2492,10 +2459,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management rejects invalid or non-http base URLs", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2522,10 +2486,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management rejects private-network destinations without explicit opt-in", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2551,10 +2512,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management allows private-network destinations only with explicit opt-in", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
     stubModelDiscoveryFor("http://127.0.0.1:11434");
 
     const server = startServer(0);
@@ -2583,10 +2541,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management always rejects metadata endpoints", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2613,10 +2568,7 @@ describe("provider management validation", () => {
  });
 
   test("provider PATCH can enable allowPrivateNetwork and then change baseUrl to localhost", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
     stubModelDiscoveryFor("https://api.example.com", "http://127.0.0.1:11434");
 
     const server = startServer(0);
@@ -2658,10 +2610,7 @@ describe("provider management validation", () => {
   });
 
   test("provider PATCH rejects disabling allowPrivateNetwork while baseUrl is private", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
     stubModelDiscoveryFor("http://127.0.0.1:8080");
 
     const server = startServer(0);
@@ -2692,10 +2641,7 @@ describe("provider management validation", () => {
   });
 
   test("provider PATCH persists liveModels and provider metadata exposes the normalized state", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
     stubModelDiscoveryFor("https://api.example.com");
 
     const server = startServer(0);
@@ -2753,10 +2699,7 @@ describe("provider management validation", () => {
   });
 
   test("provider PATCH persists and clears structured-output model opt-outs", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2846,10 +2789,7 @@ describe("provider management validation", () => {
   });
 
  test("provider management rejects sensitive or injectable provider headers", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2881,10 +2821,7 @@ describe("provider management validation", () => {
   });
 
   test("provider deletion does not treat inherited object keys as configured providers", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -2898,10 +2835,7 @@ describe("provider management validation", () => {
   });
 
   test("provider deletion removes the deleted provider's OAuth credential", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig({
+    prepareProviderHome({
       port: 0,
       defaultProvider: "test-openai",
       providers: {
@@ -2943,10 +2877,7 @@ describe("provider management validation", () => {
   });
 
   test("provider deletion removes stale provider context caps", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig({
+    prepareProviderHome({
       port: 0,
       defaultProvider: "test-openai",
       providers: {
@@ -3042,10 +2973,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management switches the default and reassigns it when removed", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig({
+    prepareProviderHome({
       port: 0,
       defaultProvider: "alpha",
       providers: {
@@ -3085,10 +3013,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management rejects POST setDefault for a disabled provider", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig({
+    prepareProviderHome({
       port: 0,
       defaultProvider: "alpha",
       providers: {
@@ -3127,10 +3052,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management refuses to delete the default when only a disabled replacement remains", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig({
+    prepareProviderHome({
       port: 0,
       defaultProvider: "alpha",
       providers: {
@@ -3170,10 +3092,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management can disable and re-enable non-default providers", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig({
+    prepareProviderHome({
       port: 10100,
       hostname: "127.0.0.1",
       defaultProvider: "openai",
@@ -3225,10 +3144,7 @@ describe("provider management validation", () => {
   });
 
   test("provider management rejects disabling the default provider", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    prepareProviderHome();
 
     const server = startServer(0);
     try {
@@ -4562,10 +4478,7 @@ describe("provider management validation", () => {
     expect(loadConfig().providers.hdr.modelAutoCompactTokenLimits).toEqual({ m1: 80_000, m2: 64_000 });
   });
   test("provider context-cap API persists toggles and annotates model rows", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig({
+    prepareProviderHome({
       port: 0,
       defaultProvider: "test-openai",
       providers: {
@@ -4638,10 +4551,7 @@ describe("provider management validation", () => {
   });
 
   test("provider context-cap API supports global value and set-all toggles", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig({
+    prepareProviderHome({
       port: 0,
       defaultProvider: "test-openai",
       providers: {

@@ -23,6 +23,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { startTruncatedSseUpstream } from "../helpers/truncated-sse-upstream";
 import { configureSharedSpendLedger, sharedSpendLedger, spendPolicyFromConfig, waitForSharedSpendReporterDrain } from "../../src/lib/spend-reservation-ledger";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
+import { saveMessagesListenerConfig } from "../helpers/messages-listener-config";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
 import { activeRegistryMetrics } from "../../src/server/lifecycle";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
@@ -724,7 +725,7 @@ describe("strict Messages public HTTP transport", () => {
       claudeCode: { strictPassthrough: true, intercept: { enabled: false } },
     } as OcxConfig;
     change(config);
-    saveConfig(config);
+    saveMessagesListenerConfig(config);
     launchedConfig = config;
     proxy = (await import("../../src/server")).startServer(0);
     allowed.add(proxy.url.origin);
