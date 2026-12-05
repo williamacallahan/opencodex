@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { trimDescribe, trimTest } from "../helpers/archive-host";
+import { trimDescribe } from "../helpers/archive-host";
 import {
   chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, statSync,
   writeFileSync,
@@ -45,7 +45,7 @@ beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
   home = realpathSync(mkdtempSync(join(tmpdir(), "ocx-archive-trim-")));
   process.env.OPENCODEX_HOME = home;
-  mkdirSync(archiveDirectory());
+  mkdirSync(archiveDirectory(), { mode: 0o700 });
   writeFileSync(ledgerPath(), '{"requestId":"live"}\n'.repeat(5));
   lease = acquireSpendLedgerOwner(home);
   setArchiveStorageProbeForTests({ platform: "linux", mountOf: probe });
@@ -433,19 +433,19 @@ trimDescribe("what a caller can and cannot do to an operation", () => {
       const before = dump();
 
       const writer = new Database(catalogPath());
-      writer.exec("BEGIN IMMEDIATE");
+      writer.run("BEGIN IMMEDIATE");
       try {
         expect(refusalOf(() => owner.sealPrefix(pending.opId, sealedFor(pending))).kind).toBe("busy");
         expect(refusalOf(() => owner.abortTrim(pending.opId, "blocked")).kind).toBe("busy");
-      } finally { writer.exec("ROLLBACK"); writer.close(); }
+      } finally { writer.run("ROLLBACK"); writer.close(); }
       expect(dump()).toBe(before);
 
       const reader = new Database(catalogPath());
-      reader.exec("BEGIN");
+      reader.run("BEGIN");
       reader.query("SELECT * FROM trim_operation").all();
       try {
         expect(refusalOf(() => owner.sealPrefix(pending.opId, sealedFor(pending))).kind).toBe("busy");
-      } finally { reader.exec("ROLLBACK"); reader.close(); }
+      } finally { reader.run("ROLLBACK"); reader.close(); }
       expect(dump()).toBe(before);
       expect(owner.pendingTrim()?.phase).toBe("PREPARING");
       owner.sealPrefix(pending.opId, sealedFor(pending));
@@ -631,13 +631,13 @@ function plantHotJournal(): void {
     const scratchPath = join(scratch, "scratch.sqlite");
     writeFileSync(scratchPath, readFileSync(catalogPath()), { mode: 0o600 });
     const db = new Database(scratchPath, { readwrite: true });
-    db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA cache_size = 8; PRAGMA cache_spill = 1");
-    db.exec("BEGIN");
+    db.run("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA cache_size = 8; PRAGMA cache_spill = 1");
+    db.run("BEGIN");
     const insert = db.query("INSERT INTO trim_object (object_id, op_id, role) VALUES (?, ?, 'prefix')");
     for (let index = 0; index < 5000; index += 1) insert.run(`uncommitted-${index}`, "x".repeat(2000));
     const database = readFileSync(scratchPath);
     const journal = readFileSync(`${scratchPath}-journal`);
-    db.exec("ROLLBACK");
+    db.run("ROLLBACK");
     db.close();
     writeFileSync(catalogPath(), database);
     writeFileSync(`${catalogPath()}-journal`, journal, { mode: 0o600 });
@@ -650,14 +650,14 @@ trimDescribe("a catalog another connection has locked", () => {
     const binding = bound();
     const reader = openArchiveCatalog(binding, "read-only");
     const locker = new Database(catalogPath());
-    locker.exec("BEGIN EXCLUSIVE");
+    locker.run("BEGIN EXCLUSIVE");
     try {
       expect(() => openArchiveCatalog(binding, "read-only")).toThrow(expect.objectContaining({ reason: "catalog-busy" }));
       expect(inspectArchiveBinding(home)).toEqual({ state: "refused", reason: "catalog-busy" });
       for (const read of [() => reader.pendingTrim(), () => reader.lastTrim(), () => reader.liveState(), () => reader.publishedSegments()]) {
         expect(refusalOf(read).kind).toBe("busy");
       }
-    } finally { locker.exec("ROLLBACK"); locker.close(); }
+    } finally { locker.run("ROLLBACK"); locker.close(); }
     try {
       expect(reader.pendingTrim()).toBeUndefined();
       expect(reader.liveState().epoch).toBe(0);
@@ -701,8 +701,8 @@ trimDescribe("hardening of the landed catalog code", () => {
   /** Replace one table of the catalog in place with `statement`, keeping every row of the others. */
   function replaceTable(name: string, statement: string): void {
     const db = new Database(catalogPath());
-    db.exec(`DROP TABLE ${name}`);
-    db.exec(statement);
+    db.run(`DROP TABLE ${name}`);
+    db.run(statement);
     db.close();
   }
 
@@ -768,7 +768,7 @@ trimDescribe("hardening of the landed catalog code", () => {
   });
 
   test("a refusal for a store directory without proof of creation names the entry, never a path", () => {
-    mkdirSync(storeDirectory());
+    mkdirSync(storeDirectory(), { mode: 0o700 });
     const state = inspectArchiveBinding(home);
     expect(state).toEqual({ state: "refused", reason: "foreign-store", detail: ".opencodex-usage-store" });
     removeTreeWithRetry(storeDirectory());

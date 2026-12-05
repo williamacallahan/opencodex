@@ -151,7 +151,7 @@ beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
   home = mkdtempSync(join(tmpdir(), "ocx-archive-route-"));
   process.env.OPENCODEX_HOME = home;
-  mkdirSync(archiveDirectory());
+  mkdirSync(archiveDirectory(), { mode: 0o700 });
 });
 
 afterEach(() => {

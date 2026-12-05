@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { acquireSpendLedgerOwner, mintSpendLedgerStorage, type SpendLedgerOwnerLease } from "../../src/lib/spend-ledger-owner";
 import {
   ARCHIVE_CREATION_STEPS, mountForPath, setArchiveStorageProbeForTests, type ArchiveCreationStep, type ArchiveRefusalReason,
-  type MountRecord,
+  type BindingMarker, type MountRecord,
 } from "../../src/usage/archive-binding";
 import {
   advanceArchiveCreation, ArchiveCatalogError, bindArchiveStore, inspectArchiveBinding, openArchiveCatalog,
@@ -47,7 +47,7 @@ beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
   home = realpathSync(mkdtempSync(join(tmpdir(), "ocx-archive-catalog-")));
   process.env.OPENCODEX_HOME = home;
-  mkdirSync(archiveDirectory());
+  mkdirSync(archiveDirectory(), { mode: 0o700 });
   writeFileSync(join(archiveDirectory(), "2026-11-01T08-30-00.000Z_1-23.jsonl"), legacyBytes);
   lease = acquireSpendLedgerOwner(home);
   useLinuxStorage();
@@ -88,8 +88,8 @@ function bound(state: ArchiveBindingState): BoundArchiveBinding {
   return state;
 }
 
-function readMarker(): { state: string; storeId: string; identities: { store: unknown } } {
-  return JSON.parse(readFileSync(markerPath(), "utf8")) as { state: string; storeId: string; identities: { store: unknown } };
+function readMarker(): BindingMarker {
+  return JSON.parse(readFileSync(markerPath(), "utf8"));
 }
 
 function catalogRows(): { tables: string[]; storeId: string; schemaVersion: number } {
@@ -135,7 +135,7 @@ describe("binding a home to an archive store", () => {
   });
 
   trimTest("an empty directory at the store name and a redirected parent are refused and untouched", () => {
-    mkdirSync(storeDirectory());
+    mkdirSync(storeDirectory(), { mode: 0o700 });
     const withForeignDirectory = snapshot(home);
     expect(inspectArchiveBinding(home)).toEqual(refused("foreign-store", undefined, STORE_NAME));
     expect(bindArchiveStore(home, ticket())).toEqual(refused("foreign-store", undefined, STORE_NAME));
@@ -344,7 +344,7 @@ trimDescribe("interrupted creation", () => {
       return readFileSync(join(scratch, "scratch.sqlite"));
     } finally { removeTreeWithRetry(scratch); }
   }
-  const noTables = (): Buffer => sqliteBytes(db => db.exec("CREATE TABLE gone (a INTEGER); DROP TABLE gone; VACUUM"));
+  const noTables = (): Buffer => sqliteBytes(db => db.run("CREATE TABLE gone (a INTEGER); DROP TABLE gone; VACUUM"));
   /** Replace the catalog's bytes through its own inode, so its identity stays what the marker recorded. */
   const plantInPlace = (bytes: Buffer | string): void => writeFileSync(catalogPath(), bytes);
   const operatorDetail = expect.stringContaining("remove that one file by hand");
@@ -373,18 +373,19 @@ trimDescribe("interrupted creation", () => {
   });
 
   test.each([
-    ["a zero-byte file", () => undefined],
-    ["a SQLite file holding no tables", () => plantInPlace(noTables())],
-    ["a zero-byte file beside a leftover rollback journal", () => writeFileSync(`${catalogPath()}-journal`, "", { mode: 0o600 })],
+    ["a zero-byte file", (): void => undefined],
+    ["a SQLite file holding no tables", (): void => plantInPlace(noTables())],
+    ["a zero-byte file beside a leftover rollback journal", (): void => writeFileSync(`${catalogPath()}-journal`, "", { mode: 0o600 })],
   ] as const)("the recorded catalog, %s, is initialized in place and never deleted", (_name, plant) => {
     advanceArchiveCreation(home, ticket(), "catalog-recorded");
     plant();
-    const identity = readMarker().identities as { catalog: { ino: string } };
-    expect(String(statSync(catalogPath(), { bigint: true }).ino)).toBe(identity.catalog.ino);
+    const identity = readMarker().identities.catalog;
+    if (!identity) throw new Error("expected a recorded catalog identity");
+    expect(String(statSync(catalogPath(), { bigint: true }).ino)).toBe(identity.ino);
     expect(inspectArchiveBinding(home)).toMatchObject({ state: "creating", next: "initialize-catalog" });
 
     const binding = bound(bindArchiveStore(home, ticket()));
-    expect(String(statSync(catalogPath(), { bigint: true }).ino)).toBe(identity.catalog.ino);
+    expect(String(statSync(catalogPath(), { bigint: true }).ino)).toBe(identity.ino);
     expect(catalogRows().storeId).toBe(binding.storeId);
     expect(readdirSync(storeDirectory())).toEqual(["catalog.sqlite"]);
   });
@@ -402,7 +403,7 @@ trimDescribe("interrupted creation", () => {
 
   test("the recorded catalog holding tables that do not match is refused and untouched", () => {
     advanceArchiveCreation(home, ticket(), "catalog-recorded");
-    plantInPlace(sqliteBytes(db => db.exec("CREATE TABLE foreign_notes (a TEXT)")));
+    plantInPlace(sqliteBytes(db => db.run("CREATE TABLE foreign_notes (a TEXT)")));
     const before = snapshot(home);
 
     expect(inspectArchiveBinding(home)).toEqual(refused("binding-invalid"));
@@ -412,7 +413,7 @@ trimDescribe("interrupted creation", () => {
 
   test.each([
     ["a file of 1 to 99 bytes", () => plantInPlace("not a database")],
-    ["a database cut off after its header", () => plantInPlace(sqliteBytes(db => db.exec("CREATE TABLE t (a TEXT); INSERT INTO t VALUES (zeroblob(20000))")).subarray(0, 150))],
+    ["a database cut off after its header", () => plantInPlace(sqliteBytes(db => db.run("CREATE TABLE t (a TEXT); INSERT INTO t VALUES (zeroblob(20000))")).subarray(0, 150))],
   ] as const)("the recorded catalog, %s, is an interrupted creation naming its step, never empty", (_name, plant) => {
     advanceArchiveCreation(home, ticket(), "catalog-recorded");
     plant();
@@ -443,12 +444,12 @@ trimDescribe("interrupted creation", () => {
       const scratchPath = join(scratch, "scratch.sqlite");
       writeFileSync(scratchPath, readFileSync(catalogPath()), { mode: 0o600 });
       const db = new Database(scratchPath, { readwrite: true });
-      db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA cache_size = 8; PRAGMA cache_spill = 1");
-      db.exec("BEGIN");
+      db.run("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA cache_size = 8; PRAGMA cache_spill = 1");
+      db.run("BEGIN");
       write(db);
       const database = readFileSync(scratchPath);
       const journal = readFileSync(`${scratchPath}-journal`);
-      db.exec("ROLLBACK");
+      db.run("ROLLBACK");
       db.close();
       writeFileSync(catalogPath(), database);
       writeFileSync(`${catalogPath()}-journal`, journal, { mode: 0o600 });
@@ -473,7 +474,7 @@ trimDescribe("interrupted creation", () => {
   test("an owner open rolls a hot journal back, leaving the committed content and no journal", () => {
     const binding = bound(bindArchiveStore(home, ticket()));
     const raw = new Database(catalogPath());
-    raw.exec("INSERT INTO trim_object (object_id, op_id, role) VALUES ('committed', 'op', 'prefix')");
+    raw.run("INSERT INTO trim_object (object_id, op_id, role) VALUES ('committed', 'op', 'prefix')");
     raw.close();
     plantHotJournal(spillRows);
 
@@ -510,8 +511,8 @@ trimDescribe("interrupted creation", () => {
   test("a hot journal under a creating marker is rolled back before the in-place initialization", () => {
     advanceArchiveCreation(home, ticket(), "catalog-recorded");
     plantHotJournal(db => {
-      db.exec("CREATE TABLE t (a TEXT)");
-      db.exec("INSERT INTO t SELECT zeroblob(2000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) SELECT i FROM n)");
+      db.run("CREATE TABLE t (a TEXT)");
+      db.run("INSERT INTO t SELECT zeroblob(2000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) SELECT i FROM n)");
     });
     expect(inspectArchiveBinding(home)).toEqual(refused("rollback-required"));
 
@@ -536,7 +537,7 @@ trimDescribe("a binding that is wrong is never treated as unbound", () => {
     ["a store directory open to others", () => chmodSync(storeDirectory(), 0o755), "unsafe-path"],
     ["a catalog of another store", () => {
       const db = new Database(catalogPath());
-      db.exec("UPDATE store SET store_id = '11111111-1111-4111-8111-111111111111'");
+      db.run("UPDATE store SET store_id = '11111111-1111-4111-8111-111111111111'");
       db.close();
     }, "binding-invalid"],
     ["a byte-identical catalog copied over the original", () => {
@@ -545,44 +546,44 @@ trimDescribe("a binding that is wrong is never treated as unbound", () => {
     }, "store-replaced"],
     ["a catalog switched to write-ahead logging", () => {
       const db = new Database(catalogPath());
-      db.exec("PRAGMA journal_mode = WAL");
+      db.run("PRAGMA journal_mode = WAL");
       db.close();
     }, "binding-invalid"],
     ["a stray write-ahead log file", () => writeFileSync(`${catalogPath()}-wal`, "", { mode: 0o600 }), "unsafe-path"],
     ["a stray shared-memory file", () => writeFileSync(`${catalogPath()}-shm`, "", { mode: 0o600 }), "unsafe-path"],
     ["a catalog with a trigger added", () => {
       const db = new Database(catalogPath());
-      db.exec("CREATE TRIGGER t AFTER INSERT ON segments BEGIN SELECT 1; END");
+      db.run("CREATE TRIGGER t AFTER INSERT ON segments BEGIN SELECT 1; END");
       db.close();
     }, "binding-invalid"],
     ["a generated column added to a table", () => {
       const db = new Database(catalogPath());
-      db.exec("ALTER TABLE segments ADD COLUMN doubled INTEGER GENERATED ALWAYS AS (bytes * 2) VIRTUAL");
+      db.run("ALTER TABLE segments ADD COLUMN doubled INTEGER GENERATED ALWAYS AS (bytes * 2) VIRTUAL");
       db.close();
     }, "binding-invalid"],
     ["a table named sqlite followed by a letter", () => {
       const db = new Database(catalogPath());
-      db.exec("CREATE TABLE sqliteX (a TEXT)");
+      db.run("CREATE TABLE sqliteX (a TEXT)");
       db.close();
     }, "binding-invalid"],
     ["an index named sqlite followed by a letter", () => {
       const db = new Database(catalogPath());
-      db.exec("CREATE INDEX sqliteIdx ON segments (sha256)");
+      db.run("CREATE INDEX sqliteIdx ON segments (sha256)");
       db.close();
     }, "binding-invalid"],
     ["a view named sqlite followed by a digit", () => {
       const db = new Database(catalogPath());
-      db.exec("CREATE VIEW sqlite1 AS SELECT id FROM segments");
+      db.run("CREATE VIEW sqlite1 AS SELECT id FROM segments");
       db.close();
     }, "binding-invalid"],
     ["a trigger named sqlite followed by a letter", () => {
       const db = new Database(catalogPath());
-      db.exec("CREATE TRIGGER sqliteTrig AFTER INSERT ON segments BEGIN SELECT 1; END");
+      db.run("CREATE TRIGGER sqliteTrig AFTER INSERT ON segments BEGIN SELECT 1; END");
       db.close();
     }, "binding-invalid"],
     ["a catalog with an extra table", () => {
       const db = new Database(catalogPath());
-      db.exec("CREATE TABLE extra (a TEXT)");
+      db.run("CREATE TABLE extra (a TEXT)");
       db.close();
     }, "binding-invalid"],
   ] as const)("%s", (_name, damage, reason, ...rest: unknown[]) => {
@@ -610,7 +611,7 @@ trimDescribe("a binding that is wrong is never treated as unbound", () => {
     expect(inspectArchiveBinding(home)).toEqual(binding);
 
     renameSync(archiveDirectory(), `${archiveDirectory()}.old`);
-    mkdirSync(archiveDirectory());
+    mkdirSync(archiveDirectory(), { mode: 0o700 });
     mkdirSync(storeDirectory(), { mode: 0o700 });
     writeFileSync(catalogPath(), catalogBytes, { mode: 0o600 });
     expect(inspectArchiveBinding(home)).toEqual(refused("store-relocated"));
@@ -646,8 +647,8 @@ trimDescribe("a binding that is wrong is never treated as unbound", () => {
     const db = new Database(catalogPath());
     const row = db.query<{ store_id: string; schema_version: number; identity: string }, []>("SELECT store_id, schema_version, identity FROM store").get()!;
     const live = db.query<{ epoch: number; identity: string | null }, []>("SELECT epoch, identity FROM live").get()!;
-    for (const { name } of db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all()) db.exec(`DROP TABLE ${name}`);
-    for (const statement of ddl) db.exec(statement);
+    for (const { name } of db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all()) db.run(`DROP TABLE ${name}`);
+    for (const statement of ddl) db.run(statement);
     db.query("INSERT INTO store (singleton, store_id, schema_version, identity) VALUES (1, ?, ?, ?)").run(row.store_id, row.schema_version, row.identity);
     db.query("INSERT INTO live (singleton, epoch, identity) VALUES (1, ?, ?)").run(live.epoch, live.identity);
     db.close();

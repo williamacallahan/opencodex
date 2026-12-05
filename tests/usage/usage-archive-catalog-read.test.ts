@@ -45,7 +45,7 @@ trimDescribe("the read-only catalog view", () => {
       expect(readArchiveCatalogView(join(elsewhere, "home-link"))).toBeUndefined();
     } finally {
       unlinkSync(fixture.archiveDir);
-      mkdirSync(fixture.archiveDir);
+      mkdirSync(fixture.archiveDir, { mode: 0o700 });
       removeTreeWithRetry(elsewhere);
     }
   });

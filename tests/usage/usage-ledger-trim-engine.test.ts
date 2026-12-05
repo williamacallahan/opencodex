@@ -443,7 +443,7 @@ trimDescribe("the marker scope of the binding inspection", () => {
     const home2 = realpathSync(mkdtempSync(join(tmpdir(), "ocx-trim-creating-")));
     try {
       fixture.lease?.release();
-      mkdirSync(join(home2, "usage-archive"));
+      mkdirSync(join(home2, "usage-archive"), { mode: 0o700 });
       process.env.OPENCODEX_HOME = home2;
       const lease2 = acquireSpendLedgerOwner(home2);
       const creating = advanceArchiveCreation(home2, mintSpendLedgerStorage("usage-store.json"), "catalog-initialized");
@@ -491,7 +491,7 @@ trimDescribe("inputs that do not belong together", () => {
     try {
       // Home B is bound first, under its own lease, then the fixture's lease for home A is taken again.
       fixture.lease?.release();
-      mkdirSync(join(other, "usage-archive"));
+      mkdirSync(join(other, "usage-archive"), { mode: 0o700 });
       writeFileSync(join(other, "usage.jsonl"), rowsFrom(0, 1300));
       process.env.OPENCODEX_HOME = other;
       const leaseB = acquireSpendLedgerOwner(other);

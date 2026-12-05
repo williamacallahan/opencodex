@@ -43,7 +43,7 @@ export class TrimHome {
     this.previous = process.env.OPENCODEX_HOME;
     this.home = realpathSync(mkdtempSync(join(tmpdir(), "ocx-trim-")));
     process.env.OPENCODEX_HOME = this.home;
-    mkdirSync(join(this.home, "usage-archive"));
+    mkdirSync(join(this.home, "usage-archive"), { mode: 0o700 });
     this.lease = acquireSpendLedgerOwner(this.home);
     setArchiveStorageProbeForTests({ platform: "linux", mountOf: path => (path === this.archiveDir ? ARCHIVE_MOUNT : HOME_MOUNT) });
   }

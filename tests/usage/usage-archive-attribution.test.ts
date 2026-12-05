@@ -87,7 +87,7 @@ beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
   home = mkdtempSync(join(tmpdir(), "ocx-archive-attribution-"));
   process.env.OPENCODEX_HOME = home;
-  mkdirSync(join(home, "usage-archive"));
+  mkdirSync(join(home, "usage-archive"), { mode: 0o700 });
   resetUsageReadCacheForTests();
 });
 

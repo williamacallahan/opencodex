@@ -48,7 +48,7 @@ beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
   home = realpathSync(mkdtempSync(join(tmpdir(), "ocx-ledger-startup-")));
   process.env.OPENCODEX_HOME = home;
-  mkdirSync(join(home, "usage-archive"));
+  mkdirSync(join(home, "usage-archive"), { mode: 0o700 });
   setArchiveStorageProbeForTests({ platform: "linux", mountOf: path => (path === join(home, "usage-archive") ? ARCHIVE_MOUNT : HOME_MOUNT) });
   setUsageLedgerStartupTestOptions({ spawn: heldWorker });
   upstreamRequests = 0;
