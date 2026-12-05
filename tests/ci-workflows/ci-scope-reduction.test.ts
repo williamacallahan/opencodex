@@ -79,6 +79,8 @@ function term(source: string, inputs: SelectionInputs): string | boolean {
   if (text === "github.event_name") return inputs.event_name;
   if (text === "github.event.inputs.lane") return inputs.lane ?? "";
   if (text === "github.ref") return inputs.ref ?? "";
+  if (text === "github.ref_name") return (inputs.ref ?? "").replace(/^refs\/heads\//, "");
+  if (text === "github.event.repository.default_branch") return "main";
   if (text === "always()") return true;
   const output = /^needs\.changes\.outputs\.([a-z-]+)$/.exec(text);
   if (output) {
@@ -328,35 +330,35 @@ describe("the dispatch trigger", () => {
   });
 });
 
-test.skipIf(process.platform === "win32")("the unavoidable selector refuses non-dev manual dispatches", () => {
+test.skipIf(process.platform === "win32")("the unavoidable selector refuses manual dispatches from other than the default branch", () => {
   const selector = jobs["select-windows-runner"]!;
   expect(selector.if).toBeUndefined();
   expect(selector.needs).toBeUndefined();
   const guard = selector.steps?.find(step => step.name === "Validate dispatch source");
   expect(guard?.shell).toBe("bash");
-  expect(guard?.env).toEqual({ EVENT_NAME: "${{ github.event_name }}", REF: "${{ github.ref }}" });
+  expect(guard?.env).toEqual({ EVENT_NAME: "${{ github.event_name }}", REF: "${{ github.ref }}", DEFAULT_BRANCH: "${{ github.event.repository.default_branch }}" });
   expect(guard?.run).toBeDefined();
   expect(guard?.run).not.toContain("${{");
   for (const [event, ref, expected] of [
-    ["workflow_dispatch", "refs/heads/main", 1],
+    ["workflow_dispatch", "refs/heads/dev", 1],
     ["workflow_dispatch", "refs/heads/feature", 1],
-    ["workflow_dispatch", "refs/heads/dev", 0],
+    ["workflow_dispatch", "refs/heads/main", 0],
     ["pull_request", "refs/pull/1/merge", 0],
   ] as const) {
-    const result = Bun.spawnSync(["/bin/bash", "-e", "-c", guard!.run!], { env: { EVENT_NAME: event, REF: ref } });
+    const result = Bun.spawnSync(["/bin/bash", "-e", "-c", guard!.run!], { env: { EVENT_NAME: event, REF: ref, DEFAULT_BRANCH: "main" } });
     expect(result.exitCode, `${event} ${ref}`).toBe(expected);
   }
 });
 
-test("Windows claim diagnostic is dev-only and bypasses the full graph", () => {
+test("Windows claim diagnostic is default-branch-only and bypasses the full graph", () => {
   const lane = "windows-native-claim";
   expect(workflow.on?.workflow_dispatch?.inputs?.lane?.options).toContain(lane);
   const diagnostic = jobs[lane]!;
   expect(diagnostic["runs-on"]).toBe("windows-latest");
   expect(diagnostic.needs).toBeUndefined();
-  const base = { ci: "false", native: "false", event_name: "workflow_dispatch", ref: "refs/heads/dev", lane };
+  const base = { ci: "false", native: "false", event_name: "workflow_dispatch", ref: "refs/heads/main", lane };
   expect(evaluate(diagnostic.if!, base)).toBe(true);
-  for (const variation of [{ event_name: "pull_request" }, { event_name: "push" }, { ref: "refs/heads/main" }, { lane: "all" }, { lane: "release-gates" }, { lane: "macos-control" }, { lane: "" }]) {
+  for (const variation of [{ event_name: "pull_request" }, { event_name: "push" }, { ref: "refs/heads/dev" }, { lane: "all" }, { lane: "release-gates" }, { lane: "macos-control" }, { lane: "" }]) {
     expect(evaluate(diagnostic.if!, { ...base, ...variation })).toBe(false);
   }
   expect(evaluate(changes!.if!, base)).toBe(false);
