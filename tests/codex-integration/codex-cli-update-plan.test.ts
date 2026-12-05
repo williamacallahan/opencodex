@@ -15,6 +15,7 @@ import {
   type CodexCliInstallReport,
 } from "../../src/codex/cli-install-provenance";
 import {
+  CODEX_CLI_PACKAGE,
   CODEX_CLI_REGISTRY,
   codexCliUpdatePlanId,
   createCodexCliUpdatePlan,
@@ -1023,6 +1024,10 @@ describe("registry configuration isolation", () => {
       expect(result.signal).toBeNull();
       expect(result.status === 0 || result.status === 1).toBe(true);
       expect(result.stderr).not.toContain("double-loading config");
+      // A Windows command processor can exit normally without reaching npm.
+      expect(JSON.parse(result.stdout)).toMatchObject(result.status === 0
+        ? { name: CODEX_CLI_PACKAGE }
+        : { error: { code: "ENOTCACHED" } });
       // Anything npm persisted was inside the owned root and is removed with it;
       // the disposable HOME stays completely empty (no ~/.npm, no ~/.npmrc, no _logs).
       for (const name of ownedDuringRun) {
