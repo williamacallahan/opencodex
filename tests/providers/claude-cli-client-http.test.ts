@@ -430,7 +430,13 @@ test("image requests retain Responses history and Chat tool results through CLI 
     expect(response.status).toBe(200);
     // An empty 200 body is the failure to explain: keep what the response held instead of a bare parse error.
     const text = await response.text();
-    try { return JSON.parse(text) as any; } catch (error) {
+    try {
+      const value = JSON.parse(text) as any;
+      // A failed Responses turn is still HTTP 200; surface its error instead of an empty replay.
+      if (value.status === "failed") throw new Error(`${path} turn failed: ${JSON.stringify(value.error).slice(0, 300)}`);
+      return value;
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith(`${path} turn failed`)) throw error;
       throw new Error(`${path} answered 200 with a ${text.length}-byte body that is not JSON (${response.headers.get("content-type")}): ${text.slice(0, 200)}`, { cause: error });
     }
   };

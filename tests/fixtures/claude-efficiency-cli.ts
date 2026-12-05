@@ -9,10 +9,16 @@ const frame = JSON.parse(input.trim());
 const emit = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\n");
 // Echo only the owned synthetic replay for the request-parser regression. No vendor account or socket.
 if (process.argv[4] === "image-replay") {
-  emit({ type: "system", subtype: "init", mcp_servers: [{ name: "opencodex", status: "connected" }] });
-  emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(frame.message.content) } } });
-  // process.exit() can drop a pending asynchronous write to a pipe, so the exit waits for the write's callback.
-  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", usage: { input_tokens: 2, output_tokens: 4 } }) + "\n", () => process.exit(0));
+  // The replay frame is ~300 KB for the long-history case. Bun can report a later small pipe write
+  // complete while an earlier large one is still pending, so exiting on the last write's callback
+  // truncated the replay mid-frame. Each frame therefore waits for its own completion before the next
+  // write, and the exit follows only after the last one.
+  const send = (value: unknown) => new Promise<void>((resolve, reject) =>
+    process.stdout.write(JSON.stringify(value) + "\n", error => error ? reject(error) : resolve()));
+  await send({ type: "system", subtype: "init", mcp_servers: [{ name: "opencodex", status: "connected" }] });
+  await send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(frame.message.content) } } });
+  await send({ type: "result", subtype: "success", usage: { input_tokens: 2, output_tokens: 4 } });
+  process.exit(0);
 }
 const current = frame.message.content.at(-1).text as string;
 const mcpPath = args[args.indexOf("--mcp-config") + 1];
