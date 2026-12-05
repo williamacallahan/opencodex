@@ -121,7 +121,9 @@ async function isAccountRefusal(response: Response, signal?: AbortSignal, decode
     if ("code" in error && error.code != null
       && (typeof error.code !== "string" || !["subscription_required", "insufficient_quota", "permission_denied", "oauth_org_not_allowed", ORG_OAUTH_REFUSED_CODE].includes(error.code))) return false;
     // The organization refuses subscription OAuth (a lapsed renewal reads the same): an account-scoped verdict.
-    if (error.type === "oauth_org_not_allowed" || ("code" in error && (error.code === "oauth_org_not_allowed" || error.code === ORG_OAUTH_REFUSED_CODE))) return true;
+    if (error.type === "oauth_org_not_allowed" || ("code" in error && error.code === "oauth_org_not_allowed")) return true;
+    // Anthropic's code names the organization, but a contradictory type keeps it terminal.
+    if ("code" in error && error.code === ORG_OAUTH_REFUSED_CODE) return error.type === "permission_error";
     const message = error.message.trim();
     if (error.type === "permission_error" && /^(?:Your account does not have access to Claude Code|Your (?:Claude )?subscription (?:has expired|is (?:expired|inactive))|Your account does not have an active subscription|OAuth authentication is (?:currently )?not allowed for this organi[sz]ation)[.!]?$/i.test(message)) return true;
     return (error.type === "billing_error" || error.type === "permission_error")
@@ -130,6 +132,11 @@ async function isAccountRefusal(response: Response, signal?: AbortSignal, decode
     // Malformed, over-limit, interrupted and unreadable error bodies are never authority.
     return false;
   }
+}
+
+/** The account-refusal verdict a settlement already read for this response; false when none read it. */
+export function anthropicAccountRefusalVerdict(response: Response): Promise<boolean> {
+  return verdicts.get(response) ?? Promise.resolve(false);
 }
 
 export async function rotateAnthropicAccountOnResponseForInstance(

@@ -34,6 +34,7 @@ import type { TurnStringSizes } from "../lib/turn-string-sizes";
 import type { RequestLogContext } from "./request-log";
 import { recordGenerationEvent } from "./request-log-generation-window";
 import { recordLocalFailureDetail } from "./request-log-failure-detail";
+import { captureUpstreamErrorClass } from "./request-log-terminal-status";
 import type { OcxConfig, OcxUsage } from "../types";
 
 export function anthropicUsageToOcx(usage: Rec | undefined): { inputTokens: number; outputTokens: number; cachedInputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number; cacheCreation1hInputTokens?: number } | undefined {
@@ -255,6 +256,8 @@ export function tapAnthropicSseForLog(
             usageAcc = message.usage;
             guard?.onPrefill?.(message);
           }
+          // A relayed refusal keeps its bytes; the row and failure line keep its type and code.
+          if (guard.verbatim.status >= 400 && isRec(message)) captureUpstreamErrorClass(logCtx, message);
         } catch { usageAcc = {}; }
       }
       return { terminalInTail: false, tailClean: true };

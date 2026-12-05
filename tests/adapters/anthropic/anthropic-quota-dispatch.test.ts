@@ -515,6 +515,16 @@ test.each([
   expect(getAnthropicAccountHealthSnapshot(a!)).not.toBeNull();
 });
 
+test("Anthropic's organization code under a contradictory type stays terminal", async () => {
+  const ids = await seed();
+  const response = await post(configFor(() => Response.json({ type: "error", error: { type: "invalid_request_error",
+    code: "oauth_not_allowed_for_organization", message: "model: claude-sonnet-4-5" } }, { status: 403 })));
+  expect(response.status).toBe(403);
+  await response.text();
+  expect(sent).toHaveLength(1);
+  expect(getEligibleAnthropicAccounts()).toEqual(ids);
+});
+
 test.each([
   [`Request denied: ${orgRefused}`, "permission_error"],
   ["Request blocked by content policy", "permission_error"],

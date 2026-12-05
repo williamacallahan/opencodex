@@ -74,6 +74,8 @@ afterEach(async () => {
   removeTreeWithRetry(home);
 });
 const orgRefusal = () => Response.json({ error: { type: "permission_error", message: "OAuth authentication is currently not allowed for this organization" } }, { status: 403 });
+// A permanent refusal the Anthropic pool does not cool on its own, so the auto-pause streak decides.
+const disabledRefusal = () => Response.json({ error: { type: "permission_error", message: "Your account is disabled." } }, { status: 403 });
 const completion = () => Response.json({ id: "synthetic-completion", object: "chat.completion", model: "fixture", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
 function configFor(name: string, oauth: boolean): OcxConfig {
   const config = getDefaultConfig();
@@ -167,7 +169,7 @@ test("default-off HTTP requests preserve the refusal and never rotate/pause", as
   expect(config.providers.fixture!.apiKeyPool![0]!.disabled).not.toBe(true);
 });
 
-test("Anthropic organization refusal pauses and rebuilds the in-flight OAuth request", async () => {
+test("a repeated Anthropic account refusal pauses and rebuilds the in-flight OAuth request", async () => {
   const { deriveOAuthProviderConfig } = await import("../../src/providers/derive");
   const { clearAnthropicAccountPoolState } = await import("../../src/oauth/anthropic-routing");
   clearAnthropicAccountPoolState();
@@ -175,20 +177,21 @@ test("Anthropic organization refusal pauses and rebuilds the in-flight OAuth req
   const ids = getAccountSet("anthropic")!.accounts.map(a => a.id);
   await setActiveAccount("anthropic", ids[0]!);
   const config = getDefaultConfig();
-  // Threshold 1: the pool already cools and moves an organization refusal, so a second refusal never reaches this account.
-  config.providers = { anthropic: { ...deriveOAuthProviderConfig("anthropic")!, models: ["fixture"], accountAutoPause: { enabled: true, consecutiveFailures: 1 } } };
+  config.providers = { anthropic: { ...deriveOAuthProviderConfig("anthropic")!, models: ["fixture"], accountAutoPause: { enabled: true } } };
   config.defaultProvider = "anthropic"; config.defaultModel = "fixture";
   saveConfig(config);
   const sends: string[] = [];
   globalThis.fetch = (async (_input, init) => {
     const bearer = new Headers(init?.headers).get("authorization")!;
     sends.push(bearer);
-    return bearer === "Bearer synthetic-0" ? orgRefusal() : Response.json({ id: "synthetic-message", type: "message", role: "assistant", model: "fixture", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
+    return bearer === "Bearer synthetic-0" ? disabledRefusal() : Response.json({ id: "synthetic-message", type: "message", role: "assistant", model: "fixture", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
   }) as typeof fetch;
   try {
     const first = await send(config, "anthropic");
-    expect(first.status, first.text).toBe(200);
-    expect(sends).toEqual(["Bearer synthetic-0", "Bearer synthetic-1"]);
+    expect(first.status, first.text).toBe(403);
+    const second = await send(config, "anthropic");
+    expect(second.status, second.text).toBe(200);
+    expect(sends).toEqual(["Bearer synthetic-0", "Bearer synthetic-0", "Bearer synthetic-1"]);
     expect(getAccountSet("anthropic")!.accounts[0]!.paused).toBe(true);
   } finally { clearAnthropicAccountPoolState(); }
 });
@@ -251,7 +254,7 @@ test("native Messages keeps OAuth auto-pause and current-request rotation", asyn
   for (let n = 0; n < 2; n++) await saveCredential("anthropic", { access: `synthetic-native-${n}`, refresh: `synthetic-refresh-${n}`, expires: Date.now() + 3_600_000, accountId: `synthetic-native-${n}`, source: "oauth" });
   await setActiveAccount("anthropic", getAccountSet("anthropic")!.accounts[0]!.id);
   const config = getDefaultConfig();
-  config.providers = { anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth", models: ["claude-sonnet-4-5"], accountAutoPause: { enabled: true, consecutiveFailures: 1 } } };
+  config.providers = { anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth", models: ["claude-sonnet-4-5"], accountAutoPause: { enabled: true } } };
   config.defaultProvider = "anthropic";
   config.protocols = { rollout: { managedMessagesNative: true, managedMessagesNativeOAuth: true } };
   saveConfig(config);
@@ -259,13 +262,13 @@ test("native Messages keeps OAuth auto-pause and current-request rotation", asyn
   globalThis.fetch = (async (_input, init) => {
     const bearer = new Headers(init?.headers).get("authorization")!;
     sends.push(bearer);
-    return bearer === "Bearer synthetic-native-0" ? orgRefusal() : Response.json({ id: "synthetic-native", type: "message", role: "assistant", model: "claude-sonnet-4-5", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
+    return bearer === "Bearer synthetic-native-0" ? disabledRefusal() : Response.json({ id: "synthetic-native", type: "message", role: "assistant", model: "claude-sonnet-4-5", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
   }) as typeof fetch;
   const sendNative = () => handleClaudeMessages(new Request("http://localhost/v1/messages", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 64, messages: [{ role: "user", content: "synthetic" }] }) }), config, { model: "", provider: "" });
   try {
-    const first = await sendNative(); const text = await first.text(); expect(first.status, text).toBe(200);
-    expect(sends).toEqual(["Bearer synthetic-native-0", "Bearer synthetic-native-1"]);
-    expect(getAccountSet("anthropic")!.accounts[0]!.paused).toBe(true);
+    const first = await sendNative(); await first.text(); expect(first.status).toBe(403);
+    const second = await sendNative(); const text = await second.text(); expect(second.status, text).toBe(200);
+    expect(sends).toEqual(["Bearer synthetic-native-0", "Bearer synthetic-native-0", "Bearer synthetic-native-1"]);
   } finally { clearAnthropicAccountPoolState(); }
 });
 

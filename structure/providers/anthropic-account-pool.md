@@ -370,7 +370,7 @@ only canonical Fable, Opus, or Sonnet labels after removing terminal controls; u
 JSON `error` envelope has `permission_error` or `billing_error` and a whole-message
 account subscription/Claude Code entitlement or Anthropic credit-balance refusal, or when
 the envelope carries a structured organization refusal: the `oauth_org_not_allowed` type or code,
-or Anthropic's `oauth_not_allowed_for_organization` code. Anthropic sends that code with
+or Anthropic's `oauth_not_allowed_for_organization` code under `permission_error`. Anthropic sends that code with
 `permission_error` and "OAuth authentication is currently not allowed for this organization"
 (also matched as a whole message without the code) when an organization refuses subscription
 OAuth, including after a missed plan renewal; Claude Code displays it as "Your organization has
