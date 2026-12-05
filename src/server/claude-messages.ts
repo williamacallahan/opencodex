@@ -331,7 +331,6 @@ function shouldForwardNativeHeader(name: string, value: string, config: OcxConfi
 import {
   anthropicUsageToOcx,
   estimateClaudeRequestTokens,
-  observeFirstChunk,
   resolvePassthroughBodyGuard,
   sanitizePassthroughToolCallIds,
   tapAnthropicSseForLog,
@@ -427,7 +426,7 @@ async function anthropicNativePassthrough(
     const frames = new MessagesSseFrameContext();
     const firstOutput = logIds ? () => recordFirstOutput(logCtx, logIds.start) : undefined;
     const tapped = tapAnthropicSseForLog(upstream.body, logCtx, finalize, firstOutput ? { ...bodyGuard, onFirstOutput: firstOutput } : bodyGuard, frames, createMessagesSseErrorFilter(frames));
-    return new Response(firstOutput ? observeFirstChunk(tapped, firstOutput, () => logCtx.generationStartedAt !== undefined) : tapped, {
+    return new Response(tapped, {
       status: upstream.status,
       headers: {
         ...rateLimitHeaders,
