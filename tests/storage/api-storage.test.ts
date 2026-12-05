@@ -100,7 +100,8 @@ describe("GET /api/storage", () => {
       // config.toml and live native-main coordination files legitimately land in
       // "other"; compare against the filesystem without fixing their exact count.
       const inventory = inventoryCodexHome(isolatedCodexHome!.path);
-      expect(body.total).toEqual({ bytes: inventory.bytes, fileCount: inventory.fileCount });
+      // On Windows the scan has twice reported two files (512 bytes) fewer than the filesystem holds; the message names every file the walk found.
+      expect(body.total, `scan buckets ${JSON.stringify(body.buckets)} against filesystem ${JSON.stringify(inventory.paths)}`).toEqual({ bytes: inventory.bytes, fileCount: inventory.fileCount });
       const fixturePaths = [
         "archived_sessions/rollout-y.jsonl",
         "config.toml",
