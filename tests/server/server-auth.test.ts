@@ -28,7 +28,7 @@ import {
 } from "../../src/codex/routing";
 import { loadConfig, saveConfig } from "../../src/config";
 import { spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
-import { settleServerAuthFixture, managementHeaders, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
+import { currentServerFixtureConfig, settleServerAuthFixture, managementHeaders, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
 import { clearUpstreamHostHealth, getUpstreamHostHealth, recordUpstreamHostFailure, upstreamHostHealthKey } from "../../src/codex/upstream-host-health";
 import { deriveProviderPresets } from "../../src/providers/derive";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/main-account";
@@ -87,9 +87,15 @@ let managementFixture: ManagementServerFixture | null = null;
 const REMOTE_CATALOG_BYTES = '{"models":[{"slug":"fixture/model","display_name":"Fixture Model","priority":1,"visibility":"list","base_instructions":"Fixture instructions","input_modalities":["text"]}]}';
 const REMOTE_DATA_KEY = "ocx_data_remote_catalog";
 
+const currentHttpConfig = currentServerFixtureConfig(config());
+
+function httpFixtureConfig(hostname?: string): OcxConfig {
+  return { ...structuredClone(currentHttpConfig), hostname };
+}
+
 function remoteCatalogConfig(keyId = "remote-key"): OcxConfig {
   return {
-    ...config("0.0.0.0"),
+    ...httpFixtureConfig("0.0.0.0"),
     port: 0,
     apiKeys: [{ id: keyId, name: "remote", key: REMOTE_DATA_KEY, createdAt: "2026-08-28T00:00:00.000Z" }],
   };
@@ -284,7 +290,7 @@ describe("Responses request identity handoff", () => {
     process.env.OPENCODEX_HOME = TEST_DIR;
     process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
     clearRequestLogsForTests();
-    saveConfig({ ...config("0.0.0.0"), port: 0 });
+    saveConfig({ ...httpFixtureConfig("0.0.0.0"), port: 0 });
 
     const server = startServer(0);
     const url = `http://127.0.0.1:${server.port}/v1/responses`;
@@ -587,7 +593,7 @@ describe("server local API auth", () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    saveConfig(httpFixtureConfig("127.0.0.1"));
 
     const server = startServer(0);
     const loopbackOrigin = `http://127.0.0.1:${server.port}`;
@@ -865,7 +871,7 @@ describe("server local API auth", () => {
     process.env.OPENCODEX_HOME = TEST_DIR;
     process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
     saveConfig({
-      ...config("0.0.0.0"),
+      ...httpFixtureConfig("0.0.0.0"),
       port: 0,
     });
 
@@ -892,7 +898,7 @@ describe("server local API auth", () => {
     process.env.OPENCODEX_HOME = TEST_DIR;
     process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
     saveConfig({
-      ...config("0.0.0.0"),
+      ...httpFixtureConfig("0.0.0.0"),
       port: 0,
     });
 
@@ -942,7 +948,7 @@ describe("server local API auth", () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    saveConfig(httpFixtureConfig("127.0.0.1"));
 
     const server = startServer(0);
     const loopbackOrigin = `http://127.0.0.1:${server.port}`;
@@ -980,7 +986,7 @@ describe("server local API auth", () => {
     process.env.OPENCODEX_HOME = TEST_DIR;
     const extensionOrigin = "chrome-extension://modkelfkcfjpgbfmnbnllalkiogfofh";
     saveConfig({
-      ...config("127.0.0.1"),
+      ...httpFixtureConfig("127.0.0.1"),
       corsAllowOrigins: [extensionOrigin],
     });
     stubModelDiscoveryFor("https://api.example.test");
@@ -1064,7 +1070,7 @@ describe("server local API auth", () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
+    saveConfig(httpFixtureConfig("127.0.0.1"));
 
     const server = startServer(0);
     try {
@@ -1085,7 +1091,7 @@ describe("server local API auth", () => {
 
   describe("management CORS fixture", () => {
     beforeEach(async () => {
-      managementFixture = await startManagementServerFixture(TEST_DIR, config("127.0.0.1"));
+      managementFixture = await startManagementServerFixture(TEST_DIR, httpFixtureConfig("127.0.0.1"));
     });
 
     test("management CORS echoes validated loopback Origin and covers delegated codex-auth responses", async () => {
@@ -1135,7 +1141,7 @@ describe("server local API auth", () => {
   describe("non-loopback management fixture", () => {
     beforeEach(async () => {
       process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
-      managementFixture = await startManagementServerFixture(TEST_DIR, { ...config("0.0.0.0"), port: 0 });
+      managementFixture = await startManagementServerFixture(TEST_DIR, { ...httpFixtureConfig("0.0.0.0"), port: 0 });
     });
 
     test("non-loopback management API allows same-origin GUI requests with API token", async () => {
@@ -1167,7 +1173,7 @@ describe("server local API auth", () => {
     process.env.OPENCODEX_HOME = TEST_DIR;
     process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
     saveConfig({
-      ...config("0.0.0.0"),
+      ...httpFixtureConfig("0.0.0.0"),
       port: 0,
       websockets: true,
     });
@@ -1223,7 +1229,7 @@ describe("server local API auth", () => {
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
     delete process.env.OPENCODEX_API_AUTH_TOKEN;
-    saveConfig({ ...config(), port: 0, websockets: false });
+    saveConfig({ ...httpFixtureConfig(), port: 0, websockets: false });
 
     const server = startServer(0);
     try {
@@ -1335,7 +1341,7 @@ describe("server local API auth", () => {
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
     delete process.env.OPENCODEX_API_AUTH_TOKEN;
-    saveConfig({ ...config(), port: 0 });
+    saveConfig({ ...httpFixtureConfig(), port: 0 });
 
     const server = startServer(0);
     try {
@@ -4203,6 +4209,8 @@ describe("server local API auth", () => {
 });
 
 describe("GET /v1/catalog remote data plane", () => {
+  beforeEach(() => { process.env.OPENCODEX_HOME = TEST_DIR; });
+
   test("management and data-plane routes return byte-identical catalog bodies", async () => {
     saveConfig(remoteCatalogConfig());
     writeRemoteCatalog();
@@ -4377,6 +4385,8 @@ describe("GET /v1/catalog remote data plane", () => {
 });
 
 describe("POST /opencodex-session pairing body bound", () => {
+  beforeEach(() => { process.env.OPENCODEX_HOME = TEST_DIR; });
+
   // This endpoint is reachable without a credential, so the body bound has to hold against a
   // caller who controls the framing. The pre-check reads Content-Length, which the caller
   // chooses: omit it and `Number(null ?? "0")` is 0, or send chunked and there is no header

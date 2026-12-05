@@ -3,6 +3,7 @@ import { managementFetch as fetch } from "../helpers/management-auth";
 import { mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitForNativeMainStartupGate } from "../../src/codex/native-profile-startup";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
@@ -79,6 +80,8 @@ describe("GET /api/storage", () => {
     writeSessionsFixture(isolatedCodexHome!.path);
     const server = startServer(0);
     try {
+      // Enumerate the home twice only after startup has finished creating its coordination files.
+      await waitForNativeMainStartupGate();
       const res = await fetch(new URL("/api/storage", server.url));
       expect(res.status).toBe(200);
       const body = await res.json();
@@ -100,7 +103,8 @@ describe("GET /api/storage", () => {
       // config.toml and live native-main coordination files legitimately land in
       // "other"; compare against the filesystem without fixing their exact count.
       const inventory = inventoryCodexHome(isolatedCodexHome!.path);
-      expect(body.total).toEqual({ bytes: inventory.bytes, fileCount: inventory.fileCount });
+      // On Windows the scan has twice reported two files (512 bytes) fewer than the filesystem holds; the message names every file the walk found.
+      expect(body.total, `scan buckets ${JSON.stringify(body.buckets)} against filesystem ${JSON.stringify(inventory.paths)}`).toEqual({ bytes: inventory.bytes, fileCount: inventory.fileCount });
       const fixturePaths = [
         "archived_sessions/rollout-y.jsonl",
         "config.toml",

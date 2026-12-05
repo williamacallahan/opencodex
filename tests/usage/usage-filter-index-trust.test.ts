@@ -129,6 +129,30 @@ afterEach(async () => {
 });
 
 describe("filtered usage index generation trust", () => {
+  test("the first index read adopts the live ledger without invalidating an empty index", async () => {
+    const first = row("first", "openai", "key-a");
+    writeFileSync(ledgerPath(), first + filler);
+    noteUsageRevision(currentUsageLogRevision());
+    writeFileSync(ledgerPath(), first);
+    const read = await readUsageFilterCandidates({ provider: null, model: null, apiKeyId: "key-a" });
+    try { expect(read?.nextPage()).toEqual([0]); } finally { read?.close(); }
+    const db = new Database(usageFilterIndexPath(testDir), { readonly: true });
+    try {
+      expect(db.query("SELECT value FROM usage_filter_index_meta WHERE key = 'source_invalidations'").get()).toBeNull();
+    } finally { db.close(); }
+  });
+
+  test("an observation during the first ingest still fences its staged rows", async () => {
+    writeFileSync(ledgerPath(), row("before", "openai", "key-a"));
+    setUsageFilterIndexTestHooksForTests({ beforePublish: () => {
+      setUsageFilterIndexTestHooksForTests(null);
+      writeFileSync(ledgerPath(), row("after!", "openai", "key-b"));
+      noteUsageRevision(currentUsageLogRevision());
+    } });
+    const read = await readUsageFilterCandidates({ provider: null, model: null, apiKeyId: "key-b" });
+    try { expect(read?.nextPage()).toEqual([0]); } finally { read?.close(); }
+  });
+
   test.each(["index first", "aggregate first"])('one observed truncation increments the durable counter once (%s)', async order => {
     const first = row("r0", "openai", "key-a");
     writeFileSync(ledgerPath(), first + filler);

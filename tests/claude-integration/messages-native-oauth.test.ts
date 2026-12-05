@@ -33,6 +33,7 @@ import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
+import { saveMessagesListenerConfig } from "../helpers/messages-listener-config";
 
 const ALLOWED_BETA = "interleaved-thinking-2025-05-14";
 const UNKNOWN_BETA = "fixture-unlisted-beta-2099-01-01";
@@ -1201,7 +1202,7 @@ describe("strict Messages OAuth public HTTP transport", () => {
       claudeCode: { strictPassthrough: true, intercept: { enabled: false } },
     } as OcxConfig;
     configure(config);
-    saveConfig(config);
+    saveMessagesListenerConfig(config);
     proxy = (await import("../../src/server")).startServer(0);
   }
 

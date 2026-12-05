@@ -14,6 +14,8 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OcxConfig } from "../../src/types";
+import { withConfigDirHardeningSettled } from "../../src/config/paths";
+import { hardenSecretPath } from "../../src/lib/windows-secret-acl";
 import { isPassiveRead } from "../../src/lib/passive-read";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { linkStorePath } from "../../src/link/paths";
@@ -350,7 +352,11 @@ describe("Remote Link management relay on the Home", () => {
         provider: "mock", model: "test-model", status: 200, durationMs: 1, usageStatus: "unreported", client: "codex_cli" })}\n`;
       const rows = Array.from({ length: 40 }, (_, index) => usage(`r-${index}`, index % 2 === 0 ? LINKED_ID : "other-key"));
       const ledger = join(testHome, "usage.jsonl");
-      writeFileSync(ledger, rows.join(""));
+      // A parent ACL write must not race file setup or change its revision during the reads.
+      await withConfigDirHardeningSettled(testHome, () => {
+        writeFileSync(ledger, rows.join(""));
+        hardenSecretPath(ledger, { required: true });
+      });
       const admin = { headers: { "x-opencodex-api-key": ADMIN_KEY } };
       const homeRead = async (query: string) => settledUsageResponse(() => get(server!.url.origin, `/api/usage${query}`, undefined, admin));
       const own = "?client=codex&device=key&apiKeyId=linked-key";
@@ -359,7 +365,7 @@ describe("Remote Link management relay on the Home", () => {
       expect((await homeRead(scenario === "cold key filter" ? "?range=30d&apiKeyId=other-key" : own)).status).toBe(200);
       const baseline = new Database(usageFilterIndexPath(testHome), { readonly: true });
       try {
-        console.log("[diagnostic] before truncation", scenario, baseline.query("SELECT value FROM usage_filter_index_meta WHERE key = 'source_invalidations'").get());
+        expect(baseline.query("SELECT value FROM usage_filter_index_meta WHERE key = 'source_invalidations'").get()).toBeNull();
       } finally { baseline.close(); }
       writeFileSync(ledger, rows.slice(0, 10).join(""));
       const indexPath = usageFilterIndexPath(testHome);

@@ -891,8 +891,12 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
     const db = openIndexForWrite(dir, path, 0);
     try {
       // Durable on return: after a reboot, a ledger that shrank and regrew could otherwise look valid.
-      withDurableCommit(db, () => db.query(`INSERT INTO ${META_TABLE} (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`)
-        .run(META_KEYS.sourceInvalidations));
+      // An initialized schema is not a ledger snapshot. Fence a published source or an in-flight
+      // writer (including the first one); decide in the same statement as the increment.
+      withDurableCommit(db, () => db.query(`INSERT INTO ${META_TABLE} (key, value)
+        SELECT ?, '1' WHERE EXISTS (SELECT 1 FROM ${META_TABLE} WHERE key = ? AND value <> '')
+        OR EXISTS (SELECT 1 FROM usage_filter_index_writers)
+        ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`).run(META_KEYS.sourceInvalidations, META_KEYS.sourcePath));
     } finally { db.close(); }
     if (pendingInvalidations.get(path)?.ticket === ticket) pendingInvalidations.delete(path);
   } catch (error) {

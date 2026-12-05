@@ -542,7 +542,7 @@ describe("CL-07 task effectiveness producer", () => {
 import { writeFileSync } from "node:fs";
 
 export async function execute() {
-  await Bun.sleep(75);
+  await new Promise(resolve => setImmediate(resolve));
   writeFileSync(${JSON.stringify(settledMarker)}, "settled", "utf8");
   return {
     schemaVersion: 1,
@@ -1205,8 +1205,9 @@ export async function execute() {
     const home = tempHome();
     const paths = ensureLabDirs(home);
     const store = createArtifactStore(paths.artifactsDir);
-    const base = (await runTrustedFabricTask(home)).outcome;
     try {
+      const trustedRun = await runTrustedFabricTask(home);
+      const base = trustedRun.outcome;
       const { artifacts } = observationFromFabricOutcome({
         ...base,
         verifier: {
@@ -1218,7 +1219,6 @@ export async function execute() {
       expect(summaryRef).toBeDefined();
       const text = new TextDecoder().decode(store.get(summaryRef!.digest));
       expect(text.includes(CREDENTIAL_CANARY)).toBe(false);
-      const trustedRun = await runTrustedFabricTask(home);
       persistFabricRunResult({
         ...trustedRun,
         outcome: {
