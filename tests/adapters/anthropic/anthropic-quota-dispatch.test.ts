@@ -495,10 +495,13 @@ test.each([
   expect(sent).toHaveLength(2);
 });
 
-const orgDisabled = "Your organization has disabled Claude subscription access for Claude Code. Use an Anthropic API key instead, or ask your admin to enable access.";
+// Anthropic's refusal recorded on 2026-12-05 (Claude Code shows it as "Your organization has disabled
+// Claude subscription access"), and the same message without its code.
+const orgRefused = "OAuth authentication is currently not allowed for this organization.";
 test.each([
-  { type: "permission_error", message: orgDisabled },
-  { type: "oauth_org_not_allowed", message: orgDisabled },
+  { type: "permission_error", code: "oauth_not_allowed_for_organization", message: orgRefused },
+  { type: "permission_error", message: orgRefused },
+  { type: "oauth_org_not_allowed", message: orgRefused },
   { type: "permission_error", code: "oauth_org_not_allowed", message: "Access denied." },
 ])("organization-disabled 403 rotates and cools the refused account (%#)", async error => {
   const [a, b] = await seed();
@@ -512,8 +515,18 @@ test.each([
   expect(getAnthropicAccountHealthSnapshot(a!)).not.toBeNull();
 });
 
+test("Anthropic's organization code under a contradictory type stays terminal", async () => {
+  const ids = await seed();
+  const response = await post(configFor(() => Response.json({ type: "error", error: { type: "invalid_request_error",
+    code: "oauth_not_allowed_for_organization", message: "model: claude-sonnet-4-5" } }, { status: 403 })));
+  expect(response.status).toBe(403);
+  await response.text();
+  expect(sent).toHaveLength(1);
+  expect(getEligibleAnthropicAccounts()).toEqual(ids);
+});
+
 test.each([
-  [`Request denied: ${orgDisabled}`, "permission_error"],
+  [`Request denied: ${orgRefused}`, "permission_error"],
   ["Request blocked by content policy", "permission_error"],
   ["You do not have permission to access this resource", "permission_error"],
   ["Your account does not have access to this model", "permission_error"],

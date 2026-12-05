@@ -873,7 +873,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   /**
    * True only when a client retry sent `retryDelayMs` from now is sure to leave the refused account:
    * the account is excluded for this route and model for longer than the delay plus a margin (a spent-quota
-   * hold, or no deadline at all: paused, needs reauth, unusable credential), and every admissible
+   * hold, an account-refusal hold, or no deadline at all: paused, needs reauth, unusable credential), and every admissible
    * account can still authenticate then (a refresh grant, or an access token outlasting the refresh skew).
    * Read-only; false whenever either fact is not proven.
    */
@@ -886,7 +886,10 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const refused = anthropicAdmissionFor(refusedAccountId, now, model, set);
     if (refused.recoverable) {
       const hold = refused.kind === "held" ? refused.hold : null;
-      if (hold?.quota !== true || hold.until < horizon) return false;
+      // An account refusal (403) ends only on expiry, an operator clear or a new credential; no usage reading lifts it.
+      const refusal = upstreamHealth.get(refusedAccountId);
+      const accountRefused = refusal?.refusalStatus === 403 && refusal.cooldownUntil >= horizon;
+      if (!accountRefused && (hold?.quota !== true || hold.until < horizon)) return false;
     }
     // Every candidate must still authenticate at the retry: admission uses a stored token only while it outlasts the refresh skew.
     return candidates.length > 0 && candidates.every(id => {

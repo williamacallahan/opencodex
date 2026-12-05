@@ -78,6 +78,9 @@ const KNOWN_UPSTREAM_ERROR_TYPES: ReadonlySet<string> = new Set([
   "RESOURCE_EXHAUSTED", "INTERNAL", "UNAVAILABLE", "DEADLINE_EXCEEDED",
 ]);
 
+/** Anthropic codes that refuse the account itself; printed because cause alone reads as a rejected credential. */
+const ACCOUNT_REFUSAL_CODES: ReadonlySet<string> = new Set(["oauth_not_allowed_for_organization", "oauth_org_not_allowed"]);
+
 /** Bare top-level error codes worth keeping: the rate-limit and overload classes recognizedUpstreamError maps, plus server_error. */
 const KNOWN_BARE_ERROR_CODES: ReadonlySet<string> = new Set([
   "rate_limit_exceeded", "rate_limit_error", "server_is_overloaded", "overloaded_error", "server_error",
@@ -178,8 +181,8 @@ export function warnUpstreamFailures(input: {
     const type = terminalType ?? (attemptType === undefined ? undefined : upstreamDiagnosticLogFields({ upstreamErrorType: attemptType }).upstreamErrorType);
     // Quota codes print too: cause says rate-limit for every 429, and only the code tells an
     // operator that the account is spent rather than briefly throttled.
-    const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode))
-      ? rawCode : index === lastIndex && input.errorCode === "account_quota_retry" ? input.errorCode : undefined;
+    const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode) || ACCOUNT_REFUSAL_CODES.has(rawCode))
+      ? rawCode : index === lastIndex && (input.errorCode === "account_quota_retry" || input.errorCode === "account_refusal_retry") ? input.errorCode : undefined;
     const refusal = input.localRefusals?.[index];
     const validCause = FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : undefined;
     recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
@@ -190,6 +193,11 @@ export function warnUpstreamFailures(input: {
 export function captureUpstreamTerminalDiagnostics(logCtx: TerminalStatusContext, json: UpstreamErrorPayload): void {
   captureTerminalHttpStatus(logCtx, json);
   noteStructuredQuotaTerminal(logCtx, json);
+  captureUpstreamErrorClass(logCtx, json);
+}
+
+/** The bounded error type and code of an upstream error body, for the request row and the failure line. */
+export function captureUpstreamErrorClass(logCtx: TerminalStatusContext, json: UpstreamErrorPayload): void {
   noteBoundedDiagnostic(logCtx, "upstreamErrorCode",
     json.error?.code ?? json.last_error?.code ?? json.response?.error?.code
       // A bare top-level code (new in 2.83.0) has no envelope contract, so only a known class is kept.

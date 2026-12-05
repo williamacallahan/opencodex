@@ -585,6 +585,42 @@ describe("native pooled Messages dispatch", () => {
     expect(row.attempts?.[1]?.recoveryKinds).toEqual(["oauth-account-403"]);
   });
 
+  // Anthropic's 403 when the account's organization refuses subscription OAuth (recorded 2026-12-05).
+  const orgRefusal = () => Response.json({ type: "error", error: { type: "permission_error",
+    code: "oauth_not_allowed_for_organization", message: "OAuth authentication is currently not allowed for this organization." } }, { status: 403 });
+
+  test("an organization OAuth refusal cools the account and moves the turn to another", async () => {
+    const ids = await seed(2);
+    const config = fixtureConfig();
+    config.anthropicAccountPool = { enabled: true };
+    config.providers.anthropic!.fetch = (async (input, init) => {
+      sent.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+      return sent.length === 1 ? orgRefusal() : Response.json(MESSAGE);
+    }) as typeof fetch;
+
+    const { response, row } = await send(config, { ...BODY, stream: false });
+
+    expect(response.status).toBe(200);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.headers.get("authorization")).not.toBe(sent[0]!.headers.get("authorization"));
+    expect(row.attempts?.[1]?.recoveryKinds).toEqual(["oauth-account-403"]);
+    expect(getAnthropicAccountHealthSnapshot(ids[0]!)).not.toBeNull();
+  });
+
+  test("a terminal organization OAuth refusal records its upstream type and code", async () => {
+    await seed(1);
+    const config = fixtureConfig();
+    config.providers.anthropic!.fetch = (async (input, init) => {
+      sent.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+      return orgRefusal();
+    }) as typeof fetch;
+
+    const { response, row } = await send(config, { ...BODY, stream: false });
+
+    expect(response.status).toBe(403);
+    expect(row).toMatchObject({ upstreamErrorType: "permission_error", upstreamErrorCode: "oauth_not_allowed_for_organization" });
+  });
+
   test("two conversations retain sticky account routing after global selection moves", async () => {
     await seed(2);
     const config = fixtureConfig();
@@ -1231,8 +1267,8 @@ describe("strict Messages OAuth public HTTP transport", () => {
 
   for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
     for (const kind of ["revoked", "entitlement", "shared-quota", "transient-rate"] as const) {
-      // A generation request refused on shared quota is answered with a retryable hold (T1).
-      if (kind === "shared-quota" && !path.endsWith("count_tokens")) continue;
+      // A generation request refused on shared quota (T1) or by an account refusal (T11) is answered with a retryable hold.
+      if ((kind === "shared-quota" || kind === "entitlement") && !path.endsWith("count_tokens")) continue;
       test(`strict gzip ${kind} settles the sticky account only for the next request on ${path}`, async () => {
         await seed(2);
         const status = kind === "revoked" ? 401 : kind === "entitlement" ? 403 : 429;
@@ -1366,6 +1402,46 @@ describe("strict Messages OAuth public HTTP transport", () => {
       expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
       for (const [headerName, value] of Object.entries(headers)) expect(response.headers.get(headerName)).toBe(value);
     };
+
+    // Anthropic's 403 when the account's organization refuses subscription OAuth (recorded 2026-12-05).
+    const orgRefusalBytes = encode('{"type":"error","error":{"type":"permission_error","code":"oauth_not_allowed_for_organization","message":"OAuth authentication is currently not allowed for this organization."}}');
+    const orgRefused = () => new Response(orgRefusalBytes, { status: 403, headers: { "content-type": "application/json" } });
+
+    test("T11: an organization OAuth refusal is answered with the retryable hold and the retry is served by another account", async () => {
+      const [refusedId] = await seed(2);
+      let refusing = false;
+      await launch(entry => entry.headers.get("authorization") === bearerOf(0) && refusing ? orgRefused() : served());
+      const session = "fixture-org-refusal";
+      const warm = await asSession(session);
+      expect(warm.status).toBe(200); await warm.arrayBuffer();
+      refusing = true;
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      const refused = await asSession(session);
+      await expectRetryableHold(refused);
+      const heldLines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes("upstream failure") && line.includes("status=429"));
+      warn.mockRestore();
+      expect(heldLines).toHaveLength(1);
+      expect(heldLines[0]).toContain("code=account_refusal_retry");
+      expect(getAnthropicAccountHealthSnapshot(refusedId!)).not.toBeNull();
+      const retry = await asSession(session);
+      expect(retry.status).toBe(200); await retry.arrayBuffer();
+      expect(bearers()).toEqual([bearerOf(0), bearerOf(0), bearerOf(1)]);
+    });
+
+    test("T12: an organization OAuth refusal with no account to serve the retry is forwarded unchanged with its type and code logged", async () => {
+      const [refusedId] = await seed(1);
+      await launch(() => orgRefused());
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      const refused = await asSession("fixture-org-refusal-alone");
+      expect(refused.status).toBe(403);
+      expect(new Uint8Array(await refused.arrayBuffer())).toEqual(orgRefusalBytes);
+      const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes("upstream failure"));
+      warn.mockRestore();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("status=403 type=permission_error code=oauth_not_allowed_for_organization");
+      expect(getRequestLogEntries().findLast(row => row.status === 403)).toMatchObject({ upstreamErrorType: "permission_error", upstreamErrorCode: "oauth_not_allowed_for_organization" });
+      expect(getAccountSet("anthropic")!.accounts.find(account => account.id === refusedId)?.paused).not.toBe(true);
+    });
 
     test("T1: a streamed, gzip-refused turn is answered with a clean retryable hold and the retry is served by another account", async () => {
       await seed(2);

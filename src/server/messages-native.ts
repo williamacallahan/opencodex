@@ -4,6 +4,7 @@ import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
 import { isRec, type Rec } from "../claude/inbound-records";
 import { observeNativePromptCacheSend, confirmNativePromptCachePrefill, observeNativePromptCacheFinish, observeNativePromptCacheResponse, nativePromptCacheObservation } from "./prompt-cache-observer";
 import { upstreamErrorIsLocal } from "./request-log-failure-detail";
+import { captureUpstreamErrorClass } from "./request-log-terminal-status";
 import { boundedMessagesDisplayCount, ownedDisabledModelResponse, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
 import { attachCredentialMask, responseCredentialMask, type CredentialMask } from "../lib/outbound-credential-registry";
 import { attachComboFailureEvidence, isProxyError, markProxyError } from "../lib/client-error-body";
@@ -30,7 +31,7 @@ import { createInferenceSendBudget } from "./inference/context";
  * Loaded lazily by `claude-messages.ts` only when the switch is on and a route is eligible.
  */
 import { resolveAnthropicModelRouteForInstance } from "../oauth/anthropic-model-routes";
-import { bindAnthropicRefusalCredentialForSend, carryAnthropicRefusalCredential, rotateAnthropicAccountOnResponseForInstance } from "../oauth/anthropic-account-refusal";
+import { bindAnthropicRefusalCredentialForSend, anthropicAccountRefusalVerdict, carryAnthropicRefusalCredential, rotateAnthropicAccountOnResponseForInstance } from "../oauth/anthropic-account-refusal";
 import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIsCurrent,
   type AnthropicPhysicalSendOwnership } from "../oauth/anthropic-send-ownership";
 import { anthropicModelQuotaFor } from "../oauth/anthropic-model-quota";
@@ -1174,22 +1175,29 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   const quotaKind = isStrictIntegrity && response.status === 429 && oauthBinding && !isCountTokens
     && logCtx.client === "claude_code" && !req.signal.aborted && !upstream.signal.aborted
     ? classifyAnthropic429(response.headers) : undefined;
-  const freshRoute = (quotaKind === "shared-quota" || quotaKind === "family-quota") && oauthBinding && nativeOAuthRouteIsCurrent(oauthBinding)
+  // The integrity settlement above already classified and cooled an account-scoped 403.
+  const accountRefused = isStrictIntegrity && response.status === 403 && oauthBinding && !isCountTokens
+    && logCtx.client === "claude_code" && !req.signal.aborted && !upstream.signal.aborted
+    && await anthropicAccountRefusalVerdict(response);
+  const freshRoute = (quotaKind === "shared-quota" || quotaKind === "family-quota" || accountRefused) && oauthBinding && nativeOAuthRouteIsCurrent(oauthBinding)
     ? resolveAnthropicModelRouteForInstance(oauthBinding.instance, config, route.modelId) : undefined;
   releaseRetainedRequest();
 
   dispatchMask ??= responseCredentialMask(response, commitHeaders);
   if (isStrictIntegrity) {
     settleDistributedFailure();
-    // A quota refusal whose retry is sure to leave the refused account is answered with a retryable hold.
+    // A quota or account refusal whose retry is sure to leave the refused account is answered with a retryable hold.
     // Every condition fails closed to forwarding the upstream refusal: a verified Claude Code client, a
     // live caller, the route still current and re-resolved, and the routing owner's proof of an alternate.
     if (freshRoute && !freshRoute.error && oauthBinding
       && anthropicRoutingFor(nativeInstance!).anthropicRetryHasAlternate(Date.now(), freshRoute.decision, route.modelId, oauthBinding.snapshot.accountId, QUOTA_RETRY_HINT_DELAY_MS)) {
       discard(response);
       cleanupAbort();
-      logCtx.errorCode = "account_quota_retry";
-      const retryable = markProxyError(fail(429, "The Claude account serving this session reached its usage limit; retry to continue on another account.", "rate_limit_error"));
+      logCtx.errorCode = accountRefused ? "account_refusal_retry" : "account_quota_retry";
+      const holdMessage = accountRefused
+        ? "Anthropic refused the Claude account serving this session; retry to continue on another account."
+        : "The Claude account serving this session reached its usage limit; retry to continue on another account.";
+      const retryable = markProxyError(fail(429, holdMessage, "rate_limit_error"));
       retryable.headers.set("retry-after", formatClientRetryAfter(QUOTA_RETRY_HINT_DELAY_MS / 1000)!);
       return retainUpstreamMessagesRequestId(retryable, response.headers);
     }
@@ -1240,7 +1248,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       upstream.abort();
       return fail(499, "Client cancelled request", "api_error");
     }
-    return retainUpstreamMessagesRequestId(attachCredentialMask(nativeMessagesErrorResponse(response, bodyText, finishLog, route.providerName, activeProvider), dispatchMask), response.headers);
+    return retainUpstreamMessagesRequestId(attachCredentialMask(nativeMessagesErrorResponse(response, bodyText, logCtx, finishLog, route.providerName, activeProvider), dispatchMask), response.headers);
   }
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
@@ -1461,12 +1469,13 @@ function isNativeOverflowError(error: Rec, message: string): boolean {
  * Messages path, so a client sees the same contract on either lane: transient 5xx become 529
  * with a retry hint, and a proxy-side replay refusal keeps its no-retry marking.
  */
-function nativeMessagesErrorResponse(response: Response, bodyText: string, finishLog: NativeMessagesFinishLog, providerName: string, provider: OcxProviderConfig): Response {
+function nativeMessagesErrorResponse(response: Response, bodyText: string, logCtx: RequestLogContext, finishLog: NativeMessagesFinishLog, providerName: string, provider: OcxProviderConfig): Response {
   let upstreamType: string | undefined;
   let upstreamCode: string | undefined;
   let upstreamMessage: string | undefined;
   try {
     const parsed = JSON.parse(bodyText) as Rec;
+    captureUpstreamErrorClass(logCtx, parsed);
     const details = isRec(parsed.error) ? parsed.error : parsed;
     if (typeof details.type === "string") upstreamType = details.type;
     if (typeof details.code === "string") upstreamCode = details.code;
