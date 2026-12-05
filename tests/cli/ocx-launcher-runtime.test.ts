@@ -762,7 +762,7 @@ describe("real PATH Bun validation", () => {
     const root = pathFixtureRoot("ocx-path-bun-");
     try {
       const first = join(root, "first"), last = join(root, "last");
-      mkdirSync(first); mkdirSync(last);
+      mkdirSync(first, { mode: 0o700 }); mkdirSync(last, { mode: 0o700 });
       const name = process.platform === "win32" ? "bun.exe" : "bun";
       writeFileSync(join(first, name), "not bun");
       if (process.platform === "win32") copyFileSync(process.execPath, join(last, name));
@@ -793,7 +793,7 @@ let sharedPathBun: { root: string; dir: string; bun: string } | undefined;
 
 async function createWarmPathBun(): Promise<void> {
   const root = realpathSync.native(pathFixtureRoot("ocx-path-launcher-bun-"));
-  const dir = join(root, "path"); mkdirSync(dir);
+  const dir = join(root, "path"); mkdirSync(dir, { mode: 0o700 });
   const bun = join(dir, process.platform === "win32" ? "bun.exe" : "bun");
   copyFileSync(process.execPath, bun);
   chmodSync(bun, 0o755);
@@ -847,7 +847,7 @@ function launcherFallbackFixture(mode: "missing" | "bundled" | "repair" | "broke
     const shared = mode !== "none" && mode !== "rejected";
     if (shared && !sharedPathBun) throw new Error("the shared PATH Bun is created by the activation suite's beforeAll");
     const pathDir = shared ? sharedPathBun!.dir : join(root, "path");
-    if (!shared) mkdirSync(pathDir);
+    if (!shared) mkdirSync(pathDir, { mode: 0o700 });
     const pathBun = join(pathDir, process.platform === "win32" ? "bun.exe" : "bun");
     if (mode === "rejected") {
       writeFileSync(pathBun, '#!/bin/sh\nprintf "2.0.0\\n"\n#' + "x".repeat(REAL_BUN_MIN_BYTES));

@@ -72,7 +72,7 @@ describe("bundledBunPath / durableBunPath", () => {
     // The PATH fixture needs trusted ancestors (see trustedPathRoot); everything
     // else in this case (HOME, dotenv, consumer script) stays under tmp.
     const pathDir = join(trustedPathRoot("path-dotenv-"), "path");
-    mkdirSync(pathDir, { recursive: true });
+    mkdirSync(pathDir, { mode: 0o700 });
     const bun = join(pathDir, process.platform === "win32" ? "bun.exe" : "bun");
     copyFileSync(process.execPath, bun);
     chmodSync(bun, 0o755);

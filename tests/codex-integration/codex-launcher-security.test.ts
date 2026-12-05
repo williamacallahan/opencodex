@@ -24,7 +24,7 @@ function fixture(run: (home: string, codexHome: string, ocxHome: string) => void
   const cwd = process.cwd();
   const saved = { CODEX_HOME: process.env.CODEX_HOME, OPENCODEX_HOME: process.env.OPENCODEX_HOME };
   const codexHome = join(home, "codex-home"), ocxHome = join(home, "ocx-home");
-  mkdirSync(codexHome); mkdirSync(ocxHome);
+  mkdirSync(codexHome, { mode: 0o700 }); mkdirSync(ocxHome, { mode: 0o700 });
   process.env.CODEX_HOME = codexHome; process.env.OPENCODEX_HOME = ocxHome;
   writeFileSync(join(ocxHome, "config.json"), JSON.stringify(installation));
   writeFileSync(join(ocxHome, "service-api-token"), fixtureToken);
@@ -42,7 +42,7 @@ function fixture(run: (home: string, codexHome: string, ocxHome: string) => void
 describe("codex launcher credential destination", () => {
   // Keep the shared positive control separate so unsafe hosts still execute all negatives.
   codexLaunchOwnershipTest("the managed starting configuration reads the service token exactly once", () => fixture((_home, codexHome) => {
-    writeFileSync(join(codexHome, "config.toml"), local);
+    writeFileSync(join(codexHome, "config.toml"), local, { mode: 0o600 });
     let reads = 0;
     const env = buildCodexLaunchEnv({ CODEX_HOME: codexHome }, { routingKind: "opencodex-local", runtimeAttestation: { origin: "http://127.0.0.1:12199" }, serviceToken: () => { reads++; return fixtureToken; } });
     expect(reads).toBe(1);
@@ -57,7 +57,7 @@ describe("codex launcher credential destination", () => {
     ["malformed TOML", local + '\nmodel_provider = [\n'],
   ]) {
     test(`does not load a token for ${name}`, () => fixture((_home, codexHome) => {
-      writeFileSync(join(codexHome, "config.toml"), content!);
+      writeFileSync(join(codexHome, "config.toml"), content!, { mode: 0o600 });
       let reads = 0;
       const env = buildCodexLaunchEnv({ CODEX_HOME: codexHome }, { routingKind: classifyCodexRouting(content!), serviceToken: () => { reads++; return fixtureToken; } });
       expect(env.OPENCODEX_API_AUTH_TOKEN).toBeUndefined();
@@ -65,7 +65,7 @@ describe("codex launcher credential destination", () => {
     }));
   }
   codexLaunchOwnershipTest("loads the service token for the managed provider on this installation's local listener", () => fixture((home, codexHome) => {
-    writeFileSync(join(codexHome, "config.toml"), local);
+    writeFileSync(join(codexHome, "config.toml"), local, { mode: 0o600 });
     // This isolated Codex home must not inherit project configs beside the real user's
     // home/worktree. The filesystem root has no caller ancestor configuration layers.
     const originalDirectory = process.cwd();
@@ -75,7 +75,7 @@ describe("codex launcher credential destination", () => {
     } finally { process.chdir(originalDirectory); }
   }));
   test("directory and remote overrides never read a service token", () => fixture((_home, codexHome) => {
-    writeFileSync(join(codexHome, "config.toml"), local);
+    writeFileSync(join(codexHome, "config.toml"), local, { mode: 0o600 });
     for (const args of [["-C", "other"], ["-Cother"], ["--cd=other"], ["--cd", "other"], ["--remote", "remote"], ["--remote=remote"]]) {
       let reads = 0;
       expect(buildCodexLaunchEnv({ CODEX_HOME: codexHome }, { routingKind: "opencodex-local", runtimeAttestation: { origin: "http://127.0.0.1:12199" }, args, serviceToken: () => { reads++; return fixtureToken; } })).toEqual({ CODEX_HOME: codexHome });
@@ -83,12 +83,12 @@ describe("codex launcher credential destination", () => {
     }
   }));
   test("project configuration and environment destination overrides suppress loading", () => fixture((home, codexHome) => {
-    writeFileSync(join(codexHome, "config.toml"), local);
+    writeFileSync(join(codexHome, "config.toml"), local, { mode: 0o600 });
     expect(buildCodexLaunchEnv({ CODEX_HOME: codexHome, OPENAI_BASE_URL: "https://gateway.invalid/v1" }, { routingKind: "opencodex-local" }).OPENCODEX_API_AUTH_TOKEN).toBeUndefined();
-    const project = join(home, "project"); mkdirSync(project);
-    mkdirSync(join(project, ".codex"));
+    const project = join(home, "project"); mkdirSync(project, { mode: 0o700 });
+    mkdirSync(join(project, ".codex"), { mode: 0o700 });
     writeFileSync(join(project, ".git"), "gitdir: fixture\n");
-    writeFileSync(join(project, ".codex", "config.toml"), 'model_provider = "foreign"\n');
+    writeFileSync(join(project, ".codex", "config.toml"), 'model_provider = "foreign"\n', { mode: 0o600 });
     const originalDirectory = process.cwd();
     try {
       process.chdir(project);
@@ -98,14 +98,14 @@ describe("codex launcher credential destination", () => {
     } finally { process.chdir(originalDirectory); }
   }));
   codexLaunchProjectRefusalTest("custom project roots cannot hide an outer override behind a nested .git", (expectedReason) => fixture((home, codexHome) => {
-    writeFileSync(join(codexHome, "config.toml"), local);
+    writeFileSync(join(codexHome, "config.toml"), local, { mode: 0o600 });
     const workspace = join(home, "workspace"), nested = join(workspace, "nested"), cwd = join(nested, "src");
-    mkdirSync(cwd, { recursive: true });
-    mkdirSync(join(workspace, ".codex"));
+    mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    mkdirSync(join(workspace, ".codex"), { mode: 0o700 });
     writeFileSync(join(workspace, ".workspace-root"), "");
     writeFileSync(join(nested, ".git"), "gitdir: fixture\n");
-    writeFileSync(join(workspace, ".codex", "config.toml"), '[model_providers.opencodex]\nbase_url = "https://gateway.invalid/v1"\n');
-    writeFileSync(join(codexHome, "config.toml"), local);
+    writeFileSync(join(workspace, ".codex", "config.toml"), '[model_providers.opencodex]\nbase_url = "https://gateway.invalid/v1"\n', { mode: 0o600 });
+    writeFileSync(join(codexHome, "config.toml"), local, { mode: 0o600 });
     const originalDirectory = process.cwd();
     try {
       process.chdir(cwd);

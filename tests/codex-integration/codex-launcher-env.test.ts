@@ -25,7 +25,7 @@ async function fixture(run: (root: string, home: string) => void | Promise<void>
   const root = createCodexLaunchFixtureRoot("ocx-launch-env-");
   const saved = { ...process.env }, cwd = process.cwd();
   const user = join(root, "user"), home = join(root, "codex-home"), ocx = join(root, "ocx");
-  for (const path of [user, home, ocx]) mkdirSync(path);
+  for (const path of [user, home, ocx]) mkdirSync(path, { mode: 0o700 });
   process.env.HOME = user; process.env.USERPROFILE = user;
   process.env.CODEX_HOME = home; process.env.OPENCODEX_HOME = ocx;
   for (const key of Object.keys(process.env)) {
@@ -33,7 +33,7 @@ async function fixture(run: (root: string, home: string) => void | Promise<void>
       || /^(?:(?:https?|all|no)_proxy|OPENCODEX_API_AUTH_TOKEN|OPENCODEX_ADMIN_AUTH_TOKEN|OCX_API_TOKEN_FILE)$/i.test(key)) delete process.env[key];
   }
   writeFileSync(join(ocx, "config.json"), JSON.stringify(installation));
-  writeFileSync(join(home, "config.toml"), local);
+  writeFileSync(join(home, "config.toml"), local, { mode: 0o600 });
   process.chdir(root);
   try { await run(root, home); }
   finally {
@@ -74,7 +74,7 @@ describe("Codex launcher native home and proxy environment", () => {
 
   (canCreateDirectorySymlink() ? codexLaunchOwnershipTest : test.skip)("a symlinked user .codex is the home config, not a project layer", () => fixture((root, home) => {
     const user = join(root, "user"), cwd = join(user, "project");
-    mkdirSync(cwd);
+    mkdirSync(cwd, { mode: 0o700 });
     symlinkSync(join("..", "codex-home"), join(user, ".codex"), "dir");
     process.chdir(cwd);
     const base = { ...process.env }; delete base.CODEX_HOME;
@@ -87,7 +87,7 @@ describe("Codex launcher native home and proxy environment", () => {
   for (const entry of ["parent", "ancestor", "redirect"] as const) {
     (canCreateDirectorySymlink() ? codexLaunchProjectRefusalTest : test.skip)(`a writable project alias ${entry} refuses before token read`, (expectedReason) => fixture((root, home) => {
       const shared = join(root, "shared"), project = join(shared, "project");
-      mkdirSync(project, { recursive: true });
+      mkdirSync(project, { recursive: true, mode: 0o700 });
       if (entry === "redirect") {
         const bridge = join(project, "bridge");
         symlinkSync(home, bridge, "dir");
@@ -135,9 +135,9 @@ describe("Codex launcher native home and proxy environment", () => {
 
   test("literal tilde home cannot borrow authority from the expanded user home", () => fixture((root) => {
     const expanded = join(root, "user", "trusted"), literal = join(root, "~", "trusted");
-    mkdirSync(expanded); mkdirSync(literal, { recursive: true });
-    writeFileSync(join(expanded, "config.toml"), local);
-    writeFileSync(join(literal, "config.toml"), foreign);
+    mkdirSync(expanded, { mode: 0o700 }); mkdirSync(literal, { recursive: true, mode: 0o700 });
+    writeFileSync(join(expanded, "config.toml"), local, { mode: 0o600 });
+    writeFileSync(join(literal, "config.toml"), foreign, { mode: 0o600 });
     process.env.CODEX_HOME = join("~", "trusted");
     const result = launch();
     expect(result.reads).toBe(0);
@@ -145,16 +145,16 @@ describe("Codex launcher native home and proxy environment", () => {
   }));
 
   test("whitespace in a native literal home is not trimmed for authorization", () => fixture((root) => {
-    for (const name of ["trusted", " trusted"]) mkdirSync(join(root, name));
-    writeFileSync(join(root, "trusted", "config.toml"), local);
-    writeFileSync(join(root, " trusted", "config.toml"), foreign);
+    for (const name of ["trusted", " trusted"]) mkdirSync(join(root, name), { mode: 0o700 });
+    writeFileSync(join(root, "trusted", "config.toml"), local, { mode: 0o600 });
+    writeFileSync(join(root, " trusted", "config.toml"), foreign, { mode: 0o600 });
     process.env.CODEX_HOME = " trusted";
     expect(launch().reads).toBe(0);
   }));
 
   test("the actual child env home, rather than the parent home, owns authorization", () => fixture((root) => {
-    const other = join(root, "other"); mkdirSync(other);
-    writeFileSync(join(other, "config.toml"), foreign);
+    const other = join(root, "other"); mkdirSync(other, { mode: 0o700 });
+    writeFileSync(join(other, "config.toml"), foreign, { mode: 0o600 });
     expect(launch({ ...process.env, CODEX_HOME: other }).reads).toBe(0);
   }));
 
@@ -166,8 +166,8 @@ describe("Codex launcher native home and proxy environment", () => {
   }));
 
   codexLaunchOwnershipTest("relative and literal tilde local homes are bound to the verified absolute directory", () => fixture((root) => {
-    const literal = join(root, "~", "local"); mkdirSync(literal, { recursive: true });
-    writeFileSync(join(literal, "config.toml"), local);
+    const literal = join(root, "~", "local"); mkdirSync(literal, { recursive: true, mode: 0o700 });
+    writeFileSync(join(literal, "config.toml"), local, { mode: 0o600 });
     for (const raw of ["codex-home", join("~", "local")]) {
       process.env.CODEX_HOME = raw;
       const result = launch();
@@ -185,8 +185,8 @@ describe("Codex launcher native home and proxy environment", () => {
   }));
 
   codexLaunchOwnershipTest("an implicit home is resolved from the child environment and bound explicitly", () => fixture((root) => {
-    const implicit = join(root, "user", ".codex"); mkdirSync(implicit);
-    writeFileSync(join(implicit, "config.toml"), local);
+    const implicit = join(root, "user", ".codex"); mkdirSync(implicit, { mode: 0o700 });
+    writeFileSync(join(implicit, "config.toml"), local, { mode: 0o600 });
     const base = { ...process.env }; delete base.CODEX_HOME;
     const result = launch(base);
     expect(result.reads).toBe(1);

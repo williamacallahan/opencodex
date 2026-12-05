@@ -37,7 +37,8 @@ function fixture(run: (f: { root: string; home: string; native: string; wrapper:
 }
 
 function shellCommand() {
-  return spawnSync("/bin/sh", ["-c", "command -v codex"], { env: process.env, encoding: "utf8", timeout: 3000 });
+  // Query the executable without running the installed overlay.
+  return spawnSync("/bin/bash", ["-c", "type -P codex"], { env: process.env, encoding: "utf8", timeout: 3000 });
 }
 
 describe.skipIf(process.platform === "win32")("Unix overlay PATH activation", () => {

@@ -41,7 +41,7 @@ describe("Codex shim install readiness", () => {
     const binDir = join(root, "bin");
     mkdirSync(binDir);
     mkdirSync(join(root, "codex-home"));
-    mkdirSync(join(root, "ocx-home"));
+    mkdirSync(join(root, "ocx-home"), { mode: 0o700 });
     if (process.platform === "win32") writeFileSync(join(binDir, "codex.exe"), "fixture executable");
     try {
       const result = spawnSync(process.execPath, [cliPath, "codex-shim", "install"], {
@@ -165,7 +165,7 @@ describe("Codex shim install readiness", () => {
     const opencodexHome = join(root, "opencodex-home");
     const binDir = join(root, "bin");
     mkdirSync(codexHome);
-    mkdirSync(opencodexHome);
+    mkdirSync(opencodexHome, { mode: 0o700 });
     mkdirSync(binDir);
     try {
       // A base-url-less provider table is the Codex app's own routing placeholder, not an
@@ -226,7 +226,7 @@ describe("Codex shim install readiness", () => {
     const opencodexHome = join(root, "opencodex-home");
     const binDir = join(root, "bin");
     mkdirSync(codexHome);
-    mkdirSync(opencodexHome);
+    mkdirSync(opencodexHome, { mode: 0o700 });
     mkdirSync(binDir);
     try {
       mkdirSync(join(codexHome, "config.toml"));

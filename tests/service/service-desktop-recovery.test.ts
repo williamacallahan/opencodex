@@ -340,6 +340,7 @@ console.log(JSON.stringify({ evidence, result }));`);
   expect(rustBuild.exitCode, `rustc (signal=${rustBuild.signal}):\n${rustBuild.stderr.toString()}${rustBuild.stdout.toString()}\ntoolchain: ${rustc.describe()}`).toBe(0);
   const build = Bun.spawnSync([process.execPath, "build", "--compile", entry, "--outfile", cli], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
   expect(build.exitCode, `bun build (signal=${build.signal}):\n${build.stderr.toString()}${build.stdout.toString()}`).toBe(0);
+  chmodSync(app, 0o700); chmodSync(cli, 0o700);
   const env = { ...process.env, XDG_CONFIG_HOME: join(root, "xdg"), OPENCODEX_HOME: config };
   let child: ReturnType<typeof Bun.spawn> | undefined;
   const foreignSockets: Socket[] = [];

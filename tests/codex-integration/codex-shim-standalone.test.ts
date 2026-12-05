@@ -68,7 +68,7 @@ describe.skipIf(process.platform === "win32")("compiled Unix shim installation a
   function installFixture() {
     const dir = mkdtempSync(join(root, "case-"));
     const home = join(dir, "home");
-    mkdirSync(home);
+    mkdirSync(home, { mode: 0o700 });
     const wrapper = join(dir, "codex");
     const probeEnvFile = join(dir, "probe-env");
     const ensureFile = join(dir, "ensure.json");

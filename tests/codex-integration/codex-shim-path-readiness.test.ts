@@ -60,20 +60,20 @@ describe("connect readiness PATH inspection", () => {
     { kind: "shim symlink", shim: true, symlink: true, executable: false },
     { kind: "ordinary executable", shim: false, symlink: false, executable: true },
     { kind: "shim executable", shim: true, symlink: false, executable: true },
-  ])("$kind agrees with shell command lookup", ({ shim, symlink, executable }) => {
+  ])("$kind agrees with executable PATH lookup", ({ shim, symlink, executable }) => {
     const f = fixture();
-    const content = (isShim: boolean) => `#!/bin/sh\n${isShim ? `# ${marker}\n` : ""}exit 0\n`;
+    const content = (isShim: boolean) => `#!/bin/sh\n${isShim ? `# ${marker}\n` : ""}printf '%s\\n' "$0"\n`;
     const target = symlink ? join(f.root, "package-codex") : f.command;
     fs.writeFileSync(target, content(shim), { mode: executable ? 0o755 : 0o644 });
     if (symlink) fs.symlinkSync(target, f.command);
     fs.writeFileSync(f.fallback, content(!shim));
     const env = { ...process.env, PATH: f.pathValue, OPENCODEX_HOME: join(f.root, "home") };
-    const shell = spawnSync("/bin/sh", ["-c", "command -v codex"], { env, encoding: "utf8", timeout: 3000 });
-    expect(shell.error).toBeUndefined();
-    expect(shell.status).toBe(0);
+    const lookup = spawnSync("/usr/bin/env", ["codex"], { env, encoding: "utf8", timeout: 3000 });
+    expect(lookup.error).toBeUndefined();
+    expect(lookup.status).toBe(0);
     const expectedPath = executable ? f.command : f.fallback;
     const expectedShim = executable ? shim : !shim;
-    expect(shell.stdout.trim()).toBe(expectedPath);
+    expect(lookup.stdout.trim()).toBe(expectedPath);
     const script = `
       const { findFirstCodexOnPath } = await import(${JSON.stringify(scannerModule)});
       const { inspectCodexShimForConnect } = await import(${JSON.stringify(readinessModule)});
@@ -90,18 +90,16 @@ describe("connect readiness PATH inspection", () => {
     expect(child.error).toBeUndefined();
     expect(child.status).toBe(0);
     const output = JSON.parse(child.stdout);
-    expect(output.candidate).toEqual({ path: shell.stdout.trim(), isShim: expectedShim });
+    expect(output.candidate).toEqual({ path: lookup.stdout.trim(), isShim: expectedShim });
     expect(output.result.status).toBe(expectedShim ? "ready" : "missing");
   });
 
   test.skipIf(process.platform === "win32")("a non-executable shim alone is not a PATH command", () => {
     const f = fixture();
     fs.writeFileSync(f.command, `#!/bin/sh\n# ${marker}\n`, { mode: 0o644 });
-    const shell = spawnSync("/bin/sh", ["-c", "command -v codex"], {
-      env: { ...process.env, PATH: f.first }, timeout: 3000,
-    });
-    expect(shell.error).toBeUndefined();
-    expect(shell.status).not.toBe(0);
+    const lookup = spawnSync("/usr/bin/env", ["codex"], { env: { PATH: f.first }, timeout: 3000 });
+    expect(lookup.error).toBeUndefined();
+    expect(lookup.status).toBe(126);
     expect(findFirstCodexOnPath({ pathValue: f.first, wsl: false })).toBeNull();
   });
 
@@ -134,9 +132,9 @@ describe("connect readiness PATH inspection", () => {
     }));
     const env = { ...process.env, OPENCODEX_HOME: home, PATH: f.first };
     if (process.platform !== "win32") {
-      const shell = spawnSync("/bin/sh", ["-c", "command -v codex"], { env, timeout: 3000 });
-      expect(shell.error).toBeUndefined();
-      expect(shell.status).not.toBe(0);
+      const lookup = spawnSync("/usr/bin/env", ["codex"], { env, timeout: 3000 });
+      expect(lookup.error).toBeUndefined();
+      expect(lookup.status).toBe(127);
     }
     const child = spawnSync(process.execPath, ["--eval", READINESS_EVAL_SCRIPT], { env, encoding: "utf8", timeout: 3000, killSignal: "SIGKILL" });
     expect(child.error).toBeUndefined();

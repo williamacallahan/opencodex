@@ -2,16 +2,16 @@ import { createCodexCliTestRoot } from "../helpers/codex-cli-fixture-root";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, connect } from "node:net";
 import { dirname, join } from "node:path";
 import { applyCodexCliUpdate, verifyInstalledCodexVersion, type CodexCliApplyDeps } from "../../src/codex/cli-update-apply";
 import { admitCodexCliUpdateJob, finishCodexCliUpdateJob, runCodexCliUpdateJob, type CodexCliUpdateJobDto } from "../../src/codex/cli-update-job";
 import { createCodexCliUpdatePlan } from "../../src/codex/cli-update-plan";
 import { acquireCodexCliApplyLease } from "../../src/codex/cli-update-lease";
-import { createCodexCliApplyFixture, fixtureNodeToolchain, waitForApplyAdmission, writeFixtureNpmWrapper, type FixturePackCache } from "../helpers/codex-cli-apply-fixture";
+import { createCodexCliApplyFixture, FIXTURE_NPM_ENTRY, fixtureNodeToolchain, waitForApplyAdmission, writeFixtureNpmWrapper, type FixturePackCache } from "../helpers/codex-cli-apply-fixture";
 import { fixtureArtifactSet } from "../helpers/codex-cli-apply-artifact";
-import { repoPath, repoRoot } from "../helpers/repo-root";
+import { repoPath } from "../helpers/repo-root";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { codexCliPlatformBacking } from "../../src/codex/cli-install-provenance";
 import { observeCodexCliFileSet, sameCodexCliFiles } from "../../src/codex/cli-update-files";
@@ -46,18 +46,10 @@ function cli(f: ReturnType<typeof fixture>, args: string[]) {
   const result = spawnSync(fixtureNodeToolchain().node, [repoPath("bin", "ocx.mjs"), "system", "codex-cli-update", ...args, "--json"], {
     cwd: f.root, encoding: "utf8", env: f.env, timeout: 60_000,
   });
-  expect(result.error).toBeUndefined(); expect(result.status).toBe(0);
-  return JSON.parse(result.stdout);
-}
-function fixtureInWorkspaceScratch() {
-  const scratch = join(repoRoot(), ".tmp");
-  mkdirSync(scratch, { recursive: true });
-  const stat = lstatSync(scratch);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync.native(scratch) !== scratch) {
-    throw new Error("workspace .tmp is not a private local directory");
-  }
-  const root = mkdtempSync(join(scratch, "codex-cli-management-e2e-")); roots.push(root);
-  return createCodexCliApplyFixture(root, process.platform, process.arch, undefined, packCache);
+  expect(result.error).toBeUndefined();
+  const answer = JSON.parse(result.stdout);
+  expect(result.status, typeof answer.reason === "string" ? answer.reason : undefined).toBe(0);
+  return answer;
 }
 
 function managementTestEnv(f: ReturnType<typeof fixture>) {
@@ -110,7 +102,7 @@ function startFixtureManagementServer(f: ReturnType<typeof fixture>, port: numbe
   return { child, closed, output: () => output, env };
 }
 
-async function waitForManagementServer(base: string, child: ChildProcess, closed: Promise<unknown>, output: () => string): Promise<void> {
+async function waitForManagementServer(base: string, child: ChildProcess, output: () => string): Promise<void> {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) throw new Error(`fixture server exited early (${child.exitCode}); outputBytes=${Buffer.byteLength(output())}`);
@@ -243,7 +235,7 @@ async function waitForDurableAdmission(configDir: string, requestId: string, tim
 }
 
 function gateFixtureNpmInstall(f: Pick<ReturnType<typeof fixture>, "root">) {
-  const path = join(f.root, "bin", "npm");
+  const path = join(f.root, "bin", FIXTURE_NPM_ENTRY);
   const source = readFileSync(path, "utf8");
   const marker = "const installed = cp.spawnSync(";
   if (source.split(marker).length !== 2) throw new Error("fixture npm wrapper shape changed");
@@ -268,8 +260,7 @@ function gateFixtureNpmInstall(f: Pick<ReturnType<typeof fixture>, "root">) {
     '  if (!fs.existsSync(fixtureGate)) process.exit(85);',
     '}',
   ].join("\n") + "\n";
-  writeFileSync(path, tracedSource.replace(marker, wait + marker), { encoding: "utf8", mode: 0o755 });
-  chmodSync(path, 0o755);
+  writeFileSync(path, tracedSource.replace(marker, wait + marker), { encoding: "utf8" });
 }
 
 async function postFixtureApply(base: string, session: { token: string; csrf: string; origin: string }, body: unknown) {
@@ -292,7 +283,7 @@ test("HTTP fixture npm wrapper returns all metadata under an ESM ancestor", () =
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_COMPILE_CACHE: join(root, "node-cache") };
   for (const key of Object.keys(env)) if (["node_options", "node_path", "node_v8_coverage", "node_redirect_warnings"].includes(key.toLowerCase())) delete env[key];
   for (const [spec, expected] of Object.entries(metadata)) {
-    const result = spawnSync(node, [join(fakeBin, "npm"), "view", spec, "--json"], {
+    const result = spawnSync(node, [join(fakeBin, FIXTURE_NPM_ENTRY), "view", spec, "--json"], {
       cwd: root, env, encoding: "utf8", timeout: 10_000, windowsHide: true,
     });
     expect({ exitCode: result.status, spawnFailed: !!result.error,
@@ -358,7 +349,7 @@ describe.skipIf(!posix)("Codex CLI private-prefix POSIX apply", () => {
   }, 120_000);
 
   test("published Node launcher -> isolated management plan, lost-response apply retry, and CLI status", async () => {
-    const f = fixtureInWorkspaceScratch();
+    const f = fixture();
     const gate = join(f.root, "release-npm-install");
     gateFixtureNpmInstall(f);
     const port = await reserveLoopbackPort();
@@ -371,7 +362,7 @@ describe.skipIf(!posix)("Codex CLI private-prefix POSIX apply", () => {
     let finishOldOwner: (() => void) | undefined;
     let oldOwnerWork: Promise<CodexCliUpdateJobDto | null> | undefined;
     try {
-      await waitForManagementServer(base, server.child, server.closed, server.output);
+      await waitForManagementServer(base, server.child, server.output);
       session = await issueFixtureGuiSession(base);
       for (const [scan, refusal] of [["active", "blocked_active_session"], ["unavailable", "blocked_process_state_unknown"]] as const) {
         writeFileSync(join(f.root, "process-scan-state.json"), JSON.stringify({ scans: [scan] }));
@@ -497,7 +488,7 @@ describe.skipIf(!posix)("Codex CLI private-prefix POSIX apply", () => {
       const restartedPort = await reserveLoopbackPort();
       const restartedBase = `http://127.0.0.1:${restartedPort}`;
       server = startFixtureManagementServer(f, restartedPort, gate);
-      await waitForManagementServer(restartedBase, server.child, server.closed, server.output);
+      await waitForManagementServer(restartedBase, server.child, server.output);
       const restartedSession = await issueFixtureGuiSession(restartedBase);
       const afterRestart = await fetch(`${restartedBase}/api/codex/cli-update/jobs/${oldOwner.job.jobId}`,
         { headers: fixtureSessionHeaders(restartedSession) });
@@ -511,7 +502,7 @@ describe.skipIf(!posix)("Codex CLI private-prefix POSIX apply", () => {
         { outcome: "refused", reason: "late_result", planId: restartPlanId, installedVersion: null,
           targetVersion: null, installerExitCode: null, leaseRetained: false, verificationPid: null,
           cleanupErrors: [] }, configDir);
-      if (lateResult.outcome !== "applied" || staleWrite?.outcome !== "applied") {
+      if (lateResult?.outcome !== "applied" || staleWrite?.outcome !== "applied") {
         throw new Error("late old-generation state overwrote the owner's completed result");
       }
       const afterLate = await fetch(`${restartedBase}/api/codex/cli-update/jobs/${oldOwner.job.jobId}`,
@@ -716,7 +707,7 @@ describe.skipIf(!posix)("Codex CLI private-prefix POSIX apply", () => {
     const f = fixture();
     const mainRoot = join(f.prefix, "lib", "node_modules", "@openai", "codex");
     const sibling = join(f.prefix, "lib", "node_modules", ...f.old.artifacts.backing.installName.split("/"));
-    const nestedScope = join(mainRoot, "node_modules", "@openai"); mkdirSync(nestedScope, { recursive: true });
+    const nestedScope = join(mainRoot, "node_modules", "@openai"); mkdirSync(nestedScope, { recursive: true, mode: 0o700 });
     renameSync(sibling, join(nestedScope, f.old.artifacts.backing.installName.split("/")[1]!));
     const before = readFileSync(join(mainRoot, "package.json"), "utf8");
     const originalFiles = observeCodexCliFileSet([mainRoot]);

@@ -27,7 +27,7 @@ describe("fnm Codex shim discovery", () => {
       const oldHome = process.env.OPENCODEX_HOME;
       try {
         setCodexShimProbeObservationMsForTests(20);
-        mkdirSync(home, { recursive: true });
+        mkdirSync(home, { mode: 0o700 });
         mkdirSync(join(root, "fnm_multishells"), { recursive: true });
         mkdirSync(stableBin, { recursive: true });
         mkdirSync(packageBin, { recursive: true });
@@ -129,7 +129,7 @@ describe("fnm Codex shim discovery", () => {
       const oldPath = process.env.PATH;
       const oldHome = process.env.OPENCODEX_HOME;
       try {
-        mkdirSync(home, { recursive: true });
+        mkdirSync(home, { mode: 0o700 });
         mkdirSync(multishellBin, { recursive: true });
         writeFileSync(join(multishellBin, "codex"), "#!/bin/sh\nexit 0\n", "utf8");
         chmodSync(join(multishellBin, "codex"), 0o755);

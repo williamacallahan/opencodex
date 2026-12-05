@@ -3,6 +3,7 @@ import { codexCliPackedFilename } from "../../src/codex/cli-update-artifacts";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createNpmConfigIsolation, isolatedNpmTarget } from "../../src/codex/cli-update-plan";
+import { shellQuote } from "../../src/service/definition";
 import { fixtureArtifact, fixtureArtifactSet } from "./codex-cli-apply-artifact";
 import type { CodexCliApplyResult } from "../../src/codex/cli-update-apply";
 import { helperPath } from "./repo-root";
@@ -43,20 +44,24 @@ export function privateNpm(root: string, args: string[]) {
   const isolation = createNpmConfigIsolation(work);
   const target = isolatedNpmTarget([...args, "--ignore-scripts", "--no-audit", "--no-fund", "--offline", "--omit=optional"], isolation);
   if (!target) throw new Error("real npm unavailable");
-  const result = spawnSync(target.bin, target.args, { ...target.options, encoding: "utf8", timeout: 60_000,
+  // npm creates additional directories inside the verified prefix. Limit the
+  // umask to the child; other files can share this Bun test process.
+  const [bin, ...npmArgs] = process.platform === "win32"
+    ? [target.bin, ...target.args] as const
+    : ["/bin/sh", "-c", 'umask 022 && exec "$@"', "fixture-npm", target.bin, ...target.args] as const;
+  const result = spawnSync(bin, npmArgs, { ...target.options, encoding: "utf8", timeout: 60_000,
     env: { ...isolation.env, HOME: root, TMPDIR: root } });
   if (result.error || result.status !== 0) throw new Error(`private npm failed: ${result.status} ${result.error?.message ?? ""}\n${result.stderr}`);
   return result;
 }
-/** The same synthetic npm entrypoint used by the published-launcher fixture. */
+export const FIXTURE_NPM_ENTRY = "npm.cjs";
+
+/** Start the synthetic npm process with a private mode before Node initializes its compile cache. */
 export function writeFixtureNpmWrapper(fakeBin: string, node: string, realNpm: string,
   metadata: Record<string, unknown>, packs: Record<string, string>, trace: string): void {
-  // An extensionless Node entrypoint inherits its nearest package's module type.
-  // HTTP fixtures live under this ESM repository; keep only this synthetic bin
-  // CommonJS without changing either installed package's original manifest.
-  writeFileSync(join(fakeBin, "package.json"), JSON.stringify({ private: true, type: "commonjs" }) + "\n");
+  const script = join(fakeBin, FIXTURE_NPM_ENTRY);
   const wrapper = [
-    `#!${node}`, 'const fs = require("node:fs"), path = require("node:path"), cp = require("node:child_process");',
+    'const fs = require("node:fs"), path = require("node:path"), cp = require("node:child_process");',
     `const metadata = ${JSON.stringify(metadata)}, packs = ${JSON.stringify(packs)};`,
     'const args = process.argv.slice(2);',
     'if (args[0] === "view") { if (!metadata[args[1]]) process.exit(81); console.log(JSON.stringify(metadata[args[1]])); process.exit(0); }',
@@ -64,7 +69,10 @@ export function writeFixtureNpmWrapper(fakeBin: string, node: string, realNpm: s
     `if (args[0] !== "install") process.exit(83); fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");`,
     `const installed = cp.spawnSync(${JSON.stringify(node)}, [${JSON.stringify(realNpm)}, ...args], {env:process.env, stdio:"inherit"}); process.exit(installed.status ?? 84);`,
   ].join("\n") + "\n";
-  writeFileSync(join(fakeBin, "npm"), wrapper); chmodSync(join(fakeBin, "npm"), 0o755);
+  writeFileSync(script, wrapper, { mode: 0o600 });
+  const command = join(fakeBin, "npm");
+  writeFileSync(command, `#!/bin/sh\numask 022\nexec ${shellQuote(node)} ${shellQuote(script)} "$@"\n`);
+  chmodSync(command, 0o755);
 }
 export type FixturePackCache = Map<string, { filename: string; bytes: Buffer }>;
 
@@ -75,7 +83,7 @@ export type FixturePackCache = Map<string, { filename: string; bytes: Buffer }>;
 export function createCodexCliApplyFixture(root: string, platform: NodeJS.Platform = process.platform, arch = process.arch, targetNativeSource?: string, packCache?: FixturePackCache) {
   root = realpathSync.native(root);
   const prefix = join(root, "prefix"), home = join(root, "home"), temporaryRoot = join(root, "tmp"), fakeBin = join(root, "bin");
-  for (const dir of [prefix, home, temporaryRoot, fakeBin]) mkdirSync(dir, { recursive: true });
+  for (const dir of [prefix, home, temporaryRoot, fakeBin]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const versions = ["1.0.0", "1.1.0"].map(version => {
     const fixture = fixtureArtifactSet(platform, arch, version);
     if (version === "1.1.0" && targetNativeSource !== undefined) {

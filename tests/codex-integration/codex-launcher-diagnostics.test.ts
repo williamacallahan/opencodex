@@ -170,13 +170,13 @@ $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([Sy
   ] as const) test(`${name} mutation always withholds credentials without reading them`, () => {
     const root = createCodexLaunchFixtureRoot("ocx-diagnostic-negative-");
     const home = join(root, "codex"), ocx = join(root, "ocx"), system = join(root, "system");
-    for (const path of [home, ocx, system]) mkdirSync(path);
+    for (const path of [home, ocx, system]) mkdirSync(path, { mode: 0o700 });
     const cfg = { port: 12199, hostname: "0.0.0.0" }, prior = process.env.OPENCODEX_HOME, cwd = process.cwd();
     process.env.OPENCODEX_HOME = ocx; process.chdir(root);
     const local = 'model_provider="opencodex"\n' + buildProviderTableBlockForTarget(standaloneCodexRoutingTarget(cfg.port, cfg));
     writeFileSync(join(ocx, "config.json"), JSON.stringify(cfg));
     try {
-      writeFileSync(join(home, "config.toml"), addition(local));
+      writeFileSync(join(home, "config.toml"), addition(local), { mode: 0o600 });
       if (name === "system config") {
         writeFileSync(join(system, "requirements.toml"), contents);
         let namespaceReason: string | undefined;

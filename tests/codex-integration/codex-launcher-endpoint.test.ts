@@ -133,7 +133,7 @@ describe("Codex runtime endpoint binding", () => {
 
 function configurationFixture(client: boolean, run: (home: string) => void) {
   const root = createCodexLaunchFixtureRoot("ocx-bound-endpoint-"), home = join(root, "codex"), ocx = join(root, "ocx");
-  mkdirSync(home); mkdirSync(ocx);
+  mkdirSync(home, { mode: 0o700 }); mkdirSync(ocx, { mode: 0o700 });
   const saved = process.env.OPENCODEX_HOME, cwd = process.cwd();
   try {
     process.env.OPENCODEX_HOME = ocx; process.chdir(root);
@@ -145,7 +145,7 @@ function configurationFixture(client: boolean, run: (home: string) => void) {
     const target = client ? validateCodexRoutingTarget({ baseUrl: `${origin}/v1`, requiresAdmissionToken: true, tokenEnv: "OPENCODEX_API_AUTH_TOKEN" })
       : standaloneCodexRoutingTarget(config.port, config);
     writeFileSync(join(ocx, "config.json"), JSON.stringify(config));
-    writeFileSync(join(home, "config.toml"), 'model_provider="opencodex"\n' + buildProviderTableBlockForTarget(target));
+    writeFileSync(join(home, "config.toml"), 'model_provider="opencodex"\n' + buildProviderTableBlockForTarget(target), { mode: 0o600 });
     run(home);
   } finally {
     process.chdir(cwd);
