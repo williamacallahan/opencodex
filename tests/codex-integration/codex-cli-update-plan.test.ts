@@ -1,7 +1,7 @@
 import { createCodexCliTestRoot } from "../helpers/codex-cli-fixture-root";
 import { describe, expect, spyOn, test } from "bun:test";
 
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -64,7 +64,7 @@ const MANAGED: CodexCliInstallReport = Object.freeze({
   packageVersion: "1.0.0",
   shim: { status: "not-tracked", backingKind: null },
   evidence: ["package_manifest", "global_npm_layout"],
-});
+} satisfies CodexCliInstallReport);
 
 function report(overrides: Partial<CodexCliInstallReport> = {}): CodexCliInstallReport {
   return { ...MANAGED, ...overrides } as CodexCliInstallReport;
@@ -198,13 +198,13 @@ describe("Codex CLI update dry-run plan", () => {
     // install; only the registry target and the process scan are stubbed.
     const target: CodexCliUpdateTarget = { kind: "resolved", version: "2.0.0", integrity: "sha512-AAAA" };
     const baselineFs = virtualManagedNpmGlobal();
-    let requested: CodexCliInstallProvenanceDeps | null = null;
+    const requests: CodexCliInstallProvenanceDeps[] = [];
     const baseline = await applicablePlan({
       resolveTarget: () => target,
-      inspect: (d) => { requested = d; return inspectCodexCliInstall({ ...d, ...virtualInspectionDeps(baselineFs) }); },
+      inspect: (d) => { requests.push(d); return inspectCodexCliInstall({ ...d, ...virtualInspectionDeps(baselineFs) }); },
     });
     // The plan is the one caller that pays the bounded content read.
-    expect(requested?.observeInstallContent).toBe(true);
+    expect(requests[0]?.observeInstallContent).toBe(true);
     for (const [path, replacement] of [
       // Same-length byte changes only: the installed version stays "1.2.3" so
       // every mutation leaves the plan applicable and only the bound bytes differ.
@@ -338,7 +338,7 @@ describe("strict Codex app-server process scan", () => {
 describe("registry target resolution", () => {
   function spawnStub(outputs: { status: number | null; stdout: string }[]) {
     let call = 0;
-    return ((_bin: string, args: string[]) => {
+    return (() => {
       const index = call++, version = outputs[0]?.stdout.trim();
       const name = index === 2 ? "@openai/codex-linux-x64" : "@openai/codex";
       return { status: outputs[index === 0 ? 0 : 1]?.status ?? 1,
@@ -675,7 +675,7 @@ describe("registry configuration isolation", () => {
 
   test("the bound launcher snapshot supplies executable and transport trust inputs", async () => {
     const { calls, spawn } = capturingSpawn(RESOLVE_OUTPUTS);
-    const boundEnv = { ...markerBoundEnv(), HTTPS_PROXY: "http://trusted-proxy", NODE_EXTRA_CA_CERTS: "/trusted/ca.pem" };
+    const boundEnv: NodeJS.ProcessEnv = { ...markerBoundEnv(), HTTPS_PROXY: "http://trusted-proxy", NODE_EXTRA_CA_CERTS: "/trusted/ca.pem" };
     const previous = { HTTPS_PROXY: process.env.HTTPS_PROXY, ALL_PROXY: process.env.ALL_PROXY,
       NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS };
     try {
@@ -832,17 +832,13 @@ describe("registry configuration isolation", () => {
       NODE_V8_COVERAGE: join(fixture, "escaped-coverage"),
       NODE_REDIRECT_WARNINGS: join(fixture, "escaped-warnings.log"),
     };
-    const previous = Object.fromEntries(Object.keys(sentinels).map(key => [key, process.env[key]]));
-    const makeTemp = fs.mkdtempSync;
-    // Both the owned npm root and its external sentinels stay inside this fixture.
-    const ownedTemp = spyOn(fs, "mkdtempSync").mockImplementation(prefix => {
-      expect(String(prefix)).toBe(join(tmpdir(), "ocx-codex-cli-meta-"));
-      return makeTemp(join(fixture, "owned-"));
-    });
+    // The real npm root and the output sentinels must stay inside this fixture.
+    const fixtureEnv = { ...sentinels, TMPDIR: fixture, TMP: fixture, TEMP: fixture };
+    const previous = Object.fromEntries(Object.keys(fixtureEnv).map(key => [key, process.env[key]]));
     let ownedRoot = "";
     let checked = false;
     try {
-      Object.assign(process.env, sentinels);
+      Object.assign(process.env, fixtureEnv);
       const node = Bun.which("node");
       expect(node).not.toBeNull();
       const spawn = ((bin: string, args: string[], options: Record<string, unknown>) => {
@@ -873,15 +869,13 @@ describe("registry configuration isolation", () => {
           expect(existsSync(sentinels.NODE_REDIRECT_WARNINGS)).toBe(false);
           checked = true;
         }
-        const field = queriedField({ bin, args, options } as CapturedCall);
         return (capturingSpawn(RESOLVE_OUTPUTS).spawn as typeof spawnSync)(bin, args, options);
       }) as never;
       expect((await resolveArtifact("latest", spawn)).kind).toBe("resolved");
       expect(checked).toBe(true);
       expect(existsSync(ownedRoot)).toBe(false);
     } finally {
-      ownedTemp.mockRestore();
-      for (const key of Object.keys(sentinels)) {
+      for (const key of Object.keys(fixtureEnv)) {
         if (previous[key] === undefined) delete process.env[key];
         else process.env[key] = previous[key];
       }
@@ -929,10 +923,9 @@ describe("registry configuration isolation", () => {
       fs.mkdirSync(home); fs.mkdirSync(temporaryRoot);
       process.env.NODE_COMPILE_CACHE = ambientCache;
       const spawn = ((bin: string, args: string[], options: Record<string, unknown>) => {
-        const field = queriedField({ args } as CapturedCall);
         if (calls++ === 0) {
           isolatedDir = options.cwd as string;
-          const env = { ...(options.env as NodeJS.ProcessEnv), HOME: home, USERPROFILE: home,
+          const env: NodeJS.ProcessEnv = { ...(options.env as NodeJS.ProcessEnv), HOME: home, USERPROFILE: home,
             TMPDIR: temporaryRoot, TMP: temporaryRoot, TEMP: temporaryRoot };
           // Keep production argv/env/cwd; --version exercises npm startup without a registry call.
           // cmd's last argument is one outer-quoted command, so append inside that quote.
@@ -971,7 +964,6 @@ describe("registry configuration isolation", () => {
     let isolatedDir = "";
     try {
       const spawn = ((bin: string, args: string[], options: Record<string, unknown>) => {
-        const field = queriedField({ args } as CapturedCall);
         isolatedDir = options.cwd as string;
         if (configReads === 0) {
           const flags = args.filter(arg => arg.startsWith("--"));
@@ -1007,39 +999,30 @@ describe("registry configuration isolation", () => {
     // kill only guards a hung npm; the former 10 s was shorter than a cold, loaded Windows runner needs.
     const fakeHome = createCodexCliTestRoot("ocx-update-test-home-");
     try {
-      const calls: CapturedCall[] = [];
-      const ownedDuringRun: string[] = [];
-      let realRan = false;
-      const spawn = ((bin: string, args: string[], options: Record<string, unknown>) => {
-        const cwd = options.cwd as string;
-        const call: CapturedCall = {
-          bin, args, options,
-          cwdHadSentinel: existsSync(join(cwd, "package.json")),
-          cwdHadNpmrc: existsSync(join(cwd, "ocx-update.npmrc")),
-          cwdHadGlobalNpmrc: existsSync(join(cwd, "ocx-update-global.npmrc")),
-        };
-        calls.push(call);
-        const field = queriedField(call);
-        if (realRan) return (capturingSpawn(RESOLVE_OUTPUTS).spawn as typeof spawnSync)(bin, args, options);
-        const env = { ...(options.env as NodeJS.ProcessEnv), HOME: fakeHome, USERPROFILE: fakeHome, npm_config_offline: "true" };
+      const npmRuns: Array<{ cwd: string; result: SpawnSyncReturns<string>; ownedDuringRun: string[] }> = [];
+      const stub: CodexCliUpdateSpawn = capturingSpawn(RESOLVE_OUTPUTS).spawn;
+      const spawn: CodexCliUpdateSpawn = (bin, args, options) => {
+        if (npmRuns.length) return stub(bin, args, options);
+        const { cwd } = options;
+        if (!cwd) throw new Error("npm isolation directory is missing");
+        const env = { ...options.env, HOME: fakeHome, USERPROFILE: fakeHome, npm_config_offline: "true" };
         const offlineArgs = options.windowsVerbatimArguments
           ? [...args.slice(0, 3), args[3]!.slice(0, -1) + ' --offline --fetch-retries=0 --fetch-timeout=1000"']
           : [...args, "--offline", "--fetch-retries=0", "--fetch-timeout=1000"];
-        const result = spawnSync(bin, offlineArgs, { ...options, env, timeout: 30_000, windowsHide: true, encoding: "utf8" });
-        realRan = true;
-        // A spawn that never started (ENOENT, timeout kill) proves nothing; require
-        // a real process exit so the residue assertions actually bound npm's writes.
-        expect(result.error).toBeUndefined();
-        expect(result.status === 0 || result.status === 1).toBe(true);
-        expect(result.stderr).not.toContain("double-loading config");
-        // The owned root is still live here, so residue inside it is observable
-        // before the resolver's finally removes it.
-        for (const name of readdirSync(cwd)) ownedDuringRun.push(name);
-        return (capturingSpawn(RESOLVE_OUTPUTS).spawn as typeof spawnSync)(bin, args, options);
-      }) as never;
+        const result = spawnSync(bin, offlineArgs, { ...options, env, timeout: 30_000 });
+        // The resolver removes the owned root before returning.
+        npmRuns.push({ cwd, result, ownedDuringRun: readdirSync(cwd) });
+        return stub(bin, args, options);
+      };
       await resolveArtifact("latest", spawn);
-      expect(realRan).toBe(true);
-      const cwd = calls[0]!.options.cwd as string;
+      const [run] = npmRuns;
+      if (!run) throw new Error("the resolver did not record an isolated npm invocation");
+      const { cwd, result, ownedDuringRun } = run;
+      // Assert outside the callback: the resolver catches registry-query failures.
+      expect(result.error).toBeUndefined();
+      expect(result.signal).toBeNull();
+      expect(result.status === 0 || result.status === 1).toBe(true);
+      expect(result.stderr).not.toContain("double-loading config");
       // Anything npm persisted was inside the owned root and is removed with it;
       // the disposable HOME stays completely empty (no ~/.npm, no ~/.npmrc, no _logs).
       for (const name of ownedDuringRun) {
