@@ -1418,32 +1418,64 @@ test("compatibility unset, shadow persistence and ordinary enforce controls", as
 
 test("present invalid compatibility modes return one fixed 503 before translation", async () => {
   const { server: upstream, urls } = mockChatUpstreamCapturing();
+  const configPath = join(testDir, "config.json");
+  const upstreamBase = new URL("/v1", upstream.url).href;
+  const writeCompatibility = (compatibility: unknown): void => writeFileSync(configPath, JSON.stringify({
+    ...mockConfig(upstreamBase), claudeCode: { compatibility },
+  }));
+  // One listener: the running handler adopts each hand-edited value when the next management
+  // save that leaves claudeCode untouched reconciles the live config with the file (startup
+  // captured the first value only).
+  writeCompatibility("enforce");
+  const server = startServer(0);
+  let toggled = false;
+  const adopt = async (compatibility: unknown): Promise<void> => {
+    writeCompatibility(compatibility);
+    toggled = !toggled;
+    const save = await fetch(new URL("/api/auto-review-settings", server.url), {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: toggled }),
+    });
+    expect(save.status).toBe(200);
+    await save.text();
+  };
+  const unsupported = {
+    model: "mock/test-model", max_tokens: 16,
+    messages: [{ role: "user", content: [{ type: "document", source: { type: "text", media_type: "text/plain", data: "fixture" } }] }],
+  };
+  const expectInvalidModeRefusal = async (): Promise<void> => {
+    clearRequestLogsForTests();
+    const response = await postMessages(server.url.toString(), {
+      model: "mock/test-model", max_tokens: 16, messages: [{ role: "user", content: "hi" }],
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ type: "error", error: { type: "api_error", message: "Invalid claudeCode.compatibility setting" } });
+    expect(getRequestLogEntries()).toHaveLength(1);
+    expect(getRequestLogEntries()[0].errorCode).toBe("claude_compatibility_configuration");
+  };
   try {
     for (const compatibility of [null, "", "enfroce", false, 1, [], { secret: "private-fixture" }]) {
-      writeFileSync(join(testDir, "config.json"), JSON.stringify({
-        ...mockConfig(new URL("/v1", upstream.url).href), claudeCode: { compatibility },
-      }));
-      const server = startServer(0);
-      try {
-        clearRequestLogsForTests();
-        const response = await postMessages(server.url.toString(), {
-          model: "mock/test-model", max_tokens: 16, messages: [{ role: "user", content: "hi" }],
+      await adopt(compatibility);
+      await expectInvalidModeRefusal();
+      if (compatibility === null) {
+        const malformed = await fetch(new URL("/v1/messages", server.url), {
+          method: "POST", headers: { "content-type": "application/json" }, body: "{",
         });
-        expect(response.status).toBe(503);
-        expect(await response.json()).toEqual({ type: "error", error: { type: "api_error", message: "Invalid claudeCode.compatibility setting" } });
-        expect(getRequestLogEntries()).toHaveLength(1);
-        expect(getRequestLogEntries()[0].errorCode).toBe("claude_compatibility_configuration");
-        if (compatibility === null) {
-          const malformed = await fetch(new URL("/v1/messages", server.url), {
-            method: "POST", headers: { "content-type": "application/json" }, body: "{",
-          });
-          expect(malformed.status).toBe(400);
-          expect(getRequestLogEntries()).toHaveLength(2);
-        }
-      } finally { await server.stop(true); }
+        expect(malformed.status).toBe(400);
+        expect(getRequestLogEntries()).toHaveLength(2);
+      }
     }
+    // Control: the same listener adopts valid "enforce" and rejects a known unsupported feature.
+    await adopt("enforce");
+    clearRequestLogsForTests();
+    const rejected = await postMessages(server.url.toString(), unsupported);
+    expect(rejected.status).toBe(400);
+    await rejected.text();
+    expect(getRequestLogEntries()[0]?.errorCode).not.toBe("claude_compatibility_configuration");
+    // Restoring an invalid mode returns to the exact 503.
+    await adopt("enfroce");
+    await expectInvalidModeRefusal();
     expect(urls).toEqual([]);
-  } finally { await upstream.stop(true); }
+  } finally { await server.stop(true); await upstream.stop(true); }
 }, { timeout: SERVER_BUDGET_MS });
 
 test("native passthrough precedes even invalid compatibility mode", async () => {

@@ -109,7 +109,9 @@ let asyncIcaclsBeltScheduler: SubprocessDeadlineScheduler = scheduleAsyncIcaclsB
  * recovering one half out of `dev:ino:ctimeNs` by counting colons would make that
  * comparison depend on a format nothing declares.
  */
-type HardenedIdentity = PathObservation;
+// A directory with changed metadata can still be re-inspected. Its old freshness is
+// discarded: even a second caller seeing the old stamp again must verify the live ACL.
+type HardenedIdentity = { readonly object: string; readonly freshness?: string };
 
 /**
  * What a stat can tell us about WHICH OBJECT is at a path.
@@ -179,7 +181,7 @@ function observe(targetPath: string): PathObservation | null {
   }
 }
 
-function sameObservation(a: PathObservation, b: PathObservation): boolean {
+function sameObservation(a: PathObservation, b: HardenedIdentity): boolean {
   return a.object === b.object && a.freshness === b.freshness;
 }
 
@@ -209,15 +211,25 @@ function checkHardenMemo(cache: Map<string, HardenedIdentity>, targetPath: strin
   // proof bound this unit claims — but "the consequence is out of scope" is not a
   // reason to keep an entry we have just proven does not describe what is there.
   if (current === null || !sameObservation(current, remembered)) {
+    if (cache === hardenedDirectories && current?.object === remembered.object) {
+      cache.set(targetPath, { object: current.object });
+      return current;
+    }
     cache.delete(targetPath);
-    return cache === hardenedDirectories && current?.object === remembered.object ? current : false;
+    return false;
   }
   return true;
 }
 
 function rememberVerifiedDirectory(path: string, before: PathObservation, deadline: number): boolean {
   const after = observe(path);
-  if (!after || !sameObservation(before, after) || nowFn() >= deadline) return false;
+  if (!after || after.object !== before.object || nowFn() >= deadline) return false;
+  if (!sameObservation(before, after)) {
+    // This verification raced a directory change. Only a sibling's independent, fresh
+    // proof can satisfy it; never cache this result under a stamp it didn't verify.
+    const latest = hardenedDirectories.get(path);
+    return latest !== undefined && sameObservation(after, latest);
+  }
   hardenedDirectories.set(path, after);
   return true;
 }

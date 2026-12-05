@@ -132,6 +132,36 @@ for (const [lane, harden] of [["synchronous", acl.hardenSecretDir], ["asynchrono
   });
 }
 
+test("an overlapping config writer verifies a stale directory instead of reapplying inherited grants", async () => {
+  const sid = "S-1-5-21-1-2-3-1001";
+  const verified = { success: true, timedOut: false,
+    stdout: `U|${sid}|${sid}|False\nE|0|${sid}|4100|1\nA|0|0|3|2032127|${sid}|False\nEND` };
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let ctimeNs = 1n, writerChecks = 0;
+  acl.setStatForTests(() => ({ dev: 1n, ino: 1n, ctimeNs }));
+  setWindowsOwnerAclAsyncRunnerForTests(async () => { entered.resolve(); await release.promise; return verified; });
+  setWindowsOwnerAclRunnerForTests(() => { writerChecks++; return verified; });
+  try {
+    acl.hardenSecretDir(home, { required: true });
+    const initial = calls.length;
+    ctimeNs++;
+    hardenConfigDir();
+    await entered.promise;
+    ctimeNs++;
+    acl.hardenSecretDir(home, { required: true });
+    release.resolve();
+    await flushConfigDirHardeningForTests();
+    expect(writerChecks).toBe(1);
+    expect(calls.length).toBe(initial);
+  } finally {
+    release.resolve();
+    await flushConfigDirHardeningForTests();
+    setWindowsOwnerAclRunnerForTests(null);
+    setWindowsOwnerAclAsyncRunnerForTests(null);
+  }
+});
+
 test("an external metadata change still invalidates a Windows file ACL observation", () => {
   const path = join(home, "auth.json");
   let freshness = 1n;

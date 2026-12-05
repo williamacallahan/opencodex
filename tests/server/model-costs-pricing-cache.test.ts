@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { settledUsageResponse } from "../helpers/usage-cold-read";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { flushConfigDirHardeningAndReaps } from "../../src/config/paths";
+import { hardenSecretPath } from "../../src/lib/windows-secret-acl";
 import { startServer } from "../../src/server";
 import { getFilteredUsageAggregate, getUsageAggregate, resetUsageAggregateCacheForTests } from "../../src/server/management/usage-aggregate-cache";
 import { getUsageSummaryCacheEntry, resetUsageSummaryCacheForTests } from "../../src/server/management/usage-summary-cache";
@@ -60,6 +61,8 @@ test("policy-only API writes refresh warm estimate, summary and aggregate caches
   const ledgerPath = join(home, "usage.jsonl");
   const ledger = `${JSON.stringify(entry)}\n`;
   writeFileSync(ledgerPath, ledger);
+  // Private like the hub and relay ledger fixtures, so later grants on the parent directory cannot move its ChangeTime.
+  hardenSecretPath(ledgerPath, { required: true });
   const server = startServer(0);
   try {
     // On Windows startServer's loadConfig starts an unawaited directory ACL harden whose
@@ -195,3 +198,35 @@ test("policy-only API writes refresh warm estimate, summary and aggregate caches
     expect((await (await managementFetch(priceUrl)).json()).modelCosts).toEqual({});
   } finally { await server.stop(true); }
 }, 15_000);
+
+test("an in-place rewrite of equal length with its mtime restored still changes the returned usage total", async () => {
+  // The revision key counts ChangeTime so that exactly this edit, which size, mtime and inode cannot see, is noticed.
+  const now = Date.now();
+  const rowWith = (inputTokens: number): string => `${JSON.stringify({ requestId: "ctime-row", timestamp: now - 1000, ...INPUT,
+    usage: { ...INPUT.usage, inputTokens }, status: 200, durationMs: 10, totalTokens: inputTokens + 11_000 })}\n`;
+  const ledgerPath = join(home, "usage.jsonl");
+  writeFileSync(ledgerPath, rowWith(280_000));
+  hardenSecretPath(ledgerPath, { required: true });
+  const server = startServer(0);
+  try {
+    await flushConfigDirHardeningAndReaps(home);
+    const summaryUrl = new URL("/api/usage?range=all", server.url);
+    const estimatedCost = async (): Promise<number> => {
+      const response = await settledUsageResponse(() => managementFetch(summaryUrl));
+      expect(response.status).toBe(200);
+      return (await response.json()).summary.estimatedCostUsd as number;
+    };
+    const before = await estimatedCost();
+    const stat = statSync(ledgerPath);
+    const revisionBefore = currentUsageLogRevision();
+    writeFileSync(ledgerPath, rowWith(380_000));
+    utimesSync(ledgerPath, stat.atimeMs / 1000, stat.mtimeMs / 1000);
+    const after = statSync(ledgerPath);
+    expect(after.size).toBe(stat.size);
+    expect(after.mtimeMs).toBe(stat.mtimeMs);
+    expect(currentUsageLogRevision()?.ctimeMs).not.toBe(revisionBefore?.ctimeMs);
+    expect(await estimatedCost()).not.toBeCloseTo(before, 6);
+  } finally {
+    await server.stop(true);
+  }
+});
