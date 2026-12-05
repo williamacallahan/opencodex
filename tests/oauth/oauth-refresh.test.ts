@@ -22,7 +22,7 @@ import {
 } from "../../src/oauth/store";
 import * as storeModule from "../../src/oauth/store";
 import * as configModule from "../../src/config";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 import { repoRoot } from "../helpers/repo-root";
 
 const origHome = process.env.HOME;
@@ -56,7 +56,7 @@ beforeEach(() => {
   writeFileSync(join(process.env.CLAUDE_CONFIG_DIR, ".credentials.json"), "{}");
 });
 
-afterEach(() => {
+afterEach(async () => {
   if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
   if (origLocalAppData === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = origLocalAppData;
   if (origUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = origUserProfile;
@@ -68,7 +68,9 @@ afterEach(() => {
   if (origClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = origClaudeConfigDir;
   globalThis.fetch = origFetch;
   console.warn = origWarn;
-  removeTreeWithRetry(tmp);
+  // Refreshes leave async config-dir ACL hardening in flight; a blocking removal starves it and
+  // burns the whole retry budget on its own child (run 47553372732, windows 1/16).
+  await removeTreeAfterBackgroundWork(tmp);
 });
 
 function seedKiroCliDb(token: {

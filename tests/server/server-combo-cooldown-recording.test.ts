@@ -25,6 +25,7 @@ import { chatSuccess, responsesSuccess } from "../helpers/combo-failover-upstrea
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearCodexUpstreamHealth, clearCodexUpstreamHealthForAccount, getCodexQuotaHealthSnapshot, recordCodexUpstreamOutcome } from "../../src/codex/routing";
 import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed } from "../../src/codex/quota";
+import { INTERNAL_DEADLINE_MS } from "../helpers/test-budget";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import {
   CodexAccountCooldownError, CodexMainAccountHardLockError, CodexMainAccountCreditsOffError,
@@ -344,7 +345,7 @@ for (const phase of ["cooldown", "queued", "provider removal while queued", "red
   const live = () => ({ ...removalContext(), providerNames: new Set(Object.keys(cfg.providers)), comboTargets: listLiveComboTargetKeys(cfg) });
   reconcileStateGeneration(live());
   const pending = post(cfg);
-  const deadline = performance.now() + 2_000;
+  const deadline = performance.now() + INTERNAL_DEADLINE_MS;
   while (phase === "cooldown" ? !isComboTargetInCooldown("free", target) : !sends || !providerRequestPacingStatus(physical, cfg.providers[physical]!).queued) {
     if (performance.now() >= deadline) throw new Error(`retry did not reach ${phase}`);
     await Bun.sleep(1);
