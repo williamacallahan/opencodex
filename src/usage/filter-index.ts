@@ -873,6 +873,11 @@ function recordSourceInvalidation(revision: UsageLogRevision | null): void {
   const dir = dirname(revision.path); // the observed ledger's home, not necessarily this process's
   const path = usageFilterIndexPath(dir);
   if (!existsSync(path)) return; // no index yet: its first ingest reads the file as it is now
+  // The shared observer already counted this transition. Keep the index's independent
+  // short-file evidence, but do not let its next sample issue a second ticket for it.
+  const prior = liveObservations.get(path);
+  const sameFile = prior && usageLogIdentityKey(prior.observed) === usageLogIdentityKey(revision);
+  liveObservations.set(path, { observed: revision, unresolved: sameFile ? shorterOf(prior.unresolved, revision) : revision, declined: null });
   const ticket = ++invalidationTicket;
   // A passive read opens no write connection and schedules nothing: the mark waits for a writer.
   pendingInvalidations.set(path, isPassiveRead() ? { ticket, home: dir } : { ticket });
@@ -1079,6 +1084,8 @@ async function refreshOnce(
   // A sample a read could not compare with the metadata (a locked index) is reconciled before an
   // append is chosen: an append would keep rows a truncation removed.
   const observedNow = currentUsageLogRevision();
+  // Let the shared observer consume this exact sample before draining a passive ticket for it.
+  noteUsageRevision(observedNow);
   observeLiveRevision(path, observedNow);
   observeAgainstIndex(path, readMeta(db), observedNow);
   // A change only a passive read marked is recorded here: the high-water mark has already moved on.
@@ -1551,9 +1558,7 @@ export async function readUsageFilterCandidates(
  * fence forever.
  */
 function issueDeclineTicket(path: string): void {
-  const ticket = ++invalidationTicket;
-  const revision = liveObservations.get(path)?.observed;
-  pendingInvalidations.set(path, { ticket, home: getConfigDir() });
+  pendingInvalidations.set(path, { ticket: ++invalidationTicket, home: getConfigDir() });
 }
 
 const shorterOf = (left: UsageLogRevision | null, right: UsageLogRevision): UsageLogRevision =>

@@ -152,9 +152,9 @@ returned pages with `incremental_vacuum`, so the main file shrinks on disk. Crea
 sidecar names up front; an existing projection whose names were never recorded (a 0-byte file left
 by a crash before the first open) registers them on the first open after they exist. SQLite's
 default deletes them on the final close, which changed the config directory on
-every filtered query. On Windows a changed
-config directory re-runs its ACL harden, whose inherited-ACE rewrite moves `usage.jsonl`'s
-ChangeTime, and both the usage aggregate and this index then rebuild from the whole ledger.
+every filtered query. On Windows, rewriting a directory’s inheritable ACL can move `usage.jsonl`'s
+ChangeTime without a content write. A stale directory observation now gets a fresh ACL check
+before that rewrite (see [configuration](config.md)); a real change of ledger revision still invalidates the index.
 `tests/usage/usage-filter-index.test.ts` asserts that filtered queries after the first leave the
 directory's entries and times unchanged.
 
@@ -197,7 +197,8 @@ shrink another cache observed if the file then grows past the indexed size again
 published generation may be extended or served is therefore recorded in the index database, so a
 restarted process, a peer process and a passive reader reach the same verdict. A writer-owned path
 that observes a destructive change (`src/usage/revision-observation.ts`) increments
-`source_invalidations` in the index of that ledger's own home; a full ingest records the count it
+`source_invalidations` in the index of that ledger's own home. Within a process, the index and aggregate
+consume the same observed transition once, in either order. A full ingest records the count it
 started under as the generation's `validated_invalidations` inside its publish transaction, which
 is refused, and the staging retired for a retry, if the count moved or the live file changed
 identity. Two writes switch the connection to `synchronous = FULL` outside any transaction and

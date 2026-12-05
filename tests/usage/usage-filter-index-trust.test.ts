@@ -129,6 +129,24 @@ afterEach(async () => {
 });
 
 describe("filtered usage index generation trust", () => {
+  test.each(["index first", "aggregate first"])('one observed truncation increments the durable counter once (%s)', async order => {
+    const first = row("r0", "openai", "key-a");
+    writeFileSync(ledgerPath(), first + filler);
+    const query = { provider: null, model: null, apiKeyId: "key-a" };
+    (await readUsageFilterCandidates(query))?.close();
+    await settleUsageFilterIndexReclaimForTests();
+    noteUsageRevision(currentUsageLogRevision());
+    writeFileSync(ledgerPath(), first);
+    if (order === "aggregate first") noteUsageRevision(currentUsageLogRevision());
+    const read = await readUsageFilterCandidates(query);
+    try { expect(read?.nextPage()).toEqual([0]); } finally { read?.close(); }
+    noteUsageRevision(currentUsageLogRevision());
+    const db = new Database(usageFilterIndexPath(testDir), { readonly: true });
+    try {
+      expect(db.query("SELECT value FROM usage_filter_index_meta WHERE key = 'source_invalidations'").get()).toEqual({ value: "1" });
+    } finally { db.close(); }
+  });
+
   test("a process restarted after another observed a destructive change does not extend the stale generation", async () => {
     writeFileSync(ledgerPath(), row("r-0", "openai", "key-a") + filler);
     const original = startProcess();

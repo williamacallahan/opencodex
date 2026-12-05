@@ -178,15 +178,26 @@ describe("provider quota snapshot deadlines", () => {
     expect(readPersistedAccountQuotas().get(KEY)?.monthlyPercent).toBe(20);
   });
 
-  test("cancelling an in-flight write preserves a complete snapshot", async () => {
+  test("cancelling an in-flight write preserves the snapshot visible at cancellation", async () => {
+    const path = join(home, FILE);
     const prior = JSON.stringify({ version: 1, rows: { [KEY]: quota(5) } });
-    writeFileSync(join(home, FILE), prior);
-    schedulePersistAccountQuotas(() => [[KEY, quota(10)]]);
+    writeFileSync(path, prior);
+    const next = quota(10);
+    const admitted = Promise.withResolvers<void>();
+    schedulePersistAccountQuotas(() => {
+      admitted.resolve();
+      return [[KEY, next]];
+    });
     advance(2_000);
-    await Promise.resolve();
+    await admitted.promise;
+    // Windows publishes in the admitted turn; the asynchronous writer is still preparing its temp.
+    const visibleAtCancel = readFileSync(path, "utf8");
     cancelPendingAccountQuotaPersist();
     await settleAccountQuotaPersistForTests();
-    expect(readFileSync(join(home, FILE), "utf8")).toBe(prior);
+    expect(readFileSync(path, "utf8")).toBe(visibleAtCancel);
+    if (process.platform === "win32") {
+      expect([...readPersistedAccountQuotas()]).toEqual([[KEY, next]]);
+    } else expect(visibleAtCancel).toBe(prior);
   });
 
   test("a snapshot write registers its file with the home's uninstall manifest", async () => {

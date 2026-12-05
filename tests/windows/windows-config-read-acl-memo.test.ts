@@ -6,6 +6,7 @@ import { loadConfig } from "../../src/config";
 import { hardenExistingSecret } from "../../src/config/load-degrade";
 import { flushConfigDirHardeningForTests, hardenConfigDir } from "../../src/config/paths";
 import * as acl from "../../src/lib/windows-secret-acl";
+import { setWindowsOwnerAclAsyncRunnerForTests, setWindowsOwnerAclRunnerForTests } from "../../src/lib/windows-owner-acl";
 import * as principal from "../../src/lib/windows-user-principal";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -102,6 +103,34 @@ test("optional directory hardening still follows a directory symlink or junction
   expect(calls.length).toBeGreaterThan(0);
   expect(statSync(link).isDirectory()).toBe(true);
 });
+
+for (const [lane, harden] of [["synchronous", acl.hardenSecretDir], ["asynchronous", acl.hardenSecretDirAsync]] as const) {
+  test(`a directory entry change does not rewrite a still-private DACL (${lane})`, async () => {
+    let ctimeNs = 1n;
+    let protectedDacl = true;
+    const sid = "S-1-5-21-1-2-3-1001";
+    const inspect = () => ({ success: true, timedOut: false,
+      stdout: `U|${sid}|${sid}|False\nE|0|${sid}|${protectedDacl ? 4100 : 4}|1\nA|0|0|3|2032127|${sid}|False\nEND` });
+    acl.setStatForTests(() => ({ dev: 1n, ino: 1n, ctimeNs }));
+    setWindowsOwnerAclRunnerForTests(inspect);
+    setWindowsOwnerAclAsyncRunnerForTests(async () => inspect());
+    try {
+      await harden(home, { required: true });
+      const initial = calls.length;
+      expect(initial).toBeGreaterThan(0);
+      ctimeNs++;
+      await harden(home, { required: true });
+      expect(calls.length).toBe(initial);
+      protectedDacl = false;
+      ctimeNs++;
+      await harden(home, { required: true });
+      expect(calls.length).toBeGreaterThan(initial);
+    } finally {
+      setWindowsOwnerAclRunnerForTests(null);
+      setWindowsOwnerAclAsyncRunnerForTests(null);
+    }
+  });
+}
 
 test("an external metadata change still invalidates a Windows file ACL observation", () => {
   const path = join(home, "auth.json");

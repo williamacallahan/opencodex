@@ -193,7 +193,9 @@ function sameObservation(a: PathObservation, b: PathObservation): boolean {
  * only because atomic writers call `forgetEphemeralSecretPath` once the temp is
  * gone; nothing does that for a stable path.
  */
-function memoSatisfied(cache: Map<string, HardenedIdentity>, targetPath: string): boolean {
+// A stale observation of the same private directory merits a fresh DACL read: adding a
+// child also advances ChangeTime, and reapplying inheritable grants changes every child.
+function checkHardenMemo(cache: Map<string, HardenedIdentity>, targetPath: string): boolean | PathObservation {
   const remembered = cache.get(targetPath);
   if (remembered === undefined) return false;
   const current = observe(targetPath);
@@ -208,8 +210,15 @@ function memoSatisfied(cache: Map<string, HardenedIdentity>, targetPath: string)
   // reason to keep an entry we have just proven does not describe what is there.
   if (current === null || !sameObservation(current, remembered)) {
     cache.delete(targetPath);
-    return false;
+    return cache === hardenedDirectories && current?.object === remembered.object ? current : false;
   }
+  return true;
+}
+
+function rememberVerifiedDirectory(path: string, before: PathObservation, deadline: number): boolean {
+  const after = observe(path);
+  if (!after || !sameObservation(before, after) || nowFn() >= deadline) return false;
+  hardenedDirectories.set(path, after);
   return true;
 }
 
@@ -1389,8 +1398,11 @@ function hardenEntry(
   // path satisfy the cache if the filesystem ever hands back a matching identity.
   if (!existsSync(targetPath)) { cache.delete(targetPath); return { ok: true }; }
   if (effectivePlatform() !== "win32") return { ok: true };
-  if (memoSatisfied(cache, targetPath)) return { ok: true };
+  const memo = checkHardenMemo(cache, targetPath);
+  if (memo === true) return { ok: true };
   const deadline = nowFn() + resolveHardenDeadlineMs(opts.deadlineMs);
+  if (memo && verifyWindowsPrivateEntries([{ path: targetPath, directory: true }], deadline - nowFn())
+    && rememberVerifiedDirectory(targetPath, memo, deadline)) return { ok: true };
   // Secret compliance does not prove the extra read grants required by a staged payload.
   if (extraReadAces.length === 0 && existingAclAlreadyCompliant(targetPath, directory, deadline, directory && opts.verifyExistingRuntimeDirectory === true)) return { ok: true };
   const memoKey = timeoutMemoKey(targetPath, opts);
@@ -1443,9 +1455,11 @@ function hardenEntryAsync(
   extraReadAces: readonly string[],
 ): Promise<HardenResult> {
   if (!existsSync(targetPath)) { cache.delete(targetPath); return Promise.resolve({ ok: true }); }
-  if (effectivePlatform() !== "win32" || memoSatisfied(cache, targetPath)) return Promise.resolve({ ok: true });
+  if (effectivePlatform() !== "win32") return Promise.resolve({ ok: true });
+  const memo = checkHardenMemo(cache, targetPath);
+  if (memo === true) return Promise.resolve({ ok: true });
   return startTrackedAsyncAclWork(targetPath,
-    () => runHardenEntryAsync(targetPath, directory, opts, cache, extraReadAces)).work;
+    () => runHardenEntryAsync(targetPath, directory, opts, cache, extraReadAces, memo)).work;
 }
 
 /** Async counterpart of hardenEntry — yields while waiting on icacls (#612). */
@@ -1455,8 +1469,11 @@ async function runHardenEntryAsync(
   opts: HardenOptions,
   cache: Map<string, HardenedIdentity>,
   extraReadAces: readonly string[],
+  priorDirectory: PathObservation | false,
 ): Promise<HardenResult> {
   const deadline = nowFn() + resolveHardenDeadlineMs(opts.deadlineMs);
+  if (priorDirectory && await verifyWindowsPrivateEntriesAsync([{ path: targetPath, directory: true }], deadline - nowFn())
+    && rememberVerifiedDirectory(targetPath, priorDirectory, deadline)) return { ok: true };
   if (extraReadAces.length === 0 && await existingAclAlreadyCompliantAsync(targetPath, directory, deadline, directory && opts.verifyExistingRuntimeDirectory === true)) return { ok: true };
   const memoKey = timeoutMemoKey(targetPath, opts);
   const timeoutMemoError = timeoutMemoErrorIfBlocked(memoKey, opts);
