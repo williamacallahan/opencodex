@@ -1,3 +1,4 @@
+import { stubFixtureDirectoryAcl } from "../helpers/windows-directory-acl-fixture";
 import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
@@ -17,6 +18,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 let TEST_DIR = "";
 const previousHome = process.env.OPENCODEX_HOME;
 let ACCOUNTS_PATH = "";
+let restoreDirectoryAcl: () => void;
 
 const ICACLS_OK = { success: true, exitCode: 0, timedOut: false, stdout: "" };
 
@@ -26,6 +28,7 @@ function installScratchHome(): void {
   setIcaclsRunnerForTests(() => ICACLS_OK);
   setAsyncIcaclsRunnerForTests(async () => ICACLS_OK);
   TEST_DIR = mkdtempSync(join(tmpdir(), "ocx-codex-accounts-"));
+  restoreDirectoryAcl = stubFixtureDirectoryAcl(TEST_DIR);
   ACCOUNTS_PATH = join(TEST_DIR, "codex-accounts.json");
   process.env.OPENCODEX_HOME = TEST_DIR;
 }
@@ -34,6 +37,7 @@ async function removeScratchHome(): Promise<void> {
   await flushConfigDirHardeningForTests();
   setIcaclsRunnerForTests(null);
   setAsyncIcaclsRunnerForTests(null);
+  restoreDirectoryAcl();
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
   if (TEST_DIR) removeTreeWithRetry(TEST_DIR);

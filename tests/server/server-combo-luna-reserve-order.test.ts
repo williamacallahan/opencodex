@@ -1,3 +1,4 @@
+import { stubFixtureDirectoryAcl } from "../helpers/windows-directory-acl-fixture";
 import { clearResponseStateForTests } from "../../src/responses/state";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { clearReasoningReplayCacheForTests, rememberIssuedReasoning } from "../../src/responses/reasoning-replay-cache";
@@ -123,6 +124,7 @@ async function post(cfg: OcxConfig, extra: Record<string, unknown> = {}, headers
   return { status: response.status, headers: response.headers, text: await response.text() };
 }
 
+let restoreDirectoryAcl: () => void;
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME; previousCodexHome = process.env.CODEX_HOME;
   home = mkdtempSync(join(tmpdir(), "ocx-luna-order-"));
@@ -130,6 +132,7 @@ beforeEach(() => {
   now = Date.now(); spyOn(Date, "now").mockImplementation(() => now);
   const acl = { success: true, exitCode: 0, timedOut: false, stdout: "" };
   setIcaclsRunnerForTests(() => acl); setAsyncIcaclsRunnerForTests(async () => acl);
+  restoreDirectoryAcl = stubFixtureDirectoryAcl(home);
   release = acquireOwnedSpendHome();
   clearAccountQuota(); clearCodexUpstreamHealth(); clearThreadAccountMap(); clearPoolRotationState(); resetQuotaQueryBackoffForTests();
   clearComboSelectionState(); clearComboRecallForTests(); clearComboTargetCooldowns();
@@ -154,7 +157,7 @@ beforeEach(() => {
   }, { preconnect() {} }));
 });
 afterEach(async () => {
-  mock.restore(); resetSharedPoolBackpressureForTests(); release?.(); release = undefined;
+  restoreDirectoryAcl(); mock.restore(); resetSharedPoolBackpressureForTests(); release?.(); release = undefined;
   clearAccountQuota(); clearCodexUpstreamHealth(); clearThreadAccountMap(); clearPoolRotationState(); resetQuotaQueryBackoffForTests();
   clearComboSelectionState(); clearComboRecallForTests(); clearComboTargetCooldowns();
   await flushConfigDirHardeningForTests(); setIcaclsRunnerForTests(null); setAsyncIcaclsRunnerForTests(null);

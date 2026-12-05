@@ -41,6 +41,7 @@ const CLIENT_TRANSACTION_EVAL_IMPORT_PROLOGUE = `
  */
 const CLIENT_LIFECYCLE_ACL_IMPORT_PROLOGUE = `
   const aclApi = require("./src/lib/windows-secret-acl");
+  const { stubFixtureDirectoryAcl } = require(${JSON.stringify(join(repoRoot, "tests/helpers/windows-directory-acl-fixture"))});
   const principalApi = require("./src/lib/windows-user-principal");
 `;
 
@@ -1088,6 +1089,7 @@ function runDesktopLifecycleScenario(mode: string) {
     principalApi.setSyntheticWindowsPrincipalForTests("*S-1-5-21-1-2-3-1001");
     aclApi.setIcaclsRunnerForTests(() => aclSuccess);
     aclApi.setAsyncIcaclsRunnerForTests(async () => aclSuccess);
+    stubFixtureDirectoryAcl(process.env.OPENCODEX_HOME);
     ${CLIENT_LIFECYCLE_MODULE_IMPORT_PROLOGUE}
     const mode = ${JSON.stringify(mode)};
     const home = process.env.OPENCODEX_HOME, desktop = process.env.OPENCODEX_CLAUDE_DESKTOP_CONFIG_DIR;

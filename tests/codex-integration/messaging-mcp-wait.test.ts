@@ -99,7 +99,7 @@ describe.skipIf(process.platform === "win32")("bounded stored reply waiting", ()
     } finally {await f.close();}
   },15_000);
 
-  test("a read rejection observed before the deadline survives delayed helper shutdown", async () => {
+  test.concurrent("a read rejection observed before the deadline survives delayed helper shutdown", async () => {
     const f = queueMcpFixture("reply-reject-delayed-close");
     try {
       const waitMs = 6_000;
@@ -110,7 +110,7 @@ describe.skipIf(process.platform === "win32")("bounded stored reply waiting", ()
     } finally { await f.close(); }
   }, 15_000);
 
-  for (const mode of ["reply-wait-timely-close", "reply-wait-timely-close-later"]) test(`${mode}: a timely complete snapshot survives cleanup after the deadline`, async () => {
+  for (const mode of ["reply-wait-timely-close", "reply-wait-timely-close-later"]) test.concurrent(`${mode}: a timely complete snapshot survives cleanup after the deadline`, async () => {
     const f = queueMcpFixture(mode);
     try {
       const waitMs = 6_000;
@@ -122,7 +122,7 @@ describe.skipIf(process.platform === "win32")("bounded stored reply waiting", ()
     } finally { await f.close(); }
   }, 20_000);
 
-  test("a first snapshot completed after the deadline never authorizes success", async () => {
+  test.concurrent("a first snapshot completed after the deadline never authorizes success", async () => {
     const f = queueMcpFixture("reply-wait-late-frame");
     try {
       const waitMs = 4_000;
@@ -132,7 +132,7 @@ describe.skipIf(process.platform === "win32")("bounded stored reply waiting", ()
     } finally { await f.close(); }
   }, 20_000);
 
-  test("a stale timely snapshot does not authorize a later snapshot completed after the deadline", async () => {
+  test.concurrent("a stale timely snapshot does not authorize a later snapshot completed after the deadline", async () => {
     const f = queueMcpFixture("reply-wait-late-frame-later");
     try {
       const waitMs = 6_000;
@@ -144,7 +144,7 @@ describe.skipIf(process.platform === "win32")("bounded stored reply waiting", ()
     } finally { await f.close(); }
   }, 20_000);
 
-  test("a malformed later snapshot stays unavailable when helper shutdown crosses the deadline", async () => {
+  test.concurrent("a malformed later snapshot stays unavailable when helper shutdown crosses the deadline", async () => {
     const f = queueMcpFixture("reply-wait-malformed-delayed");
     try {
       const waitMs = 8_000;
@@ -155,7 +155,7 @@ describe.skipIf(process.platform === "win32")("bounded stored reply waiting", ()
     } finally { await f.close(); }
   }, 15_000);
 
-  test("parent cancellation wins after a read rejection during helper shutdown", async () => {
+  test.concurrent("parent cancellation wins after a read rejection during helper shutdown", async () => {
     const f = queueMcpFixture("reply-reject-delayed-close"), abort = new AbortController();
     try {
       const waitMs = 6_000, marker = join(f.root, "outcome-sent");

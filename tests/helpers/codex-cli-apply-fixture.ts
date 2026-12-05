@@ -66,11 +66,13 @@ export function writeFixtureNpmWrapper(fakeBin: string, node: string, realNpm: s
   ].join("\n") + "\n";
   writeFileSync(join(fakeBin, "npm"), wrapper); chmodSync(join(fakeBin, "npm"), 0o755);
 }
+export type FixturePackCache = Map<string, { filename: string; bytes: Buffer }>;
+
 /** Tiny synthetic packages are packed by real npm; metadata and pack bytes are
  * substituted by an owned npm wrapper, while install delegates to real npm.
  * This exercises published Node -> Bun CLI -> resolver/provenance -> plan/apply.
  */
-export function createCodexCliApplyFixture(root: string, platform: NodeJS.Platform = process.platform, arch = process.arch, targetNativeSource?: string) {
+export function createCodexCliApplyFixture(root: string, platform: NodeJS.Platform = process.platform, arch = process.arch, targetNativeSource?: string, packCache?: FixturePackCache) {
   root = realpathSync.native(root);
   const prefix = join(root, "prefix"), home = join(root, "home"), temporaryRoot = join(root, "tmp"), fakeBin = join(root, "bin");
   for (const dir of [prefix, home, temporaryRoot, fakeBin]) mkdirSync(dir, { recursive: true });
@@ -89,13 +91,18 @@ export function createCodexCliApplyFixture(root: string, platform: NodeJS.Platfo
         if (name !== "package.json") chmodSync(join(source, name), 0o755);
       }
     }
-    const pack = (source: string) => {
-      const filename = codexCliPackedFilename(privateNpm(root, ["pack", source, "--json", "--pack-destination", source]).stdout);
+    const pack = (source: string, files: Record<string, string>) => {
+      const key = JSON.stringify(files);
+      const cached = packCache?.get(key);
+      const filename = cached?.filename ?? codexCliPackedFilename(privateNpm(root, ["pack", source, "--json", "--pack-destination", source]).stdout);
       if (!filename) throw new Error("fixture pack report unverified");
       const path = join(source, filename);
-      return { path, bytes: readFileSync(path) };
+      if (cached) writeFileSync(path, cached.bytes);
+      const bytes = readFileSync(path);
+      if (packCache && !cached) packCache.set(key, { filename, bytes: Buffer.from(bytes) });
+      return { path, bytes };
     };
-    const main = pack(mainSource), backing = pack(backingSource);
+    const main = pack(mainSource, fixture.mainFiles), backing = pack(backingSource, fixture.backingFiles);
     const artifacts = { ...fixture.artifacts, main: fixtureArtifact(main.bytes, version),
       backing: fixtureArtifact(backing.bytes, fixture.artifacts.backing.version, fixture.artifacts.backing.installName) };
     return { artifacts, main, backing, mainManifest: fixture.mainManifest };

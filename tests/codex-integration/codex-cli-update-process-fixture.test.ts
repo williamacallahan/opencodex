@@ -3,16 +3,17 @@ import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scanCodexSessionProcessesAsync } from "../../src/codex/app-server-processes";
-import { createCodexCliApplyFixture, fixtureNodeToolchain } from "../helpers/codex-cli-apply-fixture";
+import { createCodexCliApplyFixture, fixtureNodeToolchain, type FixturePackCache } from "../helpers/codex-cli-apply-fixture";
 import { createCodexCliTestRoot } from "../helpers/codex-cli-fixture-root";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
 
 const roots: string[] = [];
+const packCache: FixturePackCache = new Map();
 afterEach(() => { for (const root of roots.splice(0)) removeTreeWithRetry(root); });
 function fixture() {
   const root = createCodexCliTestRoot("ocx-apply-private-"); roots.push(root);
-  return createCodexCliApplyFixture(root, process.platform, process.arch);
+  return createCodexCliApplyFixture(root, process.platform, process.arch, undefined, packCache);
 }
 function cli(f: ReturnType<typeof fixture>, args: string[], exitCode = 0) {
   const result = spawnSync(fixtureNodeToolchain().node, [repoPath("bin", "ocx.mjs"), "system", "codex-cli-update", ...args, "--json"], {

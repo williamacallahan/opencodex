@@ -579,6 +579,8 @@ trimDescribe("usage ledger trim scheduler", () => {
     const prepares = (): number => sent.filter(type => type === "prepare").length;
     await until(() => prepares() === 1, "the first attempt");
     for (const [index, delay] of [2_000, 6_000, 14_000].entries()) {
+      // The worker receives prepare before the scheduler records the refusal and arms its retry.
+      await until(() => usageLedgerRetentionStatus().reason === "attempt-timeout", `deferral ${index + 1}`);
       // Real time passes too, so stop a second short of the due time and let half of it go by.
       offset.ms += delay - 1_000;
       // Long enough for an attempt that was due to have spawned its resolution and its trim.

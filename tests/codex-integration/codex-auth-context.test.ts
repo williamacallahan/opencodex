@@ -1,3 +1,4 @@
+import { stubFixtureDirectoryAcl } from "../helpers/windows-directory-acl-fixture";
 import { registerStoredDirectIdentityTests } from "../helpers/stored-direct-identity";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -89,6 +90,7 @@ import { hasForwardableCodexBearer } from "../../src/server/auth-cors";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 
 let testDir: string;
+let restoreDirectoryAcl: () => void;
 let previousOpencodexHome: string | undefined;
 let previousCodexHome: string | undefined;
 
@@ -100,6 +102,7 @@ beforeEach(() => {
   setIcaclsRunnerForTests(() => ({ success: true, exitCode: 0, timedOut: false, stdout: "" }));
   setAsyncIcaclsRunnerForTests(async () => ({ success: true, exitCode: 0, timedOut: false, stdout: "" }));
   testDir = mkdtempSync(join(tmpdir(), "ocx-auth-ctx-"));
+  restoreDirectoryAcl = stubFixtureDirectoryAcl(testDir);
   previousOpencodexHome = process.env.OPENCODEX_HOME;
   process.env.OPENCODEX_HOME = testDir;
   // Isolate the main-account credential source: testDir has no auth.json, so the main
@@ -124,6 +127,7 @@ afterEach(async () => {
     restoreEnvironment: () => {
       setIcaclsRunnerForTests(null);
       setAsyncIcaclsRunnerForTests(null);
+      restoreDirectoryAcl();
       clearThreadAccountMap();
       clearCodexUpstreamHealth();
       clearAccountQuota();
