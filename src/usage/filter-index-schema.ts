@@ -117,6 +117,7 @@ export const META_KEYS = {
   sourceInvalidations: "source_invalidations",
   anomalyThrough: "anomaly_through",
   fullIngestRevisionKey: "full_ingest_revision_key",
+  ingestOrder: "ingest_order",
 } as const;
 
 /** The file at the index path is not this projection. It is left untouched. */
@@ -163,9 +164,32 @@ export interface IndexMeta {
   /**
    * `usageLogRevisionKey` of the file revision a rebuild ingested this generation from; "" when unknown.
    * An append moves `revision` to the file it extended from the boundary, which proves nothing about the
-   * bytes before that boundary, so only this key says a destructive change was already read in full.
+   * bytes before that boundary. A carry also reads only the tail and supplies no full-ingest key.
    */
   fullIngestRevisionKey: string;
+  ingestOrder: IngestOrder;
+}
+
+/** Allocation numbers are ordered only within one registry. Its initial publication token names that history. */
+export interface IngestOrder { origin: string; ordinal: number }
+
+function publishedIngestOrder(generation: string, stamp: string): IngestOrder {
+  const [bound, origin, rawOrdinal] = stamp.split(":");
+  const ordinal = Number(rawOrdinal);
+  // An older writer may publish without maintaining the stamp. Never attach the old proof to its generation.
+  return bound === generation && origin && Number.isSafeInteger(ordinal) && ordinal >= 0
+    ? { origin, ordinal } : { origin: generation, ordinal: 0 };
+}
+
+/** One snapshot taken after the destructive observation: includes even builds staged but not yet published. */
+export function observedIngestOrder(db: Database): IngestOrder | undefined {
+  const row = db.query<{ generation: string; stamp: string | null; issued: number }, [string, string]>(
+    `SELECT g.value AS generation, p.value AS stamp, s.seq AS issued FROM ${META_TABLE} g
+     LEFT JOIN ${META_TABLE} p ON p.key = ? JOIN sqlite_sequence s ON s.name = 'usage_filter_index_generations'
+     WHERE g.key = ?`,
+  ).get(META_KEYS.ingestOrder, META_KEYS.generation);
+  if (!row?.generation || !Number.isSafeInteger(row.issued) || row.issued <= 0) return undefined;
+  return { origin: publishedIngestOrder(row.generation, row.stamp ?? "").origin, ordinal: row.issued };
 }
 
 export function errorCode(error: unknown): unknown {
@@ -251,6 +275,7 @@ export function readMeta(db: Database): IndexMeta {
     validatedInvalidations: number(META_KEYS.validatedInvalidations),
     sourceInvalidations: number(META_KEYS.sourceInvalidations),
     fullIngestRevisionKey: text(META_KEYS.fullIngestRevisionKey),
+    ingestOrder: publishedIngestOrder(generation, text(META_KEYS.ingestOrder)),
   };
 }
 
@@ -274,6 +299,7 @@ export function writeMetaStatements(db: Database, meta: IndexMeta): void {
   setMeta(db, META_KEYS.maxTimestamp, meta.maxTimestamp === null ? "" : meta.maxTimestamp);
   setMeta(db, META_KEYS.validatedInvalidations, meta.validatedInvalidations);
   setMeta(db, META_KEYS.fullIngestRevisionKey, meta.fullIngestRevisionKey);
+  setMeta(db, META_KEYS.ingestOrder, `${meta.generation}:${meta.ingestOrder.origin}:${meta.ingestOrder.ordinal}`);
   setMeta(db, META_KEYS.anomalyThrough, meta.anomalyThrough === undefined
     ? ""
     : `${meta.generation}:${meta.indexedOffset}:${meta.anomalyThrough ?? ""}`);
@@ -358,6 +384,7 @@ function emptyMeta(generation: string): IndexMeta {
     sourceInvalidations: 0,
     anomalyThrough: null,
     fullIngestRevisionKey: "",
+    ingestOrder: { origin: generation, ordinal: 0 },
   };
 }
 

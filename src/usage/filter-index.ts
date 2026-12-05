@@ -95,13 +95,14 @@ import { noteUsageRevision, setDestructiveUsageRevisionListener } from "./revisi
 import {
   claimPassiveInvalidation,
   dropCoveredInvalidation,
-  hasPendingInvalidation,
+  generationValidated,
   noteDestructiveObservation,
   observeAgainstIndex,
   observeLiveRevision,
   pendingInvalidationTicket,
   resetInvalidationTrackingForTests,
   settleInvalidation,
+  witnessPendingIngests,
 } from "./filter-index-invalidation";
 import { usageAttributions } from "./summary";
 import type { UsageTimeWindow } from "./time-range";
@@ -849,11 +850,6 @@ function sourceInvalidations(db: Database): number {
   return metaNumber(db, META_KEYS.sourceInvalidations);
 }
 
-function generationValidated(path: string, meta: IndexMeta): boolean {
-  // Both counters come from the one metadata read, so they describe a single snapshot.
-  return meta.validatedInvalidations === meta.sourceInvalidations && !hasPendingInvalidation(path);
-}
-
 /** The pager and flight guard: work that began under another publication belongs to a retired ledger. */
 function assertPublicationHeld(dir: string | (() => string), held: LedgerPublication | undefined): void {
   if (currentLedgerPublication(dir) !== held) throw new UsageLedgerRebuildRequiredError("content_changed");
@@ -875,6 +871,7 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
     const db = openIndexForWrite(dir, path, 0);
     let covered = false;
     try {
+      witnessPendingIngests(path, ticket, db);
       testHooks?.beforeInvalidationRecord?.({ dbPath: path });
       // The one decision: a peer's replacement that already read this change adopts it, otherwise the
       // change is counted. Both happen under one write lock, so a replacement cannot land between them
@@ -993,7 +990,8 @@ async function rebuild(
       validatedInvalidations: validatedAgainst,
       sourceInvalidations: validatedAgainst,
       anomalyThrough: result.scan.lastAnomalyRowStart,
-      fullIngestRevisionKey: usageLogRevisionKey(result.scan.revision),
+      fullIngestRevisionKey: carry ? "" : usageLogRevisionKey(result.scan.revision),
+      ingestOrder: { origin: prior.ingestOrder.origin, ordinal: carry ? 0 : stagingKey.generationId },
     };
     await testHooks?.beforePublish?.({
       dbPath: path,

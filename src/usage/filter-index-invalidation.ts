@@ -5,16 +5,17 @@
  * append is judged by size and boundary digest, blind to a shrink another cache saw before regrowth:
  * every writer-owned observer of a destructive change (`revision-observation.ts`) increments
  * `source_invalidations`, and a full ingest publishes the count it started under, fenced, as
- * `validated_invalidations`; equal counts mean valid. Until its increment commits the observer declines
- * too (a pending invalidation); a passive read only marks it, with `home`, for the next writer to record.
+ * `validated_invalidations`. An observer with an unrecorded change declines the generation unless its full
+ * scan started later. A passive read only marks the change, with `home`, for the next writer to record.
  *
  * Two in-memory records exist and nothing else touches them. A pending invalidation (at most one per
  * path) is a ticket a writer may still owe the database; a live observation is what this process last saw
  * of the ledger, kept so a lock or an unreadable index cannot make a seen change be forgotten.
  */
+import type { Database } from "bun:sqlite";
 import { getConfigDir } from "../config";
 import { isPassiveRead } from "../lib/passive-read";
-import type { IndexMeta } from "./filter-index-schema";
+import { observedIngestOrder, type IndexMeta, type IngestOrder } from "./filter-index-schema";
 import { usageLogIdentityKey, usageLogRevisionKey, type UsageLogRevision } from "./log";
 import { usageRevisionIsDestructive } from "./revision-observation";
 
@@ -22,6 +23,7 @@ interface PendingInvalidation {
   ticket: number;
   home?: string;
   observed: UsageLogRevision | null;
+  fence?: IngestOrder;
 }
 
 /**
@@ -39,8 +41,10 @@ const pendingInvalidations = new Map<string, PendingInvalidation>();
 const liveObservations = new Map<string, LiveObservation>();
 let invalidationTicket = 0;
 
-export function hasPendingInvalidation(path: string): boolean {
-  return pendingInvalidations.has(path);
+/** Read-only trust check. A scan allocated after the observation read the changed bytes even if its recorder is still locked out. */
+export function generationValidated(path: string, meta: IndexMeta): boolean {
+  const pending = pendingInvalidations.get(path);
+  return meta.validatedInvalidations === meta.sourceInvalidations && (!pending || ingestedAfterObservation(pending, meta));
 }
 
 /** The ticket a later step compares with to learn whether another observation superseded the one it started under. */
@@ -48,23 +52,30 @@ export function pendingInvalidationTicket(path: string): number | undefined {
   return pendingInvalidations.get(path)?.ticket;
 }
 
-/**
- * Whether a published generation was fully ingested (by a rebuild, not extended by an append) from exactly
- * the file revision a pending observation saw after its destructive change, with no other invalidation outstanding. That ingest already read the file
- * in its changed state, so counting the observation would only void the replacement and make this
- * process publish another one beside it. A lock the observer lost to a peer's writer is how the
- * observation ends up unrecorded when the peer's replacement lands.
- */
+/** Capture a lower bound for future full scans before contending for the write lock. */
+export function witnessPendingIngests(path: string, ticket: number, db: Database): void {
+  const pending = pendingInvalidations.get(path);
+  if (pending?.ticket === ticket && !pending.fence) pending.fence = observedIngestOrder(db);
+}
+
+function ingestedAfterObservation(pending: PendingInvalidation, meta: IndexMeta): boolean {
+  return pending.fence !== undefined && pending.fence.origin === meta.ingestOrder.origin
+    && pending.fence.ordinal < meta.ingestOrder.ordinal;
+}
+
+/** A later full scan covers the change regardless of timestamps; an exact full-scan revision also covers a late observer. */
 function observationCoveredByPublished(pending: PendingInvalidation, meta: IndexMeta): boolean {
   return pending.observed !== null && meta.fullIngestRevisionKey !== ""
     && meta.validatedInvalidations === meta.sourceInvalidations
-    && usageLogRevisionKey(pending.observed) === meta.fullIngestRevisionKey;
+    && (usageLogRevisionKey(pending.observed) === meta.fullIngestRevisionKey || ingestedAfterObservation(pending, meta));
 }
 
 /** Drop the pending observation (the one `ticket` names, when given) if `meta`'s generation already covers it. */
 export function dropCoveredInvalidation(path: string, meta: IndexMeta, ticket?: number): boolean {
   const pending = pendingInvalidations.get(path);
-  if (!pending || (ticket !== undefined && pending.ticket !== ticket) || !observationCoveredByPublished(pending, meta)) return false;
+  if (!pending || !observationCoveredByPublished(pending, meta)) return false;
+  // A full scan begun after the newest ticket also covers every older deferred record.
+  if (ticket !== undefined && pending.ticket !== ticket && !ingestedAfterObservation(pending, meta)) return false;
   pendingInvalidations.delete(path);
   return true;
 }

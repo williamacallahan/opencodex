@@ -205,13 +205,14 @@ started under as the generation's `validated_invalidations` inside its publish t
 is refused, and the staging retired for a retry, if the count moved or the live file changed
 identity. Two writes switch the connection to `synchronous = FULL` outside any transaction and
 restore NORMAL on every path: the `source_invalidations` increment and a full ingest's publish, so
-that after a reboot a ledger that shrank and regrew cannot look valid to another process. An observation this
-process could not record yet (the index was write-locked when it saw the change) is dropped, never counted, once the
-published generation was fully ingested by a rebuild (meta `full_ingest_revision_key`, which an append never moves) from exactly the file revision it
-observed with no other invalidation outstanding: that ingest already read the changed file, whereas a peer's append only
-reads from the boundary and says nothing about earlier bytes, and counting it would void a peer's valid replacement and publish a second one
-(`tests/usage/usage-filter-index-trust.test.ts`). That drop-or-count decision is made once, under the same write lock as the increment: a
-replacement that published between a separate meta read and the increment (a retried record on a slow-locking filesystem) would otherwise be voided. A generation is valid while the two counts are equal: any process adopts it, and only an
+that after a reboot a ledger that shrank and regrew cannot look valid to another process. Before an observer contends for
+the write lock, it snapshots the generation registry's allocation counter, including unpublished writers. A valid full
+ingest covers the observation if it read the exact observed revision or its generation was allocated later in that same
+registry. File timestamps can move between the observation and the scan without affecting this ordering. The published
+`ingest_order` is bound to its generation UUID; allocation numbers from another index or an older writer's unmatched
+stamp prove nothing. Appends preserve the full ingest's order and a carry supplies no full-ingest proof. A writer rechecks
+coverage under the lock before incrementing; a reader may adopt a provably later scan without writing
+(`tests/usage/usage-filter-index-trust.test.ts`). A generation is valid while the two counts are equal: any process adopts it, and only an
 invalid one is replaced. An invalid generation is never extended or served: the active refresh
 ingests in full, the active reader and every candidate or projected-row page re-check the counts in
 their own read transaction (a page of an invalidated generation throws rather than return partial
@@ -220,9 +221,8 @@ generation, an extend-only refresh and `usageFilterIndexExtendable` refuse, and 
 returns no answer. A passive read (a Remote Link request, and the background work it starts)
 writes nothing to the index: a destructive change it observes, in the passive index read or in any
 usage cache lookup, is only marked in memory, which declines the generation in that process, and the
-next writer-owned index refresh records the mark in the database. Until its
-increment commits (the write uses busy timeout 0 and retries with backoff), the observing process
-also declines the generation itself.
+next writer-owned index refresh records it unless a full ingest covers it. While the write is deferred
+(busy timeout 0 with backoff), the observer declines any generation it cannot validate.
 
 Rewriting the live `usage.jsonl` in place is unsupported. Nothing in the product does it: one
 appender writes the ledger, and the scheduled trim replaces it only through a published cutover. Truncation and
