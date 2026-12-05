@@ -4,6 +4,7 @@ import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
 import { isRec, type Rec } from "../claude/inbound-records";
 import { observeNativePromptCacheSend, confirmNativePromptCachePrefill, observeNativePromptCacheFinish, observeNativePromptCacheResponse, nativePromptCacheObservation } from "./prompt-cache-observer";
 import { upstreamErrorIsLocal } from "./request-log-failure-detail";
+import { captureUpstreamErrorClass } from "./request-log-terminal-status";
 import { boundedMessagesDisplayCount, ownedDisabledModelResponse, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
 import { attachCredentialMask, responseCredentialMask, type CredentialMask } from "../lib/outbound-credential-registry";
 import { attachComboFailureEvidence, isProxyError, markProxyError } from "../lib/client-error-body";
@@ -1240,7 +1241,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       upstream.abort();
       return fail(499, "Client cancelled request", "api_error");
     }
-    return retainUpstreamMessagesRequestId(attachCredentialMask(nativeMessagesErrorResponse(response, bodyText, finishLog, route.providerName, activeProvider), dispatchMask), response.headers);
+    return retainUpstreamMessagesRequestId(attachCredentialMask(nativeMessagesErrorResponse(response, bodyText, logCtx, finishLog, route.providerName, activeProvider), dispatchMask), response.headers);
   }
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
@@ -1461,12 +1462,13 @@ function isNativeOverflowError(error: Rec, message: string): boolean {
  * Messages path, so a client sees the same contract on either lane: transient 5xx become 529
  * with a retry hint, and a proxy-side replay refusal keeps its no-retry marking.
  */
-function nativeMessagesErrorResponse(response: Response, bodyText: string, finishLog: NativeMessagesFinishLog, providerName: string, provider: OcxProviderConfig): Response {
+function nativeMessagesErrorResponse(response: Response, bodyText: string, logCtx: RequestLogContext, finishLog: NativeMessagesFinishLog, providerName: string, provider: OcxProviderConfig): Response {
   let upstreamType: string | undefined;
   let upstreamCode: string | undefined;
   let upstreamMessage: string | undefined;
   try {
     const parsed = JSON.parse(bodyText) as Rec;
+    captureUpstreamErrorClass(logCtx, parsed);
     const details = isRec(parsed.error) ? parsed.error : parsed;
     if (typeof details.type === "string") upstreamType = details.type;
     if (typeof details.code === "string") upstreamCode = details.code;

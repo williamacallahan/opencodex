@@ -585,6 +585,42 @@ describe("native pooled Messages dispatch", () => {
     expect(row.attempts?.[1]?.recoveryKinds).toEqual(["oauth-account-403"]);
   });
 
+  // Anthropic's 403 when the account's organization refuses subscription OAuth (recorded 2026-12-05).
+  const orgRefusal = () => Response.json({ type: "error", error: { type: "permission_error",
+    code: "oauth_not_allowed_for_organization", message: "OAuth authentication is currently not allowed for this organization." } }, { status: 403 });
+
+  test("an organization OAuth refusal cools the account and moves the turn to another", async () => {
+    const ids = await seed(2);
+    const config = fixtureConfig();
+    config.anthropicAccountPool = { enabled: true };
+    config.providers.anthropic!.fetch = (async (input, init) => {
+      sent.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+      return sent.length === 1 ? orgRefusal() : Response.json(MESSAGE);
+    }) as typeof fetch;
+
+    const { response, row } = await send(config, { ...BODY, stream: false });
+
+    expect(response.status).toBe(200);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.headers.get("authorization")).not.toBe(sent[0]!.headers.get("authorization"));
+    expect(row.attempts?.[1]?.recoveryKinds).toEqual(["oauth-account-403"]);
+    expect(getAnthropicAccountHealthSnapshot(ids[0]!)).not.toBeNull();
+  });
+
+  test("a terminal organization OAuth refusal records its upstream type and code", async () => {
+    await seed(1);
+    const config = fixtureConfig();
+    config.providers.anthropic!.fetch = (async (input, init) => {
+      sent.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+      return orgRefusal();
+    }) as typeof fetch;
+
+    const { response, row } = await send(config, { ...BODY, stream: false });
+
+    expect(response.status).toBe(403);
+    expect(row).toMatchObject({ upstreamErrorType: "permission_error", upstreamErrorCode: "oauth_not_allowed_for_organization" });
+  });
+
   test("two conversations retain sticky account routing after global selection moves", async () => {
     await seed(2);
     const config = fixtureConfig();

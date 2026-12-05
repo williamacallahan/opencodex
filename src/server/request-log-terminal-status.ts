@@ -190,6 +190,11 @@ export function warnUpstreamFailures(input: {
 export function captureUpstreamTerminalDiagnostics(logCtx: TerminalStatusContext, json: UpstreamErrorPayload): void {
   captureTerminalHttpStatus(logCtx, json);
   noteStructuredQuotaTerminal(logCtx, json);
+  captureUpstreamErrorClass(logCtx, json);
+}
+
+/** The bounded error type and code of an upstream error body, for the request row and the failure line. */
+export function captureUpstreamErrorClass(logCtx: TerminalStatusContext, json: UpstreamErrorPayload): void {
   noteBoundedDiagnostic(logCtx, "upstreamErrorCode",
     json.error?.code ?? json.last_error?.code ?? json.response?.error?.code
       // A bare top-level code (new in 2.83.0) has no envelope contract, so only a known class is kept.

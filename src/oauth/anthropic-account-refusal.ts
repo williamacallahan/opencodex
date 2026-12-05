@@ -22,6 +22,12 @@ const retryStatesByInstance = new Map<AnthropicInstanceId, WeakMap<object, Retry
 const strikeCountedRequests = new WeakMap<object, Set<string>>();
 const moveCountedRequests = new WeakMap<object, Set<string>>();
 const verdicts = new WeakMap<Response, Promise<boolean>>();
+/**
+ * Anthropic's code for a 403 refusing subscription OAuth for the account's organization, recorded on
+ * 2026-12-05 with `permission_error` and "OAuth authentication is currently not allowed for this
+ * organization". Claude Code shows it as "Your organization has disabled Claude subscription access".
+ */
+const ORG_OAUTH_REFUSED_CODE = "oauth_not_allowed_for_organization";
 
 /** Legacy compatibility only; physical callers must capture ownership before fetch and use ForSend. */
 export function bindAnthropicRefusalCredential(response: Response, snapshot: OAuthAccessSnapshot, providerAccountUuid?: string): void {
@@ -113,11 +119,11 @@ async function isAccountRefusal(response: Response, signal?: AbortSignal, decode
     // Whole-message patterns: request-policy/model/resource refusals and quoted diagnostics
     // must not acquire account authority merely by containing entitlement keywords.
     if ("code" in error && error.code != null
-      && (typeof error.code !== "string" || !["subscription_required", "insufficient_quota", "permission_denied", "oauth_org_not_allowed"].includes(error.code))) return false;
-    // The organization disabled subscription access: an account-scoped verdict, cooled like its siblings.
-    if (error.type === "oauth_org_not_allowed" || ("code" in error && error.code === "oauth_org_not_allowed")) return true;
+      && (typeof error.code !== "string" || !["subscription_required", "insufficient_quota", "permission_denied", "oauth_org_not_allowed", ORG_OAUTH_REFUSED_CODE].includes(error.code))) return false;
+    // The organization refuses subscription OAuth (a lapsed renewal reads the same): an account-scoped verdict.
+    if (error.type === "oauth_org_not_allowed" || ("code" in error && (error.code === "oauth_org_not_allowed" || error.code === ORG_OAUTH_REFUSED_CODE))) return true;
     const message = error.message.trim();
-    if (error.type === "permission_error" && /^(?:Your account does not have access to Claude Code|Your (?:Claude )?subscription (?:has expired|is (?:expired|inactive))|Your account does not have an active subscription|(?:Your|This) organization has disabled Claude subscription access for Claude Code(?:\. Use an Anthropic API key instead, or ask your admin to enable access)?)[.!]?$/i.test(message)) return true;
+    if (error.type === "permission_error" && /^(?:Your account does not have access to Claude Code|Your (?:Claude )?subscription (?:has expired|is (?:expired|inactive))|Your account does not have an active subscription|OAuth authentication is (?:currently )?not allowed for this organi[sz]ation)[.!]?$/i.test(message)) return true;
     return (error.type === "billing_error" || error.type === "permission_error")
       && /^Your credit balance is too low to access the Anthropic API\.(?: Please go to Plans & Billing to upgrade or purchase credits\.)?$/i.test(message);
   } catch {

@@ -468,7 +468,7 @@ describe("managed native Messages", () => {
     }
     // The row carries the classified condition, never the provider's message.
     expect(row.upstreamError).toBeUndefined();
-    expect(row.upstreamCondition).toBe("rate_limited");
+    expect(row.upstreamCondition).toBe(upstreamCode === "insufficient_quota" ? "billing_exhausted" : "rate_limited");
     expect(text).not.toContain("fixture-key-alpha");
   });
   test("an upstream error answers in Anthropic shape without the key", async () => {

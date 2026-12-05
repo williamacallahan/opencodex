@@ -64,6 +64,10 @@ describe("permanent account refusal classification", () => {
       for (const status of [200, 400, 402, 429, 500, 503]) expect(classifyPermanentAccountRefusal(status, payload(message))).toBeUndefined();
     });
   }
+  test("Anthropic's coded organization refusal is the same verdict", () => {
+    const coded = { error: { type: "permission_error", code: "oauth_not_allowed_for_organization", message: `${orgMessage}.` } };
+    expect(classifyPermanentAccountRefusal(403, coded)).toBe("oauth_organization_disabled");
+  });
   test("model, request, quota, malformed and quoted errors grant no account authority", () => {
     for (const message of ["You do not have access to this model", "Your quota resets tomorrow", "Your access token has expired", `Diagnostic: ${orgMessage}`, `Model says: Your subscription is inactive`]) {
       expect(classifyPermanentAccountRefusal(403, payload(message))).toBeUndefined();
