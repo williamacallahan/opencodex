@@ -42,7 +42,7 @@ const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-preview\.(0|[1-9]\
 const PACKAGE = '@bitkyc08/opencodex';
 // The repository is the workflow's own (GITHUB_REPOSITORY and GITHUB_REPOSITORY_ID),
 // never a constant; the API response must agree with both before any evidence is read.
-const REPOSITORY_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const REPOSITORY_NAME = /^(?!\.{1,2}\/)[A-Za-z0-9_.-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
 // One-time legacy transition. The collector verifies the tag and registry SHA,
 // both ancestry relationships and actual version-only tree differences at run
 // time. This code-backed policy still needs independent review before cutover.

@@ -10,9 +10,8 @@
 const { lstatSync, readFileSync } = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
 const { compareVersions } = require('./release-history.cjs');
-const REPO = 'lidge-jun/opencodex';
+const { repositoryIdentity } = require('./release-evidence.cjs');
 const PACKAGE = '@bitkyc08/opencodex';
-const API = `https://api.github.com/repos/${REPO}`;
 const REGISTRY = 'https://registry.npmjs.org/%40bitkyc08%2Fopencodex';
 const SHA = /^[a-f0-9]{40}$/, DIGEST = /^[a-f0-9]{64}$/;
 const VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-preview\.\d{8}\.\d+)?$/;
@@ -22,8 +21,8 @@ function timestamp(value) {
   must(typeof value === 'string' && Number.isFinite(time) && new Date(time).toISOString() === value, 'invalid npm publication time');
   return time;
 }
-async function requestJson(fetchImpl,url,token,allow404 = false) {
-  const github = url.startsWith(API + '/');
+async function requestJson(fetchImpl,url,token,api,allow404 = false) {
+  const github = url === api || url.startsWith(api + '/');
   must(github || url === REGISTRY, 'unexpected evidence endpoint');
   let response;
   try {
@@ -39,10 +38,10 @@ async function requestJson(fetchImpl,url,token,allow404 = false) {
   try { return JSON.parse(Buffer.concat(chunks,size).toString('utf8')); }
   catch { throw new Error('invalid JSON evidence'); }
 }
-async function pages(fetchImpl,token,path) {
+async function pages(fetchImpl,token,api,path) {
   const result=[];
   for (let page=1;page<=100;page++) {
-    const list=await requestJson(fetchImpl,`${API}/${path}?per_page=100&page=${page}`,token);
+    const list=await requestJson(fetchImpl,`${api}/${path}?per_page=100&page=${page}`,token,api);
     must(Array.isArray(list) && list.length<=100, 'invalid GitHub pagination');
     result.push(...list);
     if (list.length<100) return result;
@@ -75,8 +74,8 @@ function tagCheck(tags,version,sourceSha) {
   }
   return found;
 }
-function checkAssets(receipt,release,assets,version,sourceSha) {
-  must(receipt && receipt.version===version && receipt.sha===sourceSha && receipt.repo===REPO && receipt.assets && typeof receipt.assets==='object' && !Array.isArray(receipt.assets), 'verified asset receipt mismatch');
+function checkAssets(receipt,release,assets,version,sourceSha,repository) {
+  must(receipt && receipt.version===version && receipt.sha===sourceSha && receipt.repo===repository && receipt.assets && typeof receipt.assets==='object' && !Array.isArray(receipt.assets), 'verified asset receipt mismatch');
   const expected=receipt.assets, names=Object.keys(expected), seen=new Set();
   must(names.length>0, 'empty verified asset receipt');
   for (const name of names) must(name && name!=='.' && name!=='..' && !/[\x00-\x1f\x7f/\\]/.test(name) && DIGEST.test(expected[name]), 'invalid verified asset receipt');
@@ -88,25 +87,29 @@ function checkAssets(receipt,release,assets,version,sourceSha) {
   must(!release || release.draft || missing.length===0, 'published release missing verified assets');
   return {reuseAssets:[...seen].sort(),missingAssets:missing};
 }
-async function collectResumeDecision({version,sourceSha,channel,token,fetchImpl=fetch,now=Date.now,assetReceipt}) {
+async function collectResumeDecision({version,sourceSha,channel,token,repository,repositoryId,fetchImpl=fetch,now=Date.now,assetReceipt}) {
+  const identity=repositoryIdentity(repository,String(repositoryId));
+  const api=`https://api.github.com/repos/${identity.repository}`;
   must(typeof version==='string' && VERSION.test(version) && SHA.test(sourceSha || '') && channel===(version.includes('-')?'preview':'stable'), 'explicit version, source and matching channel are required');
   must(typeof token==='string' && token.length>0 && typeof fetchImpl==='function', 'GH_TOKEN is required');
   const clock=now(); must(Number.isFinite(clock), 'invalid clock');
+  const repo=await requestJson(fetchImpl,api,token,api);
+  must(repo?.id===identity.repositoryId && repo.full_name===identity.repository, 'repository identity mismatch');
   const read=async()=> {
     const [registry,tags,release]=await Promise.all([
-      requestJson(fetchImpl,REGISTRY,token),pages(fetchImpl,token,'tags'),
-      requestJson(fetchImpl,`${API}/releases/tags/v${version}`,token,true),
+      requestJson(fetchImpl,REGISTRY,token,api),pages(fetchImpl,token,api,'tags'),
+      requestJson(fetchImpl,`${api}/releases/tags/v${version}`,token,api,true),
     ]);
     registryCheck(registry,version,sourceSha,clock);
     const tagExists=tagCheck(tags,version,sourceSha);
     if (release!==null) must(Number.isSafeInteger(release.id) && release.id>0 && release.tag_name===`v${version}` && typeof release.draft==='boolean' && release.prerelease===(channel==='preview'), 'invalid GitHub release evidence');
-    const assets=assetReceipt!==undefined && release ? await pages(fetchImpl,token,`releases/${release.id}/assets`) : [];
+    const assets=assetReceipt!==undefined && release ? await pages(fetchImpl,token,api,`releases/${release.id}/assets`) : [];
     return {registry,tags,release,assets,tagExists};
   };
   const first=await read(), second=await read();
   must(isDeepStrictEqual(first,second), 'publication evidence changed while checking');
   const result={version,sourceSha,channel,publishNpm:false,tagExists:first.tagExists,releaseExists:first.release!==null,assetsChecked:assetReceipt!==undefined};
-  if (assetReceipt!==undefined) Object.assign(result,checkAssets(assetReceipt,first.release,first.assets,version,sourceSha));
+  if (assetReceipt!==undefined) Object.assign(result,checkAssets(assetReceipt,first.release,first.assets,version,sourceSha,identity.repository));
   return result;
 }
 async function main() {
@@ -117,7 +120,7 @@ async function main() {
     const stat=lstatSync(receiptPath); must(stat.isFile() && !stat.isSymbolicLink() && stat.size<=1024*1024, 'invalid verified receipt file');
     assetReceipt=JSON.parse(readFileSync(receiptPath,'utf8'));
   }
-  const result=await collectResumeDecision({version,sourceSha,channel,token:process.env.GH_TOKEN,assetReceipt});
+  const result=await collectResumeDecision({version,sourceSha,channel,token:process.env.GH_TOKEN,repository:process.env.GITHUB_REPOSITORY,repositoryId:process.env.GITHUB_REPOSITORY_ID,assetReceipt});
   process.stdout.write(JSON.stringify(result)+'\n');
 }
 if (require.main===module) main().catch(error=>{console.error(error.message);process.exitCode=1;});

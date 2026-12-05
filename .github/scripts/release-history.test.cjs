@@ -123,7 +123,7 @@ function collectorFixture(t) {
     assert.ok(options.signal); assert.equal(options.redirect,'error');
     if (u.hostname === 'registry.npmjs.org') return Response.json(data);
     assert.equal(u.hostname,'api.github.com'); assert.equal(options.headers.Authorization,'Bearer test-token');
-    const path = u.pathname.replace('/repos/williamacallahan/opencodex','');
+    const path = u.pathname.replace(/^\/repos\/[^/]+\/[^/]+/,'');
     if (path === '') return Response.json({id:1438951846,full_name:'williamacallahan/opencodex',default_branch:'main'});
     if (path === '/commits/main') return Response.json({sha:control.defaultSha});
     if (path === '/tags') return Response.json([...refs].map(([v,sha]) => ({name:`v${v}`,commit:{sha}})));

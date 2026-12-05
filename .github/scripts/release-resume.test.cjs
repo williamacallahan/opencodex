@@ -8,23 +8,26 @@ const { spawnSync } = require('node:child_process');
 const { collectResumeDecision } = require('./release-resume.cjs');
 const packageName = '@bitkyc08/opencodex', sourceSha = 'a'.repeat(40), version = '2.100.1';
 const assetDigest = 'b'.repeat(64);
+const repository = 'acme/opencodex', repositoryId = 4242;
 function fixture() {
   const data = {
     registry:{name:packageName,versions:{[version]:{name:packageName,version,gitHead:sourceSha}},time:{[version]:'2026-01-01T00:00:00.000Z'},'dist-tags':{latest:version}},
     tags:[{name:`v${version}`,commit:{sha:sourceSha}}],
     release:null,
-    receipt:{version,sha:sourceSha,repo:'lidge-jun/opencodex',assets:{'ocx.zip':assetDigest}},
+    repo:{id:repositoryId,full_name:repository},
+    receipt:{version,sha:sourceSha,repo:repository,assets:{'ocx.zip':assetDigest}},
   };
   const fetchImpl = async (url,options) => {
     assert.equal(options.method,undefined);
     if (url === 'https://registry.npmjs.org/%40bitkyc08%2Fopencodex') { assert.equal(options.headers.Authorization,undefined); return Response.json(data.registry); }
     assert.equal(options.headers.Authorization,'Bearer token');
+    if (url === `https://api.github.com/repos/${repository}`) return Response.json(data.repo);
     if (url.endsWith('/tags?per_page=100&page=1')) return Response.json(data.tags);
     if (url.endsWith(`/releases/tags/v${version}`)) return data.release === null ? new Response('',{status:404}) : Response.json(data.release);
     if (url.endsWith('/releases/99/assets?per_page=100&page=1')) return Response.json(data.release.assets);
     throw Error(`unexpected URL ${url}`);
   };
-  return {data,args:{version,sourceSha,channel:'stable',token:'token',fetchImpl,now:()=>Date.parse('2026-01-02T00:00:00Z')}};
+  return {data,args:{version,sourceSha,channel:'stable',token:'token',repository,repositoryId,fetchImpl,now:()=>Date.parse('2026-01-02T00:00:00Z')}};
 }
 test('explicit attested version and source produce a resume decision without npm publication', async () => {
   const f=fixture();
@@ -96,17 +99,26 @@ test('CLI consumes explicit version and source and prints the no-publish decisio
   try {
     const fixturePath=join(dir,'fixture.json'), preload=join(dir,'preload.cjs');
     writeFileSync(fixturePath,JSON.stringify(f.data));
-    writeFileSync(preload,`const d=require(${JSON.stringify(fixturePath)}); global.fetch=async (u,o)=>{if(o.method) throw Error('unexpected method'); if(u.startsWith('https://registry.npmjs.org/')) return Response.json(d.registry); if(u.includes('/tags?')) return Response.json(d.tags); if(u.includes('/releases/tags/')) return d.release ? Response.json(d.release) : new Response('',{status:404}); if(u.includes('/releases/99/assets?')) return Response.json(d.release.assets); throw Error('unexpected request');};`);
-    const run=spawnSync(process.execPath,['--require',preload,join(__dirname,'release-resume.cjs'),'check',version,sourceSha,'stable'],{encoding:'utf8',env:{...process.env,GH_TOKEN:'token'}});
+    writeFileSync(preload,`const d=require(${JSON.stringify(fixturePath)}); global.fetch=async (u,o)=>{if(o.method) throw Error('unexpected method'); if(u.startsWith('https://registry.npmjs.org/')) return Response.json(d.registry); if(u==='https://api.github.com/repos/'+d.repo.full_name) return Response.json(d.repo); if(u.includes('/tags?')) return Response.json(d.tags); if(u.includes('/releases/tags/')) return d.release ? Response.json(d.release) : new Response('',{status:404}); if(u.includes('/releases/99/assets?')) return Response.json(d.release.assets); throw Error('unexpected request');};`);
+    const run=spawnSync(process.execPath,['--require',preload,join(__dirname,'release-resume.cjs'),'check',version,sourceSha,'stable'],{encoding:'utf8',env:{...process.env,GH_TOKEN:'token',GITHUB_REPOSITORY:repository,GITHUB_REPOSITORY_ID:String(repositoryId)}});
     assert.equal(run.status,0,run.stderr);
     assert.deepEqual(JSON.parse(run.stdout),{version,sourceSha,channel:'stable',publishNpm:false,tagExists:true,releaseExists:false,assetsChecked:false});
     f.data.release={id:99,tag_name:`v${version}`,draft:true,prerelease:false,assets:[{name:'ocx.zip',state:'uploaded',digest:`sha256:${assetDigest}`}]};
     writeFileSync(fixturePath,JSON.stringify(f.data));
     const receiptPath=join(dir,'receipt.json'); writeFileSync(receiptPath,JSON.stringify(f.data.receipt));
-    const assets=spawnSync(process.execPath,['--require',preload,join(__dirname,'release-resume.cjs'),'check-assets',version,sourceSha,'stable',receiptPath],{encoding:'utf8',env:{...process.env,GH_TOKEN:'token'}});
+    const assets=spawnSync(process.execPath,['--require',preload,join(__dirname,'release-resume.cjs'),'check-assets',version,sourceSha,'stable',receiptPath],{encoding:'utf8',env:{...process.env,GH_TOKEN:'token',GITHUB_REPOSITORY:repository,GITHUB_REPOSITORY_ID:String(repositoryId)}});
     assert.equal(assets.status,0,assets.stderr);
     assert.deepEqual(JSON.parse(assets.stdout).reuseAssets,['ocx.zip']);
-    const invalid=spawnSync(process.execPath,['--require',preload,join(__dirname,'release-resume.cjs'),'check',version,'','stable'],{encoding:'utf8',env:{...process.env,GH_TOKEN:'token'}});
+    const invalid=spawnSync(process.execPath,['--require',preload,join(__dirname,'release-resume.cjs'),'check',version,'','stable'],{encoding:'utf8',env:{...process.env,GH_TOKEN:'token',GITHUB_REPOSITORY:repository,GITHUB_REPOSITORY_ID:String(repositoryId)}});
     assert.equal(invalid.status,1); assert.equal(invalid.stdout,'');
   } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a repository whose id or name differs from the runner identity is rejected, and receipts bind to it', async () => {
+  for (const change of [f=>f.data.repo.id=1, f=>f.data.repo.full_name='other/opencodex', f=>f.args.repositoryId='not-an-id']) {
+    const f=fixture(); change(f); await assert.rejects(collectResumeDecision(f.args));
+  }
+  const f=fixture();
+  f.data.release={id:99,tag_name:`v${version}`,draft:true,prerelease:false,assets:[]};
+  await assert.rejects(collectResumeDecision({...f.args,assetReceipt:{...f.data.receipt,repo:'lidge-jun/opencodex'}}),/receipt/i);
 });

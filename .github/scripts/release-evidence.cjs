@@ -19,7 +19,7 @@ const { resolve } = require('node:path');
 // GITHUB_REPOSITORY_ID from its own context, and the API response for that repository
 // must agree with both before any run is trusted. The default branch comes from the
 // same API response, so a fork or a renamed default branch needs no edit here.
-const REPOSITORY_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const REPOSITORY_NAME = /^(?!\.{1,2}\/)[A-Za-z0-9_.-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
 const REPOSITORY_ID_TEXT = /^[1-9][0-9]{0,15}$/;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const CI_JOBS = Object.freeze([

@@ -114,7 +114,7 @@ describe("default-branch release helper", () => {
   test("preserves supplied GH_TOKEN without invoking gh auth", async () => {
     const result = await invoke(["latest"], undefined, 0, { token: "fixture-existing-token", repository: null });
     expect(result.status, result.output).toBe(0);
-    expect(result.calls[0]?.args.slice(0, 2)).toEqual(["api", "repos/williamacallahan/opencodex"]);
+    expect(result.calls[0]?.args.slice(0, 2)).toEqual(["api", "repos/{owner}/{repo}"]);
     expect(result.calls.find(call => call.name === "node")).toMatchObject({ tokenMatches: true, repository: "williamacallahan/opencodex", repositoryId: "1438951846" });
     expect(result.calls.some(call => call.name === "gh" && call.args[0] === "auth")).toBe(false);
     expect(result.output).not.toContain("fixture-existing-token");
