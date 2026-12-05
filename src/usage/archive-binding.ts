@@ -216,6 +216,8 @@ export function lstatOrAbsent(path: string): BigIntStats | undefined {
 }
 
 const ownedByThisUser = (stat: BigIntStats): boolean => process.platform === "win32" || stat.uid === BigInt(process.getuid!());
+/** Windows reports every directory as 0o777 and every file as 0o666 whatever its ACL says, so permission bits judge only POSIX entries. */
+const looserThan = (stat: BigIntStats, loose: bigint): boolean => process.platform !== "win32" && (stat.mode & loose) !== 0n;
 
 /**
  * A real directory (never a link) owned by this user. `writableByOthers` rejects a parent another
@@ -223,14 +225,14 @@ const ownedByThisUser = (stat: BigIntStats): boolean => process.platform === "wi
  */
 export function assertOwnDirectory(stat: BigIntStats, strictness: "writableByOthers" | "private"): void {
   const loose = strictness === "private" ? 0o077n : 0o022n;
-  if (stat.isSymbolicLink() || !stat.isDirectory() || !ownedByThisUser(stat) || (stat.mode & loose) !== 0n) {
+  if (stat.isSymbolicLink() || !stat.isDirectory() || !ownedByThisUser(stat) || looserThan(stat, loose)) {
     throw new ArchiveRefusalError("unsafe-path");
   }
 }
 
 /** A private regular file with one link, owned by this user. */
 export function assertOwnFile(stat: BigIntStats, links = 1n): void {
-  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== links || !ownedByThisUser(stat) || (stat.mode & 0o077n) !== 0n) {
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== links || !ownedByThisUser(stat) || looserThan(stat, 0o077n)) {
     throw new ArchiveRefusalError("unsafe-path");
   }
 }

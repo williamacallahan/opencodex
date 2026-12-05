@@ -5,7 +5,7 @@
  * cutover in the middle of the read it is about, then reads what a consumer sees.
  */
 import { appendRows, catalogRows, getJson, stageCatalogLedger, trimOnce } from "../helpers/usage-catalog-http";
-import { TrimHome } from "../helpers/trim-home";
+import { TrimHome, trimDescribe, trimTest } from "../helpers/trim-home";
 import { deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
@@ -280,7 +280,7 @@ describe("warm readers stop serving retired rows", () => {
     expect(getRequestLogEntries().map(entry => entry.requestId)).toEqual(["old-0", "old-1"]);
   });
 
-  test("a key rollup scan the scanner rejects after a cutover is redone, never recorded as a failure", async () => {
+  trimTest("a key rollup scan the scanner rejects after a cutover is redone, never recorded as a failure", async () => {
     const keyed = { admissionKind: "configured", apiKeyId: "key-a" } as const;
     writeFileSync(ledger(), lines("old", 40, keyed));
     const realScan = scannerModule.scanUsageLedgerCooperatively;
@@ -366,7 +366,7 @@ describe("warm readers stop serving retired rows", () => {
     expect(retry.body.availableModels?.some(id => id.includes("kept-model"))).toBe(true);
   });
 
-  test("the text reader itself rejects a crossed publication", async () => {
+  trimTest("the text reader itself rejects a crossed publication", async () => {
     writeFileSync(ledger(), lines("old", 1_500));
     // The parser yields after its first thousand rows; the call returns there with the rest of the file unparsed.
     const retired = logModule.readUsageSnapshotForManagement();
@@ -465,7 +465,7 @@ describe("warm readers stop serving retired rows", () => {
   });
 });
 
-for (const scenario of ["rebuild publication", "another cut", "rebuild publication after a read during the cutover"] as const) test(`a dated bare summary ends at ${scenario}`, async () => {
+for (const scenario of ["rebuild publication", "another cut", "rebuild publication after a read during the cutover"] as const) trimTest(`a dated bare summary ends at ${scenario}`, async () => {
   const cutAgain = scenario === "another cut";
   const fixture = new TrimHome();
   fixture.setup();
@@ -519,7 +519,7 @@ for (const scenario of ["rebuild publication", "another cut", "rebuild publicati
   }
 }, 30_000);
 
-describe("the filter index carried across a real trim", () => {
+trimDescribe("the filter index carried across a real trim", () => {
   type Filtered = Awaited<ReturnType<typeof aggregateCacheModule.getFilteredUsageAggregate>>;
   const FILTERED = "/api/usage?range=all&provider=openai";
   /** One filtered aggregate, built in this call if it has to be: a pending answer only means another build held the slot. */

@@ -110,11 +110,13 @@ describe("Kiro refusal account evidence", () => {
 
   test("a restart followed by a successful turn clears the persisted exhaustion verdict", async () => {
     const [a] = await seed(1);
-    noteKiroMonthlyRefusal(a!.id, credentialGeneration(a!.credential));
+    // Both observations lie in the past: evidence stamped after the read's clock is not yet observed and reads as absent.
+    const refusedAt = Date.now() - 10;
+    noteKiroMonthlyRefusal(a!.id, credentialGeneration(a!.credential), refusedAt);
     persistKiroAccountState();
     await flushAccountQuotaPersistence();
     clearAccountQuotaCache();
-    expect(noteKiroServedSuccess(a!.id, credentialGeneration(a!.credential), Date.now() + 1)).toBe(true);
+    expect(noteKiroServedSuccess(a!.id, credentialGeneration(a!.credential), refusedAt + 1)).toBe(true);
     persistKiroAccountState();
     await flushAccountQuotaPersistence();
     clearAccountQuotaCache();

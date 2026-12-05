@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, fstatSync, readFileSync, renameSync, statSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,7 +9,7 @@ import { currentLedgerPublication } from "../../src/usage/ledger-publication";
 import { prepareTrim } from "../../src/usage/ledger-retention-engine";
 import { cancelLedgerTrim, runLedgerTrim, runLedgerTrimResolution, settleLedgerTrim, type LedgerTrimOutcome } from "../../src/usage/ledger-retention";
 import type { RetentionReply, RetentionRequest } from "../../src/usage/ledger-retention-protocol";
-import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, idsIn, row, rowsFrom, testWorker } from "../helpers/trim-home";
+import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, idsIn, row, rowsFrom, testWorker, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 const ownership = (): string => spendLedgerOwnerSnapshot().ownership;
@@ -41,7 +41,7 @@ function realWorker(options: { onReply?: (reply: RetentionReply) => void; swallo
 }
 const scriptedWorker = (source: string): (() => Worker) => () => new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
 
-describe("runLedgerTrim", () => {
+trimDescribe("runLedgerTrim", () => {
   test("a home that was never bound is left alone", async () => {
     writeFileSync(fixture.ledger, rowsFrom(0, 1300));
     const before = readFileSync(fixture.ledger);
@@ -162,7 +162,7 @@ describe("runLedgerTrim", () => {
   });
 });
 
-describe("a trim without appends", () => {
+trimDescribe("a trim without appends", () => {
   test("is refused when the fenced appender is not active, and it does not start one", async () => {
     writeFileSync(fixture.ledger, rowsFrom(0, 1300));
     fixture.bound();
@@ -171,7 +171,7 @@ describe("a trim without appends", () => {
   });
 });
 
-describe("a resolution that cannot resume the fence it holds", () => {
+trimDescribe("a resolution that cannot resume the fence it holds", () => {
   test("says the appender is still frozen, and a later resolution resumes it", async () => {
     stage();
     const locker = new Database(fixture.catalogPath);
@@ -198,7 +198,7 @@ describe("a resolution that cannot resume the fence it holds", () => {
   });
 });
 
-describe("an appender that refreezes itself after a published trim", () => {
+trimDescribe("an appender that refreezes itself after a published trim", () => {
   test("a resolution that proves the live ledger resumes the fence the appender now holds, and the held row lands", async () => {
     stage();
     expect((await runLedgerTrim({ home: fixture.home, maxBytes: MAX_BYTES }, { spawn: testWorker })).kind).toBe("published");
@@ -219,7 +219,7 @@ describe("an appender that refreezes itself after a published trim", () => {
   });
 });
 
-describe("a shutdown that starts while the trim module is still loading", () => {
+trimDescribe("a shutdown that starts while the trim module is still loading", () => {
   test("cancels the invocation before it enters the coordinator, and settling waits for it", async () => {
     stage();
     let spawned = 0;
@@ -235,7 +235,7 @@ describe("a shutdown that starts while the trim module is still loading", () => 
   });
 });
 
-describe("cancelling a trim", () => {
+trimDescribe("cancelling a trim", () => {
   test("stops the worker at its next check, and settling waits for its exit and the lease reference", async () => {
     const binding = stage();
     const run = runLedgerTrim({ home: fixture.home, maxBytes: MAX_BYTES }, { spawn: testWorker });
@@ -250,7 +250,7 @@ describe("cancelling a trim", () => {
   });
 });
 
-describe("a worker that fails", () => {
+trimDescribe("a worker that fails", () => {
   /** After the run the appender must still take rows (unless it is meant to be frozen) and the lease reference must be gone. */
   async function expectCleanAfter(run: Promise<LedgerTrimOutcome>, appender: "working" | "frozen" | "never-started"): Promise<LedgerTrimOutcome> {
     const outcome = await run;
@@ -298,7 +298,7 @@ describe("a worker that fails", () => {
   });
 });
 
-describe("a published cutover is installed for the readers of the home", () => {
+trimDescribe("a published cutover is installed for the readers of the home", () => {
   /** The token must name the file the ledger path holds now, whichever route the cutover took. */
   const expectInstalled = (): ReturnType<typeof currentLedgerPublication> => {
     const token = currentLedgerPublication(fixture.home);

@@ -1,3 +1,4 @@
+import { describe, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +14,13 @@ export { ARCHIVE_MOUNT, HOME_MOUNT };
 /** The real trim worker behind the test storage probe. */
 /** The test sets the home variable after the process started, so the worker is given the environment as it is now. */
 export const testWorker = (): Worker => new Worker(new URL("./trim-test-worker.ts", import.meta.url).href, { env: { ...process.env } });
+/**
+ * A trim never runs on Windows: the archive store refuses it as `unsupported-platform`, and the cutover a trim installs
+ * renames the ledger over a file a reader holds open, which Windows refuses with EPERM. Cases that need either have no
+ * Windows counterpart, whatever storage probe the test installs.
+ */
+export const trimDescribe = describe.skipIf(process.platform === "win32");
+export const trimTest = test.skipIf(process.platform === "win32");
 export const MAX_BYTES = 1024 * 1024;
 export const SUCCESSOR_LIMIT = Math.floor(MAX_BYTES * 0.9);
 

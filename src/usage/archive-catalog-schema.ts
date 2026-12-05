@@ -4,7 +4,7 @@
  * rollback of a hot journal. The creation sequence and the binding live in `archive-catalog.ts`.
  */
 import { Database } from "bun:sqlite";
-import { closeSync, fstatSync, openSync } from "node:fs";
+import { closeSync, fstatSync, openSync, rmSync } from "node:fs";
 import { assertPrivateSqliteSidecars, UnsafeSqlitePathError } from "../lib/private-sqlite-path";
 import {
   ArchiveRefusalError, assertOwnFile, assertRollbackJournalHeader, canonicalIdentities, hasWalHeader, identityOf, lstatOrAbsent, sameIdentity,
@@ -149,9 +149,13 @@ export function readCatalogContent(catalogPath: string, marker: BindingMarker, p
     throw error;
   }
   let db: Database | undefined;
+  let refusedWal = false;
   try {
     db = new Database(catalogPath, { readonly: true });
-    if (serving && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode.toLowerCase() === "wal") throw new ArchiveRefusalError("binding-invalid");
+    if (serving && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode.toLowerCase() === "wal") {
+      refusedWal = true;
+      throw new ArchiveRefusalError("binding-invalid");
+    }
     if (db.query<{ n: number }, []>("SELECT count(*) AS n FROM sqlite_master").get()!.n === 0) {
       if (phase === "bound") throw unreadable();
       return "empty";
@@ -166,6 +170,9 @@ export function readCatalogContent(catalogPath: string, marker: BindingMarker, p
     throw unreadable();
   } finally {
     db?.close();
+    // Bun's bundled SQLite on Linux creates `-wal` and `-shm` when a read-only connection reads a write-ahead-log header. Neither existed when
+    // the inspection began (`assertCatalogSidecars`), so both are this read's own; an inspection writes nothing that outlives it.
+    if (refusedWal) for (const suffix of ["-wal", "-shm"]) rmSync(`${catalogPath}${suffix}`, { force: true });
   }
 }
 
