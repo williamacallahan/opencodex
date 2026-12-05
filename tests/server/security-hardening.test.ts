@@ -499,8 +499,8 @@ describe("security hardening regression contracts", () => {
     expect(msg.length).toBeLessThanOrEqual("Unknown endpoint: GET ".length + 120);
 
     recordCrashForTests("unit-test", new Error("synthetic crash fixture"));
-    const logMode = statSync(join(home, "crash.log")).mode & 0o777;
-    expect(logMode).toBe(0o600);
+    // Windows reports every file as 0o666 whatever its ACL says; the owner-only ACL is covered by the secret-ACL tests.
+    if (process.platform !== "win32") expect(statSync(join(home, "crash.log")).mode & 0o777).toBe(0o600);
     expect(readFileSync(join(home, "crash.log"), "utf8")).toContain("synthetic crash fixture");
   });
 });
