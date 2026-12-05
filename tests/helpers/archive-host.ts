@@ -1,3 +1,5 @@
+import { describe, test } from "bun:test";
+
 /**
  * Whether this host can hold an archive store at all. The archive is Linux-only by production contract
  * (`archive-binding.ts` requires Linux, a qualified filesystem and a directory sync), file-flock has no Windows
@@ -14,3 +16,5 @@ export class ArchiveHostUnsupportedError extends Error {
     this.name = "ArchiveHostUnsupportedError";
   }
 }
+export const trimDescribe = describe.skipIf(!archiveHostCapable);
+export const trimTest = test.skipIf(!archiveHostCapable);

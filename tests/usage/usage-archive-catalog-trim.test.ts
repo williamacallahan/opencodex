@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { trimDescribe, trimTest } from "../helpers/archive-host";
 import {
   chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, statSync,
   writeFileSync,
@@ -133,7 +134,7 @@ function refusalOf(call: () => unknown): ArchiveTrimError {
   throw new Error("the call was not refused");
 }
 
-describe("the trim operation", () => {
+trimDescribe("the trim operation", () => {
   test("a full sequence publishes: readers see the segment and the successor only after finishTrim", () => {
     const binding = bound();
     const oldLive = liveIdentityOf(ledgerPath());
@@ -390,7 +391,7 @@ describe("the trim operation", () => {
   });
 });
 
-describe("what a caller can and cannot do to an operation", () => {
+trimDescribe("what a caller can and cannot do to an operation", () => {
   test("abandoning a cutover needs proof the ledger is still the source, and a successor means finish instead", () => {
     withOwner(bound(), owner => {
       const pending = runSteps(owner, "ready");
@@ -572,7 +573,7 @@ require("node:fs").writeSync(1, JSON.stringify({ opId: pending.opId }));
 process.kill(process.pid, "SIGKILL");
 `;
 
-describe("a process killed after each durable phase", () => {
+trimDescribe("a process killed after each durable phase", () => {
   test.each([
     ["the operation begins", 0, "PREPARING"],
     ["the prefix object is recorded", 1, "PREPARING"],
@@ -644,7 +645,7 @@ function plantHotJournal(): void {
 }
 
 
-describe("a catalog another connection has locked", () => {
+trimDescribe("a catalog another connection has locked", () => {
   test("readers get a transient refusal and succeed once the lock is released", () => {
     const binding = bound();
     const reader = openArchiveCatalog(binding, "read-only");
@@ -681,7 +682,7 @@ describe("a catalog another connection has locked", () => {
   });
 });
 
-describe("hardening of the landed catalog code", () => {
+trimDescribe("hardening of the landed catalog code", () => {
   test("the catalog identity recorded at creation is the descriptor's, not whatever the path names afterwards", () => {
     const scratch = join(home, "scratch.sqlite");
     const created = createCatalogFile(scratch);
@@ -817,7 +818,7 @@ describe("hardening of the landed catalog code", () => {
   });
 });
 
-describe("the revision of a published prefix", () => {
+trimDescribe("the revision of a published prefix", () => {
   /** A real prefix file in the store, published with the revision a trim records from the descriptor it hashed (or none). */
   function publishRealPrefix(binding: BoundArchiveBinding, recordRevision: boolean): { segment: PublishedSegment; path: string } {
     return withOwner(binding, owner => {

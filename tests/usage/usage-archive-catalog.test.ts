@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { trimDescribe, trimTest } from "../helpers/archive-host";
 import {
   chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync,
   statSync, symlinkSync, writeFileSync,
@@ -101,7 +102,7 @@ function catalogRows(): { tables: string[]; storeId: string; schemaVersion: numb
 }
 
 describe("binding a home to an archive store", () => {
-  test("exclusive creation binds both locations to one store id and leaves the legacy archive alone", () => {
+  trimTest("exclusive creation binds both locations to one store id and leaves the legacy archive alone", () => {
     expect(inspectArchiveBinding(home)).toEqual({ state: "unbound" });
     const legacyBefore = snapshot(archiveDirectory());
 
@@ -126,14 +127,14 @@ describe("binding a home to an archive store", () => {
     expect(snapshot(home)).toEqual(before);
   });
 
-  test("the legacy archive listing ignores the store directory", async () => {
+  trimTest("the legacy archive listing ignores the store directory", async () => {
     bound(bindArchiveStore(home, ticket()));
     const listing = await readArchiveListing(home);
     expect(listing.segments.map(segment => segment.name)).toEqual(["2026-11-01T08-30-00.000Z_1-23.jsonl"]);
     expect(listing.ambiguous).toEqual([]);
   });
 
-  test("an empty directory at the store name and a redirected parent are refused and untouched", () => {
+  trimTest("an empty directory at the store name and a redirected parent are refused and untouched", () => {
     mkdirSync(storeDirectory());
     const withForeignDirectory = snapshot(home);
     expect(inspectArchiveBinding(home)).toEqual(refused("foreign-store", undefined, STORE_NAME));
@@ -155,7 +156,7 @@ describe("binding a home to an archive store", () => {
     } finally { removeTreeWithRetry(elsewhere); }
   });
 
-  test("a link at the store name is refused and its target untouched", () => {
+  trimTest("a link at the store name is refused and its target untouched", () => {
     const elsewhere = mkdtempSync(join(tmpdir(), "ocx-archive-redirect-"));
     try {
       symlinkSync(elsewhere, storeDirectory());
@@ -190,7 +191,7 @@ describe("binding a home to an archive store", () => {
     expect(snapshot(home)).toEqual(withoutArchive);
   });
 
-  test("the marker records inodes, birth times and mount lines and never a device number", () => {
+  trimTest("the marker records inodes, birth times and mount lines and never a device number", () => {
     bound(bindArchiveStore(home, ticket()));
     const text = readFileSync(markerPath(), "utf8");
     expect(text).not.toMatch(/"(?:st_)?dev"/);
@@ -228,7 +229,7 @@ describe("the mount table line that covers a path", () => {
   });
 });
 
-describe("interrupted creation", () => {
+trimDescribe("interrupted creation", () => {
   test("a creating marker resumes the sequence and keeps its store id", () => {
     expect(advanceArchiveCreation(home, ticket(), "marker-creating")).toMatchObject({ state: "creating", next: "create-store" });
     const marker = readMarker();
@@ -520,7 +521,7 @@ describe("interrupted creation", () => {
   });
 });
 
-describe("a binding that is wrong is never treated as unbound", () => {
+trimDescribe("a binding that is wrong is never treated as unbound", () => {
   test.each([
     ["a marker that is not JSON", () => writeFileSync(markerPath(), "{not json", { mode: 0o600 }), "binding-invalid"],
     ["a marker with an unknown field", () => writeFileSync(markerPath(), JSON.stringify({ ...readMarker(), extra: 1 }), { mode: 0o600 }), "binding-invalid"],
@@ -672,7 +673,7 @@ describe("a binding that is wrong is never treated as unbound", () => {
   });
 });
 
-describe("opening the catalog", () => {
+trimDescribe("opening the catalog", () => {
   test("read-only never writes; owner mode writes and needs the lease", () => {
     const binding = bound(bindArchiveStore(home, ticket()));
     const reader = openArchiveCatalog(binding, "read-only");
