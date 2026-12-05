@@ -18,7 +18,7 @@ function fixtureStates(): Map<string, StoredResponseState> {
       createdAt: 1,
       items: [{ type: "message", content: 'quote " backslash \\ newline \n tab \t' }],
       providerOutputStart: 1,
-      sizeBytes: 999,
+      sizeBytes: 150,
     }],
     ["resp_spill", { kind: "spill", createdAt: 2, clientThreadId: "thr_1", spill: { file: "a.json", bytes: 10 }, sizeBytes: 5000 }],
     ["resp_failed", { kind: "spill-failed", createdAt: 3, sizeBytes: 7 }],

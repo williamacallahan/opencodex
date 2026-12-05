@@ -577,9 +577,9 @@ describe("a refusal an operator can read, name and clear (#4546)", () => {
     const callSites = source.match(/return runAdmittedHttpTurn\(/g) ?? [];
     const threaded = source.match(/, \{ requestId, start, logCtx \}\);/g) ?? [];
     expect(callSites.length).toBeGreaterThan(1);
-    // Exactly one surface has no log context to thread: /v1/messages/count_tokens opens no
-    // request-log row at all. Every other one must, or a refusal there leaves no trace.
-    expect(callSites.length - threaded.length).toBe(1);
+    // Every surface threads its log context, /v1/messages/count_tokens included since 13b6ab8ad
+    // (its refusals and completions feed the runtime metrics recorder), or a refusal leaves no trace.
+    expect(callSites.length - threaded.length).toBe(0);
     // The admission refusal goes through the decision-carrying wrapper, which forwards the
     // denial's own scope and ceiling. Forwarding `reason` alone would answer a token-ceiling
     // refusal with a 429 that names no ceiling. A native ingress may reshape it (map) but not drop it.

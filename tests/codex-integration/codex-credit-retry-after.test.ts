@@ -11,7 +11,7 @@ import {
 import { createOpenAiSidecarCreditGuard } from "../../src/providers/openai-sidecar-credit";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, isAccountNeedsReauth } from "../../src/codex/account-runtime-state";
-import { clearAccountQuota, getAccountQuota, parseUsageQuota, setAccountQuotaFromParsed, updateAccountQuota } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaPersistence, getAccountQuota, parseUsageQuota, setAccountQuotaFromParsed, updateAccountQuota } from "../../src/codex/quota";
 import { clearCodexUpstreamHealth, clearThreadAccountMap, recordCodexUpstreamOutcome } from "../../src/codex/routing";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
@@ -206,7 +206,7 @@ test("unavailable versus legacy null survives persistence and a fresh reader pro
   setAccountQuotaFromParsed(ID, parseUsageQuota({ credits: {} }));
   setAccountQuotaFromParsed("legacy-null", { credits: null });
   const path = join(home, "codex-quota-cache.json");
-  for (let tries = 0; !existsSync(path) && tries < 100; tries++) await Bun.sleep(10);
+  await flushQuotaPersistence();
   expect(existsSync(path)).toBe(true);
   const child = Bun.spawnSync([process.execPath, "-e", `
     import { getAccountQuota } from './src/codex/quota';

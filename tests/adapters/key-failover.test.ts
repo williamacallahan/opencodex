@@ -825,8 +825,8 @@ describe("rotateKeyOn401", () => {
 
   describe("Morph Ultra, Synthetic header, and ClinePass reset parsing", () => {
     test("morphUltraDailyAllowanceResetAt cools the active key on HTTP 200 and 429 until next UTC midnight", () => {
-      const now = Date.UTC(2026, 11, 3, 18, 30, 0, 0);
-      const expectedReset = Date.UTC(2026, 11, 4, 0, 0, 0, 0);
+      const now = Date.UTC(2030, 11, 3, 18, 30, 0, 0);
+      const expectedReset = Date.UTC(2030, 11, 4, 0, 0, 0, 0);
       expect(startOfNextUtcDayMs(now)).toBe(expectedReset);
 
       const okRes = new Response("{}", {
@@ -849,8 +849,8 @@ describe("rotateKeyOn401", () => {
     });
 
     test("parseSyntheticQuotasHeader parses planWeeklyLimit reset when remaining reaches zero", () => {
-      const now = Date.UTC(2026, 11, 3, 18, 0, 0, 0);
-      const regen = "2026-12-03T19:00:00Z";
+      const now = Date.UTC(2030, 11, 3, 18, 0, 0, 0);
+      const regen = "2030-12-03T19:00:00Z";
       const header = JSON.stringify({ planWeeklyLimit: { percentRemaining: 0, nextRegenAt: regen } });
       expect(parseSyntheticQuotasHeader(header, now)).toEqual({
         percentRemaining: 0,

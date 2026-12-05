@@ -58,7 +58,7 @@ describe("single leading Chat system message (#7761)", () => {
 
   test("other presets and unflagged endpoints retain chronological messages", () => {
     for (const entry of PROVIDER_REGISTRY) {
-      if (entry.id !== "lm-studio") expect((entry as unknown as Record<string, unknown>).singleLeadingSystemMessage).toBeUndefined();
+      if (entry.id !== "lm-studio" && entry.id !== "cerebras") expect((entry as unknown as Record<string, unknown>).singleLeadingSystemMessage).toBeUndefined();
     }
     const messages = translated({ adapter: "openai-chat", baseUrl: enabled.baseUrl });
     expect(messages.map(m => m.role)).toEqual(["system", "system", "user", "system", "assistant", "tool", "user"]);

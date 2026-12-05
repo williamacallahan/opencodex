@@ -1,5 +1,11 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, mock, test } from "bun:test";
+import realHttps from "node:https";
+
+/** The pinned transport builds its `https.Agent` at module load, so a request-only mock must keep the real Agent. */
+function httpsMock(request: unknown) {
+  return { ...realHttps, default: { ...realHttps, request }, request };
+}
 
 type LookupCb =
   | ((err: Error | null, address: string, family: number) => void)
@@ -47,10 +53,7 @@ function installHttpsMock(bodyChunks: Buffer[], statusCode = 200) {
     return req;
   });
 
-  mock.module("node:https", () => ({
-    default: { request: requestMock },
-    request: requestMock,
-  }));
+  mock.module("node:https", () => httpsMock(requestMock));
 
   return requestMock;
 }
@@ -81,7 +84,7 @@ describe("pinnedHttpsGet transport", () => {
       };
       return req;
     });
-    mock.module("node:https", () => ({ default: { request: requestMock }, request: requestMock }));
+    mock.module("node:https", () => httpsMock(requestMock));
 
     const { pinnedHttpsGet } = await import("../../src/images/artifacts");
     const pinned = { address: "93.184.216.34", family: 4 };
@@ -167,7 +170,7 @@ describe("pinnedHttpsGet transport", () => {
       };
       return req;
     });
-    mock.module("node:https", () => ({ default: { request: requestMock }, request: requestMock }));
+    mock.module("node:https", () => httpsMock(requestMock));
 
     const { pinnedHttpsGet } = await import("../../src/images/artifacts");
     await expect(pinnedHttpsGet(
@@ -231,7 +234,7 @@ describe("pinnedHttpsGet transport", () => {
       });
       return req;
     });
-    mock.module("node:https", () => ({ default: { request: requestMock }, request: requestMock }));
+    mock.module("node:https", () => httpsMock(requestMock));
 
     const { pinnedHttpsGet } = await import("../../src/images/artifacts");
     await expect(pinnedHttpsGet(
@@ -259,7 +262,7 @@ describe("pinnedHttpsGet transport", () => {
       req.end = mock(() => { /* never respond */ });
       return req;
     });
-    mock.module("node:https", () => ({ default: { request: requestMock }, request: requestMock }));
+    mock.module("node:https", () => httpsMock(requestMock));
 
     const { pinnedHttpsGet } = await import("../../src/images/artifacts");
     await expect(pinnedHttpsGet(
@@ -307,7 +310,7 @@ describe("pinnedHttpsGet transport", () => {
       };
       return req;
     });
-    mock.module("node:https", () => ({ default: { request: requestMock }, request: requestMock }));
+    mock.module("node:https", () => httpsMock(requestMock));
 
     const { pinnedHttpsGet } = await import("../../src/images/artifacts");
     const resp = await pinnedHttpsGet(
@@ -329,13 +332,14 @@ describe("pinnedHttpsGet transport", () => {
       req.setTimeout = mock(() => {});
       req.destroy = mock(() => {});
       req.end = mock(() => {
-        const socket = new EventEmitter() as EventEmitter & { connecting: boolean };
+        const socket = new EventEmitter() as EventEmitter & { connecting: boolean; setTimeout: Function };
+        socket.setTimeout = mock(() => {}); // pinned-http clears the pooled idle timer on every socket
         socket.connecting = true; // never emits secureConnect
         req.emit("socket", socket);
       });
       return req;
     });
-    mock.module("node:https", () => ({ default: { request: requestMock }, request: requestMock }));
+    mock.module("node:https", () => httpsMock(requestMock));
 
     // Observe scheduled deadlines without waiting for them: record the delay,
     // arm nothing, and fire the connect deadline manually.
@@ -371,13 +375,14 @@ describe("pinnedHttpsGet transport", () => {
       req.setTimeout = mock(() => {});
       req.destroy = mock(() => {});
       req.end = mock(() => {
-        const socket = new EventEmitter() as EventEmitter & { connecting: boolean };
+        const socket = new EventEmitter() as EventEmitter & { connecting: boolean; setTimeout: Function };
+        socket.setTimeout = mock(() => {}); // pinned-http clears the pooled idle timer on every socket
         socket.connecting = true; // never emits secureConnect
         req.emit("socket", socket);
       });
       return req;
     });
-    mock.module("node:https", () => ({ default: { request: requestMock }, request: requestMock }));
+    mock.module("node:https", () => httpsMock(requestMock));
 
     const realSetTimeout = globalThis.setTimeout;
     const scheduled: { delay: number; fire: (...args: unknown[]) => void }[] = [];

@@ -8,7 +8,7 @@ import type { ProviderAccount } from "../../../src/oauth/types";
 import { isAccountQuotaExhausted, rankAccountsByHeadroom } from "../../../src/oauth/account-quota-rank";
 import { preferredInitialAccount } from "../../../src/oauth/generic-account-failover";
 import { cancelPendingAccountQuotaPersist, readPersistedAccountQuotas,
-  readPersistedKiroVerdicts } from "../../../src/providers/account-quota-disk";
+  flushAccountQuotaPersistence, readPersistedKiroVerdicts } from "../../../src/providers/account-quota-disk";
 import { kiroEvidenceIdentity } from "../../../src/providers/kiro-account-state-disk";
 import { kiroAccountEvidence, getKiroAccountExhaustion } from "../../../src/providers/kiro-usage";
 import { clearAccountQuotaCache, fetchProviderAccountQuotas, getCachedProviderAccountQuota } from "../../../src/providers/quota";
@@ -56,7 +56,7 @@ function writeEvidence(account: ProviderAccount, percent = 100, exhausted = true
     kiroVerdicts: { [key(account)]: { exhausted, resetAt, observedAt, identity } },
   }));
 }
-async function flush() { await Bun.sleep(350); }
+async function flush() { await flushAccountQuotaPersistence(); }
 function restart() { clearAccountQuotaCache(); }
 function roster() { return new Map(getAccountSet("kiro")!.accounts.map(row => [row.id, row])); }
 function response(status = "DISABLED", used = 100) {

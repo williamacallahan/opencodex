@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,6 +53,8 @@ function serveBudget(percent: number, resetAt: string) {
 }
 
 beforeEach(() => {
+  // The fixtures' budget deadlines are 2026-12-01; a real clock past them reads every reset as scheduled.
+  setSystemTime(new Date("2026-11-20T00:00:00Z"));
   home = mkdtempSync(join(tmpdir(), "ocx-mistral-reset-"));
   process.env.OPENCODEX_HOME = home;
   events = [];
@@ -61,6 +63,7 @@ beforeEach(() => {
   setQuotaResetSink(event => events.push(event));
 });
 afterEach(() => {
+  setSystemTime();
   globalThis.fetch = originalFetch;
   setProviderQuotaBeforePublishForTests(null);
   setQuotaResetSink(null);

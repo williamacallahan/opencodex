@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -68,6 +68,11 @@ function storedIdentity(accountId: string): string {
     chatgptAccountId: `chatgpt-${accountId}`,
   });
   const record = readCodexAccountRecord(accountId)!;
+  // The store memoizes a parse once the file has sat unmodified for the settle window, and a slow
+  // host crosses it between the write and this read. Touching the file moves its revision so the
+  // next load is an actual read, which is what the read counter below measures.
+  const now = new Date();
+  utimesSync(join(TEST_DIR, "codex-accounts.json"), now, now);
   return `pool:${record.generation}:${record.credential!.chatgptAccountId}`;
 }
 

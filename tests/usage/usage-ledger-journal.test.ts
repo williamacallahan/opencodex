@@ -13,7 +13,7 @@ import {
 } from "../../src/usage/ledger-append";
 import { resetUsageLedgerAppendFailuresForTests, usageLedgerAppendFailureStats } from "../../src/usage/ledger-append-accounting";
 import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage/ledger-append-io";
-import { JOURNAL_FILE_MAX_BYTES, journalNameState } from "../../src/usage/ledger-append-journal-file";
+import { HELD_ROW_LIMIT, JOURNAL_FILE_MAX_BYTES, journalNameState } from "../../src/usage/ledger-append-journal-file";
 import { replayHeldLedgerAppends } from "../../src/usage/ledger-append-replay";
 import { PRELUDE, runJournalChild } from "../helpers/journal-child";
 import { TrimHome, idsIn, row } from "../helpers/trim-home";
@@ -287,13 +287,13 @@ describe("replay never decides by comparing bytes with the ledger's suffix", () 
     });
 
     test("an intake over the row limit is refused although its bytes fit the file cap", () => {
-      plant("pending", "R {}\n".repeat(257));
+      plant("pending", "R {}\n".repeat(HELD_ROW_LIMIT + 1));
       expectRefusedUnchanged("EJOURNAL_LIMIT");
     });
 
     test("two journals each within the limit but together over it are refused, and neither is applied or deleted", () => {
-      plant("applying", "R {}\n".repeat(200));
-      plant("pending", "R {}\n".repeat(100));
+      plant("applying", "R {}\n".repeat(Math.floor(HELD_ROW_LIMIT / 2) + 1));
+      plant("pending", "R {}\n".repeat(Math.floor(HELD_ROW_LIMIT / 2) + 1));
       expectRefusedUnchanged("EJOURNAL_LIMIT");
     });
 

@@ -75,7 +75,7 @@ function installPersistenceClock() {
       inspectionWindow.resolve(() => callback(...args));
       return nativeTimeout(() => {}, delay);
     }
-    if (delay !== 250) return nativeTimeout(callback, delay, ...args);
+    if (delay !== 2_000) return nativeTimeout(callback, delay, ...args);
     const timer = nativeTimeout(() => {}, 60_000);
     pendingPersist = { run: () => callback(...args), timer };
     return timer;

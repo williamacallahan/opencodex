@@ -185,7 +185,7 @@ const envelopeWriterRows = [
   ["src/claude/outbound.ts", 6, "shared baseline helpers, original verdict and incomplete/unfinished presentation construction"],
   ["src/protocols/encoders/messages.ts", 4, "original verdict construction and fixed local collection failures"],
   ["src/server/messages-native.ts", 8, "local/evidence legacy formatters, original combo and fold envelopes, owned workflow refusal projection, strict gateway local refusals (non-object body, client cancel, oversized body)"],
-  ["src/server/claude-messages.ts", 34, "mapped local ingress/bypass constructors, original combo and defensive JSON presentation envelopes, hybrid lane client-cancel and incompatible-model refusals, vibe native-harness refusal"],
+  ["src/server/claude-messages.ts", 36, "mapped local ingress/bypass constructors, original combo and defensive JSON presentation envelopes, hybrid lane client-cancel and incompatible-model refusals, vibe native-harness refusal, client-cancelled translation failure and count_tokens body read (6612bb1f4)"],
   ["src/server/index/serve-options.ts", 4, "fixed endpoint auth/origin bypasses"],
   ["src/server/messages-native-tool-guard.ts", 1, "deferred local guard terminal"],
 ] as const;

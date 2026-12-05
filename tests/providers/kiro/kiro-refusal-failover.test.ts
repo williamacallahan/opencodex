@@ -9,7 +9,7 @@ import { clearGenericFailoverHealth, eligibleFailoverAccounts, refusalAwareIniti
   rotateGenericOAuthAccountOnRefusal, isGenericOAuthFailoverEnabled, quarantineKiroSuspendedAccount }
   from "../../../src/oauth/generic-account-failover";
 import { clearAccountQuotaCache } from "../../../src/providers/quota";
-import { cancelPendingAccountQuotaPersist, readPersistedKiroVerdicts } from "../../../src/providers/account-quota-disk";
+import { cancelPendingAccountQuotaPersist, flushAccountQuotaPersistence, readPersistedKiroVerdicts } from "../../../src/providers/account-quota-disk";
 import { hydrateKiroAccountState, persistKiroAccountState } from "../../../src/providers/kiro-account-state-disk";
 import { kiroAccountEvidence, noteKiroMonthlyRefusal, noteKiroServedSuccess } from "../../../src/providers/kiro-usage";
 import type { OcxConfig } from "../../../src/types";
@@ -60,7 +60,7 @@ describe("Kiro refusal account evidence", () => {
     persistKiroAccountState();
     expect(kiroAccountEvidence(a!).exhausted).toBe(true);
     expect(eligibleFailoverAccounts("kiro")).toEqual([b!.id]);
-    await Bun.sleep(350);
+    await flushAccountQuotaPersistence();
     clearAccountQuotaCache();
     hydrateKiroAccountState();
     expect(kiroAccountEvidence(a!).exhausted).toBe(true);
@@ -71,7 +71,7 @@ describe("Kiro refusal account evidence", () => {
     noteKiroMonthlyRefusal(a!.id, credentialGeneration(a!.credential));
     persistKiroAccountState();
     expect(kiroAccountEvidence(a!).exhausted).toBe(true);
-    await Bun.sleep(350);
+    await flushAccountQuotaPersistence();
     expect(readPersistedKiroVerdicts().size).toBe(1);
   });
 
@@ -112,11 +112,11 @@ describe("Kiro refusal account evidence", () => {
     const [a] = await seed(1);
     noteKiroMonthlyRefusal(a!.id, credentialGeneration(a!.credential));
     persistKiroAccountState();
-    await Bun.sleep(350);
+    await flushAccountQuotaPersistence();
     clearAccountQuotaCache();
     expect(noteKiroServedSuccess(a!.id, credentialGeneration(a!.credential), Date.now() + 1)).toBe(true);
     persistKiroAccountState();
-    await Bun.sleep(350);
+    await flushAccountQuotaPersistence();
     clearAccountQuotaCache();
     expect(kiroAccountEvidence(a!).exhausted).toBe(false);
   });

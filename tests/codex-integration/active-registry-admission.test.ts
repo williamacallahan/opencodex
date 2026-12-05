@@ -107,9 +107,9 @@ describe("active registry admission", () => {
       if (fixture || upstream) await closeFixture();
     }, SERVER_BUDGET_MS);
 
-    test("active turn 257 returns structured server_busy before handler work", async () => {
+    test("active turn beyond MAX_ACTIVE_TURNS returns structured server_busy before handler work", async () => {
       await fixture!.run(async () => {
-        const leases = Array.from({ length: 256 }, () => tryAdmitTurn());
+        const leases = Array.from({ length: MAX_ACTIVE_TURNS }, () => tryAdmitTurn());
         try {
           expect(leases.every(Boolean)).toBe(true);
           const response = await fetch(new URL("/v1/responses", fixture!.server.url), {
@@ -314,7 +314,7 @@ describe("active registry admission", () => {
     } finally { lease.release(); }
   });
 
-  test("the 256-turn gate bounds concurrency, not sequential continuation count", () => {
+  test("the active-turn gate bounds concurrency, not sequential continuation count", () => {
     const before = activeRegistryMetrics().activeTurns.active;
     for (let index = 0; index <= MAX_ACTIVE_TURNS; index += 1) {
       const lease = tryAdmitTurn("one-logical-session");

@@ -317,7 +317,8 @@ describe("what a pass takes and what it leaves", () => {
     expect(await pass()).toEqual({ kind: "deferred", removed: 0, reason: "object-unverified" });
     expect(existsSync(raw(segments[17]!))).toBe(true);
     expect(state({} as Staged).members).toHaveLength(18);
-  });
+    // Eighteen real publications each commit the catalog with synchronous=EXTRA, so the setup alone outlasts the default 5s on a slow disk.
+  }, 30_000);
 });
 
 describe("the store inventory while objects disappear", () => {

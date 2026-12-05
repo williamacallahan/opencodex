@@ -105,7 +105,7 @@ if (kind.startsWith("native-pacing")) {
     await saveCredential(provider, { access: "synthetic", refresh: "synthetic-refresh", expires: Date.now() + 3600000, projectId: "synthetic-project", source: "oauth" });
     recordAntigravityAccountRoster(provider, getAccountSet(provider)!.activeAccountId, [{ id: "other", wireModelId: "other" } as never]);
     setCached(provider, [{ id: KEY } as never]);
-  } else absent = provider;
+  }
 } else if (kind === "scope-direct") {
   model = `fixture/${KEY}`; config.providers.fixture.models = [KEY];
   config.apiKeys = [{ id: "scoped", name: "fixture", key: "synthetic-scope", createdAt: "2026-01-01T00:00:00Z", allowedModels: ["other"], allowedProviders: [] }];

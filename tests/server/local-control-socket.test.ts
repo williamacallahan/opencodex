@@ -309,11 +309,13 @@ describe.skipIf(!unixSupported)("hub with a non-loopback public listener (#8184)
         Forwarded: "for=127.0.0.1",
         "x-opencodex-ingress": "local-control",
       };
-      for (const port of [managementPort, publicPort]) {
-        const response = await fetch("http://127.0.0.1:" + port + STATUS, { headers: forged });
-        expect(response.status).toBe(403);
-        expect(((await response.json()) as { error: { code: string } }).error.code).toBe("forbidden");
-      }
+      const managed = await fetch("http://127.0.0.1:" + managementPort + STATUS, { headers: forged });
+      expect(managed.status).toBe(403);
+      expect(((await managed.json()) as { error: { code: string } }).error.code).toBe("forbidden");
+      // A hub with a separate management listener answers the whole /api namespace on the public
+      // data listener with not_found (3e9ae2770), so the forged request never reaches admission.
+      const exposed = await fetch("http://127.0.0.1:" + publicPort + STATUS, { headers: forged });
+      expect(exposed.status).toBe(404);
 
       const admitted = await overSocket(socket, STATUS, { headers: { "x-opencodex-api-key": ADMIN } });
       expect(admitted.status).toBe(200);
@@ -410,10 +412,10 @@ describe.skipIf(!unixSupported)("hub with a non-loopback public listener (#8184)
       expect(viaSocket.err).toBe("");
       expect(viaSocket.code).toBe(0);
       expect(Object.keys(JSON.parse(viaSocket.out.at(-1)!))).toEqual(expect.arrayContaining(["role", "listener", "links"]));
-      // Without the socket the same command meets the TCP refusal the issue reported.
+      // Without the socket the same command finds no /api namespace on the public data listener (3e9ae2770).
       const viaTcp = await runQuietly(["status", "--json"], { ...deps, localControlSocket: () => null });
-      expect(viaTcp.code).toBe(1);
-      expect(viaTcp.err).toContain("Link management request failed (403)");
+      expect(viaTcp.code).toBe(4);
+      expect(viaTcp.err).toContain("Link management request failed (404)");
     } finally {
       await server.stop(true);
     }

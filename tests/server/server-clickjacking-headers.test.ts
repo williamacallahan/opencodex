@@ -9,6 +9,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 const EXPECTED = {
   "X-Frame-Options": "DENY",
   "Content-Security-Policy": "frame-ancestors 'none'",
+  "X-Content-Type-Options": "nosniff",
 };
 
 describe("clickjacking response headers", () => {

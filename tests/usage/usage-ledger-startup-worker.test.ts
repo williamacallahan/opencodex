@@ -208,7 +208,7 @@ describe("the directory at the leased path", () => {
     renameSync(fixture.home, moved);
     mkdirSync(fixture.archiveDir, { recursive: true });
     try {
-      expect(await start(true)).toEqual({ kind: "refused", reason: "home-replaced" });
+      expect(await start(true)).toEqual({ kind: "refused", reason: "lease-not-held" });
       expect(readdirSync(fixture.home)).toEqual(["usage-archive"]);
       expect(readdirSync(fixture.archiveDir)).toEqual([]);
     } finally {

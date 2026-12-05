@@ -209,7 +209,7 @@ for (const recovery of ["prune", "admission"] as const) for (const usage of [70,
   for (const create of [createSpendReservationLedger, createShippedSpendLedger]) {
     expect(create({ policy, journal: spendTestJournal(journal.lines), salt: testSpendSalt, now: () => 2 }).snapshot("pool", "P")).toMatchObject(expected);
   }
-  expect(journal.lines.map(line => JSON.parse(line).kind)).toEqual(["reserve", "dispatch", usage === undefined ? "lost" : "settle", ...(recovery === "admission" ? ["reserve"] : [])]);
+  expect(journal.lines.map(line => JSON.parse(line).kind)).toEqual(["reserve", "dispatch", usage === undefined ? "lost" : "settle", "forget", ...(recovery === "admission" ? ["reserve"] : [])]);
 });
 
 test("captured ceiling preflight preserves exact prepaid exclusion across policy changes", () => {

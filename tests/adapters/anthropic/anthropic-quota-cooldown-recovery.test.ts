@@ -322,7 +322,7 @@ for (const instance of INSTANCE_FIXTURE_INSTANCES) {
         await reader.fetchAnthropicAccountQuota(sibling, id, false, f.config);
         cache.persistAccountQuotaCache();
         // Exercise the canonical debounced writer and parser, not an in-memory entry fake.
-        await new Promise(resolve => setTimeout(resolve, 350));
+        await disk.flushAccountQuotaPersistence();
         const path = join(f.paths.OPENCODEX_HOME, "provider-account-quota-cache.json");
         const saved = JSON.parse(readFileSync(path, "utf8"));
         const key = cache.accountCacheKey(instance, id);

@@ -69,7 +69,8 @@ test("a store write clears the condition, and a file that goes bad again is quar
   await Bun.sleep(2);
   writeFileSync(authPath(), "");
   await loadRepeatedly(3);
-  expect(quarantined()).toHaveLength(2);
+  // A quarantine copy with the same bytes already exists, so the second failure reuses it instead of writing another.
+  expect(quarantined()).toHaveLength(1);
   expect(unreadableLines()).toEqual([`${UNREADABLE_LINE} reason=empty_file`, `${UNREADABLE_LINE} reason=empty_file`]);
 });
 

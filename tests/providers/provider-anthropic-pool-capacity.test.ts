@@ -324,7 +324,7 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
     recordAnthropicAccountQuotaFromHeaders,
     sweepExpiredProviderAccountQuotaRows,
   } = await import("../../src/providers/quota/account-cache");
-  const { settleAccountQuotaPersistForTests } = await import("../../src/providers/account-quota-disk");
+  const { flushAccountQuotaPersistence, settleAccountQuotaPersistForTests } = await import("../../src/providers/account-quota-disk");
   const { freshQuotaReportsFromResponse } = await import("../../gui/src/provider-workspace/report");
   for (const id of ids) await removeAccount("anthropic", id);
   await saveOAuthCredential("anthropic", { access: "setup-a", refresh: "", expires: Date.now() + 86_400_000, accountId: "setup-a", source: "oauth" });
@@ -348,7 +348,7 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
       "anthropic-ratelimit-unified-7d-utilization": "0.2",
       "anthropic-ratelimit-unified-7d-reset": resetSec,
     }), 0);
-    await new Promise(resolve => setTimeout(resolve, 350));
+    await flushAccountQuotaPersistence();
     await settleAccountQuotaPersistForTests();
 
     clock = now;

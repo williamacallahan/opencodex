@@ -65,7 +65,7 @@ let pendingPersist: { run: () => void; timer: ReturnType<typeof setTimeout> } | 
 let timerSpy: ReturnType<typeof installPersistenceClock>;
 
 /**
- * Capture quota's 250ms persistence callback for explicit flushing; leave other timers native.
+ * Capture quota's 2s persistence callback for explicit flushing; leave other timers native.
  * Return the timer spy so teardown restores scheduling after exercising the real serializer.
  */
 function installPersistenceClock() {
@@ -73,7 +73,7 @@ function installPersistenceClock() {
   return spyOn(globalThis, "setTimeout").mockImplementation(((
     callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]
   ) => {
-    if (delay !== 250) return nativeSetTimeout(callback, delay, ...args);
+    if (delay !== 2_000) return nativeSetTimeout(callback, delay, ...args);
     const timer = nativeSetTimeout(() => {}, 60_000);
     pendingPersist = { run: () => callback(...args), timer };
     return timer;

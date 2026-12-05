@@ -8,6 +8,7 @@ import {
   rewriteTurnMetadataInstallationId,
 } from "../../src/codex/forward-transport-headers";
 import { CodexInstallationIdUnavailableError } from "../../src/codex/installation-id";
+import { CODEX_PRE_PARSED_BODY } from "../../src/server/responses/codex-ws-request";
 import type { OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { withTestTranslatorBudget } from "../helpers/translator-budget";
 
@@ -366,7 +367,7 @@ describe("Codex request transport metadata", () => {
   const hintHeader = "x-codex-routing-hint";
 
   test("caller Lite false replaces a mixed-case configured true header", async () => {
-    const { prepareCodexWsRequest } = await import("../../src/server/responses/codex-ws-request");
+    const { prepareCodexWsRequest, CODEX_PRE_PARSED_BODY } = await import("../../src/server/responses/codex-ws-request");
     const parsed = minimalParsed();
     parsed._rawBody = { model: "gpt-5.6-sol", stream: true, input: [], client_metadata: { [liteKey]: "true" } };
     const adapter = createResponsesPassthroughAdapter({
@@ -486,9 +487,10 @@ describe("Codex request transport metadata", () => {
         expect(wsHeaders.get(name)).toBe(headers.get(name));
       }
       expect(prepared.httpInit).not.toBe(init);
+      // 43fb4c8e8: the HTTP fallback init carries the already-parsed wire body under a symbol key.
       expect(prepared.httpInit).toEqual({ ...init, headers: new Headers({
         ...Object.fromEntries(headers), [hintHeader]: "model=gpt-5.6-sol;tier=priority",
-      }) });
+      }), [CODEX_PRE_PARSED_BODY]: { bodyText: body, parsed: JSON.parse(body) } });
       expect(prepared.httpInit.body).toBe(body);
       expect(prepared.httpInit.signal).toBe(init.signal);
       expect([...headers]).toEqual(beforeHeaders);

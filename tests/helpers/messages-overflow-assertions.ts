@@ -63,7 +63,9 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
     expect(before.internalDecisions).toEqual(base.lane === "translated-json" || base.lane === "translated-http" ? { writer: false }
       : wasFold ? { status: false, writer: false, "direct-collector": false } : { status: false, writer: false });
   }
-  const expected = correctedOverflow || correctedGeneric ? {
+  // fc9668d0b made an explicit model_not_found a 404, so the direct writers now name it not_found_error.
+  const modelNotFound = base.input.id.startsWith("sweep-code-model_not_found-") && (base.lane === "direct-stream" || base.lane === "direct-fold");
+  const expected = modelNotFound ? { ...before, type: "not_found_error" } : correctedOverflow || correctedGeneric ? {
     ...before,
     status: ["direct-fold", "translated-http", "translated-fold", "translated-json"].includes(base.lane) ? 400 : 200,
     clientRecognizes: true,

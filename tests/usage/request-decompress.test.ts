@@ -7,6 +7,7 @@ import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
 import {
   DecompressedBodyTooLargeError,
   decodeRequestBody,
+  MAX_CONCURRENT_DECODES,
   describeInboundBodyRefusal,
   MAX_DECOMPRESSED_BODY_BYTES,
   MAX_CONFIGURABLE_INBOUND_BODY_BYTES,
@@ -698,15 +699,25 @@ describe("serializedJsonByteLength", () => {
   });
 });
 
-describe("decode jobs run one at a time", () => {
-  test("two decodes started together finish in start order even when the first is much larger", async () => {
+describe("decode jobs run under a bounded concurrency", () => {
+  test("a small decode started behind a larger one does not wait for it", async () => {
     const large = gzipSync(Buffer.alloc(48 * 1024 * 1024));
     const small = gzipSync(Buffer.from("tiny"));
     const finished: string[] = [];
     const first = decodeRequestBody(large, "gzip").then(bytes => { finished.push("large"); return bytes.byteLength; });
     const second = decodeRequestBody(small, "gzip").then(bytes => { finished.push("small"); return bytes.byteLength; });
     expect(await Promise.all([first, second])).toEqual([48 * 1024 * 1024, 4]);
-    expect(finished).toEqual(["large", "small"]);
+    expect(finished).toEqual(["small", "large"]);
+  });
+
+  test("a decode beyond the cap starts only when a running one finishes", async () => {
+    const large = gzipSync(Buffer.alloc(24 * 1024 * 1024));
+    const finished: string[] = [];
+    const blockers = Array.from({ length: MAX_CONCURRENT_DECODES }, () => decodeRequestBody(large, "gzip").then(() => { finished.push("large"); }));
+    const beyond = decodeRequestBody(gzipSync(Buffer.from("tiny")), "gzip").then(() => { finished.push("small"); });
+    await Promise.all([...blockers, beyond]);
+    expect(finished[0]).toBe("large");
+    expect(finished).toHaveLength(MAX_CONCURRENT_DECODES + 1);
   });
 
   test("a failed decode does not stop the next one", async () => {
@@ -717,10 +728,16 @@ describe("decode jobs run one at a time", () => {
   });
 });
 
+/** Decodes that hold every slot, so the next decode is queued; await each to drain them. */
+function occupyEveryDecodeSlot(): Promise<Uint8Array>[] {
+  const large = gzipSync(Buffer.alloc(64 * 1024 * 1024));
+  return Array.from({ length: MAX_CONCURRENT_DECODES }, () => decodeRequestBody(large, "gzip"));
+}
+
 describe("a request cancelled during its decode is not admitted", () => {
   test("the read rejects with the abort reason instead of returning the parsed body", async () => {
-    // The large job occupies the decoder, so the request's own decode is pending while it is aborted.
-    const blocker = decodeRequestBody(gzipSync(Buffer.alloc(96 * 1024 * 1024)), "gzip");
+    // The large jobs occupy every decode slot, so the request's own decode is pending while it is aborted.
+    const blockers = occupyEveryDecodeSlot();
     const controller = new AbortController();
     const request = new Request("http://localhost/v1/responses", {
       method: "POST",
@@ -733,14 +750,14 @@ describe("a request cancelled during its decode is not admitted", () => {
     const reason = new Error("client went away");
     controller.abort(reason);
     expect(await outcome).toBe(reason);
-    await blocker;
+    await Promise.all(blockers);
   });
 });
 
 describe("a decode whose caller cancelled is not waited for", () => {
   test("an aborted queued request rejects before the head decode ends with its abort reason, and the queue goes on", async () => {
-    let headDone = false;
-    const head = decodeRequestBody(gzipSync(Buffer.alloc(96 * 1024 * 1024)), "gzip").then(bytes => { headDone = true; return bytes.byteLength; });
+    let headsDone = 0;
+    const heads = occupyEveryDecodeSlot().map(head => head.then(bytes => { headsDone += 1; return bytes; }));
     const controller = new AbortController();
     const reason = new Error("client went away");
     // These bytes are not gzip: decoding them would reject with a decode error, not the abort reason.
@@ -750,9 +767,9 @@ describe("a decode whose caller cancelled is not waited for", () => {
     await Bun.sleep(5);
     controller.abort(reason);
     expect(await queued).toBe(reason);
-    expect(headDone).toBe(false);
+    expect(headsDone).toBe(0);
     expect(new TextDecoder().decode(await following)).toBe("ok");
-    expect(await head).toBe(96 * 1024 * 1024);
+    for (const head of heads) expect((await head).byteLength).toBe(64 * 1024 * 1024);
   });
 
   test("a request aborted before it is queued rejects with its reason", async () => {

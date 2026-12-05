@@ -4,7 +4,14 @@ import { MAX_ADVISOR_RETAINED_CALLS, MAX_ADVISOR_RETAINED_EVENTS } from "../../s
 import { createTranslatorBudget, retainTranslatedEvent, releaseTranslatedEvent, TRANSLATOR_MAX_CALL_ARGUMENT_BYTES, type TranslatorBudget } from "../../src/lib/translator-budget";
 import { parseRequest } from "../../src/responses/parser";
 import { usageFromOpenAIChat } from "../../src/adapters/openai-chat/response-events";
-import type { AdapterEvent, OcxParsedRequest, OcxProviderOpaqueToolCallMetadata } from "../../src/types";
+import type { AdapterEvent, OcxParsedRequest, OcxProviderOpaqueToolCallMetadata, OcxUsage } from "../../src/types";
+
+/**
+ * Usage whose cached/reasoning field holds a large non-numeric value. 4918572c2 made the Chat usage extractor
+ * drop non-numeric details, so the retention budget's charge for an oversized usage object is exercised directly.
+ */
+const oversizedUsage = (field: "cachedInputTokens" | "reasoningOutputTokens", size: number) =>
+  ({ inputTokens: 0, outputTokens: 0, [field]: "x".repeat(size) }) as unknown as OcxUsage;
 
 const done: AdapterEvent = { type: "done" };
 const overflow = { type: "error", status: 502, errorType: "upstream_error", code: "translation_buffer_limit" };
@@ -249,9 +256,7 @@ test.each(["cached_tokens", "reasoning_tokens"])("retained OpenAI Chat %s usage 
   for (const withUsage of [false, true]) {
     const budget = createTranslatorBudget({ maxTurnBytes: 6_000 });
     const payload = "u".repeat(1_200);
-    const usage = withUsage ? usageFromOpenAIChat({
-      [field === "cached_tokens" ? "prompt_tokens_details" : "completion_tokens_details"]: { [field]: payload },
-    }) : undefined;
+    const usage = withUsage ? oversizedUsage(field === "cached_tokens" ? "cachedInputTokens" : "reasoningOutputTokens", payload.length) : undefined;
     let admitted = false;
     let retainedAtContinuation = 0;
     try {
@@ -296,7 +301,7 @@ test.each(["done", "error", "incomplete"] as const)("normal numeric usage is mer
 
 test("absent later usage preserves the admitted usage reference until iterator close", async () => {
   const budget = createTranslatorBudget();
-  const usage = usageFromOpenAIChat({ prompt_tokens_details: { cached_tokens: "x".repeat(400) } });
+  const usage = oversizedUsage("cachedInputTokens", 400);
   const guard = createAdvisorGuard({ consult: async () => ({ ok: true, isError: false, content: "advice" }), formatUnavailable: () => "limit" });
   const iterator = guard({ parsed: parsed(), translatorBudget: budget,
     firstEvents: stream([...call("c"), { type: "done", usage }]), continuation: () => stream([done]),
@@ -314,8 +319,8 @@ test("absent later usage preserves the admitted usage reference until iterator c
 
 test("a usage merge refusal keeps the previous owner for one content-free budget error", async () => {
   const budget = createTranslatorBudget({ maxTurnBytes: 6_000 });
-  const first = usageFromOpenAIChat({ prompt_tokens_details: { cached_tokens: "x".repeat(1_200) } });
-  const second = usageFromOpenAIChat({ completion_tokens_details: { reasoning_tokens: "y".repeat(2_000) } });
+  const first = oversizedUsage("cachedInputTokens", 1_200);
+  const second = oversizedUsage("reasoningOutputTokens", 2_000);
   try {
     const result = await run(stream([...call("c"), { type: "done", usage: first }]), budget,
       () => stream([{ type: "incomplete", usage: second } as AdapterEvent]));
@@ -330,7 +335,7 @@ test("a usage merge refusal keeps the previous owner for one content-free budget
 
 test("a successful usage replacement releases the previous large owner before the next leg", async () => {
   const budget = createTranslatorBudget({ maxTurnBytes: 6_000 });
-  const first = usageFromOpenAIChat({ prompt_tokens_details: { cached_tokens: "x".repeat(1_200) } });
+  const first = oversizedUsage("cachedInputTokens", 1_200);
   const second = usageFromOpenAIChat({ prompt_tokens: 3, completion_tokens: 4 });
   let legs = 0;
   try {
