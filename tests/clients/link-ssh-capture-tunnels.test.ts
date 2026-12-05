@@ -156,10 +156,14 @@ describe("Home -R tunnel and SSH capture", () => {
       await supervisor.stop();
     }
     const dir = sshCaptureDir(linkDirectory);
-    const file = readdirSync(dir).find(name => name.endsWith(".jsonl"))!;
-    // The default opener is per directory; give its async writer a moment.
-    for (let wait = 0; wait < 50 && !readFileSync(join(dir, file), "utf8").includes("auth.denied"); wait++) await Bun.sleep(10);
-    const stored = readFileSync(join(dir, file), "utf8");
+    // The default opener is per directory and its writer is async, so neither the
+    // capture file nor its first line exists yet on a slow filesystem: wait for both.
+    let stored = "";
+    for (let wait = 0; wait < 100 && !stored.includes("auth.denied"); wait++) {
+      const file = existsSync(dir) ? readdirSync(dir).find(name => name.endsWith(".jsonl")) : undefined;
+      stored = file === undefined ? "" : readFileSync(join(dir, file), "utf8");
+      if (!stored.includes("auth.denied")) await Bun.sleep(10);
+    }
     expect(stored).toContain("\"event\":\"auth.denied\"");
     expect(stored).toContain("\"tunnel\":\"home\"");
     expect(stored).not.toMatch(/child\.example\.test|203\.0\.113|alice/);

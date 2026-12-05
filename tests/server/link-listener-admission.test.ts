@@ -7,7 +7,7 @@ import { linkStorePath } from "../../src/link/paths";
 import { emptyLinkStore, writeLinkStore } from "../../src/link/store";
 import { requestPolicyView, resolveApiAuth } from "../../src/server/auth-cors";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
 
 const ENV_KEY = "link-env-admission";
@@ -149,7 +149,7 @@ afterEach(async () => {
   else process.env.CODEX_HOME = previous.codexHome;
   if (previous.apiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
   else process.env.OPENCODEX_API_AUTH_TOKEN = previous.apiToken;
-  if (testHome) removeTreeWithRetry(testHome);
+  if (testHome) await removeTreeAfterBackgroundWork(testHome);
   testHome = "";
 });
 

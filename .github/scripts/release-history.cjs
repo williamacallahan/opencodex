@@ -382,12 +382,29 @@ function createReceiptVerifier({publicKey, now, verifyRun}) {
     } catch { return false; }
   };
 }
+// The fixed legacy sources are objects of this repository's network that no branch or tag
+// here reaches, so even a full-depth checkout lacks them. This is the one place that names
+// them for fetching: `check` calls it, and CI runs it as `fetch-legacy` before its own tests.
+function fetchLegacySources(repoPath = process.cwd(), run = spawnSync) {
+  const git = args => run('git', ['-C', repoPath, ...args], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']});
+  const missing = [...LEGACY_MAPPINGS.map(mapping => mapping.legacySha), LEGACY_BASELINE]
+    .filter(sha => git(['cat-file', '-e', `${sha}^{commit}`]).status !== 0);
+  if (!missing.length) return missing;
+  const fetched = git(['fetch', '--no-tags', 'origin', ...missing]);
+  must(fetched.status === 0, 'could not fetch the fixed legacy release sources');
+  return missing;
+}
 // check must run from the trusted workflow revision under the release lock.
 // GH_TOKEN is read from the environment; output contains no credentials.
 async function main(args) {
   const [command, first, second, third, ...extra] = args;
+  if (command === 'fetch-legacy') {
+    must(!first && !extra.length, 'usage: release-history.cjs fetch-legacy');
+    fetchLegacySources(); return;
+  }
   if (command === 'check') {
     must(first && second && third && !extra.length, 'usage: release-history.cjs check <source-sha> <version> <stable|preview>');
+    fetchLegacySources();
     const repositoryId = Number(process.env.GITHUB_REPOSITORY_ID);
     const result = await collectPublicationHistory({candidateSha:first,candidateVersion:second,channel:third,repository:process.env.GITHUB_REPOSITORY,repositoryId,token:process.env.GH_TOKEN});
     process.stdout.write(`${JSON.stringify(result)}\n`); return;
@@ -397,4 +414,4 @@ async function main(args) {
   process.stdout.write('signature valid; publication evidence has not been checked\n');
 }
 if (require.main === module) main(process.argv.slice(2)).catch(error => { process.stderr.write(`release history: ${error.message}\n`); process.exitCode = 1; });
-module.exports = {compareVersions, reconcileHistory, verifyExactResume, verifyEd25519Receipt, createReceiptVerifier, collectPublicationHistory, verifyLegacyTreeEvidence, LEGACY_MAPPINGS, LEGACY_BASELINE};
+module.exports = {compareVersions, reconcileHistory, verifyExactResume, verifyEd25519Receipt, createReceiptVerifier, collectPublicationHistory, verifyLegacyTreeEvidence, fetchLegacySources, LEGACY_MAPPINGS, LEGACY_BASELINE};

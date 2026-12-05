@@ -8,6 +8,7 @@ import { clearAccountQuota, setAccountQuotaFromParsed } from "../../src/codex/qu
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
 import { saveConfig } from "../../src/config";
 import { flushConfigDirHardeningAndReaps } from "../../src/config/paths";
+import { settleBackgroundWork } from "../../src/lib/background-work";
 import { resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "./fake-chatgpt-jwt";
@@ -70,7 +71,10 @@ export function installationLiveFixture() {
   afterAll(async () => {
     if (admission === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
     else process.env.OPENCODEX_API_AUTH_TOKEN = admission;
-    await flushConfigDirHardeningAndReaps(home.root); home.remove();
+    await flushConfigDirHardeningAndReaps(home.root);
+    // Work this file started and did not await must release its handles before the tree goes.
+    await settleBackgroundWork();
+    home.remove();
   });
   return {
     corrupt: () => writeFileSync(home.path("codex-installation-secret"), Buffer.from([0])),

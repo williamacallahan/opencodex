@@ -21,7 +21,7 @@ import { clearAccountQuotaCache } from "../../src/providers/quota";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 
 type Captured = { path: string; query: string; headers: Headers; bytes: Uint8Array };
 type Answer = { status: number; headers: Record<string, string | string[] | undefined>; text: string };
@@ -87,7 +87,7 @@ describe("agy pass-through public HTTP lane", () => {
       release?.(); release = undefined;
       if (savedHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = savedHome;
       if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome;
-      removeTreeWithRetry(home);
+      await removeTreeAfterBackgroundWork(home);
     }
   });
 

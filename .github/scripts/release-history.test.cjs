@@ -338,3 +338,20 @@ test('legacy tree evidence rejects other changes, wrong version values, and an u
   writeFileSync(join(dir,'extra.txt'),'unexpected\n'); const extraPath = commit('extra path');
   assert.throws(() => verifyLegacyTreeEvidence({...args,baselineSha:extraPath,candidateSha:extraPath,defaultSha:extraPath}), /paths|diff/i);
 });
+
+test('fetch-legacy fetches only the fixed legacy sources a clone lacks, and fails when the fetch fails', () => {
+  const { fetchLegacySources, LEGACY_MAPPINGS, LEGACY_BASELINE } = require('./release-history.cjs');
+  const all = [...LEGACY_MAPPINGS.map(m => m.legacySha), LEGACY_BASELINE];
+  const calls = [];
+  const fake = (have, fetchStatus = 0) => (command, args) => {
+    calls.push(args.slice(2));
+    if (args[2] === 'cat-file') return {status: have.includes(args[4].split('^')[0]) ? 0 : 1};
+    return {status: fetchStatus};
+  };
+  assert.deepEqual(fetchLegacySources('/repo', fake(all)), []);
+  assert.ok(calls.every(call => call[0] === 'cat-file'));
+  calls.length = 0;
+  assert.deepEqual(fetchLegacySources('/repo', fake([all[0]])), all.slice(1));
+  assert.deepEqual(calls.at(-1), ['fetch', '--no-tags', 'origin', ...all.slice(1)]);
+  assert.throws(() => fetchLegacySources('/repo', fake([], 1)), /could not fetch/);
+});

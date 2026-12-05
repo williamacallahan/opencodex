@@ -833,6 +833,10 @@ jobs:
       - name: Check the generated ocx skill surface is current
         run: bun run skill:surface:check
 
+      # The release-history tests read commits no branch or tag here reaches.
+      - name: Fetch the fixed legacy release sources
+        run: node .github/scripts/release-history.cjs fetch-legacy
+
       - name: Test release evidence, history and docs deployment
         run: node --test .github/scripts/release-dispatch-guard.test.cjs .github/scripts/release-evidence.test.cjs .github/scripts/release-history.test.cjs .github/scripts/release-resume.test.cjs .github/workflows/deploy-docs.test.cjs
 

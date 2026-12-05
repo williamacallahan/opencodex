@@ -21,7 +21,7 @@ import { createServeOptions } from "../../src/server/index/serve-options";
 import type { OcxConfig } from "../../src/types";
 import { BOUNDED_WS_RUNTIME } from "../helpers/ws-upstream-fixtures";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 
 /**
  * #8107 end to end: a failover combo whose native Codex target declines with a zero-output
@@ -197,7 +197,7 @@ beforeEach(() => {
   }) as unknown as typeof fetch;
 });
 
-afterEach(() => {
+afterEach(async () => {
   releaseSpendHome?.();
   releaseSpendHome = undefined;
   globalThis.WebSocket = RealWebSocket;
@@ -212,7 +212,7 @@ afterEach(() => {
     if (savedProxyEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedProxyEnv[key];
   }
-  removeTreeWithRetry(home);
+  await removeTreeAfterBackgroundWork(home);
 });
 
 function comboConfig(): OcxConfig {
