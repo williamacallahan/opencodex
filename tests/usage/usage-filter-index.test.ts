@@ -662,8 +662,12 @@ describe("filtered usage index crash and multi-writer safety", () => {
     const scriptPath = join(testDir, "child.ts");
     writeFileSync(scriptPath, `
 import { getFilteredUsageAggregate } from ${JSON.stringify(repoPath("src/server/management/usage-aggregate-cache.ts"))};
+import { settleBackgroundWork } from ${JSON.stringify(repoPath("src/lib/background-work.ts"))};
 const result = await getFilteredUsageAggregate({ provider: "openai" });
 const summary = result.accumulator.summarize("all", Date.now());
+// Reclamation belongs to this process; its busy-backoff timer alone does not keep Bun alive.
+const cleanup = await settleBackgroundWork({ timeoutMs: 20_000 });
+if (!cleanup.settled) throw new Error("pending child work: " + cleanup.pending.join(", "));
 console.log(JSON.stringify({ requests: summary.summary.requests, candidates: result.filterIndex?.candidateRows ?? null }));
 `);
     const children = [0, 1].map(() => Bun.spawn([process.execPath, scriptPath], {
@@ -683,7 +687,6 @@ console.log(JSON.stringify({ requests: summary.summary.requests, candidates: res
       const line = output.out.trim().split("\n").at(-1) ?? "";
       expect(JSON.parse(line)).toEqual({ requests: expected, candidates: expected });
     }
-    await settleUsageFilterIndexReclaimForTests();
     expect(indexGenerations()).toHaveLength(1);
     expect(indexRowCount(publishedGeneration())).toBe(rows.length);
     // Two processes contend on one 30k-row rebuild; the loser's busy-retry backoff plus the
