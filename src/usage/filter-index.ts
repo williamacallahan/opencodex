@@ -87,6 +87,7 @@ import {
   writeMetaStatements,
   type IndexMeta,
 } from "./filter-index-schema";
+import { trackBackgroundWork } from "../lib/background-work";
 import { closeUsageFilterIndexReader, inReadTransaction, releaseStaleUsageFilterIndexReader, withUsageFilterIndexReader } from "./filter-index-reader";
 import type { UsageSourceFields, UsageSourceFilter } from "./source-filter";
 import { noteUsageRevision, setDestructiveUsageRevisionListener, usageRevisionIsDestructive } from "./revision-observation";
@@ -757,7 +758,8 @@ function scheduleRetiredGenerationReclaim(dir: string, path: string): void {
     return;
   }
   const run: { path: string; promise: Promise<void> } = { path, promise: Promise.resolve() };
-  run.promise = new Promise<void>(resolve => setTimeout(resolve, 0))
+  // Tracked: the run holds the index open for writing, and a teardown that removes the home has to wait for it (Windows refuses to delete an open file).
+  run.promise = trackBackgroundWork("usage-filter-index-reclaim", new Promise<void>(resolve => setTimeout(resolve, 0))
     .then(() => reclaimUntilDone(dir, path, () => reclaimRun === run))
     .catch(error => {
       console.warn(`[usage] retired usage index rows could not be reclaimed yet: ${error instanceof Error ? error.message : String(error)}`);
@@ -769,7 +771,7 @@ function scheduleRetiredGenerationReclaim(dir: string, path: string): void {
         reclaimAgain = false;
         scheduleRetiredGenerationReclaim(dir, path);
       }
-    });
+    }));
   reclaimRun = run;
 }
 
@@ -1909,7 +1911,8 @@ export function scheduleUsageFilterIndexRefresh(scope: "full" | "restage" = "ful
   const settled = (): void => { if (scope === "restage" && publication) restageSettledFor = publication; };
   const run = { path };
   scheduledRefresh = run;
-  void (async () => {
+  // Tracked for the same reason as the reclaim: the refresh opens the index for writing and the reader for its minimum.
+  void trackBackgroundWork("usage-filter-index-refresh", (async () => {
     let delay = RECLAIM_BUSY_FIRST_DELAY_MS;
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     // A foreign or unreadable index is not caught up by an ingest; only one that is behind is.
@@ -1934,7 +1937,7 @@ export function scheduleUsageFilterIndexRefresh(scope: "full" | "restage" = "ful
     console.warn(`[usage] the usage filter index could not catch up in the background: ${error instanceof Error ? error.message : String(error)}`);
   }).finally(() => {
     if (scheduledRefresh === run) scheduledRefresh = null;
-  });
+  }));
 }
 
 /**

@@ -13,6 +13,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
+import { settleBackgroundWork } from "../../src/lib/background-work";
 import { flushWindowsSecretAclReapsBeforeRemoval } from "../../src/lib/windows-secret-acl";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearHealthHistoryCacheForTests, healthEvidenceForCandidate } from "../../src/routing/health";
@@ -123,6 +124,8 @@ afterEach(async () => {
   resetUsageColdRebuildForTests();
   closeRequestHistoryIndex();
   clearRequestLogsForTests();
+  // A filtered build leaves the index's reclaim and restage refresh running behind it; they hold the index open, so they end before the reader is closed and the home removed.
+  await settleBackgroundWork();
   resetUsageAggregateCacheForTests();
   await flushConfigDirHardeningForTests();
   await flushWindowsSecretAclReapsBeforeRemoval(home);
