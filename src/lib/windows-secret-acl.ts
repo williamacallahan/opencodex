@@ -211,12 +211,8 @@ function checkHardenMemo(cache: Map<string, HardenedIdentity>, targetPath: strin
   // proof bound this unit claims — but "the consequence is out of scope" is not a
   // reason to keep an entry we have just proven does not describe what is there.
   if (current === null || !sameObservation(current, remembered)) {
-    if (cache === hardenedDirectories && current?.object === remembered.object) {
-      cache.set(targetPath, { object: current.object });
-      return current;
-    }
     cache.delete(targetPath);
-    return false;
+    return cache === hardenedDirectories && current?.object === remembered.object ? current : false;
   }
   return true;
 }
@@ -1484,8 +1480,18 @@ async function runHardenEntryAsync(
   priorDirectory: PathObservation | false,
 ): Promise<HardenResult> {
   const deadline = nowFn() + resolveHardenDeadlineMs(opts.deadlineMs);
-  if (priorDirectory && await verifyWindowsPrivateEntriesAsync([{ path: targetPath, directory: true }], deadline - nowFn())
-    && rememberVerifiedDirectory(targetPath, priorDirectory, deadline)) return { ok: true };
+  if (priorDirectory) {
+    // While this check yields, let another caller independently inspect the same directory.
+    // The hint has no freshness and cannot authorize a read or write on its own.
+    const hint = { object: priorDirectory.object };
+    cache.set(targetPath, hint);
+    try {
+      if (await verifyWindowsPrivateEntriesAsync([{ path: targetPath, directory: true }], deadline - nowFn())
+        && rememberVerifiedDirectory(targetPath, priorDirectory, deadline)) return { ok: true };
+    } finally {
+      if (cache.get(targetPath) === hint) cache.delete(targetPath);
+    }
+  }
   if (extraReadAces.length === 0 && await existingAclAlreadyCompliantAsync(targetPath, directory, deadline, directory && opts.verifyExistingRuntimeDirectory === true)) return { ok: true };
   const memoKey = timeoutMemoKey(targetPath, opts);
   const timeoutMemoError = timeoutMemoErrorIfBlocked(memoKey, opts);

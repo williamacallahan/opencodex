@@ -284,3 +284,49 @@ const CHILD_PROBE = [
   "  \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name)`t$hit\"",
   "}",
 ].join("\n");
+
+const EBUSY_REPORTED = new Set<string>();
+
+/**
+ * Windows only: on the FIRST EBUSY for a path, name the processes that may hold it, so a red run
+ * shows the holder instead of 22 identical retries. It only reports; retry timing, the deadline
+ * and the final error are untouched. Windows exposes no per-process working directory without a
+ * native handle API, so a holder is matched by a command line that names the path, by a loaded
+ * module under the path, and the runner's own process tree is always printed as the fallback.
+ */
+export function reportFirstEbusy(
+  path: string,
+  error: unknown,
+  diagnostic: LockedTempDiagnostic = defaultDiagnostic,
+): void {
+  if (diagnostic.platform !== "win32" || errorCode(error) !== "EBUSY" || EBUSY_REPORTED.has(path)) return;
+  EBUSY_REPORTED.add(path);
+  try {
+    const probe = diagnostic.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ebusyProbe(path)]);
+    diagnostic.warn(
+      `[test-temp] first EBUSY on ${path}; runner pid ${process.pid}${probe.timedOut ? " (probe timed out)" : ""}:\n`
+      + indent(clip(probe.stdout + probe.stderr)),
+    );
+  } catch (probeError) {
+    diagnostic.warn(`[test-temp] EBUSY holder probe failed: ${String(probeError)}`);
+  }
+}
+
+function ebusyProbe(path: string): string {
+  return [
+  `$target = '${path.replaceAll("'", "''")}'`,
+  "$rows = Get-CimInstance Win32_Process",
+  "$byId = @{}; foreach ($p in $rows) { $byId[[int]$p.ProcessId] = $p }",
+  "'-- command line names the path:'",
+  "$rows | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($target, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |",
+  "  ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name)\" }",
+  "'-- loaded module under the path:'",
+  "foreach ($p in Get-Process) { try {",
+  "  foreach ($m in $p.Modules) { if ($m.FileName.StartsWith($target, [StringComparison]::OrdinalIgnoreCase)) { \"$($p.Id)`t$($p.ProcessName)`t$($m.FileName)\"; break } }",
+  "} catch { } }",
+  "'-- runner process tree:'",
+  "$walk = { param($id, $depth) foreach ($c in ($rows | Where-Object { $_.ParentProcessId -eq $id })) {",
+  "  \"$('  ' * $depth)$($c.ProcessId)`t$($c.Name)`t$($c.CommandLine)\"; & $walk ([int]$c.ProcessId) ($depth + 1) } }",
+  "& $walk ([int]$byId[[int]$PID].ParentProcessId) 0",
+  ].join("\n");
+}

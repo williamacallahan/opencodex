@@ -9,6 +9,7 @@ import {
   describeLockedTemp,
   omitProbeProcess,
   quarantineFinalEperm,
+  reportFirstEbusy,
   type LockedTempChild,
   type LockedTempDiagnostic,
 } from "../../scripts/test-temp-lock";
@@ -207,5 +208,37 @@ describe("end-of-run sweep", () => {
     } finally {
       errors.mockRestore();
     }
+  });
+});
+
+describe("first EBUSY holder report", () => {
+  const ebusy = (): Error => Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+
+  test("a removal that stays busy reports holders once and keeps the retry schedule and error", () => {
+    const spawned: string[][] = [];
+    const seen = diagnostic({ spawn: command => { spawned.push([...command]); return { stdout: "4242\tnode", stderr: "", timedOut: false }; } });
+    const target = join(tmpdir(), "ocx-ebusy-report-fixture");
+    const sleeps: number[] = [];
+    let attempts = 0;
+    expect(() => removeTestTempTree(target, {
+      delays: [1, 2, 3], lockDiagnostic: seen,
+      remove: () => { attempts += 1; throw ebusy(); },
+      sleep: ms => { sleeps.push(ms); },
+    })).toThrow("EBUSY");
+    expect(attempts).toBe(4);
+    expect(sleeps).toEqual([1, 2, 3]);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]![spawned[0]!.length - 1]).toContain(target);
+    expect(seen.warnings).toHaveLength(1);
+    expect(seen.warnings[0]).toContain("4242\tnode");
+  });
+
+  test("other platforms and other error codes stay silent", () => {
+    const posix = diagnostic({ platform: "linux" });
+    reportFirstEbusy(join(tmpdir(), "ocx-ebusy-posix"), ebusy(), posix);
+    const eperm = diagnostic();
+    reportFirstEbusy(join(tmpdir(), "ocx-ebusy-eperm"), Object.assign(new Error("EPERM"), { code: "EPERM" }), eperm);
+    expect(posix.warnings).toEqual([]);
+    expect(eperm.warnings).toEqual([]);
   });
 });

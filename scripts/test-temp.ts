@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { quarantineFinalEperm, WRAPPED_TEST_ROOT_NAME, type LockedTempDiagnostic } from "./test-temp-lock";
+import { quarantineFinalEperm, reportFirstEbusy, WRAPPED_TEST_ROOT_NAME, type LockedTempDiagnostic } from "./test-temp-lock";
 
 export const TEST_TEMP_OWNER_FILE = ".opencodex-test-owner.json";
 export const TEST_TEMP_RECOVERY_AGE_MS = 48 * 60 * 60 * 1000;
@@ -200,6 +200,7 @@ export function removeTestTempTree(path: string, options: RemoveTreeOptions = {}
       return;
     } catch (error) {
       const transient = TRANSIENT_REMOVE_CODES.has(errorCode(error));
+      reportFirstEbusy(path, error, options.lockDiagnostic);
       const finalAttempt = !transient || attempt === delays.length;
       // The budget is not raised. A final Windows EPERM may be moved aside inside the
       // contained run temp; every other terminal failure, including a live child, still throws.
@@ -231,6 +232,7 @@ export async function removeTestTempTreeAsync(
       return;
     } catch (error) {
       const transient = TRANSIENT_REMOVE_CODES.has(errorCode(error));
+      reportFirstEbusy(path, error, options.lockDiagnostic);
       const finalAttempt = !transient || attempt === delays.length;
       if (finalAttempt && quarantineFinalEperm(path, error, options.lockDiagnostic, options.lockEnv)) return;
       if (finalAttempt) throw error;

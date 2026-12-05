@@ -216,11 +216,15 @@ test("an in-place rewrite of equal length with its mtime restored still changes 
       expect(response.status).toBe(200);
       return (await response.json()).summary.estimatedCostUsd as number;
     };
+    // Use the same whole-second input twice. A native NTFS timestamp need not round-trip
+    // through the floating-point milliseconds-to-seconds conversion used by utimesSync.
+    const fileTimeSeconds = Math.floor(now / 1000);
+    utimesSync(ledgerPath, fileTimeSeconds, fileTimeSeconds);
     const before = await estimatedCost();
     const stat = statSync(ledgerPath);
     const revisionBefore = currentUsageLogRevision();
     writeFileSync(ledgerPath, rowWith(380_000));
-    utimesSync(ledgerPath, stat.atimeMs / 1000, stat.mtimeMs / 1000);
+    utimesSync(ledgerPath, fileTimeSeconds, fileTimeSeconds);
     const after = statSync(ledgerPath);
     expect(after.size).toBe(stat.size);
     expect(after.mtimeMs).toBe(stat.mtimeMs);

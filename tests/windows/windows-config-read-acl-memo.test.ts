@@ -152,6 +152,7 @@ test("an overlapping config writer verifies a stale directory instead of reapply
     acl.hardenSecretDir(home, { required: true });
     release.resolve();
     await flushConfigDirHardeningForTests();
+    acl.hardenSecretDir(home, { required: true }); // The completed check must not erase the writer's fresh proof.
     expect(writerChecks).toBe(1);
     expect(calls.length).toBe(initial);
   } finally {
