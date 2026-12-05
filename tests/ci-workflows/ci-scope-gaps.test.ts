@@ -289,3 +289,23 @@ describe.skipIf(process.platform === "win32")("the aggregate gate", () => {
     expect(step?.env?.CHANGES_REMOTE_HELPER).toBe("${{ needs.changes.outputs.remote_helper }}");
   });
 });
+
+describe("the paths filter on a full run", () => {
+  const fullRun = "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && (github.event.inputs.lane == '' || github.event.inputs.lane == 'all'))";
+  const stepWithEnv = (variable: string): Step | undefined =>
+    (changes?.steps ?? []).find(candidate => candidate.env?.[variable] !== undefined);
+
+  test("is skipped on a lane=all dispatch, which has no `before` commit to diff", () => {
+    expect((filterStep as (Step & { if?: string }) | undefined)?.if).toBe(`\${{ !${fullRun} }}`);
+  });
+
+  test("leaves no scope output that reads it without a full-run fallback", () => {
+    expect(stepWithEnv("DOCKER_SCOPE")?.env?.DOCKER_SCOPE).toBe(`\${{ ${fullRun} && 'true' || steps.filter.outputs.docker }}`);
+    expect(stepWithEnv("KEYRING_SCOPE")?.env?.KEYRING_SCOPE).toBe(`\${{ ${fullRun} && 'true' || steps.filter.outputs.keyring }}`);
+    expect(stepWithEnv("PATH_SELECTED")?.env?.PATH_SELECTED).toBe(`\${{ ${fullRun} && 'true' || steps.filter.outputs.windows }}`);
+  });
+
+  test("is pinned to a release that runs on Node 24", () => {
+    expect(filterStep?.uses).toBe("dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d");
+  });
+});

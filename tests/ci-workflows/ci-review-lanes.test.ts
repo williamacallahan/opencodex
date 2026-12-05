@@ -402,7 +402,10 @@ describe("Windows and nightly CI contracts", () => {
     ]);
     const windows = changes.steps?.find(step => step.id === "windows");
     expect(windows?.shell).toBe("bash");
-    expect(windows?.env).toEqual({ EVENT_NAME: "${{ github.event_name }}", PATH_SELECTED: "${{ steps.filter.outputs.windows }}" });
+    expect(windows?.env).toEqual({
+      EVENT_NAME: "${{ github.event_name }}",
+      PATH_SELECTED: "${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && (github.event.inputs.lane == '' || github.event.inputs.lane == 'all')) && 'true' || steps.filter.outputs.windows }}",
+    });
     expect(windows?.run).toBe("bash scripts/ci/windows-sensitive-diff.sh");
     expect(windows?.run).not.toContain("${{");
     let checkouts = 0;
