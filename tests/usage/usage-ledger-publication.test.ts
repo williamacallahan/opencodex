@@ -228,6 +228,7 @@ for (const scenario of ["install", "second cut", "changed bytes", "restart", "a 
     const fixture = new TrimHome();
     fixture.setup();
     let build: ReturnType<typeof holdBuild> | undefined;
+    let rebuildWarning: ReturnType<typeof spyOn<Console, "warn">> | undefined;
     try {
       // Only a few rows survive, but their large multibyte payloads put the trim over its threshold.
       const rows = Array.from({ length: 18 }, (_, i) => JSON.stringify({ requestId: `read-${i}`, timestamp: 1000 + i,
@@ -269,7 +270,10 @@ for (const scenario of ["install", "second cut", "changed bytes", "restart", "a 
       // Analytics totals cannot flag rows the old index lacks, so they wait for the rebuilt one.
       await expect(computeRoutingAnalytics({})).rejects.toBeInstanceOf(RequestHistoryIndexBusyError);
       if (scenario === "a failed rebuild") {
+        // The injected build failure is the producer's only diagnostic line; capture it so the run prints nothing and the test proves it was emitted.
+        rebuildWarning = spyOn(console, "warn").mockImplementation(() => {});
         build.fail(); await build.installed;
+        expect(rebuildWarning.mock.calls.flat()).toEqual(["[request-history] background index rebuild failed (Error)"]);
         // No rebuild is running, so the old index stops serving and the failure path that existed before answers.
         expect((await page()).status).toBe(503);
         return;
@@ -296,6 +300,7 @@ for (const scenario of ["install", "second cut", "changed bytes", "restart", "a 
       expect(exactDetail).toEqual(await detail("new-id"));
       if (scenario !== "second cut") expect(exactDetail.status).toBe(200);
     } finally {
+      rebuildWarning?.mockRestore();
       build?.release(); closeRequestHistoryIndex(); deactivateFencedLedgerAppends(); fixture.teardown();
     }
   }, 30_000);
