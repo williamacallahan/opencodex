@@ -288,7 +288,7 @@ export function sendWithConnectionPolicy(
   // An inner execute() pass inside a reselecting dispatchOverride carries the pre-rotation egress
   // binding; the outer sendWithConnectionPolicy owns quota headers and probe-lease clearing.
   const activeEgress = alreadyDecided ? undefined : egress;
-  const mask = outboundCredentials().remember(headers, activeEgress?.provider.headers);
+  const mask = outboundCredentials().remember(headers, egress?.provider.headers);
   const apiKeyEntryId = (activeEgress?.provider as Pick<OcxProviderConfig, "_apiKeyAttempt"> | undefined)?._apiKeyAttempt?.entryId;
   return physicalFetch(input, physicalInit).then(response => {
     const quotaCooldownAt = activeEgress

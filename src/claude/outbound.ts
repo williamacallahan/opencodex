@@ -558,8 +558,8 @@ export function responsesSseToAnthropicSse(
 
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      const emit = (name: string, data: Rec, admissionData: Rec = data) => {
-        if (cancelled || closed) return;
+      const emit = (name: string, data: Rec, admissionData: Rec = data): boolean => {
+        if (cancelled || closed) return false;
         const frame = encoder.encode(sseFrame(name, data));
         const admittedBytes = admissionData === data ? frame.byteLength : Buffer.byteLength(sseFrame(name, admissionData));
         const reservation = translatorBudget.reserveTransient(admittedBytes, { kind: "live_transient" });
@@ -569,11 +569,12 @@ export function responsesSseToAnthropicSse(
           reservation.release();
           closed = true;
           wakeReader();
-          return;
+          return false;
         }
         reservation.commitRetained();
         queuedLiveFrameBytes.push(admittedBytes);
         queuedLiveBytes += admittedBytes;
+        return true;
       };
       const ensureStarted = () => {
         if (started) return;
@@ -706,14 +707,12 @@ export function responsesSseToAnthropicSse(
           // An initial upstream failure is an Anthropic error stream, not a partial message.
           // Do not manufacture message_start before the terminal error. Earlier transport-only
           // pings remain valid and do not turn the failure into a partial message.
-          emit("error", payload, legacy);
-          admitted();
+          if (emit("error", payload, legacy)) admitted();
           terminalDelivered = true;
           return;
         }
         closeOpenBlock();
-        emit("error", payload, legacy);
-        admitted();
+        if (emit("error", payload, legacy)) admitted();
         terminalDelivered = true;
       };
 

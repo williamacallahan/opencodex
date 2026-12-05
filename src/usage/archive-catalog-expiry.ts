@@ -12,7 +12,7 @@ import { readPublishedSegments, readTotalsRecord, type AttachedTotals, type Cata
 import {
   ArchiveTrimError, UNRESOLVED, birthTime, count, digits, parseStored, rowTimesSchema, sha256, type ArchiveTrimErrorKind, type PublishedSegment, type RowTimes,
   type TrimPhase,
-} from "./archive-catalog-trim";
+} from "./archive-catalog-trim-leaf";
 import { USAGE_ARCHIVE_RETENTION_DAYS } from "./retention-contract";
 
 /** The segment and totals records a retirement removed from membership, and which the caller still has to remove from disk. */

@@ -275,7 +275,7 @@ async function inflateDeflateBody(compressed: Uint8Array<ArrayBuffer>, opts: { m
  * Bounded async decompression concurrency semaphore. Allows parallel zstd/gzip/br uploads across
  * Bun's threadpool without unbounded concurrent decoded buffers, and skips jobs aborted while queued.
  */
-const MAX_CONCURRENT_DECODES = 6;
+export const MAX_CONCURRENT_DECODES = 6;
 let activeDecodeJobs = 0;
 const pendingDecodeQueue: Array<() => void> = [];
 

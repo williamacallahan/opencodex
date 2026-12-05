@@ -1063,12 +1063,12 @@ async function handleClaudeMessagesWithBudget(
 
   if (!requestedModel) requestedModel = (anthropicBody as Rec).model as string;
   const stream = internalBody.stream === true;
-  // Routed adapters only support streamed turns; always stream internally and fold
-  // the translated Anthropic SSE into a message JSON for non-streaming clients.
-  // Normalize before measuring UTF-8 size so non-streaming ingress avoids a duplicate walk.
+  // Routed adapters only stream: always stream internally and fold the translated SSE into message
+  // JSON for non-streaming clients. Normalize before measuring UTF-8 size to avoid a second walk.
   if (internalBody.stream !== true) internalBody.stream = true;
-  internalBodyBytes = jsonUtf8Bytes(internalBody, undefined, sizes);
-  translatorBudget.chargeRetained(internalBodyBytes, { kind: "request_copies" });
+  try { // An over-budget request copy is a 413 (3eef2979e moved this charge out of the translation try).
+    internalBodyBytes = jsonUtf8Bytes(internalBody, undefined, sizes); translatorBudget.chargeRetained(internalBodyBytes, { kind: "request_copies" });
+  } catch (err) { return translationFailure(err, logCtx, logIds, req.signal.aborted); }
   if (directPlan) directSettingsBodyBytes = internalBodyBytes;
   /**
    * This proxy's count of the prompt it is about to forward, computed at most once per wire.

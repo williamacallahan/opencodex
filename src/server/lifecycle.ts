@@ -33,7 +33,8 @@ import { usageLedgerAdmissionStatus, usageLedgerUnderPressure } from "../usage/l
 // ---------------------------------------------------------------------------
 
 export { MAX_ACTIVE_TURNS };
-export const MAX_ACTIVE_SESSION_LANES = 1024;
+// Lanes stay below the turn cap so a lane-saturated hub still admits laneless native turns (f7d66e078 raised both to equal values).
+export const MAX_ACTIVE_SESSION_LANES = MAX_ACTIVE_TURNS * 3 / 4;
 export const SESSION_LANE_ID_BYTES = 32;
 const turnGate = createAdmissionGate("active_turns", MAX_ACTIVE_TURNS);
 export interface ActiveTurnLease extends AdmissionLease {

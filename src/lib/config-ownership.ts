@@ -12,7 +12,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { CONFIG_MUTATION_DB_FILENAME, CONFIG_MUTATION_DB_SIDECARS } from "../config/mutation-lock";
+import { CONFIG_MUTATION_DB_FILENAME, CONFIG_MUTATION_DB_SIDECARS } from "../config/mutation-lock-files";
 import type { GenerationContext } from "./state-store-sweeper";
 import { renameAtomicFile } from "./windows-atomic-replace";
 import {

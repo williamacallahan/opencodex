@@ -11,33 +11,16 @@ import { immediateTransaction } from "./archive-catalog-lock-retry";
 import type { LeaseAuthority } from "./archive-lease";
 import { isCanonicalObjectId, sameIdentity, type FileIdentity, type MountRecord } from "./archive-binding";
 import { archiveExpiryKey, catalogExpiryOperations, type CatalogExpiryOperations } from "./archive-catalog-expiry";
+import {
+  ArchiveTrimError, UNRESOLVED, birthTime, count, digits, parseStored, rowTimesSchema, sha256,
+  type ArchiveTrimErrorKind, type PublishedSegment, type RowTimes, type TrimPhase,
+} from "./archive-catalog-trim-leaf";
+export {
+  ArchiveTrimError, UNRESOLVED, birthTime, count, digits, parseStored, rowTimesSchema, sha256,
+  type ArchiveTrimErrorKind, type PublishedSegment, type RowTimes, type TrimPhase,
+};
 import { isBusyError } from "./archive-catalog-schema";
 import { catalogTotalsOperations, readPublishedSegments, type CatalogTotalsOperations } from "./archive-catalog-totals";
-
-export type TrimPhase = "PREPARING" | "PREFIX_SEALED" | "CUTOVER_READY" | "PUBLISHED" | "ABORTED";
-export const UNRESOLVED: readonly TrimPhase[] = ["PREPARING", "PREFIX_SEALED", "CUTOVER_READY"];
-
-export type ArchiveTrimErrorKind =
-  | "read-only" | "stale-lease" | "operation-unresolved" | "no-operation" | "wrong-operation" | "wrong-phase"
-  | "unknown-object" | "object-conflict" | "object-not-recorded" | "invalid-input" | "successor-mismatch" | "corrupt-record"
-  | "catalog-closed" | "busy"
-  /** `abortTrim` at `CUTOVER_READY` without an observation equal to the recorded source / with one showing the successor (call `finishTrim`). */
-  | "cutover-unresolved" | "cutover-happened"
-  /** An aborted operation's objects were not confirmed cleaned up / the plan's source is not the committed live identity. */
-  | "cleanup-outstanding" | "source-not-live"
-  /** Retirement while a retired segment's objects are not confirmed removed / before the segment's expiry key, or without a provable one. */
-  | "deletion-pending" | "not-expired";
-
-/** A refused trim call. `expected` and `actual` are set for `wrong-phase`. */
-export class ArchiveTrimError extends Error {
-  constructor(
-    readonly kind: ArchiveTrimErrorKind, message: string,
-    readonly expected?: readonly TrimPhase[], readonly actual?: TrimPhase,
-  ) {
-    super(message);
-    this.name = "ArchiveTrimError";
-  }
-}
 
 /** A file the hub names across restarts: inode and birth time, plus the mount line of the home it lives in. */
 export interface LiveIdentity extends FileIdentity { readonly mount: MountRecord }
@@ -58,9 +41,6 @@ export interface TrimPlan {
 /** An object the operation created: its fixed id and the inode and birth time of the exact file that was opened. */
 export interface OwnedObject extends FileIdentity { readonly objectId: string }
 
-export type RowTimes =
-  | { readonly known: true; readonly firstMs: number; readonly lastMs: number }
-  | { readonly known: false };
 
 /** The finished prefix P. The caller has synced it; readers do not see it before `finishTrim`. */
 export interface SealedPrefix {
@@ -98,18 +78,6 @@ export interface PendingTrim {
 /** What the caller saw at the live ledger path while the append fence was held. */
 export interface ObservedLive { readonly identity: LiveIdentity; readonly bytes: number; readonly revision: string }
 
-export interface PublishedSegment {
-  readonly segmentId: string;
-  readonly opId: string;
-  readonly identity: FileIdentity;
-  readonly bytes: number;
-  readonly sha256: string;
-  readonly rows: RowTimes;
-  /** The live epoch at which this segment became visible. */
-  readonly epoch: number;
-  /** The revision of the prefix as hashed, kept in the receipt; a segment without one is never opened for reading. */
-  readonly revision?: string;
-}
 
 export interface PublishedCutover {
   readonly opId: string;
@@ -151,18 +119,10 @@ export interface TrimOperations extends CatalogTotalsOperations, CatalogExpiryOp
   liveState(): LiveState;
 }
 
-export const digits = z.string().regex(/^\d+$/);
-export const birthTime = z.string().regex(/^[1-9]\d*$/);
-export const count = z.number().int().safe().nonnegative();
-export const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const liveIdentitySchema = z.object({
   ino: digits, birthNs: birthTime,
   mount: z.object({ root: z.string().min(1), source: z.string().min(1), fsType: z.string().min(1) }),
 });
-export const rowTimesSchema = z.discriminatedUnion("known", [
-  z.object({ known: z.literal(true), firstMs: z.number().int().safe(), lastMs: z.number().int().safe() }),
-  z.object({ known: z.literal(false) }),
-]);
 const sealedSchema = z.object({ objectId: z.string().min(1), bytes: count, sha256, rows: rowTimesSchema });
 const storedSealedSchema = sealedSchema.extend({ sealedAtMs: z.number().int().safe() });
 const planSchema = z.object({
@@ -203,13 +163,6 @@ function parseInput<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   return parsed.data;
 }
 
-export function parseStored<T>(schema: z.ZodType<T>, text: string, what: string): T {
-  let value: unknown;
-  try { value = JSON.parse(text); } catch { throw refuse("corrupt-record", `stored ${what} is not JSON`); }
-  const parsed = schema.safeParse(value);
-  if (!parsed.success) throw refuse("corrupt-record", `stored ${what} is malformed`);
-  return parsed.data;
-}
 
 export interface TrimSession { readonly operations: TrimOperations; close(): void }
 

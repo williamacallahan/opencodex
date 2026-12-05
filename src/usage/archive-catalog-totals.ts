@@ -8,7 +8,7 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { isCanonicalObjectId, sameIdentity, type FileIdentity } from "./archive-binding";
-import { ArchiveTrimError, type ArchiveTrimErrorKind, type PublishedSegment } from "./archive-catalog-trim";
+import { ArchiveTrimError, type ArchiveTrimErrorKind, type PublishedSegment } from "./archive-catalog-trim-leaf";
 
 export type CatalogTotalsRecord = { readonly segmentId: string } & (
   | { readonly phase: "reserved" }

@@ -7,7 +7,7 @@
  * for the requested effort at request time. `DEVIN_STATIC_MODELS` is only a degraded-mode
  * fallback for when there is no API key or discovery fails.
  */
-import { getCachedCatalog, type CacheEntry, type ModelCatalogEntry } from "./cloud-direct";
+import { getCachedCatalog, type CacheEntry, type ModelCatalogEntry } from "./cloud-direct/catalog";
 
 const DEFAULT_HOST = "https://server.codeium.com";
 

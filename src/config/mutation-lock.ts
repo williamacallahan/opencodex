@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir } from "./paths";
+import { CONFIG_MUTATION_DB_FILENAME, CONFIG_MUTATION_DB_SIDECARS } from "./mutation-lock-files";
 import { hardenSecretDir, windowsSecretAclApplies } from "../lib/windows-secret-acl";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
@@ -21,8 +22,7 @@ import type {
   WithExpectedConfigGenerationSync,
 } from "../codex/convergence-types";
 
-export const CONFIG_MUTATION_DB_FILENAME = "config-mutation.sqlite";
-export const CONFIG_MUTATION_DB_SIDECARS = ["-journal", "-wal", "-shm"] as const;
+export { CONFIG_MUTATION_DB_FILENAME, CONFIG_MUTATION_DB_SIDECARS };
 let warnedConfigMutationDirectoryAcl = false;
 
 export class ConfigMutationLockError extends Error {
