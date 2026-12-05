@@ -1,3 +1,4 @@
+import { trimTest } from "../helpers/archive-host";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -164,7 +165,7 @@ describe("usage ledger startup", () => {
     expect(ledgerBytes().startsWith(LEDGER)).toBe(true);
   });
 
-  test("a bound home restarted with the limit unset still resolves, replays and serves", async () => {
+  trimTest("a bound home restarted with the limit unset still resolves, replays and serves", async () => {
     writeFileSync(ledgerPath(), LEDGER);
     bindHome();
     configure();
@@ -384,7 +385,7 @@ describe("usage ledger startup", () => {
     expect(starts).toEqual([false]);
   });
 
-  test("an append on a bound home after the lease was released is refused and counted, and the ledger is not written", async () => {
+  trimTest("an append on a bound home after the lease was released is refused and counted, and the ledger is not written", async () => {
     writeFileSync(ledgerPath(), LEDGER);
     configure(MIN_USAGE_LEDGER_MAX_BYTES);
     const server = start();
@@ -400,7 +401,7 @@ describe("usage ledger startup", () => {
     expect(ledgerBytes()).toBe(LEDGER);
   });
 
-  test("Logs after a plain start and then a bound start in one process hold only the bound ledger's entries", async () => {
+  trimTest("Logs after a plain start and then a bound start in one process hold only the bound ledger's entries", async () => {
     writeFileSync(ledgerPath(), LEDGER);
     configure();
     const plain = start();
@@ -422,7 +423,7 @@ describe("usage ledger startup", () => {
     expect(ids).not.toContain("a1");
   });
 
-  test("a frozen appender with its journal at three quarters turns inference away, and the held rows land in order once it resumes", async () => {
+  trimTest("a frozen appender with its journal at three quarters turns inference away, and the held rows land in order once it resumes", async () => {
     writeFileSync(ledgerPath(), LEDGER);
     bindHome();
     configure();
@@ -454,7 +455,7 @@ describe("usage ledger startup", () => {
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
   });
 
-  test("a fenced ledger answers its terminal refusal without retry advice, whatever its journal holds", async () => {
+  trimTest("a fenced ledger answers its terminal refusal without retry advice, whatever its journal holds", async () => {
     writeFileSync(ledgerPath(), LEDGER);
     bindHome();
     configure();

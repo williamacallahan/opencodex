@@ -1,3 +1,4 @@
+import { trimTest } from "../helpers/archive-host";
 import { afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test";
 import {
   closeSync, existsSync, fstatSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmdirSync,
@@ -192,7 +193,7 @@ describe("an active fenced appender", () => {
     expect(usageLedgerAppendFailureStats().count).toBe(1);
   });
 
-  test("rows that finish during a cutover land in the successor once, in order, after what it held", async () => {
+  trimTest("rows that finish during a cutover land in the successor once, in order, after what it held", async () => {
     activateFencedLedgerAppends();
     appendUsageEntry(row("old-1"));
     const oldBytes = readFileSync(usageLogPath());
@@ -267,7 +268,7 @@ describe("an active fenced appender", () => {
     expect(idsOf()).toEqual(["old-1"]);
   });
 
-  test("a leased directory that is missing at the first check after a resume refuses it and fails no row", async () => {
+  trimTest("a leased directory that is missing at the first check after a resume refuses it and fails no row", async () => {
     activateFencedLedgerAppends();
     appendUsageEntry(row("old-1"));
     const { fence, detachedFd } = freezeLedgerAppends();
@@ -472,7 +473,7 @@ describe("an active fenced appender", () => {
     }
   });
 
-  test("a home directory replaced after activation fails the next row and stays empty", () => {
+  trimTest("a home directory replaced after activation fails the next row and stays empty", () => {
     activateFencedLedgerAppends();
     appendUsageEntry(row("before"));
     renameSync(home, `${home}.old`);
@@ -483,7 +484,7 @@ describe("an active fenced appender", () => {
     expect(idsOf(join(`${home}.old`, "usage.jsonl"))).toEqual(["before"]);
   });
 
-  test("a first open that really fails does not spend the right to create the file", () => {
+  trimTest("a first open that really fails does not spend the right to create the file", () => {
     activateFencedLedgerAppends();
     mkdirSync(usageLogPath());
     expect(() => appendUsageEntry(row("first"))).toThrow();
