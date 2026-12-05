@@ -55,7 +55,8 @@ export function resolveCodexLaunchHome(env: Record<string, string | undefined>):
 export function codexCredentialDestinationIsTrusted(home: string, systemNamespaceDirectory?: string, report?: CodexTokenRefusalReporter, runtimeAttestation?: CodexRuntimeAttestation | null): boolean {
   const refuse = (reason: CodexTokenRefusal): false => { report?.(reason); return false; };
   try {
-    if (!codexLaunchHomeIsOwned(home)) return refuse("ownership");
+    let probeReason: CodexTokenRefusal | undefined;
+    if (!codexLaunchHomeIsOwned(home, reason => { probeReason = reason; })) return refuse(probeReason ?? "ownership");
     if (!codexLaunchSystemNamespaceIsSafe(systemNamespaceDirectory, report)) return false;
     const additionalLayers = [join(home, "auth.json"), join(home, "managed_config.toml"), join(home, "requirements.toml")];
     for (const path of additionalLayers) {
@@ -100,8 +101,9 @@ export function codexCredentialDestinationIsTrusted(home: string, systemNamespac
         lstatSync(projectConfig);
         // Same-file aliases qualify only when their lexical entries and redirect
         // targets are protected against replacement by another principal.
+        let aliasProbe: CodexTokenRefusal | undefined;
         try { if (realpathSync(projectConfig) !== realpathSync(join(home, "config.toml"))
-          || !codexLaunchProjectAliasIsOwned(projectConfig)) return refuse("project"); }
+          || !codexLaunchProjectAliasIsOwned(projectConfig, reason => { aliasProbe = reason; })) return refuse(aliasProbe ?? "project"); }
         catch { return refuse("project"); }
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refuse("layerInspection"); }
       // A nested .git need not be Codex's root: custom project_root_markers can select

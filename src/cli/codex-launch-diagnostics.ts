@@ -4,6 +4,8 @@ export const CODEX_TOKEN_REFUSALS = {
   environment: "environment contains a proxy or unaudited credential control",
   home: "Codex home cannot be resolved unambiguously",
   ownership: "Codex home/config ownership or mutation protection could not be verified",
+  ownershipTimeout: "ownership check timed out",
+  ownershipFailed: "ownership check could not run to completion",
   systemConfig: "machine Codex configuration adds an unaudited system layer",
   systemNamespace: "machine Codex namespace protection could not be verified",
   systemNamespaceWritable: "machine Codex namespace allows other principals to create or replace configuration",

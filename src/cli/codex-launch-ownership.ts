@@ -93,6 +93,10 @@ try {
 `;
 const ENCODED_SCRIPT = Buffer.from(SCRIPT, "utf16le").toString("base64");
 
+/**
+ * The probe's four outcomes stay distinct: a deadline expiry and an abnormal exit report their own
+ * reasons, while exit 1 ("not owned") leaves the caller's reason in place. All four fail closed.
+ */
 function windowsOwnershipCheck(home: string, namespace: boolean, fixtureDirectory?: string, report?: CodexTokenRefusalReporter, paths?: readonly string[]): boolean {
   // Remove case aliases before constructing a Windows environment block. These
   // private protocol inputs must come from this call, never the caller's shell.
@@ -103,13 +107,17 @@ function windowsOwnershipCheck(home: string, namespace: boolean, fixtureDirector
   ], { env: { ...inherited, OCX_CODEX_OWNED_HOME: home, OCX_CODEX_NAMESPACE_CHECK: namespace ? "1" : "0",
     OCX_CODEX_NAMESPACE_FIXTURE: fixtureDirectory, OCX_CODEX_PATH_CHAIN: paths ? "1" : "0",
     OCX_CODEX_OWNED_PATHS: JSON.stringify(paths) }, stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 5_000, windowsHide: true });
-  const safe = result.success && !result.exitedDueToTimeout;
-  if (!safe && namespace) report?.(result.exitCode === 2 ? "systemNamespaceWritable" : result.exitCode === 3 ? "systemConfig" : "systemNamespace");
-  return safe;
+  if (result.exitedDueToTimeout) { report?.("ownershipTimeout"); return false; }
+  if (result.success) return true;
+  if (namespace && result.exitCode === 2) report?.("systemNamespaceWritable");
+  else if (namespace && result.exitCode === 3) report?.("systemConfig");
+  else if (result.exitCode === 1) { if (namespace) report?.("systemNamespace"); }
+  else report?.("ownershipFailed");
+  return false;
 }
 
 /** Inspect lexical entries as well as every link target; realpath alone loses replacement authority. */
-export function codexLaunchProjectAliasIsOwned(path: string): boolean {
+export function codexLaunchProjectAliasIsOwned(path: string, report?: CodexTokenRefusalReporter): boolean {
   try {
     const paths = new Map<string, OwnershipStat>(), uid = process.getuid?.();
     const inspect = (entry: string): boolean => {
@@ -133,7 +141,7 @@ export function codexLaunchProjectAliasIsOwned(path: string): boolean {
       return parent === entry || inspect(parent);
     };
     if (!inspect(resolve(path))) return false;
-    if (process.platform === "win32") return windowsOwnershipCheck("", false, undefined, undefined, [...paths.keys()]);
+    if (process.platform === "win32") return windowsOwnershipCheck("", false, undefined, report, [...paths.keys()]);
     return process.platform !== "darwin" || macHasNoManagedCodexPreferences(paths);
   } catch { return false; }
 }
@@ -283,12 +291,12 @@ function macHasNoManagedCodexPreferences(paths: ReadonlyMap<string, OwnershipSta
 }
 
 /** Excludes other-user writers; it cannot isolate processes with the same user identity. */
-export function codexLaunchHomeIsOwned(home: string): boolean {
+export function codexLaunchHomeIsOwned(home: string, report?: CodexTokenRefusalReporter): boolean {
   try {
     const directory = ownershipStat(home), config = ownershipStat(join(home, "config.toml"));
     if (!directory.isDirectory() || directory.isSymbolicLink() || !config.isFile() || config.isSymbolicLink()) return false;
     if (process.platform === "win32") {
-      return windowsOwnershipCheck(home, false);
+      return windowsOwnershipCheck(home, false, undefined, report);
     }
     const uid = process.getuid?.();
     if (uid === undefined || [directory, config].some(stat => stat.uid !== uid || (stat.mode & 0o022) !== 0)) return false;

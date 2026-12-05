@@ -1429,7 +1429,9 @@ describe("server local API auth", () => {
    */
   const inspectNativeCodexOwnership = ownedServiceHomeInspection("OpenAI option auth matrix test");
 
-  test("OpenAI option auth matrix keeps direct, pool, and API credentials independent", async () => {
+  // Each credential scenario owns its upstream, fetch mock and home, so one slow Windows server start
+  // spends its own case deadline instead of the sum of all of them.
+  function authMatrix() {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
@@ -1489,7 +1491,7 @@ describe("server local API auth", () => {
       return originalGlobalFetch(input, init);
     }) as typeof fetch;
     globalThis.fetch = matrixFetch;
-
+    const wham = () => whamRequests;
     const request = (server: ReturnType<typeof startServer>, headers?: HeadersInit, model = "gpt-test") => {
       const requestHeaders = new Headers(headers);
       requestHeaders.set("content-type", "application/json");
@@ -1529,6 +1531,33 @@ describe("server local API auth", () => {
       });
     };
 
+    const mainOnlyConfig = (): OcxConfig => ({
+      port: 0,
+      websockets: true,
+      defaultProvider: "openai",
+      openaiProviderTierVersion: 2,
+      providers: poolProviders(),
+      codexAccounts: [],
+      autoSwitchThreshold: 0,
+    });
+    const writeMainToken = (accessToken: string) => writeFileSync(
+      join(isolatedCodexHome!.path, "auth.json"),
+      JSON.stringify({ tokens: { access_token: accessToken, account_id: "main-account" } }),
+    );
+    return {
+      seen, wham, request, compact, wsTurn, mainOnlyConfig, writeMainToken,
+      close: async () => {
+        // Only clear our mock if a later/timeout race has not already replaced it.
+        // afterEach always restores originalGlobalFetch once this test settles.
+        if (globalThis.fetch === matrixFetch) globalThis.fetch = originalGlobalFetch;
+        await upstream.stop(true);
+      },
+    };
+  }
+
+  test("OpenAI option auth matrix: a Direct provider ignores unusable pool state and forwards only the caller's bearer", async () => {
+    const matrix = authMatrix();
+    const { seen, wham, request, compact, wsTurn, mainOnlyConfig, writeMainToken } = matrix;
     try {
       const directConfig = {
         port: 0,
@@ -1558,7 +1587,7 @@ describe("server local API auth", () => {
         health: structuredClone(getCodexUpstreamHealth("direct-unusable")),
         reauth: isAccountNeedsReauth("direct-unusable"),
         active: loadConfig().activeCodexAccountId,
-        whamRequests,
+        whamRequests: wham(),
       };
       try {
         expect((await request(direct)).status).toBe(401);
@@ -1580,24 +1609,17 @@ describe("server local API auth", () => {
         expect(getCodexUpstreamHealth("direct-unusable")).toEqual(directBaseline.health);
         expect(isAccountNeedsReauth("direct-unusable")).toBe(directBaseline.reauth);
         expect(loadConfig().activeCodexAccountId).toBe(directBaseline.active);
-        expect(whamRequests).toBe(directBaseline.whamRequests);
+        expect(wham()).toBe(directBaseline.whamRequests);
       } finally {
         await direct.stop(true);
       }
+    } finally { await matrix.close(); }
+  }, { timeout: SERVER_BUDGET_MS });
 
-      const mainOnlyConfig = (): OcxConfig => ({
-        port: 0,
-        websockets: true,
-        defaultProvider: "openai",
-        openaiProviderTierVersion: 2,
-        providers: poolProviders(),
-        codexAccounts: [],
-        autoSwitchThreshold: 0,
-      });
-      const writeMainToken = (accessToken: string) => writeFileSync(
-        join(isolatedCodexHome!.path, "auth.json"),
-        JSON.stringify({ tokens: { access_token: accessToken, account_id: "main-account" } }),
-      );
+  test("OpenAI option auth matrix: an unusable file main account refuses without forwarding", async () => {
+    const matrix = authMatrix();
+    const { seen, wham, request, compact, wsTurn, mainOnlyConfig, writeMainToken } = matrix;
+    try {
       const expiredPayload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 60 })).toString("base64url");
       for (const state of ["expired", "reauth", "cooldown"] as const) {
         clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
@@ -1623,7 +1645,13 @@ describe("server local API auth", () => {
       clearCodexUpstreamHealth();
       clearAccountQuota();
       rmSync(join(isolatedCodexHome!.path, "auth.json"), { force: true });
+    } finally { await matrix.close(); }
+  }, { timeout: SERVER_BUDGET_MS });
 
+  test("OpenAI option auth matrix: a native caller's failures never mutate the file main account", async () => {
+    const matrix = authMatrix();
+    const { seen, wham, request, compact, wsTurn, mainOnlyConfig, writeMainToken } = matrix;
+    try {
       const nativeCallerConfig = {
         ...mainOnlyConfig(),
         hostname: "0.0.0.0",
@@ -1698,7 +1726,13 @@ describe("server local API auth", () => {
         clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
         rmSync(join(isolatedCodexHome!.path, "auth.json"), { force: true });
       }
+    } finally { await matrix.close(); }
+  }, { timeout: SERVER_BUDGET_MS });
 
+  test("OpenAI option auth matrix: pool selection refuses without credentials and cooldown, then forwards the pool account", async () => {
+    const matrix = authMatrix();
+    const { seen, wham, request, compact, wsTurn, mainOnlyConfig, writeMainToken } = matrix;
+    try {
       saveConfig({
         port: 0,
         hostname: "0.0.0.0",
@@ -1757,7 +1791,13 @@ describe("server local API auth", () => {
       } finally {
         await multi.stop(true);
       }
+    } finally { await matrix.close(); }
+  }, { timeout: SERVER_BUDGET_MS });
 
+  test("OpenAI option auth matrix: the API-key provider forwards only its platform key", async () => {
+    const matrix = authMatrix();
+    const { seen, wham, request, compact, wsTurn, mainOnlyConfig, writeMainToken } = matrix;
+    try {
       saveConfig({
         port: 0,
         hostname: "0.0.0.0",
@@ -1782,7 +1822,19 @@ describe("server local API auth", () => {
       } finally {
         await api.stop(true);
       }
+    } finally { await matrix.close(); }
+  }, { timeout: SERVER_BUDGET_MS });
 
+  test("OpenAI option auth matrix: sequential websocket frames re-resolve auth per turn", async () => {
+    const matrix = authMatrix();
+    const { seen, wham, request, compact, wsTurn, mainOnlyConfig, writeMainToken } = matrix;
+    try {
+      saveCodexAccountCredential("pool-a", {
+        accessToken: "pool-access-token",
+        refreshToken: "pool-refresh-token",
+        expiresAt: Date.now() + 300_000,
+        chatgptAccountId: "acct-pool-a",
+      });
       saveCodexAccountCredential("pool-b", {
         accessToken: "pool-b-access-token",
         refreshToken: "pool-b-refresh-token",
@@ -1865,12 +1917,7 @@ describe("server local API auth", () => {
         ws.close();
         await sequential.stop(true);
       }
-    } finally {
-      // Only clear our mock if a later/timeout race has not already replaced it.
-      // afterEach always restores originalGlobalFetch once this test settles.
-      if (globalThis.fetch === matrixFetch) globalThis.fetch = originalGlobalFetch;
-      await upstream.stop(true);
-    }
+    } finally { await matrix.close(); }
   }, { timeout: SERVER_BUDGET_MS });
 
   test("internal web-search and vision never forward a non-ChatGPT bearer as Direct sidecar auth", async () => {

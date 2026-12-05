@@ -205,12 +205,13 @@ describe("GitHub Actions hardening", () => {
 
     // Windows shards more finely than Linux. Nine reached 30 minutes in run 40756291846;
     // refreshed weights and eleven restored margin, and run 47509096845 showed eleven no longer
-    // fit, so fourteen carry the suite while the bound stays unchanged. The
+    // fit. Fourteen then ran 25.7 to 29.4 minutes and two shards hit the bound in run 47531249372,
+    // so sixteen carry the suite while the bound stays unchanged. The
     // matrix, runner shard spec, job name and aggregate leg count must move together.
     const windowsShards = (ci.jobs?.["platform-windows"] as {
       strategy?: { matrix?: { shard?: number[] } };
     })?.strategy?.matrix?.shard ?? [];
-    expect(windowsShards).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    expect(windowsShards).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
     expect(windowsShards).toEqual(windowsShards.map((_, i) => i + 1));
     const windowsSteps = (ci.jobs?.["platform-windows"] as {
       steps?: Array<{ name?: string; env?: Record<string, string>; run?: string }>;

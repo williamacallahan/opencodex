@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { buildProviderTableBlockForTarget } from "../../src/codex/inject/config-
 import { standaloneCodexRoutingTarget } from "../../src/codex/inject/routing-target";
 import { codexCredentialDestinationIsTrusted } from "../../src/cli/codex-launch-auth";
 import { codexLaunchHomeIsOwned } from "../../src/cli/codex-launch-ownership";
+import { resolveTrustedWindowsPowerShellExe } from "../../src/lib/windows-elevation";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { fixturePath } from "../helpers/repo-root";
 import { SPAWN_BUDGET_MS } from "../helpers/test-budget";
@@ -62,6 +63,15 @@ function canCreateDirectorySymlink(): boolean {
 }
 
 describe("Codex launcher native home and proxy environment", () => {
+  // The ownership probe runs PowerShell under a fixed 5 s deadline. A cold first start on a loaded Windows
+  // runner can spend that deadline before it checks anything, so start it once here and let every case
+  // below exercise configuration semantics instead of PowerShell start-up latency.
+  beforeAll(() => {
+    if (process.platform !== "win32") return;
+    spawnSync(resolveTrustedWindowsPowerShellExe(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "exit 0"],
+      { windowsHide: true, timeout: SPAWN_BUDGET_MS });
+  }, SPAWN_BUDGET_MS);
+
   (canCreateDirectorySymlink() ? codexLaunchOwnershipTest : test.skip)("a symlinked user .codex is the home config, not a project layer", () => fixture((root, home) => {
     const user = join(root, "user"), cwd = join(user, "project");
     mkdirSync(cwd);
