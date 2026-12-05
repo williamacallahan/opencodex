@@ -25,6 +25,7 @@ import { logUnlabelledGenerateShape, type JsonScanners } from "./agy-unlabelled-
 import { observeAgyUsage } from "./agy-passthrough-usage";
 import { withBodyHarnessSession, withHubWorkloadOperation } from "./request-attribution";
 import { decodeRelayTransportBody, readBoundedRequestBytes, RELAY_BODY_ENCODING_HEADER } from "./index/bounded-request";
+import { withRequestLogId } from "./index/startup-warnings";
 import { inboundBodyBudget, type InboundBodyLease } from "./inbound-body-budget";
 import { inferenceRefused, isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
@@ -170,10 +171,11 @@ function refuse(status: number, message: string, headers: Record<string, string>
 /**
  * One line per refusal this lane decides before sending Google anything, so an episode can be
  * attributed from the record instead of from a response body's byte count. It carries no request
- * path, no body, and no account.
+ * path, no body, and no account. `stage` separates a refusal that never admitted a turn from one
+ * that fails after admission, because both can report `reason: "draining"`.
  */
-function logLocalRefusal(requestId: string, status: number, reason: string, arrivedAt: number): void {
-  console.warn(`[agy-passthrough] local refusal ${JSON.stringify({ request: requestId, status, reason, elapsedMs: Date.now() - arrivedAt })}`);
+function logLocalRefusal(requestId: string, status: number, reason: string, arrivedAt: number, stage: "admission" | "post-admission"): void {
+  console.warn(`[agy-passthrough] local refusal ${JSON.stringify({ request: requestId, status, reason, stage, elapsedMs: Date.now() - arrivedAt })}`);
 }
 
 function choiceRefusal(choice: Exclude<AgyAccountChoice, { kind: "account" }>): Response {
@@ -800,6 +802,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   const { config } = ctx;
   const requestId = nextRequestLogId();
   const arrivedAt = Date.now();
+  // Set once the turn lease is held, so a refusal after admission is labelled as such.
+  let admitted = false;
   const url = new URL(req.url);
   const parts = splitAgyPath(url.pathname);
   const metricsProtocol: "agy" | "agy_rpc" = parts && PROJECT_REQUIRED.test(parts.method) ? "agy" : "agy_rpc";
@@ -820,9 +824,11 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     });
   };
   const refuseLocal = (status: number, message: string, reason: string, headers: Record<string, string> = {}, skipMetric = false): Response => {
-    logLocalRefusal(requestId, status, reason, arrivedAt);
+    logLocalRefusal(requestId, status, reason, arrivedAt, admitted ? "post-admission" : "admission");
     if (!skipMetric) recordLocalMetric(status, reason);
-    return refuse(status, message, headers);
+    // The id rides the response so an ingress access record that keeps this header can be joined
+    // to this refusal line without guessing from the body or the timing.
+    return withRequestLogId(refuse(status, message, headers), requestId);
   };
   if (!parts || !CLOUD_CODE_METHOD.test(parts.method)) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
   if (ctx.draining) return refuseLocal(503, "hub is restarting", "draining");
@@ -869,6 +875,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     const reason = isDraining() ? "draining" : inferenceRefused() ? "ledger-not-ready" : "turn-capacity";
     return refuseLocal(503, "hub is at its active-turn limit or restarting", reason);
   }
+  admitted = true;
   let uploadSlotHeld = false;
   if (bulkUpload) {
     agyUploadsInFlight += 1;
@@ -886,9 +893,9 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   try {
     disableResponsesRequestTimeout(req, ctx.server);
     const abandonLocal = (response: Response, reason: string): Response => {
-      logLocalRefusal(requestId, response.status, reason, arrivedAt);
+      logLocalRefusal(requestId, response.status, reason, arrivedAt, "post-admission");
       recordLocalMetric(response.status, reason);
-      return response;
+      return withRequestLogId(response, requestId);
     };
     const abandon = (status: number, message: string, reason: string, headers: Record<string, string> = {}): Response =>
       abandonLocal(refuse(status, message, headers), reason);

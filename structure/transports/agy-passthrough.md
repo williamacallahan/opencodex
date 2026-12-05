@@ -25,8 +25,12 @@ prefix on the public listener only, through one dynamic-import line in
   upstream send completes so SSE streams never retain multi-MB uploads, and decode optional hop-by-hop relay
   compression (`X-OpenCodex-Relay-Encoding: gzip|zstd`, advertised on `/readyz` as `relay-body-encoding/1`)
   before forwarding uncompressed bytes with an updated `Content-Length`. Every refusal the
-  lane decides before sending logs one `[agy-passthrough] local refusal` line carrying the request id,
-  status, a reason slug and elapsed milliseconds; it never carries the path, the body or the account.
+  lane decides logs one `[agy-passthrough] local refusal` line carrying the request id,
+  status, a reason slug, the decision stage (`admission` or `post-admission`) and elapsed
+  milliseconds; it never carries the path, the body or the account. The refusal response
+  carries the same request id in `x-opencodex-request-id`, so an ingress access record that
+  keeps that header joins its 503 to this line instead of inferring the hop from the body
+  size or the timing.
 - **What changes.** The bearer becomes a pooled account's access token. The `/agy` prefix,
   hop-by-hop fields, Host, cookies, `x-opencodex-*` and the ingress forwarding headers
   (`messagesEndToEndHeaders(…, true)`) are removed. Everything else agy sent, its own `User-Agent`

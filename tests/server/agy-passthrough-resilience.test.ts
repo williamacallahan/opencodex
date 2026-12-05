@@ -920,10 +920,13 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       const marker = "[agy-passthrough] local refusal ";
       const line = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.startsWith(marker));
       expect(line).toBeDefined();
-      const detail = JSON.parse(line!.slice(marker.length)) as { request?: unknown; status?: unknown; reason?: unknown; elapsedMs?: unknown };
+      const detail = JSON.parse(line!.slice(marker.length)) as { request?: unknown; status?: unknown; reason?: unknown; stage?: unknown; elapsedMs?: unknown };
       expect(detail.status).toBe(503);
       expect(detail.reason).toBe("draining");
+      expect(detail.stage).toBe("admission");
       expect(String(detail.request).startsWith("ocx-")).toBe(true);
+      // The join key is on the refusal response, so an ingress record that keeps this header can match the hub line.
+      expect(res.headers.get("x-opencodex-request-id")).toBe(String(detail.request));
       expect(typeof detail.elapsedMs).toBe("number");
       expect(line).not.toContain(hubKey);
       expect(line).not.toContain("synthetic-client-secret");
@@ -966,8 +969,14 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       const res = await pending;
       expect(res.status).toBe(408);
       expect(getActiveTurnCount()).toBe(0);
-      const line = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.includes("[agy-passthrough] local refusal "));
-      expect(line).toContain('"reason":"upload-timeout"');
+      const marker = "[agy-passthrough] local refusal ";
+      const line = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.startsWith(marker));
+      expect(line).toBeDefined();
+      const detail = JSON.parse(line!.slice(marker.length)) as { request?: unknown; reason?: unknown; stage?: unknown };
+      expect(detail.reason).toBe("upload-timeout");
+      // The turn was admitted before the body stalled, so the stage separates this from a drain refusal.
+      expect(detail.stage).toBe("post-admission");
+      expect(res.headers.get("x-opencodex-request-id")).toBe(String(detail.request));
 
       // The turn capacity is reusable right after the deadline refusal.
       const ok = new Request(`http://localhost/agy/v1internal:generateContent`, {
