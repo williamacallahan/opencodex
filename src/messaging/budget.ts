@@ -37,6 +37,11 @@ export class MessageBudget {
     return this.signal.reason as LocalMessagingError;
   }
 
+  /** Whether the operation deadline falls no later than `limit` ms from now, so a stage timer of `limit` ms can only tie with or outlast it. */
+  deadlineWithin(limit: number): boolean {
+    return this.deadline - performance.now() <= limit;
+  }
+
   /** Bound one stage by the remaining operation deadline, throwing if no time remains. */
   remainingMs(limit: number): number {
     this.throwIfEnded();

@@ -250,6 +250,29 @@ describe("filtered usage index generation trust", () => {
     }
   }, 60_000);
 
+  test("a peer append over an in-place rewrite it never saw shrink does not cover the observer's destructive-change observation", async () => {
+    writeFileSync(ledgerPath(), row("r-0", "openai", "key-a") + filler);
+    const first = startProcess();
+    try {
+      expect(await first.send("keyB")).toMatchObject({ requests: 0 });
+      appendFileSync(ledgerPath(), grown);
+      await first.send("observe");
+      // Shorter than the file the first process last saw, longer than the index, 64 KiB before the boundary intact.
+      writeFileSync(ledgerPath(), rewritten);
+      // This peer's first sight of the ledger is the rewritten file, so it extends the index from its boundary and
+      // publishes a generation whose revision equals the one the first process will observe as a shrink.
+      const second = startProcess();
+      try {
+        expect(await second.send("keyB")).toMatchObject({ requests: 0 });
+        for (let turn = 0; turn < 4; turn += 1) expect((await first.send("keyB")).requests).toBe(1);
+      } finally {
+        await second.exit();
+      }
+    } finally {
+      await first.exit();
+    }
+  }, 60_000);
+
   test("a generation whose source changed destructively before publication is never served to the first reader", async () => {
     writeFileSync(ledgerPath(), row("r-0", "openai", "key-a") + filler);
     const keyB = async () => (await getFilteredUsageAggregate({ apiKeyId: "key-b" })).accumulator.summarize("all", Date.now()).summary.requests;

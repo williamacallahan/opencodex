@@ -207,8 +207,9 @@ identity. Two writes switch the connection to `synchronous = FULL` outside any t
 restore NORMAL on every path: the `source_invalidations` increment and a full ingest's publish, so
 that after a reboot a ledger that shrank and regrew cannot look valid to another process. An observation this
 process could not record yet (the index was write-locked when it saw the change) is dropped, never counted, once the
-published generation was ingested from exactly the file revision it observed with no other invalidation outstanding:
-that ingest already read the changed file, and counting it would void a peer's valid replacement and publish a second one
+published generation was fully ingested by a rebuild (meta `full_ingest_revision_key`, which an append never moves) from exactly the file revision it
+observed with no other invalidation outstanding: that ingest already read the changed file, whereas a peer's append only
+reads from the boundary and says nothing about earlier bytes, and counting it would void a peer's valid replacement and publish a second one
 (`tests/usage/usage-filter-index-trust.test.ts`). A generation is valid while the two counts are equal: any process adopts it, and only an
 invalid one is replaced. An invalid generation is never extended or served: the active refresh
 ingests in full, the active reader and every candidate or projected-row page re-check the counts in

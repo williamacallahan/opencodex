@@ -974,6 +974,7 @@ async function rebuild(
       validatedInvalidations: validatedAgainst,
       sourceInvalidations: validatedAgainst,
       anomalyThrough: result.scan.lastAnomalyRowStart,
+      fullIngestRevisionKey: usageLogRevisionKey(result.scan.revision),
     };
     await testHooks?.beforePublish?.({
       dbPath: path,

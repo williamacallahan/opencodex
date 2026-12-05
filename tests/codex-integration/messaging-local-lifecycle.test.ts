@@ -94,6 +94,22 @@ describe.skipIf(process.platform === "win32")("local RPC lifecycle", () => {
     } finally { rpc.close(); budget.dispose(); await fixture.close(); }
   });
 
+  test("an RPC timer whose limit equals the remaining operation budget reports the deadline, not an RPC timeout", async () => {
+    const fixture = localMessagingFixture(call => call.method === "thread/read" ? NO_REPLY : undefined);
+    const budget = new MessageBudget(1_000);
+    const rpc = await LocalMessageRpc.connect(fixture.url, budget, 300);
+    const realNow = performance.now.bind(performance);
+    try {
+      // Pin the clock so exactly 300 ms (the per-request limit) of the operation budget remain; the request timer
+      // then fires before the budget's own timer, which is the rounding tie the request must resolve as the deadline.
+      const deadline = (budget as unknown as { deadline: number }).deadline;
+      performance.now = () => deadline - 300;
+      const failure = await rpc.readThread(LOCAL_TARGET).then(() => undefined, (error: { code?: string }) => error);
+      expect(failure?.code).toBe("operation_timeout");
+      expect(budget.signal.aborted).toBe(true);
+    } finally { performance.now = realNow; rpc.close(); budget.dispose(); await fixture.close(); }
+  });
+
   test("whole-operation deadline applies across requests and initialization", async () => {
     const fixture = localMessagingFixture(call => call.method === "initialize" ? NO_REPLY : undefined);
     const budget = new MessageBudget(150);

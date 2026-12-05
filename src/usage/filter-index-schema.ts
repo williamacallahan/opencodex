@@ -116,6 +116,7 @@ export const META_KEYS = {
   validatedInvalidations: "validated_invalidations",
   sourceInvalidations: "source_invalidations",
   anomalyThrough: "anomaly_through",
+  fullIngestRevisionKey: "full_ingest_revision_key",
 } as const;
 
 /** The file at the index path is not this projection. It is left untouched. */
@@ -159,6 +160,12 @@ export interface IndexMeta {
    * build that does not maintain it (an older binary) leaves it unknown rather than stale.
    */
   anomalyThrough: number | null | undefined;
+  /**
+   * `usageLogRevisionKey` of the file revision a rebuild ingested this generation from; "" when unknown.
+   * An append moves `revision` to the file it extended from the boundary, which proves nothing about the
+   * bytes before that boundary, so only this key says a destructive change was already read in full.
+   */
+  fullIngestRevisionKey: string;
 }
 
 export function errorCode(error: unknown): unknown {
@@ -243,6 +250,7 @@ export function readMeta(db: Database): IndexMeta {
     maxTimestamp: maxTimestamp === "" ? null : Number(maxTimestamp),
     validatedInvalidations: number(META_KEYS.validatedInvalidations),
     sourceInvalidations: number(META_KEYS.sourceInvalidations),
+    fullIngestRevisionKey: text(META_KEYS.fullIngestRevisionKey),
   };
 }
 
@@ -265,6 +273,7 @@ export function writeMetaStatements(db: Database, meta: IndexMeta): void {
   setMeta(db, META_KEYS.minTimestamp, meta.minTimestamp === null ? "" : meta.minTimestamp);
   setMeta(db, META_KEYS.maxTimestamp, meta.maxTimestamp === null ? "" : meta.maxTimestamp);
   setMeta(db, META_KEYS.validatedInvalidations, meta.validatedInvalidations);
+  setMeta(db, META_KEYS.fullIngestRevisionKey, meta.fullIngestRevisionKey);
   setMeta(db, META_KEYS.anomalyThrough, meta.anomalyThrough === undefined
     ? ""
     : `${meta.generation}:${meta.indexedOffset}:${meta.anomalyThrough ?? ""}`);
@@ -348,6 +357,7 @@ function emptyMeta(generation: string): IndexMeta {
     validatedInvalidations: 0,
     sourceInvalidations: 0,
     anomalyThrough: null,
+    fullIngestRevisionKey: "",
   };
 }
 

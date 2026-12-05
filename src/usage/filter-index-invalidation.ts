@@ -49,16 +49,16 @@ export function pendingInvalidationTicket(path: string): number | undefined {
 }
 
 /**
- * Whether a published generation was ingested from exactly the file revision a pending observation saw
- * after its destructive change, with no other invalidation outstanding. That ingest already read the file
+ * Whether a published generation was fully ingested (by a rebuild, not extended by an append) from exactly
+ * the file revision a pending observation saw after its destructive change, with no other invalidation outstanding. That ingest already read the file
  * in its changed state, so counting the observation would only void the replacement and make this
  * process publish another one beside it. A lock the observer lost to a peer's writer is how the
  * observation ends up unrecorded when the peer's replacement lands.
  */
 function observationCoveredByPublished(pending: PendingInvalidation, meta: IndexMeta): boolean {
-  return pending.observed !== null && meta.revision !== null
+  return pending.observed !== null && meta.fullIngestRevisionKey !== ""
     && meta.validatedInvalidations === meta.sourceInvalidations
-    && usageLogRevisionKey(pending.observed) === usageLogRevisionKey(meta.revision);
+    && usageLogRevisionKey(pending.observed) === meta.fullIngestRevisionKey;
 }
 
 /** Drop the pending observation (the one `ticket` names, when given) if `meta`'s generation already covers it. */
