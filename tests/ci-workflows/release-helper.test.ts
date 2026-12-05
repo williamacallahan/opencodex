@@ -23,21 +23,21 @@ async function invoke(args: string[], evidence = JSON.stringify({ sourceSha: sou
       writeFileSync(program, `import { appendFileSync } from "node:fs";
 const name = ${JSON.stringify(name)};
 const args = process.argv.slice(2);
-const details = name === "node" ? { tokenMatches: process.env.GH_TOKEN === process.env.RELEASE_TEST_EXPECTED_TOKEN, repository: process.env.GITHUB_REPOSITORY ?? "" }
+const details = name === "node" ? { tokenMatches: process.env.GH_TOKEN === process.env.RELEASE_TEST_EXPECTED_TOKEN, repository: process.env.GITHUB_REPOSITORY ?? "", repositoryId: process.env.GITHUB_REPOSITORY_ID ?? "" }
   : name === "gh" && args[0] === "workflow" ? { tokenPresent: Boolean(process.env.GH_TOKEN) } : {};
 appendFileSync(process.env.RELEASE_TEST_LOG, JSON.stringify({ name, args, ...details }) + "\\n");
 if (name === "node") { process.stdout.write(process.env.RELEASE_TEST_EVIDENCE); process.stderr.write(process.env.RELEASE_TEST_RESOLVER_STDERR); process.exit(Number(process.env.RELEASE_TEST_EXIT)); }
 if (name === "gh" && args[0] === "auth") { process.stdout.write(process.env.RELEASE_TEST_AUTH_TOKEN); if (Number(process.env.RELEASE_TEST_AUTH_EXIT)) process.stderr.write(process.env.RELEASE_TEST_AUTH_TOKEN); process.exit(Number(process.env.RELEASE_TEST_AUTH_EXIT)); }
 if (name === "gh" && args[0] === "workflow") { process.stdout.write(process.env.RELEASE_TEST_DISPATCH_OUTPUT); process.stderr.write(process.env.RELEASE_TEST_DISPATCH_STDERR); process.exit(Number(process.env.RELEASE_TEST_DISPATCH_EXIT)); }
-if (name === "gh" && args[0] === "api") { process.stdout.write(args[1].includes("/actions/workflows/") ? "42\\n" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n"); process.exit(0); }
+if (name === "gh" && args[0] === "api") { process.stdout.write(args[1].includes("/actions/workflows/") ? "42\\n" : JSON.stringify({ id: 1438951846, full_name: process.env.RELEASE_TEST_REPOSITORY, default_branch: "main" }) + "\\n"); process.exit(0); }
 if (name === "gh" && args[0] === "run" && args[1] === "list") {
   const mode = process.env.RELEASE_TEST_RUN_MODE;
   const run = { databaseId: 123, headSha: mode === "wrong-sha" ? "short" : mode === "moved" ? "c".repeat(40) : "b".repeat(40),
-    headBranch: mode === "wrong-branch" ? "preview" : "dev", event: mode === "wrong-event" ? "push" : "workflow_dispatch",
+    headBranch: mode === "wrong-branch" ? "dev" : "main", event: mode === "wrong-event" ? "push" : "workflow_dispatch",
     workflowDatabaseId: mode === "wrong-workflow" ? 43 : 42,
     createdAt: mode === "old" ? "2020-01-01T00:00:00Z" : new Date().toISOString(), status: "queued",
-    url: mode === "wrong-repo" ? "https://github.com/other/repository/actions/runs/123" : "https://github.com/lidge-jun/opencodex/actions/runs/123" };
-  process.stdout.write(JSON.stringify(mode === "malformed" ? {} : mode === "duplicate" ? [run, run] : mode === "other-run" ? [{ ...run, databaseId: 124, url: "https://github.com/lidge-jun/opencodex/actions/runs/124", createdAt: "2020-01-01T00:00:00Z" }, run] : [run])); process.exit(0);
+    url: mode === "wrong-repo" ? "https://github.com/other/repository/actions/runs/123" : "https://github.com/williamacallahan/opencodex/actions/runs/123" };
+  process.stdout.write(JSON.stringify(mode === "malformed" ? {} : mode === "duplicate" ? [run, run] : mode === "other-run" ? [{ ...run, databaseId: 124, url: "https://github.com/williamacallahan/opencodex/actions/runs/124", createdAt: "2020-01-01T00:00:00Z" }, run] : [run])); process.exit(0);
 }
 if (name === "gh" && args[0] === "run" && args[1] === "watch") { process.stdout.write(process.env.RELEASE_TEST_WATCH_STDOUT); process.stderr.write(process.env.RELEASE_TEST_DISPATCH_STDERR); process.exit(Number(process.env.RELEASE_TEST_WATCH_EXIT)); }
 `);
@@ -50,12 +50,12 @@ if (name === "gh" && args[0] === "run" && args[1] === "watch") { process.stdout.
       cwd: repoPath(), stdout: "pipe", stderr: "pipe", stdin: "ignore",
       env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH ?? ""}`,
         GH_TOKEN: scenario.token === null ? undefined : (scenario.token ?? "fixture-existing-token"),
-        GITHUB_REPOSITORY: scenario.repository === null ? undefined : (scenario.repository ?? "lidge-jun/opencodex"),
-        RELEASE_TEST_LOG: log, RELEASE_TEST_EVIDENCE: evidence, RELEASE_TEST_EXIT: String(evidenceExit),
+        GITHUB_REPOSITORY: scenario.repository === null ? undefined : (scenario.repository ?? "williamacallahan/opencodex"),
+        RELEASE_TEST_REPOSITORY: "williamacallahan/opencodex", RELEASE_TEST_LOG: log, RELEASE_TEST_EVIDENCE: evidence, RELEASE_TEST_EXIT: String(evidenceExit),
         RELEASE_TEST_AUTH_TOKEN: scenario.authToken ?? "fixture-auth-token", RELEASE_TEST_AUTH_EXIT: String(scenario.authExit ?? 0),
         RELEASE_TEST_EXPECTED_TOKEN: scenario.token === null ? (scenario.authToken ?? "fixture-auth-token").trim() : (scenario.token ?? "fixture-existing-token"),
         RELEASE_TEST_RESOLVER_STDERR: scenario.resolverStderr ?? "", RELEASE_TEST_DISPATCH_STDERR: scenario.dispatchStderr ?? "", RELEASE_TEST_DISPATCH_EXIT: String(scenario.dispatchExit ?? 0),
-        RELEASE_TEST_DISPATCH_OUTPUT: scenario.dispatchOutput ?? "https://github.com/lidge-jun/opencodex/actions/runs/123\n",
+        RELEASE_TEST_DISPATCH_OUTPUT: scenario.dispatchOutput ?? "https://github.com/williamacallahan/opencodex/actions/runs/123\n",
         RELEASE_TEST_RUN_MODE: scenario.runMode ?? "valid", RELEASE_TEST_WATCH_EXIT: String(scenario.watchExit ?? 0),
         RELEASE_TEST_WATCH_STDOUT: scenario.watchStdout ?? "", HOME: dir, USERPROFILE: dir },
     });
@@ -65,21 +65,21 @@ if (name === "gh" && args[0] === "run" && args[1] === "watch") { process.stdout.
   } finally { removeTreeWithRetry(dir); }
 }
 
-describe("dev release helper", () => {
-  test("dispatches the selected green source from dev with dry-run by default", async () => {
+describe("default-branch release helper", () => {
+  test("dispatches the selected green source from the default branch with dry-run by default", async () => {
     const result = await invoke(["latest"]);
     expect(result.status, result.output).toBe(0);
     const dispatch = result.calls.find(call => call.name === "gh" && call.args[0] === "workflow");
-    expect(dispatch?.args).toEqual(["workflow", "run", "release.yml", "--repo", "github.com/lidge-jun/opencodex", "--ref", "dev", "-f", "tag=latest", "-f", `expected-sha=${source}`, "-f", "dry-run=true"]);
+    expect(dispatch?.args).toEqual(["workflow", "run", "release.yml", "--repo", "github.com/williamacallahan/opencodex", "--ref", "main", "-f", "tag=latest", "-f", `expected-sha=${source}`, "-f", "dry-run=true"]);
     const list = result.calls.find(call => call.args.slice(0, 2).join(" ") === "run list");
     expect(list?.args).not.toContain("--commit");
-    expect(result.calls.at(-1)?.args).toEqual(["run", "watch", "123", "--repo", "github.com/lidge-jun/opencodex", "--exit-status", "--interval", "10"]);
+    expect(result.calls.at(-1)?.args).toEqual(["run", "watch", "123", "--repo", "github.com/williamacallahan/opencodex", "--exit-status", "--interval", "10"]);
   });
 
   test("passes an explicit source through the evidence resolver and permits explicit publication", async () => {
     const result = await invoke(["preview", other, "--publish"], JSON.stringify({ sourceSha: other, ciRunId: 9 }));
     expect(result.status, result.output).toBe(0);
-    expect(result.calls[0]?.args.slice(-2)).toEqual(["resolve", other]);
+    expect(result.calls.find(call => call.name === "node")?.args.slice(-2)).toEqual(["resolve", other]);
     const dispatch = result.calls.find(call => call.args[0] === "workflow");
     expect(dispatch?.args).toContain(`expected-sha=${other}`);
     expect(dispatch?.args).toContain("dry-run=false");
@@ -96,7 +96,7 @@ describe("dev release helper", () => {
   ])("refuses unverified or malformed evidence", async (evidence, exit) => {
     const result = await invoke(["latest", source], evidence, exit);
     expect(result.status).not.toBe(0);
-    expect(result.calls.filter(call => call.name === "gh")).toEqual([]);
+    expect(result.calls.filter(call => call.args[0] === "workflow" || call.args[0] === "run")).toEqual([]);
   });
 
 
@@ -104,7 +104,8 @@ describe("dev release helper", () => {
     const result = await invoke(["latest"], undefined, 0, { token: null, repository: null, authToken: "fixture-auth-token\n" });
     expect(result.status, result.output).toBe(0);
     expect(result.calls[0]).toEqual({ name: "gh", args: ["auth", "token", "--hostname", "github.com"] });
-    expect(result.calls[1]).toMatchObject({ name: "node", tokenMatches: true, repository: "lidge-jun/opencodex" });
+    expect(result.calls[1]?.args.slice(0, 2)).toEqual(["api", "repos/{owner}/{repo}"]);
+    expect(result.calls.find(call => call.name === "node")).toMatchObject({ tokenMatches: true, repository: "williamacallahan/opencodex", repositoryId: "1438951846" });
     expect(result.calls.find(call => call.args[0] === "workflow")).toMatchObject({ name: "gh", tokenPresent: false });
     expect(result.output).not.toContain("fixture-auth-token");
     expect(JSON.stringify(result.calls)).not.toContain("fixture-auth-token");
@@ -113,17 +114,25 @@ describe("dev release helper", () => {
   test("preserves supplied GH_TOKEN without invoking gh auth", async () => {
     const result = await invoke(["latest"], undefined, 0, { token: "fixture-existing-token", repository: null });
     expect(result.status, result.output).toBe(0);
-    expect(result.calls[0]).toMatchObject({ name: "node", tokenMatches: true, repository: "lidge-jun/opencodex" });
+    expect(result.calls[0]?.args.slice(0, 2)).toEqual(["api", "repos/williamacallahan/opencodex"]);
+    expect(result.calls.find(call => call.name === "node")).toMatchObject({ tokenMatches: true, repository: "williamacallahan/opencodex", repositoryId: "1438951846" });
     expect(result.calls.some(call => call.name === "gh" && call.args[0] === "auth")).toBe(false);
     expect(result.output).not.toContain("fixture-existing-token");
   });
 
-  test("rejects a mismatched repository and an empty supplied token before any command", async () => {
-    for (const scenario of [{ repository: "other/repository" }, { token: "" }]) {
-      const result = await invoke(["latest"], undefined, 0, scenario);
-      expect(result.status).not.toBe(0);
-      expect(result.calls).toEqual([]);
-    }
+  test("rejects an empty supplied token before any command", async () => {
+    const result = await invoke(["latest"], undefined, 0, { token: "" });
+    expect(result.status).not.toBe(0);
+    expect(result.calls).toEqual([]);
+  });
+
+  test("rejects a repository GitHub does not confirm before resolving evidence or dispatching", async () => {
+    const mismatched = await invoke(["latest"], undefined, 0, { repository: "other/repository" });
+    expect(mismatched.status).not.toBe(0);
+    expect(mismatched.calls.map(call => call.name)).toEqual(["gh"]);
+    const malformed = await invoke(["latest"], undefined, 0, { repository: "not-a-repository" });
+    expect(malformed.status).not.toBe(0);
+    expect(malformed.calls).toEqual([]);
   });
 
   test("refuses authentication failure and never prints token-shaped output", async () => {
@@ -144,19 +153,19 @@ describe("dev release helper", () => {
     const resolver = await invoke(["latest"], "", 1, { token: secret, resolverStderr: secret });
     expect(resolver.status).not.toBe(0);
     expect(resolver.output).not.toContain(secret);
-    expect(resolver.calls.some(call => call.name === "gh")).toBe(false);
+    expect(resolver.calls.some(call => call.args[0] === "workflow")).toBe(false);
     const dispatch = await invoke(["latest"], undefined, 0, { token: secret, dispatchExit: 1, dispatchStderr: secret });
     expect(dispatch.status).not.toBe(0);
     expect(dispatch.output).not.toContain(secret);
   });
 
-  test("watches the dispatched run when dev advances before dispatch", async () => {
+  test("watches the dispatched run when the default branch advances before dispatch", async () => {
     const result = await invoke(["latest"], undefined, 0, { runMode: "moved" });
     expect(result.status, result.output).toBe(0);
     expect(result.calls.at(-1)?.args.slice(0, 3)).toEqual(["run", "watch", "123"]);
     const listing = result.calls.find(call => call.args.slice(0, 2).join(" ") === "run list");
     expect(listing?.args).not.toContain("--commit");
-    expect(result.calls.some(call => call.args.some(arg => arg.includes("/git/ref/heads/dev")))).toBe(false);
+    expect(result.calls.some(call => call.args.some(arg => arg.includes("/git/ref/heads/main")))).toBe(false);
   });
 
   test("watches the returned ID when an unrelated earlier run is also listed", async () => {
@@ -164,14 +173,14 @@ describe("dev release helper", () => {
     expect(result.status, result.output).toBe(0);
     const listing = result.calls.find(call => call.args.slice(0, 2).join(" ") === "run list");
     expect(listing?.args).toContain("--branch");
-    expect(listing?.args).toContain("dev");
+    expect(listing?.args).toContain("main");
     expect(listing?.args).toContain("--event");
     expect(listing?.args).toContain("workflow_dispatch");
     expect(result.calls.at(-1)?.args.slice(0, 3)).toEqual(["run", "watch", "123"]);
   });
 
   test("rejects missing, ambiguous, or foreign dispatch run URLs without watching", async () => {
-    for (const dispatchOutput of ["", "https://github.com/other/repository/actions/runs/123", "https://github.com/lidge-jun/opencodex/actions/runs/123\nhttps://github.com/lidge-jun/opencodex/actions/runs/124"]) {
+    for (const dispatchOutput of ["", "https://github.com/other/repository/actions/runs/123", "https://github.com/williamacallahan/opencodex/actions/runs/123\nhttps://github.com/williamacallahan/opencodex/actions/runs/124"]) {
       const result = await invoke(["latest"], undefined, 0, { dispatchOutput });
       expect(result.status).not.toBe(0);
       expect(result.calls.some(call => call.args.slice(0, 2).join(" ") === "run watch")).toBe(false);
@@ -197,7 +206,7 @@ describe("dev release helper", () => {
     for (const args of [["latest"], ["watch"]]) {
       const result = await invoke(args, undefined, 0, { watchStdout });
       expect(result.status, result.output).toBe(0);
-      expect(result.output).toContain("https://github.com/lidge-jun/opencodex/actions/runs/123");
+      expect(result.output).toContain("https://github.com/williamacallahan/opencodex/actions/runs/123");
       expect(result.output).toContain(watchStdout);
     }
     const failed = await invoke(["latest"], undefined, 0, { watchExit: 1, watchStdout, dispatchStderr: "fixture-secret-watch" });
@@ -206,7 +215,7 @@ describe("dev release helper", () => {
     expect(failed.output).not.toContain("fixture-secret-watch");
   });
 
-  test("watch command locates the latest dev release without dispatching", async () => {
+  test("watch command locates the latest default-branch release without dispatching", async () => {
     const result = await invoke(["watch"]);
     expect(result.status, result.output).toBe(0);
     expect(result.calls.some(call => call.args[0] === "workflow")).toBe(false);
@@ -227,14 +236,19 @@ describe("release dispatch guard", () => {
   const { validateReleaseDispatch } = require("../../.github/scripts/release-dispatch-guard.cjs") as {
     validateReleaseDispatch: (input: Record<string, string>) => string | null;
   };
-  const valid = { eventName: "workflow_dispatch", ref: "refs/heads/dev", sourceSha: source, workflowSha: other };
+  const valid = { eventName: "workflow_dispatch", ref: "refs/heads/main", defaultBranch: "main", sourceSha: source, workflowSha: other };
   test("accepts separate workflow and source revisions and an omitted source", () => {
     expect(validateReleaseDispatch(valid)).toBeNull();
     expect(validateReleaseDispatch({ ...valid, sourceSha: "" })).toBeNull();
   });
+  test("follows the repository default branch instead of a fixed name", () => {
+    expect(validateReleaseDispatch({ ...valid, ref: "refs/heads/trunk", defaultBranch: "trunk" })).toBeNull();
+    expect(validateReleaseDispatch({ ...valid, ref: "refs/heads/main", defaultBranch: "trunk" })).not.toBeNull();
+  });
   test.each([
-    { eventName: "push" }, { ref: "refs/heads/main" }, { ref: "refs/heads/preview" },
-    { ref: "refs/tags/dev" }, { sourceSha: "abc" }, { workflowSha: "abc" },
+    { eventName: "push" }, { ref: "refs/heads/dev" }, { ref: "refs/heads/preview" },
+    { ref: "refs/tags/main" }, { defaultBranch: "" }, { defaultBranch: undefined as unknown as string },
+    { sourceSha: "abc" }, { workflowSha: "abc" },
   ])("rejects invalid dispatch inputs: %j", overrides => {
     expect(validateReleaseDispatch({ ...valid, ...overrides })).not.toBeNull();
   });

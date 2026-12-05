@@ -2,7 +2,9 @@ name: Service lifecycle
 
 on:
   pull_request:
-    branches: [dev]
+    # GitHub cannot expand an expression here, so this one literal must name the
+    # repository default branch; the dispatch guard below reads it from the event.
+    branches: [main]
     paths:
       - "src/service.ts"
       # The service implementation is the src/service/ directory; src/service.ts is only
@@ -26,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: "Full dev ancestor SHA to test"
+        description: "Full default-branch ancestor SHA to test"
         required: true
         type: string
 
@@ -48,18 +50,19 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SOURCE_SHA: ${{ github.event.inputs.source_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != workflow_dispatch ]; then exit 0; fi
-          if [ "$REF" != refs/heads/dev ] || ! [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::dispatch requires dev and a full lowercase source SHA'
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ] || ! [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::dispatch requires the default branch (${DEFAULT_BRANCH:-unknown}) and a full lowercase source SHA"
             exit 1
           fi
-          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SOURCE_SHA}...dev" --jq .status)"
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SOURCE_SHA}...${DEFAULT_BRANCH}" --jq .status)"
           if [ "$status" != ahead ] && [ "$status" != identical ]; then
-            echo '::error::source is not an ancestor of dev'
+            echo "::error::source is not an ancestor of the default branch (${DEFAULT_BRANCH})"
             exit 1
           fi
 

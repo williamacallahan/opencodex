@@ -36,7 +36,7 @@ test('newer npm-only partial publication prevents source rollback', () => {
 test('pure history rejects divergent sources and arbitrary mappings cannot bypass ancestry', () => {
   const input = snapshot({versions:[record('1.0.0', other, '2026-01-01T00:00:00.000Z')], tags:[{version:'1.0.0', sha:other}]});
   assert.throws(() => reconcileHistory(input), /lineage/);
-  assert.throws(() => reconcileHistory({...input, mappings:[{version:'1.0.0', legacySha:other, devSha:old}]}), /lineage/);
+  assert.throws(() => reconcileHistory({...input, mappings:[{version:'1.0.0', legacySha:other, defaultSha:old}]}), /lineage/);
 });
 
 test('pure history rejects divergent channels', () => {
@@ -109,7 +109,7 @@ function collectorFixture(t) {
   git('init','-q');
   const commit = name => { git('-c','user.name=Test','-c','user.email=test@localhost','commit','--allow-empty','-qm',name); return git('rev-parse','HEAD'); };
   const first = commit('preview'), second = commit('stable'), candidate = commit('candidate');
-  const control = {devSha:candidate};
+  const control = {defaultSha:candidate};
   const data = {name:'@bitkyc08/opencodex',versions:{},time:{},'dist-tags':{preview:'1.0.1-preview.20260101.1',latest:'1.0.1'}};
   const refs = new Map();
   function publish(v, sha, time, hasTag = true) {
@@ -123,9 +123,9 @@ function collectorFixture(t) {
     assert.ok(options.signal); assert.equal(options.redirect,'error');
     if (u.hostname === 'registry.npmjs.org') return Response.json(data);
     assert.equal(u.hostname,'api.github.com'); assert.equal(options.headers.Authorization,'Bearer test-token');
-    const path = u.pathname.replace('/repos/lidge-jun/opencodex','');
-    if (path === '') return Response.json({id:1273824907,full_name:'lidge-jun/opencodex'});
-    if (path === '/commits/dev') return Response.json({sha:control.devSha});
+    const path = u.pathname.replace('/repos/williamacallahan/opencodex','');
+    if (path === '') return Response.json({id:1438951846,full_name:'williamacallahan/opencodex',default_branch:'main'});
+    if (path === '/commits/main') return Response.json({sha:control.defaultSha});
     if (path === '/tags') return Response.json([...refs].map(([v,sha]) => ({name:`v${v}`,commit:{sha}})));
     if (path === '/releases') return Response.json([...refs].map(([v]) => ({tag_name:`v${v}`,draft:false,prerelease:v.includes('-preview.'),published_at:data.time[v]})));
     const m = /^\/git\/ref\/tags\/v(.+)$/.exec(path);
@@ -134,7 +134,7 @@ function collectorFixture(t) {
     if (r) return refs.has(r[1]) ? Response.json({tag_name:`v${r[1]}`,draft:false,prerelease:r[1].includes('-preview.'),published_at:'2026-01-01T00:00:00Z'}) : new Response('',{status:404});
     throw Error(`unexpected mock URL ${url}`);
   };
-  return {dir, git, commit, control, first, second, candidate, data, refs, publish, fetchImpl, args:{candidateSha:candidate,candidateVersion:'1.0.2',channel:'stable',repoPath:dir,token:'test-token',fetchImpl,mappings:[]}};
+  return {dir, git, commit, control, first, second, candidate, data, refs, publish, fetchImpl, args:{candidateSha:candidate,candidateVersion:'1.0.2',channel:'stable',repository:'williamacallahan/opencodex',repositoryId:1438951846,repoPath:dir,token:'test-token',fetchImpl,mappings:[]}};
 }
 
 test('collector uses live-shaped npm and authenticated GitHub responses with real Git ancestry', async t => {
@@ -173,7 +173,7 @@ test('collector rejects arbitrary mappings for divergent nonlegacy channel histo
   f.git('checkout','-q','--detach',f.candidate);
   const preview = '1.0.1-preview.20260101.1';
   f.data.versions[preview].gitHead = divergent; f.refs.set(preview,divergent);
-  await assert.rejects(collectPublicationHistory({...f.args,mappings:[{version:preview,legacySha:divergent,devSha:f.candidate}]}), /lineage/);
+  await assert.rejects(collectPublicationHistory({...f.args,mappings:[{version:preview,legacySha:divergent,defaultSha:f.candidate}]}), /lineage/);
 });
 
 test('collector rejects missing releases, ambiguous timestamps, and missing commit objects', async t => {
@@ -228,7 +228,7 @@ test('collector refuses an arbitrary legacy mapping even with a future baseline'
   const future = f.commit('future baseline');
   const preview = '1.0.1-preview.20260101.1';
   f.data.versions[preview].gitHead = divergent; f.refs.set(preview,divergent);
-  const mappings = [{version:preview,legacySha:divergent,devSha:future},{version:'1.0.1',legacySha:f.second,devSha:future}];
+  const mappings = [{version:preview,legacySha:divergent,defaultSha:future},{version:'1.0.1',legacySha:f.second,defaultSha:future}];
   await assert.rejects(collectPublicationHistory({...f.args,mappings}), /lineage|baseline|ancestor/i);
 });
 
@@ -239,7 +239,7 @@ test('collector accepts a candidate that merges both independently verified chan
   f.git('checkout','-q','--detach',f.candidate);
   f.git('-c','user.name=Test','-c','user.email=test@localhost','merge','--no-ff','-qm','merge preview',divergent);
   const merged = f.git('rev-parse','HEAD');
-  f.control.devSha = merged;
+  f.control.defaultSha = merged;
   const preview = '1.0.1-preview.20260101.1';
   f.data.versions[preview].gitHead = divergent; f.refs.set(preview,divergent);
   const result = await collectPublicationHistory({...f.args,candidateSha:merged});
@@ -286,10 +286,17 @@ test('collector rejects GitHub API failures and requires authentication', async 
   await assert.rejects(collectPublicationHistory({...f.args,fetchImpl}), /GitHub evidence request failed \(403\)/);
 });
 
-test('fixed stable and preview legacy trees differ from dev baseline only by verified version values', () => {
+test('collector binds evidence to the workflow repository identity, not a constant', async t => {
+  const f = collectorFixture(t);
+  await assert.rejects(collectPublicationHistory({...f.args,repositoryId:1273824907}), /repository identity/);
+  await assert.rejects(collectPublicationHistory({...f.args,repository:'lidge-jun/opencodex'}), /repository identity/);
+  await assert.rejects(collectPublicationHistory({...f.args,repositoryId:undefined}), /repository identity is required/);
+});
+
+test('fixed stable and preview legacy trees differ from default-branch baseline only by verified version values', () => {
   const baseline = '0627a2c255bc239d5748119f1d0bc4457a1c03e3';
   for (const [sourceSha,sourceVersion] of [['667662903a6c139524506667d12656d9ad50fad0','2.99.0'],['68eee1eb804445ad86fe942b734060f323eb1517','2.99.0-preview.20261108']]) {
-    assert.equal(verifyLegacyTreeEvidence({repoPath:resolve(__dirname,'../..'),sourceSha,baselineSha:baseline,sourceVersion,baselineVersion:'2.100.0',candidateSha:baseline,devSha:baseline}),true);
+    assert.equal(verifyLegacyTreeEvidence({repoPath:resolve(__dirname,'../..'),sourceSha,baselineSha:baseline,sourceVersion,baselineVersion:'2.100.0',candidateSha:baseline,defaultSha:baseline}),true);
   }
 });
 
@@ -297,7 +304,7 @@ test('collector verifies both fixed legacy sources and refuses a forged legacy S
   const f = collectorFixture(t);
   const baseline = '0627a2c255bc239d5748119f1d0bc4457a1c03e3';
   const stable = '667662903a6c139524506667d12656d9ad50fad0', preview = '68eee1eb804445ad86fe942b734060f323eb1517';
-  f.data.versions = {}; f.data.time = {}; f.refs.clear(); f.control.devSha = baseline;
+  f.data.versions = {}; f.data.time = {}; f.refs.clear(); f.control.defaultSha = baseline;
   f.publish('2.99.0-preview.20261108',preview,'2026-01-01T00:00:00.000Z');
   f.publish('2.99.0',stable,'2026-01-02T00:00:00.000Z');
   f.data['dist-tags'] = {preview:'2.99.0-preview.20261108',latest:'2.99.0'};
@@ -321,13 +328,13 @@ test('legacy tree evidence rejects other changes, wrong version values, and an u
   const commit = msg => {git('add','.');git('-c','user.name=Test','-c','user.email=test@localhost','commit','-qm',msg);return git('rev-parse','HEAD');};
   write('1.0.0'); const sourceSha = commit('source');
   write('1.1.0'); const baselineSha = commit('baseline');
-  const args = {repoPath:dir,sourceSha,baselineSha,sourceVersion:'1.0.0',baselineVersion:'1.1.0',candidateSha:baselineSha,devSha:baselineSha};
+  const args = {repoPath:dir,sourceSha,baselineSha,sourceVersion:'1.0.0',baselineVersion:'1.1.0',candidateSha:baselineSha,defaultSha:baselineSha};
   assert.equal(verifyLegacyTreeEvidence(args),true);
   assert.throws(() => verifyLegacyTreeEvidence({...args,sourceVersion:'1.0.1'}), /version/);
   assert.throws(() => verifyLegacyTreeEvidence({...args,candidateSha:sourceSha}), /baseline.*candidate/i);
-  assert.throws(() => verifyLegacyTreeEvidence({...args,devSha:sourceSha}), /baseline.*dev/i);
+  assert.throws(() => verifyLegacyTreeEvidence({...args,defaultSha:sourceSha}), /baseline.*default/i);
   write('1.1.0','description = "unexpected"\n'); const changedFile = commit('other content');
-  assert.throws(() => verifyLegacyTreeEvidence({...args,baselineSha:changedFile,candidateSha:changedFile,devSha:changedFile}), /version|content/i);
+  assert.throws(() => verifyLegacyTreeEvidence({...args,baselineSha:changedFile,candidateSha:changedFile,defaultSha:changedFile}), /version|content/i);
   writeFileSync(join(dir,'extra.txt'),'unexpected\n'); const extraPath = commit('extra path');
-  assert.throws(() => verifyLegacyTreeEvidence({...args,baselineSha:extraPath,candidateSha:extraPath,devSha:extraPath}), /paths|diff/i);
+  assert.throws(() => verifyLegacyTreeEvidence({...args,baselineSha:extraPath,candidateSha:extraPath,defaultSha:extraPath}), /paths|diff/i);
 });

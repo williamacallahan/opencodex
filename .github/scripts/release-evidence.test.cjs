@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '../..');
 const SHA = 'a'.repeat(40);
+const IDENT = {repository:"williamacallahan/opencodex", repositoryId:1438951846};
+const TRUNK = {repositoryId:1438951846, defaultBranch:"main"};
 
 test('full dispatch fixes path scopes and identifies its lane and SHA', () => {
   const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
@@ -53,11 +55,11 @@ test('authenticated client accepts repository root without allowing alternate ho
   const { apiClient } = require('./release-evidence.cjs');
   const original = global.fetch;
   const requests = [];
-  global.fetch = async (url, options) => { requests.push({url, options}); return {ok:true, json:async () => ({id:1273824907})}; };
+  global.fetch = async (url, options) => { requests.push({url, options}); return {ok:true, json:async () => ({id:1438951846})}; };
   try {
-    const api = apiClient('lidge-jun/opencodex', 'token');
-    assert.deepEqual(await api(''), {id:1273824907});
-    assert.equal(requests[0].url, 'https://api.github.com/repos/lidge-jun/opencodex');
+    const api = apiClient('williamacallahan/opencodex', 'token');
+    assert.deepEqual(await api(''), {id:1438951846});
+    assert.equal(requests[0].url, 'https://api.github.com/repos/williamacallahan/opencodex');
     await assert.rejects(api('//example.org'), /invalid API path/);
   } finally { global.fetch = original; }
 });
@@ -65,10 +67,10 @@ test('authenticated client accepts repository root without allowing alternate ho
 test('run identity rejects forged titles, wrong repository, branch, event and attempt', () => {
   const { validateRun } = require('./release-evidence.cjs');
   const workflow = {id:42};
-  const run = {id:7, workflow_id:42, repository:{id:1273824907}, head_repository:{id:1273824907}, event:'workflow_dispatch', head_branch:'dev', status:'completed', conclusion:'success', run_attempt:1, head_sha:SHA, display_title:`ocx-ci-v1 lane=all sha=${SHA}`};
-  assert.doesNotThrow(() => validateRun(run, workflow, 'ci', SHA));
-  for (const change of [{event:'push'}, {head_branch:'main'}, {conclusion:'failure'}, {run_attempt:0}, {repository:{id:2}}, {head_repository:{id:2}}, {display_title:`ocx-ci-v1 lane=release-gates sha=${SHA}`}, {display_title:`ocx-ci-v1 lane=windows-native-claim sha=${SHA}`}, {head_sha:'b'.repeat(40)}]) {
-    assert.throws(() => validateRun({...run, ...change}, workflow, 'ci', SHA));
+  const run = {id:7, workflow_id:42, repository:{id:1438951846}, head_repository:{id:1438951846}, event:'workflow_dispatch', head_branch:'main', status:'completed', conclusion:'success', run_attempt:1, head_sha:SHA, display_title:`ocx-ci-v1 lane=all sha=${SHA}`};
+  assert.doesNotThrow(() => validateRun(run, workflow, 'ci', SHA, TRUNK));
+  for (const change of [{event:'push'}, {head_branch:'dev'}, {conclusion:'failure'}, {run_attempt:0}, {repository:{id:2}}, {head_repository:{id:2}}, {display_title:`ocx-ci-v1 lane=release-gates sha=${SHA}`}, {display_title:`ocx-ci-v1 lane=windows-native-claim sha=${SHA}`}, {head_sha:'b'.repeat(40)}]) {
+    assert.throws(() => validateRun({...run, ...change}, workflow, 'ci', SHA, TRUNK));
   }
 });
 
@@ -85,14 +87,14 @@ test('pagination reads all pages and refuses truncated or changing totals', asyn
 test('selector authenticates policy and chooses the descendant, independent of run order', async () => {
   const { createEvidence, CI_JOBS } = require('./release-evidence.cjs');
   const older = 'b'.repeat(40), newer = 'c'.repeat(40), tree = 'd'.repeat(40), blob = 'e'.repeat(40);
-  const mkRun = (id, head) => ({id, workflow_id:42, repository:{id:1273824907}, head_repository:{id:1273824907}, event:'workflow_dispatch', head_branch:'dev', status:'completed', conclusion:'success', run_attempt:2, head_sha:head, display_title:`ocx-ci-v1 lane=all sha=${head}`});
+  const mkRun = (id, head) => ({id, workflow_id:42, repository:{id:1438951846}, head_repository:{id:1438951846}, event:'workflow_dispatch', head_branch:'main', status:'completed', conclusion:'success', run_attempt:2, head_sha:head, display_title:`ocx-ci-v1 lane=all sha=${head}`});
   const jobs = CI_JOBS.map(name => ({name, status:'completed', conclusion:'success'}));
   const calls = [];
   const api = async url => {
     calls.push(url);
-    if (url === '') return {id:1273824907,full_name:'lidge-jun/opencodex'};
+    if (url === '') return {id:1438951846,full_name:'williamacallahan/opencodex',default_branch:'main'};
     if (url === '/actions/workflows/ci.yml') return {id:42,path:'.github/workflows/ci.yml'};
-    if (url === '/commits/dev') return {sha:newer};
+    if (url === '/commits/main') return {sha:newer};
     if (url.startsWith('/compare/')) { const [base,head] = url.slice(9).split('...'); return {status:base === head ? 'identical' : base === older && head === newer ? 'ahead' : 'behind'}; }
     if (url.startsWith('/actions/workflows/42/runs?')) return {total_count:2,workflow_runs:[mkRun(1,newer),mkRun(2,older)]};
     if (url.startsWith('/git/commits/')) return {tree:{sha:tree}};
@@ -101,13 +103,45 @@ test('selector authenticates policy and chooses the descendant, independent of r
     throw new Error(`unexpected API request ${url}`);
   };
   const approved = [{kind:'ci',version:1,files:{'.github/workflows/ci.yml':blob}}];
-  assert.deepEqual(await createEvidence(api, approved).select('ci'), {sourceSha:newer,ciRunId:1});
-  assert.deepEqual(await createEvidence(api, approved).select('ci', older), {sourceSha:older,ciRunId:2});
+  assert.deepEqual(await createEvidence(api, approved, IDENT).select('ci'), {sourceSha:newer,ciRunId:1});
+  assert.deepEqual(await createEvidence(api, approved, IDENT).select('ci', older), {sourceSha:older,ciRunId:2});
   const historical = {kind:'ci',version:1,files:{'.github/workflows/absent.yml':blob,'.github/workflows/ci.yml':blob}};
-  assert.deepEqual(await createEvidence(api, [historical, ...approved]).select('ci', older), {sourceSha:older,ciRunId:2});
+  assert.deepEqual(await createEvidence(api, [historical, ...approved], IDENT).select('ci', older), {sourceSha:older,ciRunId:2});
   assert.ok(calls.some(url => url.includes('/attempts/2/jobs?')));
-  await assert.rejects(createEvidence(api, [{kind:'ci',version:1,files:{'.github/workflows/ci.yml':'f'.repeat(40)}}]).select('ci'), /no qualifying/);
-  await assert.rejects(createEvidence(api, []).select('ci'), /no approved ci evidence policy/);
+  await assert.rejects(createEvidence(api, [{kind:'ci',version:1,files:{'.github/workflows/ci.yml':'f'.repeat(40)}}], IDENT).select('ci'), /no qualifying/);
+  await assert.rejects(createEvidence(api, [], IDENT).select('ci'), /no approved ci evidence policy/);
+});
+
+test('repository identity and default branch come from the workflow context and API, never constants', async () => {
+  const { createEvidence, CI_JOBS, repositoryIdentity, apiClient } = require('./release-evidence.cjs');
+  assert.deepEqual(repositoryIdentity('owner/repo', '42'), {repository:'owner/repo', repositoryId:42});
+  for (const [name, id] of [[undefined,'42'], ['owner/repo',undefined], ['owner/repo','0'], ['owner/repo','4x'], ['../repo','42'], ['owner/repo/extra','42']]) {
+    assert.throws(() => repositoryIdentity(name, id), /GITHUB_REPOSITORY/);
+  }
+  assert.throws(() => apiClient('not-a-repository', 'token'), /GITHUB_REPOSITORY/);
+  assert.throws(() => createEvidence(async () => ({}), [], {repository:'owner/repo'}), /repository identity is required/);
+  const head = 'b'.repeat(40), tree = 'd'.repeat(40), blob = 'e'.repeat(40);
+  const jobs = CI_JOBS.map(name => ({name, status:'completed', conclusion:'success'}));
+  const fixture = (repo, branch = 'trunk/release') => async url => {
+    if (url === '') return repo;
+    if (url === '/actions/workflows/ci.yml') return {id:42,path:'.github/workflows/ci.yml'};
+    if (url === `/commits/${encodeURIComponent(branch)}`) return {sha:head};
+    if (url.startsWith('/actions/workflows/42/runs?')) {
+      assert.equal(new URL(`https://x${url}`).searchParams.get('branch'), branch);
+      return {total_count:1,workflow_runs:[{id:1,workflow_id:42,repository:{id:7},head_repository:{id:7},event:'workflow_dispatch',head_branch:branch,status:'completed',conclusion:'success',run_attempt:1,head_sha:head,display_title:`ocx-ci-v1 lane=all sha=${head}`}]};
+    }
+    if (url.startsWith('/git/commits/')) return {tree:{sha:tree}};
+    if (url === `/git/trees/${tree}`) return {truncated:false,tree:[{path:'.github',type:'tree',sha:tree},{path:'workflows',type:'tree',sha:tree},{path:'ci.yml',type:'blob',mode:'100644',sha:blob}]};
+    if (url.startsWith('/actions/runs/1/attempts/1/jobs?')) return {total_count:jobs.length,jobs};
+    throw new Error(`unexpected API request ${url}`);
+  };
+  const policies = [{kind:'ci',version:1,files:{'.github/workflows/ci.yml':blob}}];
+  const identity = {repository:'owner/repo', repositoryId:7};
+  const good = {id:7, full_name:'owner/repo', default_branch:'trunk/release'};
+  assert.deepEqual(await createEvidence(fixture(good), policies, identity).select('ci', head), {sourceSha:head,ciRunId:1});
+  for (const bad of [{...good,id:8}, {...good,full_name:'owner/other'}, {...good,default_branch:''}, {...good,default_branch:undefined}]) {
+    await assert.rejects(createEvidence(fixture(bad), policies, identity).select('ci', head), /repository or workflow identity mismatch/);
+  }
 });
 
 test('service uses setup action from the workflow revision rather than the historical candidate', () => {
@@ -120,12 +154,12 @@ test('service uses setup action from the workflow revision rather than the histo
 test('service evidence uses workflow revision policy and a complete current attempt for the candidate', async () => {
   const { createEvidence, serviceJobs } = require('./release-evidence.cjs');
   const revision = 'b'.repeat(40), tree = 'c'.repeat(40), blob = 'd'.repeat(40);
-  const run = {id:9,workflow_id:43,repository:{id:1273824907},head_repository:{id:1273824907},event:'workflow_dispatch',head_branch:'dev',status:'completed',conclusion:'success',run_attempt:3,head_sha:revision};
+  const run = {id:9,workflow_id:43,repository:{id:1438951846},head_repository:{id:1438951846},event:'workflow_dispatch',head_branch:'main',status:'completed',conclusion:'success',run_attempt:3,head_sha:revision};
   let jobs = serviceJobs(SHA).map(name => ({name,status:'completed',conclusion:'success'}));
   const api = async url => {
-    if (url === '') return {id:1273824907,full_name:'lidge-jun/opencodex'};
+    if (url === '') return {id:1438951846,full_name:'williamacallahan/opencodex',default_branch:'main'};
     if (url === '/actions/workflows/service-lifecycle.yml') return {id:43,path:'.github/workflows/service-lifecycle.yml'};
-    if (url === '/commits/dev') return {sha:revision};
+    if (url === '/commits/main') return {sha:revision};
     if (url.startsWith('/compare/')) return {status:'ahead'};
     if (url.startsWith('/actions/workflows/43/runs?')) return {total_count:1,workflow_runs:[run]};
     if (url === `/git/commits/${revision}`) return {tree:{sha:tree}};
@@ -134,11 +168,11 @@ test('service evidence uses workflow revision policy and a complete current atte
     throw new Error(`unexpected API request ${url}`);
   };
   const policy = [{kind:'service',version:1,files:{'.github/workflows/service-lifecycle.yml':blob}}];
-  assert.deepEqual(await createEvidence(api, policy).select('service', SHA), {sourceSha:SHA,ciRunId:9});
+  assert.deepEqual(await createEvidence(api, policy, IDENT).select('service', SHA), {sourceSha:SHA,ciRunId:9});
   jobs = jobs.slice(1);
-  await assert.rejects(createEvidence(api, policy).select('service', SHA), /no qualifying/);
+  await assert.rejects(createEvidence(api, policy, IDENT).select('service', SHA), /no qualifying/);
   jobs = serviceJobs('e'.repeat(40)).map(name => ({name,status:'completed',conclusion:'success'}));
-  await assert.rejects(createEvidence(api, policy).select('service', SHA), /no qualifying/);
+  await assert.rejects(createEvidence(api, policy, IDENT).select('service', SHA), /no qualifying/);
 });
 
 test('production policy pins the current workflows and job-selection helpers', () => {
@@ -213,7 +247,7 @@ test('policy approval check detects drift while retaining historical policies', 
 test('default production policy accepts its exact blobs and rejects a changed helper', async () => {
   const { createEvidence, CI_JOBS } = require('./release-evidence.cjs');
   const policy = require('./release-evidence-policy.json').filter(p => p.kind === 'ci').at(-1);
-  const run = {id:88, workflow_id:42, repository:{id:1273824907},head_repository:{id:1273824907},event:'workflow_dispatch',head_branch:'dev',status:'completed',conclusion:'success',run_attempt:1,head_sha:SHA,display_title:`ocx-ci-v1 lane=all sha=${SHA}`};
+  const run = {id:88, workflow_id:42, repository:{id:1438951846},head_repository:{id:1438951846},event:'workflow_dispatch',head_branch:'main',status:'completed',conclusion:'success',run_attempt:1,head_sha:SHA,display_title:`ocx-ci-v1 lane=all sha=${SHA}`};
   const jobs = CI_JOBS.map(name => ({name,status:'completed',conclusion:'success'}));
   const trees = new Map();
   const directorySha = path => require('node:crypto').createHash('sha1').update(path).digest('hex');
@@ -229,9 +263,9 @@ test('default production policy accepts its exact blobs and rejects a changed he
     treeFor(current).push({path:parts.at(-1),type:'blob',mode:'100644',sha:id});
   }
   const api = async url => {
-    if (url === '') return {id:1273824907,full_name:'lidge-jun/opencodex'};
+    if (url === '') return {id:1438951846,full_name:'williamacallahan/opencodex',default_branch:'main'};
     if (url === '/actions/workflows/ci.yml') return {id:42,path:'.github/workflows/ci.yml'};
-    if (url === '/commits/dev') return {sha:SHA};
+    if (url === '/commits/main') return {sha:SHA};
     if (url.startsWith('/compare/')) return {status:'identical'};
     if (url.startsWith('/actions/workflows/42/runs?')) return {total_count:1,workflow_runs:[run]};
     if (url === `/git/commits/${SHA}`) return {tree:{sha:directorySha('')}};
@@ -239,10 +273,10 @@ test('default production policy accepts its exact blobs and rejects a changed he
     if (url.startsWith('/actions/runs/88/attempts/1/jobs?')) return {total_count:jobs.length,jobs};
     throw new Error(`unexpected API request ${url}`);
   };
-  assert.deepEqual(await createEvidence(api).select('ci', SHA), {sourceSha:SHA,ciRunId:88});
+  assert.deepEqual(await createEvidence(api, undefined, IDENT).select('ci', SHA), {sourceSha:SHA,ciRunId:88});
   const script = treeFor('scripts/ci').find(e => e.path === 'run-bun-test-batches.sh');
   script.sha = 'f'.repeat(40);
-  await assert.rejects(createEvidence(api).select('ci', SHA), /no qualifying/);
+  await assert.rejects(createEvidence(api, undefined, IDENT).select('ci', SHA), /no qualifying/);
 });
 
 function boundedFixture({ runs, order, race = false, raceState = false, devMoves = false, divergent = [], history = ['1','2','3'].map(x => x.repeat(40)) }) {
@@ -253,9 +287,9 @@ function boundedFixture({ runs, order, race = false, raceState = false, devMoves
   let devReads = 0;
   const api = async url => {
     calls.push(url);
-    if (url === '') return {id:1273824907,full_name:'lidge-jun/opencodex'};
+    if (url === '') return {id:1438951846,full_name:'williamacallahan/opencodex',default_branch:'main'};
     if (url === '/actions/workflows/ci.yml') return {id:42,path:'.github/workflows/ci.yml'};
-    if (url === '/commits/dev') return {sha:devMoves && ++devReads > 1 ? 'f'.repeat(40) : history.at(-1)};
+    if (url === '/commits/main') return {sha:devMoves && ++devReads > 1 ? 'f'.repeat(40) : history.at(-1)};
     if (url.startsWith('/compare/')) {
       const parsed = new URL(url, 'https://fixture.invalid');
       const [base, head] = parsed.pathname.slice(9).split('...');
@@ -267,7 +301,7 @@ function boundedFixture({ runs, order, race = false, raceState = false, devMoves
     }
     if (url.startsWith('/actions/workflows/42/runs?')) {
       const query = new URL(url, 'https://fixture.invalid').searchParams;
-      if (query.get('event') !== 'workflow_dispatch' || query.get('branch') !== 'dev') throw new Error('unfiltered 25000-run history');
+      if (query.get('event') !== 'workflow_dispatch' || query.get('branch') !== 'main') throw new Error('unfiltered 25000-run history');
       const head = query.get('head_sha');
       if (head) { exactReads++; readsByHead.set(head, (readsByHead.get(head) || 0) + 1); }
       let selected = runs.map(r => raceState && head && readsByHead.get(head) > 1 && r.status === 'in_progress' ? {...r,status:'completed',conclusion:'success'} : r)
@@ -282,7 +316,7 @@ function boundedFixture({ runs, order, race = false, raceState = false, devMoves
     if (/^\/actions\/runs\/\d+\/attempts\/1\/jobs\?/.test(url)) return {total_count:CI_JOBS.length,jobs:CI_JOBS.map(name => ({name,status:'completed',conclusion:'success'}))};
     throw new Error(`unexpected API request ${url}`);
   };
-  const makeRun = (id, source, conclusion='success') => ({id,workflow_id:42,repository:{id:1273824907},head_repository:{id:1273824907},event:'workflow_dispatch',head_branch:'dev',status:'completed',conclusion,run_attempt:1,head_sha:source,display_title:`ocx-ci-v1 lane=all sha=${source}`});
+  const makeRun = (id, source, conclusion='success') => ({id,workflow_id:42,repository:{id:1438951846},head_repository:{id:1438951846},event:'workflow_dispatch',head_branch:'main',status:'completed',conclusion,run_attempt:1,head_sha:source,display_title:`ocx-ci-v1 lane=all sha=${source}`});
   return {api,calls,history,makeRun,policies:[{kind:'ci',version:1,files:{'.github/workflows/ci.yml':blob}}]};
 }
 
@@ -292,7 +326,7 @@ test('exact SHA filters 25000 unrelated runs on the server', async () => {
   const old = data.history[0];
   const run = data.makeRun(7,old);
   const fixture = boundedFixture({runs:[run]});
-  assert.deepEqual(await createEvidence(fixture.api,fixture.policies).select('ci',old), {sourceSha:old,ciRunId:7});
+  assert.deepEqual(await createEvidence(fixture.api,fixture.policies, IDENT).select('ci',old), {sourceSha:old,ciRunId:7});
   assert.ok(fixture.calls.filter(x=>x.startsWith('/actions/workflows/42/runs?')).every(x=>new URL(x,'https://fixture.invalid').searchParams.get('head_sha')===old));
 });
 
@@ -300,7 +334,7 @@ test('newest selection proves ancestry independently of run completion ordering'
   const {createEvidence} = require('./release-evidence.cjs');
   const seed = boundedFixture({runs:[]}), [older,,newer] = seed.history;
   const fixture = boundedFixture({runs:[seed.makeRun(1,older),seed.makeRun(2,newer)],order:[1,2]});
-  assert.deepEqual(await createEvidence(fixture.api,fixture.policies).select('ci'), {sourceSha:newer,ciRunId:2});
+  assert.deepEqual(await createEvidence(fixture.api,fixture.policies, IDENT).select('ci'), {sourceSha:newer,ciRunId:2});
   assert.ok(fixture.calls.some(x=>x.startsWith('/compare/') && x.includes('per_page=')));
 });
 
@@ -308,7 +342,7 @@ test('newer failed runs do not hide an older qualifying commit', async () => {
   const {createEvidence} = require('./release-evidence.cjs');
   const seed = boundedFixture({runs:[]}), [older,,newer] = seed.history;
   const fixture = boundedFixture({runs:[seed.makeRun(2,newer,'failure'),seed.makeRun(1,older)],order:[2,1]});
-  assert.deepEqual(await createEvidence(fixture.api,fixture.policies).select('ci'), {sourceSha:older,ciRunId:1});
+  assert.deepEqual(await createEvidence(fixture.api,fixture.policies, IDENT).select('ci'), {sourceSha:older,ciRunId:1});
 });
 
 test('more than 1000 failed newer runs do not exhaust the filtered search', async () => {
@@ -316,7 +350,7 @@ test('more than 1000 failed newer runs do not exhaust the filtered search', asyn
   const seed=boundedFixture({runs:[]}), [older,,newer]=seed.history;
   const failures=Array.from({length:1101},(_,i)=>seed.makeRun(i+2,newer,'failure'));
   const fixture=boundedFixture({runs:[...failures,seed.makeRun(1,older)]});
-  assert.deepEqual(await createEvidence(fixture.api,fixture.policies).select('ci'), {sourceSha:older,ciRunId:1});
+  assert.deepEqual(await createEvidence(fixture.api,fixture.policies, IDENT).select('ci'), {sourceSha:older,ciRunId:1});
 });
 
 test('exact SHA pagination and concurrent list changes fail closed', async () => {
@@ -324,20 +358,20 @@ test('exact SHA pagination and concurrent list changes fail closed', async () =>
   const seed = boundedFixture({runs:[]}), source=seed.history[0];
   const runs=Array.from({length:101},(_,i)=>seed.makeRun(i+1,source));
   const good=boundedFixture({runs});
-  assert.equal((await createEvidence(good.api,good.policies).select('ci',source)).sourceSha,source);
+  assert.equal((await createEvidence(good.api,good.policies, IDENT).select('ci',source)).sourceSha,source);
   assert.ok(good.calls.some(x=>x.includes('page=2')));
   const racing=boundedFixture({runs,race:true});
-  await assert.rejects(createEvidence(racing.api,racing.policies).select('ci',source), /pagination|changed|incomplete/i);
+  await assert.rejects(createEvidence(racing.api,racing.policies, IDENT).select('ci',source), /pagination|changed|incomplete/i);
 });
 
-test('newest selection detects dev movement and a newer run completing during lookup', async () => {
+test('newest selection detects default-branch movement and a newer run completing during lookup', async () => {
   const {createEvidence} = require('./release-evidence.cjs');
   const seed=boundedFixture({runs:[]}), [older,,newer]=seed.history;
   const progress={...seed.makeRun(2,newer),status:'in_progress',conclusion:null};
   const racing=boundedFixture({runs:[seed.makeRun(1,older),progress],raceState:true});
-  await assert.rejects(createEvidence(racing.api,racing.policies).select('ci'), /changed/i);
+  await assert.rejects(createEvidence(racing.api,racing.policies, IDENT).select('ci'), /changed/i);
   const moved=boundedFixture({runs:[seed.makeRun(1,older)],devMoves:true});
-  await assert.rejects(createEvidence(moved.api,moved.policies).select('ci'), /dev changed/i);
+  await assert.rejects(createEvidence(moved.api,moved.policies, IDENT).select('ci'), /default branch changed/i);
 });
 
 test('newest selection paginates the commit comparison and refuses excessive ancestry', async () => {
@@ -345,11 +379,11 @@ test('newest selection paginates the commit comparison and refuses excessive anc
   const history=Array.from({length:102},(_,i)=>(i+1).toString(16).padStart(40,'0'));
   const seed=boundedFixture({runs:[],history});
   const fixture=boundedFixture({runs:[seed.makeRun(1,history[0])],history});
-  assert.equal((await createEvidence(fixture.api,fixture.policies).select('ci')).sourceSha, history[0]);
+  assert.equal((await createEvidence(fixture.api,fixture.policies, IDENT).select('ci')).sourceSha, history[0]);
   assert.ok(fixture.calls.some(x=>x.startsWith('/compare/') && x.includes('page=2')));
   const longHistory=Array.from({length:202},(_,i)=>(i+1).toString(16).padStart(40,'0'));
   const long=boundedFixture({runs:[seed.makeRun(1,longHistory[0])],history:longHistory});
-  await assert.rejects(createEvidence(long.api,long.policies).select('ci'), /coverage exceeds/);
+  await assert.rejects(createEvidence(long.api,long.policies, IDENT).select('ci'), /coverage exceeds/);
 });
 
 test('newest selection refuses incomparable green ancestors', async () => {
@@ -357,7 +391,7 @@ test('newest selection refuses incomparable green ancestors', async () => {
   const history=['1','2','3','4'].map(x=>x.repeat(40));
   const seed=boundedFixture({runs:[],history});
   const fixture=boundedFixture({history,divergent:[history[1],history[2]],runs:[seed.makeRun(1,history[0]),seed.makeRun(2,history[1]),seed.makeRun(3,history[2])]});
-  await assert.rejects(createEvidence(fixture.api,fixture.policies).select('ci'), /ambiguous/);
+  await assert.rejects(createEvidence(fixture.api,fixture.policies, IDENT).select('ci'), /ambiguous/);
 });
 
 test('filtered searches fail closed beyond GitHub’s 1000-result coverage', async () => {
@@ -365,8 +399,8 @@ test('filtered searches fail closed beyond GitHub’s 1000-result coverage', asy
   const seed=boundedFixture({runs:[]}), source=seed.history[0];
   const runs=Array.from({length:1001},(_,i)=>({...seed.makeRun(i+1,source),display_title:'old policy'}));
   const discovery=boundedFixture({runs});
-  await assert.rejects(createEvidence(discovery.api,discovery.policies).select('ci'), /coverage exceeds/);
+  await assert.rejects(createEvidence(discovery.api,discovery.policies, IDENT).select('ci'), /coverage exceeds/);
   assert.equal(discovery.calls.filter(x=>x.startsWith('/actions/workflows/42/runs?')).length,10);
   const exact=boundedFixture({runs});
-  await assert.rejects(createEvidence(exact.api,exact.policies).select('ci',source), /coverage exceeds/);
+  await assert.rejects(createEvidence(exact.api,exact.policies, IDENT).select('ci',source), /coverage exceeds/);
 });

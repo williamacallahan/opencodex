@@ -377,9 +377,16 @@ than nudged.
   `workflow_dispatch` on `dev`. A successful complete `lane=all` run establishes
   evidence for its exact dev commit; a PR run or narrower manual lane does not.
 - This deployment fork (`williamacallahan/opencodex`) has no `dev` line: its working
-  branch is `main`, so `ci.yml` and `catalog-async-contracts.yml` accept manual dispatches only from
-  the repository's default branch (`github.event.repository.default_branch`; here
-  `gh workflow run ci.yml --ref main`), and the rest of this policy reads `main` for `dev`.
+  branch is `main`, so `ci.yml`, `catalog-async-contracts.yml`, `service-lifecycle.yml`,
+  `release.yml`, and `deploy-docs.yml` accept manual dispatches only from the repository's default
+  branch (`github.event.repository.default_branch`; here `gh workflow run ci.yml --ref main`),
+  the release and service-lifecycle ancestry checks compare against that branch, and the rest of
+  this policy reads `main` for `dev`. The release evidence scripts (`release-evidence.cjs`,
+  `release-history.cjs`, `scripts/release.ts`) take the repository from `GITHUB_REPOSITORY` and
+  `GITHUB_REPOSITORY_ID` (or `gh api repos/{owner}/{repo}` when run locally) and read its default
+  branch from the API, so they hold no repository id, name, or branch literal. One branch literal
+  remains: the `service-lifecycle.yml` `pull_request` `branches: [main]` filter, because GitHub
+  cannot expand an expression in a trigger filter.
 - A manual `lane=all` dispatch is a **batch check on `dev`**, never a per-PR gate.
   One run is about 31 jobs (11 Windows, at least 5 macOS, 15 Linux) and five runner-hours, and the
   account has only five macOS slots (a macOS job can queue), so per-PR dispatches starve

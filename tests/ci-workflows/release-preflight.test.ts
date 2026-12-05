@@ -39,7 +39,8 @@ describe("dev-source release inputs", () => {
     expect(checkout?.with?.ref).toBe("${{ github.sha }}");
     const resolve = steps.find(step => step.name === "Resolve eligible source");
     expect(resolve?.run).toContain(".github/scripts/release-evidence.cjs resolve");
-    expect(resolve?.run).toContain("refs/heads/dev");
+    expect(resolve?.run).toContain("refs/heads/$DEFAULT_BRANCH");
+    expect(resolve?.env?.DEFAULT_BRANCH).toBe("${{ github.event.repository.default_branch }}");
     expect(steps.find(step => step.name === "Resolve release version")?.run).toContain("devReleaseVersion");
   });
 
@@ -125,7 +126,7 @@ test.skipIf(process.platform === "win32")("source resolution refuses invalid dis
       writeFileSync(output, "");
       const result = Bun.spawnSync(["bash", "-e", "-c", script!], { cwd: root, env: {
         PATH: `${bin}${delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`, REAL_NODE: Bun.which("node")!,
-        GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/dev", GITHUB_SHA: workflow,
+        GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", DEFAULT_BRANCH: "main", GITHUB_SHA: workflow,
         GITHUB_OUTPUT: output, REQUESTED_SHA: "", REQUESTED_VERSION: "", DRY_RUN: "false", RESUME: "false", EVIDENCE_STATUS: "0",
         EVIDENCE: JSON.stringify({ sourceSha: source, ciRunId: 123 }), ...extra,
       }, stdout: "pipe", stderr: "pipe" });
@@ -235,11 +236,11 @@ describe("the release preflight job", () => {
       DRY_RUN: "${{ inputs.dry-run }}",
       RESUME: "${{ inputs.resume-after-npm-publish }}",
     });
-    // The script reads origin/dev and the tag set; both must be present in the checkout.
+    // The script reads the tag set and the default-branch line; both must be present in the checkout.
     const checkout = (preflight?.steps ?? []).find(candidate => candidate.uses?.startsWith("actions/checkout@"));
     expect(checkout?.with?.["fetch-tags"]).toBe(true);
     expect(checkout?.with?.["persist-credentials"]).toBe(false);
-    expect((preflight?.steps ?? []).some(candidate => candidate.run?.includes("+refs/heads/dev:refs/remotes/origin/dev"))).toBe(true);
+    expect((preflight?.steps ?? []).some(candidate => candidate.run?.includes("+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}") && candidate.env?.DEFAULT_BRANCH === "${{ github.event.repository.default_branch }}")).toBe(true);
   });
 
   test("leaves the publish-time ordering gate in place as the final check", () => {
@@ -305,7 +306,7 @@ type Scenario = {
 const OWN_VERSION = (JSON.parse(readFileSync(repoPath("package.json"), "utf8")) as { version: string }).version;
 const [MAJOR, MINOR] = OWN_VERSION.split(/[.-]/).map(Number) as [number, number];
 const OWN_IS_PREVIEW = OWN_VERSION.includes("-preview.");
-const OWN_REF = "refs/heads/dev";
+const OWN_REF = "refs/heads/main";
 const OWN_TAG = OWN_IS_PREVIEW ? "preview" : "latest";
 const NEXT_CORE = `${MAJOR}.${MINOR + 1}.0`;
 
@@ -373,6 +374,7 @@ function preflight(scenario: Scenario): { status: number | null; output: string;
         RELEASE_VERSION: scenario.version ?? OWN_VERSION,
         NPM_DIST_TAG: scenario.distTag ?? OWN_TAG,
         GITHUB_REF: scenario.ref ?? OWN_REF,
+        DEFAULT_BRANCH: "main",
         GITHUB_SHA: scenario.workflowSha === "HEAD" ? head : (scenario.workflowSha ?? "b".repeat(40)),
         SOURCE_SHA: scenario.sourceSha ?? head,
         DRY_RUN: String(scenario.dryRun ?? false),
@@ -450,7 +452,7 @@ describe.skipIf(process.platform === "win32")("scripts/ci/release-preflight.sh, 
   }, SPAWN_BUDGET_MS);
 
   test("rejects invalid channels, refs and source SHA", () => {
-    for (const scenario of [{ distTag: "invalid" }, { ref: "refs/heads/main" }, { sourceSha: "abc" }]) {
+    for (const scenario of [{ distTag: "invalid" }, { ref: "refs/heads/dev" }, { sourceSha: "abc" }]) {
       const result = preflight({ tags: ["v0.0.1"], ...scenario });
       expect(result.status, result.output).toBe(1);
     }

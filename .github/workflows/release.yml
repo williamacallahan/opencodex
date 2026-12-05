@@ -1,6 +1,6 @@
 name: Release
 
-# Select a tested dev source with the workflow revision pinned independently from that source.
+# Select a tested default-branch source with the workflow revision pinned independently from that source.
 on:
   workflow_dispatch:
     inputs:
@@ -27,7 +27,7 @@ on:
         type: boolean
         default: false
       expected-sha:
-        description: "Optional exact full source SHA; it must have qualifying dev CI evidence"
+        description: "Optional exact full source SHA; it must have qualifying default-branch CI evidence"
         required: false
         type: string
 
@@ -63,15 +63,16 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
           RESUME: ${{ inputs.resume-after-npm-publish }}
           DRY_RUN: ${{ inputs.dry-run }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$GITHUB_REF" = refs/heads/dev || {
-            echo '::error::Release workflow must be dispatched from trusted dev.'; exit 1;
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" || {
+            echo "::error::Release workflow must be dispatched from the trusted default branch ($DEFAULT_BRANCH)."; exit 1;
           }
           node - <<'NODE'
           const { validateReleaseDispatch } = require('./.github/scripts/release-dispatch-guard.cjs');
           const failure = validateReleaseDispatch({ eventName: process.env.GITHUB_EVENT_NAME,
-            ref: process.env.GITHUB_REF, sourceSha: process.env.REQUESTED_SHA, workflowSha: process.env.GITHUB_SHA });
+            ref: process.env.GITHUB_REF, defaultBranch: process.env.DEFAULT_BRANCH, sourceSha: process.env.REQUESTED_SHA, workflowSha: process.env.GITHUB_SHA });
           if (failure) throw new Error(failure);
           NODE
           if [ "$RESUME" = true ]; then
@@ -161,6 +162,7 @@ jobs:
       - name: Require source CI and service evidence before packaging
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -185,7 +187,7 @@ jobs:
           required="$(RANGE="$range" node -e 'const x = JSON.parse(process.env.RANGE); if (typeof x.required !== "boolean") throw Error("invalid service range"); process.stdout.write(String(x.required));')"
           if [ "$required" = true ]; then
             node .github/scripts/release-evidence.cjs service "$SOURCE_SHA" || {
-              echo "::error::Dispatch service-lifecycle.yml from dev for source ${SOURCE_SHA} and wait for all platforms: gh workflow run service-lifecycle.yml --ref dev -f source_sha=${SOURCE_SHA}"; exit 1;
+              echo "::error::Dispatch service-lifecycle.yml from ${DEFAULT_BRANCH} for source ${SOURCE_SHA} and wait for all platforms: gh workflow run service-lifecycle.yml --ref ${DEFAULT_BRANCH} -f source_sha=${SOURCE_SHA}"; exit 1;
             }
           fi
 
@@ -235,8 +237,10 @@ jobs:
           bun scripts/release-version-sources.ts sync "$RELEASE_VERSION"
           bun scripts/release-version-sources.ts check "$RELEASE_VERSION"
 
-      - name: Fetch the dev line
-        run: git fetch --no-tags --depth=1 origin +refs/heads/dev:refs/remotes/origin/dev
+      - name: Fetch the default branch line
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: git fetch --no-tags --depth=1 origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
 
       - name: Refuse a release that cannot publish
         env:
@@ -245,11 +249,12 @@ jobs:
           NPM_DIST_TAG: ${{ inputs.tag }}
           DRY_RUN: ${{ inputs.dry-run }}
           RESUME: ${{ inputs.resume-after-npm-publish }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: bash scripts/ci/release-preflight.sh
 
   package-standalone:
     needs: [validate-dispatch, preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     strategy:
       fail-fast: false
       matrix:
@@ -464,7 +469,7 @@ jobs:
 
   package-desktop:
     needs: [validate-dispatch, preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     strategy:
       fail-fast: false
       matrix:
@@ -1083,6 +1088,7 @@ jobs:
       - name: Recheck source CI and service evidence
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           node .github/scripts/release-evidence.cjs check "$SOURCE_SHA"
@@ -1105,7 +1111,7 @@ jobs:
           required="$(RANGE="$range" node -e 'const x = JSON.parse(process.env.RANGE); if (typeof x.required !== "boolean") throw Error("invalid service range"); process.stdout.write(String(x.required));')"
           if [ "$required" = true ]; then
             node .github/scripts/release-evidence.cjs service "$SOURCE_SHA" || {
-              echo "::error::Dispatch service-lifecycle.yml from dev for source ${SOURCE_SHA} and wait for all platforms: gh workflow run service-lifecycle.yml --ref dev -f source_sha=${SOURCE_SHA}"; exit 1;
+              echo "::error::Dispatch service-lifecycle.yml from ${DEFAULT_BRANCH} for source ${SOURCE_SHA} and wait for all platforms: gh workflow run service-lifecycle.yml --ref ${DEFAULT_BRANCH} -f source_sha=${SOURCE_SHA}"; exit 1;
             }
           fi
 
@@ -1584,6 +1590,7 @@ jobs:
       - name: Recheck source CI and service evidence
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           node .github/scripts/release-evidence.cjs check "$SOURCE_SHA"
@@ -1606,7 +1613,7 @@ jobs:
           required="$(RANGE="$range" node -e 'const x = JSON.parse(process.env.RANGE); if (typeof x.required !== "boolean") throw Error("invalid service range"); process.stdout.write(String(x.required));')"
           if [ "$required" = true ]; then
             node .github/scripts/release-evidence.cjs service "$SOURCE_SHA" || {
-              echo "::error::Dispatch service-lifecycle.yml from dev for source ${SOURCE_SHA} and wait for all platforms: gh workflow run service-lifecycle.yml --ref dev -f source_sha=${SOURCE_SHA}"; exit 1;
+              echo "::error::Dispatch service-lifecycle.yml from ${DEFAULT_BRANCH} for source ${SOURCE_SHA} and wait for all platforms: gh workflow run service-lifecycle.yml --ref ${DEFAULT_BRANCH} -f source_sha=${SOURCE_SHA}"; exit 1;
             }
           fi
 

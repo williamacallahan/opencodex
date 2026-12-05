@@ -192,8 +192,8 @@ export function sanitizeCommitText(text: string): string {
  *
  * Why this exists: `releases/generate-notes` aggregates MERGED PULL REQUESTS
  * against the compared tag range. When work lands as direct commits on the
- * integration branch (or through PRs whose base is `dev` rather than the
- * release branch), that range contains no PRs the API will count and the body
+ * integration branch (or through PRs whose base is not the release
+ * branch), that range contains no PRs the API will count and the body
  * collapses to the npm line plus a compare link — v2.17.0..v2.18.2 had 0 of 36
  * commits associated with a main-merged PR, and both releases shipped an empty
  * changelog. The fallback keeps the release body honest regardless of how the

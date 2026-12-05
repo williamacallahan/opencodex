@@ -40,8 +40,9 @@ const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-preview\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?)?$/;
 const PACKAGE = '@bitkyc08/opencodex';
-const REPO = 'lidge-jun/opencodex';
-const REPO_ID = 1273824907;
+// The repository is the workflow's own (GITHUB_REPOSITORY and GITHUB_REPOSITORY_ID),
+// never a constant; the API response must agree with both before any evidence is read.
+const REPOSITORY_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 // One-time legacy transition. The collector verifies the tag and registry SHA,
 // both ancestry relationships and actual version-only tree differences at run
 // time. This code-backed policy still needs independent review before cutover.
@@ -149,7 +150,7 @@ function createGit(repoPath) {
   function run(args, allowNotAncestor = false, trim = true) {
     const r = spawnSync('git', ['-C',repoPath,...args], {encoding:'utf8',maxBuffer:1024*1024,env:{...process.env,GIT_NO_REPLACE_OBJECTS:'1'},stdio:['ignore','pipe','pipe']});
     if (allowNotAncestor && r.status === 1) return false;
-    must(r.status === 0, `Git could not verify ${args[0]}; fetch complete dev and tag history`);
+    must(r.status === 0, `Git could not verify ${args[0]}; fetch complete default-branch and tag history`);
     return trim ? r.stdout.trim() : r.stdout;
   }
   must(run(['rev-parse','--is-shallow-repository']) === 'false', 'Git history is shallow; fetch complete history');
@@ -158,7 +159,7 @@ function createGit(repoPath) {
     must(SHA.test(sha || ''), 'invalid Git source SHA');
     if (!known.has(sha)) {
       try { run(['cat-file','-e',`${sha}^{commit}`]); }
-      catch { throw new Error(`Git source ${sha} is unavailable; fetch complete release and dev history and reconcile unknown sources`); }
+      catch { throw new Error(`Git source ${sha} is unavailable; fetch complete release and default-branch history and reconcile unknown sources`); }
       known.add(sha);
     }
   }
@@ -220,10 +221,10 @@ function normalizeVersionFile(path,text,expected) {
 
 // Generic verifier for testing; only the fixed policy below can invoke it from
 // the collector. No candidate-controlled policy or attestation is accepted.
-function verifyLegacyTreeEvidence({repoPath,sourceSha,baselineSha,sourceVersion,baselineVersion,candidateSha,devSha}) {
+function verifyLegacyTreeEvidence({repoPath,sourceSha,baselineSha,sourceVersion,baselineVersion,candidateSha,defaultSha}) {
   const git = createGit(repoPath);
   must(git.isAncestor(baselineSha,candidateSha), 'legacy baseline is not contained in candidate');
-  must(git.isAncestor(baselineSha,devSha), 'legacy baseline is not contained in dev');
+  must(git.isAncestor(baselineSha,defaultSha), 'legacy baseline is not contained in the default branch');
   const actual = git.changedPaths(sourceSha,baselineSha).sort();
   must(isDeepStrictEqual(actual,[...VERSION_PATHS].sort()), 'legacy tree diff does not contain exactly the four version paths');
   for (const path of VERSION_PATHS) {
@@ -234,8 +235,8 @@ function verifyLegacyTreeEvidence({repoPath,sourceSha,baselineSha,sourceVersion,
   return true;
 }
 
-async function requestJson(fetchImpl, url, token, allow404 = false) {
-  const github = url.startsWith(`https://api.github.com/repos/${REPO}`);
+async function requestJson(fetchImpl, url, token, allow404 = false, repository) {
+  const github = typeof repository === 'string' && url.startsWith(`https://api.github.com/repos/${repository}`);
   must(github || url === 'https://registry.npmjs.org/%40bitkyc08%2Fopencodex', 'unexpected evidence endpoint');
   const headers = {Accept:'application/json','Cache-Control':'no-cache'};
   if (github) { headers.Authorization = `Bearer ${token}`; headers.Accept = 'application/vnd.github+json'; headers['X-GitHub-Api-Version'] = '2022-11-28'; }
@@ -250,10 +251,10 @@ async function requestJson(fetchImpl, url, token, allow404 = false) {
   must(Buffer.byteLength(body) <= 20 * 1024 * 1024, 'evidence response exceeds size limit');
   try { return JSON.parse(body); } catch { throw new Error('invalid evidence JSON'); }
 }
-async function githubPages(fetchImpl, token, path) {
+async function githubPages(fetchImpl, token, repository, path) {
   const result = [];
   for (let page = 1; page <= 100; page++) {
-    const list = await requestJson(fetchImpl, `https://api.github.com/repos/${REPO}/${path}?per_page=100&page=${page}`,token);
+    const list = await requestJson(fetchImpl, `https://api.github.com/repos/${repository}/${path}?per_page=100&page=${page}`,token,false,repository);
     must(Array.isArray(list) && list.length <= 100, `invalid GitHub ${path} pagination`);
     result.push(...list);
     if (list.length < 100) return result;
@@ -294,7 +295,7 @@ function githubSnapshot(tags, releases) {
  * Read-only history gate. GH_TOKEN needs repository contents:read. Invoke from
  * trusted workflow checkout with full Git history after acquiring the shared
  * release lock: `node .github/scripts/release-history.cjs check <sourceSha>
- * <version> <stable|preview>`. Exit 0 returns JSON {floor,channels,devSha,
+ * <version> <stable|preview>`. Exit 0 returns JSON {floor,channels,defaultSha,
  * versionsChecked}; any unverifiable evidence exits nonzero. Publications at
  * or after the older channel head without a matching tag and published release
  * stop for manual reconciliation; no receipt/provenance verifier is assumed.
@@ -302,15 +303,18 @@ function githubSnapshot(tags, releases) {
  * Re-run immediately before publication. This gate does not authorize
  * npm publication or prove build, CI, package digest, provenance, or resume.
  */
-async function collectPublicationHistory({candidateSha,candidateVersion,channel,repoPath = process.cwd(),token,fetchImpl = fetch}) {
+async function collectPublicationHistory({candidateSha,candidateVersion,channel,repository,repositoryId,repoPath = process.cwd(),token,fetchImpl = fetch}) {
   must(typeof token === 'string' && token.length > 0 && typeof fetchImpl === 'function', 'GH_TOKEN is required for authenticated GitHub evidence');
   must(SHA.test(candidateSha || '') && channel === channelFor(candidateVersion), 'invalid candidate source, version or channel');
-  const git = createGit(repoPath), base = `https://api.github.com/repos/${REPO}`;
-  const get = (path,allow404) => requestJson(fetchImpl,base+path,token,allow404);
+  must(REPOSITORY_NAME.test(repository || '') && Number.isSafeInteger(repositoryId) && repositoryId > 0, 'repository identity is required');
+  const git = createGit(repoPath), base = `https://api.github.com/repos/${repository}`;
+  const get = (path,allow404) => requestJson(fetchImpl,base+path,token,allow404,repository);
   const readNpm = async () => registrySnapshot(await requestJson(fetchImpl,'https://registry.npmjs.org/%40bitkyc08%2Fopencodex',token));
-  const [repo,dev,npm,tags,releases] = await Promise.all([get(''),get('/commits/dev'),readNpm(),githubPages(fetchImpl,token,'tags'),githubPages(fetchImpl,token,'releases')]);
-  must(repo?.id === REPO_ID && repo.full_name === REPO, 'GitHub repository identity mismatch');
-  must(SHA.test(dev?.sha || '') && git.isAncestor(candidateSha,dev.sha), 'candidate is not reachable from GitHub dev');
+  const repo = await get('');
+  must(repo?.id === repositoryId && repo.full_name === repository && typeof repo.default_branch === 'string' && repo.default_branch, 'GitHub repository identity mismatch');
+  const headPath = `/commits/${encodeURIComponent(repo.default_branch)}`;
+  const [trunk,npm,tags,releases] = await Promise.all([get(headPath),readNpm(),githubPages(fetchImpl,token,repository,'tags'),githubPages(fetchImpl,token,repository,'releases')]);
+  must(SHA.test(trunk?.sha || '') && git.isAncestor(candidateSha,trunk.sha), 'candidate is not reachable from the GitHub default branch');
   const gh = githubSnapshot(tags,releases);
   const channels = ['preview','stable'].map(c => npm.versions.filter(r => channelFor(r.version) === c).at(-1)).filter(Boolean).sort((a,b) => a.time-b.time);
   const cutoff = channels[0].time;
@@ -335,7 +339,7 @@ async function collectPublicationHistory({candidateSha,candidateVersion,channel,
     const legacy = LEGACY_MAPPINGS.find(m => m.version === r.version);
     if (legacy) {
       must(r.gitHead === legacy.legacySha && gh.tagMap.get(`v${r.version}`) === legacy.legacySha, `legacy ${r.version} registry or tag source does not match the fixed expected SHA`);
-      verifyLegacyTreeEvidence({repoPath,sourceSha:legacy.legacySha,baselineSha:LEGACY_BASELINE,sourceVersion:legacy.version,baselineVersion:LEGACY_BASELINE_VERSION,candidateSha,devSha:dev.sha});
+      verifyLegacyTreeEvidence({repoPath,sourceSha:legacy.legacySha,baselineSha:LEGACY_BASELINE,sourceVersion:legacy.version,baselineVersion:LEGACY_BASELINE_VERSION,candidateSha,defaultSha:trunk.sha});
     } else {
       must(git.isAncestor(r.gitHead,candidateSha), `candidate lineage does not include ${r.version} source ${r.gitHead}`);
     }
@@ -343,10 +347,11 @@ async function collectPublicationHistory({candidateSha,candidateVersion,channel,
   const newest = channels.at(-1);
   if (candidateSha === newest.gitHead) must(channel === 'stable' && channelFor(newest.version) === 'preview', 'same source only allowed for preview to stable');
   const result = {floor:{version:newest.version,sourceSha:newest.gitHead,publishedAt:newest.publishedAt}};
-  const [npmAgain,devAgain,tagsAgain,releasesAgain] = await Promise.all([readNpm(),get('/commits/dev'),githubPages(fetchImpl,token,'tags'),githubPages(fetchImpl,token,'releases')]);
+  const [repoAgain,npmAgain,defaultAgain,tagsAgain,releasesAgain] = await Promise.all([get(''),readNpm(),get(headPath),githubPages(fetchImpl,token,repository,'tags'),githubPages(fetchImpl,token,repository,'releases')]);
+  must(repoAgain?.default_branch === repo.default_branch, 'publication evidence changed during collection; retry under the shared release lock');
   const comparable = snapshot => JSON.stringify({tags:[...snapshot.tagMap].sort(),releases:[...snapshot.releaseMap].sort(([a],[b]) => a.localeCompare(b))});
-  must(isDeepStrictEqual(npm,npmAgain) && devAgain?.sha === dev.sha && comparable(gh) === comparable(githubSnapshot(tagsAgain,releasesAgain)), 'publication evidence changed during collection; retry under the shared release lock');
-  return {...result,channels:channels.map(({version,gitHead,publishedAt}) => ({version,sourceSha:gitHead,publishedAt})),devSha:dev.sha,versionsChecked:npm.versions.length};
+  must(isDeepStrictEqual(npm,npmAgain) && defaultAgain?.sha === trunk.sha && comparable(gh) === comparable(githubSnapshot(tagsAgain,releasesAgain)), 'publication evidence changed during collection; retry under the shared release lock');
+  return {...result,channels:channels.map(({version,gitHead,publishedAt}) => ({version,sourceSha:gitHead,publishedAt})),defaultSha:trunk.sha,versionsChecked:npm.versions.length};
 }
 
 // Ed25519 signatures authenticate raw bytes. The public key must come from a
@@ -383,7 +388,8 @@ async function main(args) {
   const [command, first, second, third, ...extra] = args;
   if (command === 'check') {
     must(first && second && third && !extra.length, 'usage: release-history.cjs check <source-sha> <version> <stable|preview>');
-    const result = await collectPublicationHistory({candidateSha:first,candidateVersion:second,channel:third,token:process.env.GH_TOKEN});
+    const repositoryId = Number(process.env.GITHUB_REPOSITORY_ID);
+    const result = await collectPublicationHistory({candidateSha:first,candidateVersion:second,channel:third,repository:process.env.GITHUB_REPOSITORY,repositoryId,token:process.env.GH_TOKEN});
     process.stdout.write(`${JSON.stringify(result)}\n`); return;
   }
   must(command === 'verify-signature' && first && second && third && !extra.length, 'usage: release-history.cjs check <source-sha> <version> <stable|preview> | verify-signature <payload> <binary-signature> <trusted-public-key>');

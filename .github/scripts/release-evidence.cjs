@@ -4,7 +4,7 @@
 // It pins the workflow, local setup action and enumerated CI job/test-selection
 // helpers; it does not pin the candidate's whole source tree or every transitive
 // test/build dependency. Those inputs, package scripts and repository writers are
-// trusted through normal dev review. This is not a defence against a writer who
+// trusted through normal default-branch review. This is not a defence against a writer who
 // can change trusted policy. Security review must assess that boundary separately.
 // After reviewing an intentional policy-path change, update its Git blob ID in
 // release-evidence-policy.json with `git hash-object --no-filters <path>`, then
@@ -15,7 +15,12 @@ const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const { createHash } = require('node:crypto');
 const { resolve } = require('node:path');
-const REPOSITORY_ID = 1273824907;
+// Repository identity is never a constant: the workflow passes GITHUB_REPOSITORY and
+// GITHUB_REPOSITORY_ID from its own context, and the API response for that repository
+// must agree with both before any run is trusted. The default branch comes from the
+// same API response, so a fork or a renamed default branch needs no edit here.
+const REPOSITORY_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const REPOSITORY_ID_TEXT = /^[1-9][0-9]{0,15}$/;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const CI_JOBS = Object.freeze([
   'changes', 'select windows runner', 'storage policy', 'api usage', 'gates',
@@ -50,8 +55,14 @@ function validateJobs(jobs, required) {
   }
   return true;
 }
+function repositoryIdentity(repository, repositoryId) {
+  if (typeof repository !== 'string' || !REPOSITORY_NAME.test(repository) || typeof repositoryId !== 'string' || !REPOSITORY_ID_TEXT.test(repositoryId)) {
+    throw new Error('expected GITHUB_REPOSITORY=<owner>/<repo> and GITHUB_REPOSITORY_ID');
+  }
+  return { repository, repositoryId: Number(repositoryId) };
+}
 function apiClient(repository, token) {
-  if (repository !== 'lidge-jun/opencodex' || typeof token !== 'string' || !token) throw new Error('expected GH_TOKEN and GITHUB_REPOSITORY=lidge-jun/opencodex');
+  if (typeof repository !== 'string' || !REPOSITORY_NAME.test(repository) || typeof token !== 'string' || !token) throw new Error('expected GH_TOKEN and GITHUB_REPOSITORY=<owner>/<repo>');
   const prefix = `https://api.github.com/repos/${repository}`;
   return async path => {
     if (path !== '' && (!path.startsWith('/') || path.startsWith('//'))) throw new Error('invalid API path');
@@ -155,10 +166,10 @@ function checkPolicyFiles(policies, root) {
   }
   return true;
 }
-function validateRun(run, workflow, kind, sourceSha) {
+function validateRun(run, workflow, kind, sourceSha, { repositoryId, defaultBranch }) {
   if (!run || !Number.isSafeInteger(run.id) || run.id <= 0 || !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1 ||
-      run.workflow_id !== workflow.id || run.repository?.id !== REPOSITORY_ID || run.head_repository?.id !== REPOSITORY_ID ||
-      run.event !== 'workflow_dispatch' || run.head_branch !== 'dev' || run.status !== 'completed' || run.conclusion !== 'success') {
+      run.workflow_id !== workflow.id || run.repository?.id !== repositoryId || run.head_repository?.id !== repositoryId ||
+      run.event !== 'workflow_dispatch' || run.head_branch !== defaultBranch || run.status !== 'completed' || run.conclusion !== 'success') {
     throw new Error('unqualified run metadata');
   }
   sha(run.head_sha);
@@ -176,7 +187,9 @@ async function ancestor(api, base, head) {
 // candidate is too old to prove newest within the available API budget.
 const MAX_COMPARE_COMMITS = 200;
 const MAX_API_REQUESTS = 800;
-function createEvidence(rawApi, policies = APPROVED_POLICIES) {
+function createEvidence(rawApi, policies = APPROVED_POLICIES, expected) {
+  const { repository, repositoryId } = expected ?? {};
+  if (!REPOSITORY_NAME.test(repository || '') || !Number.isSafeInteger(repositoryId) || repositoryId <= 0) throw new Error('repository identity is required');
   let requestCount = 0;
   const api = async path => {
     if (++requestCount > MAX_API_REQUESTS) throw new Error('GitHub API request budget exceeded');
@@ -196,31 +209,39 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES) {
     if (!comparisons.has(key)) comparisons.set(key, ancestor(api, base, head));
     return comparisons.get(key);
   }
+  let repositoryRead;
+  function readRepository() {
+    repositoryRead ??= api('').then(repo => {
+      if (repo?.id !== repositoryId || repo.full_name !== repository || typeof repo.default_branch !== 'string' || !repo.default_branch) throw new Error('repository or workflow identity mismatch');
+      return repo;
+    });
+    return repositoryRead;
+  }
   async function workflow(kind) {
     const filename = kind === 'ci' ? 'ci.yml' : 'service-lifecycle.yml';
-    const [repo, wf] = await Promise.all([api(''), api(`/actions/workflows/${filename}`)]);
-    if (repo?.id !== REPOSITORY_ID || repo.full_name !== 'lidge-jun/opencodex' || wf?.path !== `.github/workflows/${filename}` || !Number.isSafeInteger(wf.id)) throw new Error('repository or workflow identity mismatch');
+    const [, wf] = await Promise.all([readRepository(), api(`/actions/workflows/${filename}`)]);
+    if (wf?.path !== `.github/workflows/${filename}` || !Number.isSafeInteger(wf.id)) throw new Error('repository or workflow identity mismatch');
     return wf;
   }
-  async function eligible(run, wf, kind, sourceSha) {
-    validateRun(run, wf, kind, sourceSha);
+  async function eligible(run, wf, kind, sourceSha, trunk) {
+    validateRun(run, wf, kind, sourceSha, { repositoryId, defaultBranch: trunk.branch });
     await assertPolicy(policyApi, run, kind, policies);
     const jobs = await pages(api, `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs');
     validateJobs(jobs, kind === 'ci' ? CI_JOBS : serviceJobs(sourceSha));
   }
-  async function qualifies(run, wf, kind, candidate, dev) {
+  async function qualifies(run, wf, kind, candidate, trunk) {
     try {
-      await eligible(run, wf, kind, candidate);
+      await eligible(run, wf, kind, candidate, trunk);
     } catch (error) {
       // API, pagination, resource limits and unknown errors are never evidence
       // that a run is ineligible; stop instead of skipping them.
       if (/^(unqualified run metadata|CI lane or source mismatch|unapproved .* workflow or helper policy|missing or unsuccessful job:|duplicate or malformed job|expected full lowercase commit SHA)/.test(error.message)) return false;
       throw error;
     }
-    return isAncestor(run.head_sha, dev);
+    return isAncestor(run.head_sha, trunk.head);
   }
-  function listPath(wf, head) {
-    const query = new URLSearchParams({event:'workflow_dispatch', branch:'dev', status:'success'});
+  function listPath(wf, trunk, head) {
+    const query = new URLSearchParams({event:'workflow_dispatch', branch:trunk.branch, status:'success'});
     if (head) query.set('head_sha', sha(head));
     return `/actions/workflows/${wf.id}/runs?${query}`;
   }
@@ -233,8 +254,8 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES) {
     }));
   }
   const snapshots = [];
-  async function exactRuns(wf, head) {
-    const path = listPath(wf, head);
+  async function exactRuns(wf, trunk, head) {
+    const path = listPath(wf, trunk, head);
     const runs = await pages(api, path, 'workflow_runs');
     const stamp = signature(runs);
     snapshots.push(async () => {
@@ -242,16 +263,16 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES) {
     });
     return runs;
   }
-  async function findEligible(runs, wf, kind, source, dev) {
+  async function findEligible(runs, wf, kind, source, trunk) {
     for (const run of runs) {
       const candidate = kind === 'ci' ? run.head_sha : source;
       if (!FULL_SHA.test(candidate || '') || (kind === 'ci' && source && candidate !== source)) continue;
-      if (await qualifies(run, wf, kind, candidate, dev) && await isAncestor(candidate, dev)) return {sourceSha:candidate,ciRunId:run.id};
+      if (await qualifies(run, wf, kind, candidate, trunk) && await isAncestor(candidate, trunk.head)) return {sourceSha:candidate,ciRunId:run.id};
     }
     return undefined;
   }
-  async function discover(wf, dev) {
-    const path = listPath(wf);
+  async function discover(wf, trunk) {
+    const path = listPath(wf, trunk);
     const observed = [];
     let total;
     for (let page = 1; page <= 10; page++) {
@@ -263,7 +284,7 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES) {
       if (data.workflow_runs.length !== expected) throw new Error('incomplete run pagination');
       observed.push(...data.workflow_runs);
       signature(observed);
-      const found = await findEligible(data.workflow_runs, wf, 'ci', undefined, dev);
+      const found = await findEligible(data.workflow_runs, wf, 'ci', undefined, trunk);
       if (found) {
         const count = page, stamp = signature(observed), initialTotal = total;
         snapshots.push(async () => {
@@ -309,20 +330,22 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES) {
     if (kind === 'service' && !sourceSha) throw new Error('service requires source SHA');
     if (!policies.some(policy => policy.kind === kind && policy.version === 1)) throw new Error(`no approved ${kind} evidence policy`);
     const wf = await workflow(kind);
-    const dev = sha((await api('/commits/dev'))?.sha);
-    if (sourceSha && !await isAncestor(sourceSha, dev)) throw new Error('source is not a dev ancestor');
+    const branch = (await readRepository()).default_branch;
+    const headPath = `/commits/${encodeURIComponent(branch)}`;
+    const trunk = { branch, head: sha((await api(headPath))?.sha) };
+    if (sourceSha && !await isAncestor(sourceSha, trunk.head)) throw new Error('source is not a default-branch ancestor');
     let found;
     if (sourceSha) {
-      // A service dispatch runs the workflow from dev and may test an older
+      // A service dispatch runs the workflow from the default branch and may test an older
       // source; its head_sha is the workflow revision, not the tested source.
-      const runs = await exactRuns(wf, kind === 'ci' ? sourceSha : undefined);
-      found = await findEligible(runs, wf, kind, sourceSha, dev);
+      const runs = await exactRuns(wf, trunk, kind === 'ci' ? sourceSha : undefined);
+      found = await findEligible(runs, wf, kind, sourceSha, trunk);
     } else {
-      found = await discover(wf, dev);
+      found = await discover(wf, trunk);
       const candidates = [found];
-      for (const commit of await commitsSince(found.sourceSha, dev)) {
-        const runs = await exactRuns(wf, commit);
-        const candidate = await findEligible(runs, wf, 'ci', commit, dev);
+      for (const commit of await commitsSince(found.sourceSha, trunk.head)) {
+        const runs = await exactRuns(wf, trunk, commit);
+        const candidate = await findEligible(runs, wf, 'ci', commit, trunk);
         if (candidate) candidates.push(candidate);
       }
       let newest;
@@ -339,7 +362,7 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES) {
     }
     if (!found) throw new Error(`no qualifying ${kind} evidence`);
     for (const confirm of snapshots) await confirm();
-    if (sha((await api('/commits/dev'))?.sha) !== dev) throw new Error('dev changed during evidence lookup');
+    if (sha((await api(headPath))?.sha) !== trunk.head) throw new Error('default branch changed during evidence lookup');
     return found;
   }
   return { select };
@@ -356,9 +379,10 @@ async function main(args) {
   }
   if (!['resolve', 'check', 'service'].includes(args[0]) || args.length > 2 || (args[0] !== 'resolve' && args.length !== 2)) throw new Error('usage: release-evidence.cjs resolve [fullSha] | check <fullSha> | service <fullSha> | service-range <fullSha> <baselineSha|--initial> | policy-check');
   if (args[1] !== undefined) sha(args[1]);
-  const evidence = createEvidence(apiClient(process.env.GITHUB_REPOSITORY, process.env.GH_TOKEN));
+  const identity = repositoryIdentity(process.env.GITHUB_REPOSITORY, process.env.GITHUB_REPOSITORY_ID);
+  const evidence = createEvidence(apiClient(identity.repository, process.env.GH_TOKEN), APPROVED_POLICIES, identity);
   const result = await evidence.select(args[0] === 'service' ? 'service' : 'ci', args[1]);
   if (args[0] === 'resolve') process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 if (require.main === module) main(process.argv.slice(2)).catch(error => { process.stderr.write(`release evidence: ${error.message}\n`); process.exitCode = 1; });
-module.exports = { CI_JOBS, serviceJobs, validateJobs, createEvidence, pages, validateRun, apiClient, serviceChangeRequired, serviceRange, checkPolicyFiles };
+module.exports = { repositoryIdentity, CI_JOBS, serviceJobs, validateJobs, createEvidence, pages, validateRun, apiClient, serviceChangeRequired, serviceRange, checkPolicyFiles };

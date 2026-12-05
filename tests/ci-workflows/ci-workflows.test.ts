@@ -803,7 +803,7 @@ describe("GitHub Actions hardening", () => {
       expect(serviceChangeRequired([path]), path).toBe(true);
     }
     expect(serviceChangeRequired(["src/router.ts"])).toBe(false);
-    expect(workflow).toContain("Release workflow must be dispatched from trusted dev");
+    expect(workflow).toContain("Release workflow must be dispatched from the trusted default branch");
     const orderingGateIndex = workflow.indexOf("- name: Refuse a release the current tag set already outranks");
     const publishBoundaryIndex = workflow.indexOf("- name: Publish verified npm tarball");
     expect(orderingGateIndex).toBeGreaterThan(-1);

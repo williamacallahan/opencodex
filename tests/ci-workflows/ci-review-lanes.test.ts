@@ -29,7 +29,7 @@ describe("CI review lanes", () => {
     const allowed = gate.match(/const ALLOWED_BASES = \[([^\]]*)\];/);
     expect(allowed).not.toBeNull();
     const bases = [...(allowed?.[1] ?? "").matchAll(/"([^"]+)"/g)].map(m => m[1]);
-    expect(bases).toEqual(["dev"]);
+    expect(bases).toEqual(["main"]);
 
     // The gate itself must stay unfiltered by base, or the stacked exemption it
     // implements would never be evaluated for the branches it exempts.
@@ -45,13 +45,13 @@ describe("CI review lanes", () => {
       };
       const trigger = workflow.on?.pull_request ?? {};
       if (expectedKeys.includes("branches")) {
-        // `main` was deleted and `dev` is the only integration line. A PR base
-        // filter can only name integration lines, so the list is exactly
-        // `dev` — stacked child PRs are still covered because their base is a
+        // `dev` is retired and `main` is the only integration line. GitHub cannot
+        // expand an expression in a trigger filter, so the list is exactly the
+        // literal default branch `main` — stacked child PRs are still covered because their base is a
         // parent PR head, which no allowlist could enumerate and which this
         // workflow did not cover before either.
         const branches = (trigger.branches as string[] | undefined) ?? [];
-        expect([...branches].sort()).toEqual(["dev"]);
+        expect([...branches].sort()).toEqual(["main"]);
       }
 
       // Narrowing a default is a mutation that deletes nothing. Omitting

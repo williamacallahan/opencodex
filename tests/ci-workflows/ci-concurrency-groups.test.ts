@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { repoPath } from "../helpers/repo-root";
 
 /**
@@ -114,7 +116,7 @@ test("cross-platform workflows have only PR and manual triggers and reject non-d
     const step = guard?.steps?.find(s => s.name === "Validate dispatch source");
     expect(step?.env?.EVENT_NAME, file).toBe("${{ github.event_name }}");
     expect(step?.env?.REF, file).toBe("${{ github.ref }}");
-    if (file !== "service-lifecycle.yml") expect(step?.env?.DEFAULT_BRANCH, file).toBe("${{ github.event.repository.default_branch }}");
+    expect(step?.env?.DEFAULT_BRANCH, file).toBe("${{ github.event.repository.default_branch }}");
     const run = step?.run;
     expect(run, file).toBeDefined();
     for (const [event, ref, ok] of [["workflow_dispatch", "refs/heads/main", true], ["workflow_dispatch", "refs/heads/dev", false], ["workflow_dispatch", "refs/heads/feature", false], ["pull_request", "refs/pull/1/merge", true]] as const) {
@@ -154,4 +156,38 @@ test("scheduled runs never share the push group or cancel earlier runs", () => {
   expect(concurrency(scheduled("1")).group).not.toBe(concurrency(devPush).group);
   expect(concurrency(scheduled("1")).group).not.toBe(concurrency(scheduled("2")).group);
   expect(concurrency(scheduled("1")).cancels).toBe("false");
+});
+
+test.skipIf(process.platform === "win32")("service lifecycle dispatch requires the default branch and a default-branch ancestor", () => {
+  const parsed = Bun.YAML.parse(readFileSync(repoPath(".github", "workflows", "service-lifecycle.yml"), "utf8")) as {
+    jobs: Record<string, { steps?: Array<{ name?: string; run?: string }> }>;
+  };
+  const run = parsed.jobs["validate-source"]?.steps?.find(step => step.name === "Validate dispatch source")?.run;
+  expect(run).toBeDefined();
+  const bin = mkdtempSync(join(tmpdir(), "ocx-service-guard-"));
+  try {
+    // The shim records the compare target and answers with the status the case supplies.
+    writeFileSync(join(bin, "gh"), '#!/bin/sh\nprintf "%s\\n" "$2" > "$GH_ARGS"\nprintf "%s" "$COMPARE_STATUS"\n');
+    chmodSync(join(bin, "gh"), 0o755);
+    const source = "a".repeat(40);
+    const attempt = (ref: string, status: string, sourceSha = source) => {
+      const args = join(bin, "args");
+      rmSync(args, { force: true });
+      const result = Bun.spawnSync(["bash", "-c", run!], { env: {
+        PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`, EVENT_NAME: "workflow_dispatch", REF: ref, DEFAULT_BRANCH: "main",
+        SOURCE_SHA: sourceSha, GITHUB_REPOSITORY: "owner/repo", COMPARE_STATUS: status, GH_ARGS: args,
+      } });
+      let compared = "";
+      try { compared = readFileSync(args, "utf8").trim(); } catch { /* the guard refused before asking GitHub */ }
+      return { code: result.exitCode, compared };
+    };
+    expect(attempt("refs/heads/main", "ahead")).toEqual({ code: 0, compared: `repos/owner/repo/compare/${source}...main` });
+    expect(attempt("refs/heads/main", "identical").code).toBe(0);
+    expect(attempt("refs/heads/main", "diverged").code).toBe(1);
+    expect(attempt("refs/heads/main", "behind").code).toBe(1);
+    expect(attempt("refs/heads/main", "ahead", "short")).toEqual({ code: 1, compared: "" });
+    for (const ref of ["refs/heads/dev", "refs/heads/feature", "refs/tags/main"]) expect(attempt(ref, "ahead")).toEqual({ code: 1, compared: "" });
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
 });

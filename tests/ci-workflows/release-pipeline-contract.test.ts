@@ -98,17 +98,17 @@ function releaseShellPath(nodeDirectory: string, bashPath: string, windows: bool
 describe("release pipeline contract", () => {
   const release = readWorkflow(".github", "workflows", "release.yml");
 
-  test("signing jobs require dev dispatch validation and check out the selected source", () => {
+  test("signing jobs require default-branch dispatch validation and check out the selected source", () => {
     expect(Object.keys(release.on ?? {})).toEqual(["workflow_dispatch"]);
     const dispatch = release.jobs?.["validate-dispatch"]?.steps?.find(step => step.name === "Resolve eligible source");
-    expect(dispatch?.run).toContain("refs/heads/dev");
+    expect(dispatch?.run).toContain("refs/heads/$DEFAULT_BRANCH");
     expect(dispatch?.run).toContain(".github/scripts/release-evidence.cjs resolve");
     expect(JSON.stringify(release.jobs?.["validate-dispatch"])).not.toContain("secrets.");
     expect(needsOf(release.jobs?.preflight)).toEqual(["validate-dispatch"]);
     for (const id of ["package-standalone", "package-desktop"]) {
       const job = release.jobs?.[id];
       expect(needsOf(job), id).toEqual(["validate-dispatch", "preflight"]);
-      expect(job?.if, id).toBe("${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' }}");
+      expect(job?.if, id).toBe("${{ github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}");
       const steps = job?.steps ?? [];
       expect(steps.find(step => step.name === "Checkout")?.with?.ref, id)
         .toBe("${{ needs.validate-dispatch.outputs.source_sha }}");
@@ -547,7 +547,7 @@ describe("release pipeline contract", () => {
         writeFileSync(calls, "");
         const result = Bun.spawnSync(["bash", "-e", "-c", mock + verify!], { cwd: root, env: {
           PATH: process.env.PATH ?? "/usr/bin:/bin", SOURCE_SHA: source, BASE_SHA: baseline, RELEASE_VERSION: "2.1.0",
-          BASELINE: "yes", DRAFT: "false", REQUIRED: "true", CI_STATUS: "0", SERVICE_STATUS: "0", CALLS: calls, ...extra,
+          DEFAULT_BRANCH: "main", BASELINE: "yes", DRAFT: "false", REQUIRED: "true", CI_STATUS: "0", SERVICE_STATUS: "0", CALLS: calls, ...extra,
         }, stdout: "pipe", stderr: "pipe" });
         return { code: result.exitCode, calls: readFileSync(calls, "utf8"), stderr: result.stderr.toString(), stdout: result.stdout.toString() };
       };
@@ -558,7 +558,7 @@ describe("release pipeline contract", () => {
       expect(required.calls).toContain(`service ${source}`);
       const missing = execute({ SERVICE_STATUS: "1" });
       expect(missing.code).not.toBe(0);
-      expect(missing.stdout).toContain(`gh workflow run service-lifecycle.yml --ref dev -f source_sha=${source}`);
+      expect(missing.stdout).toContain(`gh workflow run service-lifecycle.yml --ref main -f source_sha=${source}`);
       const unchanged = execute({ REQUIRED: "false" });
       expect(unchanged.code, unchanged.stderr).toBe(0);
       expect(unchanged.calls).not.toContain(`service ${source}`);

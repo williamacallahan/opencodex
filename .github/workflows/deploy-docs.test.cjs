@@ -26,15 +26,18 @@ function run(script, overrides = {}) {
     fs.writeFileSync(output, '');
     const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, GITHUB_OUTPUT: output,
       GITHUB_STEP_SUMMARY: path.join(dir, 'summary'), GITHUB_REPOSITORY: 'owner/repo',
-      GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/dev', RELEASE_TAG: '',
+      GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', DEFAULT_BRANCH: 'main', RELEASE_TAG: '',
       MOCK_RELEASE: JSON.stringify({ tag_name: 'v2.3.4', draft: false, prerelease: false }), MOCK_SHA: sha,
       ...overrides };
     const result = spawnSync('bash', ['-c', script], { env, encoding: 'utf8' });
     return { ...result, output: fs.readFileSync(output, 'utf8') };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
-test('only trusted dev dispatch reaches the build', () => {
+test('only trusted default-branch dispatch reaches the build', () => {
   assert.equal(run(guard).status, 0);
+  assert.notEqual(run(guard, { GITHUB_REF: 'refs/heads/dev' }).status, 0);
+  assert.notEqual(run(guard, { GITHUB_REF: 'refs/heads/main', DEFAULT_BRANCH: '' }).status, 0);
+  assert.equal(run(guard, { GITHUB_REF: 'refs/heads/trunk', DEFAULT_BRANCH: 'trunk' }).status, 0);
   assert.notEqual(run(guard, { GITHUB_REF: 'refs/heads/pr-head' }).status, 0);
   assert.notEqual(run(guard, { GITHUB_EVENT_NAME: 'push' }).status, 0);
   assert.doesNotMatch(workflow, /^  push:/m);

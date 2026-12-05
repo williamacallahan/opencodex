@@ -173,7 +173,7 @@ test.skipIf(process.platform === "win32")("resume dispatch requires the explicit
     const run = (extra: Record<string, string> = {}) => {
       writeFileSync(output, ""); writeFileSync(calls, "");
       const result = Bun.spawnSync(["bash", "-e", "-c", mock + sourceStep.run!], { cwd: repoRoot(), env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/dev",
+        PATH: process.env.PATH ?? "/usr/bin:/bin", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", DEFAULT_BRANCH: "main",
         GITHUB_SHA: "b".repeat(40), REQUESTED_SHA: SHA, REQUESTED_VERSION: "9.8.7", RESUME: "true", DRY_RUN: "false",
         GITHUB_OUTPUT: output, CALLS: calls, EVIDENCE: JSON.stringify({sourceSha: SHA, ciRunId: 1}), STATUS: "0", ...extra,
       }, stdout: "pipe", stderr: "pipe" });
@@ -184,7 +184,7 @@ test.skipIf(process.platform === "win32")("resume dispatch requires the explicit
     expect(valid.output).toContain(`source_sha=${SHA}\nworkflow_sha=${"b".repeat(40)}`);
     expect(valid.calls).toContain(`resolve ${SHA}`);
     for (const bad of [{REQUESTED_SHA: ""}, {REQUESTED_VERSION: ""}, {DRY_RUN: "true"},
-      {REQUESTED_SHA: "short"}, {GITHUB_REF: "refs/heads/other"}, {STATUS: "1"},
+      {REQUESTED_SHA: "short"}, {GITHUB_REF: "refs/heads/other"}, {GITHUB_REF: "refs/heads/dev"}, {STATUS: "1"},
       {EVIDENCE: JSON.stringify({sourceSha: "c".repeat(40), ciRunId: 1})}]) {
       expect(run(bad).result.exitCode, JSON.stringify(bad)).not.toBe(0);
     }

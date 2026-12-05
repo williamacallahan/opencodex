@@ -8,7 +8,7 @@
 # packaged 2.62.0 for nineteen minutes and then failed the ordering gate on a preview tag that
 # already existed when its first job started.
 #
-# Environment: RELEASE_VERSION, NPM_DIST_TAG, GITHUB_REF, GITHUB_SHA, SOURCE_SHA (required); DRY_RUN, RESUME.
+# Environment: RELEASE_VERSION, NPM_DIST_TAG, GITHUB_REF, GITHUB_SHA, SOURCE_SHA, DEFAULT_BRANCH (required); DRY_RUN, RESUME.
 # Reads the checkout's tags, `gh release view`, and `npm view`.
 # Every problem is reported before the script exits, so one run names all of them.
 set -euo pipefail
@@ -18,6 +18,7 @@ set -euo pipefail
 : "${GITHUB_REF:?GITHUB_REF is required}"
 : "${GITHUB_SHA:?GITHUB_SHA is required}"
 : "${SOURCE_SHA:?SOURCE_SHA is required}"
+: "${DEFAULT_BRANCH:?DEFAULT_BRANCH is required}"
 dry_run="${DRY_RUN:-false}"
 resume="${RESUME:-false}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -33,7 +34,7 @@ fail() {
 }
 
 # The workflow revision and candidate source are distinct identities.
-[[ "$GITHUB_REF" == "refs/heads/dev" ]] || fail "Release must run from dev; got ${GITHUB_REF}"
+[[ "$GITHUB_REF" == "refs/heads/${DEFAULT_BRANCH}" ]] || fail "Release must run from the default branch (${DEFAULT_BRANCH}); got ${GITHUB_REF}"
 [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "workflow SHA must be a full 40-character commit SHA"
 [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "source SHA must be a full 40-character commit SHA"
 case "$NPM_DIST_TAG" in
