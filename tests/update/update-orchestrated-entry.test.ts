@@ -30,61 +30,68 @@ function expectSyncAdmission(pkg: string, cwd: string, env: Record<string, strin
   expect({ status: sync.status, stderr: sync.stderr }).toMatchObject({ status: admitted ? 5 : 7 });
 }
 
-test.skipIf(process.platform === "win32")("npm child fences identity, deadline and sync before mutation and installs the pinned version", async () => {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ocx-node-pin-")));
+// One disposable install tree per scenario group: the groups share no state, so each keeps its own
+// time budget instead of one case chaining every spawn behind a single deadline.
+function npmFixture(root: string) {
   const home = join(root, "home"), pkg = join(root, "lib/node_modules/@bitkyc08/opencodex"), path = join(root, "path");
   const result = join(root, "result.json"), log = join(root, "npm.log"), cache = join(root, "cache");
   mkdirSync(home); mkdirSync(path); mkdirSync(cache); mkdirSync(pkg, { recursive: true });
-  try {
-    cpSync(repoPath("src"), join(pkg, "src"), { recursive: true });
-    cpSync(repoPath("bin"), join(pkg, "bin"), { recursive: true });
-    const launcher = join(pkg, "bin/ocx.mjs");
-    const originalLauncher = readFileSync(launcher, "utf8");
-    writeFileSync(launcher, originalLauncher.replace("#!/usr/bin/env node\n", `#!/usr/bin/env node\nif (process.env.OCX_UPDATE_ORCHESTRATED_CHILD === '1' && process.env.OCX_FIXTURE_EXIT_EFFECT) {\n  const once = process.once.bind(process);\n  process.once = function(event, listener) {\n    const result = once(event, listener);\n    if (event === 'exit') once('exit', () => {\n      const fs = requireFixtureFs;\n      const output = process.argv[process.argv.indexOf('--orchestrated-result') + 1];\n      if (process.env.OCX_FIXTURE_EXIT_EFFECT === 'missing') fs.unlinkSync(output);\n      if (process.env.OCX_FIXTURE_EXIT_EFFECT === 'damage') fs.unlinkSync(process.env.OCX_FIXTURE_PKG + '/src/cli/index.ts');\n    });\n    return result;\n  };\n}\nimport * as requireFixtureFs from 'node:fs';\n`));
-    const timedLauncher = readFileSync(launcher, "utf8").replace("import * as requireFixtureFs from 'node:fs';", `import * as requireFixtureFs from 'node:fs';
+  cpSync(repoPath("src"), join(pkg, "src"), { recursive: true });
+  cpSync(repoPath("bin"), join(pkg, "bin"), { recursive: true });
+  const launcher = join(pkg, "bin/ocx.mjs");
+  const originalLauncher = readFileSync(launcher, "utf8");
+  writeFileSync(launcher, originalLauncher.replace("#!/usr/bin/env node\n", `#!/usr/bin/env node\nif (process.env.OCX_UPDATE_ORCHESTRATED_CHILD === '1' && process.env.OCX_FIXTURE_EXIT_EFFECT) {\n  const once = process.once.bind(process);\n  process.once = function(event, listener) {\n    const result = once(event, listener);\n    if (event === 'exit') once('exit', () => {\n      const fs = requireFixtureFs;\n      const output = process.argv[process.argv.indexOf('--orchestrated-result') + 1];\n      if (process.env.OCX_FIXTURE_EXIT_EFFECT === 'missing') fs.unlinkSync(output);\n      if (process.env.OCX_FIXTURE_EXIT_EFFECT === 'damage') fs.unlinkSync(process.env.OCX_FIXTURE_PKG + '/src/cli/index.ts');\n    });\n    return result;\n  };\n}\nimport * as requireFixtureFs from 'node:fs';\n`));
+  const timedLauncher = readFileSync(launcher, "utf8").replace("import * as requireFixtureFs from 'node:fs';", `import * as requireFixtureFs from 'node:fs';
 if (process.env.OCX_FIXTURE_OVERRUN === '1' && process.argv.includes('--yes')) {
-  const start = globalThis.setTimeout, clear = globalThis.clearTimeout;
-  globalThis.setTimeout = (fn, ms, ...args) => {
-    if (ms < 800000) return start(fn, ms, ...args);
-    const state = { watcher: null, timer: null };
-    state.watcher = requireFixtureFs.watch(process.env.OPENCODEX_HOME, () => {
-      try {
-        const marker = JSON.parse(requireFixtureFs.readFileSync(process.env.OPENCODEX_HOME + '/update-orchestrated.json'));
-        if (marker.phase === 'mutating') { state.watcher.close(); clear(state.timer); fn(...args); }
-      } catch (error) {
-        // The marker is published by atomic rename: only absence or a not-yet-JSON read is expected here.
-        if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
-      }
-    });
-    state.timer = start(() => { state.watcher.close(); fn(...args); }, 15000);
-    return state;
-  };
-  globalThis.clearTimeout = handle => {
-    if (handle && handle.watcher) { handle.watcher.close(); clear(handle.timer); }
-    else clear(handle);
-  };
+const start = globalThis.setTimeout, clear = globalThis.clearTimeout;
+globalThis.setTimeout = (fn, ms, ...args) => {
+  if (ms < 800000) return start(fn, ms, ...args);
+  const state = { watcher: null, timer: null };
+  state.watcher = requireFixtureFs.watch(process.env.OPENCODEX_HOME, () => {
+    try {
+      const marker = JSON.parse(requireFixtureFs.readFileSync(process.env.OPENCODEX_HOME + '/update-orchestrated.json'));
+      if (marker.phase === 'mutating') { state.watcher.close(); clear(state.timer); fn(...args); }
+    } catch (error) {
+      // The marker is published by atomic rename: only absence or a not-yet-JSON read is expected here.
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    }
+  });
+  state.timer = start(() => { state.watcher.close(); fn(...args); }, 15000);
+  return state;
+};
+globalThis.clearTimeout = handle => {
+  if (handle && handle.watcher) { handle.watcher.close(); clear(handle.timer); }
+  else clear(handle);
+};
 }`);
-    const supervisedLauncher = timedLauncher.replace('markerPath: join(configDir(), "update-orchestrated.json"), authorizeMutation:',
-      'markerPath: join(configDir(), "update-orchestrated.json"), timeoutMs: process.env.OCX_FIXTURE_TIMEOUT ? 1000 : 180000, authorizeMutation:');
-    if (supervisedLauncher === timedLauncher) throw new Error("installer timeout injection point missing");
-    writeFileSync(launcher, supervisedLauncher);
-    const manifest = JSON.parse(readFileSync(repoPath("package.json"), "utf8")); manifest.version = "2.0.0";
-    writeFileSync(join(pkg, "package.json"), JSON.stringify(manifest));
-    symlinkSync(repoPath("node_modules"), join(pkg, "node_modules"));
-    writeFileSync(join(home, "config.json"), JSON.stringify({ port: 1 }));
-    const executable = Bun.which("node"); if (!executable) throw new Error("Node required");
-    const node = spawnSync(executable, ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim();
-    if (!node || !node.startsWith("/")) throw new Error("Node executable is not an absolute path");
-    writeFileSync(join(path, "npm"), `#!${node}\nconst fs=require('node:fs'), p=require('node:path'), a=process.argv.slice(2);\nfs.appendFileSync(process.env.OCX_FIXTURE_LOG,JSON.stringify({args:a,capability:process.env.OCX_UPDATE_RESULT_CAPABILITY??null,outcome:JSON.parse(fs.readFileSync(process.env.OCX_FIXTURE_RESULT))})+'\\n');\nif(a[0]==='config') console.log(process.env.OCX_FIXTURE_CACHE);\nelse if(a[0]==='view') console.log(a.includes('dist.integrity')?'sha512-YWJj':(process.env.OCX_FIXTURE_MOVED==='1' && a.some(x=>x.endsWith('@2.1.0'))?'2.2.0':'2.1.0'));\nelse if(a[0]==='install'){const s=a[a.indexOf('--prefix')+1],d=p.join(s,'lib/node_modules/@bitkyc08/opencodex');fs.cpSync(process.env.OCX_FIXTURE_PKG,d,{recursive:true});const m=JSON.parse(fs.readFileSync(p.join(d,'package.json')));m.version='2.1.0';fs.writeFileSync(p.join(d,'package.json'),JSON.stringify(m));if(process.env.OCX_FIXTURE_ROLLBACK==='1'){const l=p.join(d,'bin/ocx.mjs'),t=p.join(s,'temporary-launcher');fs.copyFileSync(l,t);fs.unlinkSync(l);fs.symlinkSync(p.relative(p.dirname(l),t),l);}}\nelse process.exit(90);\n`);
-    chmodSync(join(path, "npm"), 0o755);
-    const npmScript = join(path, "npm"), npmSource = readFileSync(npmScript, "utf8");
-    const npmTimed = npmSource.replace("const s=a[a.indexOf('--prefix')+1]", "if(process.env.OCX_FIXTURE_TIMEOUT==='1'){const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(process.env.OCX_FIXTURE_DESCENDANT,String(c.pid));setInterval(()=>{},1000);return;}const s=a[a.indexOf('--prefix')+1]");
-    if (npmTimed === npmSource) throw new Error("installer fixture injection point missing");
-    writeFileSync(npmScript, npmTimed);
-    const token = createUpdatePlanToken({ currentVersion: "2.0.0", targetVersion: "2.1.0", installer: "npm", cliRoot: pkg, servingRoot: null, runtimeOwner: "none", runtime: null });
-    const env = { ...process.env, HOME: root, USERPROFILE: root, OPENCODEX_HOME: home, CODEX_HOME: join(root, "codex"),
-      OCX_TEST_HOME_GUARD: "1", OCX_REAL_HOME: process.env.OCX_REAL_HOME ?? homedir(), OCX_UPDATE_ORCHESTRATED_CHILD: "1",
-      OPENCODEX_BUN_PATH: process.execPath, PATH: path, OCX_FIXTURE_LOG: log, OCX_FIXTURE_CACHE: cache, OCX_FIXTURE_PKG: pkg, OCX_FIXTURE_RESULT: result };
+  const supervisedLauncher = timedLauncher.replace('markerPath: join(configDir(), "update-orchestrated.json"), authorizeMutation:',
+    'markerPath: join(configDir(), "update-orchestrated.json"), timeoutMs: process.env.OCX_FIXTURE_TIMEOUT ? 1000 : 180000, authorizeMutation:');
+  if (supervisedLauncher === timedLauncher) throw new Error("installer timeout injection point missing");
+  writeFileSync(launcher, supervisedLauncher);
+  const manifest = JSON.parse(readFileSync(repoPath("package.json"), "utf8")); manifest.version = "2.0.0";
+  writeFileSync(join(pkg, "package.json"), JSON.stringify(manifest));
+  symlinkSync(repoPath("node_modules"), join(pkg, "node_modules"));
+  writeFileSync(join(home, "config.json"), JSON.stringify({ port: 1 }));
+  const executable = Bun.which("node"); if (!executable) throw new Error("Node required");
+  const node = spawnSync(executable, ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim();
+  if (!node || !node.startsWith("/")) throw new Error("Node executable is not an absolute path");
+  writeFileSync(join(path, "npm"), `#!${node}\nconst fs=require('node:fs'), p=require('node:path'), a=process.argv.slice(2);\nfs.appendFileSync(process.env.OCX_FIXTURE_LOG,JSON.stringify({args:a,capability:process.env.OCX_UPDATE_RESULT_CAPABILITY??null,outcome:JSON.parse(fs.readFileSync(process.env.OCX_FIXTURE_RESULT))})+'\\n');\nif(a[0]==='config') console.log(process.env.OCX_FIXTURE_CACHE);\nelse if(a[0]==='view') console.log(a.includes('dist.integrity')?'sha512-YWJj':(process.env.OCX_FIXTURE_MOVED==='1' && a.some(x=>x.endsWith('@2.1.0'))?'2.2.0':'2.1.0'));\nelse if(a[0]==='install'){const s=a[a.indexOf('--prefix')+1],d=p.join(s,'lib/node_modules/@bitkyc08/opencodex');fs.cpSync(process.env.OCX_FIXTURE_PKG,d,{recursive:true});const m=JSON.parse(fs.readFileSync(p.join(d,'package.json')));m.version='2.1.0';fs.writeFileSync(p.join(d,'package.json'),JSON.stringify(m));if(process.env.OCX_FIXTURE_ROLLBACK==='1'){const l=p.join(d,'bin/ocx.mjs'),t=p.join(s,'temporary-launcher');fs.copyFileSync(l,t);fs.unlinkSync(l);fs.symlinkSync(p.relative(p.dirname(l),t),l);}}\nelse process.exit(90);\n`);
+  chmodSync(join(path, "npm"), 0o755);
+  const npmScript = join(path, "npm"), npmSource = readFileSync(npmScript, "utf8");
+  const npmTimed = npmSource.replace("const s=a[a.indexOf('--prefix')+1]", "if(process.env.OCX_FIXTURE_TIMEOUT==='1'){const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(process.env.OCX_FIXTURE_DESCENDANT,String(c.pid));setInterval(()=>{},1000);return;}const s=a[a.indexOf('--prefix')+1]");
+  if (npmTimed === npmSource) throw new Error("installer fixture injection point missing");
+  writeFileSync(npmScript, npmTimed);
+  const token = createUpdatePlanToken({ currentVersion: "2.0.0", targetVersion: "2.1.0", installer: "npm", cliRoot: pkg, servingRoot: null, runtimeOwner: "none", runtime: null });
+  const env = { ...process.env, HOME: root, USERPROFILE: root, OPENCODEX_HOME: home, CODEX_HOME: join(root, "codex"),
+    OCX_TEST_HOME_GUARD: "1", OCX_REAL_HOME: process.env.OCX_REAL_HOME ?? homedir(), OCX_UPDATE_ORCHESTRATED_CHILD: "1",
+    OPENCODEX_BUN_PATH: process.execPath, PATH: path, OCX_FIXTURE_LOG: log, OCX_FIXTURE_CACHE: cache, OCX_FIXTURE_PKG: pkg, OCX_FIXTURE_RESULT: result };
+  return { home, pkg, path, result, log, cache, launcher, node, token, env };
+}
+
+test.skipIf(process.platform === "win32")("npm child fences identity, deadline and sync before mutation and installs the pinned version", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ocx-node-pin-")));
+  try {
+    const { home, pkg, result, log, launcher, node, token, env } = npmFixture(root);
     const backup = join(root, "lib/node_modules/@bitkyc08/.ocx-backup-sync/opencodex");
     mkdirSync(backup, { recursive: true });
     writeFileSync(join(backup, "package.json"), JSON.stringify({ version: "1.9.0" }));
@@ -159,6 +166,17 @@ if (process.env.OCX_FIXTURE_OVERRUN === '1' && process.argv.includes('--yes')) {
     expect({ status: current.status, stderr: current.stderr }).toMatchObject({ status: 0 });
     expect(JSON.parse(readFileSync(result, "utf8"))).toEqual({ phase: "preflight" });
     expect(readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(call => call.args[0] === "install")).toHaveLength(installs);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 90000);
+
+test.skipIf(process.platform === "win32")("npm parent supervises the installer through timeout, rollback, overrun and exit-effect outcomes", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ocx-node-parent-")));
+  try {
+    const { home, pkg, result, log, node, env } = npmFixture(root);
+    const descendant = join(root, "installer-descendant");
+    // The fixture npm records the child's last outcome with every call; the parent's first probe runs
+    // before any child has written one, so start from the preflight outcome a finished child leaves.
+    writeFileSync(result, JSON.stringify({ phase: "preflight" }));
     const restored = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")); restored.version = "2.0.0";
     writeFileSync(join(pkg, "package.json"), JSON.stringify(restored));
     const parentArgs = [join(pkg, "bin/ocx.mjs"), "update", "--yes", "--json", "--tag", "preview"];
