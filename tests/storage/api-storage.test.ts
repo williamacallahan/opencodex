@@ -3,6 +3,7 @@ import { managementFetch as fetch } from "../helpers/management-auth";
 import { mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitForNativeMainStartupGate } from "../../src/codex/native-profile-startup";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
@@ -79,6 +80,8 @@ describe("GET /api/storage", () => {
     writeSessionsFixture(isolatedCodexHome!.path);
     const server = startServer(0);
     try {
+      // Enumerate the home twice only after startup has finished creating its coordination files.
+      await waitForNativeMainStartupGate();
       const res = await fetch(new URL("/api/storage", server.url));
       expect(res.status).toBe(200);
       const body = await res.json();
