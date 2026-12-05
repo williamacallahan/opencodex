@@ -587,7 +587,8 @@ describe("state-store sweeper", () => {
       await saveCredential("anthropic", {
         access: "late-quota-token",
         refresh: "late-quota-refresh",
-        expires: Date.now() + 60_000,
+        // Well outside the refresh skew, so the first upstream call is the usage probe this test gates.
+        expires: Date.now() + 3_600_000,
         accountId: "late-quota-account",
       });
       const accountId = getAccountSet("anthropic")!.activeAccountId;
@@ -620,11 +621,14 @@ describe("state-store sweeper", () => {
       delete config.providers.anthropic;
       reconcileStateGeneration(context(0));
       release();
-      await late;
+      expect((await late).reports).toEqual([]);
 
       expect(getCachedProviderAccountQuota("anthropic", accountId)).toBeNull();
-      expect((await fetchProviderQuotaReports(staleConfig, false)).reports).toEqual([]);
+      // The late probe committed nothing, so a caller still holding the old config probes upstream
+      // again instead of being served the deleted provider's cached report.
       expect(calls).toBe(1);
+      expect((await fetchProviderQuotaReports(staleConfig, false)).reports).toHaveLength(1);
+      expect(calls).toBe(2);
     } finally {
       globalThis.fetch = originalFetch;
       clearAccountQuotaCache();
