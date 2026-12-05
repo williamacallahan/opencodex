@@ -104,7 +104,7 @@ test("every trigger this workflow declares is one the cases above cover", () => 
   expect(Object.keys(workflow.on ?? {}).sort()).toEqual(["pull_request", "workflow_dispatch"]);
 });
 
-test("cross-platform workflows have only PR and manual triggers and reject non-dev dispatches", () => {
+test("cross-platform workflows have only PR and manual triggers and reject dispatches from any other branch", () => {
   for (const file of ["ci.yml", "service-lifecycle.yml", "catalog-async-contracts.yml"]) {
     const parsed = Bun.YAML.parse(readFileSync(repoPath(".github", "workflows", file), "utf8")) as {
       on: Record<string, unknown>; jobs: Record<string, { if?: string; needs?: string | string[]; strategy?: {matrix?: {os?: string}}; steps?: Array<{name?: string; run?: string; env?: Record<string, string>}> }>;
@@ -116,9 +116,12 @@ test("cross-platform workflows have only PR and manual triggers and reject non-d
     expect(step?.env?.REF, file).toBe("${{ github.ref }}");
     const run = step?.run;
     expect(run, file).toBeDefined();
-    for (const [event, ref, ok] of [["workflow_dispatch", "refs/heads/dev", true], ["workflow_dispatch", "refs/heads/main", false], ["pull_request", "refs/pull/1/merge", true]] as const) {
+    // This fork dispatches the cross-platform lane from main; the other two workflows still validate dev.
+    const dispatchBranch = file === "ci.yml" ? "refs/heads/main" : "refs/heads/dev";
+    const otherBranch = file === "ci.yml" ? "refs/heads/dev" : "refs/heads/main";
+    for (const [event, ref, ok] of [["workflow_dispatch", dispatchBranch, true], ["workflow_dispatch", otherBranch, false], ["pull_request", "refs/pull/1/merge", true]] as const) {
       // Service has an additional SHA/ancestry validation covered by its own tests.
-      if (file === "service-lifecycle.yml" && event === "workflow_dispatch" && ref === "refs/heads/dev") continue;
+      if (file === "service-lifecycle.yml" && event === "workflow_dispatch" && ref === dispatchBranch) continue;
       const result = Bun.spawnSync(["bash", "-c", run!], {env: {PATH: process.env.PATH ?? "/usr/bin:/bin", EVENT_NAME: event, REF: ref, SOURCE_SHA: "a".repeat(40)}});
       expect(result.exitCode === 0, `${file} ${event} ${ref}`).toBe(ok);
     }

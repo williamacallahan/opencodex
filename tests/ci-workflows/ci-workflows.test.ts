@@ -231,7 +231,7 @@ describe("GitHub Actions hardening", () => {
     // except the standalone diagnostic, whose condition is independently pinned.
     const gate = ci.jobs?.ci as { if?: unknown; needs?: string[] } | undefined;
     expect(gate?.if).toBe("always() && (github.event_name != 'workflow_dispatch' || github.event.inputs.lane != 'windows-native-claim')");
-    expect(ci.jobs?.["windows-native-claim"]?.if).toBe("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && github.event.inputs.lane == 'windows-native-claim'");
+    expect(ci.jobs?.["windows-native-claim"]?.if).toBe("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.inputs.lane == 'windows-native-claim'");
     const diagnosticSteps = (ci.jobs?.["windows-native-claim"] as { steps?: Array<{ name?: string; env?: Record<string, string>; run?: string }> })?.steps ?? [];
     const diagnosticStep = diagnosticSteps.find(step => step.name === "Run native-main claim diagnostics");
     expect(diagnosticStep?.env?.OCX_TEST_WINDOWS_NATIVE_CLAIM_DIAGNOSTIC).toBe("1");

@@ -328,7 +328,7 @@ describe("the dispatch trigger", () => {
   });
 });
 
-test.skipIf(process.platform === "win32")("the unavoidable selector refuses non-dev manual dispatches", () => {
+test.skipIf(process.platform === "win32")("the unavoidable selector refuses manual dispatches from any branch but main", () => {
   const selector = jobs["select-windows-runner"]!;
   expect(selector.if).toBeUndefined();
   expect(selector.needs).toBeUndefined();
@@ -338,9 +338,9 @@ test.skipIf(process.platform === "win32")("the unavoidable selector refuses non-
   expect(guard?.run).toBeDefined();
   expect(guard?.run).not.toContain("${{");
   for (const [event, ref, expected] of [
-    ["workflow_dispatch", "refs/heads/main", 1],
+    ["workflow_dispatch", "refs/heads/dev", 1],
     ["workflow_dispatch", "refs/heads/feature", 1],
-    ["workflow_dispatch", "refs/heads/dev", 0],
+    ["workflow_dispatch", "refs/heads/main", 0],
     ["pull_request", "refs/pull/1/merge", 0],
   ] as const) {
     const result = Bun.spawnSync(["/bin/bash", "-e", "-c", guard!.run!], { env: { EVENT_NAME: event, REF: ref } });
@@ -348,15 +348,15 @@ test.skipIf(process.platform === "win32")("the unavoidable selector refuses non-
   }
 });
 
-test("Windows claim diagnostic is dev-only and bypasses the full graph", () => {
+test("Windows claim diagnostic is main-only and bypasses the full graph", () => {
   const lane = "windows-native-claim";
   expect(workflow.on?.workflow_dispatch?.inputs?.lane?.options).toContain(lane);
   const diagnostic = jobs[lane]!;
   expect(diagnostic["runs-on"]).toBe("windows-latest");
   expect(diagnostic.needs).toBeUndefined();
-  const base = { ci: "false", native: "false", event_name: "workflow_dispatch", ref: "refs/heads/dev", lane };
+  const base = { ci: "false", native: "false", event_name: "workflow_dispatch", ref: "refs/heads/main", lane };
   expect(evaluate(diagnostic.if!, base)).toBe(true);
-  for (const variation of [{ event_name: "pull_request" }, { event_name: "push" }, { ref: "refs/heads/main" }, { lane: "all" }, { lane: "release-gates" }, { lane: "macos-control" }, { lane: "" }]) {
+  for (const variation of [{ event_name: "pull_request" }, { event_name: "push" }, { ref: "refs/heads/dev" }, { lane: "all" }, { lane: "release-gates" }, { lane: "macos-control" }, { lane: "" }]) {
     expect(evaluate(diagnostic.if!, { ...base, ...variation })).toBe(false);
   }
   expect(evaluate(changes!.if!, base)).toBe(false);
