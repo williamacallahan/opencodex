@@ -25,8 +25,8 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
 const CI_JOBS = Object.freeze([
   'changes', 'select windows runner', 'storage policy', 'api usage', 'gates',
   ...Array.from({length: 5}, (_, i) => `test ${i + 1}/5`),
-  ...Array.from({length: 4}, (_, i) => `macos ${i + 1}/4`),
-  ...Array.from({length: 11}, (_, i) => `windows ${i + 1}/11`),
+  ...Array.from({length: 5}, (_, i) => `macos ${i + 1}/5`),
+  ...Array.from({length: 14}, (_, i) => `windows ${i + 1}/14`),
   'keyring ubuntu', 'keyring windows', 'keyring macos', 'docker smoke',
   'docs site build', 'structure gate', 'macos widget + bundle', 'desktop shell',
   ...['ubuntu-latest', 'windows-latest', 'macos-latest'].flatMap(os => [

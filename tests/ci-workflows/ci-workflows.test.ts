@@ -204,12 +204,13 @@ describe("GitHub Actions hardening", () => {
     }
 
     // Windows shards more finely than Linux. Nine reached 30 minutes in run 40756291846;
-    // refreshed weights and eleven restore margin while keeping the bound unchanged. The
+    // refreshed weights and eleven restored margin, and run 47509096845 showed eleven no longer
+    // fit, so fourteen carry the suite while the bound stays unchanged. The
     // matrix, runner shard spec, job name and aggregate leg count must move together.
     const windowsShards = (ci.jobs?.["platform-windows"] as {
       strategy?: { matrix?: { shard?: number[] } };
     })?.strategy?.matrix?.shard ?? [];
-    expect(windowsShards).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(windowsShards).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     expect(windowsShards).toEqual(windowsShards.map((_, i) => i + 1));
     const windowsSteps = (ci.jobs?.["platform-windows"] as {
       steps?: Array<{ name?: string; env?: Record<string, string>; run?: string }>;
@@ -273,7 +274,7 @@ describe("GitHub Actions hardening", () => {
     // restores the timing-flake class this lane kept surfacing.
     const macosTestStep = macosSteps.find(step => step.name === "Test in fresh-process batches");
     expect(macosTestStep?.env).toMatchObject({
-      TEST_SHARD: "${{ matrix.shard }}/4", BUN_TEST_FILE_SCOPE: "all", BUN_TEST_BATCH_SIZE: "12",
+      TEST_SHARD: "${{ matrix.shard }}/5", BUN_TEST_FILE_SCOPE: "all", BUN_TEST_BATCH_SIZE: "12",
       BUN_TEST_PARALLEL: "1", BUN_TEST_BATCH_TIMEOUT_SECONDS: "300", OCX_TEST_NO_QUEUE: "1", OCX_TEST_FULL_SUITE: "1",
     });
     expect(macosTestStep?.run).toBe('bash scripts/ci/run-bun-test-batches.sh "$TEST_SHARD"');
@@ -282,7 +283,7 @@ describe("GitHub Actions hardening", () => {
       name?: string; strategy?: { "fail-fast"?: boolean; matrix?: { shard?: number[] } };
     });
     expect(macosJob?.strategy?.["fail-fast"]).toBe(false);
-    expect(macosJob?.strategy?.matrix?.shard).toEqual([1, 2, 3, 4]);
+    expect(macosJob?.strategy?.matrix?.shard).toEqual([1, 2, 3, 4, 5]);
     // The divisor is written twice; a matrix that grows without both would run a
     // shard selection that skips or repeats files under a misleading check name.
     const macosShardCount = macosJob?.strategy?.matrix?.shard?.length;
