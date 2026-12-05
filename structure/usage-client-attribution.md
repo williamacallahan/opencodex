@@ -96,7 +96,9 @@ published generation's `min_timestamp` meta, accepted only when `generationValid
 recorded ledger revision is exactly the current one; reading it writes nothing. Both it and the
 passive candidate read decline a generation whose ledger is the same file but shorter than before,
 or as long but different. They mark the generation in memory only, with one ticket per change, and
-the next writer-owned refresh records the mark and rebuilds. Every read keeps a live observation per
+the next writer-owned refresh records the mark and rebuilds. `src/usage/filter-index-invalidation.ts`
+owns that in-memory state (the pending ticket and the live observation); `filter-index.ts` reaches it
+only through the module's functions. Every read keeps a live observation per
 index path (`liveObservations`), whether or not it issued a ticket. Before any SQLite access
 (`observeLiveRevision`), the first sight of the file sets a baseline, same-file growth advances it,
 and a shrink below it, or a same-length rewrite, issues a ticket at once. A truncation a process

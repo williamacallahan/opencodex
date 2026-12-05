@@ -91,7 +91,18 @@ import { trackBackgroundWork } from "../lib/background-work";
 import { createReclaimer, freelistCount, RECLAIM_BUSY_FIRST_DELAY_MS, RECLAIM_BUSY_MAX_DELAY_MS } from "./filter-index-reclaim";
 import { closeUsageFilterIndexReader, inReadTransaction, releaseStaleUsageFilterIndexReader, withUsageFilterIndexReader } from "./filter-index-reader";
 import type { UsageSourceFields, UsageSourceFilter } from "./source-filter";
-import { noteUsageRevision, setDestructiveUsageRevisionListener, usageRevisionIsDestructive } from "./revision-observation";
+import { noteUsageRevision, setDestructiveUsageRevisionListener } from "./revision-observation";
+import {
+  claimPassiveInvalidation,
+  dropCoveredInvalidation,
+  hasPendingInvalidation,
+  noteDestructiveObservation,
+  observeAgainstIndex,
+  observeLiveRevision,
+  pendingInvalidationTicket,
+  resetInvalidationTrackingForTests,
+  settleInvalidation,
+} from "./filter-index-invalidation";
 import { usageAttributions } from "./summary";
 import type { UsageTimeWindow } from "./time-range";
 
@@ -832,53 +843,13 @@ function assertHomeUnchanged(dir: string): void {
   if (getConfigDir() !== dir) throw new UsageFilterIndexHomeChangedError();
 }
 
-/**
- * Generation validity lives in the index database, so restarted, peer and passive readers agree. An
- * append is judged by size and boundary digest, blind to a shrink another cache saw before regrowth:
- * every writer-owned observer of a destructive change (`revision-observation.ts`) increments
- * `source_invalidations`, and a full ingest publishes the count it started under, fenced, as
- * `validated_invalidations`; equal counts mean valid. Until its increment commits the observer declines
- * too (`pendingInvalidations`); a passive read only marks it, with `home`, for the next writer to record.
- */
-const pendingInvalidations = new Map<string, { ticket: number; home?: string; observed: UsageLogRevision | null }>();
-
-/**
- * Whether a published generation was ingested from exactly the file revision a pending observation saw
- * after its destructive change, with no other invalidation outstanding. That ingest already read the file
- * in its changed state, so counting the observation would only void the replacement and make this
- * process publish another one beside it. A lock the observer lost to a peer's writer is how the
- * observation ends up unrecorded when the peer's replacement lands.
- */
-function observationCoveredByPublished(pending: { observed: UsageLogRevision | null }, meta: IndexMeta): boolean {
-  return pending.observed !== null && meta.revision !== null
-    && meta.validatedInvalidations === meta.sourceInvalidations
-    && usageLogRevisionKey(pending.observed) === usageLogRevisionKey(meta.revision);
-}
-
-function dropCoveredObservation(path: string, meta: IndexMeta): void {
-  const pending = pendingInvalidations.get(path);
-  if (pending && observationCoveredByPublished(pending, meta)) pendingInvalidations.delete(path);
-}
-/**
- * What this process last saw of the live ledger for one index path: `observed`, the baseline; the
- * shortest sample no metadata has been compared with yet; and the generation a ticket declined (null
- * while a ticket issued before any metadata read is unbound, undefined when none was issued).
- */
-interface LiveObservation {
-  observed: UsageLogRevision;
-  unresolved: UsageLogRevision | null;
-  declined: string | null | undefined;
-}
-const liveObservations = new Map<string, LiveObservation>();
-let invalidationTicket = 0;
-
 function sourceInvalidations(db: Database): number {
   return metaNumber(db, META_KEYS.sourceInvalidations);
 }
 
 function generationValidated(path: string, meta: IndexMeta): boolean {
   // Both counters come from the one metadata read, so they describe a single snapshot.
-  return meta.validatedInvalidations === meta.sourceInvalidations && !pendingInvalidations.has(path);
+  return meta.validatedInvalidations === meta.sourceInvalidations && !hasPendingInvalidation(path);
 }
 
 /** The pager and flight guard: work that began under another publication belongs to a retired ledger. */
@@ -891,28 +862,17 @@ function recordSourceInvalidation(revision: UsageLogRevision | null): void {
   const dir = dirname(revision.path); // the observed ledger's home, not necessarily this process's
   const path = usageFilterIndexPath(dir);
   if (!existsSync(path)) return; // no index yet: its first ingest reads the file as it is now
-  // The shared observer already counted this transition. Keep the index's independent
-  // short-file evidence, but do not let its next sample issue a second ticket for it.
-  const prior = liveObservations.get(path);
-  const sameFile = prior && usageLogIdentityKey(prior.observed) === usageLogIdentityKey(revision);
-  liveObservations.set(path, { observed: revision, unresolved: sameFile ? shorterOf(prior.unresolved, revision) : revision, declined: null });
-  const ticket = ++invalidationTicket;
-  // A passive read opens no write connection and schedules nothing: the mark waits for a writer.
-  pendingInvalidations.set(path, isPassiveRead() ? { ticket, home: dir, observed: revision } : { ticket, observed: revision });
+  const ticket = noteDestructiveObservation(path, dir, revision);
   if (!isPassiveRead()) persistSourceInvalidation(dir, path, ticket, RECLAIM_BUSY_FIRST_DELAY_MS);
 }
 
 function persistSourceInvalidation(dir: string, path: string, ticket: number, delayMs: number): void {
-  const pending = pendingInvalidations.get(path)?.ticket;
+  const pending = pendingInvalidationTicket(path);
   if (pending === undefined || pending < ticket) return; // superseded by a replacement
   try {
     const db = openIndexForWrite(dir, path, 0);
     try {
-      const recorded = pendingInvalidations.get(path);
-      if (recorded?.ticket === ticket && observationCoveredByPublished(recorded, readMeta(db))) {
-        pendingInvalidations.delete(path);
-        return;
-      }
+      if (dropCoveredInvalidation(path, readMeta(db), ticket)) return;
       // Durable on return: after a reboot, a ledger that shrank and regrew could otherwise look valid.
       // An initialized schema is not a ledger snapshot. Fence a published source or an in-flight
       // writer (including the first one); decide in the same statement as the increment.
@@ -921,7 +881,7 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
         OR EXISTS (SELECT 1 FROM usage_filter_index_writers)
         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`).run(META_KEYS.sourceInvalidations, META_KEYS.sourcePath));
     } finally { db.close(); }
-    if (pendingInvalidations.get(path)?.ticket === ticket) pendingInvalidations.delete(path);
+    settleInvalidation(path, ticket);
   } catch (error) {
     if (!isBusyError(error)) {
       // Left pending: this process keeps declining the generation until it publishes a replacement.
@@ -980,7 +940,7 @@ async function rebuild(
   const publication = currentLedgerPublication(dir);
   noteUsageRevision(currentUsageLogRevision());
   const validatedAgainst = sourceInvalidations(db);
-  const pendingAtStart = pendingInvalidations.get(path)?.ticket;
+  const pendingAtStart = pendingInvalidationTicket(path);
   // The proof judged `prior`'s counters: an invalidation recorded or pending since then voids it.
   if (carry && (validatedAgainst !== prior.sourceInvalidations || pendingAtStart !== undefined)) throw new UsageLedgerRebuildRequiredError("content_changed");
   const staging = randomUUID();
@@ -1028,7 +988,7 @@ async function rebuild(
     noteUsageRevision(live);
     if (usageLogIdentityKey(live) !== usageLogIdentityKey(result.scan.revision)
       || currentLedgerPublication(dir) !== publication
-      || pendingInvalidations.get(path)?.ticket !== pendingAtStart) {
+      || pendingInvalidationTicket(path) !== pendingAtStart) {
       return null;
     }
     if (!publish(db, { generation: prior.generation, indexedOffset: prior.indexedOffset, invalidations: validatedAgainst }, next, stagingKey)) {
@@ -1036,7 +996,7 @@ async function rebuild(
     }
     published = true;
     // An observation this process could not record yet predates this ingest, which supersedes it.
-    if (pendingAtStart !== undefined && pendingInvalidations.get(path)?.ticket === pendingAtStart) pendingInvalidations.delete(path);
+    settleInvalidation(path, pendingAtStart);
     scheduleRetiredGenerationReclaim(dir, path);
     await testHooks?.afterPublish?.({ dbPath: path, generation: staging });
     hardenSidecars(path);
@@ -1116,13 +1076,10 @@ async function refreshOnce(
   observeLiveRevision(path, observedNow);
   const metaBefore = readMeta(db);
   observeAgainstIndex(path, metaBefore, observedNow);
-  dropCoveredObservation(path, metaBefore);
+  dropCoveredInvalidation(path, metaBefore);
   // A change only a passive read marked is recorded here: the high-water mark has already moved on.
-  const marked = pendingInvalidations.get(path);
-  if (marked?.home !== undefined && !isPassiveRead()) {
-    pendingInvalidations.set(path, { ticket: marked.ticket, observed: marked.observed });
-    persistSourceInvalidation(marked.home, path, marked.ticket, RECLAIM_BUSY_FIRST_DELAY_MS);
-  }
+  const marked = isPassiveRead() ? undefined : claimPassiveInvalidation(path);
+  if (marked) persistSourceInvalidation(marked.home, path, marked.ticket, RECLAIM_BUSY_FIRST_DELAY_MS);
   const meta = readMeta(db);
   const leftovers = retiredGenerationCandidates(db, meta.generation);
   // Free pages a crashed reclaim left behind are returned by the same maintenance run.
@@ -1567,76 +1524,6 @@ export async function readUsageFilterCandidates(
   }
 }
 
-/**
- * Decline the generation for a destructive change seen by a read that writes nothing: one ticket per
- * change, in memory only, which the next writer-owned refresh records for every process
- * (`refreshOnce`) before rebuilding instead of extending. A regrowth that restores the last 64 KiB
- * before the indexed boundary would otherwise pass the append's boundary digest.
- *
- * Every read keeps a live observation per index path (`liveObservations`), whether or not it issued
- * a ticket. Before any SQLite access ({@link observeLiveRevision}), the first sight of the file sets a
- * baseline, same-file growth advances it, and a shrink below it (or a same-length rewrite) issues a
- * ticket at once, so a lock or an unreadable index cannot make a seen change be forgotten. A sample no
- * metadata has been compared with stays unresolved, and a later, larger EOF never erases it. After a
- * metadata read ({@link observeAgainstIndex}, also in `refreshOnce` before it chooses an append), the
- * unresolved sample and the live revision are compared with the source revision the index persisted:
- * a sample shorter than it declines that generation, which seeds a process that saw no earlier length.
- * A ticket issued before the metadata was read is bound to the generation without a second one, and a
- * declined generation issues no more: the published generation keeps describing the longer file until
- * its rebuild publishes, so a ticket from every read meanwhile would fail that rebuild's publication
- * fence forever.
- */
-function issueDeclineTicket(path: string, observed: UsageLogRevision | null): void {
-  pendingInvalidations.set(path, { ticket: ++invalidationTicket, home: getConfigDir(), observed });
-}
-
-const shorterOf = (left: UsageLogRevision | null, right: UsageLogRevision): UsageLogRevision =>
-  left !== null && left.size <= right.size ? left : right;
-
-function observeLiveRevision(path: string, revision: UsageLogRevision | null): void {
-  if (!revision) return;
-  const known = liveObservations.get(path);
-  if (!known || usageLogIdentityKey(known.observed) !== usageLogIdentityKey(revision)) {
-    const first: LiveObservation = { observed: revision, unresolved: revision, declined: undefined };
-    liveObservations.set(path, first);
-    if (usageRevisionIsDestructive(revision)) {
-      first.declined = null;
-      issueDeclineTicket(path, revision);
-    }
-    return;
-  }
-  // Every sample waits for a metadata comparison, growth included: a file longer than this process
-  // last saw can still be shorter than another process indexed it.
-  known.unresolved = shorterOf(known.unresolved, revision);
-  if (revision.size > known.observed.size) {
-    known.observed = revision;
-    return;
-  }
-  if (usageLogRevisionKey(revision) === usageLogRevisionKey(known.observed)) return;
-  known.observed = revision;
-  known.declined = null;
-  issueDeclineTicket(path, revision);
-}
-
-function observeAgainstIndex(path: string, meta: IndexMeta, revision: UsageLogRevision | null): void {
-  const known = liveObservations.get(path);
-  if (!known || !revision) return;
-  if (known.declined === meta.generation) {
-    known.unresolved = null;
-    return;
-  }
-  const recorded = meta.revision;
-  const shorterThanIndexed = (sample: UsageLogRevision | null): boolean => sample !== null && recorded !== null
-    && usageLogIdentityKey(sample) === usageLogIdentityKey(recorded)
-    && (sample.size < recorded.size || (sample.size === recorded.size && usageLogRevisionKey(sample) !== usageLogRevisionKey(recorded)));
-  if (shorterThanIndexed(known.unresolved) || shorterThanIndexed(revision)) {
-    if (known.declined !== null) issueDeclineTicket(path, shorterThanIndexed(known.unresolved) ? known.unresolved : revision);
-    known.declined = meta.generation;
-  } else if (known.declined === null) {
-    known.declined = meta.generation;
-  }
-  known.unresolved = null;
-}
 
 /**
  * One passive snapshot of the published generation: the projection is this module's, valid, and
@@ -1906,8 +1793,7 @@ export function resetUsageFilterIndexForTests(): void {
   ingestFlight = null;
   restageSettledFor = null;
   reclaimer.reset();
-  pendingInvalidations.clear();
-  liveObservations.clear();
+  resetInvalidationTrackingForTests();
   ingestPassesByPath.clear();
   rebuildRequestedPaths.clear();
   sidecarOwnershipChecked.clear();
