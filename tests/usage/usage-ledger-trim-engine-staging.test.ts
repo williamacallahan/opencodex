@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { closeSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { activateFencedLedgerAppends, appendFencedLedgerRow, deactivateFencedLedgerAppends, freezeLedgerAppends, heldLedgerAppendsDrained, resumeLedgerAppends } from "../../src/usage/ledger-append";
@@ -10,7 +10,7 @@ import { runLedgerStartup } from "../../src/usage/ledger-retention";
 import { prefixPathOf, successorPathOf } from "../../src/usage/ledger-retention-objects";
 import { prepareTrim, type TrimInput } from "../../src/usage/ledger-retention-engine";
 import { resolvePendingTrim } from "../../src/usage/ledger-retention-resolve";
-import { MAX_BYTES, TrimHome, rowsFrom, testWorker } from "../helpers/trim-home";
+import { MAX_BYTES, TrimHome, rowsFrom, testWorker, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 beforeEach(() => fixture.setup());
@@ -64,7 +64,7 @@ async function publish(input: TrimInput, catalog: ArchiveCatalog): Promise<Buffe
   return Buffer.concat([readFileSync(join(bound.storeDir, `segment-${outcome.publication.segment.segmentId}.jsonl`)), readFileSync(fixture.ledger)]);
 }
 
-describe("a staging file whose record fails is removed by the code that created it", () => {
+trimDescribe("a staging file whose record fails is removed by the code that created it", () => {
   for (const role of ["successor", "prefix"] as const) {
     test(`a refused record of the ${role} leaves no file at the reserved path, cleanup is confirmed, and the next trim publishes the exact bytes`, async () => {
       const { original, catalog, input } = stage();

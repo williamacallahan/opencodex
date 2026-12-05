@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { open as openAsync } from "node:fs/promises";
 import { entryBuildFailure, queueCatalogTotals, setCatalogBuildClockForTests } from "../../src/usage/archive-catalog-entries";
 import { readArchiveListing } from "../../src/usage/archive-query";
-import { testWorker } from "../helpers/trim-home";
+import { testWorker, trimDescribe } from "../helpers/trim-home";
 import { basename, join } from "node:path";
 import { currentSpendLedgerOwnerGeneration } from "../../src/lib/spend-ledger-owner";
 import { CATALOG_TOTALS_MAX_BYTES } from "../../src/usage/archive-catalog-totals";
@@ -39,7 +39,7 @@ const idsOf = (prefixes: readonly string[], since: number, until: number): strin
   prefixes.flatMap(prefix => prefix.split("\n")).filter(line => line !== "").map(line => JSON.parse(line) as { requestId: string; timestamp: number })
     .filter(row => row.timestamp >= since && row.timestamp < until).map(row => row.requestId);
 
-describe("archive reads of a trimmed home", () => {
+trimDescribe("archive reads of a trimmed home", () => {
   test("a prefix without totals is pending, then every audit filter and a six-hour rows window equal the prefix's own rows", async () => {
     stageCatalogLedger(fixture);
     const id = await trimOnce(fixture);
@@ -136,7 +136,7 @@ async function attachPaddedTotals(owner: ArchiveCatalog, raw: PublishedSegment, 
 
 const failed = (id: string, reason: string) => ({ coverage: { pending: false, failed: [{ segment: segmentName(id), reason }] } });
 
-describe("archive reads of a trimmed home whose objects fail", () => {
+trimDescribe("archive reads of a trimmed home whose objects fail", () => {
   test("a raw object replaced by a same-length file is failed in both routes, never zero and never counted", async () => {
     const { id } = await attachedSegment();
     swapForSameLength(segmentName(id));
@@ -230,7 +230,7 @@ async function expectLegacyAnswers(): Promise<void> {
   expect(rows.body.entries.map(entry => entry.requestId)).toEqual(Array.from({ length: 26 }, (_, at) => `archive-${at}`));
 }
 
-describe("a home with no archive binding", () => {
+trimDescribe("a home with no archive binding", () => {
   test("answers both routes with the values the base revision gave", async () => {
     await legacySegment();
     await expectLegacyAnswers();
@@ -246,7 +246,7 @@ describe("a home with no archive binding", () => {
   });
 });
 
-describe("a bound home with no published segment reads its legacy sidecars as an unbound home does", () => {
+trimDescribe("a bound home with no published segment reads its legacy sidecars as an unbound home does", () => {
   test("both sidecar files are checked on every request, so a sidecar rewritten in place is not served from a finished fold", async () => {
     fixture.bound();
     const sidecar = archiveTotalsPath(await legacySegment());
@@ -265,7 +265,7 @@ describe("a bound home with no published segment reads its legacy sidecars as an
   });
 });
 
-describe("a catalog segment beside a legacy one", () => {
+trimDescribe("a catalog segment beside a legacy one", () => {
   test("answers from the legacy sidecar as it is now, never from an earlier request", async () => {
     stageCatalogLedger(fixture);
     const id = await trimOnce(fixture);
@@ -327,7 +327,7 @@ async function mixedHomeWithSuspendableSidecar(): Promise<{ early: string; late:
 }
 const settle = (ms = 600): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
-describe("a mixed fold's legacy contributions are checked last", () => {
+trimDescribe("a mixed fold's legacy contributions are checked last", () => {
   test("a legacy sidecar rewritten in place while the request waits on a later one is the retryable 503, never a complete answer", async () => {
     const home = await mixedHomeWithSuspendableSidecar();
     const request = archiveGet("", home.since);
@@ -342,7 +342,7 @@ describe("a mixed fold's legacy contributions are checked last", () => {
   }, 60_000);
 });
 
-describe("catalog folds are admitted two at a time", () => {
+trimDescribe("catalog folds are admitted two at a time", () => {
   test("a third request is the retryable 503 while two run, and the next one completes once they end", async () => {
     const home = await mixedHomeWithSuspendableSidecar();
     const running = [archiveGet("", home.since), archiveGet("", home.since)];
@@ -370,7 +370,7 @@ describe("catalog folds are admitted two at a time", () => {
   }, 60_000);
 });
 
-describe("catalog reads keep nothing of a fold and finish in one request", () => {
+trimDescribe("catalog reads keep nothing of a fold and finish in one request", () => {
   test("nine distinct queries asked one after another each complete in their first response", async () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     const contents = Array.from({ length: 6 }, (_, index) => catalogRows(index * 40, 40));
@@ -424,7 +424,7 @@ describe("catalog reads keep nothing of a fold and finish in one request", () =>
   });
 });
 
-describe("one request whose attempts span three providers and two models", () => {
+trimDescribe("one request whose attempts span three providers and two models", () => {
   test("every provider, model and provider-with-model filter equals the live rules, and an account filter that selects part of it declines", async () => {
     const final = { provider: "openai", model: "gpt-5.5", usage: { inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 2 }, accountLogLabel: "p0a1b2c" };
     const row = {
@@ -458,7 +458,7 @@ const catalogEntries = async () => (await readArchiveListing()).segments.filter(
 const attachedIds = (binding: BoundArchiveBinding): string[] =>
   fixture.durable(binding, catalog => catalog.totalsRecords().filter(record => record.phase === "attached").map(record => record.segmentId));
 
-describe("totals builds of a catalog segment", () => {
+trimDescribe("totals builds of a catalog segment", () => {
   test("a failed build is queued again only after its delay, which doubles, and a success attaches", async () => {
     let now = 1_000_000;
     setCatalogBuildClockForTests(() => now);
@@ -496,7 +496,7 @@ describe("totals builds of a catalog segment", () => {
   });
 });
 
-describe("a published segment whose raw file is gone", () => {
+trimDescribe("a published segment whose raw file is gone", () => {
   test("with no totals attached is a failed segment, not a pending one", async () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     const raw = publishSegment(fixture, owner, { content: catalogRows(0, 40) });
@@ -506,7 +506,7 @@ describe("a published segment whose raw file is gone", () => {
   });
 });
 
-describe("a catalog that cannot be read", () => {
+trimDescribe("a catalog that cannot be read", () => {
   test("answers 500 archive_catalog_unavailable without Retry-After or a path, in both routes", async () => {
     fixture.bound();
     const swap = join(fixture.home, "damaged.tmp");

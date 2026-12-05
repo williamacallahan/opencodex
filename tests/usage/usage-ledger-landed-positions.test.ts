@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as statusModule from "../../src/server/request-log-terminal-status";
 import { statSync, writeFileSync } from "node:fs";
 import { activateFencedLedgerAppends, deactivateFencedLedgerAppends, freezeLedgerAppends, heldLedgerAppendsDrained, resumeLedgerAppends } from "../../src/usage/ledger-append";
 import { openLedgerSuccessor } from "../../src/usage/ledger-append-io";
 import { replayHeldLedgerAppends } from "../../src/usage/ledger-append-replay";
 import { appendUsageEntry, readRecentUsageEntries, readRecentUsageEntriesWithOffsets, type PersistedUsageEntry } from "../../src/usage/log";
-import { TrimHome, row } from "../helpers/trim-home";
+import { TrimHome, row, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 const NOTHING_PENDING = { kind: "nothing-pending", epoch: 0, live: null, trimmedPrefixBytes: 0 } as const;
@@ -29,7 +29,7 @@ function appendAll(ids: readonly string[]): Record<string, number> {
 
 const tailOffsets = (): Record<string, number> => Object.fromEntries(readRecentUsageEntriesWithOffsets(50).map(located => [located.entry.requestId, located.endOffset]));
 
-describe("a landed row reports where it ends in the live file", () => {
+trimDescribe("a landed row reports where it ends in the live file", () => {
   test("a direct append reports the offset a fresh tail read gives, after a torn tail was repaired and on later rows", () => {
     writeFileSync(fixture.ledger, `${row("seed", 5)}{"requestId":"torn"`);
     activateFencedLedgerAppends();
@@ -61,7 +61,7 @@ describe("a landed row reports where it ends in the live file", () => {
   });
 });
 
-describe("the offsets reader", () => {
+trimDescribe("the offsets reader", () => {
   test("returns the valid complete rows with the offsets just past their LF, and the plain reader the same rows", () => {
     writeFileSync(fixture.ledger, `${row("a", 5)}not json\n${row("b", 5)}{"requestId":"unfinished"`);
     const first = row("a", 5).length;

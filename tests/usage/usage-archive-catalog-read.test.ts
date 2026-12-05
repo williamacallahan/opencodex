@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,7 @@ import type { AttachedTotals } from "../../src/usage/archive-catalog-totals";
 import { ArchiveTrimError, type PublishedSegment } from "../../src/usage/archive-catalog-trim";
 import { publishSegment } from "../helpers/published-segment";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { TrimHome } from "../helpers/trim-home";
+import { TrimHome, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 const PREFIX_TEXT = "x".repeat(60);
@@ -27,7 +27,7 @@ const publish = (owner: ArchiveCatalog, options: { revision?: boolean } = {}): P
 const prefixPath = (segment: PublishedSegment): string => join(fixture.storeDir, `segment-${segment.segmentId}.jsonl`);
 const readText = async (fd: number): Promise<string> => readFileSync(fd, "utf8");
 
-describe("the read-only catalog view", () => {
+trimDescribe("the read-only catalog view", () => {
   test("a home with no archive binding has none, and asking creates nothing", () => {
     const before = readdirSync(fixture.home).sort();
     expect(readArchiveCatalogView(fixture.home)).toBeUndefined();
@@ -134,7 +134,7 @@ describe("the read-only catalog view", () => {
   });
 });
 
-describe("a catalog another connection holds locked", () => {
+trimDescribe("a catalog another connection holds locked", () => {
   test("is a typed, retryable change for the cached read and for the currency check, and reads normally once released", () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     publish(owner);
@@ -154,7 +154,7 @@ describe("a catalog another connection holds locked", () => {
   });
 });
 
-describe("a committed record that does not decode", () => {
+trimDescribe("a committed record that does not decode", () => {
   test("is unavailable, and a read after the record is repaired succeeds on a fresh connection", () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     const segment = publish(owner);
@@ -174,7 +174,7 @@ describe("a committed record that does not decode", () => {
   });
 });
 
-describe("the totals record of a published segment", () => {
+trimDescribe("the totals record of a published segment", () => {
   const attached = (segment: PublishedSegment, identity: { ino: string; birthNs: string }, bytes = 200): AttachedTotals =>
     ({ segmentId: segment.segmentId, phase: "attached", identity, bytes, revision: `${bytes}:1:2` });
   const kind = (call: () => unknown): unknown => {
@@ -238,7 +238,7 @@ describe("the totals record of a published segment", () => {
   });
 });
 
-describe("the verified open of a catalog object", () => {
+trimDescribe("the verified open of a catalog object", () => {
   test("hands the callback the segment's own descriptor", async () => {
     const binding = fixture.bound();
     const segment = publish(fixture.ownerCatalog(binding));

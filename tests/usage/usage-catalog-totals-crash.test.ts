@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { acquireSpendLedgerOwner, currentSpendLedgerOwnerGeneration } from "../../src/lib/spend-ledger-owner";
@@ -14,7 +14,7 @@ import { buildCatalogTotals } from "../../src/usage/ledger-retention-catalog-tot
 import { runCatalogTotals, settleLedgerTrim } from "../../src/usage/ledger-retention";
 import { revisionOf } from "../../src/usage/ledger-retention-files";
 import { publishSegment } from "../helpers/published-segment";
-import { ARCHIVE_MOUNT, HOME_MOUNT, TrimHome, testWorker } from "../helpers/trim-home";
+import { ARCHIVE_MOUNT, HOME_MOUNT, TrimHome, testWorker, trimDescribe } from "../helpers/trim-home";
 import { archiveRows, jsonl } from "../helpers/usage-archive-rows";
 
 const REPO = join(import.meta.dir, "..", "..");
@@ -95,7 +95,7 @@ function killedAt(crashAt: Checkpoint): void {
 
 const identityOfFile = (path: string) => { const stat = statSync(path, { bigint: true }); return { ino: String(stat.ino), birthNs: String(stat.birthtimeNs) }; };
 
-describe("a totals build killed at each durable boundary", () => {
+trimDescribe("a totals build killed at each durable boundary", () => {
   test.each([
     ["reserved", "reserved", "no file"],
     ["created", "created", "empty file"],
@@ -180,7 +180,7 @@ describe("a totals build killed at each durable boundary", () => {
   });
 });
 
-describe("a retained catalog view and the worker", () => {
+trimDescribe("a retained catalog view and the worker", () => {
   test("a view cached before the worker commits neither blocks it nor hides its attachment, and is replaced after it", async () => {
     const first = readArchiveCatalogView(fixture.home)!;
     expect(first.totals).toEqual([]);
@@ -196,7 +196,7 @@ describe("a retained catalog view and the worker", () => {
   });
 });
 
-describe("a build that must not write", () => {
+trimDescribe("a build that must not write", () => {
   test("a segment replaced after publication is failed before any totals object exists", async () => {
     writeFileSync(`${prefixPath()}.copy`, SEGMENT_TEXT, { mode: 0o600 });
     renameSync(`${prefixPath()}.copy`, prefixPath());
@@ -290,7 +290,7 @@ describe("a build that must not write", () => {
   });
 });
 
-describe("the rates a build prices rows with", () => {
+trimDescribe("the rates a build prices rows with", () => {
   const PRICED_ROW = jsonl([{
     requestId: "priced", timestamp: AT, provider: "openai", model: "gpt-5.5", status: 200, durationMs: 100, usageStatus: "reported",
     usage: { inputTokens: 100_000, outputTokens: 10_000 },

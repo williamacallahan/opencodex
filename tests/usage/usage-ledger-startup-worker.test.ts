@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintSpendLedgerStorage } from "../../src/lib/spend-ledger-owner";
@@ -15,7 +15,7 @@ import { setArchiveStorageProbeForTests } from "../../src/usage/archive-binding"
 import { bindArchiveStore } from "../../src/usage/archive-catalog";
 import { servingThreadLease } from "../../src/usage/archive-lease";
 import { resolvePendingTrim } from "../../src/usage/ledger-retention-resolve";
-import { ARCHIVE_MOUNT, HOME_MOUNT, TrimHome, row, testWorker } from "../helpers/trim-home";
+import { ARCHIVE_MOUNT, HOME_MOUNT, TrimHome, row, testWorker, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 const start = (allowBind: boolean) => runLedgerStartup({ home: fixture.home, allowBind }, { spawn: testWorker });
@@ -30,7 +30,7 @@ const LEDGER = row("a1", 5) + row("a2", 5) + row("a3", 5);
 const homeEntries = (): string[] => readdirSync(fixture.home).sort();
 const ledgerBytes = (): Buffer => readFileSync(fixture.ledger);
 
-describe("first bind of a home that has a ledger", () => {
+trimDescribe("first bind of a home that has a ledger", () => {
   test("binds without changing a byte of the ledger and returns a tail whose offsets match a fresh read", async () => {
     writeFileSync(fixture.ledger, LEDGER);
     const before = statSync(fixture.ledger, { bigint: true });
@@ -78,7 +78,7 @@ describe("first bind of a home that has a ledger", () => {
   });
 });
 
-describe("a bind interrupted after each durable step", () => {
+trimDescribe("a bind interrupted after each durable step", () => {
   const FINISHED: readonly ArchiveCreationStep[] = ["marker-creating", "store-recorded", "catalog-recorded", "catalog-initialized"];
   const PRESERVED: readonly ArchiveCreationStep[] = ["store-created", "catalog-created"];
 
@@ -99,7 +99,7 @@ describe("a bind interrupted after each durable step", () => {
   });
 });
 
-describe("a home that is not safe to use is refused and preserved", () => {
+trimDescribe("a home that is not safe to use is refused and preserved", () => {
   test("an unrecorded store directory", async () => {
     mkdirSync(fixture.storeDir);
     writeFileSync(join(fixture.storeDir, "stranger.txt"), "mine");
@@ -156,7 +156,7 @@ describe("a home that is not safe to use is refused and preserved", () => {
   });
 });
 
-describe("held rows of a previous process", () => {
+trimDescribe("held rows of a previous process", () => {
   const framed = (storeId: string, text: string): string => `OCX-HOLD-1 ${storeId}\n${text.split("\n").filter(Boolean).map(line => `R ${line}\n`).join("")}`;
 
   test("rows in both journal names reach the ledger once, in order, with no journal left", async () => {
@@ -202,7 +202,7 @@ describe("held rows of a previous process", () => {
   });
 });
 
-describe("the directory at the leased path", () => {
+trimDescribe("the directory at the leased path", () => {
   test("a different directory now there is not bound or written", async () => {
     const moved = `${fixture.home}.moved`;
     renameSync(fixture.home, moved);
@@ -218,7 +218,7 @@ describe("the directory at the leased path", () => {
   });
 });
 
-describe("a bind whose home directory is swapped while storage is qualified", () => {
+trimDescribe("a bind whose home directory is swapped while storage is qualified", () => {
   test("publishes no marker into the directory now at the path", () => {
     const moved = `${fixture.home}.moved`;
     const stat = statSync(fixture.home, { bigint: true });
@@ -246,7 +246,7 @@ describe("a bind whose home directory is swapped while storage is qualified", ()
   });
 });
 
-describe("a ledger the worker proved absent", () => {
+trimDescribe("a ledger the worker proved absent", () => {
   test("a file placed at its path before activation is refused and left alone", async () => {
     const outcome = await start(true);
     if (outcome.kind !== "bound") throw new Error("the startup should bind");
@@ -280,7 +280,7 @@ describe("a ledger the worker proved absent", () => {
   });
 });
 
-describe("the grant that lets a started home activate its appender", () => {
+trimDescribe("the grant that lets a started home activate its appender", () => {
   const notReplayed = expect.objectContaining({ code: "EJOURNAL_NOT_REPLAYED" });
   const planted = (storeId: string, text: string): void => {
     writeFileSync(join(fixture.home, `usage-replay-${storeId}.pending`), `OCX-HOLD-1 ${storeId}\nR ${text}`, { mode: 0o600 });
@@ -352,7 +352,7 @@ describe("the grant that lets a started home activate its appender", () => {
   });
 });
 
-describe("an in-process replay beside a startup worker", () => {
+trimDescribe("an in-process replay beside a startup worker", () => {
   test("is refused while the worker runs, and each held row lands once", async () => {
     writeFileSync(fixture.ledger, LEDGER);
     const binding = fixture.bound();
@@ -371,7 +371,7 @@ describe("an in-process replay beside a startup worker", () => {
   });
 });
 
-describe("which ledger may be bound", () => {
+trimDescribe("which ledger may be bound", () => {
   const markerless = (): string[] => [existsSync(join(fixture.home, "usage-store.json")), existsSync(fixture.storeDir)].map(String);
 
   test("a ledger with a second hard link leaves a markerless home untouched and unbound", async () => {
@@ -407,7 +407,7 @@ describe("which ledger may be bound", () => {
   });
 });
 
-describe("a startup cancelled after the worker decided", () => {
+trimDescribe("a startup cancelled after the worker decided", () => {
   test("never returns unbound, so a caller cannot choose the plain appender after shutdown began", async () => {
     writeFileSync(fixture.ledger, LEDGER);
     const spawn = (): Worker => {

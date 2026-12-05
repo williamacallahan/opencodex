@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect } from "bun:test";
 import { deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
 import { settleLedgerTrim } from "../../src/usage/ledger-retention";
 import { publishSegment } from "../helpers/published-segment";
-import { TrimHome } from "../helpers/trim-home";
+import { TrimHome, trimTest } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 beforeEach(() => fixture.setup());
@@ -14,7 +14,7 @@ afterEach(async () => {
 
 const T0 = Date.UTC(2026, 10, 30);
 
-test("a retirement whose permission is withdrawn by the time its transaction holds the write lock records nothing", () => {
+trimTest("a retirement whose permission is withdrawn by the time its transaction holds the write lock records nothing", () => {
   const owner = fixture.ownerCatalog(fixture.bound());
   const raw = publishSegment(fixture, owner, { rows: { known: true, firstMs: T0, lastMs: T0 } });
   const due = owner.nextArchiveExpiry()!.expiresAfterMs + 1;

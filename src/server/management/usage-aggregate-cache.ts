@@ -13,6 +13,7 @@ import {
 import {
   readUsageFilterCandidates,
   usageFilterIndexExtendable,
+  usageFilterIndexPath,
   UsageFilterIndexRebuildNeededError,
   UsageFilterIndexObsoleteIngestError,
   readUsageFilterCandidatesPassive,
@@ -25,6 +26,7 @@ import {
   type UsageFilterIndexSnapshot,
   type UsageFilterQueryStats,
 } from "../../usage/filter-index";
+import { beginUsageFilterIndexScan } from "../../usage/filter-index-reader";
 import { carriedAcrossAdjacentCut, revisionBirthNs } from "../../usage/adjacent-cut-read";
 import { isPassiveRead } from "../../lib/passive-read";
 import { getConfigDir } from "../../config/paths";
@@ -961,6 +963,7 @@ async function refreshFilteredAggregate(
     const answer = backgroundFilteredAnswer(key, filter, window, onBuilt);
     if (answer) return answer;
   }
+  const endScan = beginUsageFilterIndexScan(usageFilterIndexPath(getConfigDir()));
   try {
     return await withFilterIndexRetry(async () => {
       const overlayVersion = userCostOverlayVersion();
@@ -1035,6 +1038,8 @@ async function refreshFilteredAggregate(
         rebuildFilteredAggregateStreaming(key, filter, window, userCostOverlayVersion(), currentTimeZone()));
     }
     throw error;
+  } finally {
+    endScan?.();
   }
 }
 

@@ -610,24 +610,40 @@ describe("backing file identity", () => {
     expect((failure as SpendLedgerOwnerError).code).toBe("SPEND_LEDGER_OWNER_NOT_HELD");
   });
 
+  function isWindowsRenameDenied(error: unknown): boolean {
+    return process.platform === "win32" && error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+
   test("a directory that disappears or is replaced while ownership is taken fails typed and leaks no lock", () => {
     const moved = `${home}.moved`;
     mkdirSync(home, { recursive: true });
     for (const replace of [false, true]) {
+      const setup: { outcome?: "rename denied" | "change staged" } = {};
       setSpendLedgerOwnerAfterLockForTest(() => {
-        renameSync(home, moved);
+        try { renameSync(home, moved); }
+        catch (error) {
+          if (isWindowsRenameDenied(error)) setup.outcome = "rename denied";
+          throw error;
+        }
         if (replace) {
           // A look-alike lock file, so only the identity comparison can tell the directories apart.
           mkdirSync(home, { mode: 0o700 });
           writeFileSync(join(home, SPEND_LEDGER_OWNER_FILENAME), "");
         }
+        setup.outcome = "change staged";
       });
       try {
         expect(() => acquireSpendLedgerOwner(home)).toThrow(expect.objectContaining({ code: "SPEND_LEDGER_OWNER_UNAVAILABLE" }));
       } finally {
         setSpendLedgerOwnerAfterLockForTest(undefined);
       }
-      if (replace) rmSync(home, { recursive: true });
+      if (setup.outcome === "rename denied") {
+        // The identical move must work once failed acquisition has closed the database.
+        renameSync(home, moved);
+      } else {
+        expect(setup.outcome).toBe("change staged");
+        if (replace) rmSync(home, { recursive: true });
+      }
       renameSync(moved, home);
       // A lock leaked by the failed attempt would make this one report the home as busy.
       const lease = acquireSpendLedgerOwner(home);
@@ -639,14 +655,22 @@ describe("backing file identity", () => {
   test("rejects held-ownership and minted-storage assertions when the directory is replaced after lock acquisition", () => {
     const lease = acquireSpendLedgerOwner(home);
     const storage = mintSpendLedgerStorage(SPEND_LEDGER_JOURNAL_FILENAME);
+    const moved = join(root, "moved-after-lock");
+    let verifyMoveAfterRelease = false;
     try {
       assertSpendLedgerOwnerHeld(home);
       assertStorageOwned(storage);
 
-      const moved = join(root, "moved-after-lock");
       const otherTarget = join(root, "symlink-target");
       mkdirSync(otherTarget, { recursive: true });
-      renameSync(home, moved);
+      try { renameSync(home, moved); }
+      catch (error) {
+        if (!isWindowsRenameDenied(error)) throw error;
+        assertSpendLedgerOwnerHeld(home);
+        assertStorageOwned(storage);
+        verifyMoveAfterRelease = true;
+        return;
+      }
       try {
         expect(() => assertSpendLedgerOwnerHeld(home)).toThrow(expect.objectContaining({ code: "SPEND_LEDGER_OWNER_NOT_HELD" }));
         expect(() => assertStorageOwned(storage)).toThrow(expect.objectContaining({ code: "SPEND_LEDGER_OWNER_NOT_HELD" }));
@@ -660,6 +684,10 @@ describe("backing file identity", () => {
       }
     } finally {
       lease.release();
+      if (verifyMoveAfterRelease) {
+        renameSync(home, moved);
+        renameSync(moved, home);
+      }
     }
   });
 });

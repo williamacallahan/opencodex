@@ -32,6 +32,7 @@ export interface SpendLedgerOwnerLease {
 
 interface ActiveOwner {
   readonly home: string;
+  readonly directory: string;
   /** Device and inode of the directory when the lease was taken. */
   readonly homeIdentity: { readonly dev: bigint; readonly ino: bigint };
   readonly database: Database;
@@ -231,7 +232,7 @@ export function acquireSpendLedgerOwner(configDir = getConfigDir()): SpendLedger
     );
   }
 
-  activeOwner = { home: prepared.home, homeIdentity, database, references: 1 };
+  activeOwner = { home: prepared.home, directory: prepared.directory, homeIdentity, database, references: 1 };
   ownerGeneration += 1;
   const owner = activeOwner;
   for (const hook of acquiredHooks) {
@@ -345,7 +346,7 @@ export function mintSpendLedgerStorage(fileName: string): SpendLedgerStorage {
   // The token is deliberately empty: everything trustworthy about it is held here, under its
   // identity, where a spread cannot reach.
   const token = Object.freeze({}) as unknown as SpendLedgerStorage;
-  mintedStorage.set(token, { path: join(home, fileName), generation, home, homeIdentity: owner.homeIdentity });
+  mintedStorage.set(token, { path: join(owner.directory, fileName), generation, home, homeIdentity: owner.homeIdentity });
   return token;
 }
 

@@ -368,7 +368,7 @@ function registerKeptSidecars(dir: string, path: string): void {
  */
 function peekIndexFile(path: string, requireCompleteSchema: boolean): "fresh" | "current" | "foreign" | "refused" | "walStateMissing" {
   try {
-    return withUsageFilterIndexReader(path, db => {
+    const state = withUsageFilterIndexReader(path, db => {
       // Before classifying, which reads any failure as "not ours": a WAL database whose sidecars are
       // gone cannot be opened read-only at all, and that is a different answer from a foreign file.
       try {
@@ -382,6 +382,8 @@ function peekIndexFile(path: string, requireCompleteSchema: boolean): "fresh" | 
       if (!hasCurrentStamp(db)) return "refused";
       return requireCompleteSchema && !schemaIsCurrent(db) ? "refused" : "current";
     });
+    if (state === "foreign" || state === "refused") closeUsageFilterIndexReader();
+    return state;
   } catch (error) {
     if (isBusyError(error)) throw error;
     return errorCode(error) === "SQLITE_CANTOPEN" ? "walStateMissing" : "refused";
@@ -872,6 +874,7 @@ function recordSourceInvalidation(revision: UsageLogRevision | null): void {
   const path = usageFilterIndexPath(dir);
   if (!existsSync(path)) return; // no index yet: its first ingest reads the file as it is now
   const ticket = ++invalidationTicket;
+  console.log("[diagnostic] ledger revision", { pid: process.pid, ticket, size: revision.size, mtimeMs: revision.mtimeMs, ctimeMs: revision.ctimeMs, ino: revision.ino, birthtimeMs: revision.birthtimeMs, passive: isPassiveRead() });
   // A passive read opens no write connection and schedules nothing: the mark waits for a writer.
   pendingInvalidations.set(path, isPassiveRead() ? { ticket, home: dir } : { ticket });
   if (!isPassiveRead()) persistSourceInvalidation(dir, path, ticket, RECLAIM_BUSY_FIRST_DELAY_MS);
@@ -886,6 +889,7 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
       // Durable on return: after a reboot, a ledger that shrank and regrew could otherwise look valid.
       withDurableCommit(db, () => db.query(`INSERT INTO ${META_TABLE} (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`)
         .run(META_KEYS.sourceInvalidations));
+      console.log("[diagnostic] invalidation committed", { pid: process.pid, ticket, pending, total: sourceInvalidations(db) });
     } finally { db.close(); }
     if (pendingInvalidations.get(path)?.ticket === ticket) pendingInvalidations.delete(path);
   } catch (error) {
@@ -1549,7 +1553,10 @@ export async function readUsageFilterCandidates(
  * fence forever.
  */
 function issueDeclineTicket(path: string): void {
-  pendingInvalidations.set(path, { ticket: ++invalidationTicket, home: getConfigDir() });
+  const ticket = ++invalidationTicket;
+  const revision = liveObservations.get(path)?.observed;
+  console.log("[diagnostic] index observation", { pid: process.pid, ticket, size: revision?.size, mtimeMs: revision?.mtimeMs, ctimeMs: revision?.ctimeMs, ino: revision?.ino, birthtimeMs: revision?.birthtimeMs, passive: isPassiveRead() });
+  pendingInvalidations.set(path, { ticket, home: getConfigDir() });
 }
 
 const shorterOf = (left: UsageLogRevision | null, right: UsageLogRevision): UsageLogRevision =>

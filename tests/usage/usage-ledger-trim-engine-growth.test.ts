@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { closeSync, openSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { usageLedgerTrimPreparationHeadroom } from "../../src/usage/retention-contract";
@@ -10,7 +10,7 @@ import {
 import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage/ledger-append-io";
 import { prepareTrim, type TrimCheckpoint, type TrimInput } from "../../src/usage/ledger-retention-engine";
 import { FENCED_DELTA_LIMIT_BYTES } from "../../src/usage/retention-contract";
-import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, row, rowsFrom } from "../helpers/trim-home";
+import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, row, rowsFrom, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 
@@ -43,7 +43,7 @@ const growDuringPrefix = (bytes: number): ((name: TrimCheckpoint) => void) => {
   };
 };
 
-describe("growth while a trim is prepared", () => {
+trimDescribe("growth while a trim is prepared", () => {
   const allowance = FENCED_DELTA_LIMIT_BYTES + usageLedgerTrimPreparationHeadroom(MAX_BYTES);
 
   test("growth beyond the preparation headroom and the fenced delta still defers and leaves the ledger as it was", async () => {
@@ -73,7 +73,7 @@ describe("growth while a trim is prepared", () => {
   });
 });
 
-describe("the staged prefix between its hash check and the rename", () => {
+trimDescribe("the staged prefix between its hash check and the rename", () => {
   test("a same-length rewrite in place is not published", async () => {
     let rewritten = false;
     const { binding, input } = stage(name => {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -11,7 +11,7 @@ import { runLedgerTrim, runLedgerTrimResolution } from "../../src/usage/ledger-r
 import { prepareTrim } from "../../src/usage/ledger-retention-engine";
 import type { TrimCheckpoint } from "../../src/usage/ledger-retention-engine";
 import type { ResolveOutcome } from "../../src/usage/ledger-retention-resolve";
-import { ARCHIVE_MOUNT, HOME_MOUNT, MAX_BYTES, TrimHome, rowsFrom, testWorker } from "../helpers/trim-home";
+import { ARCHIVE_MOUNT, HOME_MOUNT, MAX_BYTES, TrimHome, rowsFrom, testWorker, trimDescribe } from "../helpers/trim-home";
 
 const REPO = join(import.meta.dir, "..", "..");
 const fixture = new TrimHome();
@@ -107,7 +107,7 @@ const stage = () => {
   return fixture.bound();
 };
 
-describe("a process killed at each durable boundary", () => {
+trimDescribe("a process killed at each durable boundary", () => {
   test.each([
     ["the operation begins", "preparing", "aborted"],
     ["the prefix object is recorded", "prefix-recorded", "aborted"],
@@ -188,7 +188,7 @@ describe("a process killed at each durable boundary", () => {
   });
 });
 
-describe("a trim invoked over a cutover that already happened", () => {
+trimDescribe("a trim invoked over a cutover that already happened", () => {
   test("defers without appending, whatever the ledger's size, and the resolution then finishes the operation", async () => {
     const binding = stage();
     killedAt("renamed");
@@ -209,7 +209,7 @@ describe("a trim invoked over a cutover that already happened", () => {
   });
 });
 
-describe("resolution proves which ledger is live", () => {
+trimDescribe("resolution proves which ledger is live", () => {
   const replaceLedger = (): void => {
     writeFileSync(join(fixture.home, "replacement.tmp"), rowsFrom(0, 3));
     renameSync(join(fixture.home, "replacement.tmp"), fixture.ledger);
@@ -240,7 +240,7 @@ describe("resolution proves which ledger is live", () => {
   });
 });
 
-describe("cleanup of an aborted operation", () => {
+trimDescribe("cleanup of an aborted operation", () => {
   test("a kill between the unlink and the directory sync is finished and confirmed by the next start", () => {
     const binding = stage();
     const original = readFileSync(fixture.ledger);
@@ -254,7 +254,7 @@ describe("cleanup of an aborted operation", () => {
   });
 });
 
-describe("object ids read from the catalog", () => {
+trimDescribe("object ids read from the catalog", () => {
   test("an id that is a path makes resolution refuse and a file outside the store survives", () => {
     stage();
     killedAt("preparing");
@@ -287,7 +287,7 @@ describe("object ids read from the catalog", () => {
   });
 });
 
-describe("entries in a bound store directory", () => {
+trimDescribe("entries in a bound store directory", () => {
   test("a segment-shaped file the catalog does not account for is refused by its bare name", () => {
     stage();
     const name = `segment-${randomUUID()}.jsonl`;
@@ -317,7 +317,7 @@ describe("entries in a bound store directory", () => {
   });
 });
 
-describe("a catalog transaction cut off in the middle", () => {
+trimDescribe("a catalog transaction cut off in the middle", () => {
   test("is rolled back by an owner open inside the worker", () => {
     const binding = stage();
     const child = runChild(HOT_JOURNAL_CHILD);

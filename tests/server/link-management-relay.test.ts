@@ -357,6 +357,10 @@ describe("Remote Link management relay on the Home", () => {
       // The Home's own reads build its summary and the usage index before the ledger shrinks.
       expect((await homeRead("?range=30d")).status).toBe(200);
       expect((await homeRead(scenario === "cold key filter" ? "?range=30d&apiKeyId=other-key" : own)).status).toBe(200);
+      const baseline = new Database(usageFilterIndexPath(testHome), { readonly: true });
+      try {
+        console.log("[diagnostic] before truncation", scenario, baseline.query("SELECT value FROM usage_filter_index_meta WHERE key = 'source_invalidations'").get());
+      } finally { baseline.close(); }
       writeFileSync(ledger, rows.slice(0, 10).join(""));
       const indexPath = usageFilterIndexPath(testHome);
       const indexBytes = () => ["", "-wal"].map(suffix => {

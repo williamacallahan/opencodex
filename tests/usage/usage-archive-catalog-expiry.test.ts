@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { writeArchiveTotals, writeSegment } from "../helpers/usage-archive-rows";
@@ -12,7 +12,7 @@ import { deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
 import { settleLedgerTrim } from "../../src/usage/ledger-retention";
 import { RowTimeBounds, revisionOf } from "../../src/usage/ledger-retention-files";
 import { publishSegment } from "../helpers/published-segment";
-import { TrimHome, row } from "../helpers/trim-home";
+import { TrimHome, row, trimDescribe } from "../helpers/trim-home";
 import { FIRST_AT, HOUR, archiveGet, attachTotals, catalogRows, rowsGet } from "../helpers/usage-catalog-http";
 
 const fixture = new TrimHome();
@@ -67,7 +67,7 @@ function removeObjects(segmentId: string): void {
 
 const candidateOf = (owner: ArchiveCatalog, segment: PublishedSegment) => owner.archiveExpiryCandidate(segment.segmentId)!;
 
-describe("when a prefix may expire", () => {
+trimDescribe("when a prefix may expire", () => {
   test("the youngest raw row and the seal time both protect the prefix", () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     // Every row is far older than the seal: the seal time starts the 31 days.
@@ -105,7 +105,7 @@ describe("when a prefix may expire", () => {
   });
 });
 
-describe("retiring a segment", () => {
+trimDescribe("retiring a segment", () => {
   test("retirement removes membership, keeps the receipt, and keeps a legacy copy withheld", async () => {
     const binding = fixture.bound();
     const owner = fixture.ownerCatalog(binding);
@@ -236,7 +236,7 @@ describe("retiring a segment", () => {
   });
 });
 
-describe("what blocks or withholds a retirement", () => {
+trimDescribe("what blocks or withholds a retirement", () => {
   test("a retirement is refused while any trim is pending", () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     const first = publishSealedAt(owner, T0, T0 - DAY);
@@ -286,7 +286,7 @@ describe("what blocks or withholds a retirement", () => {
   });
 });
 
-describe("legacy files beside a retired span", () => {
+trimDescribe("legacy files beside a retired span", () => {
   /** Retire a segment holding `catalogRows(0, 40)` and remove its objects, leaving only the retired span. */
   async function retireCatalogRows(): Promise<void> {
     const owner = fixture.ownerCatalog(fixture.bound());

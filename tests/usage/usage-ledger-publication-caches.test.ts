@@ -442,7 +442,7 @@ describe("warm readers stop serving retired rows", () => {
     expect((await archiveQueryModule.readArchiveListing()).liveLedgerPresent).toBe(true);
   });
 
-  test("an archive answer that crossed a cutover is a retryable 503, never a retired head with a successor minimum", async () => {
+  trimTest("an archive answer that crossed a cutover is a retryable 503, never a retired head with a successor minimum", async () => {
     writeFileSync(ledger(), lines("old", 3));
     const window = "since=2026-08-01T00:00:00.000Z&until=2026-08-01T06:00:00.000Z";
     const realListing = archiveQueryModule.readArchiveListing;

@@ -14,6 +14,7 @@ import { clearPoolRotationState } from "../../src/codex/pool-rotation";
 import { resetCodexRoutingForManualSelection } from "../../src/codex/routing/active-account";
 import { handleResponses, handleResponsesCompact } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
+import { settleBackgroundWork } from "../../src/lib/background-work";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 
@@ -71,6 +72,7 @@ beforeEach(() => {
   }) as typeof fetch;
 });
 afterEach(async () => {
+  await settleBackgroundWork();
   globalThis.fetch = realFetch; release(); clear();
   await drainAndRemoveFixtureRoots({ roots: [{ path: home }], restoreEnvironment: () => {
     homeKeys.forEach((key, index) => { if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index]; });

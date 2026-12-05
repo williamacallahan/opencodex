@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { archiveHostCapable } from "../helpers/archive-host";
 
-test("a trim opening whose commit succeeded but reply failed remains owed", async () => {
+test.skipIf(!archiveHostCapable)("a trim opening whose commit succeeded but reply failed remains owed", async () => {
   const previous = process.env.OPENCODEX_HOME;
   const safeHome = mkdtempSync(join(tmpdir(), "ocx-begin-uncertain-"));
   process.env.OPENCODEX_HOME = safeHome;

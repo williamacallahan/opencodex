@@ -1,5 +1,5 @@
 import { appendRows, getJson, trimOnce } from "../helpers/usage-catalog-http";
-import { TrimHome } from "../helpers/trim-home";
+import { TrimHome, trimTest } from "../helpers/trim-home";
 import { activateFencedLedgerAppends, appendFencedLedgerRow, deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
 import { openRequestHistoryIndexSync, rebuildRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { computeRoutingAnalytics } from "../../src/routing/analytics";
@@ -224,7 +224,7 @@ function holdBuild() {
 }
 
 for (const scenario of ["install", "second cut", "changed bytes", "restart", "a read during the cutover", "a failed rebuild"] as const) {
-  test(`a verified cut serves translated request history: ${scenario}`, async () => {
+  trimTest(`a verified cut serves translated request history: ${scenario}`, async () => {
     const fixture = new TrimHome();
     fixture.setup();
     let build: ReturnType<typeof holdBuild> | undefined;
@@ -301,7 +301,7 @@ for (const scenario of ["install", "second cut", "changed bytes", "restart", "a 
   }, 30_000);
 }
 
-test("a read served from the carried index starts no integrity check", async () => {
+trimTest("a read served from the carried index starts no integrity check", async () => {
   const fixture = new TrimHome();
   // An interval of zero makes every inspection of a verified index eligible to start a check, so any check the carried read starts shows up in the count.
   let created = 0;

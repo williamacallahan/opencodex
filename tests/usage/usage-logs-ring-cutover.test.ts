@@ -20,7 +20,7 @@ import { ManagementRequest } from "../helpers/management-auth";
 import { currentSpendLedgerOwnerGeneration } from "../../src/lib/spend-ledger-owner";
 import { statSync } from "node:fs";
 import { log } from "../helpers/request-log-entry";
-import { MAX_BYTES, HOME_MOUNT, TrimHome, idsIn, row, testWorker } from "../helpers/trim-home";
+import { MAX_BYTES, HOME_MOUNT, TrimHome, idsIn, row, testWorker, trimDescribe } from "../helpers/trim-home";
 
 const config: OcxConfig = { port: 0, hostname: "127.0.0.1", defaultProvider: "test", providers: {} };
 const fixture = new TrimHome();
@@ -77,6 +77,7 @@ async function trimWhileLogging(label: string): Promise<void> {
 /** What the ring must hold after a cut: the managed rows still in the live file, in file order. */
 const survivorsInLedger = (): string[] => idsIn(readFileSync(fixture.ledger)).filter(managed);
 
+trimDescribe("the Logs ring across cuts", () => {
 describe.each([
   ["after one cut", true],
   ["after two cuts with no read between them", false],
@@ -129,8 +130,9 @@ describe.each([
     expect(snapshot.bytes).toBe(ring.reduce((total, entry) => total + Buffer.byteLength(JSON.stringify(entry), "utf8"), 0));
   });
 });
+});
 
-describe("a restart that rolls back an interrupted trim", () => {
+trimDescribe("a restart that rolls back an interrupted trim", () => {
   test("keeps the cut the earlier publication proved, so a later cut drops only archived rows", async () => {
     writeFileSync(fixture.ledger, [row("boot-0"), row("dup"), row("boot-1")].join(""));
     const binding = fixture.bound();
@@ -166,7 +168,7 @@ describe("a restart that rolls back an interrupted trim", () => {
   });
 });
 
-describe("one frozen log object inserted twice", () => {
+trimDescribe("one frozen log object inserted twice", () => {
   const sharedRow = () => Object.freeze(log({ requestId: "ev-shared", client: "unknown", timestamp: Date.now() }));
   const runTrim = async (): Promise<void> => {
     expect((await runLedgerTrim({ home: fixture.home, maxBytes: MAX_BYTES }, { spawn: testWorker })).kind).toBe("published");

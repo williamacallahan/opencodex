@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +18,7 @@ import {
 } from "../../src/usage/ledger-retention-engine";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { resolvePendingTrim } from "../../src/usage/ledger-retention-resolve";
-import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, idsIn, row, rowsFrom, sha } from "../helpers/trim-home";
+import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, idsIn, row, rowsFrom, sha, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 
@@ -72,7 +72,7 @@ const published = (outcome: FinalizeOutcome) => {
 };
 const segmentBytes = (binding: BoundArchiveBinding, segmentId: string): Buffer => readFileSync(join(binding.storeDir, `segment-${segmentId}.jsonl`));
 
-describe("trim planning", () => {
+trimDescribe("trim planning", () => {
   test("a ledger exactly at the ceiling is left alone and no operation begins", async () => {
     const { binding, input } = stage({ rows: 0 });
     const body = rowsFrom(0, 1000);
@@ -130,7 +130,7 @@ describe("trim planning", () => {
   });
 });
 
-describe("a trim that publishes", () => {
+trimDescribe("a trim that publishes", () => {
   test("keeps a row-aligned successor within the ceiling and P followed by S is the source at the fence", async () => {
     const { binding, input } = stage();
     activateFencedLedgerAppends();
@@ -254,7 +254,7 @@ describe("a trim that publishes", () => {
   });
 });
 
-describe("a trim that stops before the rename", () => {
+trimDescribe("a trim that stops before the rename", () => {
   const hookAt = (target: TrimCheckpoint, act: (binding: BoundArchiveBinding, catalog: ArchiveCatalog) => void) => {
     const state: { binding?: BoundArchiveBinding; catalog?: ArchiveCatalog } = {};
     return { state, checkpoint: (name: TrimCheckpoint): void => { if (name === target) act(state.binding!, state.catalog!); } };
@@ -322,7 +322,7 @@ describe("a trim that stops before the rename", () => {
   });
 });
 
-describe("a lease whose cell reads zero", () => {
+trimDescribe("a lease whose cell reads zero", () => {
   /** A catalog and an engine input both under a worker-style authority, so zeroing the cell cancels them as a release would. */
   function workerStaged(zeroAt: TrimCheckpoint) {
     writeFileSync(fixture.ledger, rowsFrom(0, 1300));
@@ -361,7 +361,7 @@ describe("a lease whose cell reads zero", () => {
   });
 });
 
-describe("row times follow the scanner's rules", () => {
+trimDescribe("row times follow the scanner's rules", () => {
   async function publishedRows(ledger: Buffer) {
     const { binding, input } = stage();
     writeFileSync(fixture.ledger, ledger);
@@ -382,7 +382,7 @@ describe("row times follow the scanner's rules", () => {
   });
 });
 
-describe("a ledger path that is not a regular file", () => {
+trimDescribe("a ledger path that is not a regular file", () => {
   test("a FIFO there defers the trim instead of blocking the worker", async () => {
     const { input } = stage();
     unlinkSync(fixture.ledger);
@@ -391,7 +391,7 @@ describe("a ledger path that is not a regular file", () => {
   });
 });
 
-describe("an abort that committed", () => {
+trimDescribe("an abort that committed", () => {
   test("is not undone by a cleanup that then fails: the outcome is a deferral, cleanup is outstanding, and the old ledger resumes", async () => {
     const { binding, input } = stage({
       checkpoint: name => { if (name === "object-unlinked") throw Object.assign(new Error("the directory sync failed"), { code: "EIO" }); },
@@ -408,7 +408,7 @@ describe("an abort that committed", () => {
   });
 });
 
-describe("an unexpected failure while cleaning up after a committed abort", () => {
+trimDescribe("an unexpected failure while cleaning up after a committed abort", () => {
   test("is carried as a defect beside an outstanding cleanup, so the caller can resume first and raise it after", async () => {
     const { input } = stage({ checkpoint: name => { if (name === "object-unlinked") throw new TypeError("a programming error"); } });
     activateFencedLedgerAppends();
@@ -421,7 +421,7 @@ describe("an unexpected failure while cleaning up after a committed abort", () =
   });
 });
 
-describe("a prefix that gains a second link after staging", () => {
+trimDescribe("a prefix that gains a second link after staging", () => {
   test("fails verification and is not removed", async () => {
     const hook = { binding: undefined as BoundArchiveBinding | undefined, catalog: undefined as ArchiveCatalog | undefined };
     const staged = stage({
@@ -436,7 +436,7 @@ describe("a prefix that gains a second link after staging", () => {
   });
 });
 
-describe("the marker scope of the binding inspection", () => {
+trimDescribe("the marker scope of the binding inspection", () => {
   test("never opens the catalog, whatever state the marker is in", () => {
     const binding = fixture.bound();
     expect(inspectArchiveBinding(fixture.home, "marker")).toMatchObject({ state: "bound", storeId: binding.storeId });
@@ -462,7 +462,7 @@ describe("the marker scope of the binding inspection", () => {
   });
 });
 
-describe("a lease authority for another home", () => {
+trimDescribe("a lease authority for another home", () => {
   test("is refused by the catalog, the rollback and the binding recovery, and nothing in this home changes", () => {
     const { binding } = stage();
     const other = realpathSync(mkdtempSync(join(tmpdir(), "ocx-trim-other-")));
@@ -478,7 +478,7 @@ describe("a lease authority for another home", () => {
   });
 });
 
-describe("inputs that do not belong together", () => {
+trimDescribe("inputs that do not belong together", () => {
   const trimTables = (path: string): string => {
     const db = new Database(path, { readonly: true });
     try {

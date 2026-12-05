@@ -34,6 +34,21 @@ interface BorrowedReader {
 }
 
 let current: OpenReader | null = null;
+const activeScans = new Map<string, number>();
+
+/** An unleased Windows aggregate may keep its connection between pages, but never after its last scan. */
+export function beginUsageFilterIndexScan(path: string): (() => void) | undefined {
+  if (process.platform !== "win32" || hasSpendLedgerOwnerForHome(dirname(dirname(path)))) return;
+  activeScans.set(path, (activeScans.get(path) ?? 0) + 1);
+  return () => {
+    const remaining = activeScans.get(path)! - 1;
+    if (remaining > 0) activeScans.set(path, remaining);
+    else {
+      activeScans.delete(path);
+      if (current?.path === path) closeUsageFilterIndexReader();
+    }
+  };
+}
 
 function closeQuietly(db: Database): void {
   try { db.close(true); } catch { /* the file may already be gone; the connection is released either way */ }
@@ -64,7 +79,7 @@ function borrow(path: string): BorrowedReader {
   }
   closeUsageFilterIndexReader();
   // Without a file identity or a Windows home lease, release the file at the end of the borrow.
-  const oneShot = before.ino === 0n || (process.platform === "win32" && !hasSpendLedgerOwnerForHome(dirname(dirname(path))));
+  const oneShot = before.ino === 0n || (process.platform === "win32" && !activeScans.has(path) && !hasSpendLedgerOwnerForHome(dirname(dirname(path))));
   const db = new Database(path, { readonly: true });
   try {
     const after = statSync(path, { bigint: true });

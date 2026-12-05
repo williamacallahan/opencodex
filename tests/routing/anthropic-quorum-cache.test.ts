@@ -4,9 +4,8 @@ import { rotateAnthropicAccountOn429 } from "../helpers/anthropic-shared-quota";
  *
  * `hasAnthropicFailoverQuorum` decides whether an Anthropic request records the account that
  * served it, so it runs on the INITIAL resolution of ordinary traffic -- not only after a 429.
- * `getAccountSet` goes through `loadAuthStore`, which has no cache: it chmods the config dir,
- * chmods the secret, reads the whole file and normalizes it on every call. An uncached predicate
- * therefore puts a synchronous file read in front of every Anthropic turn.
+ * A quorum hit skips `getAccountSet` entirely. A miss consults the auth store, whose own
+ * signature cache can serve the roster without reading the file.
  *
  * The generic module already solved this with a TTL-bounded count cache. These tests pin the same
  * three properties for the Anthropic twin: the read is shared inside the window, a fresh login is
@@ -25,7 +24,7 @@ import {
   hasAnthropicFailoverQuorum,
   resetAnthropicRoutingForManualSelection,
 } from "../../src/oauth/anthropic-routing";
-import { getAccountSet, markAccountNeedsReauth, removeAccount, saveCredential } from "../../src/oauth/store";
+import { clearAuthStoreCacheForTests, getAccountSet, markAccountNeedsReauth, removeAccount, saveCredential } from "../../src/oauth/store";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const originalHome = process.env.OPENCODEX_HOME;
@@ -83,6 +82,8 @@ function authReadCount(): number {
 }
 
 function markStoreUnread(): void {
+  // A quorum miss must reach disk during this observation; leave the quorum cache untouched.
+  clearAuthStoreCacheForTests();
   authReadsBefore = authReadCount();
 }
 
@@ -94,9 +95,7 @@ describe("Anthropic failover quorum cache", () => {
   test("a burst of requests inside the TTL window shares one store read", async () => {
     const start = Date.now();
     await seed(2);
-    // Prime the cache, then prove the next calls do not touch the file at all. This asserts
-    // ZERO reads during hits, not one read per fill: a fill is getAccountSet plus up to two
-    // getAccountCredential calls through isPoolCredentialUsable, each a store read.
+    // The primed quorum alone must serve this burst even with a cold auth store.
     expect(hasAnthropicFailoverQuorum(start)).toBe(true);
     markStoreUnread();
     for (let i = 0; i < 25; i++) expect(hasAnthropicFailoverQuorum(start + i)).toBe(true);
@@ -188,8 +187,8 @@ describe("Anthropic failover quorum cache", () => {
     const start = Date.now();
     await seed(5);
     forgetAnthropicFailoverQuorum();
-    const before = authReadCount();
+    markStoreUnread();
     expect(hasAnthropicFailoverQuorum(start)).toBe(true);
-    expect(authReadCount() - before).toBe(1);
+    expect(authReadCount() - authReadsBefore).toBe(1);
   });
 });

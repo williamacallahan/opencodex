@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { closeSync, linkSync, openSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tryFileFlock } from "../../src/lib/file-flock";
@@ -10,7 +10,7 @@ import { settleLedgerTrim } from "../../src/usage/ledger-retention";
 import { lockObjects } from "../../src/usage/ledger-retention-expiry";
 import { revisionOf } from "../../src/usage/ledger-retention-files";
 import { publishSegment } from "../helpers/published-segment";
-import { TrimHome } from "../helpers/trim-home";
+import { TrimHome, trimDescribe } from "../helpers/trim-home";
 import { FIRST_AT, HOUR, archiveGet, attachTotals, catalogRows, rowsGet } from "../helpers/usage-catalog-http";
 
 const fixture = new TrimHome();
@@ -39,7 +39,7 @@ function retiredWithTotals(): { binding: ReturnType<TrimHome["bound"]>; deletion
   return { binding, deletion: owner.pendingArchiveDeletion()! };
 }
 
-describe("archive objects are locked while they are read or removed", () => {
+trimDescribe("archive objects are locked while they are read or removed", () => {
   test("a reader holding an object makes the removal's open answer held until the reader closes", async () => {
     const { binding, deletion } = retiredWithTotals();
     let sawWhileHeld: string | undefined;
@@ -92,7 +92,7 @@ describe("archive objects are locked while they are read or removed", () => {
   });
 });
 
-describe("a verifier that throws releases what it took", () => {
+trimDescribe("a verifier that throws releases what it took", () => {
   /** Whether a reader can still take the totals object, which only a leaked exclusive lock prevents. */
   const readable = (binding: ReturnType<TrimHome["bound"]>, deletion: PendingArchiveDeletion) =>
     withVerifiedArchiveObject(binding, deletion.totals as never, async () => "read");
@@ -112,7 +112,7 @@ describe("a verifier that throws releases what it took", () => {
   });
 });
 
-describe("a catalog object another process holds is a retry for the archive routes", () => {
+trimDescribe("a catalog object another process holds is a retry for the archive routes", () => {
   test.each(["totals", "rows"] as const)("an exclusive holder of a raw object answers the %s request 503 with Retry-After, and a release answers it again", async route => {
     const owner = fixture.ownerCatalog(fixture.bound());
     const content = catalogRows(0, 40);

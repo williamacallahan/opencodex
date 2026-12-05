@@ -1,16 +1,16 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readdirSync } from "node:fs";
 import { inspectArchiveBinding } from "../../src/usage/archive-catalog";
 import { closeArchiveCatalogViews, readArchiveCatalogView, ArchiveCatalogViewError } from "../../src/usage/archive-catalog-read";
 import { publishSegment } from "../helpers/published-segment";
-import { TrimHome } from "../helpers/trim-home";
+import { TrimHome, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 beforeEach(() => fixture.setup());
 afterEach(() => { closeArchiveCatalogViews(); fixture.teardown(); });
 
-describe("the serving thread's catalog reader asks SQLite, not a raw descriptor, whether the catalog is a rollback-journal database", () => {
+trimDescribe("the serving thread's catalog reader asks SQLite, not a raw descriptor, whether the catalog is a rollback-journal database", () => {
   test("a reader refreshes after a cut and answers the listing", () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     expect(readArchiveCatalogView(fixture.home)?.segments).toHaveLength(0);

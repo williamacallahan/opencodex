@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { closeSync, existsSync, linkSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import type { ArchiveExpiryOutcome } from "../../src/usage/ledger-retention-expi
 import type { ExpiryClock } from "../../src/usage/ledger-retention-run";
 import { revisionOf } from "../../src/usage/ledger-retention-files";
 import { publishSegment } from "../helpers/published-segment";
-import { ARCHIVE_MOUNT, HOME_MOUNT, TrimHome, row, testWorker } from "../helpers/trim-home";
+import { ARCHIVE_MOUNT, HOME_MOUNT, TrimHome, row, testWorker, trimDescribe } from "../helpers/trim-home";
 
 const REPO = join(import.meta.dir, "..", "..");
 const fixture = new TrimHome();
@@ -129,7 +129,7 @@ const state = (_staged: Staged) => fixture.durable(fixture.bound(), catalog => (
   publishedOps: catalog.lastTrim()?.phase,
 }));
 
-describe("a fresh process completes only the recorded deletion at every boundary", () => {
+trimDescribe("a fresh process completes only the recorded deletion at every boundary", () => {
   test.each([
     ["the intent is committed", "retired", 1],
     ["the totals object is unlinked", "totals-unlinked", 1],
@@ -194,7 +194,7 @@ describe("a fresh process completes only the recorded deletion at every boundary
   });
 });
 
-describe("readers and builds keep their objects", () => {
+trimDescribe("readers and builds keep their objects", () => {
   test.each(["raw", "totals"] as const)("a verified reader of the %s object in another process keeps it until it closes", async object => {
     const staged = stage();
     const readyFile = join(fixture.home, "reader-ready");
@@ -231,7 +231,7 @@ describe("readers and builds keep their objects", () => {
   });
 });
 
-describe("the cutoff", () => {
+trimDescribe("the cutoff", () => {
   test("an invalid wall reading is refused, and a call refused before the pass is admitted leaves no anchor", async () => {
     const staged = stage();
     expect(await pass(testClock(Number.NaN))).toEqual({ kind: "deferred", removed: 0, reason: "clock-untrusted" });
@@ -273,7 +273,7 @@ describe("the cutoff", () => {
   });
 });
 
-describe("what a pass takes and what it leaves", () => {
+trimDescribe("what a pass takes and what it leaves", () => {
   test("a recorded deletion is not resumed while a trim is unresolved, and completes once the trim settles", async () => {
     const staged = stage();
     expect(expireInChild("retired").signalCode).toBe("SIGKILL");
@@ -321,7 +321,7 @@ describe("what a pass takes and what it leaves", () => {
   }, 30_000);
 });
 
-describe("the store inventory while objects disappear", () => {
+trimDescribe("the store inventory while objects disappear", () => {
   test("a listed name that is unlinked before its check is skipped, and a present unaccounted entry is still refused", () => {
     const staged = stage();
     const binding = fixture.bound();

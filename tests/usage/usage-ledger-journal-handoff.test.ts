@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test";
 import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BoundArchiveBinding } from "../../src/usage/archive-catalog";
@@ -20,7 +20,7 @@ import { runLedgerTrim, settleLedgerTrim } from "../../src/usage/ledger-retentio
 import type { RetentionReply, RetentionRequest } from "../../src/usage/ledger-retention-protocol";
 import type { LedgerResolutionOutcome } from "../../src/usage/ledger-retention-run";
 import { PRELUDE, runJournalChild } from "../helpers/journal-child";
-import { MAX_BYTES, TrimHome, idsIn, row, rowsFrom, testWorker } from "../helpers/trim-home";
+import { MAX_BYTES, TrimHome, idsIn, row, rowsFrom, testWorker, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 let errorSpy: Mock<typeof console.error>;
@@ -59,7 +59,7 @@ function startBound(): BoundArchiveBinding {
 
 const pendingName = (binding: BoundArchiveBinding): string => join(fixture.home, `usage-replay-${binding.storeId}.pending`);
 
-describe("a replay grants an activation only for a resolution that proved the ledger", () => {
+trimDescribe("a replay grants an activation only for a resolution that proved the ledger", () => {
   const refused: LedgerResolutionOutcome[] = [
     { kind: "refused", refusal: "catalog-busy" },
     { kind: "cutover-uncertain", detail: "the ledger path does not name the file this operation expects" },
@@ -100,7 +100,7 @@ describe("a replay grants an activation only for a resolution that proved the le
   });
 });
 
-describe("a replay cannot run beside an appender of the same process", () => {
+trimDescribe("a replay cannot run beside an appender of the same process", () => {
   test("it is refused, both names stay, and the held row still lands when the appender resumes", async () => {
     const binding = startBound();
     const { fence } = freezeLedgerAppends();
@@ -118,7 +118,7 @@ describe("a replay cannot run beside an appender of the same process", () => {
   });
 });
 
-describe("the journal names are checked at every use", () => {
+trimDescribe("the journal names are checked at every use", () => {
   test("an intake removed between two arrivals refuses the second row, counted once and never queued; the first row never lands, the loss is flagged, and shutdown counts it", async () => {
     const binding = startBound();
     const { fence } = freezeLedgerAppends();
@@ -156,7 +156,7 @@ describe("the journal names are checked at every use", () => {
   });
 });
 
-describe("a batch that cannot be removed", () => {
+trimDescribe("a batch that cannot be removed", () => {
   /**
    * Row A lands, and from its hook two more rows are queued and the batch gains a second link: the name still
    * refers to the same inode, so nothing is proved lost, but the batch cannot be removed until the link is gone.
@@ -233,7 +233,7 @@ describe("a batch that cannot be removed", () => {
   });
 });
 
-describe("a second trim while the journal still drains", () => {
+trimDescribe("a second trim while the journal still drains", () => {
   test("is deferred before any worker starts", async () => {
     startBound();
     const { fence } = freezeLedgerAppends();
@@ -254,7 +254,7 @@ describe("a second trim while the journal still drains", () => {
   });
 });
 
-describe("a cutover that cannot freeze", () => {
+trimDescribe("a cutover that cannot freeze", () => {
   test("whose abandon command gets no reply is unresolved, not an ordinary deferral", async () => {
     writeFileSync(fixture.ledger, rowsFrom(0, 1300));
     fixture.bound();
@@ -305,7 +305,7 @@ replay.replayHeldLedgerAppends(bound, outcome);
 process.exit(0);
 `;
 
-describe("a real trim, a kill in the journal apply, and the real resolution before each replay", () => {
+trimDescribe("a real trim, a kill in the journal apply, and the real resolution before each replay", () => {
   test("the archived prefix plus the live ledger hold every row once, with a held row identical to the last surviving one", () => {
     writeFileSync(fixture.ledger, rowsFrom(0, 1300));
     const binding = fixture.bound();
@@ -338,7 +338,7 @@ describe("a real trim, a kill in the journal apply, and the real resolution befo
   });
 });
 
-describe("the first startup anchors a batch before any of its bytes, so a short write and a kill replay one occurrence", () => {
+trimDescribe("the first startup anchors a batch before any of its bytes, so a short write and a kill replay one occurrence", () => {
   const STARTUP_CHILD = `${PRELUDE}
 const retention = await import(repo + "/src/usage/ledger-retention.ts");
 const outcome = await retention.runLedgerStartup({ home: c.home, allowBind: false }, { spawn: () => new Worker(repo + "/tests/helpers/journal-startup-worker.ts", { env: { ...process.env } }) });

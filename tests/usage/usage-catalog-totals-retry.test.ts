@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect } from "bun:test";
 import { entryBuildFailure, queueCatalogBatch, queueCatalogSegmentTotals, setCatalogBuildClockForTests } from "../../src/usage/archive-catalog-entries";
 import { readArchiveListing } from "../../src/usage/archive-query";
 import { settleLedgerTrim } from "../../src/usage/ledger-retention";
 import { publishSegment } from "../helpers/published-segment";
-import { TrimHome, row, testWorker } from "../helpers/trim-home";
+import { TrimHome, row, testWorker, trimTest } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 beforeEach(() => fixture.setup());
@@ -13,7 +13,7 @@ afterEach(async () => {
   fixture.teardown();
 });
 
-test("failed catalog totals remain outstanding until a delayed retry attaches them", async () => {
+trimTest("failed catalog totals remain outstanding until a delayed retry attaches them", async () => {
   let now = 1_000_000;
   setCatalogBuildClockForTests(() => now);
   const binding = fixture.bound();
@@ -29,7 +29,7 @@ test("failed catalog totals remain outstanding until a delayed retry attaches th
   expect((await readArchiveListing(fixture.home)).segments.find(entry => entry.catalog?.raw.segmentId === raw.segmentId)?.catalog?.totals).toBeDefined();
 });
 
-test("a timed-out build is reported and waits for its retry delay", async () => {
+trimTest("a timed-out build is reported and waits for its retry delay", async () => {
   setCatalogBuildClockForTests(() => 1_000_000);
   const binding = fixture.bound();
   const raw = publishSegment(fixture, fixture.ownerCatalog(binding), { content: row("timeout") });
@@ -47,7 +47,7 @@ test("a timed-out build is reported and waits for its retry delay", async () => 
   expect(fixture.durable(binding, catalog => catalog.totalsRecords())).toEqual([]);
 });
 
-test("a segment whose totals build keeps failing stops being counted once its retry delay reaches the cap", async () => {
+trimTest("a segment whose totals build keeps failing stops being counted once its retry delay reaches the cap", async () => {
   let now = 1_000_000;
   setCatalogBuildClockForTests(() => now);
   publishSegment(fixture, fixture.ownerCatalog(fixture.bound()), { content: row("r1") });
@@ -64,7 +64,7 @@ test("a segment whose totals build keeps failing stops being counted once its re
   expect(counts.slice(counts.indexOf(0))).toEqual(counts.slice(counts.indexOf(0)).map(() => 0));
 });
 
-test("segments that keep failing do not take the pass's turns from an older segment that can be built", async () => {
+trimTest("segments that keep failing do not take the pass's turns from an older segment that can be built", async () => {
   let now = 1_000_000;
   setCatalogBuildClockForTests(() => now);
   const binding = fixture.bound();

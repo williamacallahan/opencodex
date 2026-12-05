@@ -16,7 +16,7 @@ import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage
 import { HELD_ROW_LIMIT, JOURNAL_FILE_MAX_BYTES, journalNameState } from "../../src/usage/ledger-append-journal-file";
 import { replayHeldLedgerAppends } from "../../src/usage/ledger-append-replay";
 import { PRELUDE, runJournalChild } from "../helpers/journal-child";
-import { TrimHome, idsIn, row } from "../helpers/trim-home";
+import { TrimHome, idsIn, row, trimDescribe } from "../helpers/trim-home";
 
 const fixture = new TrimHome();
 let errorSpy: Mock<typeof console.error>;
@@ -100,7 +100,7 @@ function replayInFreshProcess(extra: Record<string, unknown> = {}) {
   return runJournalChild(fixture, REPLAY_CHILD, extra);
 }
 
-describe("held rows survive a process kill", () => {
+trimDescribe("held rows survive a process kill", () => {
   test.each(["freeze", "refreeze", "shutdown"] as const)("a row held under the %s route is on the ledger once, in order, after the next start", mode => {
     writeFileSync(fixture.ledger, B1! + B2!);
     fixture.bound();
@@ -137,7 +137,7 @@ describe("held rows survive a process kill", () => {
   });
 });
 
-describe("replay never decides by comparing bytes with the ledger's suffix", () => {
+trimDescribe("replay never decides by comparing bytes with the ledger's suffix", () => {
   test.each([
     ["sealed", 1], ["anchored", 1], ["row-writing", 1], ["row-written", 1], ["row-written", 2], ["unlinked", 1],
   ] as const)("a ledger already ending with the batch's first rows gets each row once when the process dies at %s (%d)", (killAt, killNth) => {
@@ -317,7 +317,7 @@ describe("replay never decides by comparing bytes with the ledger's suffix", () 
   });
 });
 
-describe("a journal name that is lost is told from one that cannot be verified", () => {
+trimDescribe("a journal name that is lost is told from one that cannot be verified", () => {
   const failures = (): number => usageLedgerAppendFailureStats().count;
   const until = async (condition: () => boolean): Promise<void> => {
     for (let waited = 0; waited < 5_000 && !condition(); waited += 2) await new Promise(resolve => setTimeout(resolve, 2));
@@ -417,7 +417,7 @@ describe("a journal name that is lost is told from one that cannot be verified",
   });
 });
 
-describe("the journal while it is pending", () => {
+trimDescribe("the journal while it is pending", () => {
   const failures = (): number => usageLedgerAppendFailureStats().count;
   const until = async (condition: () => boolean): Promise<void> => {
     for (let waited = 0; waited < 5_000 && !condition(); waited += 2) await new Promise(resolve => setTimeout(resolve, 2));

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as archiveQuery from "../../src/usage/archive-query";
 import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -17,7 +17,7 @@ import {
   setUsageLedgerRetention, setUsageLedgerStartupTestOptions, startUsageLedgerRetention, stopUsageLedgerRetention, usageLedgerRetentionStatus,
 } from "../../src/server/usage-ledger-retention";
 import { stopArchiveTotalsStartupBuild } from "../../src/server/usage-archive-totals-schedule";
-import { TrimHome, row, testWorker } from "../helpers/trim-home";
+import { TrimHome, row, testWorker, trimDescribe } from "../helpers/trim-home";
 
 const LIMIT = MIN_USAGE_LEDGER_MAX_BYTES;
 const OWNER_CHILD = join(import.meta.dir, "..", "helpers", "spend-ledger-owner-child.ts");
@@ -118,7 +118,7 @@ async function secondProcessAcquires(): Promise<string> {
   return (JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as { status: string }).status;
 }
 
-describe("usage ledger trim scheduler", () => {
+trimDescribe("usage ledger trim scheduler", () => {
   test("a ledger at its limit is left whole; one row over it is replaced by a suffix of at most 90% and the archive holds the rest", async () => {
     const original = ledgerOf(LIMIT);
     writeFileSync(fixture.ledger, original);
