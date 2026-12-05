@@ -1518,7 +1518,8 @@ function writeFinalRequestLog(
       logCtx.activeAttempt,
       attemptStatus ?? effectiveStatus,
       Date.now() - (logCtx.activeAttemptStartedAt ?? start),
-      preFinishKeyAttemptUsage ?? logCtx.usage,
+      // A key-rotation attempt owns its usage: the request-level total may be a stale parent copy.
+      keyUsageOwners.has(logCtx.activeAttempt) ? preFinishKeyAttemptUsage : logCtx.usage,
     );
     // The final row and its active physical attempt describe the same terminal. Preserve the
     // semantic code on both so detailed attempt telemetry cannot regress to a generic status code.
