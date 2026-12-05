@@ -210,7 +210,8 @@ process could not record yet (the index was write-locked when it saw the change)
 published generation was fully ingested by a rebuild (meta `full_ingest_revision_key`, which an append never moves) from exactly the file revision it
 observed with no other invalidation outstanding: that ingest already read the changed file, whereas a peer's append only
 reads from the boundary and says nothing about earlier bytes, and counting it would void a peer's valid replacement and publish a second one
-(`tests/usage/usage-filter-index-trust.test.ts`). A generation is valid while the two counts are equal: any process adopts it, and only an
+(`tests/usage/usage-filter-index-trust.test.ts`). That drop-or-count decision is made once, under the same write lock as the increment: a
+replacement that published between a separate meta read and the increment (a retried record on a slow-locking filesystem) would otherwise be voided. A generation is valid while the two counts are equal: any process adopts it, and only an
 invalid one is replaced. An invalid generation is never extended or served: the active refresh
 ingests in full, the active reader and every candidate or projected-row page re-check the counts in
 their own read transaction (a page of an invalidated generation throws rather than return partial

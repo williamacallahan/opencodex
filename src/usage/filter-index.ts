@@ -268,6 +268,8 @@ export interface UsageFilterIndexTestHooks {
   afterStagingRegistered?: (info: { dbPath: string; generation: string }) => void | Promise<void>;
   /** Runs inside the staging transaction, between the registry and lease writes. */
   betweenStagingWrites?: (info: { dbPath: string; generation: string }) => void;
+  /** Runs when a deferred invalidation record has opened the index, before it decides and writes under the lock. */
+  beforeInvalidationRecord?: (info: { dbPath: string }) => void;
   /** Runs after a reclamation pre-check, before its write transaction takes the lock. */
   betweenReclaimCheckAndLock?: (info: { dbPath: string; candidates: string[] }) => void;
   /** Runs after a refresh, before the candidate select reads the projection. */
@@ -871,16 +873,33 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
   if (pending === undefined || pending < ticket) return; // superseded by a replacement
   try {
     const db = openIndexForWrite(dir, path, 0);
+    let covered = false;
     try {
-      if (dropCoveredInvalidation(path, readMeta(db), ticket)) return;
+      testHooks?.beforeInvalidationRecord?.({ dbPath: path });
+      // The one decision: a peer's replacement that already read this change adopts it, otherwise the
+      // change is counted. Both happen under one write lock, so a replacement cannot land between them
+      // and be voided by an increment that its own ingest already covers.
       // Durable on return: after a reboot, a ledger that shrank and regrew could otherwise look valid.
       // An initialized schema is not a ledger snapshot. Fence a published source or an in-flight
       // writer (including the first one); decide in the same statement as the increment.
-      withDurableCommit(db, () => db.query(`INSERT INTO ${META_TABLE} (key, value)
-        SELECT ?, '1' WHERE EXISTS (SELECT 1 FROM ${META_TABLE} WHERE key = ? AND value <> '')
-        OR EXISTS (SELECT 1 FROM usage_filter_index_writers)
-        ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`).run(META_KEYS.sourceInvalidations, META_KEYS.sourcePath));
+      withDurableCommit(db, () => {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          covered = dropCoveredInvalidation(path, readMeta(db), ticket);
+          if (!covered) {
+            db.query(`INSERT INTO ${META_TABLE} (key, value)
+              SELECT ?, '1' WHERE EXISTS (SELECT 1 FROM ${META_TABLE} WHERE key = ? AND value <> '')
+              OR EXISTS (SELECT 1 FROM usage_filter_index_writers)
+              ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`).run(META_KEYS.sourceInvalidations, META_KEYS.sourcePath);
+          }
+          db.exec("COMMIT");
+        } catch (error) {
+          try { db.exec("ROLLBACK"); } catch { /* the close releases the lock */ }
+          throw error;
+        }
+      });
     } finally { db.close(); }
+    if (covered) return;
     settleInvalidation(path, ticket);
   } catch (error) {
     if (!isBusyError(error)) {

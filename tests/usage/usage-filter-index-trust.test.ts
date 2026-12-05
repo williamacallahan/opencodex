@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAppOwnedMemoryForTests } from "../../src/lib/app-owned-memory";
@@ -42,13 +42,14 @@ const grown = ["a1", "a2", "a3", "a4"].map(id => row(id, "anthropic", "key-f")).
 const rewritten = row("r-0", "google", "key-b") + filler + row("a1", "anthropic", "key-f");
 
 /** A separate Bun process answering one usage read per line on stdin. */
-function startProcess() {
+function startProcess(extra: { preamble: string; ops: string } = { preamble: "", ops: "" }) {
   const script = join(testDir, `reader-${Math.random().toString(36).slice(2)}.ts`);
   writeFileSync(script, `
 import { getFilteredUsageAggregate, getUsageAggregate } from ${JSON.stringify(repoPath("src/server/management/usage-aggregate-cache.ts"))};
 import { getUsageSourceFacets } from ${JSON.stringify(repoPath("src/server/management/usage-source-facets.ts"))};
 import { settleUsageColdRebuildForTests, UsageColdReadPendingError } from ${JSON.stringify(repoPath("src/usage/cold-rebuild-slot.ts"))};
 import { publishedUsageFilterIndexGeneration, readUsageFilterCandidatesPassive } from ${JSON.stringify(repoPath("src/usage/filter-index.ts"))};
+${extra.preamble}
 let builds = 0;
 async function settled(read) {
   for (let attempt = 0; ; attempt += 1) {
@@ -60,6 +61,7 @@ async function settled(read) {
   }
 }
 const ops = {
+  ${extra.ops}
   observe: async () => { await settled(() => getUsageAggregate({ cold: "background" })); return {}; },
   keyB: async () => {
     const result = await settled(() => getFilteredUsageAggregate({ apiKeyId: "key-b" }, undefined, "background"));
@@ -245,6 +247,64 @@ describe("filtered usage index generation trust", () => {
       // The first reader's replacement was ingested from the file the second one saw change; it stands.
       expect(new Set(answers.map(answer => answer.generation)).size).toBe(1);
     } finally {
+      await first.exit();
+      await second.exit();
+    }
+  }, 60_000);
+
+  test("a deferred record of an observation a peer's replacement already read does not void that replacement", async () => {
+    writeFileSync(ledgerPath(), row("r-0", "openai", "key-a") + filler);
+    const entered = join(testDir, "record-entered");
+    const go = join(testDir, "record-go");
+    const first = startProcess();
+    // The second process stops once its deferred record has opened the index, as a slow lock acquisition would.
+    const second = startProcess({
+      preamble: `
+import { existsSync, writeFileSync } from "node:fs";
+import { setUsageFilterIndexTestHooksForTests } from ${JSON.stringify(repoPath("src/usage/filter-index.ts"))};
+let armed = 0;`,
+      ops: `arm: async () => {
+    armed = 2;
+    setUsageFilterIndexTestHooksForTests({ beforeInvalidationRecord: () => {
+      // The first attempt runs inside the observation under the lock; the retry is the one that stops.
+      if (armed === 0 || (armed -= 1) > 0) return;
+      writeFileSync(${JSON.stringify(entered)}, "1");
+      while (!existsSync(${JSON.stringify(go)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    } });
+    return {};
+  },`,
+    });
+    try {
+      expect(await first.send("keyB")).toMatchObject({ requests: 0 });
+      expect(await second.send("keyB")).toMatchObject({ requests: 0 });
+      appendFileSync(ledgerPath(), grown);
+      await first.send("observe");
+      await second.send("observe");
+      writeFileSync(ledgerPath(), rewritten);
+      await second.send("arm");
+      // Neither observer can record the change while the index is write-locked; both retry on a timer.
+      const lock = new Database(usageFilterIndexPath(testDir));
+      lock.exec("BEGIN IMMEDIATE");
+      try {
+        await first.send("observe");
+        await second.send("observe");
+      } finally {
+        lock.exec("ROLLBACK");
+        lock.close();
+      }
+      for (let waited = 0; !existsSync(entered); waited += 10) {
+        if (waited > 20_000) throw new Error("the second process never retried its record");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      // While the second process is between opening the index and writing, the first publishes a replacement of the rewritten file.
+      expect(await first.send("keyB")).toMatchObject({ requests: 1 });
+      writeFileSync(go, "1");
+      const answers: Array<Record<string, unknown>> = [];
+      for (let turn = 0; turn < 6; turn += 1) answers.push(await (turn % 2 === 0 ? first : second).send("keyB"));
+      for (const answer of answers) expect(answer.requests).toBe(1);
+      expect(new Set(answers.map(answer => answer.generation)).size).toBe(1);
+    } finally {
+      writeFileSync(go, "1");
       await first.exit();
       await second.exit();
     }
