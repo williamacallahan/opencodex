@@ -13,9 +13,8 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import {
-  assertNotRealHomeUnderTest,
   assertRemovalOutsideProtectedTrees,
   isTestHomeGuardArmed,
   protectedHomeForTests,
@@ -75,7 +74,7 @@ async function waitForProbe(promise: Promise<void>, timeoutMs: number): Promise<
 type ProbeOutcome = {
   pid: number | null;
   code: number | null;
-  signal: NodeJS.Signals | null;
+  signal: Bun.Subprocess["signalCode"];
   reaped: boolean;
   complete: boolean;
   stdout: string;
@@ -535,22 +534,27 @@ const canSymlink = (() => {
     expect(probe.stdout.trim()).toBe("rejected");
   });
 
-  test("/var and /private/var spellings of one path agree", async () => {
+  test("the protected home is rejected through a parent directory alias", async () => {
     const probeId = beginProbe("09-path-alias");
-    // macOS hands out /var/folders/... whose realpath is /private/var/folders/...;
-    // a lexical comparison would disagree with itself across those two spellings.
-    const { realHome } = sentinelHome();
-    const aliased = realHome.startsWith("/var/") ? join("/private", realHome) : realHome.replace(/^\/private/, "");
-    const probe = await runProbe(probeId, `
-      import { assertNotRealHomeUnderTest } from "${REPO_ROOT_URL}src/lib/test-home-guard";
-      const results: string[] = [];
-      for (const path of [${JSON.stringify(join(realHome, ".opencodex"))}, ${JSON.stringify(join(aliased, ".opencodex"))}]) {
-        try { assertNotRealHomeUnderTest(path); results.push("allowed"); } catch { results.push("rejected"); }
-      }
-      console.log(JSON.stringify(results));
-    `, { OCX_TEST_HOME_GUARD: "1", OCX_REAL_HOME: realHome });
+    const { realHome, opencodexHome } = sentinelHome();
+    const aliasRoot = mkdtempSync(join(tmpdir(), "ocx-home-alias-"));
+    const aliased = join(aliasRoot, "home");
+    try {
+      symlinkSync(realHome, aliased, "junction");
+      const probe = await runProbe(probeId, `
+        import { assertNotRealHomeUnderTest } from "${REPO_ROOT_URL}src/lib/test-home-guard";
+        const results: string[] = [];
+        for (const path of [${JSON.stringify(opencodexHome)}, ${JSON.stringify(join(aliased, ".opencodex"))}]) {
+          try { assertNotRealHomeUnderTest(path); results.push("allowed"); } catch { results.push("rejected"); }
+        }
+        console.log(JSON.stringify(results));
+      `, { OCX_TEST_HOME_GUARD: "1", OCX_REAL_HOME: realHome });
 
-    expect(JSON.parse(probe.stdout.trim())).toEqual(["rejected", "rejected"]);
+      expect(JSON.parse(probe.stdout.trim())).toEqual(["rejected", "rejected"]);
+    } finally {
+      removeTreeWithRetry(aliasRoot);
+      removeTreeWithRetry(realHome);
+    }
   });
 
   test("the preload sandboxes this very process", () => {

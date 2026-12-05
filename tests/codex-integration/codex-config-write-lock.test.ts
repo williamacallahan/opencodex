@@ -388,7 +388,15 @@ describe("canonical destination hardening", () => {
     expect(await acquireConfigWriteLock(b, { timeoutMs: 0 })).toEqual({ ok: false, error: "locked" });
     expect(setAgentsEnabled(false, a, held.handle).ok).toBe(true);
     releaseConfigWriteLock(held.handle);
-    expect(setMultiAgentModeHintText("second-edit", b).ok).toBe(true);
+    const command = join(dirname(config), "codex-with-mode-hint");
+    writeFileSync(command, Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("multi_agent_mode_hint_text")]));
+    setCodexRuntimeResolveCacheForTests({ runtime: { command, version: "test", source: "fallback" }, failures: [] });
+    try {
+      const second = setMultiAgentModeHintText("second-edit", b);
+      expect(second.ok, JSON.stringify(second)).toBe(true);
+    } finally {
+      resetCodexRuntimeResolveCacheForTests();
+    }
     const content = readFileSync(config, "utf8");
     expect(content).toContain("enabled = false"); expect(content).toContain("second-edit");
     expect(fs.lstatSync(a).isSymbolicLink()).toBe(true); expect(fs.lstatSync(b).isSymbolicLink()).toBe(true);

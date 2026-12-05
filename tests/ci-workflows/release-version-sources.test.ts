@@ -257,6 +257,7 @@ describe("every version move covers all four sources", () => {
         return result.stdout.toString().trim();
       };
       git("init", "-q");
+      git("config", "--file", join(root, ".git", "config"), "commit.gpgsign", "false");
       git("add", "--", ...VERSION_SOURCE_PATHS);
       git("commit", "-q", "-m", "source fixture");
       const sourceSha = git("rev-parse", "HEAD");

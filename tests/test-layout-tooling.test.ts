@@ -381,6 +381,7 @@ describe("move end to end", () => {
       return proc.stdout.toString();
     };
     git("init", "-q");
+    git("config", "--file", join(root, ".git", "config"), "commit.gpgsign", "false");
     git("config", "user.email", ["a", "b.com"].join("@"));
     git("config", "user.name", "t");
     mkdirSync(join(root, "tests", "helpers"), { recursive: true });

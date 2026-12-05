@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -38,8 +38,17 @@ function freshDir(): string {
 
 function fakeBinary(dir: string, name: string): string {
   const path = join(dir, name);
-  writeFileSync(path, "fake");
+  writeFileSync(path, "fake", { mode: 0o600 });
   return path;
+}
+
+// The census checks every path in a recorded command, including the Bun executable.
+function fixtureBun(dir: string): string {
+  if (process.platform === "win32") return process.execPath;
+  const binary = join(dir, "bun");
+  copyFileSync(process.execPath, binary, constants.COPYFILE_FICLONE);
+  chmodSync(binary, 0o700);
+  return binary;
 }
 
 function record(command: string[], version: string, servedAt = "2026-09-28T00:00:00.000Z"): ServedRuntimeRecord {
@@ -321,11 +330,13 @@ describe("deferToNewerServiceRuntime", () => {
   test("a real child that fails before bind leaves the parent serving", async () => {
     const dir = freshDir();
     const script = join(dir, "early-exit.ts");
-    writeFileSync(script, "process.exit(42);\n");
-    recordServingRuntime(record([process.execPath, script], "2.68.0"), dir);
+    writeFileSync(script, "process.exit(42);\n", { mode: 0o600 });
+    recordServingRuntime(record([fixtureBun(dir), script], "2.68.0"), dir);
+    const lines: string[] = [];
     expect(await deferToNewerServiceRuntime("2.67.0", selfCommand, undefined, {
-      dir, run: () => ({ status: 0, stdout: "opencodex 2.68.0", stderr: "" }), log: () => {},
+      dir, run: () => ({ status: 0, stdout: "opencodex 2.68.0", stderr: "" }), log: line => lines.push(line),
     })).toBeNull();
+    expect(lines.join("\n")).toContain("exited before bind (status 42)");
   });
 
   test("a real child that marks bind propagates a later nonzero exit", async () => {
@@ -335,8 +346,8 @@ describe("deferToNewerServiceRuntime", () => {
     writeFileSync(script, `import { markDelegatedServiceReady } from ${JSON.stringify(source)};
 markDelegatedServiceReady();
 process.exit(42);
-`);
-    recordServingRuntime(record([process.execPath, script], "2.68.0"), dir);
+`, { mode: 0o600 });
+    recordServingRuntime(record([fixtureBun(dir), script], "2.68.0"), dir);
     const previous = process.env.OPENCODEX_HOME;
     process.env.OPENCODEX_HOME = dir;
     try {
@@ -421,8 +432,8 @@ process.exit(42);
     try {
       const handler = process.listeners("SIGTERM").find(value => !before.includes(value));
       expect(handler).toBeDefined();
-      handler!();
-      handler!();
+      handler!("SIGTERM");
+      handler!("SIGTERM");
       expect(sent).toEqual(["SIGTERM", "SIGTERM"]);
       expect(scheduled).toBe(1);
       expect(expire).toBeDefined();
@@ -446,8 +457,8 @@ process.exit(42);
   test("a delegated child receives the parent's SIGTERM and its status survives", async () => {
     const dir = freshDir();
     const script = join(dir, "sleeper.ts");
-    writeFileSync(script, 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);\n');
-    recordServingRuntime(record([process.execPath, script], "2.68.0"), dir);
+    writeFileSync(script, 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);\n', { mode: 0o600 });
+    recordServingRuntime(record([fixtureBun(dir), script], "2.68.0"), dir);
     const deferred = deferToNewerServiceRuntime("2.67.0", selfCommand, undefined, {
       dir,
       exists: () => true,
