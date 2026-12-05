@@ -261,6 +261,12 @@ test("native generated-agent passthrough preserves legacy thinking", async () =>
   }
 });
 
+// The body must outlive the header deadline for this case to prove the deadline is cleared once
+// headers arrive; both values are sized for a stalled runner, where the loopback response
+// headers themselves can take far longer than a few hundred milliseconds (CI run 47556811002).
+const HEADER_DEADLINE_MS = 1_000;
+const STREAM_OUTLASTS_HEADER_DEADLINE_MS = HEADER_DEADLINE_MS + 500;
+
 test("native Anthropic passthrough clears the header deadline before streaming the body", async () => {
   const encoder = new TextEncoder();
   const upstream = serveUpstream({
@@ -272,7 +278,7 @@ test("native Anthropic passthrough clears the header deadline before streaming t
           setTimeout(() => {
             controller.enqueue(encoder.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
             controller.close();
-          }, 600);
+          }, STREAM_OUTLASTS_HEADER_DEADLINE_MS);
         },
       });
       return new Response(body, { headers: { "content-type": "text/event-stream" } });
@@ -281,7 +287,7 @@ test("native Anthropic passthrough clears the header deadline before streaming t
   const config = mockConfig("http://127.0.0.1:1/v1", {
     anthropicBaseUrl: upstream.url.toString().replace(/\/$/, ""),
   });
-  config.connectTimeoutMs = 200;
+  config.connectTimeoutMs = HEADER_DEADLINE_MS;
   saveConfig(config);
   const server = startServer(0);
   try {
@@ -301,7 +307,7 @@ test("native Anthropic passthrough clears the header deadline before streaming t
     await server.stop(true);
     upstream.stop(true);
   }
-});
+}, SERVER_BUDGET_MS);
 
 // --- PR #136 follow-up hardening: deadline cleanup is guaranteed on EVERY fetch path ---
 

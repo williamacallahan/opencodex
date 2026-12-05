@@ -5,6 +5,7 @@ import { registerComboContextOverflowCases } from "../helpers/combo-context-over
 import { registerComboContextHeadroomCases } from "../helpers/combo-context-headroom-cases";
 import { admittedLane, loopbackAdmission } from "../helpers/combo-recall-admission";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, setDefaultTimeout, test } from "bun:test";
+import { INTERNAL_DEADLINE_MS } from "../helpers/test-budget";
 import { logsFromApiBody } from "../helpers/logs-api";
 import { managementFetch as fetch, ManagementRequest as Request } from "../helpers/management-auth";
 import { mkdtempSync } from "node:fs";
@@ -1872,7 +1873,10 @@ describe("server combo failover 030 activation matrix", () => {
       a: provider("openai-chat", "http://127.0.0.1:1/v1", "key-a"),
       b: provider("openai-chat", baseUrl(b), "key-b"),
     });
-    config.connectTimeoutMs = 250;
+    // Provider `a` is refused outright, so no connect bound is needed for the failover itself.
+    // The bound is a hang guard shared by BOTH legs: a tight value fails the healthy backup on a
+    // stalled runner (CI run 47556811002: 250ms tripped `b` after `a` was refused in 96ms).
+    config.connectTimeoutMs = INTERNAL_DEADLINE_MS;
     const response = await post(config);
     expect(response.status).toBe(200);
     expect(bHits).toBe(1);
