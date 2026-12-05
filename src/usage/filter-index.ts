@@ -840,7 +840,25 @@ function assertHomeUnchanged(dir: string): void {
  * `validated_invalidations`; equal counts mean valid. Until its increment commits the observer declines
  * too (`pendingInvalidations`); a passive read only marks it, with `home`, for the next writer to record.
  */
-const pendingInvalidations = new Map<string, { ticket: number; home?: string }>();
+const pendingInvalidations = new Map<string, { ticket: number; home?: string; observed: UsageLogRevision | null }>();
+
+/**
+ * Whether a published generation was ingested from exactly the file revision a pending observation saw
+ * after its destructive change, with no other invalidation outstanding. That ingest already read the file
+ * in its changed state, so counting the observation would only void the replacement and make this
+ * process publish another one beside it. A lock the observer lost to a peer's writer is how the
+ * observation ends up unrecorded when the peer's replacement lands.
+ */
+function observationCoveredByPublished(pending: { observed: UsageLogRevision | null }, meta: IndexMeta): boolean {
+  return pending.observed !== null && meta.revision !== null
+    && meta.validatedInvalidations === meta.sourceInvalidations
+    && usageLogRevisionKey(pending.observed) === usageLogRevisionKey(meta.revision);
+}
+
+function dropCoveredObservation(path: string, meta: IndexMeta): void {
+  const pending = pendingInvalidations.get(path);
+  if (pending && observationCoveredByPublished(pending, meta)) pendingInvalidations.delete(path);
+}
 /**
  * What this process last saw of the live ledger for one index path: `observed`, the baseline; the
  * shortest sample no metadata has been compared with yet; and the generation a ticket declined (null
@@ -880,7 +898,7 @@ function recordSourceInvalidation(revision: UsageLogRevision | null): void {
   liveObservations.set(path, { observed: revision, unresolved: sameFile ? shorterOf(prior.unresolved, revision) : revision, declined: null });
   const ticket = ++invalidationTicket;
   // A passive read opens no write connection and schedules nothing: the mark waits for a writer.
-  pendingInvalidations.set(path, isPassiveRead() ? { ticket, home: dir } : { ticket });
+  pendingInvalidations.set(path, isPassiveRead() ? { ticket, home: dir, observed: revision } : { ticket, observed: revision });
   if (!isPassiveRead()) persistSourceInvalidation(dir, path, ticket, RECLAIM_BUSY_FIRST_DELAY_MS);
 }
 
@@ -890,6 +908,11 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
   try {
     const db = openIndexForWrite(dir, path, 0);
     try {
+      const recorded = pendingInvalidations.get(path);
+      if (recorded?.ticket === ticket && observationCoveredByPublished(recorded, readMeta(db))) {
+        pendingInvalidations.delete(path);
+        return;
+      }
       // Durable on return: after a reboot, a ledger that shrank and regrew could otherwise look valid.
       // An initialized schema is not a ledger snapshot. Fence a published source or an in-flight
       // writer (including the first one); decide in the same statement as the increment.
@@ -1091,11 +1114,13 @@ async function refreshOnce(
   // Let the shared observer consume this exact sample before draining a passive ticket for it.
   noteUsageRevision(observedNow);
   observeLiveRevision(path, observedNow);
-  observeAgainstIndex(path, readMeta(db), observedNow);
+  const metaBefore = readMeta(db);
+  observeAgainstIndex(path, metaBefore, observedNow);
+  dropCoveredObservation(path, metaBefore);
   // A change only a passive read marked is recorded here: the high-water mark has already moved on.
   const marked = pendingInvalidations.get(path);
   if (marked?.home !== undefined && !isPassiveRead()) {
-    pendingInvalidations.set(path, { ticket: marked.ticket });
+    pendingInvalidations.set(path, { ticket: marked.ticket, observed: marked.observed });
     persistSourceInvalidation(marked.home, path, marked.ticket, RECLAIM_BUSY_FIRST_DELAY_MS);
   }
   const meta = readMeta(db);
@@ -1561,8 +1586,8 @@ export async function readUsageFilterCandidates(
  * its rebuild publishes, so a ticket from every read meanwhile would fail that rebuild's publication
  * fence forever.
  */
-function issueDeclineTicket(path: string): void {
-  pendingInvalidations.set(path, { ticket: ++invalidationTicket, home: getConfigDir() });
+function issueDeclineTicket(path: string, observed: UsageLogRevision | null): void {
+  pendingInvalidations.set(path, { ticket: ++invalidationTicket, home: getConfigDir(), observed });
 }
 
 const shorterOf = (left: UsageLogRevision | null, right: UsageLogRevision): UsageLogRevision =>
@@ -1576,7 +1601,7 @@ function observeLiveRevision(path: string, revision: UsageLogRevision | null): v
     liveObservations.set(path, first);
     if (usageRevisionIsDestructive(revision)) {
       first.declined = null;
-      issueDeclineTicket(path);
+      issueDeclineTicket(path, revision);
     }
     return;
   }
@@ -1590,7 +1615,7 @@ function observeLiveRevision(path: string, revision: UsageLogRevision | null): v
   if (usageLogRevisionKey(revision) === usageLogRevisionKey(known.observed)) return;
   known.observed = revision;
   known.declined = null;
-  issueDeclineTicket(path);
+  issueDeclineTicket(path, revision);
 }
 
 function observeAgainstIndex(path: string, meta: IndexMeta, revision: UsageLogRevision | null): void {
@@ -1605,7 +1630,7 @@ function observeAgainstIndex(path: string, meta: IndexMeta, revision: UsageLogRe
     && usageLogIdentityKey(sample) === usageLogIdentityKey(recorded)
     && (sample.size < recorded.size || (sample.size === recorded.size && usageLogRevisionKey(sample) !== usageLogRevisionKey(recorded)));
   if (shorterThanIndexed(known.unresolved) || shorterThanIndexed(revision)) {
-    if (known.declined !== null) issueDeclineTicket(path);
+    if (known.declined !== null) issueDeclineTicket(path, shorterThanIndexed(known.unresolved) ? known.unresolved : revision);
     known.declined = meta.generation;
   } else if (known.declined === null) {
     known.declined = meta.generation;

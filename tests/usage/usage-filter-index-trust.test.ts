@@ -218,6 +218,38 @@ describe("filtered usage index generation trust", () => {
     }
   }, 60_000);
 
+  test("a peer that lost the index lock while observing the change adopts the replacement the other process published", async () => {
+    writeFileSync(ledgerPath(), row("r-0", "openai", "key-a") + filler);
+    const first = startProcess();
+    const second = startProcess();
+    try {
+      expect(await first.send("keyB")).toMatchObject({ requests: 0 });
+      expect(await second.send("keyB")).toMatchObject({ requests: 0 });
+      appendFileSync(ledgerPath(), grown);
+      await first.send("observe");
+      await second.send("observe");
+      writeFileSync(ledgerPath(), rewritten);
+      // Both observers find the index write-locked, so neither can record the change when it sees it.
+      const lock = new Database(usageFilterIndexPath(testDir));
+      lock.exec("BEGIN IMMEDIATE");
+      try {
+        await first.send("observe");
+        await second.send("observe");
+      } finally {
+        lock.exec("ROLLBACK");
+        lock.close();
+      }
+      const answers: Array<Record<string, unknown>> = [];
+      for (let turn = 0; turn < 6; turn += 1) answers.push(await (turn % 2 === 0 ? first : second).send("keyB"));
+      for (const answer of answers) expect(answer.requests).toBe(1);
+      // The first reader's replacement was ingested from the file the second one saw change; it stands.
+      expect(new Set(answers.map(answer => answer.generation)).size).toBe(1);
+    } finally {
+      await first.exit();
+      await second.exit();
+    }
+  }, 60_000);
+
   test("a generation whose source changed destructively before publication is never served to the first reader", async () => {
     writeFileSync(ledgerPath(), row("r-0", "openai", "key-a") + filler);
     const keyB = async () => (await getFilteredUsageAggregate({ apiKeyId: "key-b" })).accumulator.summarize("all", Date.now()).summary.requests;
