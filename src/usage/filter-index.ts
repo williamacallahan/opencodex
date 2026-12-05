@@ -102,7 +102,6 @@ import {
   pendingInvalidationTicket,
   resetInvalidationTrackingForTests,
   settleInvalidation,
-  witnessPendingIngests,
 } from "./filter-index-invalidation";
 import { usageAttributions } from "./summary";
 import type { UsageTimeWindow } from "./time-range";
@@ -871,7 +870,6 @@ function persistSourceInvalidation(dir: string, path: string, ticket: number, de
     const db = openIndexForWrite(dir, path, 0);
     let covered = false;
     try {
-      witnessPendingIngests(path, ticket, db);
       testHooks?.beforeInvalidationRecord?.({ dbPath: path });
       // The one decision: a peer's replacement that already read this change adopts it, otherwise the
       // change is counted. Both happen under one write lock, so a replacement cannot land between them

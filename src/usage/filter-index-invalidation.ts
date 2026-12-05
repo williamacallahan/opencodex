@@ -12,8 +12,10 @@
  * path) is a ticket a writer may still owe the database; a live observation is what this process last saw
  * of the ledger, kept so a lock or an unreadable index cannot make a seen change be forgotten.
  */
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { getConfigDir } from "../config";
+import { didRunOptionalShutdownHooks } from "../lib/optional-shutdown-hooks";
 import { isPassiveRead } from "../lib/passive-read";
 import { observedIngestOrder, type IndexMeta, type IngestOrder } from "./filter-index-schema";
 import { usageLogIdentityKey, usageLogRevisionKey, type UsageLogRevision } from "./log";
@@ -52,10 +54,18 @@ export function pendingInvalidationTicket(path: string): number | undefined {
   return pendingInvalidations.get(path)?.ticket;
 }
 
-/** Capture a lower bound for future full scans before contending for the write lock. */
-export function witnessPendingIngests(path: string, ticket: number, db: Database): void {
-  const pending = pendingInvalidations.get(path);
-  if (pending?.ticket === ticket && !pending.fence) pending.fence = observedIngestOrder(db);
+/** Use a fresh read snapshot: the caller may already be paging an older one. Missing evidence never proves coverage. */
+function issueInvalidation(path: string, observed: UsageLogRevision | null, home?: string): number {
+  const pending: PendingInvalidation = { ticket: ++invalidationTicket, observed, home };
+  pendingInvalidations.set(path, pending);
+  // A passive observer never creates a database or restores missing WAL sidecars.
+  if (!didRunOptionalShutdownHooks() && existsSync(`${path}-wal`) && existsSync(`${path}-shm`)) {
+    try {
+      using db = new Database(path, { readonly: true });
+      pending.fence = observedIngestOrder(db);
+    } catch { /* A locked or unreadable registry leaves this ticket without an ordering proof. */ }
+  }
+  return pending.ticket;
 }
 
 function ingestedAfterObservation(pending: PendingInvalidation, meta: IndexMeta): boolean {
@@ -65,7 +75,7 @@ function ingestedAfterObservation(pending: PendingInvalidation, meta: IndexMeta)
 
 /** A later full scan covers the change regardless of timestamps; an exact full-scan revision also covers a late observer. */
 function observationCoveredByPublished(pending: PendingInvalidation, meta: IndexMeta): boolean {
-  return pending.observed !== null && meta.fullIngestRevisionKey !== ""
+  return pending.observed !== null && meta.ingestOrder.ordinal > 0 && meta.fullIngestRevisionKey !== ""
     && meta.validatedInvalidations === meta.sourceInvalidations
     && (usageLogRevisionKey(pending.observed) === meta.fullIngestRevisionKey || ingestedAfterObservation(pending, meta));
 }
@@ -92,8 +102,9 @@ export function settleInvalidation(path: string, ticket: number | undefined): vo
 export function claimPassiveInvalidation(path: string): { home: string; ticket: number } | undefined {
   const marked = pendingInvalidations.get(path);
   if (marked?.home === undefined) return undefined;
-  pendingInvalidations.set(path, { ticket: marked.ticket, observed: marked.observed });
-  return { home: marked.home, ticket: marked.ticket };
+  const home = marked.home;
+  delete marked.home;
+  return { home, ticket: marked.ticket };
 }
 
 /**
@@ -106,9 +117,7 @@ export function noteDestructiveObservation(path: string, dir: string, revision: 
   const prior = liveObservations.get(path);
   const sameFile = prior && usageLogIdentityKey(prior.observed) === usageLogIdentityKey(revision);
   liveObservations.set(path, { observed: revision, unresolved: sameFile ? shorterOf(prior.unresolved, revision) : revision, declined: null });
-  const ticket = ++invalidationTicket;
-  pendingInvalidations.set(path, isPassiveRead() ? { ticket, home: dir, observed: revision } : { ticket, observed: revision });
-  return ticket;
+  return issueInvalidation(path, revision, isPassiveRead() ? dir : undefined);
 }
 
 /**
@@ -131,7 +140,7 @@ export function noteDestructiveObservation(path: string, dir: string, revision: 
  * fence forever.
  */
 function issueDeclineTicket(path: string, observed: UsageLogRevision | null): void {
-  pendingInvalidations.set(path, { ticket: ++invalidationTicket, home: getConfigDir(), observed });
+  issueInvalidation(path, observed, getConfigDir());
 }
 
 const shorterOf = (left: UsageLogRevision | null, right: UsageLogRevision): UsageLogRevision =>

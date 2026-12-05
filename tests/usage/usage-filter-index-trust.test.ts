@@ -16,7 +16,7 @@ import {
   setUsageFilterIndexTestHooksForTests,
   settleUsageFilterIndexReclaimForTests,
 } from "../../src/usage/filter-index";
-import { currentUsageLogRevision, resetUsageReadCacheForTests } from "../../src/usage/log";
+import { currentUsageLogRevision, resetUsageReadCacheForTests, usageLogRevisionKey } from "../../src/usage/log";
 import { noteUsageRevision } from "../../src/usage/revision-observation";
 import { Database } from "bun:sqlite";
 import { repoPath } from "../helpers/repo-root";
@@ -369,7 +369,30 @@ describe("filtered usage index generation trust", () => {
     }
   }, 60_000);
 
-  test("a peer append over an in-place rewrite it never saw shrink does not cover the observer's destructive-change observation", async () => {
+  test("a passive observation is covered by a full scan that starts after the file regrows", async () => {
+    writeFileSync(ledgerPath(), row("r-0", "openai", "key-a") + filler);
+    const writer = startProcess();
+    const observer = startProcess();
+    try {
+      expect((await writer.send("keyB")).requests).toBe(0);
+      expect(await observer.send("passive")).toEqual({ rows: 0 });
+      const publications = trackReplacements();
+      appendFileSync(ledgerPath(), grown);
+      await writer.send("observe");
+      expect(await observer.send("passive")).toEqual({ declined: true });
+      writeFileSync(ledgerPath(), rewritten);
+      expect(await observer.send("passive")).toEqual({ declined: true });
+      appendFileSync(ledgerPath(), row("tail", "anthropic", "key-f"));
+      expect((await writer.send("indexB")).offsets).toEqual([0]);
+      expect(await observer.send("passive")).toEqual({ rows: 1 });
+      await expectSharedReplacement(writer, observer, publications);
+    } finally {
+      await writer.exit();
+      await observer.exit();
+    }
+  });
+
+  test.each(["append", "legacy carry metadata"])("a generation that copied the old prefix cannot cover the observer's destructive change (%s)", async kind => {
     writeFileSync(ledgerPath(), row("r-0", "openai", "key-a") + filler);
     const first = startProcess();
     try {
@@ -383,6 +406,12 @@ describe("filtered usage index generation trust", () => {
       const second = startProcess();
       try {
         expect(await second.send("keyB")).toMatchObject({ requests: 0 });
+        if (kind === "legacy carry metadata") {
+          // Older carries wrote the successor's exact revision even though they copied the old prefix.
+          using db = new Database(usageFilterIndexPath(testDir));
+          db.query("DELETE FROM usage_filter_index_meta WHERE key = 'ingest_order'").run();
+          db.query("UPDATE usage_filter_index_meta SET value = ? WHERE key = 'full_ingest_revision_key'").run(usageLogRevisionKey(currentUsageLogRevision()));
+        }
         for (let turn = 0; turn < 4; turn += 1) expect((await first.send("keyB")).requests).toBe(1);
       } finally {
         await second.exit();

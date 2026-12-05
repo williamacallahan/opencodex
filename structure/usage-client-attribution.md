@@ -205,12 +205,12 @@ started under as the generation's `validated_invalidations` inside its publish t
 is refused, and the staging retired for a retry, if the count moved or the live file changed
 identity. Two writes switch the connection to `synchronous = FULL` outside any transaction and
 restore NORMAL on every path: the `source_invalidations` increment and a full ingest's publish, so
-that after a reboot a ledger that shrank and regrew cannot look valid to another process. Before an observer contends for
-the write lock, it snapshots the generation registry's allocation counter, including unpublished writers. A valid full
+that after a reboot a ledger that shrank and regrew cannot look valid to another process. When an active or passive observer sees the change, it takes a fresh read-only snapshot of the registry's
+allocation counter, including unpublished writers. An unreadable registry supplies no ordering evidence. A valid full
 ingest covers the observation if it read the exact observed revision or its generation was allocated later in that same
 registry. File timestamps can move between the observation and the scan without affecting this ordering. The published
 `ingest_order` is bound to its generation UUID; allocation numbers from another index or an older writer's unmatched
-stamp prove nothing. Appends preserve the full ingest's order and a carry supplies no full-ingest proof. A writer rechecks
+stamp prove nothing. A legacy carry can have an exact revision key without a full scan, so that key alone never suffices. Appends preserve the full ingest's order and a carry supplies no full-ingest proof. A writer rechecks
 coverage under the lock before incrementing; a reader may adopt a provably later scan without writing
 (`tests/usage/usage-filter-index-trust.test.ts`). A generation is valid while the two counts are equal: any process adopts it, and only an
 invalid one is replaced. An invalid generation is never extended or served: the active refresh
