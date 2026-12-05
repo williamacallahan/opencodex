@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, lstatSync, renameSync, unlinkSync } from "node:f
 import { dirname } from "node:path";
 import { getConfigDir } from "../../config";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
+import { onSpendLedgerOwnerReleased } from "../../lib/spend-ledger-owner";
 import { recordStorageWrite } from "../../lib/runtime-telemetry-store";
 import { UNDECLARED_WORKLOAD_SOURCES, type RequestAttributionFilter } from "../../server/request-attribution";
 import { upstreamDiagnosticLogProjection } from "../../server/request-log-terminal-status";
@@ -924,6 +925,8 @@ export function openRequestHistoryIndex(): Promise<RequestHistoryIndexMeta> {
   }
   return openPromise;
 }
+
+onSpendLedgerOwnerReleased(closeRequestHistoryIndex);
 
 export function closeRequestHistoryIndex(): void {
   indexLifetime += 1;

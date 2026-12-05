@@ -118,7 +118,7 @@ describe("shared usage filter index reader", () => {
       rmSync(emptyHome, { recursive: true, force: true });
     }
     expect(publishedUsageFilterIndexGeneration()).not.toBeNull();
-    expect(usageFilterIndexReaderPathForTests()).toBe(usageFilterIndexPath(testDir));
+    expect(usageFilterIndexReaderPathForTests()).toBe(process.platform === "win32" ? null : usageFilterIndexPath(testDir));
   });
 
   test("after the shutdown sweep a read opens no handle at all", async () => {

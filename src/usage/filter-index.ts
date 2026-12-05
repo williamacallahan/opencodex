@@ -782,7 +782,7 @@ const RECLAIM_BUSY_MAX_DELAY_MS = 2_000;
 async function reclaimUntilDone(dir: string, path: string, current: () => boolean): Promise<void> {
   for (let delay = RECLAIM_BUSY_FIRST_DELAY_MS; current(); delay = Math.min(delay * 2, RECLAIM_BUSY_MAX_DELAY_MS)) {
     try {
-      await reclaimRetiredGenerations(dir, path);
+      await reclaimRetiredGenerations(dir, path, current);
       return;
     } catch (error) {
       if (!isBusyError(error)) throw error;
@@ -792,11 +792,27 @@ async function reclaimUntilDone(dir: string, path: string, current: () => boolea
   }
 }
 
-async function reclaimRetiredGenerations(dir: string, path: string): Promise<void> {
-  if (getConfigDir() !== dir || !existsSync(path)) return;
-  // A held lock fails at once, from the first schema read on; the caller retries off the event loop.
-  const db = openIndexForWrite(dir, path, 0);
+async function reclaimRetiredGenerations(dir: string, path: string, current: () => boolean): Promise<void> {
+  let db: Database | undefined;
+  let batches: Generator<void, void, Database> | undefined;
   try {
+    while (current() && getConfigDir() === dir && existsSync(path)) {
+      // Resuming a batch may use the existing index, never create or repair a replacement.
+      db ??= openIndexForWrite(dir, path, 0, batches !== undefined);
+      batches ??= reclaimBatches(db);
+      if (batches.next(db).done) return;
+      if (process.platform === "win32") {
+        db.close();
+        db = undefined;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+  } finally {
+    db?.close();
+  }
+
+  /** Each yield is after a committed batch, with no statement or transaction borrowed across it. */
+  function* reclaimBatches(db: Database): Generator<void, void, Database> {
     for (;;) {
       const { candidates, orphanLease } = retiredGenerationCandidates(db, metaText(db, META_KEYS.generation));
       if (candidates.length === 0 && !orphanLease) break;
@@ -827,7 +843,7 @@ async function reclaimRetiredGenerations(dir: string, path: string): Promise<voi
           try { db.exec("ROLLBACK"); } catch { /* the close releases the lock */ }
           throw error;
         }
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        db = yield;
       }
       if (orphanLease) {
         db.query(
@@ -835,11 +851,7 @@ async function reclaimRetiredGenerations(dir: string, path: string): Promise<voi
         ).run();
       }
     }
-    // Freed pages sit in the WAL until a checkpoint backfills them, so the file only shrinks once
-    // per settled maintenance run, never per refresh.
-    if (await returnFreePages(db)) db.exec("PRAGMA wal_checkpoint(PASSIVE)");
-  } finally {
-    db.close();
+    yield* returnFreePages(db);
   }
 }
 
@@ -855,17 +867,17 @@ function freelistCount(db: Database): number {
  * bounded step per turn, outside any publish or delete transaction, until none are left or a step
  * returns nothing. Another writer's lock surfaces as a busy error and the caller's backoff retries.
  */
-async function returnFreePages(db: Database): Promise<boolean> {
+function* returnFreePages(db: Database): Generator<void, void, Database> {
   let released = false;
   for (let free = freelistCount(db); free > 0;) {
     db.exec(`PRAGMA incremental_vacuum(${VACUUM_STEP_PAGES})`);
     const remaining = freelistCount(db);
-    if (remaining >= free) return released;
+    if (remaining >= free) break;
     released = true;
     free = remaining;
-    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    db = yield;
   }
-  return released;
+  if (released) db.exec("PRAGMA wal_checkpoint(PASSIVE)");
 }
 
 /** Resolves once no reclamation is scheduled or running; for tests and benchmarks. */

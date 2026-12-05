@@ -342,7 +342,7 @@ export async function startClientRuntime(
   // One secret for the life of this process: a rollback republishes the same identity.
   const attestationSecret = createLocalAttestationSecret();
   // The local-credential observer lives exactly while this process serves (status attestation).
-  let credentialObservation: { stop(): void } | null = null;
+  let credentialObservation: ReturnType<typeof observeLocalCredentials> | null = null;
 
   // Bind, start a fresh tunnel supervisor and publish. Runs once at start and again when a failed
   // restart rolls back (OCX-6); the stopped supervisor cannot be started twice, so each call builds one.
@@ -419,7 +419,7 @@ export async function startClientRuntime(
 
   // Stop everything this process serves, giving in-flight requests up to `drainMs`.
   const stopServing = async (drainMs: number): Promise<void> => {
-    credentialObservation?.stop();
+    await credentialObservation?.stop();
     credentialObservation = null;
     activeReporter?.stop();
     activeReporter = null;
@@ -504,7 +504,7 @@ export async function startClientRuntime(
       if (recycleFlight) await recycleFlight.catch(() => {});
       // A rollback may have republished its runtime record while shutdown joined it.
       syncFenced = !linkMode || await markClientRuntimeStoppingWithRetry({ pid: process.pid, port: servedPort, attestationSecret });
-      credentialObservation?.stop();
+      await credentialObservation?.stop();
       credentialObservation = null;
       activeReporter?.stop();
       activeReporter = null;

@@ -1,3 +1,4 @@
+import { trackBackgroundWork } from "../lib/background-work";
 import { startLocalCredentialObservation } from "./inventory";
 
 /**
@@ -5,9 +6,9 @@ import { startLocalCredentialObservation } from "./inventory";
  * runtime holding the observer's OS lease lives, so each runtime stops it before it stops serving:
  * a replacement process can then claim its own. A failure leaves the attestation omitted.
  */
-export function observeLocalCredentials(): { stop(): void } {
+export function observeLocalCredentials(): { stop(): Promise<void> } {
   try { return startLocalCredentialObservation(); }
-  catch { return { stop() {} }; }
+  catch { return { async stop() {} }; }
 }
 
 /** Starts the observer before a server, and stops it with that server or its failed start. */
@@ -15,13 +16,12 @@ export function withLocalCredentialObservation<S extends { stop(closeActiveConne
   const observation = observeLocalCredentials();
   let server: S;
   try { server = start(); }
-  catch (error) { observation.stop(); throw error; }
+  catch (error) { void trackBackgroundWork("credential-observer-stop", observation.stop()); throw error; }
   const stop = server.stop.bind(server);
   Object.defineProperty(server, "stop", {
     configurable: true,
     value: async (closeActiveConnections?: boolean): Promise<void> => {
-      observation.stop();
-      await stop(closeActiveConnections);
+      await Promise.all([observation.stop(), stop(closeActiveConnections)]);
     },
   });
   return server;

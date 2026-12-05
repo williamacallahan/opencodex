@@ -14,6 +14,8 @@
  */
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
+import { dirname } from "node:path";
+import { hasSpendLedgerOwnerForHome, onSpendLedgerOwnerReleased } from "../lib/spend-ledger-owner";
 import { didRunOptionalShutdownHooks, registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 
 const SHUTDOWN_HOOK_KEY = "usage-filter-index-reader";
@@ -44,6 +46,8 @@ export function closeUsageFilterIndexReader(): void {
   if (open) closeQuietly(open.db);
 }
 
+onSpendLedgerOwnerReleased(closeUsageFilterIndexReader);
+
 function borrow(path: string): BorrowedReader {
   // Nothing would close a handle opened now, and the process is draining: refuse before touching SQLite.
   if (didRunOptionalShutdownHooks()) throw new Error("usage filter index reader is shut down");
@@ -59,6 +63,8 @@ function borrow(path: string): BorrowedReader {
     return { db: current.db, oneShot: false };
   }
   closeUsageFilterIndexReader();
+  // Without a file identity or a Windows home lease, release the file at the end of the borrow.
+  const oneShot = before.ino === 0n || (process.platform === "win32" && !hasSpendLedgerOwnerForHome(dirname(dirname(path))));
   const db = new Database(path, { readonly: true });
   try {
     const after = statSync(path, { bigint: true });
@@ -69,8 +75,7 @@ function borrow(path: string): BorrowedReader {
     closeQuietly(db);
     throw error;
   }
-  // A platform that reports no inode cannot prove the pathname still names this file.
-  if (before.ino === 0n) return { db, oneShot: true };
+  if (oneShot) return { db, oneShot: true };
   current = { path, dev: before.dev, ino: before.ino, db };
   registerOptionalShutdownHook(SHUTDOWN_HOOK_KEY, closeUsageFilterIndexReader);
   return { db, oneShot: false };

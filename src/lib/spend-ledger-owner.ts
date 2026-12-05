@@ -450,6 +450,11 @@ export function bindSpendLedgerOwnerHome(configDir = getConfigDir()): void {
   boundLedgerHome = home;
 }
 
+/** Whether a file-backed cache has a serving-home release hook to close it. Not write authorization. */
+export function hasSpendLedgerOwnerForHome(configDir: string): boolean {
+  return activeOwner !== null && activeOwner.home === stateDirectoryIdentity(configDir);
+}
+
 export function spendLedgerOwnerSnapshot(): { readonly ownership: "held" | "unheld" } {
   return { ownership: activeOwner ? "held" : "unheld" };
 }

@@ -326,7 +326,7 @@ function parentDirId(path: string): string {
   const stat = lstatSync(path, { bigint: true });
   return `${stat.dev}:${stat.ino}`;
 }
-export function startLocalCredentialObservation(): { stop(): void; reconcile(): void } {
+export function startLocalCredentialObservation(): { stop(): Promise<void>; reconcile(): void } {
   const home = getConfigDir();
   const watcherEntries = new Map<string, { dirId: string; watcher: FSWatcher; holder: { entry: WatchEntry } }>();
   let owner: string | undefined;
@@ -431,6 +431,7 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
   let pubFlight: Promise<void> | null = null;
   let asyncQueued = false;
   const scheduleRetry = () => {
+    if (failed) return;
     // A peer holding the config lock only delays this; the stale vector withholds attestation meanwhile.
     if (++retries > RECONCILE_RETRIES) { fail(); return; }
     retry ??= setTimeout(() => { retry = undefined; void reconcileAsync(false); }, RECONCILE_RETRY_MS);
@@ -490,6 +491,9 @@ export function startLocalCredentialObservation(): { stop(): void; reconcile(): 
     owner = claim.owner;
     releaseLease = claim.close;
     unregister = registerCredentialObserver(home, reconcile, () => reconcileAsync(true));
-    return { stop: fail, reconcile };
+    return { stop: async () => {
+      fail();
+      await Promise.all([asyncFlight, pubFlight]);
+    }, reconcile };
   } catch (error) { fail(); throw error; }
 }

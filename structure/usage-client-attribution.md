@@ -303,7 +303,8 @@ Metadata is read with one `SELECT key, value` into a map, so the cursor, digest,
 invalidation counters that `generationValidated` compares come from one snapshot; write fences keep
 their own point reads. Reads share one read-only connection (`src/usage/filter-index-reader.ts`),
 kept while the file's (dev, inode) is unchanged, closed on shutdown through the optional shutdown
-registry and by the test reset, and borrowed for synchronous work only: every read transaction ends
+registry, the serving home’s last lease release, and the test reset. On Windows an unleased home
+uses one connection per borrow so an idle read cannot block file replacement. A connection is borrowed for synchronous work only: every read transaction ends
 on every return and throw, a pager borrows it per page, and closing a pager retires only that pager.
 The passive read commits its first snapshot before awaiting the ledger check and validates a second
 one afterward. Reads that return early because the file is gone or the home changed tell the reader owner,
