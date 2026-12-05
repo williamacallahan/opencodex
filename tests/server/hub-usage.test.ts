@@ -3,6 +3,8 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getDefaultConfig, saveConfig } from "../../src/config";
+import { hardenSecretPath } from "../../src/lib/windows-secret-acl";
+import { resetUsageColdRebuildForTests, settleUsageColdRebuildForTests } from "../../src/usage/cold-rebuild-slot";
 import { startServer } from "../../src/server";
 import { handleHubUsage } from "../../src/server/hub-usage";
 import { parseHubUsage } from "../../src/remote/hub-usage";
@@ -42,10 +44,15 @@ beforeEach(() => {
     surface: "codex", apiKeyId, admissionKind: "configured", accountLogLabel: "oabcdef",
     status: 200, durationMs: 1, usageStatus: "reported", usage: { inputTokens: 2, outputTokens: 1 }, totalTokens: 3,
   }));
-  writeFileSync(join(home, "usage.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  const ledger = join(home, "usage.jsonl");
+  writeFileSync(ledger, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  // This fixture tests key scoping on a fixed ledger, not inherited ACL changes during startup.
+  hardenSecretPath(ledger, { required: true });
 });
 
 afterEach(async () => {
+  await settleUsageColdRebuildForTests();
+  resetUsageColdRebuildForTests();
   await server?.stop(true); server = undefined;
   aggregates.resetUsageAggregateCacheForTests();
   setProviderQuotaReportCache(null);
@@ -119,8 +126,8 @@ test("client-filtered hub usage retains the authenticated key and safe echo", as
   const response = await usageFetch(new URL("/v1/usage?range=all&surface=all&client=codex", server.url), {
     headers: { "x-opencodex-api-key": KEYS[0]! },
   });
-  expect(response.status).toBe(200);
   const body = await response.json();
+  expect(response.status, body.error?.code).toBe(200);
   expect(body).toMatchObject({ summary: { requests: 1 }, legacyUnclassifiedRequests: 1,
     sourceFilter: { client: "codex", scope: "authenticated-key" } });
   expect(JSON.stringify(body.sourceFilter)).not.toContain("client-0");

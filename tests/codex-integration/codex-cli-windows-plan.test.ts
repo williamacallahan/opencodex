@@ -215,7 +215,9 @@ native("configured exclusions must be canonical directories held throughout insp
   const managerRoots = Object.fromEntries(CODEX_CLI_VERSION_MANAGER_ROOT_ENV_SLOTS.map((slot, index) => {
     const path = join(other, `manager-${index}`); mkdirSync(path); return [slot, path];
   }));
-  expect((await inspectCodexCliInstall({ ...f.deps, env: { ...f.deps.env, ...managerRoots } })).managed).toBe(true);
+  const valid = await inspectCodexCliInstall({ ...f.deps, env: { ...f.deps.env, ...managerRoots } });
+  expect(valid.managed, valid.managed ? undefined :
+    `Configured exclusion inspection refused: ${valid.reason}; ${JSON.stringify(windowsCodexCliPlanRefusalForTests(valid))}`).toBe(true);
   managerRoots.VOLTA_HOME = join(f.root, "missing-final-root");
   expect((await inspectCodexCliInstall({ ...f.deps, env: { ...f.deps.env, ...managerRoots } })).managed).toBe(false);
   const inspectionDeps = { ...f.deps, env: { ...f.deps.env, NVM_HOME: other } };

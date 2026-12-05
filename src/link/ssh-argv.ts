@@ -422,7 +422,7 @@ try_ocx() {
   bytes=$(wc -c < "$tmp" 2>/dev/null) || return
   [ "$bytes" -le 256 ] 2>/dev/null || return
   version=$(cat "$tmp"); version=\${version#opencodex }
-  printf '%s\\n' "$version" | awk '
+  awk '
     function idlist(s,pre, n,a,i) {
       n=split(s,a,/\\./); if (!n) return 0;
       for(i=1;i<=n;i++) if(a[i]=="" || a[i] !~ /^[0-9A-Za-z-]+$/ || (pre && a[i] ~ /^[0-9]+$/ && length(a[i])>1 && substr(a[i],1,1)=="0")) return 0;
@@ -439,7 +439,9 @@ try_ocx() {
     }
     NR>1 {result=2}
     END {exit result}
-  ' 2>/dev/null
+  ' 2>/dev/null <<OCX_VERSION
+$version
+OCX_VERSION
   status=$?
   if [ "$status" -eq 1 ]; then printf '%s\\n' 'ocx-fanout:${cmd.lacksMarker}' >&2; exit 121; fi
   if [ "$status" -ne 0 ]; then printf '%s\\n' 'ocx-fanout:child-ocx-version-unknown' >&2; exit 121; fi${ephemeral}

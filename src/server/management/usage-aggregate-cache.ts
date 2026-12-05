@@ -837,10 +837,13 @@ async function buildFilteredInBackground(
     deliverySlots.delete(key);
     return;
   }
-  if (retainedFilteredAggregates.get(key)?.protectedUntil === undefined) {
-    // Published without fitting the slot: say so to the retry rather than scanning the same revision again.
-    deliverySlots.delete(key);
-    throw new UsageAnswerTooLargeError("the filtered usage answer exceeds its delivery bound");
+  if (published?.protectedUntil === undefined) {
+    // A delivered or cancelled reservation has no recipient; it is not a size refusal.
+    if (!deliverySlots.delete(key)) return;
+    if (result.accumulator.estimatedBytes > MAX_DELIVERY_BYTES) {
+      throw new UsageAnswerTooLargeError("the filtered usage answer exceeds its delivery bound");
+    }
+    throw new Error("the filtered usage answer was not retained for delivery");
   }
   onBuilt?.(result);
 }
