@@ -207,9 +207,14 @@ export class LocalMessageRpc implements LocalMetadataClient {
     if (this.closed || this.socket.readyState !== 1) throw new LocalMessagingError("daemon_unavailable", "Local Codex connection is closed.");
     if (this.pending.size >= 4) throw new LocalMessagingError("rpc_limit", "Local Codex metadata concurrency limit exceeded.");
     const id = ++this.nextId;
+    // When the operation deadline is closer than the per-request limit, this timer and the budget's own timer
+    // expire together; whichever the event loop runs first must report the operation deadline, not an RPC timeout.
+    const stageMs = this.budget.remainingMs(this.rpcTimeoutMs);
+    const deadlineBound = stageMs < this.rpcTimeoutMs;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.close(new LocalMessagingError("rpc_timeout", "Local Codex request timed out.")),
-        this.budget.remainingMs(this.rpcTimeoutMs));
+      const timer = setTimeout(() => this.close(deadlineBound
+        ? this.budget.expire()
+        : new LocalMessagingError("rpc_timeout", "Local Codex request timed out.")), stageMs);
       this.pending.set(id, { resolve, reject, timer, method });
       try { this.socket.send(JSON.stringify({ id, method, params })); onWritten?.(); } catch { this.close(); }
     });

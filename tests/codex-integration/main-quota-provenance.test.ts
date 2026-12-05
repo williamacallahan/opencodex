@@ -414,7 +414,9 @@ describe("main policy quota durability and lifecycle", () => {
           const name = error.name, causeName = error.cause?.name, causeCode = error.cause?.code;
           failure = ["CodexAuthContextError", "CodexPoolAuthenticationError", "CodexMainAccountHardLockError"].includes(name) ? name : "other";
           failureDetail = { cause: causeName === "NativeProfileError" ? "NativeProfileError" : "other",
-            code: ["NATIVE_MAIN_CLAIM_UNAVAILABLE", "NATIVE_MAIN_CLAIM_BUSY"].includes(causeCode) ? causeCode : undefined };
+            code: ["NATIVE_MAIN_CLAIM_UNAVAILABLE", "NATIVE_MAIN_CLAIM_BUSY"].includes(causeCode) ? causeCode : undefined,
+            setupCode: ["EACCES", "EPERM", "ENOENT", "EBUSY", "SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_CANTOPEN", "SQLITE_NOTADB", "EICACLS"]
+              .includes(error.cause?.cause?.code) ? error.cause.cause.code : undefined };
         }
         const claimDiagnostics = claimObserver.snapshot();
         claimObserver.restore();

@@ -56,18 +56,22 @@ function busyClaimError(message: string): NativeProfileError {
   return new NativeProfileError("NATIVE_MAIN_CLAIM_BUSY", message, 503, true);
 }
 
-function unavailableClaimError(): NativeProfileError {
-  return new NativeProfileError(
+function unavailableClaimError(cause?: unknown): NativeProfileError {
+  const error = new NativeProfileError(
     "NATIVE_MAIN_CLAIM_UNAVAILABLE",
     "The native-main cross-process claim is unavailable.",
     503,
     true,
   );
+  // Keep the setup failure that made the claim unavailable (for example SQLITE_CANTOPEN from the
+  // database open) reachable for diagnosis; the public message stays generic.
+  if (cause !== undefined) error.cause = cause;
+  return error;
 }
 
 function mapClaimSetupError(error: unknown, busyMessage: string): NativeProfileError {
   if (error instanceof NativeProfileError) return error;
-  return isBusy(error) ? busyClaimError(busyMessage) : unavailableClaimError();
+  return isBusy(error) ? busyClaimError(busyMessage) : unavailableClaimError(error);
 }
 
 async function openClaimDatabase(

@@ -101,6 +101,16 @@ describe.skipIf(process.platform === "win32")("local RPC lifecycle", () => {
     finally { budget.dispose(); await fixture.close(); }
   });
 
+  test("a stage timer that reaches the operation deadline reports the deadline, not an RPC timeout", () => {
+    const budget = new MessageBudget(5_000);
+    try {
+      const error = budget.expire();
+      expect(error.code).toBe("operation_timeout");
+      expect(budget.signal.aborted).toBe(true);
+      expect(budget.expire()).toBe(error);
+    } finally { budget.dispose(); }
+  });
+
   test("invalid JSON, binary frames and oversized frames reject all pending reads", async () => {
     for (const frame of ["not-json", new Uint8Array([1, 2]), "x".repeat(1024 * 1024 + 1)]) {
       const fixture = localMessagingFixture(call => call.method === "thread/read" ? NO_REPLY : undefined);

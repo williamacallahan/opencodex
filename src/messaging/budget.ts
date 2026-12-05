@@ -29,6 +29,14 @@ export class MessageBudget {
     if (this.signal.aborted) throw this.signal.reason;
   }
 
+  /** Abort with the operation-deadline error (or return the one already recorded) when a stage timer fired at the deadline. */
+  expire(): LocalMessagingError {
+    if (!this.signal.aborted) {
+      this.controller.abort(new LocalMessagingError("operation_timeout", "Messaging operation exceeded its deadline."));
+    }
+    return this.signal.reason as LocalMessagingError;
+  }
+
   /** Bound one stage by the remaining operation deadline, throwing if no time remains. */
   remainingMs(limit: number): number {
     this.throwIfEnded();
