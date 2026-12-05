@@ -62,7 +62,7 @@ function expected(): string {
   if (expectedStructure === undefined) {
     const db = new Database(":memory:");
     try {
-      for (const statement of CATALOG_DDL) db.exec(statement);
+      for (const statement of CATALOG_DDL) db.run(statement);
       expectedStructure = describeStructure(db);
     } finally { db.close(); }
   }
@@ -178,16 +178,16 @@ export function readCatalogContent(catalogPath: string, marker: BindingMarker, p
 
 /** Write the tables and the `store` row into the empty file the marker records. */
 export function writeCatalogSchema(db: Database, marker: BindingMarker): void {
-  db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = EXTRA");
+  db.run("PRAGMA journal_mode = DELETE; PRAGMA synchronous = EXTRA");
   if (db.query<{ n: number }, []>("SELECT count(*) AS n FROM sqlite_master").get()!.n !== 0) throw new ArchiveRefusalError("binding-invalid");
-  db.exec("BEGIN");
-  for (const statement of CATALOG_DDL) db.exec(statement);
+  db.run("BEGIN");
+  for (const statement of CATALOG_DDL) db.run(statement);
   db.query("INSERT INTO store (singleton, store_id, schema_version, identity) VALUES (1, ?, ?, ?)")
     .run(marker.storeId, marker.schemaVersion, canonicalIdentities(marker.identities));
   const live = marker.identities.live;
   db.query("INSERT INTO live (singleton, epoch, identity) VALUES (1, 0, ?)")
     .run(live ? JSON.stringify({ ino: live.ino, birthNs: live.birthNs, mount: marker.identities.home.mount }) : null);
-  db.exec("COMMIT");
+  db.run("COMMIT");
 }
 
 /** What a rollback needs from a verified binding: the home, the catalog path, and the catalog identity the marker records. */

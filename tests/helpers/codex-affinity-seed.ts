@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { helperPath } from "./repo-root";
@@ -20,10 +20,12 @@ export function seededAffinityTemplate(mode: SeedMode): string {
     if (result.exitCode !== 0) throw new Error(`Affinity seed ${mode} failed: ${result.stderr.toString()}`);
     const output = JSON.parse(result.stdout.toString()) as SeedOutput;
     if (mode === "write" && output.account !== "a") throw new Error("Affinity seed did not select account a");
+    // A copy of the template must not strand data in a log or journal. Bun's bundled SQLite keeps an empty `-wal`
+    // and its `-shm` index after the last connection closes; both are rebuilt on the next open and hold nothing.
     for (const database of ["codex-affinity.sqlite", "spend-ledger-owner.sqlite"]) {
-      for (const suffix of ["-journal", "-wal", "-shm"]) {
-        if (existsSync(join(home, database + suffix))) throw new Error(`Affinity seed left ${database + suffix}`);
-      }
+      if (existsSync(join(home, `${database}-journal`))) throw new Error(`Affinity seed left ${database}-journal`);
+      const log = join(home, `${database}-wal`);
+      if (existsSync(log) && statSync(log).size > 0) throw new Error(`Affinity seed left ${database}-wal holding unmerged pages`);
     }
     templates.set(mode, { home, output });
     return home;
