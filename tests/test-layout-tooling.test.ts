@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fixtureGitEnv } from "./helpers/fixture-git-env";
 import { removeTreeWithRetry } from "./helpers/remove-tree";
 import { repoPath, repoRoot } from "./helpers/repo-root";
 import { listTestFiles, planMoves } from "../scripts/test-layout/plan";
@@ -375,13 +376,13 @@ describe("membership oracle", () => {
 describe("move end to end", () => {
   function scratchRepo(): { root: string; cleanup(): void } {
     const root = mkdtempSync(join(tmpdir(), "ocx-test-layout-"));
+    const env = fixtureGitEnv(root);
     const git = (...args: string[]) => {
-      const proc = Bun.spawnSync(["git", ...args], { cwd: root, stdout: "pipe", stderr: "pipe" });
+      const proc = Bun.spawnSync(["git", ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
       if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${proc.stderr.toString()}`);
       return proc.stdout.toString();
     };
     git("init", "-q");
-    git("config", "--file", join(root, ".git", "config"), "commit.gpgsign", "false");
     git("config", "user.email", ["a", "b.com"].join("@"));
     git("config", "user.name", "t");
     mkdirSync(join(root, "tests", "helpers"), { recursive: true });

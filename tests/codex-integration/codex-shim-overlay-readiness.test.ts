@@ -38,7 +38,12 @@ function fixture(run: (f: { root: string; home: string; native: string; wrapper:
 
 function shellCommand() {
   // Query the executable without running the installed overlay.
-  return spawnSync("/bin/bash", ["-c", "type -P codex"], { env: process.env, encoding: "utf8", timeout: 3000 });
+  const lookup = spawnSync("/bin/bash", ["-c", "type -P codex"], {
+    env: { PATH: process.env.PATH ?? "" }, encoding: "utf8", timeout: 3000,
+  });
+  expect(lookup.error).toBeUndefined();
+  expect(lookup.signal).toBeNull();
+  return lookup;
 }
 
 describe.skipIf(process.platform === "win32")("Unix overlay PATH activation", () => {
@@ -123,7 +128,7 @@ describe.skipIf(process.platform === "win32")("Unix overlay PATH activation", ()
   test("absence of any PATH command reports inactive rather than damaged", () => fixture(f => {
     process.env.PATH = f.earlier;
     expect(findFirstCodexOnPath()).toBeNull();
-    expect(shellCommand().status).not.toBe(0);
+    expect(shellCommand().status).toBe(1);
     expect(diagnoseCodexShim()).toMatchObject({ runnable: true, active: false, healthy: false, activationPending: true });
     expect(inspectCodexShimForConnect().status).toBe("missing");
   }));

@@ -282,8 +282,10 @@ test("HTTP fixture npm wrapper returns all metadata under an ESM ancestor", () =
   gateFixtureNpmInstall({ root });
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_COMPILE_CACHE: join(root, "node-cache") };
   for (const key of Object.keys(env)) if (["node_options", "node_path", "node_v8_coverage", "node_redirect_warnings"].includes(key.toLowerCase())) delete env[key];
+  const [command, ...argv] = process.platform === "win32"
+    ? [node, join(fakeBin, FIXTURE_NPM_ENTRY)] as const : [join(fakeBin, "npm")] as const;
   for (const [spec, expected] of Object.entries(metadata)) {
-    const result = spawnSync(node, [join(fakeBin, FIXTURE_NPM_ENTRY), "view", spec, "--json"], {
+    const result = spawnSync(command, [...argv, "view", spec, "--json"], {
       cwd: root, env, encoding: "utf8", timeout: 10_000, windowsHide: true,
     });
     expect({ exitCode: result.status, spawnFailed: !!result.error,

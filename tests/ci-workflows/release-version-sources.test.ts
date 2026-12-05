@@ -7,6 +7,7 @@ import {
   readVersionSources,
   writeVersionSources,
 } from "../../scripts/release-version-sources";
+import { fixtureGitEnv } from "../helpers/fixture-git-env";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { INTERNAL_DEADLINE_MS } from "../helpers/test-budget";
@@ -248,7 +249,7 @@ describe("every version move covers all four sources", () => {
       const trusted = join(root, "trusted-release-policy", "scripts");
       mkdirSync(trusted, { recursive: true });
       copyFileSync(CLI, join(trusted, "release-version-sources.ts"));
-      const env = { ...process.env, HOME: root, GIT_CONFIG_NOSYSTEM: "1",
+      const env = { ...fixtureGitEnv(root), HOME: root,
         GIT_AUTHOR_NAME: "fixture", GIT_AUTHOR_EMAIL: "fixture@example.test",
         GIT_COMMITTER_NAME: "fixture", GIT_COMMITTER_EMAIL: "fixture@example.test" };
       const git = (...args: string[]) => {
@@ -257,7 +258,6 @@ describe("every version move covers all four sources", () => {
         return result.stdout.toString().trim();
       };
       git("init", "-q");
-      git("config", "--file", join(root, ".git", "config"), "commit.gpgsign", "false");
       git("add", "--", ...VERSION_SOURCE_PATHS);
       git("commit", "-q", "-m", "source fixture");
       const sourceSha = git("rev-parse", "HEAD");
