@@ -377,8 +377,9 @@ than nudged.
   `workflow_dispatch` on `dev`. A successful complete `lane=all` run establishes
   evidence for its exact dev commit; a PR run or narrower manual lane does not.
 - This deployment fork (`williamacallahan/opencodex`) has no `dev` line: its working
-  branch is `main`, so `ci.yml` accepts manual dispatches from `main` only
-  (`gh workflow run ci.yml --ref main`), and the rest of this policy reads `main` for `dev`.
+  branch is `main`, so `ci.yml` and `catalog-async-contracts.yml` accept manual dispatches only from
+  the repository's default branch (`github.event.repository.default_branch`; here
+  `gh workflow run ci.yml --ref main`), and the rest of this policy reads `main` for `dev`.
 - A manual `lane=all` dispatch is a **batch check on `dev`**, never a per-PR gate.
   One run is about 31 jobs (11 Windows, at least 5 macOS, 15 Linux) and five runner-hours, and the
   account has only five macOS slots (a macOS job can queue), so per-PR dispatches starve

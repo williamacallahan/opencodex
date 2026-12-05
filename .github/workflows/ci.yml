@@ -2,7 +2,7 @@
 # CI POLICY (maintainer decision — do not change in a contributor PR)
 #  * Pull requests run ONLY the fast Ubuntu subset (default: gates + `test changed`).
 #  * Full cross-platform (macOS/Windows) CI runs ONLY via manual
-#    workflow_dispatch on main (this fork's working branch; upstream uses dev).
+#    workflow_dispatch on the default branch.
 #  * NEVER add a push trigger or pull_request runs for macOS/Windows jobs.
 #  PRs that change this policy will be closed. See AGENTS.md "CI policy".
 # ============================================================================
@@ -30,7 +30,7 @@ on:
     # declares `contents: read`, and reads no secrets.
     #
     # Pull requests run only the fast Ubuntu subset. Cross-platform jobs run
-    # after merge by a manual workflow_dispatch on dev.
+    # after merge by a manual workflow_dispatch on the default branch.
   workflow_dispatch:
     inputs:
       lane:
@@ -109,9 +109,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" != refs/heads/main ]; then
-            echo '::error::manual cross-platform CI must run from main'
+          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::manual cross-platform CI must run from the default branch ($DEFAULT_BRANCH)"
             exit 1
           fi
       - name: Pick runner
@@ -204,9 +205,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" != refs/heads/main ]; then
-            echo '::error::manual cross-platform CI must run from main'
+          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::manual cross-platform CI must run from the default branch ($DEFAULT_BRANCH)"
             exit 1
           fi
       - name: Checkout
@@ -1017,7 +1019,7 @@ jobs:
   # title identifies it as a partial run, never release evidence.
   windows-native-claim:
     name: windows native-main claim diagnostic
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.inputs.lane == 'windows-native-claim'
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch && github.event.inputs.lane == 'windows-native-claim'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:

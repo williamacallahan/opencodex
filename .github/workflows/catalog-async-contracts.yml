@@ -28,9 +28,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" != refs/heads/dev ]; then
-            echo '::error::manual catalog contracts must run from dev'
+          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::manual catalog contracts must run from the default branch ($DEFAULT_BRANCH)"
             exit 1
           fi
 
