@@ -226,6 +226,15 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(serialized).not.toContain("synthetic-b-access");
       expect(serialized).not.toContain("synthetic-client-secret");
       expect(serialized).not.toContain("do-not-log");
+
+      // The turn was admitted before the send failed, so this refusal proves the admitted stage and the response id.
+      const refusalMarker = "[agy-passthrough] local refusal ";
+      const refusalLine = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.startsWith(refusalMarker));
+      expect(refusalLine).toBeDefined();
+      const refusal = JSON.parse(refusalLine!.slice(refusalMarker.length)) as { request?: unknown; reason?: unknown; stage?: unknown };
+      expect(refusal.reason).toBe("upstream-unreachable");
+      expect(refusal.stage).toBe("post-admission");
+      expect(res.headers.get("x-opencodex-request-id")).toBe(String(refusal.request));
     } finally {
       warnSpy.mockRestore();
     }
