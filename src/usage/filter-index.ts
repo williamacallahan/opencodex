@@ -88,6 +88,7 @@ import {
   type IndexMeta,
 } from "./filter-index-schema";
 import { trackBackgroundWork } from "../lib/background-work";
+import { createReclaimer, freelistCount, RECLAIM_BUSY_FIRST_DELAY_MS, RECLAIM_BUSY_MAX_DELAY_MS } from "./filter-index-reclaim";
 import { closeUsageFilterIndexReader, inReadTransaction, releaseStaleUsageFilterIndexReader, withUsageFilterIndexReader } from "./filter-index-reader";
 import type { UsageSourceFields, UsageSourceFilter } from "./source-filter";
 import { noteUsageRevision, setDestructiveUsageRevisionListener, usageRevisionIsDestructive } from "./revision-observation";
@@ -742,148 +743,17 @@ function retiredGenerationCandidates(db: Database, published: string): { candida
   return { candidates, orphanLease };
 }
 
-/** Rows removed per table per transaction: one batch costs milliseconds, never a whole generation. */
-const RECLAIM_BATCH_ROWS = 2_000;
-let reclaimRun: { path: string; promise: Promise<void> } | null = null;
-let reclaimAgain = false;
-
-/**
- * Remove retired, failed and abandoned generations in the background, one bounded primary-key batch
- * per table per committed transaction: a whole-generation DELETE under the write lock stalled the
- * event loop for seconds (1.7 s, 1.3 s and a 1.3 s COMMIT on a 725,946-row index).
- */
-function scheduleRetiredGenerationReclaim(dir: string, path: string): void {
-  if (reclaimRun?.path === path) {
-    reclaimAgain = true;
-    return;
-  }
-  const run: { path: string; promise: Promise<void> } = { path, promise: Promise.resolve() };
-  // Tracked: the run holds the index open for writing, and a teardown that removes the home has to wait for it (Windows refuses to delete an open file).
-  run.promise = trackBackgroundWork("usage-filter-index-reclaim", new Promise<void>(resolve => setTimeout(resolve, 0))
-    .then(() => reclaimUntilDone(dir, path, () => reclaimRun === run))
-    .catch(error => {
-      console.warn(`[usage] retired usage index rows could not be reclaimed yet: ${error instanceof Error ? error.message : String(error)}`);
-    })
-    .finally(() => {
-      if (reclaimRun !== run) return;
-      reclaimRun = null;
-      if (reclaimAgain) {
-        reclaimAgain = false;
-        scheduleRetiredGenerationReclaim(dir, path);
-      }
-    }));
-  reclaimRun = run;
-}
-
-const RECLAIM_BUSY_FIRST_DELAY_MS = 50;
-const RECLAIM_BUSY_MAX_DELAY_MS = 2_000;
-
-/** Another writer's lock is transient: retry with capped backoff, connection closed and no transaction open while waiting. */
-async function reclaimUntilDone(dir: string, path: string, current: () => boolean): Promise<void> {
-  for (let delay = RECLAIM_BUSY_FIRST_DELAY_MS; current(); delay = Math.min(delay * 2, RECLAIM_BUSY_MAX_DELAY_MS)) {
-    try {
-      await reclaimRetiredGenerations(dir, path, current);
-      return;
-    } catch (error) {
-      if (!isBusyError(error)) throw error;
-      testHooks?.afterReclaimBusy?.({ dbPath: path });
-      await new Promise<void>(resolve => setTimeout(resolve, delay).unref?.());
-    }
-  }
-}
-
-async function reclaimRetiredGenerations(dir: string, path: string, current: () => boolean): Promise<void> {
-  let db: Database | undefined;
-  let batches: Generator<void, void, Database> | undefined;
-  try {
-    while (current() && getConfigDir() === dir && existsSync(path)) {
-      // Resuming a batch may use the existing index, never create or repair a replacement.
-      db ??= openIndexForWrite(dir, path, 0, batches !== undefined);
-      batches ??= reclaimBatches(db);
-      if (batches.next(db).done) return;
-      if (process.platform === "win32") {
-        db.close();
-        db = undefined;
-      }
-      await new Promise<void>(resolve => setTimeout(resolve, 0));
-    }
-  } finally {
-    db?.close();
-  }
-
-  /** Each yield is after a committed batch, with no statement or transaction borrowed across it. */
-  function* reclaimBatches(db: Database): Generator<void, void, Database> {
-    for (;;) {
-      const { candidates, orphanLease } = retiredGenerationCandidates(db, metaText(db, META_KEYS.generation));
-      if (candidates.length === 0 && !orphanLease) break;
-      testHooks?.betweenReclaimCheckAndLock?.({ dbPath: path, candidates: candidates.map(candidate => candidate.generation) });
-      for (const { generationId, generation } of candidates) {
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          // Rechecked under the write lock: a lease or a publish may have landed since the check above.
-          const registered = db.query("SELECT 1 AS present FROM usage_filter_index_generations WHERE generation_id = ? AND generation = ?")
-            .get(generationId, generation) !== null;
-          const lease = db.query("SELECT pid FROM usage_filter_index_writers WHERE generation_id = ?")
-            .get(generationId) as { pid: number } | null;
-          if (registered && generation !== metaText(db, META_KEYS.generation) && !(lease && processAlive(lease.pid))) {
-            const rows = db.query(
-              "DELETE FROM usage_rows WHERE generation_id = ? AND byte_offset IN (SELECT byte_offset FROM usage_rows WHERE generation_id = ? ORDER BY byte_offset LIMIT ?)",
-            ).run(generationId, generationId, RECLAIM_BATCH_ROWS).changes;
-            // Bounded by attribution rows (the whole key): one ledger row can carry thousands.
-            const attributions = db.query(
-              "DELETE FROM usage_attributions WHERE generation_id = ? AND (byte_offset, provider, model) IN (SELECT byte_offset, provider, model FROM usage_attributions WHERE generation_id = ? ORDER BY byte_offset, provider, model LIMIT ?)",
-            ).run(generationId, generationId, RECLAIM_BATCH_ROWS).changes;
-            if (rows === 0 && attributions === 0) {
-              endLease(db, { generationId, generation });
-              db.query("DELETE FROM usage_filter_index_generations WHERE generation_id = ?").run(generationId);
-            }
-          }
-          db.exec("COMMIT");
-        } catch (error) {
-          try { db.exec("ROLLBACK"); } catch { /* the close releases the lock */ }
-          throw error;
-        }
-        db = yield;
-      }
-      if (orphanLease) {
-        db.query(
-          "DELETE FROM usage_filter_index_writers WHERE NOT EXISTS (SELECT 1 FROM usage_filter_index_generations g WHERE g.generation_id = usage_filter_index_writers.generation_id)",
-        ).run();
-      }
-    }
-    yield* returnFreePages(db);
-  }
-}
-
-/** Free pages a bounded vacuum step returns to the filesystem; one step is a few milliseconds, never a whole backlog. */
-const VACUUM_STEP_PAGES = 64;
-
-function freelistCount(db: Database): number {
-  return (db.query("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count;
-}
-
-/**
- * Deleting rows only frees pages inside the file. In incremental auto-vacuum mode they leave it one
- * bounded step per turn, outside any publish or delete transaction, until none are left or a step
- * returns nothing. Another writer's lock surfaces as a busy error and the caller's backoff retries.
- */
-function* returnFreePages(db: Database): Generator<void, void, Database> {
-  let released = false;
-  for (let free = freelistCount(db); free > 0;) {
-    db.exec(`PRAGMA incremental_vacuum(${VACUUM_STEP_PAGES})`);
-    const remaining = freelistCount(db);
-    if (remaining >= free) break;
-    released = true;
-    free = remaining;
-    db = yield;
-  }
-  if (released) db.exec("PRAGMA wal_checkpoint(PASSIVE)");
-}
+const reclaimer = createReclaimer({
+  openForWrite: openIndexForWrite,
+  candidates: retiredGenerationCandidates,
+  processAlive,
+  endLease,
+  hooks: () => testHooks,
+});
+const scheduleRetiredGenerationReclaim = reclaimer.schedule;
 
 /** Resolves once no reclamation is scheduled or running; for tests and benchmarks. */
-export async function settleUsageFilterIndexReclaimForTests(): Promise<void> {
-  while (reclaimRun) await reclaimRun.promise;
-}
+export const settleUsageFilterIndexReclaimForTests = reclaimer.settle;
 
 /** The watermark a publish must still be standing on: the generation and its cursor. */
 interface PublishFence {
@@ -1997,8 +1867,7 @@ export function requestUsageFilterIndexRebuild(): void {
 export function resetUsageFilterIndexForTests(): void {
   ingestFlight = null;
   restageSettledFor = null;
-  reclaimRun = null;
-  reclaimAgain = false;
+  reclaimer.reset();
   pendingInvalidations.clear();
   liveObservations.clear();
   ingestPassesByPath.clear();
