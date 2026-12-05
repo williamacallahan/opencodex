@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireSpendLedgerOwner, mintSpendLedgerStorage, type SpendLedgerOwnerLease } from "../../src/lib/spend-ledger-owner";
 import { setArchiveStorageProbeForTests } from "../../src/usage/archive-binding";
+import { setCatalogTotalsAdmitted, setUsageLedgerAdmissionStatus } from "../../src/usage/ledger-admission";
 import { bindArchiveStore, openArchiveCatalog, type ArchiveCatalog, type BoundArchiveBinding } from "../../src/usage/archive-catalog";
 import { removeTreeWithRetry } from "./remove-tree";
 
@@ -56,6 +57,11 @@ export class TrimHome {
     setArchiveStorageProbeForTests(null);
     this.lease?.release();
     this.lease = undefined;
+    // Releasing the lease makes the retention owner mark the ledger `failed` (usage-ledger-retention.ts:101). A suite that already reset the
+    // status before this teardown would hand that to the next suite in the same process, whose readers would answer 503 usage_ledger_unavailable.
+    setUsageLedgerAdmissionStatus("ready");
+    // The retention owner's last stop closes catalog-totals admission for the process (usage-ledger-retention.ts:202); a fresh process starts open.
+    setCatalogTotalsAdmitted(true);
     if (this.previous === undefined) delete process.env.OPENCODEX_HOME;
     else process.env.OPENCODEX_HOME = this.previous;
     removeTreeWithRetry(this.home);
