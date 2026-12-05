@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { constants, createGzip, gunzipSync } from "node:zlib";
 import { saveConfig } from "../../src/config";
 import { publicStrictMessagesResponse } from "../../src/server/messages-native-integrity";
-import { decodeRequestBody } from "../../src/server/request-decompress";
+import { decodeRequestBody, MAX_CONCURRENT_DECODES } from "../../src/server/request-decompress";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor } from "../../src/providers/key-failover";
 import { estimateClaudeRequestTokens, handleClaudeCountTokens, handleClaudeMessages } from "../../src/server/claude-messages";
 import { getRequestLogEntries } from "../../src/server/request-log";
@@ -1340,8 +1340,9 @@ describe("strict Messages public HTTP transport", () => {
 
 describe("a strict refusal inspection ends when the caller cancels during its decode", () => {
   test("the response rejects with the caller's reason instead of returning the inspected body", async () => {
-    // The large job holds the decoder, so the refusal's own decode is still pending when the abort lands.
-    const blocker = decodeRequestBody(Bun.gzipSync(Buffer.alloc(96 * 1024 * 1024)), "gzip");
+    // Large jobs hold every decode slot, so the refusal's own decode is still queued when the abort lands.
+    const large = Bun.gzipSync(Buffer.alloc(64 * 1024 * 1024));
+    const blockers = Array.from({ length: MAX_CONCURRENT_DECODES }, () => decodeRequestBody(large, "gzip"));
     const controller = new AbortController();
     const reason = new Error("caller gave up");
     const refusal = new Response(Bun.gzipSync(new TextEncoder().encode('{"type":"error","error":{"message":"nope"}}')), {
@@ -1355,7 +1356,7 @@ describe("a strict refusal inspection ends when the caller cancels during its de
     await Bun.sleep(5);
     controller.abort(reason);
     expect(await outcome).toBe(reason);
-    await blocker;
+    await Promise.all(blockers);
   });
 });
 

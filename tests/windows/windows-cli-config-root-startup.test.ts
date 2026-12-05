@@ -12,8 +12,9 @@ import { repoPath } from "../helpers/repo-root";
 
 /**
  * #7815 owner decision: the CLI waits once at startup for the optional config-root ACL flight
- * before an eligible command does its first write. Commands exempt from preflight repair
- * (skipsCodexShimAutoRestore), internal and hidden helpers, ensure and the long-lived server never
+ * before an eligible command does its first write. `config` is itself exempt (it admits its own
+ * writes through withConfigDirHardeningSettled), so the waiting cases use `provider`. Commands
+ * exempt from preflight repair (skipsCodexShimAutoRestore), internal and hidden helpers, ensure and the long-lived server never
  * start or wait for it; other read-only commands do wait, as structure/config.md records.
  */
 const success: IcaclsResult = { success: true, exitCode: 0, timedOut: false, stdout: "" };
@@ -49,10 +50,10 @@ function holdFlight() {
   return { entered: () => entered, release };
 }
 
-test("a writing command waits for the config-root flight it starts", async () => {
+test("a command that is not exempt from preflight repair waits for the config-root flight it starts", async () => {
   const flight = holdFlight();
   let settled = false;
-  const work = settleConfigRootForCli("config", ["config", "set", "effortCap", "high"]).then(() => { settled = true; });
+  const work = settleConfigRootForCli("provider", ["provider", "add", "x"]).then(() => { settled = true; });
   await turn(); await turn();
   expect(flight.entered()).toBeGreaterThan(0);
   expect(settled).toBe(false);
@@ -62,6 +63,7 @@ test("a writing command waits for the config-root flight it starts", async () =>
 });
 
 test.each([
+  ["config", ["config", "set", "effortCap", "high"]],
   ["resolve", ["resolve", "--json"]],
   ["system", ["system", "codex-cli-update", "check"]],
   ["stop", ["stop", "--json", "--expect-pid", "4242"]],
@@ -81,7 +83,7 @@ test.each([
 test("POSIX never waits", async () => {
   setPlatformForTests("linux");
   const flight = holdFlight();
-  await settleConfigRootForCli("config", ["config", "set", "effortCap", "high"]);
+  await settleConfigRootForCli("provider", ["provider", "add", "x"]);
   expect(flight.entered()).toBe(0);
 });
 
@@ -92,7 +94,7 @@ test("a flight that outlives the ACL deadline lets the command proceed", async (
   setAsyncIcaclsBeltSchedulerForTests((callback, ms) => { timers.set(callback, now + ms); return () => { timers.delete(callback); }; });
   const flight = holdFlight();
   let settled = false;
-  const work = settleConfigRootForCli("config", ["config", "set", "effortCap", "high"]).then(() => { settled = true; });
+  const work = settleConfigRootForCli("provider", ["provider", "add", "x"]).then(() => { settled = true; });
   await turn(); await turn();
   expect(settled).toBe(false);
   now += 1_000;
