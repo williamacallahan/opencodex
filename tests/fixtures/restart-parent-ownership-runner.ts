@@ -58,9 +58,9 @@ if (probe) {
   let refused = false;
   try { await recover(); }
   catch (error) { refused = (error as Error).message.includes("ownership is unverified"); }
-  console.log(JSON.stringify({ refused, pidUnchanged: before === readPidFileValue(),
-    observed: observed.kind, endpointsRefused }));
-  process.exit(refused ? 0 : 2);
+  // process.exit() can drop a pending asynchronous write to a pipe, so the exit waits for the write's callback.
+  process.stdout.write(JSON.stringify({ refused, pidUnchanged: before === readPidFileValue(),
+    observed: observed.kind, endpointsRefused }) + "\n", () => process.exit(refused ? 0 : 2));
 }
 
 if (parent) {

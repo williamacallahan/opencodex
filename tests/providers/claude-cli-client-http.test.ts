@@ -428,7 +428,11 @@ test("image requests retain Responses history and Chat tool results through CLI 
       ? await handleResponses(request, config, { model: "", provider: "" })
       : await handleChatCompletions(request, config, { model: "", provider: "" });
     expect(response.status).toBe(200);
-    return await response.json() as any;
+    // An empty 200 body is the failure to explain: keep what the response held instead of a bare parse error.
+    const text = await response.text();
+    try { return JSON.parse(text) as any; } catch (error) {
+      throw new Error(`${path} answered 200 with a ${text.length}-byte body that is not JSON (${response.headers.get("content-type")}): ${text.slice(0, 200)}`, { cause: error });
+    }
   };
   const replay = (response: any) => JSON.parse(response.output
     ? response.output.flatMap((item: any) => item.content ?? []).filter((part: any) => part.type === "output_text").map((part: any) => part.text).join("")

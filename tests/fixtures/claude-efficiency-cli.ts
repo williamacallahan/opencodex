@@ -11,8 +11,8 @@ const emit = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\
 if (process.argv[4] === "image-replay") {
   emit({ type: "system", subtype: "init", mcp_servers: [{ name: "opencodex", status: "connected" }] });
   emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(frame.message.content) } } });
-  emit({ type: "result", subtype: "success", usage: { input_tokens: 2, output_tokens: 4 } });
-  process.exit(0);
+  // process.exit() can drop a pending asynchronous write to a pipe, so the exit waits for the write's callback.
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", usage: { input_tokens: 2, output_tokens: 4 } }) + "\n", () => process.exit(0));
 }
 const current = frame.message.content.at(-1).text as string;
 const mcpPath = args[args.indexOf("--mcp-config") + 1];

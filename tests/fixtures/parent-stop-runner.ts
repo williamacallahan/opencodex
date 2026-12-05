@@ -69,8 +69,8 @@ if (options.proxyProbePort) {
     waitExit: () => true,
   });
   if (result !== true) throw new Error("direct stop request failed");
-  console.log(JSON.stringify({ ok: true, control: control.via }));
-  process.exit(0);
+  // process.exit() can drop a pending asynchronous write to a pipe, so the exit waits for the write's callback.
+  process.stdout.write(JSON.stringify({ ok: true, control: control.via }) + "\n", () => process.exit(0));
 }
 const home = process.env.OPENCODEX_HOME!;
 const publishPending = () => writeFileSync(join(home, "client-connect-pending"), "b".repeat(64) + "\n");

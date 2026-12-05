@@ -206,7 +206,7 @@ describe("serialized ownership manifest (#8093)", () => {
     expect(codes.every(code => code === 0 || code === 2 || code === 3)).toBe(true);
     names.forEach((name, i) => {
       const path = join(dir, name);
-      if (codes[i] === 0) expect(existsSync(path)).toBe(false);
+      if (codes[i] === 0) expect(existsSync(path), `${name} recorded (exit 0) but its file survived uninstall: ${JSON.stringify(result)}`).toBe(false);
       else expect(result.residualPaths).toContain(path);
     });
     expect(existsSync(join(dir, CONFIG_OWNERSHIP_LOCK))).toBe(false);

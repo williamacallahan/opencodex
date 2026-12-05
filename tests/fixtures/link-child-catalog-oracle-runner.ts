@@ -77,5 +77,5 @@ const document = await runHomeFanout({ home: { state, exit }, catalogCurrent: fa
   readStore: () => { throw new Error("a Child runs no fan-out"); }, readLinkStatus: async () => { throw new Error("unused"); },
   runChild: async () => { throw new Error("unused"); } });
 process.stderr.write(`ocx-fanout:selected:${packageVersion("0.0.0")}\n`);
-process.stdout.write(`ocx-fanout:stdout-begin\n${renderFanoutJson(document)}\n`);
-process.exit(exit);
+// process.exit() can drop a pending asynchronous write to a pipe, so the exit waits for the write's callback.
+process.stdout.write(`ocx-fanout:stdout-begin\n${renderFanoutJson(document)}\n`, () => process.exit(exit));
