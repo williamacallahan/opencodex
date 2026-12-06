@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearComboSelectionState } from "../../src/combos/resolve";
+import * as resolveModule from "../../src/combos/resolve";
 import { advanceComboAfterFailure, pickComboTarget } from "../../src/combos/resolve";
 import { clearComboTargetCooldowns, coolComboTarget, isComboTargetInCooldown, reconcileComboTargetCooldowns } from "../../src/combos/failover";
 import { admitWorkflowTurn, DEFAULT_WORKFLOW_BUDGET_POLICY, resetWorkflowBudgetsForTest, workflowBudgetSnapshot } from "../../src/lib/workflow-budget";
@@ -13,7 +14,9 @@ import { configureSharedSpendLedger, spendPolicyFromConfig, parseSpendJournalRec
 import { captureConfigGeneration, reconcileStateGeneration, type GenerationContext } from "../../src/lib/state-store-sweeper";
 import { listLiveComboTargetKeys } from "../../src/combos/types";
 import "../../src/lib/state-store-registrations";
-import { providerRequestPacingStatus } from "../../src/providers/request-pacing";
+import { providerRequestPacingStatus, resetProviderRequestPacingForTest, setProviderRequestPacingRuntimeForTest } from "../../src/providers/request-pacing";
+import { sleepWithAbort } from "../../src/lib/upstream-retry";
+import { INTERNAL_DEADLINE_MS, SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { MistralBudgetPacer, resolveMistralTransport } from "../../src/providers/mistral-transport";
 import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
@@ -116,6 +119,7 @@ afterEach(async () => {
     release = undefined;
     clearComboSelectionState();
     clearComboTargetCooldowns();
+    resetProviderRequestPacingForTest();
   } finally {
     codex?.restore();
     codex = undefined;
@@ -329,6 +333,65 @@ test("a pool account's 429 cools nothing at the combo layer, other failures stil
   // Provider-scoped evidence (a rejected credential) outranks the account attribution.
   expect(cool({ status: 429, cooldownScope: "provider", ...account })).toBe(true);
 });
+async function awaitWithSettledAndDeadline(
+  ready: Promise<void>,
+  settled: Promise<void>,
+  settledMessage: string,
+  timeoutMessage: string,
+  timeoutMs = INTERNAL_DEADLINE_MS,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">(resolve => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+  });
+  try {
+    const outcome = await Promise.race([
+      ready.then(() => "ready" as const),
+      settled.then(() => "settled" as const),
+      timedOut,
+    ]);
+    if (outcome === "settled") throw new Error(settledMessage);
+    if (outcome === "timeout") throw new Error(`${timeoutMessage} within ${timeoutMs} ms`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function spyFirstCooldownSleep(
+  shouldGate: () => boolean,
+  onSleepEntered: () => void,
+  waitBeforeWake: Promise<void>,
+  wakeDelayMs?: (actualDelayMs: number) => number,
+) {
+  const origPick = resolveModule.pickComboTargetWithWait;
+  let gated = false;
+  return spyOn(resolveModule, "pickComboTargetWithWait").mockImplementation((cfg, comboId, opts) => {
+    if (opts.sleep || opts.waitForCooldownMs === 0) return origPick(cfg, comboId, opts);
+    return origPick(cfg, comboId, {
+      ...opts,
+      sleep: async (delayMs, signal) => {
+        if (!gated && shouldGate()) {
+          gated = true;
+          onSleepEntered();
+          if (signal?.aborted) throw signal.reason;
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => reject(signal!.reason);
+            signal?.addEventListener("abort", onAbort, { once: true });
+            void waitBeforeWake.then(() => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            });
+          });
+          const remainingDelay = wakeDelayMs ? wakeDelayMs(delayMs) : delayMs;
+          if (remainingDelay > 0) await sleepWithAbort(remainingDelay, signal);
+          return;
+        }
+        await sleepWithAbort(delayMs, signal);
+      },
+    });
+  });
+}
+
 for (const phase of ["cooldown", "queued", "provider removal while queued", "redirected provider removal"] as const) test.each([true, false])(`a ${phase} retry requires uninterrupted target membership (replaced: %s)`, async replaced => {
   let sends = 0;
   const server = serve(() => ++sends === 1
@@ -343,23 +406,64 @@ for (const phase of ["cooldown", "queued", "provider removal while queued", "red
   if (phase !== "cooldown") cfg.providers[physical]!.requestPacing = { enabled: true, minIntervalMs: 500 };
   const live = () => ({ ...removalContext(), providerNames: new Set(Object.keys(cfg.providers)), comboTargets: listLiveComboTargetKeys(cfg) });
   reconcileStateGeneration(live());
-  const pending = post(cfg);
-  // Wait for the observable state, not a wall-clock deadline: a slow runner stretches the first send,
-  // while a request settling before reaching the phase proves the retry never entered it.
-  let settled = false;
-  void pending.then(() => { settled = true; }, () => { settled = true; });
-  while (phase === "cooldown" ? !isComboTargetInCooldown("free", target) : !sends || !providerRequestPacingStatus(physical, cfg.providers[physical]!).queued) {
-    if (settled) throw new Error(`request settled before the retry reached ${phase}`);
-    await Bun.sleep(1);
+  const enteredPhase = Promise.withResolvers<void>();
+  const releasePhase = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  let pickSpy: ReturnType<typeof spyOn> | undefined;
+  if (phase === "cooldown") {
+    pickSpy = spyFirstCooldownSleep(
+      () => sends >= 1 && isComboTargetInCooldown("free", target),
+      () => enteredPhase.resolve(),
+      releasePhase.promise,
+    );
+  } else {
+    setProviderRequestPacingRuntimeForTest({
+      now: Date.now,
+      setTimer(callback, delayMs) {
+        const handle: { timer?: ReturnType<typeof setTimeout>; cancelled: boolean } = { cancelled: false };
+        const arm = () => { if (!handle.cancelled) handle.timer = setTimeout(callback, delayMs); };
+        if (sends >= 1 && providerRequestPacingStatus(physical, cfg.providers[physical]!).queued > 0) {
+          enteredPhase.resolve();
+          void releasePhase.promise.then(arm);
+        } else {
+          arm();
+        }
+        return handle;
+      },
+      clearTimer(handle) {
+        const entry = handle as { timer?: ReturnType<typeof setTimeout>; cancelled: boolean } | undefined;
+        if (!entry) return;
+        entry.cancelled = true;
+        if (entry.timer) clearTimeout(entry.timer);
+      },
+      enqueueMicrotask: queueMicrotask,
+    });
   }
-  if (replaced) reconcileStateGeneration(physical === "b" ? { ...live(), providerNames: new Set(["a"]) }
-    : { ...removalContext(), ...(phase === "provider removal while queued" && { providerNames: new Set<string>() }) });
-  reconcileStateGeneration(live());
-  const response = await pending;
-  expect(response.status).toBe(replaced ? 503 : 200);
-  expect(await response.text()).toContain(replaced ? "first target unavailable" : "retry served");
-  expect(sends).toBe(replaced ? 1 : 2);
-});
+  const pending = post(cfg, {}, { abortSignal: abort.signal });
+  const pendingSettled = pending.then(() => undefined, () => undefined);
+  try {
+    await awaitWithSettledAndDeadline(
+      enteredPhase.promise,
+      pendingSettled,
+      `request settled before the retry reached ${phase}`,
+      `retry did not reach ${phase}`,
+    );
+    if (replaced) reconcileStateGeneration(physical === "b" ? { ...live(), providerNames: new Set(["a"]) }
+      : { ...removalContext(), ...(phase === "provider removal while queued" && { providerNames: new Set<string>() }) });
+    reconcileStateGeneration(live());
+    releasePhase.resolve();
+    const response = await pending;
+    expect(response.status).toBe(replaced ? 503 : 200);
+    expect(await response.text()).toContain(replaced ? "first target unavailable" : "retry served");
+    expect(sends).toBe(replaced ? 1 : 2);
+  } finally {
+    releasePhase.resolve();
+    abort.abort();
+    pickSpy?.mockRestore();
+    resetProviderRequestPacingForTest();
+    await Promise.allSettled([pending]);
+  }
+}, SERVER_BUDGET_MS);
 
 test.each([[false, false], [false, true], [true, false], [true, true]])("Mistral charges only dispatched sends after its transport wait (enforced: %s, replaced: %s)", async (enforced, replaced) => {
   const cfg = config("https://api.mistral.ai/v1");
@@ -502,24 +606,46 @@ test("a stale in-flight single-target request does not replay a reconciled-away 
     });
     const config = comboConfig({ a: provider("openai-responses", baseUrl(upstream), "key-a") }, [
       { provider: "a", model: "m1" },
-    ], { cooldownMs: 500, waitForCooldownMs: 2_000 });
+    ], { cooldownMs: 5_000, waitForCooldownMs: 10_000 });
 
-    const refused = post(config, { user: "synthetic-client" });
-    await heldRequest;
-    const cooling = post(config);
     const target = { provider: "a", model: "m1" };
-    let coolingSettled = false;
-    void cooling.then(() => { coolingSettled = true; }, () => { coolingSettled = true; });
-    while (!isComboTargetInCooldown("free", target)) {
-      if (coolingSettled) throw new Error("sibling request settled without cooling the target");
-      await Bun.sleep(5);
+    const targetCooled = Promise.withResolvers<void>();
+    const releaseCooling = Promise.withResolvers<void>();
+    const abort = new AbortController();
+    const pickSpy = spyFirstCooldownSleep(
+      () => isComboTargetInCooldown("free", target),
+      () => targetCooled.resolve(),
+      releaseCooling.promise,
+      () => 0,
+    );
+    const refused = post(config, { user: "synthetic-client" }, { abortSignal: abort.signal });
+    let cooling: Promise<Response> | undefined;
+    try {
+      await heldRequest;
+      cooling = post(config, {}, { abortSignal: abort.signal });
+      const coolingSettled = cooling.then(() => undefined, () => undefined);
+      await awaitWithSettledAndDeadline(
+        targetCooled.promise,
+        coolingSettled,
+        "sibling request settled without cooling the target",
+        "sibling request never cooled the target",
+      );
+      expect(isComboTargetInCooldown("free", target)).toBe(true);
+      releaseHeld();
+      const refusal = await refused;
+      releaseCooling.resolve();
+      const cooled = await cooling;
+      expect(refusal.status).toBe(400);
+      expect(cooled.status).toBe(200);
+      // The cooling request hits twice (failure, then its own post-cooldown retry); the
+      // refused request must hit exactly once.
+      expect(hits).toBe(3);
+    } finally {
+      releaseHeld();
+      releaseCooling.resolve();
+      abort.abort();
+      pickSpy.mockRestore();
+      await Promise.allSettled([refused, ...(cooling ? [cooling] : [])]);
     }
-    releaseHeld();
-    const [refusal, cooled] = await Promise.all([refused, cooling]);
-    expect(refusal.status).toBe(400);
-    expect(cooled.status).toBe(200);
-    // The cooling request hits twice (failure, then its own post-cooldown retry); the
-    // refused request must hit exactly once.
-    expect(hits).toBe(3);
-  });
+  }, SERVER_BUDGET_MS);
 

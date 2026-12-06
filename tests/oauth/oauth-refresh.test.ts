@@ -20,8 +20,10 @@ import {
   saveCredential,
   writeOAuthRefreshIntent,
 } from "../../src/oauth/store";
+import { subscribeOAuthCredentialRotations } from "../../src/lib/account-selection-events";
 import * as storeModule from "../../src/oauth/store";
 import * as configModule from "../../src/config";
+import { INTERNAL_DEADLINE_MS, STORE_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 import { repoRoot } from "../helpers/repo-root";
 
@@ -1802,10 +1804,19 @@ describe("OAuth access snapshot stale-while-revalidate", () => {
       expires: Date.now() + 30_000,
       accountId: "acct-swr",
     });
+    const activeAccountId = getAccountSet("anthropic")!.activeAccountId;
     const origRefresh = OAUTH_PROVIDERS.anthropic!.refresh;
     let calls = 0;
     const refreshGate = Promise.withResolvers<{ access: string; refresh: string; expires: number }>();
     const refreshStarted = Promise.withResolvers<void>();
+    const persisted = Promise.withResolvers<void>();
+    const unsubscribe = subscribeOAuthCredentialRotations(event => {
+      if (event.provider === "anthropic" && event.accountId === activeAccountId) {
+        return () => { persisted.resolve(); };
+      }
+      return undefined;
+    });
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     OAUTH_PROVIDERS.anthropic!.refresh = async () => {
       calls += 1;
       refreshStarted.resolve();
@@ -1824,15 +1835,22 @@ describe("OAuth access snapshot stale-while-revalidate", () => {
         refresh: "rt-swr-2",
         expires: Date.now() + 3_600_000,
       });
-      // Wait for the observable result of the background refresh, the stored credential. A private wall-clock
-      // deadline fell through to the assertion below whenever a loaded Windows runner persisted it late;
-      // the case's own timeout bounds a refresh that never lands.
-      while (getCredential("anthropic")?.access !== "fresh-swr-token") await Bun.sleep(5);
+      await Promise.race([
+        persisted.promise,
+        new Promise<never>((_, reject) => {
+          deadlineTimer = setTimeout(
+            () => reject(new Error(`background OAuth refresh did not persist within ${INTERNAL_DEADLINE_MS} ms`)),
+            INTERNAL_DEADLINE_MS,
+          );
+        }),
+      ]);
       const third = await getValidAccessTokenSnapshot("anthropic");
       expect(third.accessToken).toBe("fresh-swr-token");
       expect(calls).toBe(1);
     } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      unsubscribe();
       OAUTH_PROVIDERS.anthropic!.refresh = origRefresh;
     }
-  });
+  }, STORE_BUDGET_MS);
 });
