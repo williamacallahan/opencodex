@@ -1,3 +1,4 @@
+import { withAssetDeadline } from "../asset-deadline";
 import { BOOT_COPY } from "./boot-copy";
 import { en, type TKey } from "./en";
 import { LAB_CATALOG_OVERRIDES, type LabLocale } from "./lab-translations";
@@ -31,13 +32,13 @@ export function getLoadedLocale(locale: Locale): LoadedLocale | undefined {
   return loaded.get(locale);
 }
 
-export function loadLocale(locale: Locale): Promise<LoadedLocale> {
+export function loadLocale(locale: Locale, deadlineMs?: number): Promise<LoadedLocale> {
   if (locale === "en") return Promise.resolve(englishLocale);
   const ready = loaded.get(locale);
   if (ready) return Promise.resolve(ready);
   const active = pending.get(locale);
   if (active) return active;
-  const request = load[locale]().then(catalog => {
+  const request = withAssetDeadline(load[locale](), deadlineMs).then(catalog => {
     const translated = withLabTranslations(locale, catalog);
     loaded.set(locale, translated);
     return translated;
@@ -46,9 +47,9 @@ export function loadLocale(locale: Locale): Promise<LoadedLocale> {
   return request;
 }
 
-export async function loadInitialLocale(locale: Locale): Promise<LoadedLocale> {
+export async function loadInitialLocale(locale: Locale, deadlineMs?: number): Promise<LoadedLocale> {
   try {
-    return await loadLocale(locale);
+    return await loadLocale(locale, deadlineMs);
   } catch (error) {
     console.warn("Could not load the dashboard language; using English.", error);
     return englishLocale;

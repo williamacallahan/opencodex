@@ -353,7 +353,6 @@ export const vi: Record<TKey, string> = {
   "common.saving": "Đang lưu…",
   "common.delete": "Xóa",
   "common.remove": "Xóa",
-  "common.loading": "Đang tải…",
   "common.retry": "Thử lại",
   "prov.affinityResetPending": "Thay đổi tài khoản đã được lưu nhưng chưa cập nhật xong định tuyến cuộc trò chuyện. Hãy thử lại để hoàn tất.",
   "prov.affinityResetComplete": "Đã cập nhật định tuyến cuộc trò chuyện.",

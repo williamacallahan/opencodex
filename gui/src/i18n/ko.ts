@@ -423,7 +423,6 @@ export const ko: Record<TKey, string> = {
 "common.discard": "버리기",
   "common.delete": "삭제",
   "common.remove": "삭제",
-  "common.loading": "불러오는 중…",
   "common.retry": "재시도",
   "prov.affinityResetPending": "계정 변경은 저장됐지만 대화 연결 정보 갱신이 끝나지 않았습니다. 다시 시도해 완료하세요.",
   "prov.affinityResetComplete": "대화 연결 정보 갱신을 완료했습니다.",

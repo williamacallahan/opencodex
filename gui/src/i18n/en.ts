@@ -10,7 +10,7 @@ import { usageV2Copy } from "./v2-pages/usage-copy";
 import { logsV2Copy } from "./v2-pages/logs-copy";
 import { connectV2Copy } from "./v2-pages/connect-copy";
 import { startupV2Copy } from "./v2-pages/startup-copy";
-import { proxyV2Copy } from "./v2-pages/proxy-copy";
+import { proxyV2English } from "./v2-pages/proxy-copy.en";
 import { telemetryProfileCopy } from "./v2-pages/telemetry-profile-copy";
 // English — source of truth. Its keys define the TKey type; de/fr/ko/zh/zh-TW/ru/ja/tr must match (compile-checked).
 // Strings with {cmd} render a <code> chip via <Trans>; {var} are plain interpolations.
@@ -154,7 +154,7 @@ export const en = {
   ...logsV2Copy("en"),
   ...connectV2Copy("en"),
   ...startupV2Copy("en"),
-  ...proxyV2Copy("en"),
+  ...proxyV2English,
   ...telemetryProfileCopy("en"),
   "claude.tierDefaults.unset": "Unset (keep existing Claude setting)",
   "claude.tierDefaults.recovery": "Apply stopped and automatic restore failed. Check the backup below before retrying.",
@@ -357,7 +357,6 @@ export const en = {
 "common.discard": "Discard",
   "common.delete": "Delete",
   "common.remove": "Remove",
-  "common.loading": "Loading…",
   "common.retry": "Retry",
   "prov.affinityResetPending": "The account change was saved, but conversation routing could not finish updating. Retry to finish.",
   "prov.affinityResetComplete": "Conversation routing has been updated.",

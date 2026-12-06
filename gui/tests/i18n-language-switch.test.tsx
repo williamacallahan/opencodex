@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
+import * as assetDeadline from "../src/asset-deadline";
 import { LanguageProvider, useI18n } from "../src/i18n";
 import { mountDashboard } from "../src/i18n/bootstrap";
 import { loadLocale } from "../src/i18n/catalogs";
@@ -122,17 +123,18 @@ afterEach(async () => {
   await teardownDom();
 });
 
-async function mountSurface(Surface = LanguageSurface): Promise<void> {
+async function createDashboardRoot(): Promise<Root> {
   const host = testWindow.document.createElement("div");
-  testWindow.document.body.appendChild(host as never);
+  testWindow.document.body.appendChild(host);
   const { createRoot } = await import("react-dom/client");
+  mountedRoot = createRoot(host);
+  return mountedRoot;
+}
+
+async function mountSurface(Surface = LanguageSurface): Promise<void> {
+  const root = await createDashboardRoot();
   await act(async () => {
-    mountedRoot = createRoot(host);
-    mountedRoot.render(
-      <LanguageProvider>
-        <Surface />
-      </LanguageProvider>,
-    );
+    root.render(<LanguageProvider><Surface /></LanguageProvider>);
   });
 }
 
@@ -165,11 +167,7 @@ async function choose(labels: string[]): Promise<void> {
 
 test("the saved language renders on boot without overwriting a newer stored choice", async () => {
   localStorage.setItem("ocx-lang", "ja");
-  const host = testWindow.document.createElement("div");
-  testWindow.document.body.appendChild(host);
-  const { createRoot } = await import("react-dom/client");
-  const root = createRoot(host);
-  mountedRoot = root;
+  const root = await createDashboardRoot();
   let releaseScreen!: (screen: { default: typeof LanguageSurface }) => void;
   const screen = new Promise<{ default: typeof LanguageSurface }>(resolve => { releaseScreen = resolve; });
   let screenRequested = false;
@@ -189,7 +187,115 @@ test("the saved language renders on boot without overwriting a newer stored choi
   expect(localStorage.getItem("ocx-lang")).toBe("de");
 });
 
+test("a stalled screen shows localized startup status and then offers reload", async () => {
+  localStorage.setItem("ocx-lang", "ja");
+  await loadLocale("ja");
+  const root = await createDashboardRoot();
+  const error = spyOn(console, "error").mockImplementation(() => {});
+  const reload = spyOn(testWindow.location, "reload").mockImplementation(() => {});
+  let finishScreen!: (screen: { default: typeof LanguageSurface }) => void;
+  const screen = new Promise<{ default: typeof LanguageSurface }>(resolve => { finishScreen = resolve; });
+  let boot!: Promise<void>;
+  jest.useFakeTimers();
+  try {
+    await act(async () => { boot = mountDashboard(root, () => screen, { screenMs: 10 }); });
+    const status = document.querySelector('[role="status"]');
+    expect(status?.textContent).toBe("読み込み中…");
+    expect(status?.getAttribute("lang")).toBe("ja");
+    expect(navLabels()).toEqual([]);
+    await act(async () => {
+      jest.advanceTimersByTime(10);
+      await boot;
+    });
+    expect(error).toHaveBeenCalledWith("Could not load the dashboard screen.", expect.any(Error));
+    expect(document.querySelector('[role="status"]')).toBeNull();
+    const alert = document.querySelector('[role="alert"]');
+    const button = alert?.querySelector("button");
+    expect(button?.textContent).toBe("再読み込み");
+    await act(async () => {
+      finishScreen({ default: LanguageSurface });
+      button?.click();
+    });
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="alert"]')).toBe(alert);
+    expect(localStorage.getItem("ocx-lang")).toBe("ja");
+  } finally {
+    jest.useRealTimers();
+    reload.mockRestore();
+    error.mockRestore();
+  }
+});
+
+test("a stalled saved catalog settles in English without changing the preference", async () => {
+  localStorage.setItem("ocx-lang", "pt");
+  const root = await createDashboardRoot();
+  const localeMs = 10;
+  const stalled = new Promise<never>(() => {});
+  const withDeadline = assetDeadline.withAssetDeadline;
+  const asset = spyOn(assetDeadline, "withAssetDeadline").mockImplementation(
+    <T,>(request: Promise<T>, deadlineMs?: number) => withDeadline(deadlineMs === localeMs ? stalled : request, deadlineMs),
+  );
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  let boot!: Promise<void>;
+  jest.useFakeTimers();
+  try {
+    await act(async () => {
+      boot = mountDashboard(root, async () => ({ default: LanguageSurface }), { localeMs, screenMs: 50 });
+    });
+    const status = document.querySelector('[role="status"]');
+    expect(status?.textContent).toBe("Carregando…");
+    expect(status?.getAttribute("lang")).toBe("pt-BR");
+    expect(navLabels()).toEqual([]);
+    await act(async () => {
+      jest.advanceTimersByTime(localeMs);
+      await boot;
+    });
+    expect(warn).toHaveBeenCalledWith("Could not load the dashboard language; using English.", expect.any(Error));
+    expect(navLabels()).toContain("Dashboard");
+    expect(getActiveLocale()).toBe("en");
+    expect(document.documentElement.lang).toBe("en");
+    expect(localStorage.getItem("ocx-lang")).toBe("pt");
+  } finally {
+    jest.useRealTimers();
+    asset.mockRestore();
+    warn.mockRestore();
+  }
+});
+
+test("a rejected language selection leaves the visible and saved language unchanged", async () => {
+  localStorage.setItem("ocx-lang", "en");
+  await mountSurface();
+  await openSelect();
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+    .find(entry => entry.textContent === "Türkçe");
+  if (!option) throw new Error("Turkish language option is missing");
+  const failure = new Error("Catalog unavailable");
+  const asset = spyOn(assetDeadline, "withAssetDeadline").mockImplementationOnce(async () => { throw failure; });
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await act(async () => option.click());
+    expect(warn).toHaveBeenCalledWith("Could not load the dashboard language.", failure);
+    expect(navLabels()).toContain("Dashboard");
+    expect(getActiveLocale()).toBe("en");
+    expect(document.documentElement.lang).toBe("en");
+    expect(localStorage.getItem("ocx-lang")).toBe("en");
+    const reload = spyOn(testWindow.location, "reload").mockImplementation(() => {});
+    try {
+      expect(document.querySelector('.toast-notice[role="status"]')?.textContent).toContain("Türkçe");
+      const retry = document.querySelector<HTMLButtonElement>(".toast-notice-copy button");
+      expect(retry?.textContent).toBe("Reload");
+      await act(async () => { retry?.click(); });
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(localStorage.getItem("ocx-lang")).toBe("en");
+    } finally { reload.mockRestore(); }
+  } finally {
+    asset.mockRestore();
+    warn.mockRestore();
+  }
+});
+
 test("reselecting the visible language supersedes a pending selection", async () => {
+  localStorage.setItem("ocx-lang", "en");
   function LanguageChoices() {
     const { setLocale } = useI18n();
     return <><NavRows /><button type="button" onClick={() => setLocale("vi")}>Tiếng Việt</button>
@@ -199,7 +305,7 @@ test("reselecting the visible language supersedes a pending selection", async ()
   const [vietnamese, english] = testWindow.document.querySelectorAll("button");
   await act(async () => {
     vietnamese!.click();
-    expect(localStorage.getItem("ocx-lang")).toBe("vi");
+    expect(localStorage.getItem("ocx-lang")).toBe("en");
     english!.click();
     await loadLocale("vi");
   });

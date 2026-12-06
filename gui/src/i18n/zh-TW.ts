@@ -331,7 +331,6 @@ export const zhTW: Record<TKey, string> = {
 "common.discard": "捨棄",
   "common.delete": "刪除",
   "common.remove": "移除",
-  "common.loading": "載入中…",
   "common.retry": "重試",
   "prov.affinityResetPending": "帳戶變更已儲存，但對話路由更新尚未完成。請重試以完成更新。",
   "prov.affinityResetComplete": "對話路由更新已完成。",

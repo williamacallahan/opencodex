@@ -423,7 +423,6 @@ export const de: Record<TKey, string> = {
 "common.discard": "Verwerfen",
   "common.delete": "Löschen",
   "common.remove": "Entfernen",
-  "common.loading": "Lädt…",
   "common.retry": "Wiederholen",
   "prov.affinityResetPending": "Die Kontoänderung wurde gespeichert, aber die Aktualisierung der Gesprächszuordnung ist noch nicht abgeschlossen. Versuchen Sie es erneut.",
   "prov.affinityResetComplete": "Die Gesprächszuordnung wurde aktualisiert.",

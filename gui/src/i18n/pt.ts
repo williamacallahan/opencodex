@@ -378,7 +378,6 @@ export const pt: Record<TKey, string> = {
   "common.discard": "Descartar",
   "common.delete": "Excluir",
   "common.remove": "Remover",
-  "common.loading": "Carregando…",
   "common.retry": "Tentar novamente",
   "prov.affinityResetPending": "A alteração da conta foi salva, mas a atualização do roteamento das conversas não terminou. Tente novamente para concluir.",
   "prov.affinityResetComplete": "O roteamento das conversas foi atualizado.",

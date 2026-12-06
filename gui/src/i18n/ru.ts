@@ -423,7 +423,6 @@ export const ru: Record<TKey, string> = {
 "common.discard": "Отбросить",
   "common.delete": "Удалить",
   "common.remove": "Удалить",
-  "common.loading": "Загрузка…",
   "common.retry": "Повторить",
   "prov.affinityResetPending": "Изменение аккаунта сохранено, но обновление маршрутизации разговоров не завершено. Повторите попытку.",
   "prov.affinityResetComplete": "Маршрутизация разговоров обновлена.",

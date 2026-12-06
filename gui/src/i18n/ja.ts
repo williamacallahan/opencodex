@@ -423,7 +423,6 @@ export const ja: Record<TKey, string> = {
 "common.discard": "破棄",
   "common.delete": "削除",
   "common.remove": "削除",
-  "common.loading": "読み込み中…",
   "common.retry": "再試行",
   "prov.affinityResetPending": "アカウントの変更は保存されましたが、会話の接続情報の更新が完了していません。再試行して完了してください。",
   "prov.affinityResetComplete": "会話の接続情報を更新しました。",

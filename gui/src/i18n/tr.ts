@@ -355,7 +355,6 @@ export const tr: Record<TKey, string> = {
 "common.discard": "Vazgeç",
   "common.delete": "Sil",
   "common.remove": "Kaldır",
-  "common.loading": "Yükleniyor…",
   "common.retry": "Tekrar Dene",
   "prov.affinityResetPending": "Hesap değişikliği kaydedildi, ancak konuşma yönlendirmesi güncellenemedi. Tamamlamak için yeniden deneyin.",
   "prov.affinityResetComplete": "Konuşma yönlendirmesi güncellendi.",

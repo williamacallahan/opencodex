@@ -353,7 +353,6 @@ export const fr: Record<TKey, string> = {
 "common.discard": "Abandonner les modifications",
   "common.delete": "Supprimer",
   "common.remove": "Supprimer",
-  "common.loading": "Chargement…",
   "common.retry": "Réessayer",
   "prov.affinityResetPending": "Le changement de compte a été enregistré, mais la mise à jour du routage des conversations n’a pas abouti. Réessayez pour terminer.",
   "prov.affinityResetComplete": "Le routage des conversations a été mis à jour.",

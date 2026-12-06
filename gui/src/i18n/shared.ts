@@ -17,6 +17,10 @@ export const LOCALES: { code: Locale; htmlLang: string }[] = [
   { code: "pt", htmlLang: "pt-BR" },
 ];
 
+export function localeHtmlLang(locale: Locale): string {
+  return LOCALES.find(meta => meta.code === locale)?.htmlLang ?? "en";
+}
+
 const LANG_KEY = "ocx-lang";
 
 export function saveLocalePreference(locale: Locale): void {

@@ -1,8 +1,9 @@
 import type { LabLocale } from "./lab-translations";
 
-/** Copy needed without loading a full catalog: picker names, uptime units, and imperative dialogs. */
+/** Copy needed without loading a full catalog: startup status, picker names, uptime units, and imperative dialogs. */
 export const BOOT_COPY = {
   "en": {
+    "common.loading": "Loading…",
     "auth.adminAccountLabel": "Account",
     "auth.adminTokenDocsLink": "How to find it",
     "auth.adminTokenFieldLabel": "Admin token",
@@ -24,6 +25,7 @@ export const BOOT_COPY = {
     "uptime.second": "s",
   },
   "de": {
+    "common.loading": "Lädt…",
     "auth.adminAccountLabel": "Konto",
     "auth.adminTokenDocsLink": "So finden Sie ihn",
     "auth.adminTokenFieldLabel": "Admin-Token",
@@ -45,6 +47,7 @@ export const BOOT_COPY = {
     "uptime.second": "Sek",
   },
   "fr": {
+    "common.loading": "Chargement…",
     "auth.adminAccountLabel": "Compte",
     "auth.adminTokenDocsLink": "Où le trouver",
     "auth.adminTokenFieldLabel": "Jeton d’administration",
@@ -66,6 +69,7 @@ export const BOOT_COPY = {
     "uptime.second": "s",
   },
   "ko": {
+    "common.loading": "불러오는 중…",
     "auth.adminAccountLabel": "계정",
     "auth.adminTokenDocsLink": "찾는 방법",
     "auth.adminTokenFieldLabel": "관리자 토큰",
@@ -87,6 +91,7 @@ export const BOOT_COPY = {
     "uptime.second": "초",
   },
   "zh": {
+    "common.loading": "加载中…",
     "auth.adminAccountLabel": "账户",
     "auth.adminTokenDocsLink": "如何查找",
     "auth.adminTokenFieldLabel": "管理员令牌",
@@ -108,6 +113,7 @@ export const BOOT_COPY = {
     "uptime.second": "秒",
   },
   "zh-TW": {
+    "common.loading": "載入中…",
     "auth.adminAccountLabel": "帳號",
     "auth.adminTokenDocsLink": "如何尋找",
     "auth.adminTokenFieldLabel": "管理員金鑰",
@@ -129,6 +135,7 @@ export const BOOT_COPY = {
     "uptime.second": "秒",
   },
   "ru": {
+    "common.loading": "Загрузка…",
     "auth.adminAccountLabel": "Учётная запись",
     "auth.adminTokenDocsLink": "Как его найти",
     "auth.adminTokenFieldLabel": "Токен администратора",
@@ -150,6 +157,7 @@ export const BOOT_COPY = {
     "uptime.second": "с",
   },
   "ja": {
+    "common.loading": "読み込み中…",
     "auth.adminAccountLabel": "アカウント",
     "auth.adminTokenDocsLink": "確認方法",
     "auth.adminTokenFieldLabel": "管理者トークン",
@@ -171,6 +179,7 @@ export const BOOT_COPY = {
     "uptime.second": "秒",
   },
   "tr": {
+    "common.loading": "Yükleniyor…",
     "auth.adminAccountLabel": "Hesap",
     "auth.adminTokenDocsLink": "Nasıl bulunur",
     "auth.adminTokenFieldLabel": "Yönetici jetonu",
@@ -192,6 +201,7 @@ export const BOOT_COPY = {
     "uptime.second": " sn",
   },
   "vi": {
+    "common.loading": "Đang tải…",
     "auth.adminAccountLabel": "Tài khoản",
     "auth.adminTokenDocsLink": "Cách tìm nó",
     "auth.adminTokenFieldLabel": "Token quản trị",
@@ -213,6 +223,7 @@ export const BOOT_COPY = {
     "uptime.second": "g",
   },
   "pt": {
+    "common.loading": "Carregando…",
     "auth.adminAccountLabel": "Conta",
     "auth.adminTokenDocsLink": "Como encontrá-lo",
     "auth.adminTokenFieldLabel": "Token de administrador",
