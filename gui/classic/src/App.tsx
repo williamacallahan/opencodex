@@ -550,6 +550,7 @@ export default function App() {
           </div>
           <SidebarGithubRow
             apiBase={sharedBase}
+            enabled={targetsSettled && (!targets.connected || sharedSessionReady)}
             onOpenUpdate={() => {
               setNavOpen(false);
               if (openDesktopUpdatePage()) return;

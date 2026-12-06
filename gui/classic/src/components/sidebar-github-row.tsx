@@ -13,18 +13,22 @@
  * Either way a click opens the desktop update page in the app shell, or runs a fresh
  * package check in a browser dashboard where the existing dialog owns installation.
  */
-import { useState } from "react";
-import { useKeyedClientResource } from "../client-resource";
+import { useMemo, useState } from "react";
+import { setClientResourceData, useKeyedClientResource } from "../client-resource";
 import { IconDownload, IconGithub, IconStar, IconTerminal } from "../icons";
 import { useT } from "../i18n/shared";
 import { isDesktopShell, updateBadgeUrl } from "../lib/desktop-shell";
-
-type StarState = "starred" | "not-starred" | "unauthenticated";
-
-interface StarStatus {
-  state?: StarState;
-  url?: string;
-}
+import {
+  fetchStarStatus,
+  readStarSessionCacheEntry,
+  STAR_POLL_MS,
+  STAR_REPO_URL,
+  starResourceKey,
+  starStaleAfterMs,
+  writeStarSessionCache,
+  type StarState,
+  type StarStatus,
+} from "../lib/github-star";
 
 interface UpdateBadge {
   updateAvailable?: boolean;
@@ -34,9 +38,7 @@ interface UpdateBadge {
   unknown?: boolean;
 }
 
-const STAR_POLL_MS = 5 * 60_000;
 const BADGE_POLL_MS = 10 * 60_000;
-const REPO_URL = "https://github.com/lidge-jun/opencodex";
 
 async function readJson<T>(url: string, signal: AbortSignal): Promise<T | null> {
   const res = await fetch(url, { signal });
@@ -46,10 +48,13 @@ async function readJson<T>(url: string, signal: AbortSignal): Promise<T | null> 
 
 export function SidebarGithubRow({
   apiBase,
+  enabled = true,
   onOpenUpdate,
   onOpenTerminalCommand,
 }: {
   apiBase: string;
+  /** Defers star polling until target discovery and shared session admission settle. */
+  enabled?: boolean;
   /** Opens desktop updates in the app shell, or the package update surface in a browser. */
   onOpenUpdate: () => void;
   /** Opens the local terminal-command settings in the desktop app shell. */
@@ -64,19 +69,29 @@ export function SidebarGithubRow({
    * ignored — derived during render rather than cleared in an effect.
    */
   const [starOverride, setStarOverride] = useState<{ state: StarState; basedOn: StarState | null } | null>(null);
+  const starKey = starResourceKey(apiBase);
+  const cachedStarEntry = useMemo(() => readStarSessionCacheEntry(apiBase), [apiBase]);
 
   const starPoll = useKeyedClientResource(
-    `sidebar-star:${apiBase}`,
+    starKey,
     [apiBase],
-    (signal) => readJson<StarStatus>(`${apiBase}/api/github/star`, signal),
-    { pollMs: STAR_POLL_MS },
+    (signal) => fetchStarStatus(apiBase, signal),
+    {
+      enabled,
+      pollMs: !enabled || starOverride?.state === "starred" ? undefined : STAR_POLL_MS,
+      revalidateOnVisibility: false,
+      stopPollingWhen: (data) => data?.state === "starred",
+      initialData: cachedStarEntry?.data,
+      initialDataCachedAt: cachedStarEntry?.cachedAt ?? null,
+      staleAfterMs: starStaleAfterMs(cachedStarEntry?.data),
+    },
   );
   const badgeUrl = updateBadgeUrl(apiBase);
   const badgePoll = useKeyedClientResource(
     "sidebar-update-badge:" + badgeUrl,
     [badgeUrl],
     (signal) => readJson<UpdateBadge>(badgeUrl, signal),
-    { pollMs: isDesktopShell() ? 60_000 : BADGE_POLL_MS },
+    { enabled, pollMs: !enabled ? undefined : isDesktopShell() ? 60_000 : BADGE_POLL_MS },
   );
 
   const polledState = starPoll.data?.state ?? null;
@@ -84,7 +99,7 @@ export function SidebarGithubRow({
   const starState: StarState = overrideStillApplies
     ? starOverride.state
     : polledState ?? "not-starred";
-  const repoUrl = starPoll.data?.url ?? REPO_URL;
+  const repoUrl = starPoll.data?.url ?? STAR_REPO_URL;
   const starred = starState === "starred";
   const badge = badgePoll.data;
   const updateAvailable = badge?.updateAvailable === true;
@@ -96,12 +111,17 @@ export function SidebarGithubRow({
     if (starred || starring) return;
     if (starState === "unauthenticated") { openRepo(); return; }
     setStarring(true);
+    let succeeded = false;
     try {
       const res = await fetch(`${apiBase}/api/github/star`, { method: "POST" });
       // A proxy running older code has no such route. Falling through to the repo page
       // keeps the button useful instead of failing silently.
       const data = res.ok ? await res.json() as StarStatus & { ok?: boolean } : null;
       if (data?.ok === true) {
+        succeeded = true;
+        const starredStatus: StarStatus = { state: "starred", url: repoUrl };
+        writeStarSessionCache(apiBase, starredStatus);
+        setClientResourceData<StarStatus>(starKey, starredStatus);
         setStarOverride({ state: "starred", basedOn: polledState });
         return;
       }
@@ -117,7 +137,7 @@ export function SidebarGithubRow({
       openRepo();
     } finally {
       setStarring(false);
-      starPoll.refresh();
+      if (!succeeded) starPoll.refresh();
     }
   };
 

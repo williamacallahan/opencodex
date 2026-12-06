@@ -5,6 +5,7 @@ interface MockRoute {
   method?: string;
   path: string;
   status?: number;
+  headers?: Record<string, string>;
   body?: unknown;
 }
 
@@ -23,8 +24,8 @@ function mockFetch(routes: MockRoute[], calls: string[]) {
 
     const [route] = routes.splice(index, 1);
     const status = route!.status ?? 200;
-    if (status === 204) return new Response(null, { status });
-    return Response.json(route!.body ?? {}, { status });
+    if (status === 204 || status === 304) return new Response(null, { status, headers: route!.headers });
+    return Response.json(route!.body ?? {}, { status, headers: route!.headers });
   };
 }
 
@@ -301,5 +302,46 @@ describe("orphaned GitHub Actions cleanup", () => {
     expect(result.capped).toBe(true);
     expect(calls.at(-1)).toBe("DELETE /repos/lidge-jun/opencodex/actions/runs/207");
     expect(routes).toHaveLength(0);
+  });
+
+  test("retries HTTP 429 rate-limit responses and bounds excessive pagination", async () => {
+    const calls: string[] = [];
+    const sleeps: number[] = [];
+    const routes = baseRoutes([
+      {
+        path: "/repos/lidge-jun/opencodex/actions/workflows?per_page=100&page=1",
+        status: 429,
+        headers: { "Retry-After": "1" },
+        body: { message: "Too Many Requests" },
+      },
+      {
+        path: "/repos/lidge-jun/opencodex/actions/workflows?per_page=100&page=1",
+        body: {
+          workflows: [{ id: 2, name: "Temp", path: ".github/workflows/tmp.yml" }],
+        },
+      },
+      {
+        path: "/repos/lidge-jun/opencodex/actions/workflows/2/runs?per_page=100&page=1",
+        body: {
+          workflow_runs: Array.from({ length: 100 }, (_, i) => ({
+            id: 300 + i,
+            status: "completed",
+            pull_requests: [],
+          })),
+        },
+      },
+    ]);
+
+    await expect(cleanupOrphanedWorkflowRuns({
+      token: "test-token",
+      repository: "lidge-jun/opencodex",
+      fetchImpl: mockFetch(routes, calls) as typeof fetch,
+      maxPages: 1,
+      sleep: async ms => { sleeps.push(ms); },
+      log: () => {},
+    })).rejects.toThrow("exceeded pagination limit of 1 pages");
+
+    expect(sleeps).toEqual([1000]);
+    expect(calls.filter(c => c.endsWith("/actions/workflows?per_page=100&page=1"))).toHaveLength(2);
   });
 });

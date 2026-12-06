@@ -372,7 +372,7 @@ export const OAUTH_PROVIDERS: Record<string, OAuthProviderDef> = {
   },
   "github-copilot": {
     login: (ctrl) => loginGithubCopilot(ctrl),
-    refresh: (rt, signal) => refreshGithubCopilotToken(rt, signal),
+    refresh: (rt, signal, credential) => refreshGithubCopilotToken(rt, signal, credential),
     providerConfig: oauthConfig("github-copilot"),
     defaultModel: oauthDefaultModel("github-copilot"),
     // Unofficial Copilot bridge — keep proactive traffic lazy-only (no background guardian spam).

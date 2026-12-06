@@ -1,6 +1,45 @@
 const API_ROOT = "https://api.github.com";
 const LOCAL_WORKFLOW_PREFIX = ".github/workflows/";
 const DEFAULT_MAX_DELETIONS = 500;
+const DEFAULT_MAX_PAGES = 100;
+const MAX_RATE_LIMIT_RETRIES = 3;
+const MAX_RATE_LIMIT_DELAY_MS = 15_000;
+const MAX_ETAG_CACHE_ENTRIES = 500;
+const SAFE_ETAG = /^(?:W\/)?"[^"\r\n]{1,512}"$/;
+const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function isRateLimitedResponse(status, headers) {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  return headers?.get?.("x-ratelimit-remaining") === "0" || Boolean(headers?.get?.("retry-after"));
+}
+
+function rateLimitDelayMs(headers, attempt, nowMs = Date.now()) {
+  const retryAfter = headers?.get?.("retry-after");
+  let rawMs;
+  if (retryAfter !== null && retryAfter !== undefined) {
+    const sec = Number(retryAfter);
+    if (Number.isFinite(sec) && sec >= 0) rawMs = sec * 1000;
+    else {
+      const parsed = Date.parse(retryAfter);
+      if (Number.isFinite(parsed)) rawMs = Math.max(0, parsed - nowMs);
+    }
+  }
+  if (rawMs === undefined && headers?.get?.("x-ratelimit-remaining") === "0") {
+    const resetSec = Number(headers?.get?.("x-ratelimit-reset"));
+    if (Number.isFinite(resetSec)) rawMs = Math.max(0, resetSec * 1000 - nowMs + 1000);
+  }
+  if (rawMs === undefined) rawMs = 1000 * Math.pow(2, attempt);
+  return Math.max(250, Math.min(MAX_RATE_LIMIT_DELAY_MS, rawMs));
+}
+
+function setBoundedCacheEntry(cache, key, value) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_ETAG_CACHE_ENTRIES) {
+    cache.delete(cache.keys().next().value);
+  }
+}
 
 function encodePath(path) {
   return path.split("/").map(encodeURIComponent).join("/");
@@ -30,40 +69,74 @@ function httpError(status, method, path, body) {
   return new GitHubHttpError(status, method, path, body);
 }
 
-export function createGitHubClient({ token, fetchImpl = fetch, apiRoot = API_ROOT }) {
+export function createGitHubClient({
+  token,
+  fetchImpl = fetch,
+  apiRoot = API_ROOT,
+  sleep = defaultSleep,
+  maxRetries = MAX_RATE_LIMIT_RETRIES,
+  maxPages = DEFAULT_MAX_PAGES,
+}) {
   const headers = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
     "X-GitHub-Api-Version": "2022-11-28",
   };
+  const etagCache = new Map();
 
   async function request(path, init = {}) {
     const method = init.method ?? "GET";
-    const response = await fetchImpl(`${apiRoot}${path}`, {
-      ...init,
-      headers: { ...headers, ...(init.headers ?? {}) },
-    });
+    const cacheableGet = method === "GET" && !init.body;
+    for (let attempt = 0; ; attempt += 1) {
+      const cached = cacheableGet ? etagCache.get(path) : undefined;
+      const reqHeaders = { ...headers, ...(init.headers ?? {}) };
+      if (cached) reqHeaders["If-None-Match"] = cached.etag;
+      const response = await fetchImpl(`${apiRoot}${path}`, {
+        ...init,
+        headers: reqHeaders,
+      });
 
-    if (!response.ok) {
-      throw httpError(response.status, method, path, await response.text());
+      if (response.status === 304 && cached) {
+        const refreshed = response.headers?.get?.("etag");
+        if (refreshed && SAFE_ETAG.test(refreshed)) cached.etag = refreshed;
+        return cached.data;
+      }
+      if (!response.ok) {
+        if (attempt < maxRetries && isRateLimitedResponse(response.status, response.headers)) {
+          await sleep(rateLimitDelayMs(response.headers, attempt));
+          continue;
+        }
+        throw httpError(response.status, method, path, await response.text());
+      }
+
+      if (response.status === 204) return undefined;
+      const data = await response.json();
+      const etag = cacheableGet ? response.headers?.get?.("etag") : null;
+      if (cacheableGet && etag && SAFE_ETAG.test(etag)) {
+        setBoundedCacheEntry(etagCache, path, { etag, data });
+      }
+      return data;
     }
-
-    if (response.status === 204) return undefined;
-    return await response.json();
   }
 
   async function exists(path) {
-    const response = await fetchImpl(`${apiRoot}${path}`, { headers });
-    if (response.status === 404) return false;
-    if (!response.ok) {
-      throw httpError(response.status, "GET", path, await response.text());
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await fetchImpl(`${apiRoot}${path}`, { headers });
+      if (response.status === 404) return false;
+      if (!response.ok) {
+        if (attempt < maxRetries && isRateLimitedResponse(response.status, response.headers)) {
+          await sleep(rateLimitDelayMs(response.headers, attempt));
+          continue;
+        }
+        throw httpError(response.status, "GET", path, await response.text());
+      }
+      return true;
     }
-    return true;
   }
 
-  async function paginate(path, key) {
+  async function paginate(path, key, pageLimit = maxPages) {
     const all = [];
-    for (let page = 1; ; page += 1) {
+    for (let page = 1; page <= pageLimit; page += 1) {
       const separator = path.includes("?") ? "&" : "?";
       const data = await request(`${path}${separator}per_page=100&page=${page}`);
       const items = data?.[key];
@@ -73,6 +146,7 @@ export function createGitHubClient({ token, fetchImpl = fetch, apiRoot = API_ROO
       all.push(...items);
       if (items.length < 100) return all;
     }
+    throw new Error(`GET ${path} exceeded pagination limit of ${pageLimit} pages`);
   }
 
   return { request, exists, paginate };
@@ -113,6 +187,8 @@ export async function cleanupOrphanedWorkflowRuns({
   fetchImpl = fetch,
   apiRoot = API_ROOT,
   maxDeletions = DEFAULT_MAX_DELETIONS,
+  maxPages = DEFAULT_MAX_PAGES,
+  sleep = defaultSleep,
   log = console.log,
 }) {
   if (!token) throw new Error("GITHUB_TOKEN is required");
@@ -121,7 +197,7 @@ export async function cleanupOrphanedWorkflowRuns({
   }
 
   const { owner, repo } = parseRepository(repository);
-  const client = createGitHubClient({ token, fetchImpl, apiRoot });
+  const client = createGitHubClient({ token, fetchImpl, apiRoot, maxPages, sleep });
 
   const repositoryData = await client.request(`/repos/${owner}/${repo}`);
   const defaultBranch = repositoryData.default_branch;

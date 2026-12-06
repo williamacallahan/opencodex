@@ -21,27 +21,90 @@ function timestamp(value) {
   must(typeof value === 'string' && Number.isFinite(time) && new Date(time).toISOString() === value, 'invalid npm publication time');
   return time;
 }
-async function requestJson(fetchImpl,url,token,api,allow404 = false) {
+const MAX_ETAG_CACHE_ENTRIES = 200;
+const MAX_RATE_LIMIT_RETRIES = 3;
+const MAX_RATE_LIMIT_DELAY_MS = 15_000;
+const SAFE_ETAG = /^(?:W\/)?"[^"\r\n]{1,512}"$/;
+const defaultSleep = ms => new Promise(resolveTimer => setTimeout(resolveTimer, ms));
+
+function isRateLimitedResponse(status, headers) {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  return headers?.get?.('x-ratelimit-remaining') === '0' || Boolean(headers?.get?.('retry-after'));
+}
+
+function rateLimitDelayMs(headers, attempt, nowMs = Date.now()) {
+  const retryAfter = headers?.get?.('retry-after');
+  let rawMs;
+  if (retryAfter !== null && retryAfter !== undefined) {
+    const sec = Number(retryAfter);
+    if (Number.isFinite(sec) && sec >= 0) rawMs = sec * 1000;
+    else {
+      const parsed = Date.parse(retryAfter);
+      if (Number.isFinite(parsed)) rawMs = Math.max(0, parsed - nowMs);
+    }
+  }
+  if (rawMs === undefined && headers?.get?.('x-ratelimit-remaining') === '0') {
+    const resetSec = Number(headers?.get?.('x-ratelimit-reset'));
+    if (Number.isFinite(resetSec)) rawMs = Math.max(0, resetSec * 1000 - nowMs + 1000);
+  }
+  if (rawMs === undefined) rawMs = 1000 * Math.pow(2, attempt);
+  return Math.max(250, Math.min(MAX_RATE_LIMIT_DELAY_MS, rawMs));
+}
+
+function setBoundedCacheEntry(cache, key, value) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_ETAG_CACHE_ENTRIES) {
+    cache.delete(cache.keys().next().value);
+  }
+}
+
+async function requestJson(fetchImpl,url,token,api,allow404 = false,clientOpts = {}) {
   const github = url === api || url.startsWith(api + '/');
   must(github || url === REGISTRY, 'unexpected evidence endpoint');
-  let response;
-  try {
-    response = await fetchImpl(url,{headers:github ? {Authorization:`Bearer ${token}`,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'} : {Accept:'application/json'},redirect:'error',cache:'no-store',signal:AbortSignal.timeout(30000)});
-  } catch { throw new Error('evidence request failed'); }
-  if (allow404 && response.status === 404) return null;
-  must(response.ok, `evidence request failed (${response.status})`);
-  const length = response.headers.get('content-length');
-  must(!length || (/^\d+$/.test(length) && Number(length) <= 20*1024*1024), 'evidence too large');
-  let size = 0; const chunks = [];
-  must(response.body, 'empty evidence response');
-  for await (const chunk of response.body) { size += chunk.length; must(size <= 20*1024*1024, 'evidence too large'); chunks.push(chunk); }
-  try { return JSON.parse(Buffer.concat(chunks,size).toString('utf8')); }
-  catch { throw new Error('invalid JSON evidence'); }
+  const etagCache = clientOpts.etagCache instanceof Map ? clientOpts.etagCache : null;
+  const sleep = typeof clientOpts.sleep === 'function' ? clientOpts.sleep : defaultSleep;
+  const maxRetries = Number.isInteger(clientOpts.maxRetries) && clientOpts.maxRetries >= 0 ? clientOpts.maxRetries : MAX_RATE_LIMIT_RETRIES;
+
+  for (let attempt = 0; ; attempt++) {
+    const headers = github ? {Authorization:`Bearer ${token}`,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'} : {Accept:'application/json'};
+    const cached = etagCache?.get(url);
+    if (cached) headers['If-None-Match'] = cached.etag;
+    let response;
+    try {
+      response = await fetchImpl(url,{headers,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(30000)});
+    } catch { throw new Error('evidence request failed'); }
+    if (response.status === 304 && cached) {
+      const refreshed = response.headers?.get?.('etag');
+      if (refreshed && SAFE_ETAG.test(refreshed)) cached.etag = refreshed;
+      return cached.data;
+    }
+    if (allow404 && response.status === 404) return null;
+    if (!response.ok && attempt < maxRetries && isRateLimitedResponse(response.status, response.headers)) {
+      await sleep(rateLimitDelayMs(response.headers, attempt));
+      continue;
+    }
+    must(response.ok, `evidence request failed (${response.status})`);
+    const length = response.headers.get('content-length');
+    must(!length || (/^\d+$/.test(length) && Number(length) <= 20*1024*1024), 'evidence too large');
+    let size = 0; const chunks = [];
+    must(response.body, 'empty evidence response');
+    for await (const chunk of response.body) { size += chunk.length; must(size <= 20*1024*1024, 'evidence too large'); chunks.push(chunk); }
+    let parsed;
+    try { parsed = JSON.parse(Buffer.concat(chunks,size).toString('utf8')); }
+    catch { throw new Error('invalid JSON evidence'); }
+    const etag = response.headers?.get?.('etag');
+    if (etagCache && etag && SAFE_ETAG.test(etag)) {
+      setBoundedCacheEntry(etagCache, url, { etag, data: parsed });
+    }
+    return parsed;
+  }
 }
-async function pages(fetchImpl,token,api,path) {
+async function pages(fetchImpl,token,api,path,clientOpts = {}) {
   const result=[];
   for (let page=1;page<=100;page++) {
-    const list=await requestJson(fetchImpl,`${api}/${path}?per_page=100&page=${page}`,token,api);
+    const list=await requestJson(fetchImpl,`${api}/${path}?per_page=100&page=${page}`,token,api,false,clientOpts);
     must(Array.isArray(list) && list.length<=100, 'invalid GitHub pagination');
     result.push(...list);
     if (list.length<100) return result;
@@ -87,23 +150,24 @@ function checkAssets(receipt,release,assets,version,sourceSha,repository) {
   must(!release || release.draft || missing.length===0, 'published release missing verified assets');
   return {reuseAssets:[...seen].sort(),missingAssets:missing};
 }
-async function collectResumeDecision({version,sourceSha,channel,token,repository,repositoryId,fetchImpl=fetch,now=Date.now,assetReceipt}) {
+async function collectResumeDecision({version,sourceSha,channel,token,repository,repositoryId,fetchImpl=fetch,now=Date.now,assetReceipt,sleep=defaultSleep}) {
   const identity=repositoryIdentity(repository,String(repositoryId));
   const api=`https://api.github.com/repos/${identity.repository}`;
   must(typeof version==='string' && VERSION.test(version) && SHA.test(sourceSha || '') && channel===(version.includes('-')?'preview':'stable'), 'explicit version, source and matching channel are required');
   must(typeof token==='string' && token.length>0 && typeof fetchImpl==='function', 'GH_TOKEN is required');
   const clock=now(); must(Number.isFinite(clock), 'invalid clock');
-  const repo=await requestJson(fetchImpl,api,token,api);
+  const clientOpts={etagCache:new Map(),sleep};
+  const repo=await requestJson(fetchImpl,api,token,api,false,clientOpts);
   must(repo?.id===identity.repositoryId && repo.full_name===identity.repository, 'repository identity mismatch');
   const read=async()=> {
     const [registry,tags,release]=await Promise.all([
-      requestJson(fetchImpl,REGISTRY,token,api),pages(fetchImpl,token,api,'tags'),
-      requestJson(fetchImpl,`${api}/releases/tags/v${version}`,token,api,true),
+      requestJson(fetchImpl,REGISTRY,token,api,false,clientOpts),pages(fetchImpl,token,api,'tags',clientOpts),
+      requestJson(fetchImpl,`${api}/releases/tags/v${version}`,token,api,true,clientOpts),
     ]);
     registryCheck(registry,version,sourceSha,clock);
     const tagExists=tagCheck(tags,version,sourceSha);
     if (release!==null) must(Number.isSafeInteger(release.id) && release.id>0 && release.tag_name===`v${version}` && typeof release.draft==='boolean' && release.prerelease===(channel==='preview'), 'invalid GitHub release evidence');
-    const assets=assetReceipt!==undefined && release ? await pages(fetchImpl,token,api,`releases/${release.id}/assets`) : [];
+    const assets=assetReceipt!==undefined && release ? await pages(fetchImpl,token,api,`releases/${release.id}/assets`,clientOpts) : [];
     return {registry,tags,release,assets,tagExists};
   };
   const first=await read(), second=await read();

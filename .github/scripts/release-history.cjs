@@ -235,26 +235,88 @@ function verifyLegacyTreeEvidence({repoPath,sourceSha,baselineSha,sourceVersion,
   return true;
 }
 
-async function requestJson(fetchImpl, url, token, allow404 = false, repository) {
+const MAX_ETAG_CACHE_ENTRIES = 500;
+const MAX_RATE_LIMIT_RETRIES = 3;
+const MAX_RATE_LIMIT_DELAY_MS = 15_000;
+const SAFE_ETAG = /^(?:W\/)?"[^"\r\n]{1,512}"$/;
+const defaultSleep = ms => new Promise(resolveTimer => setTimeout(resolveTimer, ms));
+
+function isRateLimitedResponse(status, headers) {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  return headers?.get?.('x-ratelimit-remaining') === '0' || Boolean(headers?.get?.('retry-after'));
+}
+
+function rateLimitDelayMs(headers, attempt, nowMs = Date.now()) {
+  const retryAfter = headers?.get?.('retry-after');
+  let rawMs;
+  if (retryAfter !== null && retryAfter !== undefined) {
+    const sec = Number(retryAfter);
+    if (Number.isFinite(sec) && sec >= 0) rawMs = sec * 1000;
+    else {
+      const parsed = Date.parse(retryAfter);
+      if (Number.isFinite(parsed)) rawMs = Math.max(0, parsed - nowMs);
+    }
+  }
+  if (rawMs === undefined && headers?.get?.('x-ratelimit-remaining') === '0') {
+    const resetSec = Number(headers?.get?.('x-ratelimit-reset'));
+    if (Number.isFinite(resetSec)) rawMs = Math.max(0, resetSec * 1000 - nowMs + 1000);
+  }
+  if (rawMs === undefined) rawMs = 1000 * Math.pow(2, attempt);
+  return Math.max(250, Math.min(MAX_RATE_LIMIT_DELAY_MS, rawMs));
+}
+
+function setBoundedCacheEntry(cache, key, value) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_ETAG_CACHE_ENTRIES) {
+    cache.delete(cache.keys().next().value);
+  }
+}
+
+async function requestJson(fetchImpl, url, token, allow404 = false, repository, clientOpts = {}) {
   const github = typeof repository === 'string' && url.startsWith(`https://api.github.com/repos/${repository}`);
   must(github || url === 'https://registry.npmjs.org/%40bitkyc08%2Fopencodex', 'unexpected evidence endpoint');
-  const headers = {Accept:'application/json','Cache-Control':'no-cache'};
-  if (github) { headers.Authorization = `Bearer ${token}`; headers.Accept = 'application/vnd.github+json'; headers['X-GitHub-Api-Version'] = '2022-11-28'; }
-  let response;
-  try { response = await fetchImpl(url,{headers,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(15000)}); }
-  catch { throw new Error(`cannot read ${github ? 'GitHub' : 'npm registry'} evidence`); }
-  if (allow404 && response.status === 404) return null;
-  must(response.ok, `${github ? 'GitHub' : 'npm registry'} evidence request failed (${response.status})`);
-  const length = response.headers.get('content-length');
-  must(!length || Number(length) <= 20 * 1024 * 1024, 'evidence response exceeds size limit');
-  const body = await response.text();
-  must(Buffer.byteLength(body) <= 20 * 1024 * 1024, 'evidence response exceeds size limit');
-  try { return JSON.parse(body); } catch { throw new Error('invalid evidence JSON'); }
+  const etagCache = clientOpts.etagCache instanceof Map ? clientOpts.etagCache : null;
+  const sleep = typeof clientOpts.sleep === 'function' ? clientOpts.sleep : defaultSleep;
+  const maxRetries = Number.isInteger(clientOpts.maxRetries) && clientOpts.maxRetries >= 0 ? clientOpts.maxRetries : MAX_RATE_LIMIT_RETRIES;
+
+  for (let attempt = 0; ; attempt++) {
+    const headers = {Accept:'application/json','Cache-Control':'no-cache'};
+    if (github) { headers.Authorization = `Bearer ${token}`; headers.Accept = 'application/vnd.github+json'; headers['X-GitHub-Api-Version'] = '2022-11-28'; }
+    const cached = etagCache?.get(url);
+    if (cached) headers['If-None-Match'] = cached.etag;
+    let response;
+    try { response = await fetchImpl(url,{headers,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(15000)}); }
+    catch { throw new Error(`cannot read ${github ? 'GitHub' : 'npm registry'} evidence`); }
+    if (response.status === 304 && cached) {
+      const refreshed = response.headers?.get?.('etag');
+      if (refreshed && SAFE_ETAG.test(refreshed)) cached.etag = refreshed;
+      return cached.data;
+    }
+    if (allow404 && response.status === 404) return null;
+    if (!response.ok && attempt < maxRetries && isRateLimitedResponse(response.status, response.headers)) {
+      await sleep(rateLimitDelayMs(response.headers, attempt));
+      continue;
+    }
+    must(response.ok, `${github ? 'GitHub' : 'npm registry'} evidence request failed (${response.status})`);
+    const length = response.headers.get('content-length');
+    must(!length || Number(length) <= 20 * 1024 * 1024, 'evidence response exceeds size limit');
+    const body = await response.text();
+    must(Buffer.byteLength(body) <= 20 * 1024 * 1024, 'evidence response exceeds size limit');
+    let parsed;
+    try { parsed = JSON.parse(body); } catch { throw new Error('invalid evidence JSON'); }
+    const etag = response.headers?.get?.('etag');
+    if (etagCache && etag && SAFE_ETAG.test(etag)) {
+      setBoundedCacheEntry(etagCache, url, { etag, data: parsed });
+    }
+    return parsed;
+  }
 }
-async function githubPages(fetchImpl, token, repository, path) {
+async function githubPages(fetchImpl, token, repository, path, clientOpts = {}) {
   const result = [];
   for (let page = 1; page <= 100; page++) {
-    const list = await requestJson(fetchImpl, `https://api.github.com/repos/${repository}/${path}?per_page=100&page=${page}`,token,false,repository);
+    const list = await requestJson(fetchImpl, `https://api.github.com/repos/${repository}/${path}?per_page=100&page=${page}`,token,false,repository,clientOpts);
     must(Array.isArray(list) && list.length <= 100, `invalid GitHub ${path} pagination`);
     result.push(...list);
     if (list.length < 100) return result;
@@ -303,17 +365,19 @@ function githubSnapshot(tags, releases) {
  * Re-run immediately before publication. This gate does not authorize
  * npm publication or prove build, CI, package digest, provenance, or resume.
  */
-async function collectPublicationHistory({candidateSha,candidateVersion,channel,repository,repositoryId,repoPath = process.cwd(),token,fetchImpl = fetch}) {
+async function collectPublicationHistory({candidateSha,candidateVersion,channel,repository,repositoryId,repoPath = process.cwd(),token,fetchImpl = fetch,sleep = defaultSleep}) {
   must(typeof token === 'string' && token.length > 0 && typeof fetchImpl === 'function', 'GH_TOKEN is required for authenticated GitHub evidence');
   must(SHA.test(candidateSha || '') && channel === channelFor(candidateVersion), 'invalid candidate source, version or channel');
   must(REPOSITORY_NAME.test(repository || '') && Number.isSafeInteger(repositoryId) && repositoryId > 0, 'repository identity is required');
   const git = createGit(repoPath), base = `https://api.github.com/repos/${repository}`;
-  const get = (path,allow404) => requestJson(fetchImpl,base+path,token,allow404,repository);
-  const readNpm = async () => registrySnapshot(await requestJson(fetchImpl,'https://registry.npmjs.org/%40bitkyc08%2Fopencodex',token));
+  git.commit(candidateSha);
+  const clientOpts = { etagCache: new Map(), sleep };
+  const get = (path,allow404) => requestJson(fetchImpl,base+path,token,allow404,repository,clientOpts);
+  const readNpm = async () => registrySnapshot(await requestJson(fetchImpl,'https://registry.npmjs.org/%40bitkyc08%2Fopencodex',token,false,undefined,clientOpts));
   const repo = await get('');
   must(repo?.id === repositoryId && repo.full_name === repository && typeof repo.default_branch === 'string' && repo.default_branch, 'GitHub repository identity mismatch');
   const headPath = `/commits/${encodeURIComponent(repo.default_branch)}`;
-  const [trunk,npm,tags,releases] = await Promise.all([get(headPath),readNpm(),githubPages(fetchImpl,token,repository,'tags'),githubPages(fetchImpl,token,repository,'releases')]);
+  const [trunk,npm,tags,releases] = await Promise.all([get(headPath),readNpm(),githubPages(fetchImpl,token,repository,'tags',clientOpts),githubPages(fetchImpl,token,repository,'releases',clientOpts)]);
   must(SHA.test(trunk?.sha || '') && git.isAncestor(candidateSha,trunk.sha), 'candidate is not reachable from the GitHub default branch');
   const gh = githubSnapshot(tags,releases);
   const channels = ['preview','stable'].map(c => npm.versions.filter(r => channelFor(r.version) === c).at(-1)).filter(Boolean).sort((a,b) => a.time-b.time);
@@ -347,7 +411,7 @@ async function collectPublicationHistory({candidateSha,candidateVersion,channel,
   const newest = channels.at(-1);
   if (candidateSha === newest.gitHead) must(channel === 'stable' && channelFor(newest.version) === 'preview', 'same source only allowed for preview to stable');
   const result = {floor:{version:newest.version,sourceSha:newest.gitHead,publishedAt:newest.publishedAt}};
-  const [repoAgain,npmAgain,defaultAgain,tagsAgain,releasesAgain] = await Promise.all([get(''),readNpm(),get(headPath),githubPages(fetchImpl,token,repository,'tags'),githubPages(fetchImpl,token,repository,'releases')]);
+  const [repoAgain,npmAgain,defaultAgain,tagsAgain,releasesAgain] = await Promise.all([get(''),readNpm(),get(headPath),githubPages(fetchImpl,token,repository,'tags',clientOpts),githubPages(fetchImpl,token,repository,'releases',clientOpts)]);
   must(repoAgain?.default_branch === repo.default_branch, 'publication evidence changed during collection; retry under the shared release lock');
   const comparable = snapshot => JSON.stringify({tags:[...snapshot.tagMap].sort(),releases:[...snapshot.releaseMap].sort(([a],[b]) => a.localeCompare(b))});
   must(isDeepStrictEqual(npm,npmAgain) && defaultAgain?.sha === trunk.sha && comparable(gh) === comparable(githubSnapshot(tagsAgain,releasesAgain)), 'publication evidence changed during collection; retry under the shared release lock');

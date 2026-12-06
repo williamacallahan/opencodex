@@ -11,7 +11,7 @@
 // run `node .github/scripts/release-evidence.cjs policy-check` and the evidence
 // tests. Retain old approved entries if historical revisions must remain usable.
 const APPROVED_POLICIES = require('./release-evidence-policy.json');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const { createHash } = require('node:crypto');
 const { resolve } = require('node:path');
@@ -61,17 +61,84 @@ function repositoryIdentity(repository, repositoryId) {
   }
   return { repository, repositoryId: Number(repositoryId) };
 }
-function apiClient(repository, token) {
+const MAX_ETAG_CACHE_ENTRIES = 500;
+const MAX_RATE_LIMIT_RETRIES = 3;
+const MAX_RATE_LIMIT_DELAY_MS = 15_000;
+const SAFE_ETAG = /^(?:W\/)?"[^"\r\n]{1,512}"$/;
+const defaultSleep = ms => new Promise(resolveTimer => setTimeout(resolveTimer, ms));
+
+function headerValue(headers, name) {
+  return typeof headers?.get === 'function' ? headers.get(name) : null;
+}
+
+function isRateLimitedResponse(status, headers) {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  return headerValue(headers, 'x-ratelimit-remaining') === '0' || Boolean(headerValue(headers, 'retry-after'));
+}
+
+function rateLimitDelayMs(headers, attempt, nowMs = Date.now()) {
+  const retryAfter = headerValue(headers, 'retry-after');
+  let rawMs;
+  if (retryAfter !== null) {
+    const sec = Number(retryAfter);
+    if (Number.isFinite(sec) && sec >= 0) {
+      rawMs = sec * 1000;
+    } else {
+      const parsed = Date.parse(retryAfter);
+      if (Number.isFinite(parsed)) rawMs = Math.max(0, parsed - nowMs);
+    }
+  }
+  if (rawMs === undefined && headerValue(headers, 'x-ratelimit-remaining') === '0') {
+    const resetSec = Number(headerValue(headers, 'x-ratelimit-reset'));
+    if (Number.isFinite(resetSec)) rawMs = Math.max(0, resetSec * 1000 - nowMs + 1000);
+  }
+  if (rawMs === undefined) rawMs = 1000 * Math.pow(2, attempt);
+  return Math.max(250, Math.min(MAX_RATE_LIMIT_DELAY_MS, rawMs));
+}
+
+function setBoundedCacheEntry(cache, key, value, maxEntries = MAX_ETAG_CACHE_ENTRIES) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value;
+    cache.delete(oldest);
+  }
+}
+
+function apiClient(repository, token, options = {}) {
   if (typeof repository !== 'string' || !REPOSITORY_NAME.test(repository) || typeof token !== 'string' || !token) throw new Error('expected GH_TOKEN and GITHUB_REPOSITORY=<owner>/<repo>');
   const prefix = `https://api.github.com/repos/${repository}`;
+  const sleep = typeof options.sleep === 'function' ? options.sleep : defaultSleep;
+  const maxRetries = Number.isInteger(options.maxRetries) && options.maxRetries >= 0 ? options.maxRetries : MAX_RATE_LIMIT_RETRIES;
+  const etagCache = new Map();
   return async path => {
     if (path !== '' && (!path.startsWith('/') || path.startsWith('//'))) throw new Error('invalid API path');
-    const response = await fetch(prefix + path, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
-      redirect: 'error',
-    });
-    if (!response.ok) throw new Error(`GitHub API request failed (${response.status})`);
-    return response.json();
+    const url = prefix + path;
+    for (let attempt = 0; ; attempt++) {
+      const cached = etagCache.get(url);
+      const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+      if (cached) headers['If-None-Match'] = cached.etag;
+      const response = await fetch(url, { headers, redirect: 'error' });
+      if (response.status === 304 && cached) {
+        const refreshedEtag = headerValue(response.headers, 'etag');
+        if (refreshedEtag && SAFE_ETAG.test(refreshedEtag)) cached.etag = refreshedEtag;
+        return cached.data;
+      }
+      if (!response.ok) {
+        if (attempt < maxRetries && isRateLimitedResponse(response.status, response.headers)) {
+          await sleep(rateLimitDelayMs(response.headers, attempt));
+          continue;
+        }
+        throw new Error(`GitHub API request failed (${response.status})`);
+      }
+      const data = await response.json();
+      const etag = headerValue(response.headers, 'etag');
+      if (etag && SAFE_ETAG.test(etag)) {
+        setBoundedCacheEntry(etagCache, url, { etag, data });
+      }
+      return data;
+    }
   };
 }
 async function pages(api, path, key, maxTotal = 1000) {
@@ -105,18 +172,24 @@ async function treeEntry(api, commitSha, pathname) {
   }
   throw new Error('invalid policy path');
 }
-async function assertPolicy(api, run, kind, policies) {
+async function assertPolicy(api, run, kind, policies, localTreeLookup) {
   const candidates = policies.filter(p => p.kind === kind && p.version === 1 && p.files && typeof p.files === 'object');
   const workflowPath = `.github/workflows/${kind === 'ci' ? 'ci.yml' : 'service-lifecycle.yml'}`;
+  const localTree = typeof localTreeLookup === 'function' ? localTreeLookup(run.head_sha) : null;
   for (const policy of candidates) {
     if (!Object.hasOwn(policy.files, workflowPath)) continue;
     let matches = true;
     for (const [path, expected] of Object.entries(policy.files)) {
       let entry;
-      try { entry = await treeEntry(api, run.head_sha, path); }
-      catch (error) {
-        if (error.message === 'missing policy path') { matches = false; break; }
-        throw error;
+      if (localTree) {
+        entry = localTree.get(path);
+        if (!entry) { matches = false; break; }
+      } else {
+        try { entry = await treeEntry(api, run.head_sha, path); }
+        catch (error) {
+          if (error.message === 'missing policy path') { matches = false; break; }
+          throw error;
+        }
       }
       if (!FULL_SHA.test(expected) || entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode) || entry.sha !== expected) { matches = false; break; }
     }
@@ -187,7 +260,77 @@ async function ancestor(api, base, head) {
 // candidate is too old to prove newest within the available API budget.
 const MAX_COMPARE_COMMITS = 200;
 const MAX_API_REQUESTS = 800;
-function createEvidence(rawApi, policies = APPROVED_POLICIES, expected) {
+function createLocalGitHelper(repoPath) {
+  const commitCache = new Map();
+  const treeCache = new Map();
+  let nonShallow;
+
+  const runGit = args => spawnSync('git', ['-C', repoPath, ...args], {
+    encoding: 'utf8',
+    maxBuffer: 100 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  function isNonShallow() {
+    if (nonShallow === undefined) {
+      const res = runGit(['rev-parse', '--is-shallow-repository']);
+      nonShallow = res.status === 0 && res.stdout.trim() === 'false';
+    }
+    return nonShallow;
+  }
+
+  function hasCommit(commitSha) {
+    sha(commitSha);
+    if (!commitCache.has(commitSha)) {
+      const res = runGit(['cat-file', '-t', `${commitSha}^{commit}`]);
+      commitCache.set(commitSha, res.status === 0 && res.stdout.trim() === 'commit');
+    }
+    return commitCache.get(commitSha);
+  }
+
+  function treeForCommit(commitSha) {
+    sha(commitSha);
+    if (treeCache.has(commitSha)) return treeCache.get(commitSha);
+    if (!hasCommit(commitSha)) { treeCache.set(commitSha, null); return null; }
+    const res = runGit(['ls-tree', '-r', '-z', '--full-tree', commitSha]);
+    if (res.status !== 0 || typeof res.stdout !== 'string') {
+      treeCache.set(commitSha, null);
+      return null;
+    }
+    const entries = new Map();
+    const parts = res.stdout.split('\0');
+    for (const record of parts) {
+      if (!record) continue;
+      const match = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t(.+)$/.exec(record);
+      if (!match) { treeCache.set(commitSha, null); return null; }
+      entries.set(match[4], { mode: match[1].replace(/^0/, ''), type: match[2], sha: match[3] });
+    }
+    treeCache.set(commitSha, entries);
+    return entries;
+  }
+
+  function isAncestor(base, head) {
+    if (!isNonShallow() || !hasCommit(base) || !hasCommit(head)) return null;
+    const res = runGit(['merge-base', '--is-ancestor', base, head]);
+    if (res.status === 0) return true;
+    if (res.status === 1) return false;
+    return null;
+  }
+
+  function commitsSince(base, head) {
+    if (isAncestor(base, head) !== true) return null;
+    const res = runGit(['rev-list', '--reverse', `--max-count=${MAX_COMPARE_COMMITS + 1}`, `${base}..${head}`]);
+    if (res.status !== 0) return null;
+    const commits = res.stdout.split(/\r?\n/).filter(Boolean);
+    if (commits.length > MAX_COMPARE_COMMITS) throw new Error('commit comparison coverage exceeds the safe limit');
+    if (commits.length === 0 || !commits.every(line => FULL_SHA.test(line)) || !commits.includes(head)) return null;
+    return commits;
+  }
+
+  return { treeForCommit, isAncestor, commitsSince };
+}
+
+function createEvidence(rawApi, policies = APPROVED_POLICIES, expected, options = {}) {
   const { repository, repositoryId } = expected ?? {};
   if (!REPOSITORY_NAME.test(repository || '') || !Number.isSafeInteger(repositoryId) || repositoryId <= 0) throw new Error('repository identity is required');
   let requestCount = 0;
@@ -195,6 +338,7 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES, expected) {
     if (++requestCount > MAX_API_REQUESTS) throw new Error('GitHub API request budget exceeded');
     return rawApi(path);
   };
+  const localGit = options.useLocalGit === true ? createLocalGitHelper(options.repoPath || process.cwd()) : null;
   const objects = new Map();
   const comparisons = new Map();
   async function policyApi(path) {
@@ -206,7 +350,10 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES, expected) {
     sha(base); sha(head);
     if (base === head) return true;
     const key = `${base}...${head}`;
-    if (!comparisons.has(key)) comparisons.set(key, ancestor(api, base, head));
+    if (!comparisons.has(key)) {
+      const localResult = localGit ? localGit.isAncestor(base, head) : null;
+      comparisons.set(key, localResult !== null ? Promise.resolve(localResult) : ancestor(api, base, head));
+    }
     return comparisons.get(key);
   }
   let repositoryRead;
@@ -225,7 +372,7 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES, expected) {
   }
   async function eligible(run, wf, kind, sourceSha, trunk) {
     validateRun(run, wf, kind, sourceSha, { repositoryId, defaultBranch: trunk.branch });
-    await assertPolicy(policyApi, run, kind, policies);
+    await assertPolicy(policyApi, run, kind, policies, localGit?.treeForCommit);
     const jobs = await pages(api, `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs');
     validateJobs(jobs, kind === 'ci' ? CI_JOBS : serviceJobs(sourceSha));
   }
@@ -304,6 +451,8 @@ function createEvidence(rawApi, policies = APPROVED_POLICIES, expected) {
   }
   async function commitsSince(base, head) {
     if (base === head) return [];
+    const localCommits = localGit ? localGit.commitsSince(base, head) : null;
+    if (localCommits !== null) return localCommits;
     const collected = [], seen = new Set();
     let total;
     for (let page = 1; ; page++) {
@@ -380,7 +529,10 @@ async function main(args) {
   if (!['resolve', 'check', 'service'].includes(args[0]) || args.length > 2 || (args[0] !== 'resolve' && args.length !== 2)) throw new Error('usage: release-evidence.cjs resolve [fullSha] | check <fullSha> | service <fullSha> | service-range <fullSha> <baselineSha|--initial> | policy-check');
   if (args[1] !== undefined) sha(args[1]);
   const identity = repositoryIdentity(process.env.GITHUB_REPOSITORY, process.env.GITHUB_REPOSITORY_ID);
-  const evidence = createEvidence(apiClient(identity.repository, process.env.GH_TOKEN), APPROVED_POLICIES, identity);
+  const evidence = createEvidence(apiClient(identity.repository, process.env.GH_TOKEN), APPROVED_POLICIES, identity, {
+    useLocalGit: true,
+    repoPath: resolve(__dirname, '../..'),
+  });
   const result = await evidence.select(args[0] === 'service' ? 'service' : 'ci', args[1]);
   if (args[0] === 'resolve') process.stdout.write(`${JSON.stringify(result)}\n`);
 }

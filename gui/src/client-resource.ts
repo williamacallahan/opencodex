@@ -30,6 +30,10 @@ type Store<T> = {
    * different needs, and one opt-out must not be lost because a peer subscribed later.
    */
   pauseWhenHiddenByListener: Map<() => void, boolean>;
+  /** listener → whether visibility focus may trigger a quiet make-up fetch (defaults true). */
+  revalidateOnVisibilityByListener: Map<() => void, boolean>;
+  /** listener → optional predicate that suspends that subscriber's timer once satisfied. */
+  stopPollingWhenByListener: Map<() => void, ((data: unknown) => boolean) | undefined>;
   /** listener → fetcher owned by that subscriber */
   fetcherByListener: Map<() => void, (signal: AbortSignal) => Promise<T>>;
   /** listener → per-attempt deadline owned by that subscriber (undefined = default) */
@@ -96,6 +100,8 @@ function getStore<T>(key: string): Store<T> {
       listeners: new Set(),
       pollByListener: new Map(),
       pauseWhenHiddenByListener: new Map(),
+      revalidateOnVisibilityByListener: new Map(),
+      stopPollingWhenByListener: new Map(),
       fetcherByListener: new Map(),
       deadlineByListener: new Map(),
       subscriberCount: 0,
@@ -244,10 +250,11 @@ function pickFetcherEntry<T>(
 /** Honor the most aggressive (smallest positive) poll interval among subscribers. */
 function recomputePoll<T>(store: Store<T>) {
   let pollMs: number | undefined;
-  for (const ms of store.pollByListener.values()) {
-    if (typeof ms === "number" && ms > 0) {
-      pollMs = pollMs === undefined ? ms : Math.min(pollMs, ms);
-    }
+  for (const [listener, ms] of store.pollByListener) {
+    if (typeof ms !== "number" || ms <= 0) continue;
+    const stopWhen = store.stopPollingWhenByListener.get(listener);
+    if (stopWhen?.(store.snapshot.data)) continue;
+    pollMs = pollMs === undefined ? ms : Math.min(pollMs, ms);
   }
   if (pollMs === undefined) {
     // No subscriber polls any more: leave the bucket and drop the listener.
@@ -285,6 +292,14 @@ function recomputePoll<T>(store: Store<T>) {
  */
 let moduleVisibilityUnsubscribe: (() => void) | null = null;
 
+function storeShouldRevalidateOnVisibility<T>(store: Store<T>): boolean {
+  if (store.revalidateOnVisibilityByListener.size === 0) return true;
+  for (const allow of store.revalidateOnVisibilityByListener.values()) {
+    if (allow !== false) return true;
+  }
+  return false;
+}
+
 function ensureVisibilityListener<T>(_store: Store<T>) {
   if (typeof document === "undefined" || moduleVisibilityUnsubscribe) return;
   const onVisibility = () => {
@@ -293,6 +308,7 @@ function ensureVisibilityListener<T>(_store: Store<T>) {
     // Make up the ticks each polling store missed while hidden.
     for (const bucket of pollBuckets.values()) {
       for (const store of bucket.stores) {
+        if (!storeShouldRevalidateOnVisibility(store)) continue;
         const entry = pickFetcherEntry(store);
         if (!entry) continue;
         void runFetch(store, entry.fetcher, { replaceInflight: false, owner: entry.owner, deadlineMs: entry.deadlineMs });
@@ -394,6 +410,7 @@ async function runFetch<T>(
       store.inflight = null;
       store.inflightOwner = null;
     }
+    if (store.subscriberCount > 0) recomputePoll(store);
     emit(store);
   }
 }
@@ -437,6 +454,8 @@ type ListenerRegistration<T> = {
   fetcher: (signal: AbortSignal) => Promise<T>;
   pollMs?: number;
   pauseWhenHidden?: boolean;
+  revalidateOnVisibility?: boolean;
+  stopPollingWhen?: (data: unknown) => boolean;
   deadlineMs?: number;
   staleAfterMs?: number;
 };
@@ -446,11 +465,21 @@ function subscribeResource<T>(
   onStoreChange: () => void,
   registration: ListenerRegistration<T>,
 ) {
-  const { fetcher, pollMs, pauseWhenHidden = true, deadlineMs, staleAfterMs } = registration;
+  const {
+    fetcher,
+    pollMs,
+    pauseWhenHidden = true,
+    revalidateOnVisibility = true,
+    stopPollingWhen,
+    deadlineMs,
+    staleAfterMs,
+  } = registration;
   const store = getStore<T>(key);
   store.listeners.add(onStoreChange);
   store.pollByListener.set(onStoreChange, pollMs);
   store.pauseWhenHiddenByListener.set(onStoreChange, pauseWhenHidden);
+  store.revalidateOnVisibilityByListener.set(onStoreChange, revalidateOnVisibility);
+  store.stopPollingWhenByListener.set(onStoreChange, stopPollingWhen);
   store.fetcherByListener.set(onStoreChange, fetcher);
   store.deadlineByListener.set(onStoreChange, deadlineMs);
   store.subscriberCount++;
@@ -473,6 +502,8 @@ function subscribeResource<T>(
     store.listeners.delete(onStoreChange);
     store.pollByListener.delete(onStoreChange);
     store.pauseWhenHiddenByListener.delete(onStoreChange);
+    store.revalidateOnVisibilityByListener.delete(onStoreChange);
+    store.stopPollingWhenByListener.delete(onStoreChange);
     store.fetcherByListener.delete(onStoreChange);
     store.deadlineByListener.delete(onStoreChange);
     store.subscriberCount--;
@@ -503,6 +534,13 @@ export interface ClientResourceOptions<T = unknown> {
    * happening off-screen — a restarting server, for instance.
    */
   pauseWhenHidden?: boolean;
+  /**
+   * Whether returning to visibility triggers a quiet make-up fetch on polling stores.
+   * Defaults to true. Opt out for low-churn status checks where timer/TTL bounds suffice.
+   */
+  revalidateOnVisibility?: boolean;
+  /** Stops polling automatically once the settled/seeded snapshot matches the predicate. */
+  stopPollingWhen?: (data: T | undefined) => boolean;
   /**
    * Optional seed applied once before the first subscribe (session-cache revisit).
    * Lives in the store — not a render-time ref — so React Compiler / react-hooks/refs
@@ -551,20 +589,27 @@ export function useClientResource<T>(
   // Default true: a background tab has nobody reading the paint. Opt out for polls that
   // must keep running while hidden, such as waiting for a restarted server to answer.
   const pauseWhenHidden = options?.pauseWhenHidden !== false;
+  const revalidateOnVisibility = options?.revalidateOnVisibility !== false;
+  const stopPollingWhen = options?.stopPollingWhen;
   const deadlineMs = options?.deadlineMs;
   const staleAfterMs = options?.staleAfterMs;
   if (enabled && options?.initialData !== undefined) {
     seedClientResourceIfEmpty(key, options.initialData, options.initialDataCachedAt, staleAfterMs);
   }
   const fetcherRef = useRef(fetcher);
-  // Sync latest fetcher every commit. No dep array on purpose: inline fetchers are
-  // reallocated every render; listing them would re-subscribe forever.
+  const stopPollingWhenRef = useRef(stopPollingWhen);
+  // Sync latest callbacks every commit without forcing re-subscription on inline functions.
   useLayoutEffect(() => {
     fetcherRef.current = fetcher;
+    stopPollingWhenRef.current = stopPollingWhen;
   });
 
   const stableFetcher = useCallback(
     (signal: AbortSignal) => fetcherRef.current(signal),
+    [],
+  );
+  const stableStopPollingWhen = useCallback(
+    (data: unknown) => stopPollingWhenRef.current?.(data as T | undefined) ?? false,
     [],
   );
 
@@ -574,9 +619,17 @@ export function useClientResource<T>(
     (onStoreChange: () => void) => {
       if (!enabled) return () => {};
       listenerRef.current = onStoreChange;
-      return subscribeResource(key, onStoreChange, { fetcher: stableFetcher, pollMs, pauseWhenHidden, deadlineMs, staleAfterMs });
+      return subscribeResource(key, onStoreChange, {
+        fetcher: stableFetcher,
+        pollMs,
+        pauseWhenHidden,
+        revalidateOnVisibility,
+        stopPollingWhen: stableStopPollingWhen,
+        deadlineMs,
+        staleAfterMs,
+      });
     },
-    [key, stableFetcher, pollMs, enabled, pauseWhenHidden, deadlineMs, staleAfterMs],
+    [key, stableFetcher, stableStopPollingWhen, pollMs, enabled, pauseWhenHidden, revalidateOnVisibility, deadlineMs, staleAfterMs],
   );
 
   const getSnapshot = useCallback((): ResourceSnapshot<T> => {
@@ -674,7 +727,50 @@ export function setClientResourceData<T>(key: string, data: T) {
   // results) already hold the fresh value and must not schedule a redundant GET.
   store.seedNeedsRevalidate = store.subscriberCount === 0;
   store.lastSettledAt = Date.now();
+  if (store.subscriberCount > 0) recomputePoll(store);
   emit(store);
+}
+
+/**
+ * Coalesces with an active/in-flight subscriber store so companion components (such as
+ * onboarding prompts) reuse the store's settled or in-progress read instead of firing a
+ * duplicate HTTP request.
+ */
+export async function awaitActiveClientResourceData<T>(
+  key: string,
+  signal?: AbortSignal,
+): Promise<{ hit: true; data: T | undefined } | { hit: false }> {
+  const store = stores.get(key) as Store<T> | undefined;
+  if (!store || store.subscriberCount === 0) return { hit: false };
+  if (store.inflight) {
+    await new Promise<void>((resolve) => {
+      const cleanup = () => {
+        store.listeners.delete(onChange);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onChange = () => {
+        if (!store.inflight) {
+          cleanup();
+          resolve();
+        }
+      };
+      const onAbort = () => {
+        cleanup();
+        resolve();
+      };
+      store.listeners.add(onChange);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (!store.inflight || signal?.aborted) {
+        cleanup();
+        resolve();
+      }
+    });
+  }
+  if (signal?.aborted) return { hit: true, data: undefined };
+  if (store.snapshot.hasSucceeded || !store.snapshot.loading) {
+    return { hit: true, data: store.snapshot.data };
+  }
+  return { hit: false };
 }
 
 /** Test-only: drop every module cache entry so suite order cannot skip cold-start fetches. */

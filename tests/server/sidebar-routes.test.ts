@@ -229,28 +229,32 @@ describe("GET /api/github/star", () => {
       expect(star.repo).toBe("lidge-jun/opencodex");
       expect(star.url).toBe("https://github.com/lidge-jun/opencodex");
     });
-    expect(calls).toEqual([["auth", "status", "--hostname", "github.com"]]);
+    expect(calls).toEqual([["api", "-i", "--hostname", "github.com", "/user/starred/lidge-jun/opencodex"]]);
   });
 
   test("never serializes gh output, tokens, or account identifiers", async () => {
     const calls: string[][] = [];
     await withStarDeps({
       nowMs: () => 0,
-      // A non-zero status models a CLI whose credential helper has stalled or
-      // failed, without executing that external helper in this route test.
-      async runGh(args) { calls.push(args); return { status: 1 }; },
+      // Model a `gh api -i` response carrying sensitive headers/body lines; none of
+      // that raw text may cross the management route boundary.
+      async runGh(args) {
+        calls.push(args);
+        return {
+          status: 1,
+          stdout: 'HTTP/2.0 404 Not Found\r\nX-GitHub-Account: logged-in-user\r\n\r\n{"message":"Logged in scope gho_secret token"}',
+        };
+      },
     }, async () => {
       invalidateStarStatusCache();
       const { raw } = await call("GET", "/api/github/star");
-      // `gh auth status` prints "Logged in to github.com account <name>" and the token
-      // scopes; none of that may cross this boundary.
       expect(raw.toLowerCase()).not.toContain("logged in");
       expect(raw.toLowerCase()).not.toContain("token");
       expect(raw.toLowerCase()).not.toContain("scope");
       expect(raw).not.toContain("gho_");
       expect(raw).not.toContain("ghp_");
     });
-    expect(calls).toEqual([["auth", "status", "--hostname", "github.com"]]);
+    expect(calls).toEqual([["api", "-i", "--hostname", "github.com", "/user/starred/lidge-jun/opencodex"]]);
   });
 });
 
