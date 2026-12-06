@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import type { Root } from "react-dom/client";
+import { resetApiAuthFetchForTests } from "../src/api";
 import { readPageFromHash } from "../src/app-routing";
+import { clearClientResourceStoresForTests } from "../src/client-resource";
 import { remoteWorkspacePairingCommands } from "../src/remote-workspace-command";
 
 const DEVICE_ID = "11111111-1111-4111-8111-111111111111";
@@ -34,9 +36,19 @@ test("Remote Workspace route gates unavailable deep links and mounts when availa
   await act(async () => {
     root?.render(<LanguageProvider><Suspense fallback={null}><RemoteWorkspaceRoute available apiBase="" hubOrigin="https://hub.example.test" onOpenRemoteLink={() => { navigated = true; }} /></Suspense></LanguageProvider>);
   });
-  await waitFor(act, () => host.querySelector(".remote-workspace-page") !== null);
+  await waitFor(
+    act,
+    () => host.querySelector(".remote-workspace-page") !== null,
+    () => {
+      const text = host.textContent ?? "";
+      if (text.includes("Could not load Remote Workspace.") || text.includes("OCX_REMOTE_WORKSPACE_ENABLED=1")) {
+        return `RemoteWorkspace failed before mounting: ${text.trim()}`;
+      }
+      return null;
+    },
+  );
   expect(host.querySelector(".remote-workspace-page")).not.toBeNull();
-});
+}, { timeout: 30_000 });
 
 test("pairing commands use native POSIX and PowerShell syntax", () => {
   const commands = remoteWorkspacePairingCommands("ABCD-EFGH-JKLM", "https://hub.example.test/a'b");
@@ -49,12 +61,19 @@ test("pairing commands use native POSIX and PowerShell syntax", () => {
 
 let win: Window;
 let root: Root | null = null;
-let previous: Record<string, unknown>;
+let previous: Record<string, PropertyDescriptor | undefined>;
 const globals = ["window", "document", "navigator", "localStorage", "fetch", "IS_REACT_ACT_ENVIRONMENT"] as const;
 
-async function waitFor(act: typeof import("react").act, predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+async function waitFor(
+  act: typeof import("react").act,
+  predicate: () => boolean,
+  failOn?: () => string | null,
+  timeoutMs = 10_000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
+    const failure = failOn?.();
+    if (failure) throw new Error(failure);
     if (Date.now() >= deadline) {
       throw new Error(`Timed out after ${timeoutMs}ms waiting for RemoteWorkspaceRoute state`);
     }
@@ -65,15 +84,17 @@ async function waitFor(act: typeof import("react").act, predicate: () => boolean
 }
 
 beforeEach(() => {
-  previous = Object.fromEntries(globals.map(key => [key, Reflect.get(globalThis, key)]));
+  previous = Object.fromEntries(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   win = new Window({ url: "http://localhost/#remote" });
   Object.defineProperties(globalThis, {
-    window: { configurable: true, value: win },
-    document: { configurable: true, value: win.document },
-    navigator: { configurable: true, value: win.navigator },
-    localStorage: { configurable: true, value: win.localStorage },
-    IS_REACT_ACT_ENVIRONMENT: { configurable: true, value: true },
+    window: { configurable: true, writable: true, value: win },
+    document: { configurable: true, writable: true, value: win.document },
+    navigator: { configurable: true, writable: true, value: win.navigator },
+    localStorage: { configurable: true, writable: true, value: win.localStorage },
+    IS_REACT_ACT_ENVIRONMENT: { configurable: true, writable: true, value: true },
   });
+  resetApiAuthFetchForTests();
+  clearClientResourceStoresForTests();
 });
 
 afterEach(async () => {
@@ -83,7 +104,14 @@ afterEach(async () => {
     await act(async () => current.unmount());
     root = null;
   }
-  for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, value: previous[key] });
+  clearClientResourceStoresForTests();
+  resetApiAuthFetchForTests();
+  win.close();
+  for (const key of globals) {
+    const descriptor = previous[key];
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 test("pairs a computer and starts a Hub-owned session for its selected folder", async () => {

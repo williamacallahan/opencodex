@@ -403,7 +403,13 @@ for (const phase of ["cooldown", "queued", "provider removal while queued", "red
     cfg.providers.b = { ...cfg.providers.a!, models: ["m2"] };
     cfg.blockedModelRedirects = { "a/m1": "b/m2" };
   }
-  if (phase !== "cooldown") cfg.providers[physical]!.requestPacing = { enabled: true, minIntervalMs: 500 };
+  if (phase === "cooldown") {
+    cfg.combos!.free!.cooldownMs = 5_000;
+    cfg.combos!.free!.waitForCooldownMs = 10_000;
+  } else {
+    cfg.combos!.free!.cooldownMs = 0;
+    cfg.providers[physical]!.requestPacing = { enabled: true, minIntervalMs: 5_000 };
+  }
   const live = () => ({ ...removalContext(), providerNames: new Set(Object.keys(cfg.providers)), comboTargets: listLiveComboTargetKeys(cfg) });
   reconcileStateGeneration(live());
   const enteredPhase = Promise.withResolvers<void>();
@@ -415,13 +421,19 @@ for (const phase of ["cooldown", "queued", "provider removal while queued", "red
       () => sends >= 1 && isComboTargetInCooldown("free", target),
       () => enteredPhase.resolve(),
       releasePhase.promise,
+      () => 0,
     );
   } else {
+    let pacingNow = Date.now();
     setProviderRequestPacingRuntimeForTest({
-      now: Date.now,
+      now: () => pacingNow,
       setTimer(callback, delayMs) {
         const handle: { timer?: ReturnType<typeof setTimeout>; cancelled: boolean } = { cancelled: false };
-        const arm = () => { if (!handle.cancelled) handle.timer = setTimeout(callback, delayMs); };
+        const arm = () => {
+          if (handle.cancelled) return;
+          pacingNow += delayMs;
+          handle.timer = setTimeout(callback, 0);
+        };
         if (sends >= 1 && providerRequestPacingStatus(physical, cfg.providers[physical]!).queued > 0) {
           enteredPhase.resolve();
           void releasePhase.promise.then(arm);
