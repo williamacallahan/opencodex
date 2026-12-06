@@ -436,12 +436,14 @@ describe("registry target resolution", () => {
         inspectionDeps: { arch: "x64" },
         spawnProcess: gatedNpmSpawn(gateFile, 4_000),
       }));
-      const firedAt = Date.now();
+      let planSettled = false;
+      void pending.then(() => { planSettled = true; }, () => { planSettled = true; });
       await new Promise(resolve => setTimeout(resolve, 150));
       await new Promise(resolve => setTimeout(resolve, 40));
-      // A parked event loop defers the probe until the gated child self-caps, so the
-      // wall clock from the plan call is the discriminator — not probe latency alone.
-      expect(Date.now() - firedAt).toBeLessThan(2_000);
+      // A parked event loop defers the probe until the gated child self-caps, which settles the plan.
+      // Reaching this line with the plan still waiting on its gate is the discriminator, and it holds on
+      // a slow runner where a wall-clock bound on the probe would not.
+      expect(planSettled).toBe(false);
       writeFileSync(gateFile, "release");
       const plan = await pending;
       expect(plan).toMatchObject({ applicable: true, targetVersion: "1.4.2" });

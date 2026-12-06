@@ -25,7 +25,6 @@ import { chatSuccess, responsesSuccess } from "../helpers/combo-failover-upstrea
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearCodexUpstreamHealth, clearCodexUpstreamHealthForAccount, getCodexQuotaHealthSnapshot, recordCodexUpstreamOutcome } from "../../src/codex/routing";
 import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed } from "../../src/codex/quota";
-import { INTERNAL_DEADLINE_MS } from "../helpers/test-budget";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import {
   CodexAccountCooldownError, CodexMainAccountHardLockError, CodexMainAccountCreditsOffError,
@@ -345,9 +344,12 @@ for (const phase of ["cooldown", "queued", "provider removal while queued", "red
   const live = () => ({ ...removalContext(), providerNames: new Set(Object.keys(cfg.providers)), comboTargets: listLiveComboTargetKeys(cfg) });
   reconcileStateGeneration(live());
   const pending = post(cfg);
-  const deadline = performance.now() + INTERNAL_DEADLINE_MS;
+  // Wait for the observable state, not a wall-clock deadline: a slow runner stretches the first send,
+  // while a request settling before reaching the phase proves the retry never entered it.
+  let settled = false;
+  void pending.then(() => { settled = true; }, () => { settled = true; });
   while (phase === "cooldown" ? !isComboTargetInCooldown("free", target) : !sends || !providerRequestPacingStatus(physical, cfg.providers[physical]!).queued) {
-    if (performance.now() >= deadline) throw new Error(`retry did not reach ${phase}`);
+    if (settled) throw new Error(`request settled before the retry reached ${phase}`);
     await Bun.sleep(1);
   }
   if (replaced) reconcileStateGeneration(physical === "b" ? { ...live(), providerNames: new Set(["a"]) }
@@ -506,9 +508,10 @@ test("a stale in-flight single-target request does not replay a reconciled-away 
     await heldRequest;
     const cooling = post(config);
     const target = { provider: "a", model: "m1" };
-    const deadline = Date.now() + 5_000;
+    let coolingSettled = false;
+    void cooling.then(() => { coolingSettled = true; }, () => { coolingSettled = true; });
     while (!isComboTargetInCooldown("free", target)) {
-      if (Date.now() > deadline) throw new Error("sibling request never cooled the target");
+      if (coolingSettled) throw new Error("sibling request settled without cooling the target");
       await Bun.sleep(5);
     }
     releaseHeld();

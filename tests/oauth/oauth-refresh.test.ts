@@ -1824,10 +1824,10 @@ describe("OAuth access snapshot stale-while-revalidate", () => {
         refresh: "rt-swr-2",
         expires: Date.now() + 3_600_000,
       });
-      const deadline = Date.now() + 2_000;
-      while (getCredential("anthropic")?.access !== "fresh-swr-token" && Date.now() < deadline) {
-        await Bun.sleep(5);
-      }
+      // Wait for the observable result of the background refresh, the stored credential. A private wall-clock
+      // deadline fell through to the assertion below whenever a loaded Windows runner persisted it late;
+      // the case's own timeout bounds a refresh that never lands.
+      while (getCredential("anthropic")?.access !== "fresh-swr-token") await Bun.sleep(5);
       const third = await getValidAccessTokenSnapshot("anthropic");
       expect(third.accessToken).toBe("fresh-swr-token");
       expect(calls).toBe(1);
