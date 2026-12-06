@@ -232,6 +232,17 @@ describe("GET /api/github/star", () => {
     expect(calls).toEqual([["api", "-i", "--hostname", "github.com", "/user/starred/lidge-jun/opencodex"]]);
   });
 
+  test("propagates a forbidden star read to the existing server error boundary", async () => {
+    await withStarDeps({
+      nowMs: () => 100_000,
+      async runGh() {
+        return { status: 1, stdout: "HTTP/2.0 403 Forbidden\r\n\r\nprivate response" };
+      },
+    }, async () => {
+      await expect(call("GET", "/api/github/star")).rejects.toThrow("GitHub star status read was forbidden");
+    });
+  });
+
   test("never serializes gh output, tokens, or account identifiers", async () => {
     const calls: string[][] = [];
     await withStarDeps({

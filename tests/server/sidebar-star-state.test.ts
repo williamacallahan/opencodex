@@ -216,6 +216,22 @@ describe("getStarStatus caching", () => {
     expect(deps.calls).toHaveLength(3);
   });
 
+  test("a forbidden refresh fails without replacing the prior observation and retries immediately", async () => {
+    const clock = { now: 100_000 };
+    let phase = 0;
+    const deps = ghDeps(() => {
+      phase += 1;
+      if (phase === 1) return { status: 0, stdout: 'HTTP/2.0 204 No Content\r\nETag: "star-1"\r\n\r\n' };
+      if (phase === 2) return { status: 1, stdout: "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Reset: 4600\r\n\r\n" };
+      return { status: 0, stdout: "HTTP/2.0 304 Not Modified\r\n\r\n" };
+    }, clock);
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    clock.now += 61 * 60_000;
+    await expect(getStarStatus(deps)).rejects.toThrow("GitHub star status read was forbidden");
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    expect(deps.calls[2].args).toContain('If-None-Match: "star-1"');
+  });
+
   test("exposes the repo slug and URL the sidebar links to", async () => {
     const deps = ghDeps(() => ({ status: 0 }));
     const status = await getStarStatus(deps);
@@ -290,17 +306,7 @@ describe("starRepository", () => {
     expect(deps.calls.length).toBeGreaterThan(callsAfterWrite);
   });
 
-  test("does not back off on non-rate-limit 403 and preserves cached state on failed write", async () => {
-    const clock = { now: 100_000 };
-    const readDeps = ghDeps(() => ({
-      status: 1,
-      stdout: "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Reset: 4600\r\n\r\n",
-    }), clock);
-    expect((await getStarStatus(readDeps)).state).toBe("not-starred");
-    clock.now += 16 * 60_000;
-    expect((await getStarStatus(readDeps)).state).toBe("not-starred");
-    expect(readDeps.calls).toHaveLength(2);
-
+  test("preserves cached state on a non-rate-limit 403 failed write", async () => {
     const authDeps = ghDeps((args) =>
       args.includes("PUT")
         ? { status: 1, stdout: "HTTP/2.0 403 Forbidden\r\n\r\n" }

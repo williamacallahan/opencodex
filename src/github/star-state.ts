@@ -310,6 +310,7 @@ async function probeStarOutcome(
       rateLimitBackoffMs: computeRateLimitBackoffMs(parsed, now, consecutiveRateLimits),
     };
   }
+  if (parsed.httpStatus === 403) throw new Error("GitHub star status read was forbidden");
   if (parsed.httpStatus === null) {
     if (result.status === 4) return { state: "unauthenticated", clearEtag: true, resetBackoff: true };
     if (result.status === 0) return { state: "starred", resetBackoff: true };
