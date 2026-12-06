@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { useKeyedClientResource } from "./client-resource";
+import { withAssetDeadline } from "./asset-deadline";
 import Home from "./pages/Home";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { DataSurfaceSkeleton } from "./components/data-surface";
@@ -37,21 +38,21 @@ import { BrandMark } from "./components/ui-v2/brand-mark";
 import { MainTopStrip, SidebarTopStrip } from "./components/app-titlebar";
 import { watchMacTitlebarMetrics, windowChromeHandlers } from "./lib/window-chrome";
 
-const AdvancedHub = lazy(() => import("./pages/AdvancedHub"));
-const Advisor = lazy(() => import("./pages/Advisor"));
-const CodexSet = lazy(() => import("./pages/CodexSet"));
-const Dashboard = lazy(() => import("./pages/Dashboard"));
-const Integrations = lazy(() => import("./pages/Integrations"));
-const Logs = lazy(() => import("./pages/Logs"));
-const Models = lazy(() => import("./pages/Models"));
-const Providers = lazy(() => import("./pages/Providers"));
-const RemoteLink = lazy(() => import("./pages/RemoteLink"));
-const RemoteWorkspace = lazy(() => import("./pages/RemoteWorkspace"));
-const SetupHub = lazy(() => import("./pages/SetupHub"));
-const Startup = lazy(() => import("./pages/Startup"));
-const Storage = lazy(() => import("./pages/Storage"));
-const Subagents = lazy(() => import("./pages/Subagents"));
-const Usage = lazy(() => import("./pages/Usage"));
+const AdvancedHub = lazy(() => withAssetDeadline(import("./pages/AdvancedHub")));
+const Advisor = lazy(() => withAssetDeadline(import("./pages/Advisor")));
+const CodexSet = lazy(() => withAssetDeadline(import("./pages/CodexSet")));
+const Dashboard = lazy(() => withAssetDeadline(import("./pages/Dashboard")));
+const Integrations = lazy(() => withAssetDeadline(import("./pages/Integrations")));
+const Logs = lazy(() => withAssetDeadline(import("./pages/Logs")));
+const Models = lazy(() => withAssetDeadline(import("./pages/Models")));
+const Providers = lazy(() => withAssetDeadline(import("./pages/Providers")));
+const RemoteLink = lazy(() => withAssetDeadline(import("./pages/RemoteLink")));
+const RemoteWorkspace = lazy(() => withAssetDeadline(import("./pages/RemoteWorkspace")));
+const SetupHub = lazy(() => withAssetDeadline(import("./pages/SetupHub")));
+const Startup = lazy(() => withAssetDeadline(import("./pages/Startup")));
+const Storage = lazy(() => withAssetDeadline(import("./pages/Storage")));
+const Subagents = lazy(() => withAssetDeadline(import("./pages/Subagents")));
+const Usage = lazy(() => withAssetDeadline(import("./pages/Usage")));
 
 type Theme = ThemeMode;
 
