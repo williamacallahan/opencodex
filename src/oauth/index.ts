@@ -67,7 +67,7 @@ import { sanitizeLogMetadataString } from "../lib/redact";
 import { MAX_OAUTH_TOKEN_REFRESH_WAITERS, retireSettledOAuthRefreshFlight, tokenRefreshWaiters, type OAuthRefreshFlightEvidence } from "./refresh-flight-retirement";
 export { MAX_OAUTH_TOKEN_REFRESH_WAITERS };
 import { captureConfigGeneration, sweepExpiredOnWrite } from "../lib/state-store-sweeper";
-import { admitLoginFlow, classifyLoginCodeError, clearManualCodeSlot, CodeLoginUnsupportedError, ensureManualCodeSlot, kiroLoginSettling, latestLoginFlowKey, loginAbort, loginFlowAccountId, loginFlowProvider, loginState, recordStartedLoginFlow, settleLoginFlow, waitForManualLoginCode, type LoginCodeError, type OAuthLoginHint } from "./login-flow-state";
+import { admitLoginFlow, classifyLoginCodeError, clearManualCodeSlot, CodeLoginUnsupportedError, kiroLoginSettling, latestLoginFlowKey, loginAbort, loginFlowAccountId, loginFlowProvider, loginState, recordStartedLoginFlow, settleLoginFlow, waitForManualLoginCode, type LoginCodeError, type OAuthLoginHint } from "./login-flow-state";
 export { cancelLoginFlow, clearLoginState, CodeLoginUnsupportedError, isCodeLoginFlow, loginFlowAccountId, reconcileOAuthFlowState, submitLoginCode, submitManualLoginCode, waitForLoginSettled } from "./login-flow-state";
 export type { LoginCodeError, LoginFlowState } from "./login-flow-state";
 import { randomUUID } from "node:crypto";
@@ -224,6 +224,8 @@ export interface OAuthProviderDef {
     credential?: OAuthCredentials,
     /** Store row being refreshed; passed by the generic lock only. */
     accountId?: string,
+    /** Persist a rotated grant before the remaining fallible work. */
+    checkpointRotation?: (checkpoint: OAuthCredentials) => Promise<void>,
   ): Promise<OAuthCredentials>;
   /** provider entry written into config.json on first login. */
   providerConfig: OcxProviderConfig;
@@ -372,7 +374,7 @@ export const OAUTH_PROVIDERS: Record<string, OAuthProviderDef> = {
   },
   "github-copilot": {
     login: (ctrl) => loginGithubCopilot(ctrl),
-    refresh: (rt, signal, credential) => refreshGithubCopilotToken(rt, signal, credential),
+    refresh: (rt, signal, credential, _accountId, checkpoint) => refreshGithubCopilotToken(rt, signal, credential, checkpoint),
     providerConfig: oauthConfig("github-copilot"),
     defaultModel: oauthDefaultModel("github-copilot"),
     // Unofficial Copilot bridge — keep proactive traffic lazy-only (no background guardian spam).
@@ -594,8 +596,10 @@ async function resolveAccessSnapshotForAccount(
   if (requireUsableAccount && row.needsReauth) throw new OAuthLoginRequiredError(provider);
   const cred = row.credential;
   const current = accessSnapshot(provider, accountId, cred, oauthProvider);
-  if (rejectedGeneration !== undefined && current.generation !== rejectedGeneration) return current;
   const now = Date.now();
+  // A persisted replacement grant can precede the usable bearer; join that refresh.
+  if (rejectedGeneration !== undefined && current.generation !== rejectedGeneration
+    && cred.access.length > 0 && cred.expires > now) return current;
   if (rejectedGeneration === undefined && cred.expires > now + REFRESH_SKEW_MS) return current;
   const canServeStaleWhileRevalidating = rejectedGeneration === undefined
     && authorityCurrent === undefined
@@ -1078,10 +1082,21 @@ export async function refreshGenericAccountWithLock(
       logOAuthEvent("OAuth refresh joined existing operation", { provider, accountId });
       return stored.access;
     }
-    const generation = credentialGeneration(stored);
+    let generation = credentialGeneration(stored);
+    const checkpointState: { winner?: OAuthCredentials } = {};
+    const checkpointRotation = provider === "github-copilot" ? async (checkpoint: OAuthCredentials) => {
+      const outcome = await mergeAccountCredential(provider, accountId, checkpoint, {
+        expectedGeneration: generation, keepReauthMarkedAfterDispatch: true,
+      });
+      if (outcome.superseded) {
+        checkpointState.winner = outcome.stored;
+        throw new OAuthLoginSupersededError();
+      }
+      generation = credentialGeneration(checkpoint);
+    } : undefined;
     try {
       if (deps.authorityCurrent && !deps.authorityCurrent()) throw new OAuthDiscoveryRefreshCancelledError();
-      const refreshed = await def.refresh(stored.refresh, deps.signal, stored, accountId);
+      const refreshed = await def.refresh(stored.refresh, deps.signal, stored, accountId, checkpointRotation);
       const fresh = merged(refreshed, stored);
       const outcome = await mergeAccountCredential(provider, accountId, fresh, {
         expectedGeneration: generation,
@@ -1091,7 +1106,14 @@ export async function refreshGenericAccountWithLock(
         ...(provider === "devin" ? { assertOwnership: (store: AuthStore) => {
           if (store[provider]?.accounts.find(row => row.id === accountId)?.paused) throw new OAuthAccountPausedError();
           assertDevinCliAdoptionOwnership(store, provider, accountId, refreshed);
-        } } : {}),
+        } } : provider === "github-copilot" && !stored.githubCopilotIdentity && fresh.githubCopilotIdentity ? {
+          // Keep the raw ID unique even for rollback readers that do not recognize the proof.
+          assertOwnership: (store: AuthStore) => {
+            if (store[provider]?.accounts.some(row => row.id !== accountId && row.credential.accountId === fresh.accountId)) {
+              throw new OAuthLoginRequiredError(provider);
+            }
+          },
+        } : {}),
       });
       if (outcome.superseded) {
         if (outcome.stored.expires > Date.now() + REFRESH_SKEW_MS) return outcome.stored.access;
@@ -1103,12 +1125,17 @@ export async function refreshGenericAccountWithLock(
       if (provider === "nous") clearNousRefreshIntentBestEffort(provider, accountId, stored.refresh);
       return fresh.access;
     } catch (error) {
+      const checkpointWinner = checkpointState.winner;
+      if (checkpointWinner) {
+        if (checkpointWinner.expires > Date.now() + REFRESH_SKEW_MS) return checkpointWinner.access;
+        throw new OAuthLoginRequiredError(provider);
+      }
       if (error instanceof OAuthMutationBusyError) throw error;
       if (provider === "kiro" && error instanceof KiroTokenRefreshError && error.refreshAttention) {
         await markAccountRefreshAttentionIfGeneration(provider, accountId, generation, writerGeneration);
         throw error;
       }
-      if (!terminal(error)) throw error;
+      if (!(provider === "github-copilot" && error instanceof OAuthLoginRequiredError) && !terminal(error)) throw error;
       // Nous-specific failure-atomicity: a terminal refresh error that carries
       // an already-issued rotated refresh token (e.g. the access JWT lacked the
       // required `inference:invoke` scope) means the server consumed RT-A and
@@ -1557,20 +1584,18 @@ export async function runLogin(
     if (opts?.reauthAccountId) {
       const existing = getAccountCredential(provider, opts.reauthAccountId);
       if (!existing) throw new Error(`Unknown account for reauth: ${opts.reauthAccountId}`);
-      if (!existing.accountId && !existing.email) {
-        throw new OAuthReauthIdentityUnverifiedError();
-      }
-      // A Kiro organization profile ARN is shared by its users, so it alone is not the account.
-      const identityMatches = provider === "kiro"
-        ? kiroReauthIdentityMatches(existing, cred, getAccountSet("kiro")?.accounts
-          .filter(account => account.id !== opts.reauthAccountId).map(account => account.credential))
-        : existing.accountId && cred.accountId
-          ? existing.accountId === cred.accountId
-          : existing.email && cred.email
-            ? existing.email.trim().toLowerCase() === cred.email.trim().toLowerCase()
-            : false;
-      if (!identityMatches) {
-        throw new OAuthReauthIdentityMismatchError();
+      // Copilot checks grant-bound identity against the current row in the write transaction.
+      if (provider !== "github-copilot") {
+        if (!existing.accountId && !existing.email) throw new OAuthReauthIdentityUnverifiedError();
+        const identityMatches = provider === "kiro"
+          ? kiroReauthIdentityMatches(existing, cred, getAccountSet("kiro")?.accounts
+            .filter(account => account.id !== opts.reauthAccountId).map(account => account.credential))
+          : existing.accountId && cred.accountId
+            ? existing.accountId === cred.accountId
+            : existing.email && cred.email
+              ? existing.email.trim().toLowerCase() === cred.email.trim().toLowerCase()
+              : false;
+        if (!identityMatches) throw new OAuthReauthIdentityMismatchError();
       }
       // Proven same account: a reauth whose tier read failed keeps the stored label.
       const reauthPlan = mergeOAuthPlan(cred, existing);

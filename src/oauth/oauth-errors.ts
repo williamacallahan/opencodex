@@ -10,10 +10,17 @@ export class UnsupportedOAuthProviderError extends Error {
 export class OAuthLoginRequiredError extends Error {
   readonly provider: string;
 
-  constructor(provider: string) {
-    super(`Not logged in to ${errorDestinationText(providerErrorDestinationLabel(provider))}. Run: ocx login ${errorDestinationText(providerErrorDestinationLabel(provider))}`);
+  constructor(provider: string, message?: string) {
+    super(message ?? `Not logged in to ${errorDestinationText(providerErrorDestinationLabel(provider))}. Run: ocx login ${errorDestinationText(providerErrorDestinationLabel(provider))}`);
     this.name = "OAuthLoginRequiredError";
     this.provider = provider;
+  }
+}
+
+export class OAuthCopilotLegacyIdentityError extends OAuthLoginRequiredError {
+  constructor() {
+    super("github-copilot", "The saved GitHub Copilot account could not be verified. Review the existing account in account settings before adding or replacing an account. Another sign-in will not replace the saved account.");
+    this.name = "OAuthCopilotLegacyIdentityError";
   }
 }
 

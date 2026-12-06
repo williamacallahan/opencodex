@@ -74,15 +74,17 @@ function scopedAdmission(config: OcxConfig, allowedModels: string[]) {
   config.apiKeys = [{ id: "copilot-scope", name: "fixture", allowedModels }] as OcxConfig["apiKeys"];
   return { kind: "configured" as const, keyId: "copilot-scope", source: "bearer" as const };
 }
+const GITHUB_USER_IDS = { a: "101", b: "202" };
+
 /** Seed two synthetic OAuth accounts in the test-owned home, select A, and return store IDs for rotation assertions. */
 async function accounts() {
-  for (const account of ["a", "b"]) await saveCredential("github-copilot", {
+  for (const [account, accountId] of Object.entries(GITHUB_USER_IDS)) await saveCredential("github-copilot", {
     access: `synthetic-access-${account}`, refresh: `synthetic-refresh-${account}`, expires: Date.now() + 3_600_000,
-    accountId: account, apiBaseUrl: `https://${account}.githubcopilot.com`, source: "oauth",
+    accountId, apiBaseUrl: `https://${account}.githubcopilot.com`, source: "oauth",
   });
   const rows = getAccountSet("github-copilot")!.accounts;
-  const a = rows.find(row => row.credential.accountId === "a")!.id;
-  const b = rows.find(row => row.credential.accountId === "b")!.id;
+  const a = rows.find(row => row.credential.accountId === GITHUB_USER_IDS.a)!.id;
+  const b = rows.find(row => row.credential.accountId === GITHUB_USER_IDS.b)!.id;
   await setActiveAccount("github-copilot", a);
   return { a, b };
 }
@@ -99,7 +101,7 @@ function fixture(options: { pauseRefusal?: boolean; chatOnly?: boolean; nativeEx
     const destination = new URL(String(url));
     if (destination.hostname === "api.github.com") {
       const refreshedAccount = new Headers(init?.headers).get("authorization")?.includes("-b") ? "b" : "a";
-      if (destination.pathname === "/user") return Response.json({ login: refreshedAccount });
+      if (destination.pathname === "/user") return Response.json({ id: Number(GITHUB_USER_IDS[refreshedAccount]) });
       refreshCount++;
       return Response.json({ token: `synthetic-access-${refreshedAccount}-renewed`, refresh_in: 1500,
         endpoints: { api: `https://${refreshedAccount}.githubcopilot.com` } });
@@ -801,7 +803,7 @@ describe("Copilot Auto through the Responses pipeline", () => {
       "a.githubcopilot.com", "b.githubcopilot.com", "b.githubcopilot.com",
     ]);
     expect(sent.filter(call => call.path === "/responses")).toHaveLength(1);
-    expect(getAccountSet("github-copilot")!.accounts.find(row => row.credential.accountId === "b")!.credential.access)
+    expect(getAccountSet("github-copilot")!.accounts.find(row => row.credential.accountId === GITHUB_USER_IDS.b)!.credential.access)
       .toBe("synthetic-access-b-renewed");
   });
   test("expired-dispatch negotiation 429 uses the existing bounded recovery path", async () => {

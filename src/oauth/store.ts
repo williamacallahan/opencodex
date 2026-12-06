@@ -43,7 +43,8 @@ import {
   captureConfigGeneration,
   type GenerationContext,
 } from "../lib/state-store-sweeper";
-import { validateCopilotApiBaseUrl } from "./github-copilot";
+import { normalizeGithubCopilotIdentity, validateCopilotApiBaseUrl } from "./github-copilot";
+import { OAuthCopilotLegacyIdentityError, OAuthReauthIdentityMismatchError } from "./oauth-errors";
 import { validateDevinApiBaseUrl } from "./devin/api-base";
 import { REFRESH_SKEW_MS } from "./refresh-policy";
 import { parseAnthropicAccountThreshold } from "./anthropic-account-threshold";
@@ -707,6 +708,8 @@ function normalizeCredential(cred: unknown): OAuthCredentials | null {
   };
   if (typeof candidate.email === "string" && candidate.email.length > 0) normalized.email = candidate.email;
   if (typeof candidate.accountId === "string" && candidate.accountId.length > 0) normalized.accountId = candidate.accountId;
+  const copilotIdentity = normalizeGithubCopilotIdentity({ ...normalized, githubCopilotIdentity: candidate.githubCopilotIdentity });
+  if (copilotIdentity) normalized.githubCopilotIdentity = copilotIdentity;
   const workbuddy = normalizeWorkBuddyMetadata(candidate.workbuddy);
   if (workbuddy) normalized.workbuddy = workbuddy;
   const identity = normalizeAnthropicIdentity(candidate.anthropicIdentity, candidate.access);
@@ -922,7 +925,6 @@ function normalizeAuthStore(raw: unknown): { store: AuthStore; hadLegacy: boolea
  */
 const OAUTH_MUTATION_WAIT_MS = 30_000;
 const oauthMutationEncoder = new TextEncoder();
-let mutationTail: Promise<void> = Promise.resolve();
 let pendingMutations = 0;
 let mutationCurrentBytes = 0;
 let mutationHighWaterBytes = 0;
@@ -971,7 +973,7 @@ function drainOAuthMutations(): void {
   next.started = true;
   if (next.timeout) clearTimeout(next.timeout);
   mutationRunning = true;
-  mutationTail = next.run().finally(() => {
+  void next.run().finally(() => {
     mutationRunning = false;
     drainOAuthMutations();
   });
@@ -1159,11 +1161,24 @@ export async function saveCredentialWithReceipt(
       // same-session whoami email (#6641); the helper never guesses between identified users.
       const existing = provider === "kiro"
         ? findKiroAccountForLogin(set.accounts, safe)
-        : set.accounts.find(a => (a.credential.accountId ?? a.credential.email) === identity)
-          // An imported setup token is stored by email alone; the same person's sign-in takes that slot.
-          ?? (isAnthropicInstanceId(provider) ? set.accounts.find(a => isEmailOnlySlotFor(a, safe)) : undefined);
+        : provider === "github-copilot"
+          ? set.accounts.find(row => safe.accountId !== undefined && row.credential.accountId === safe.accountId)
+          : set.accounts.find(row => (row.credential.accountId ?? row.credential.email) === identity)
+            // An imported setup token is stored by email alone; the same person's sign-in takes that slot.
+            ?? (isAnthropicInstanceId(provider) ? set.accounts.find(row => isEmailOnlySlotFor(row, safe)) : undefined);
       if (existing) {
-        const incoming = provider === "kiro" ? withRetainedKiroUser(safe, existing.credential) : safe;
+        // A legacy numeric login name is not proof of the user's ID. Do not replace the
+        // slot or add a duplicate decimal ID that older versions could match incorrectly.
+        const sameCopilotGrant = provider === "github-copilot"
+          && safe.refresh.length > 0 && safe.refresh === existing.credential.refresh;
+        if (provider === "github-copilot" && !sameCopilotGrant
+          && (!safe.githubCopilotIdentity || !existing.credential.githubCopilotIdentity)) {
+          throw new OAuthCopilotLegacyIdentityError();
+        }
+        const incoming = provider === "kiro" ? withRetainedKiroUser(safe, existing.credential)
+          : sameCopilotGrant && !safe.githubCopilotIdentity && existing.credential.githubCopilotIdentity
+            ? { ...safe, githubCopilotIdentity: existing.credential.githubCopilotIdentity }
+            : safe;
         // Same identity: a login whose tier read failed keeps the stored label (plan absent),
         // while an observed unknown (plan null) still clears it.
         const plan = mergeOAuthPlan(incoming, existing.credential);
@@ -1175,6 +1190,12 @@ export async function saveCredentialWithReceipt(
         if (existing.paused !== true) set.activeAccountId = existing.id;
         accountId = existing.id;
       } else {
+        // Older versions can learn an ID on renewal of a row that has none. Appending a
+        // proved ID beside such a row could leave two matching slots after rollback.
+        if (provider === "github-copilot" && safe.githubCopilotIdentity
+          && set.accounts.some(row => !row.credential.accountId && Boolean(row.credential.refresh))) {
+          throw new OAuthCopilotLegacyIdentityError();
+        }
         // Legacy migration: a pre-identity row (no accountId/email) for this provider is the
         // SAME human re-logging in after the identity extraction shipped — upgrading the
         // active identity-less row in place prevents a stale duplicate that stays selectable
@@ -1182,7 +1203,7 @@ export async function saveCredentialWithReceipt(
         const active = set.accounts.find(a => a.id === set.activeAccountId);
         // Kiro rows of one organization differ only by user: while another row shares the profile,
         // an unmatched Kiro login claims an identity-less slot only as the same CLI session (#6641).
-        const legacyUpgrade = active !== undefined && active.credential.accountId === undefined
+        const legacyUpgrade = provider !== "github-copilot" && active !== undefined && active.credential.accountId === undefined
           && active.credential.email === undefined
           && (provider !== "kiro" || (Boolean(safe.refresh) && active.credential.refresh === safe.refresh)
             || !set.accounts.some(a => safe.accountId !== undefined && a.credential.accountId === safe.accountId));
@@ -1576,6 +1597,11 @@ export async function saveAccountCredential(
     const set = store[provider];
     const account = set?.accounts.find(a => a.id === accountId);
     if (!set || !account) return;
+    if (provider === "github-copilot" && opts.rotateLoginId) {
+      // Check the live row under the write lock; earlier checks only give prompt feedback.
+      if (!account.credential.githubCopilotIdentity || !safe.githubCopilotIdentity) throw new OAuthCopilotLegacyIdentityError();
+      if (account.credential.accountId !== safe.accountId) throw new OAuthReauthIdentityMismatchError();
+    }
     account.credential = safe;
     written = true;
     if (opts.rotateLoginId) account.loginId = randomUUID();

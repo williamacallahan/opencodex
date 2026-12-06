@@ -30,6 +30,18 @@ every provider, including those that never read `auth.json`. `ocx doctor` report
 `collectOAuthDoctorChecks` in `src/cli/doctor.ts` reads the file observe-only through
 `peekAuthStoreUnreadableReason` and adds a `FAIL` check naming the reason, which fails the command.
 
+## GitHub Copilot account identity
+
+`src/oauth/github-copilot.ts` verifies the numeric user ID at GitHub's authenticated `/user`
+endpoint. The account ID remains a decimal string. Separate private evidence binds it to the
+row’s durable grant. The store requires that evidence for same-account sign-in, and the provider
+requires it to skip `/user` on renewal. An older row can gain evidence only through its own grant.
+A fresh sign-in with a different grant cannot replace an unverified row or create a second row with the same decimal ID.
+
+A refresh that rotates the grant checkpoints the replacement under the existing generation check
+before token exchange or identity lookup, with no usable access token. If another row stores the
+same decimal ID, the upgrade is refused and the replacement grant remains in the original slot.
+
 ## Conversation affinity
 
 `src/oauth/generic-session-affinity.ts` owns opt-in generic-pool conversation bindings. Provider-local

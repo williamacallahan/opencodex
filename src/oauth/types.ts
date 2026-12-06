@@ -61,6 +61,8 @@ export interface WorkBuddyOAuthMetadata {
   refreshExpiresAt?: number;
 }
 
+export type GithubCopilotIdentityEvidence = { v: 1; grantBinding: string };
+
 export type OAuthCredentials = {
   /** Account-scoped WorkBuddy identity, kept inside the protected credential store. */
   workbuddy?: WorkBuddyOAuthMetadata;
@@ -82,6 +84,8 @@ export type OAuthCredentials = {
    * Never reuse for Antigravity projectId; validated on write and again at request time.
    */
   apiBaseUrl?: string;
+  /** Private proof that GitHub verified the numeric accountId for this durable grant. */
+  githubCopilotIdentity?: GithubCopilotIdentityEvidence;
   /** Never returned by management APIs; persisted only inside the protected auth-store boundary. */
   kiro?: KiroOAuthMetadata;
   /** Never returned by management APIs; persisted only inside the protected auth-store boundary. */

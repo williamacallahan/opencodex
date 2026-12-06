@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { OAUTH_PROVIDERS, runLogin } from "../../src/oauth";
+import { forceRefreshOAuthAccessSnapshot, getValidAccessTokenSnapshot, OAUTH_PROVIDERS, OAuthLoginRequiredError, OAuthReauthIdentityMismatchError, refreshGenericAccountWithLock, runLogin } from "../../src/oauth";
 import { appendKiroAccountFromDeviceLogin, getAccountCredential, getAccountSet, saveAccountCredential, saveCredential } from "../../src/oauth/store";
 import type { OAuthController, OAuthCredentials } from "../../src/oauth/types";
 import { handleManagementAPI } from "../../src/server/management-api";
@@ -374,3 +374,172 @@ describe("OAuth account-scoped reauth", () => {
   });
 });
 import { ManagementRequest as Request } from "../helpers/management-auth";
+
+const rotatedGrant = "ghr_fixture_rotated_DO_NOT_LEAK";
+const expiringGrant = "ghr_fixture_original_DO_NOT_LEAK";
+const renewedAccess = "stub-renewed-access";
+
+function stubCopilotSignIn(userId: number, rejectRenewedIdentity = false, beforeExchange?: () => Promise<void>): () => void {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    switch (String(input)) {
+      case "https://github.com/login/device/code":
+        return Response.json({ user_code: "ABCD-1234", device_code: "fixture-device", interval: 1 });
+      case "https://github.com/login/oauth/access_token":
+        return init?.body instanceof URLSearchParams && init.body.get("grant_type") === "refresh_token"
+          ? Response.json({ access_token: renewedAccess, refresh_token: rotatedGrant })
+          : Response.json({ access_token: "synthetic-new-grant" });
+      case "https://api.github.com/copilot_internal/v2/token":
+        await beforeExchange?.();
+        return Response.json({ token: "synthetic-copilot-renewed" });
+      case "https://api.github.com/user": {
+        const grant = new Headers(init?.headers).get("Authorization");
+        if (grant === `Bearer ${renewedAccess}`) {
+          return Response.json(rejectRenewedIdentity ? { login: "fixture-login" } : { id: 42 });
+        }
+        if (grant === "Bearer synthetic-old-grant") return Response.json({ id: 42 });
+        if (grant === "Bearer synthetic-new-grant") return Response.json({ id: userId });
+        throw new Error("Unexpected GitHub grant in test");
+      }
+      default:
+        throw new Error("Unexpected GitHub URL in test");
+    }
+  }) as typeof fetch;
+  return () => { globalThis.fetch = originalFetch; };
+}
+
+const copilot = "github-copilot";
+const legacyCopilot = { access: "synthetic-old-access", refresh: "synthetic-old-grant", expires: 0 };
+
+describe("GitHub Copilot account-scoped reauth", () => {
+  test.each(["fixture-login", "42"])("the stored grant can verify a legacy row (%s) before same-user reauth", async accountId => {
+    await saveCredential(copilot, { ...legacyCopilot, accountId });
+    const slotId = getAccountSet(copilot)!.activeAccountId;
+    const restoreFetch = stubCopilotSignIn(42);
+    try {
+      const stored = getAccountCredential(copilot, slotId)!;
+      await refreshGenericAccountWithLock(copilot, slotId, OAUTH_PROVIDERS[copilot], stored);
+      expect(getAccountCredential(copilot, slotId)?.accountId).toBe("42");
+      await runLogin(copilot, {}, { reauthAccountId: slotId });
+    } finally {
+      restoreFetch();
+    }
+    expect(getAccountSet(copilot)?.accounts.map(row => row.id)).toEqual([slotId]);
+    expect(getAccountCredential(copilot, slotId)?.refresh).toBe("synthetic-new-grant");
+  });
+
+  test("a distinct legacy login name stays untouched by a fresh sign-in", async () => {
+    await saveCredential(copilot, { ...legacyCopilot, accountId: "fixture-login" });
+    const slotId = getAccountSet(copilot)!.activeAccountId;
+    const previous = getAccountCredential(copilot, slotId);
+    const restoreFetch = stubCopilotSignIn(42);
+    try {
+      await expect(runLogin(copilot, {}, { reauthAccountId: slotId })).rejects.toBeInstanceOf(OAuthLoginRequiredError);
+      await runLogin(copilot, {});
+    } finally {
+      restoreFetch();
+    }
+    const accounts = getAccountSet(copilot)!;
+    expect(accounts.accounts).toHaveLength(2);
+    expect(getAccountCredential(copilot, slotId)).toEqual(previous);
+    expect(getAccountCredential(copilot, accounts.activeAccountId)?.accountId).toBe("42");
+  });
+
+  test("defers a new sign-in while rollback could learn the same ID for a legacy slot", async () => {
+    await saveCredential(copilot, legacyCopilot);
+    const slotId = getAccountSet(copilot)!.activeAccountId;
+    const previous = getAccountCredential(copilot, slotId);
+    const restoreFetch = stubCopilotSignIn(42);
+    try {
+      const result = await runLogin(copilot, {}).catch(error => error);
+      expect(result).toBeInstanceOf(OAuthLoginRequiredError);
+      expect(String(result)).toContain("Review the existing account in account settings");
+    } finally { restoreFetch(); }
+    expect(getAccountSet(copilot)?.accounts.map(row => row.id)).toEqual([slotId]);
+    expect(getAccountCredential(copilot, slotId)).toEqual(previous);
+  });
+
+  test("a concurrent forced refresh waits for a bearer, not only its stored replacement grant", async () => {
+    await saveCredential(copilot, { ...legacyCopilot, refresh: expiringGrant, expires: Date.now() + 3_600_000 });
+    const rejected = await getValidAccessTokenSnapshot(copilot);
+    const reachedExchange = Promise.withResolvers<void>();
+    const releaseExchange = Promise.withResolvers<void>();
+    const restoreFetch = stubCopilotSignIn(42, false, () => {
+      reachedExchange.resolve();
+      return releaseExchange.promise;
+    });
+    try {
+      const first = forceRefreshOAuthAccessSnapshot(rejected);
+      await Promise.race([reachedExchange.promise, first]);
+      expect(getAccountCredential(copilot, rejected.accountId)?.refresh).toBe(rotatedGrant);
+      const second = forceRefreshOAuthAccessSnapshot(rejected);
+      releaseExchange.resolve();
+      const [firstSnapshot, secondSnapshot] = await Promise.all([first, second]);
+      expect(firstSnapshot.accessToken).toBe("synthetic-copilot-renewed");
+      expect(secondSnapshot).toEqual(firstSnapshot);
+    } finally {
+      releaseExchange.resolve();
+      restoreFetch();
+    }
+  });
+
+  test("a fresh sign-in cannot create a rollback-ambiguous numeric identity", async () => {
+    await saveCredential(copilot, { ...legacyCopilot, accountId: "42" });
+    const slotId = getAccountSet(copilot)!.activeAccountId;
+    const previous = getAccountCredential(copilot, slotId);
+    const restoreFetch = stubCopilotSignIn(42);
+    try {
+      await expect(runLogin(copilot, {})).rejects.toBeInstanceOf(OAuthLoginRequiredError);
+    } finally { restoreFetch(); }
+    expect(getAccountSet(copilot)?.accounts.map(row => row.id)).toEqual([slotId]);
+    expect(getAccountCredential(copilot, slotId)).toEqual(previous);
+  });
+
+  test("refuses a different verified GitHub principal without changing the selected slot", async () => {
+    const restoreFirstSignIn = stubCopilotSignIn(42);
+    try { await runLogin(copilot, {}); } finally { restoreFirstSignIn(); }
+    const slotId = getAccountSet(copilot)!.activeAccountId;
+    const previous = getAccountCredential(copilot, slotId);
+    const restoreFetch = stubCopilotSignIn(99);
+    try {
+      await expect(runLogin(copilot, {}, { reauthAccountId: slotId })).rejects.toBeInstanceOf(OAuthReauthIdentityMismatchError);
+    } finally {
+      restoreFetch();
+    }
+    expect(getAccountCredential(copilot, slotId)).toEqual(previous);
+  });
+
+  test("retains a replacement grant when verification fails after renewal", async () => {
+    await saveCredential(copilot, { ...legacyCopilot, accountId: "fixture-login", refresh: expiringGrant });
+    const slotId = getAccountSet(copilot)!.activeAccountId;
+    const previous = getAccountCredential(copilot, slotId)!;
+    const restoreFetch = stubCopilotSignIn(42, true);
+    try {
+      await expect(refreshGenericAccountWithLock(copilot, slotId, OAUTH_PROVIDERS[copilot], previous))
+        .rejects.toThrow(/could not verify github account identity/i);
+    } finally { restoreFetch(); }
+    const checkpoint = getAccountCredential(copilot, slotId);
+    expect(checkpoint).toMatchObject({ refresh: rotatedGrant, access: "", expires: 0, accountId: "fixture-login" });
+    expect(checkpoint?.githubCopilotIdentity).toBeUndefined();
+  });
+
+  test("refuses a duplicate verified GitHub identity without losing the replacement grant", async () => {
+    await saveCredential(copilot, { ...legacyCopilot, accountId: "fixture-login", refresh: expiringGrant });
+    const slotId = getAccountSet(copilot)!.activeAccountId;
+    const previous = getAccountCredential(copilot, slotId)!;
+    const restoreFetch = stubCopilotSignIn(42);
+    try {
+      await runLogin(copilot, {});
+      await expect(refreshGenericAccountWithLock(copilot, slotId, OAUTH_PROVIDERS[copilot], previous))
+        .rejects.toBeInstanceOf(OAuthLoginRequiredError);
+    } finally {
+      restoreFetch();
+    }
+    const set = getAccountSet(copilot)!;
+    expect(set.accounts.find(row => row.id === slotId)?.needsReauth).toBe(true);
+    const checkpoint = getAccountCredential(copilot, slotId);
+    expect(checkpoint).toMatchObject({ refresh: rotatedGrant, access: "", expires: 0, accountId: "fixture-login" });
+    expect(checkpoint?.githubCopilotIdentity).toBeUndefined();
+    expect(getAccountCredential(copilot, set.activeAccountId)?.refresh).toBe("synthetic-new-grant");
+  });
+});

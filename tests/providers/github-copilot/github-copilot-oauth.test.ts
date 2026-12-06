@@ -313,20 +313,32 @@ describe("github-copilot security repairs (absorb hardening)", () => {
     expect(userCalls).toBe(2);
   });
 
-  test("refresh skips api.github.com/user when accountId is already cached on stored credential", async () => {
+  test.each([{ login: "fixture-user" }, { id: "42" }, { id: 9007199254740992 }])(
+    "an authenticated profile without a valid numeric user ID cannot establish identity (%j)",
+    async profile => {
+      routeFetch((url, init) => {
+        if (url.includes("/copilot_internal/v2/token")) return Response.json({ token: COPILOT_TOKEN });
+        if (url === "https://api.github.com/user") {
+          expect(new Headers(init?.headers).get("If-None-Match")).toBeNull();
+          return Response.json(profile, { headers: { ETag: '"unverified"' } });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+      await expect(refreshGithubCopilotToken(GH_ACCESS)).rejects.toThrow(/could not verify github account identity/i);
+    },
+  );
+
+  test("refresh skips api.github.com/user for a verified ID stored with the same grant", async () => {
     const { calls } = routeFetch((url) => {
       if (url.includes("/copilot_internal/v2/token")) {
         return new Response(JSON.stringify({ token: COPILOT_TOKEN, refresh_in: 1500 }), { status: 200 });
       }
+      if (url === "https://api.github.com/user") return Response.json({ id: 42 });
       throw new Error(`unexpected lookup: ${url}`);
     });
-
-    const cred = await refreshGithubCopilotToken(GH_ACCESS, undefined, {
-      access: "old",
-      refresh: GH_ACCESS,
-      expires: 0,
-      accountId: "42",
-    });
+    const verified = await refreshGithubCopilotToken(GH_ACCESS);
+    calls.length = 0;
+    const cred = await refreshGithubCopilotToken(GH_ACCESS, undefined, verified);
     expect(cred.accountId).toBe("42");
     expect(cred.access).toBe(COPILOT_TOKEN);
     expect(calls).toEqual(["https://api.github.com/copilot_internal/v2/token"]);
