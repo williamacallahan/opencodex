@@ -9,6 +9,7 @@ const {
   boundedListPages,
   isProtectedBranch,
   planClosedPrBranchDeletions,
+  reportClosedPrBranches,
 } = require("./closed-pr-branch-cleanup.cjs");
 
 const NOW = Date.parse("2026-08-26T00:00:00Z");
@@ -217,12 +218,63 @@ describe("planClosedPrBranchDeletions", () => {
     });
     assert.deepEqual(deletedBranches(result), []);
   });
+});
 
-  it("aborts fail-closed when pagination reaches maxPages", async () => {
-    const fullPage = Array.from({ length: 100 }, (_, i) => ({ number: i + 1 }));
+describe("boundedListPages", () => {
+  it("rejects an incomplete listing even when its last fetched page is short", async () => {
     await assert.rejects(
-      boundedListPages(async () => ({ data: fullPage }), { maxPages: 2, sleep: async () => {}, resource: "open PRs" }),
-      /open PRs exceeded maxPages \(2\); aborting fail-closed/,
+      boundedListPages(async () => ({
+        data: [{ number: 1 }],
+        headers: { link: '<https://api.github.com/example?page=2>; rel="next"' },
+      }), { maxPages: 1, resource: "open PRs" }),
+      /open PRs exceeded maxPages \(1\); aborting fail-closed/,
     );
   });
+
+  it("includes a full terminal page at the page cap", async () => {
+    const pages = [
+      {
+        data: Array.from({ length: 100 }, (_, i) => i),
+        headers: { link: '<https://api.github.com/example?page=2>; rel="next"' },
+      },
+      {
+        data: Array.from({ length: 100 }, (_, i) => i + 100),
+        headers: { link: '<https://api.github.com/example?page=1>; rel="prev"' },
+      },
+    ];
+    const result = await boundedListPages(async (page) => pages[page - 1], { maxPages: 2 });
+    assert.deepEqual(result, Array.from({ length: 200 }, (_, i) => i));
+  });
+});
+
+it("reports candidates without granting permission to delete a ref", async () => {
+  const logs = [];
+  const summary = [];
+  const branch = "codex/stale";
+  await reportClosedPrBranches({
+    owner: "owner",
+    repo: "repo",
+    github: { rest: {
+      repos: { listBranches: async () => ({ headers: {}, data: [{ name: branch, commit: { sha: HEAD_OID } }] }) },
+      pulls: { list: async ({ state }) => ({ headers: {}, data: state === "open" ? [] : [{
+        number: 42,
+        state: "closed",
+        closed_at: "2000-01-01T00:00:00Z",
+        head: { ref: branch, sha: HEAD_OID, repo: { id: 1 } },
+        base: { ref: "dev", repo: { id: 1 } },
+      }] }) },
+    } },
+    core: {
+      info: (line) => logs.push(line),
+      summary: {
+        addHeading() { return this; },
+        addRaw(line) { summary.push(line); return this; },
+        async write() {},
+      },
+    },
+  });
+  assert.match(logs.join("\n"), /candidate for review at the observed tip: codex\/stale \(closed: #42\)/);
+  const report = summary.join("");
+  assert.match(report, /no branches were deleted.*reads were made at different times.*only pull requests targeting this repository/);
+  assert.match(report, /does not authorize removing any ref.*Candidates for review: 1\./);
 });

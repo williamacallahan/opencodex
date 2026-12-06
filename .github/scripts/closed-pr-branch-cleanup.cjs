@@ -1,16 +1,9 @@
 "use strict";
 
 /**
- * Deletion planning for branches left behind by closed-without-merge pull
- * requests.
- *
- * GitHub's repository-level `delete_branch_on_merge` only fires on merge, so a
- * PR that is closed unmerged leaves its head branch in the repository forever.
- * This module decides which of those branches may be deleted; the workflow
- * performs the deletion.
- *
- * Kept as a pure module so the safety rules can be unit-tested without Actions
- * and without a live repository.
+ * Reports disposable branches left behind by pull requests closed without a
+ * merge. GitHub's name-only REST delete cannot require the tip seen by the
+ * planner, so the workflow only reads and reports eligibility.
  */
 
 /** Branches that may never be deleted regardless of pull-request state. */
@@ -22,9 +15,9 @@ const DISPOSABLE_BRANCH_PREFIXES = Object.freeze(["codex/", "ingw/"]);
 /** Default grace period before a closed PR's head branch becomes eligible. */
 const DEFAULT_GRACE_DAYS = 14;
 const DEFAULT_MAX_PAGES = 100;
-const DEFAULT_MAX_CLOSED_BRANCH_QUERIES = 25;
-const DEFAULT_MAX_CLOSED_FALLBACK_PAGES = 50;
-const DEFAULT_MAX_DELETIONS_PER_RUN = 100;
+const DEFAULT_MAX_HEAD_QUERIES = 25;
+const MAX_PAGES_PER_HEAD = 10;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_RATE_LIMIT_RETRIES = 3;
 const MAX_RATE_LIMIT_DELAY_MS = 15_000;
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -83,15 +76,20 @@ async function withGitHubRetry(fn, { sleep = defaultSleep, maxRetries = MAX_RATE
   }
 }
 
+class PaginationLimitError extends Error {}
+
 async function boundedListPages(fetchPage, { maxPages = DEFAULT_MAX_PAGES, sleep = defaultSleep, resource = "GitHub listing" } = {}) {
   const items = [];
   for (let page = 1; page <= maxPages; page++) {
     const response = await withGitHubRetry(() => fetchPage(page), { sleep });
-    const data = Array.isArray(response && response.data) ? response.data : [];
-    items.push(...data);
-    if (data.length < 100) return items;
+    if (!Array.isArray(response?.data) || !response.headers) {
+      throw new Error(`${resource} returned no list or pagination metadata`);
+    }
+    items.push(...response.data);
+    // GitHub omits rel="next" on the final page, even when that page is full.
+    if (!/<[^>]+>\s*;\s*rel="next"/i.test(headerFrom(response.headers, "Link") ?? "")) return items;
   }
-  throw new Error(`${resource} exceeded maxPages (${maxPages}); aborting fail-closed`);
+  throw new PaginationLimitError(`${resource} exceeded maxPages (${maxPages}); aborting fail-closed`);
 }
 
 function mapPullRequest(pr) {
@@ -112,105 +110,65 @@ function mapPullRequest(pr) {
   };
 }
 
-/**
- * Fetches live branches first so PR endpoints are skipped completely when no
- * disposable branches exist, and otherwise queries bounded open PRs plus
- * targeted closed PRs per disposable head before falling back to bounded pages.
- */
 async function collectClosedPrCleanupInputs({
   github,
   owner,
   repo,
   core,
+  now = Date.now(),
   maxPages = DEFAULT_MAX_PAGES,
-  maxClosedBranchQueries = DEFAULT_MAX_CLOSED_BRANCH_QUERIES,
-  maxClosedFallbackPages = DEFAULT_MAX_CLOSED_FALLBACK_PAGES,
+  maxHeadQueries = DEFAULT_MAX_HEAD_QUERIES,
   sleep = defaultSleep,
 }) {
   const rawBranches = await boundedListPages(
     (page) => github.rest.repos.listBranches({ owner, repo, per_page: 100, page }),
-    {
-      maxPages,
-      sleep,
-      resource: "branch listing",
-    },
-  );
-  const branches = rawBranches.map((branch) => ({
-    name: branch.name,
-    oid: branch.commit && branch.commit.sha,
-  }));
-  const protectedByGitHub = new Set(
-    rawBranches.filter((branch) => branch.protected).map((branch) => branch.name),
+    { maxPages, sleep, resource: "branch listing" },
   );
   const disposableBranches = rawBranches.filter(
     (branch) =>
-      !protectedByGitHub.has(branch.name) &&
+      !branch.protected &&
       !isProtectedBranch(branch.name) &&
       DISPOSABLE_BRANCH_PREFIXES.some((prefix) => branch.name.startsWith(prefix)),
   );
-
   if (disposableBranches.length === 0) {
-    if (core && core.info) core.info("No disposable candidate branches present; skipping pull request lookup.");
-    return { branches, protectedByGitHub, pullRequests: [] };
+    core?.info?.("No disposable candidate branches present; skipping pull request lookup.");
+    return { branches: [], pullRequests: [], uncheckedCount: 0 };
   }
-
-  const byNumber = new Map();
-  const recordPrs = (list) => {
-    for (const pr of list) {
-      if (pr && Number.isFinite(Number(pr.number))) {
-        byNumber.set(pr.number, mapPullRequest(pr));
-      }
-    }
-  };
 
   const openPulls = await boundedListPages(
     (page) => github.rest.pulls.list({ owner, repo, state: "open", per_page: 100, page }),
-    {
-      maxPages,
-      sleep,
-      resource: "open pull-request listing",
-    },
+    { maxPages, sleep, resource: "open pull-request listing" },
   );
-  recordPrs(openPulls);
 
-  if (disposableBranches.length <= maxClosedBranchQueries) {
-    for (const branch of disposableBranches) {
-      const closedForHead = await boundedListPages(
-        (page) =>
-          github.rest.pulls.list({
-            owner,
-            repo,
-            state: "closed",
-            head: `${owner}:${branch.name}`,
-            per_page: 100,
-            page,
-          }),
-        { maxPages: 10, sleep, resource: `closed pull-request listing for ${branch.name}` },
+  // Rotate daily rather than listing the entire history or checking the same heads every run.
+  disposableBranches.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const batchCount = Math.ceil(disposableBranches.length / maxHeadQueries);
+  const batchStart = (Math.floor(now / DAY_MS) % batchCount) * maxHeadQueries;
+  const branches = [];
+  const pullRequests = openPulls.map(mapPullRequest);
+  const closedByNumber = new Map();
+  for (const branch of disposableBranches.slice(batchStart, batchStart + maxHeadQueries)) {
+    try {
+      // A PR reopened after the open-base scan would disappear from a closed-only head query.
+      const headPulls = await boundedListPages(
+        (page) => github.rest.pulls.list({ owner, repo, state: "all", head: `${owner}:${branch.name}`, per_page: 100, page }),
+        { maxPages: MAX_PAGES_PER_HEAD, sleep, resource: `pull-request listing for head ${branch.name}` },
       );
-      recordPrs(closedForHead);
+      for (const pr of headPulls) {
+        const observed = mapPullRequest(pr);
+        // Preserve open observations from both reads, including any change of base.
+        if (observed.state === "OPEN") pullRequests.push(observed);
+        else closedByNumber.set(pr.number, observed);
+      }
+      branches.push({ name: branch.name, oid: branch.commit?.sha });
+    } catch (err) {
+      if (!(err instanceof PaginationLimitError)) throw err;
+      core?.warning?.(err.message);
     }
-  } else {
-    const closedPulls = await boundedListPages(
-      (page) =>
-        github.rest.pulls.list({
-          owner,
-          repo,
-          state: "closed",
-          sort: "updated",
-          direction: "desc",
-          per_page: 100,
-          page,
-        }),
-      {
-        maxPages: maxClosedFallbackPages,
-        sleep,
-        resource: "closed pull-request listing",
-      },
-    );
-    recordPrs(closedPulls);
   }
+  pullRequests.push(...closedByNumber.values());
 
-  return { branches, protectedByGitHub, pullRequests: [...byNumber.values()] };
+  return { branches, pullRequests, uncheckedCount: disposableBranches.length - branches.length };
 }
 
 function normalizeBranchName(value) {
@@ -267,10 +225,9 @@ const KEEP_REASONS = Object.freeze({
  * Every rule here is a safety rule, and each one exists because the opposite
  * behavior destroys work that is still referenced:
  *
- * - A branch is a candidate only when *every* pull request that ever used it as
- *   a head is closed and unmerged. One open or merged PR on the same branch
- *   keeps it, because reopening a PR whose head branch is gone cannot restore
- *   the commits.
+ * - A branch is a candidate only when every observed pull request targeting
+ *   this repository that uses it as a head is closed and unmerged. This does
+ *   not account for pull requests targeting other repositories.
  * - A branch that is the base of an open pull request is kept. Deleting it
  *   closes the stacked child PR that targets it.
  * - Cross-repository (fork) heads are never touched: they live in the
@@ -321,7 +278,7 @@ function planClosedPrBranchDeletions({
     const oid = typeof entry === "string" ? null : normalizeOid(entry && entry.oid);
     existing.set(name, oid);
   }
-  const graceMs = Math.max(0, Number(graceDays) || 0) * 24 * 60 * 60 * 1000;
+  const graceMs = Math.max(0, Number(graceDays) || 0) * DAY_MS;
 
   /** @type {Map<string, object[]>} */
   const byHead = new Map();
@@ -425,9 +382,29 @@ function planClosedPrBranchDeletions({
   return { deletions, keeps };
 }
 
+async function reportClosedPrBranches({ github, owner, repo, core }) {
+  const scope = "Report only: no branches were deleted. The reads were made at different times and cover only pull requests targeting this repository. This report does not authorize removing any ref.";
+  core.info(scope);
+  const now = Date.now();
+  const { branches, pullRequests, uncheckedCount } = await collectClosedPrCleanupInputs({ github, owner, repo, core, now });
+  const { deletions, keeps } = planClosedPrBranchDeletions({ branches, pullRequests, now });
+
+  const keepCounts = new Map();
+  for (const { reason } of keeps) keepCounts.set(reason, (keepCounts.get(reason) || 0) + 1);
+  for (const [reason, count] of [...keepCounts].sort()) core.info(`kept ${count} branch(es): ${reason}`);
+  for (const { branch, pullRequests: numbers } of deletions) {
+    core.info(`candidate for review at the observed tip: ${branch} (closed: ${numbers.map((n) => `#${n}`).join(", ")})`);
+  }
+
+  await core.summary
+    .addHeading("Closed-PR branch report", 3)
+    .addRaw(scope)
+    .addRaw(` Candidates for review: ${deletions.length}. Ruled out: ${keeps.length}. Not fully checked: ${uncheckedCount}.`)
+    .write();
+}
+
 module.exports = {
   DEFAULT_GRACE_DAYS,
-  DEFAULT_MAX_DELETIONS_PER_RUN,
   DISPOSABLE_BRANCH_PREFIXES,
   KEEP_REASONS,
   PROTECTED_BRANCHES,
@@ -435,5 +412,6 @@ module.exports = {
   collectClosedPrCleanupInputs,
   isProtectedBranch,
   planClosedPrBranchDeletions,
+  reportClosedPrBranches,
   withGitHubRetry,
 };

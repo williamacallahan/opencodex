@@ -1,12 +1,9 @@
 /**
  * Deletion planning for .github/scripts/closed-pr-branch-cleanup.cjs.
  *
- * This job deletes branches, so every test here is a safety test. It had no
- * coverage at all, which is how a name-only match reached main: the planner
- * selected any branch whose same-NAME historical pull requests were all closed,
- * without checking that the branch still pointed at one of their head commits.
- * A `codex/`-style name reused for new work inherited the closed history of
- * every PR that had ever carried that label.
+ * The job reports eligibility only. A branch name reused for new work can
+ * have closed pull requests from a previous tip, so a name match alone must
+ * never make the branch eligible.
  */
 import { describe, expect, test } from "bun:test";
 
@@ -31,11 +28,11 @@ interface CleanupModule {
     owner: string;
     repo: string;
     core?: { info?: (msg: string) => void; warning?: (msg: string) => void };
+    now?: number;
     maxPages?: number;
-    maxClosedBranchQueries?: number;
-    maxClosedFallbackPages?: number;
+    maxHeadQueries?: number;
     sleep?: (ms: number) => Promise<void>;
-  }) => Promise<{ branches: Array<{ name: string; oid?: string }>; protectedByGitHub: Set<string>; pullRequests: unknown[] }>;
+  }) => Promise<{ branches: Array<{ name: string; oid?: string }>; pullRequests: unknown[]; uncheckedCount: number }>;
   withGitHubRetry: <T>(fn: () => Promise<T>, opts?: { sleep?: (ms: number) => Promise<void>; maxRetries?: number }) => Promise<T>;
 }
 
@@ -75,10 +72,7 @@ function keepReason(result: ReturnType<typeof plan>, branch: string): string | u
 }
 
 describe("closed-PR branch cleanup planning", () => {
-  test("an abandoned branch still at the closed PR tip is deleted", () => {
-    // The case the job exists for. If this stops passing the job has become
-    // a no-op, which is a different failure from deleting live work but still
-    // a failure.
+  test("an abandoned branch still at the closed PR tip is eligible", () => {
     const result = plan(
       [closedPr()],
       [{ name: "codex/some-work", oid: OLD_TIP }],
@@ -86,7 +80,7 @@ describe("closed-PR branch cleanup planning", () => {
     expect(result.deletions).toEqual([{ branch: "codex/some-work", pullRequests: [42] }]);
   });
 
-  test("an abandoned ingw branch still at the closed PR tip is deleted", () => {
+  test("an abandoned ingw branch still at the closed PR tip is eligible", () => {
     const result = plan(
       [closedPr({ headRefName: "ingw/some-work" })],
       [{ name: "ingw/some-work", oid: OLD_TIP }],
@@ -228,7 +222,7 @@ describe("closed-PR branch cleanup planning", () => {
     expect(keepReason(result, "codex/never-a-pr")).toBeUndefined();
   });
 
-  test("skips PR queries completely when no disposable branch exists, and targets closed lookups when present", async () => {
+  test("skips PR queries when no disposable branch exists and lists all PR states per disposable head", async () => {
     const calls: string[] = [];
     const sleeps: number[] = [];
     let attempt = 0;
@@ -241,7 +235,7 @@ describe("closed-PR branch cleanup planning", () => {
           repos: {
             listBranches: async ({ page }: { page: number }) => {
               calls.push(`branches:p${page}`);
-              return { data: [{ name: "main", protected: true, commit: { sha: OLD_TIP } }, { name: "feature/persistent", protected: false, commit: { sha: NEW_TIP } }] };
+              return { headers: {}, data: [{ name: "main", protected: true, commit: { sha: OLD_TIP } }, { name: "codex/protected", protected: true, commit: { sha: OLD_TIP } }, { name: "feature/persistent", protected: false, commit: { sha: NEW_TIP } }] };
             },
           },
           pulls: {
@@ -266,21 +260,22 @@ describe("closed-PR branch cleanup planning", () => {
           repos: {
             listBranches: async ({ page }: { page: number }) => {
               calls.push(`branches:p${page}`);
-              return { data: [{ name: "codex/stale", protected: false, commit: { sha: OLD_TIP } }] };
+              return { headers: {}, data: [{ name: "codex/stale", protected: false, commit: { sha: OLD_TIP } }] };
             },
           },
           pulls: {
             list: async ({ state, head, page }: { state: string; head?: string; page: number }) => {
               calls.push(`pulls:${state}:${head ?? "*"}:p${page}`);
-              if (state === "closed" && attempt === 0) {
+              if (state === "all" && attempt === 0) {
                 attempt += 1;
                 const err = new Error("rate limited") as Error & { status: number; response: { headers: Record<string, string> } };
                 err.status = 429;
                 err.response = { headers: { "retry-after": "1" } };
                 throw err;
               }
-              if (state === "open") return { data: [] };
+              if (state === "open") return { headers: {}, data: [] };
               return {
+                headers: {},
                 data: [{
                   number: 42,
                   state: "closed",
@@ -298,8 +293,8 @@ describe("closed-PR branch cleanup planning", () => {
     expect(calls).toEqual([
       "branches:p1",
       "pulls:open:*:p1",
-      "pulls:closed:williamacallahan:codex/stale:p1",
-      "pulls:closed:williamacallahan:codex/stale:p1",
+      "pulls:all:williamacallahan:codex/stale:p1",
+      "pulls:all:williamacallahan:codex/stale:p1",
     ]);
     expect(sleeps).toEqual([1000]);
     expect(targeted.pullRequests).toHaveLength(1);
@@ -329,11 +324,88 @@ describe("closed-PR branch cleanup planning", () => {
         sleep: async () => {},
         github: {
           rest: {
-            repos: { listBranches: async () => ({ data: fullBranchPage }) },
-            pulls: { list: async () => ({ data: [] }) },
+            repos: { listBranches: async () => ({
+              headers: { link: '<https://api.github.com/example?page=2>; rel="next"' },
+              data: fullBranchPage,
+            }) },
+            pulls: { list: async () => ({ headers: {}, data: [] }) },
           },
         },
       }),
     ).rejects.toThrow("branch listing exceeded maxPages (1); aborting fail-closed");
+  });
+
+  test("does not report a branch with a PR reopened after the open-base scan", async () => {
+    const branch = "codex/reopened";
+    const earlier = {
+      number: 42,
+      state: "closed",
+      closed_at: LONG_AGO,
+      head: { ref: branch, sha: OLD_TIP, repo: { id: 1 } },
+      base: { ref: "dev", repo: { id: 1 } },
+    };
+    const reopened = { ...earlier, number: 43, state: "open", closed_at: null };
+    const { branches, pullRequests } = await collectClosedPrCleanupInputs({
+      owner: "owner",
+      repo: "repo",
+      github: { rest: {
+        repos: { listBranches: async () => ({ headers: {}, data: [{ name: branch, commit: { sha: OLD_TIP } }] }) },
+        pulls: { list: async ({ head, state }: { head?: string; state: string }) => ({
+          headers: {},
+          data: head === undefined ? [] : state === "all" ? [earlier, reopened] : [earlier],
+        }) },
+      } },
+    });
+
+    const result = plan(pullRequests, branches);
+    expect(result.deletions).toEqual([]);
+    expect(keepReason(result, branch)).toBe(KEEP_REASONS.OPEN);
+  });
+
+  test("rotates through disposable heads and plans only from complete per-head histories", async () => {
+    const capped = "codex/capped";
+    const ordinary = "codex/ordinary";
+    const deferred = "ingw/deferred";
+    const dayMs = 24 * 60 * 60 * 1000;
+    const firstDay = NOW - NOW % (2 * dayMs);
+    const closed = (ref: string, number: number) => ({
+      number,
+      state: "closed",
+      merged_at: null,
+      closed_at: LONG_AGO,
+      head: { ref, sha: OLD_TIP, repo: { id: 1 } },
+      base: { ref: "dev", repo: { id: 1 } },
+    });
+    const warnings: string[] = [];
+    const collect = (now: number) => collectClosedPrCleanupInputs({
+      owner: "owner",
+      repo: "repo",
+      now,
+      maxHeadQueries: 2,
+      core: { warning: (message) => warnings.push(message) },
+      github: { rest: {
+        repos: { listBranches: async () => ({
+          headers: {},
+          data: [deferred, capped, ordinary].map((name) => ({ name, commit: { sha: OLD_TIP } })),
+        }) },
+        pulls: { list: async ({ state, head, page }: { state: string; head?: string; page: number }) => {
+          if (state === "open") return { headers: {}, data: [] };
+          if (head === `owner:${ordinary}`) return { headers: {}, data: [closed(ordinary, 42)] };
+          if (head === `owner:${deferred}`) return { headers: {}, data: [closed(deferred, 43)] };
+          return {
+            headers: { link: `<https://api.github.com/example?page=${page + 1}>; rel="next"` },
+            data: Array.from({ length: 100 }, (_, i) => closed(head ? capped : "codex/unrelated", page * 100 + i)),
+          };
+        } },
+      } },
+    });
+
+    const first = await collect(firstDay);
+    expect(plan(first.pullRequests, first.branches).deletions).toEqual([{ branch: ordinary, pullRequests: [42] }]);
+    expect(first.uncheckedCount).toBe(2);
+    expect(warnings).toEqual([`pull-request listing for head ${capped} exceeded maxPages (10); aborting fail-closed`]);
+
+    const next = await collect(firstDay + dayMs);
+    expect(plan(next.pullRequests, next.branches).deletions).toEqual([{ branch: deferred, pullRequests: [43] }]);
   });
 });
