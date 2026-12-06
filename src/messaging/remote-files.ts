@@ -5,17 +5,38 @@ import { dirname, isAbsolute, join } from "node:path";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
 import { remoteError, REMOTE_LIMITS } from "./remote-contract";
 
+let remoteAclInspectorForTests: ((path: string) => void) | undefined;
+
+/**
+ * Shipped mutable seam, test-only by intent: no config or env path reaches it.
+ * Passing undefined restores real macOS `/bin/ls` ACL inspection.
+ */
+export function setRemoteAclInspectorForTests(inspector?: (path: string) => void): void {
+  remoteAclInspectorForTests = inspector;
+}
+
 /** macOS reports access ACLs separately from otherwise-private POSIX mode bits. */
 export function macAclOutputIsPrivate(output: string): boolean {
   const lines = output.trimEnd().split("\n");
   return lines.length === 1 && /^[d-][rwxStTs-]{9}[.@]?\s/.test(lines[0]!);
 }
-function checkMacAcl(path: string): void {
+function checkMacAcl(path: string, retryEmptyTimeout = false): void {
+  if (remoteAclInspectorForTests) {
+    remoteAclInspectorForTests(path);
+    return;
+  }
   if (process.platform !== "darwin") return;
-  const result = spawnSync("/bin/ls", ["-lde", path], {
+  const probe = () => spawnSync("/bin/ls", ["-lde", path], {
     encoding: "utf8", timeout: 1_000, shell: false, windowsHide: true,
     env: { ...process.env, LC_ALL: "C" },
   });
+  let result = probe();
+  // Read/directory inspections retry once only when ETIMEDOUT produced zero output;
+  // partial output and write-path (temp/post-rename) inspections fail closed immediately.
+  if (retryEmptyTimeout && (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
+    && !(result.stdout ?? "").trim() && !(result.stderr ?? "")) {
+    result = probe();
+  }
   if (result.error || result.status !== 0 || result.stderr || !macAclOutputIsPrivate(result.stdout)) throw new Error();
 }
 
@@ -32,7 +53,7 @@ function checkDirectory(path: string, privateLeaf: boolean): void {
     const final = lstatSync(path);
     if (!final.isDirectory() || final.isSymbolicLink()
       || (privateLeaf && (final.uid !== process.getuid!() || (final.mode & 0o077)))) throw new Error();
-    if (privateLeaf) checkMacAcl(path);
+    if (privateLeaf) checkMacAcl(path, true);
     // Root-controlled OS aliases (/tmp and /var on macOS) are not user-controlled redirects.
     for (let entry = path; ; entry = dirname(entry)) {
       const stat = lstatSync(entry);
@@ -97,7 +118,7 @@ export function readRemoteFile(path: string): string | null {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid!() || (stat.mode & 0o077)
       || stat.size > REMOTE_LIMITS.storeBytes) throw new Error();
-    checkMacAcl(path);
+    checkMacAcl(path, true);
     const bytes = Buffer.alloc(REMOTE_LIMITS.storeBytes + 1);
     let size = 0;
     while (size < bytes.length) { const count = readSync(fd, bytes, size, bytes.length - size, size); if (!count) break; size += count; }

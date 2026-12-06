@@ -20,6 +20,8 @@ OS directory aliases are allowed only with trusted resolved ancestors. An existi
 configuration parent may be 0755; only the owned messaging subtree must be 0700, and enable
 does not chmod the existing parent. On macOS, the private subtree and every state file must also
 have no extended access ACL; creation, reads, and atomic replacement all fail closed otherwise.
+Read-path ACL checks (`checkDirectory`, `readRemoteFile`) retry once only when `ETIMEDOUT` produces empty output; partial output and write-path checks (`writeRemoteFile` temporary and post-rename files) never retry.
+`setRemoteAclInspectorForTests(inspector?)` in `src/messaging/remote-files.ts` is a test-only seam (no config or environment path) that replaces `/bin/ls` ACL probing while preserving owner, mode, and symlink checks; callers reset it via `afterEach` / `finally`, and `messaging-remote-store.test.ts` exercises real `/bin/ls -lde` checks.
 Temporary-file ACL refusal or probe failure reports `unsafe_remote_storage`, closes the file descriptor
 and removes the unpublished file without replacing existing state.
 Mutations acquire an exclusive directory lock and atomically publish private

@@ -1,10 +1,15 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { MessageBudget } from "../../src/messaging/budget";
 import { sendRemoteMessage, remoteSessions } from "../../src/messaging/remote-send";
 import { LocalFixtureRpcError, LOCAL_OTHER, LOCAL_TARGET, NO_REPLY } from "../helpers/messaging-local";
 import { remoteMessagingPair } from "../helpers/messaging-remote";
 import { capability } from "../../src/messaging/remote-contract";
+import { setRemoteAclInspectorForTests } from "../../src/messaging/remote-files";
 import { remotePortCandidate } from "../../src/messaging/remote-ports";
+
+// Dedicated ACL tests in messaging-remote-store.test.ts exercise `/bin/ls -lde` directly.
+beforeEach(() => { setRemoteAclInspectorForTests(() => {}); });
+afterEach(() => { setRemoteAclInspectorForTests(); });
 
 for (const stage of ["sender", "discovery", "revalidation"] as const) {
   for (const action of ["remove", "disable", "replace"] as const) {

@@ -7,7 +7,11 @@ import { resolveResponsesApiAuth, contextPrincipalIdOf } from "../../src/server/
 import { resolveClaudeBridgePoolSession } from "../../src/server/claude-bridge-pool-session";
 import { recallComboTargetForLane } from "../../src/server/responses/combo-session-recall";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { clearCodexQuotaPrimeState } from "../../src/codex/auth-api/pool-mode-gate";
+import { resetPoolQuotaAttemptsForTests } from "../../src/codex/auth-api/pool-quota-probe";
+import { clearAccountQuota } from "../../src/codex/quota";
 import { clearThreadAccountMap } from "../../src/codex/routing/thread-affinity";
+import { settleBackgroundWork } from "../../src/lib/background-work";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, saveConfig } from "../../src/config";
@@ -115,6 +119,9 @@ beforeEach(() => {
   suppressMetadataTurnState = false;
   nextWsMode = "normal";
   resetTurnStateHandlesForTests();
+  clearCodexQuotaPrimeState();
+  resetPoolQuotaAttemptsForTests();
+  clearAccountQuota();
   // Only the ChatGPT Codex upstream socket is faked; the test's own client sockets are real.
   globalThis.WebSocket = new Proxy(RealWebSocket, {
     construct(target, args) {
@@ -136,7 +143,11 @@ function saveFixtureConfig(hostname?: string): void {
   } as unknown as OcxConfig);
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await settleBackgroundWork();
+  clearCodexQuotaPrimeState();
+  resetPoolQuotaAttemptsForTests();
+  clearAccountQuota();
   globalThis.WebSocket = RealWebSocket;
   for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -347,8 +358,15 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
     const warn = spyOn(console, "warn");
     const prevAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
     process.env.OPENCODEX_ADMIN_AUTH_TOKEN = "turn-state-test-admin";
+    const originalFetch = globalThis.fetch;
+    // Keep startup pool quota priming from hitting live OpenAI/ChatGPT endpoints or spilling across sub-phases.
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(input instanceof Request ? input.url : input);
+      if (target.startsWith("http://")) return originalFetch(input, init);
+      return new Response("unexpected external fetch in turn-state ws fixture", { status: 503 });
+    }, { preconnect() {} });
     const server = startServer(0, { inspectNativeCodexOwnership });
-    const claudePost = (text: string, sessionId = "claude-sess-1") => fetch(new URL("/v1/messages", server.url), {
+    const claudePost = (text: string, sessionId = "claude-sess-1") => originalFetch(new URL("/v1/messages", server.url), {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -435,6 +453,11 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       clearThreadAccountMap();
       warn.mockRestore();
       await server.stop(true);
+      await settleBackgroundWork();
+      clearCodexQuotaPrimeState();
+      resetPoolQuotaAttemptsForTests();
+      clearAccountQuota();
+      globalThis.fetch = originalFetch;
     }
 
     // HTTP SSE transport fallback/response headers also retain and replay x-codex-turn-state.
@@ -457,11 +480,13 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
     };
     saveConfig(httpCfg);
     globalThis.WebSocket = RealWebSocket;
-    const originalFetch = globalThis.fetch;
     const seenHeaders: Array<{ url: string; turnState: string | null }> = [];
     globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
       const target = String(input instanceof Request ? input.url : input);
       if (target.startsWith("http://")) return originalFetch(input, init);
+      if (target !== "https://chatgpt.com/backend-api/codex/responses") {
+        return new Response("unexpected external fetch in turn-state http fixture", { status: 503 });
+      }
       const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
       seenHeaders.push({ url: target, turnState: headers.get("x-codex-turn-state") });
       const sse = [
@@ -489,8 +514,9 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       ]);
     } finally {
       clearThreadAccountMap();
-      globalThis.fetch = originalFetch;
       await httpServer.stop(true);
+      await settleBackgroundWork();
+      globalThis.fetch = originalFetch;
     }
   });
 });

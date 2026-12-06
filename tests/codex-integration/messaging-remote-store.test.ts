@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RemoteMessageStore, parseRemoteState } from "../../src/messaging/remote-store";
-import { macAclOutputIsPrivate, readRemoteFile, withRemoteLock } from "../../src/messaging/remote-files";
+import { macAclOutputIsPrivate, readRemoteFile, setRemoteAclInspectorForTests, withRemoteLock } from "../../src/messaging/remote-files";
 import { LocalMessagingError } from "../../src/messaging/types";
 import { remoteMessagingPair } from "../helpers/messaging-remote";
 import { repoPath } from "../helpers/repo-root";
@@ -362,4 +362,61 @@ unixTest("writable homes, redirected records, oversized files and live/crashed m
     mkdirSync(join(directory, "mutation.lock"), { mode: 0o700 });
     expect(() => pair.aStore.mutate(() => {})).toThrow("locked"); expect(pair.aStore.read()).not.toBeNull();
   } finally { await pair.close(); }
+});
+test.each(["empty_retry", "partial_no_retry"] as const)("read-path macOS ACL %s honors empty-stdout ETIMEDOUT retry contract and test seam isolation", mode => {
+  const root = mkdtempSync(join(tmpdir(), "ocx-remote-read-acl-"));
+  try {
+    const result = spawnSync(process.execPath, ["--eval", `
+      import { mock } from "bun:test";
+      import assert from "node:assert/strict";
+      import * as fs from "node:fs";
+      import * as childProcess from "node:child_process";
+      import * as path from "node:path";
+      const native = { ...fs }, root = ${JSON.stringify(root)}, mode = ${JSON.stringify(mode)};
+      const nativePath = { ...path }, { basename, join } = nativePath;
+      const dir = "/fixture", file = "/fixture/state.json", realFile = join(root, "state.json");
+      native.writeFileSync(realFile, "ok", { mode: 0o600 });
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      Object.defineProperty(process, "getuid", { value: () => 1234 });
+      let fileProbes = 0;
+      const dirStat = () => ({ uid: 1234, mode: 0o40700, isDirectory: () => true, isSymbolicLink: () => false });
+      mock.module("node:path", () => ({ ...nativePath, ...nativePath.posix }));
+      mock.module("node:fs", () => ({ ...native,
+        lstatSync(p) {
+          if (p === dir || p === "/") return dirStat();
+          return native.lstatSync(join(root, basename(p)));
+        },
+        realpathSync: () => "/",
+        openSync: (p, flags, m) => native.openSync(join(root, basename(p)), flags, m),
+        fstatSync: fd => Object.assign(native.fstatSync(fd), { uid: 1234, mode: 0o100600, nlink: 1 }),
+      }));
+      mock.module("node:child_process", () => ({ ...childProcess, spawnSync(command, args, options) {
+        assert.equal(command, "/bin/ls"); assert.equal(options.timeout, 1000);
+        if (args[1] === dir) return { status: 0, stderr: "", stdout: "drwx------ 1 owner staff 0 Oct 22 00:00 fixture\\n" };
+        fileProbes++;
+        if (fileProbes === 1) return {
+          status: null, stderr: "", stdout: mode === "partial_no_retry" ? "-rw-------+ 1 owner staff 2 Oct 22 00:00 state.json\\n" : "",
+          error: Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }),
+        };
+        return { status: 0, stderr: "", stdout: "-rw------- 1 owner staff 2 Oct 22 00:00 state.json\\n" };
+      } }));
+      const { readRemoteFile, setRemoteAclInspectorForTests } = await import(${JSON.stringify(pathToFileURL(repoPath("src/messaging/remote-files.ts")).href)});
+      const { LocalMessagingError } = await import(${JSON.stringify(pathToFileURL(repoPath("src/messaging/types.ts")).href)});
+      if (mode === "empty_retry") {
+        assert.equal(readRemoteFile(file), "ok");
+        assert.equal(fileProbes, 2);
+      } else {
+        assert.throws(() => readRemoteFile(file), error => error instanceof LocalMessagingError && error.code === "unsafe_remote_storage");
+        assert.equal(fileProbes, 1);
+      }
+      setRemoteAclInspectorForTests(() => { throw new Error("seam refusal"); });
+      assert.throws(() => readRemoteFile(file), error => error instanceof LocalMessagingError && error.code === "unsafe_remote_storage");
+      setRemoteAclInspectorForTests();
+      fileProbes = 1;
+      assert.equal(readRemoteFile(file), "ok");
+    `], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+    expect(result.error).toBeUndefined();
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+  } finally { rmSync(root, { recursive: true }); }
 });
