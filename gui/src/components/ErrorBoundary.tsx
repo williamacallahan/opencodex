@@ -7,6 +7,7 @@ interface ErrorBoundaryProps {
   message: string;
   detailsLabel: string;
   reloadLabel: string;
+  reloadDocument?: boolean;
 }
 
 interface ErrorBoundaryState {
@@ -23,7 +24,9 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
   }
 
   private reload = () => {
-    this.setState({ error: null });
+    // React retains rejected lazy imports until a new document loads.
+    if (this.props.reloadDocument) window.location.reload();
+    else this.setState({ error: null });
   };
 
   render() {

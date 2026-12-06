@@ -184,3 +184,52 @@ test("a cached Storage report stays visible and surfaces a failed revalidation",
     container.remove();
   }
 });
+
+test("a Storage deep link opens its report and the dashboard control returns to Home", async () => {
+  testWindow.history.replaceState(null, "", "#storage");
+  const dashboardFetch = async (input: RequestInfo | URL) => {
+    const { pathname } = new URL(input instanceof Request ? input.url : String(input), testWindow.location.href);
+    if (pathname === "/api/storage") return Response.json(REPORT_A);
+    if (pathname === "/healthz") return Response.json({ status: "ok", version: "0.0.0-test", uptime: 1 });
+    return storageSideResponse(pathname) ?? new Response(null, { status: 404 });
+  };
+  Object.defineProperty(testWindow, "fetch", { configurable: true, value: dashboardFetch });
+  const version = Object.getOwnPropertyDescriptor(globalThis, "__APP_VERSION__");
+  Object.defineProperty(globalThis, "__APP_VERSION__", { configurable: true, value: "0.0.0-test" });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { installApiAuthFetch, resetApiAuthFetchForTests } = await import("../src/api");
+  let root: Root | undefined;
+  try {
+    resetApiAuthFetchForTests();
+    installApiAuthFetch();
+    Object.defineProperty(globalThis, "fetch", { configurable: true, value: window.fetch });
+    const [{ createRoot }, { default: App }] = await Promise.all([import("react-dom/client"), import("../src/App")]);
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<LanguageProvider><App /></LanguageProvider>);
+    });
+    await waitFor(() => container.textContent?.includes(REPORT_A.codexHome) === true);
+    expect(container.querySelector("main #storage-page-title")?.textContent).toBe("Storage");
+    expect(testWindow.location.hash).toBe("#storage");
+
+    const main = container.querySelector("main");
+    const homeButton = container.querySelector<HTMLButtonElement>('button[aria-label="Go to dashboard"]');
+    expect(homeButton).not.toBeNull();
+    await act(async () => {
+      homeButton?.focus();
+      homeButton?.click();
+    });
+    expect(testWindow.location.hash).toBe("#home");
+    expect(container.querySelector("main")).toBe(main);
+    expect(main?.querySelector("h1")).not.toBeNull();
+    expect(main?.textContent).not.toContain(REPORT_A.codexHome);
+    expect(document.activeElement).toBe(homeButton);
+  } finally {
+    await act(async () => { root?.unmount(); });
+    resetApiAuthFetchForTests();
+    if (version) Object.defineProperty(globalThis, "__APP_VERSION__", version);
+    else Reflect.deleteProperty(globalThis, "__APP_VERSION__");
+    container.remove();
+  }
+});

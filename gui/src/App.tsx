@@ -1,22 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { useKeyedClientResource } from "./client-resource";
-import Dashboard from "./pages/Dashboard";
 import Home from "./pages/Home";
-import SetupHub from "./pages/SetupHub";
-import AdvancedHub from "./pages/AdvancedHub";
-import Providers from "./pages/Providers";
-import Models from "./pages/Models";
-import Advisor from "./pages/Advisor";
-import Subagents from "./pages/Subagents";
-import Logs from "./pages/Logs";
-import Usage from "./pages/Usage";
-import Storage from "./pages/Storage";
-import CodexSet from "./pages/CodexSet";
-import Integrations from "./pages/Integrations";
-import Startup from "./pages/Startup";
-import RemoteWorkspace from "./pages/RemoteWorkspace";
-import RemoteLink from "./pages/RemoteLink";
 import ErrorBoundary from "./components/ErrorBoundary";
+import { DataSurfaceSkeleton } from "./components/data-surface";
 import QuotaSummaryBar from "./components/quota-summary-bar/QuotaSummaryBar";
 import { SidebarGithubRow } from "./components/sidebar-github-row";
 import { DesktopStarOnboarding } from "./components/desktop-star-onboarding";
@@ -50,6 +36,22 @@ import { ProxyControls } from "./components/ui-v2/proxy-controls";
 import { BrandMark } from "./components/ui-v2/brand-mark";
 import { MainTopStrip, SidebarTopStrip } from "./components/app-titlebar";
 import { watchMacTitlebarMetrics, windowChromeHandlers } from "./lib/window-chrome";
+
+const AdvancedHub = lazy(() => import("./pages/AdvancedHub"));
+const Advisor = lazy(() => import("./pages/Advisor"));
+const CodexSet = lazy(() => import("./pages/CodexSet"));
+const Dashboard = lazy(() => import("./pages/Dashboard"));
+const Integrations = lazy(() => import("./pages/Integrations"));
+const Logs = lazy(() => import("./pages/Logs"));
+const Models = lazy(() => import("./pages/Models"));
+const Providers = lazy(() => import("./pages/Providers"));
+const RemoteLink = lazy(() => import("./pages/RemoteLink"));
+const RemoteWorkspace = lazy(() => import("./pages/RemoteWorkspace"));
+const SetupHub = lazy(() => import("./pages/SetupHub"));
+const Startup = lazy(() => import("./pages/Startup"));
+const Storage = lazy(() => import("./pages/Storage"));
+const Subagents = lazy(() => import("./pages/Subagents"));
+const Usage = lazy(() => import("./pages/Usage"));
 
 type Theme = ThemeMode;
 
@@ -239,6 +241,7 @@ export default function App() {
   // Claude is a tab inside Connect: both pages render one Integrations shell under one
   // boundary, so moving between Claude and another Connect tab keeps drafts and focus.
   const shellPage: Page = page === "claude" ? "integrations" : page;
+  const deferredPage = page !== "home";
   // A Hub can serve the dashboard on a public HTTPS origin without requiring an admin token.
   // Such a request cannot mint the ordinary loopback session; only an operator-paired session
   // can manage Remote Link. Pairing recovery therefore follows the actual runtime role and the
@@ -664,6 +667,7 @@ export default function App() {
             message={t("errorBoundary.message")}
             detailsLabel={t("errorBoundary.details")}
             reloadLabel={t("errorBoundary.reload")}
+            reloadDocument={deferredPage}
           >
             {!targetsSettled ? (
               <div className="alert">{t("connection.discovering")}</div>
@@ -689,22 +693,26 @@ export default function App() {
                 )}
                 {page === "home" && <Home apiBase={sharedBase} targetKey={sharedTarget.key} navigate={navigateToPage}
                   onReloadCodex={() => { void handleCodexRestart(); }} reloadingCodex={codexRestarting} />}
-                {page === "setup" && <SetupHub apiBase={sharedBase} navigate={navigateToPage} />}
-                {page === "advanced" && <AdvancedHub navigate={navigateToPage} />}
-                {page === "dashboard" && <Dashboard apiBase={sharedBase} targetKey={sharedTarget.key} readOnly={targets.link !== undefined} connected={targets.connected}
-                  authenticationPending={targets.connected && !sharedSessionReady} refreshEpoch={sharedSessionEpoch} />}
-                {page === "startup" && <Startup apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />}
-                {page === "providers" && <Providers apiBase={sharedBase} targetKey={sharedTarget.key} targetLabel={sharedTarget.label} />}
-                {page === "models" && <Models key={sharedBase} apiBase={sharedBase} restartEpoch={codexRestartEpoch} connected={targets.connected} catalogSyncedAt={targets.catalogSyncedAt} reportRestart={report} />}
-                {page === "subagents" && <Subagents key={sharedBase} apiBase={sharedBase} />}
-                {page === "advisor" && <Advisor key={sharedBase} apiBase={sharedBase} />}
-                {page === "logs" && <Logs apiBase={sharedBase} />}
-                {page === "usage" && <Usage apiBase={sharedBase} connected={targets.connected || isConnectedRuntime()} apiKeyId={targets.apiKeyId} topology={targetError || (isConnectedRuntime() && !targets.connected) ? "unknown" : targets.usageTopology} />}
-                {page === "storage" && <Storage apiBase={sharedBase} />}
-                {page === "remote" && !remotePairingFormOpen && <RemoteLink key={`${sharedBase}:${sharedSessionEpoch}`} apiBase={sharedBase} diagnosticsApiBase={targets.link ? machineBase : sharedBase} sessionReady={sharedSessionReady} pairingRecoveryAvailable={hubPairingAvailable} onRequestPairing={() => setHubPairingOpen(true)} workspaceAvailable={remoteWorkspaceAvailable} onOpenWorkspace={() => navigateToPage("remote-workspace")} />}
-                {page === "remote-workspace" && <RemoteWorkspaceRoute available={remoteWorkspaceAvailable} apiBase={sharedBase} hubOrigin={targets.shared.serverOrigin} onOpenRemoteLink={() => navigateToPage("remote")} />}
-                {page === "codex-set" && <CodexSet apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} targetKey={sharedTarget.key} />}
-                {shellPage === "integrations" && <Integrations apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />}
+                {deferredPage && (
+                  <Suspense fallback={<DataSurfaceSkeleton label={t("common.loading")} rows={5} />}>
+                    {page === "setup" && <SetupHub apiBase={sharedBase} navigate={navigateToPage} />}
+                    {page === "advanced" && <AdvancedHub navigate={navigateToPage} />}
+                    {page === "dashboard" && <Dashboard apiBase={sharedBase} targetKey={sharedTarget.key} readOnly={targets.link !== undefined} connected={targets.connected}
+                      authenticationPending={targets.connected && !sharedSessionReady} refreshEpoch={sharedSessionEpoch} />}
+                    {page === "startup" && <Startup apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />}
+                    {page === "providers" && <Providers apiBase={sharedBase} targetKey={sharedTarget.key} targetLabel={sharedTarget.label} />}
+                    {page === "models" && <Models key={sharedBase} apiBase={sharedBase} restartEpoch={codexRestartEpoch} connected={targets.connected} catalogSyncedAt={targets.catalogSyncedAt} reportRestart={report} />}
+                    {page === "subagents" && <Subagents key={sharedBase} apiBase={sharedBase} />}
+                    {page === "advisor" && <Advisor key={sharedBase} apiBase={sharedBase} />}
+                    {page === "logs" && <Logs apiBase={sharedBase} />}
+                    {page === "usage" && <Usage apiBase={sharedBase} connected={targets.connected || isConnectedRuntime()} apiKeyId={targets.apiKeyId} topology={targetError || (isConnectedRuntime() && !targets.connected) ? "unknown" : targets.usageTopology} />}
+                    {page === "storage" && <Storage apiBase={sharedBase} />}
+                    {page === "remote" && !remotePairingFormOpen && <RemoteLink key={`${sharedBase}:${sharedSessionEpoch}`} apiBase={sharedBase} diagnosticsApiBase={targets.link ? machineBase : sharedBase} sessionReady={sharedSessionReady} pairingRecoveryAvailable={hubPairingAvailable} onRequestPairing={() => setHubPairingOpen(true)} workspaceAvailable={remoteWorkspaceAvailable} onOpenWorkspace={() => navigateToPage("remote-workspace")} />}
+                    {page === "remote-workspace" && <RemoteWorkspaceRoute available={remoteWorkspaceAvailable} apiBase={sharedBase} hubOrigin={targets.shared.serverOrigin} onOpenRemoteLink={() => navigateToPage("remote")} />}
+                    {page === "codex-set" && <CodexSet apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} targetKey={sharedTarget.key} />}
+                    {shellPage === "integrations" && <Integrations apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />}
+                  </Suspense>
+                )}
               </>
             )}
           </ErrorBoundary>

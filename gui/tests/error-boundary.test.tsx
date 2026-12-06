@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
@@ -68,4 +68,30 @@ test("shows the failed page and recovers when Reload resets the boundary", async
   await act(async () => {
     root.unmount();
   });
+});
+
+test("reloading a failed deferred page reloads the document", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const reload = spyOn(testWindow.location, "reload").mockImplementation(() => {});
+  function FailedPage(): never { throw new Error("fixture deferred page failed"); }
+  try {
+    await act(async () => {
+      root.render(
+        <ErrorBoundary pageName="Storage" title="Page failed to load" message="Try again."
+          detailsLabel="Error" reloadLabel="Reload" reloadDocument>
+          <FailedPage />
+        </ErrorBoundary>,
+      );
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("fixture deferred page failed");
+    await act(async () => { container.querySelector("button")?.click(); });
+    expect(reload).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => { root.unmount(); });
+    reload.mockRestore();
+    container.remove();
+  }
 });
