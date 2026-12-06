@@ -289,4 +289,27 @@ describe("starRepository", () => {
     await getStarStatus(deps);
     expect(deps.calls.length).toBeGreaterThan(callsAfterWrite);
   });
+
+  test("does not back off on non-rate-limit 403 and preserves cached state on failed write", async () => {
+    const clock = { now: 100_000 };
+    const readDeps = ghDeps(() => ({
+      status: 1,
+      stdout: "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Reset: 4600\r\n\r\n",
+    }), clock);
+    expect((await getStarStatus(readDeps)).state).toBe("not-starred");
+    clock.now += 16 * 60_000;
+    expect((await getStarStatus(readDeps)).state).toBe("not-starred");
+    expect(readDeps.calls).toHaveLength(2);
+
+    const authDeps = ghDeps((args) =>
+      args.includes("PUT")
+        ? { status: 1, stdout: "HTTP/2.0 403 Forbidden\r\n\r\n" }
+        : { status: 4, stdout: "" },
+    );
+    invalidateStarStatusCache();
+    expect((await getStarStatus(authDeps)).state).toBe("unauthenticated");
+    const failedWrite = await starRepository(authDeps);
+    expect(failedWrite.ok).toBe(false);
+    expect(failedWrite.status.state).toBe("unauthenticated");
+  });
 });

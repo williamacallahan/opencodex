@@ -314,5 +314,26 @@ describe("closed-PR branch cleanup planning", () => {
     }, { sleep: async (ms) => { sleeps.push(ms); } })).rejects.toThrow("forbidden");
     expect(raw403Calls).toBe(1);
     expect(sleeps).toEqual([1000]);
+
+    // Truncated pagination fails closed rather than planning deletions from partial listings.
+    const fullBranchPage = Array.from({ length: 100 }, (_, i) => ({
+      name: `codex/branch-${i}`,
+      protected: false,
+      commit: { sha: OLD_TIP },
+    }));
+    await expect(
+      collectClosedPrCleanupInputs({
+        owner: "williamacallahan",
+        repo: "opencodex",
+        maxPages: 1,
+        sleep: async () => {},
+        github: {
+          rest: {
+            repos: { listBranches: async () => ({ data: fullBranchPage }) },
+            pulls: { list: async () => ({ data: [] }) },
+          },
+        },
+      }),
+    ).rejects.toThrow("branch listing exceeded maxPages (1); aborting fail-closed");
   });
 });

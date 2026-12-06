@@ -6,6 +6,7 @@ const {
   DEFAULT_GRACE_DAYS,
   DISPOSABLE_BRANCH_PREFIXES,
   KEEP_REASONS,
+  boundedListPages,
   isProtectedBranch,
   planClosedPrBranchDeletions,
 } = require("./closed-pr-branch-cleanup.cjs");
@@ -215,5 +216,13 @@ describe("planClosedPrBranchDeletions", () => {
       now: NOW,
     });
     assert.deepEqual(deletedBranches(result), []);
+  });
+
+  it("aborts fail-closed when pagination reaches maxPages", async () => {
+    const fullPage = Array.from({ length: 100 }, (_, i) => ({ number: i + 1 }));
+    await assert.rejects(
+      boundedListPages(async () => ({ data: fullPage }), { maxPages: 2, sleep: async () => {}, resource: "open PRs" }),
+      /open PRs exceeded maxPages \(2\); aborting fail-closed/,
+    );
   });
 });

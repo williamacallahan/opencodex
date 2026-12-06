@@ -190,3 +190,28 @@ test("onSettled fires without opening the dialog when already starred or outside
   expect(host.querySelector(".star-onboarding")).toBeNull();
   expect(settledCount).toBe(1);
 });
+
+test("failed sidebar star store falls back cleanly to onboarding fetch/cache instead of empty hit", async () => {
+  const { awaitActiveClientResourceData, clearClientResourceStoresForTests, useClientResource } = await import("../src/client-resource");
+  const { readStarStatusForOnboarding, starResourceKey } = await import("../src/lib/github-star");
+  clearClientResourceStoresForTests();
+  setup(DESKTOP_UA);
+  function FailingStarHarness() {
+    useClientResource(starResourceKey(""), async () => {
+      throw new Error("sidebar probe failed");
+    }, { ttlMs: 60_000 });
+    return null;
+  }
+  const { createRoot } = await import("react-dom/client");
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<FailingStarHarness />);
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+  expect(await awaitActiveClientResourceData(starResourceKey(""))).toEqual({ hit: false });
+  starState = "starred";
+  const onboarding = await readStarStatusForOnboarding("", new AbortController().signal);
+  expect(onboarding).toEqual({ state: "starred", url: "https://github.com/lidge-jun/opencodex" });
+  expect(calls).toContain("GET /api/github/star");
+  clearClientResourceStoresForTests();
+});

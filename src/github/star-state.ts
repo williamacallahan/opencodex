@@ -303,7 +303,7 @@ async function probeStarOutcome(
   if (parsed.httpStatus === 401) {
     return { state: "unauthenticated", clearEtag: true, resetBackoff: true };
   }
-  if (parsed.httpStatus === 403 || parsed.httpStatus === 429) {
+  if (parsed.httpStatus === 429 || parsed.retryAfterMs !== undefined || parsed.rateLimitRemaining === 0) {
     return {
       state: prevState ?? "not-starred",
       etag,
@@ -445,10 +445,12 @@ export async function starRepository(
   }
   if (parsed.httpStatus === 403 || parsed.httpStatus === 429) {
     generation += 1;
-    const backoffMs = computeRateLimitBackoffMs(parsed, now, consecutiveRateLimits);
-    consecutiveRateLimits += 1;
-    backoffUntil = now + backoffMs;
-    const fallbackState: StarState = cached?.state === "starred" ? "starred" : "not-starred";
+    if (parsed.httpStatus === 429 || parsed.retryAfterMs !== undefined || parsed.rateLimitRemaining === 0) {
+      const backoffMs = computeRateLimitBackoffMs(parsed, now, consecutiveRateLimits);
+      consecutiveRateLimits += 1;
+      backoffUntil = now + backoffMs;
+    }
+    const fallbackState: StarState = cached?.state ?? "not-starred";
     cached = {
       timestamp: cached?.timestamp ?? 0,
       state: fallbackState,

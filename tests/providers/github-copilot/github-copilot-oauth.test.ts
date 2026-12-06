@@ -391,6 +391,20 @@ describe("github-copilot security repairs (absorb hardening)", () => {
     });
     await expect(refreshGithubCopilotToken(GH_ACCESS)).rejects.toThrow("GitHub Copilot identity lookup failed (403)");
     expect(identityCalls).toBe(1);
+
+    // Non-rate-limit 403 does not trigger rateLimitBackoffs on subsequent attempts.
+    clearGithubCopilotCachesForTests();
+    let plain403Calls = 0;
+    routeFetch((url) => {
+      if (url.includes("/copilot_internal/v2/token")) {
+        plain403Calls += 1;
+        return new Response("forbidden", { status: 403 });
+      }
+      return new Response("no", { status: 404 });
+    });
+    await expect(refreshGithubCopilotToken(GH_ACCESS)).rejects.toThrow("GitHub Copilot token exchange failed (403)");
+    await expect(refreshGithubCopilotToken(GH_ACCESS)).rejects.toThrow("GitHub Copilot token exchange failed (403)");
+    expect(plain403Calls).toBe(2);
   });
 });
 

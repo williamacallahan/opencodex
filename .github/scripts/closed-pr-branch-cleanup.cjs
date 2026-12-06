@@ -83,7 +83,7 @@ async function withGitHubRetry(fn, { sleep = defaultSleep, maxRetries = MAX_RATE
   }
 }
 
-async function boundedListPages(fetchPage, { maxPages = DEFAULT_MAX_PAGES, sleep = defaultSleep, onTruncated } = {}) {
+async function boundedListPages(fetchPage, { maxPages = DEFAULT_MAX_PAGES, sleep = defaultSleep, resource = "GitHub listing" } = {}) {
   const items = [];
   for (let page = 1; page <= maxPages; page++) {
     const response = await withGitHubRetry(() => fetchPage(page), { sleep });
@@ -91,8 +91,7 @@ async function boundedListPages(fetchPage, { maxPages = DEFAULT_MAX_PAGES, sleep
     items.push(...data);
     if (data.length < 100) return items;
   }
-  if (typeof onTruncated === "function") onTruncated(maxPages);
-  return items;
+  throw new Error(`${resource} exceeded maxPages (${maxPages}); aborting fail-closed`);
 }
 
 function mapPullRequest(pr) {
@@ -133,7 +132,7 @@ async function collectClosedPrCleanupInputs({
     {
       maxPages,
       sleep,
-      onTruncated: (limit) => core && core.warning && core.warning(`branch listing reached maxPages (${limit})`),
+      resource: "branch listing",
     },
   );
   const branches = rawBranches.map((branch) => ({
@@ -169,7 +168,7 @@ async function collectClosedPrCleanupInputs({
     {
       maxPages,
       sleep,
-      onTruncated: (limit) => core && core.warning && core.warning(`open pull-request listing reached maxPages (${limit})`),
+      resource: "open pull-request listing",
     },
   );
   recordPrs(openPulls);
@@ -186,7 +185,7 @@ async function collectClosedPrCleanupInputs({
             per_page: 100,
             page,
           }),
-        { maxPages: 10, sleep },
+        { maxPages: 10, sleep, resource: `closed pull-request listing for ${branch.name}` },
       );
       recordPrs(closedForHead);
     }
@@ -205,8 +204,7 @@ async function collectClosedPrCleanupInputs({
       {
         maxPages: maxClosedFallbackPages,
         sleep,
-        onTruncated: (limit) =>
-          core && core.warning && core.warning(`closed pull-request listing reached maxPages (${limit})`),
+        resource: "closed pull-request listing",
       },
     );
     recordPrs(closedPulls);

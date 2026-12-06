@@ -103,7 +103,7 @@ function assertNotRateLimited(scope: string, action: string, nowMs = Date.now())
 }
 
 function recordRateLimit(scope: string, status: number, headers?: Headers, nowMs = Date.now()): void {
-  if (status !== 403 && status !== 429) return;
+  if (!isRateLimitedStatus(status, headers)) return;
   const prev = rateLimitBackoffs.get(scope);
   const consecutive = prev ? prev.consecutive + 1 : 0;
   const backoffMs = parseRateLimitBackoffMs(headers, consecutive, nowMs);
@@ -368,7 +368,7 @@ async function refreshGithubAccessToken(refreshToken: string, signal?: AbortSign
   });
   const payload = (await response.json().catch(() => ({}))) as GithubTokenResponse;
   if (!response.ok) {
-    if (response.status === 403 || response.status === 429) {
+    if (isRateLimitedStatus(response.status, response.headers)) {
       recordRateLimit(scope, response.status, response.headers);
     }
     // Extract ONLY the allowlisted OAuth error code — never the body or error_description,
@@ -405,7 +405,7 @@ async function exchangeCopilotToken(githubAccessToken: string, signal?: AbortSig
     signal,
   });
   if (!response.ok) {
-    if (response.status === 403 || response.status === 429) {
+    if (isRateLimitedStatus(response.status, response.headers)) {
       recordRateLimit(scope, response.status, response.headers);
     }
     throw githubCopilotHttpError("token exchange", response.status);
@@ -458,7 +458,7 @@ async function fetchGithubIdentityOnce(githubAccessToken: string, signal?: Abort
     return cached.identity;
   }
   if (!response.ok) {
-    if (response.status === 403 || response.status === 429) {
+    if (isRateLimitedStatus(response.status, response.headers)) {
       recordRateLimit(scope, response.status, response.headers);
     }
     throw githubCopilotHttpError("identity lookup", response.status);

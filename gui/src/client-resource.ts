@@ -766,8 +766,7 @@ export async function awaitActiveClientResourceData<T>(
       }
     });
   }
-  if (signal?.aborted) return { hit: true, data: undefined };
-  if (store.snapshot.hasSucceeded || !store.snapshot.loading) {
+  if (!signal?.aborted && store.snapshot.hasSucceeded) {
     return { hit: true, data: store.snapshot.data };
   }
   return { hit: false };
