@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { isConnectedRuntime } from "../api-targets";
 import { useKeyedClientResource } from "../client-resource";
-import { getActiveLocale, useT } from "../i18n/shared";
+import { useI18n } from "../i18n/shared";
 import { Button } from "@/components/ui-v2/button";
 import { IconSpinner } from "../icons";
 import { cn } from "@/lib/utils";
@@ -48,9 +48,9 @@ function errorKey(error: unknown) {
 }
 
 export function TelemetryProfileCard({ apiBase }: { apiBase: string }) {
-  const t = useT();
-  const compact = new Intl.NumberFormat(getActiveLocale(), { notation: "compact", maximumFractionDigits: 1 });
-  const number = new Intl.NumberFormat(getActiveLocale());
+  const { t, locale } = useI18n();
+  const compact = new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 });
+  const number = new Intl.NumberFormat(locale);
   const status = useKeyedClientResource(`telemetry-profile:${apiBase}`, [apiBase],
     signal => fetchProfileStatus(apiBase, signal), { pollMs: 60_000 });
   const profile = status.data?.profile ?? null;

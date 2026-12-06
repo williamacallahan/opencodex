@@ -17,7 +17,10 @@ import type { TKey } from "./en";
 /**
  * Chinese i18n catalog; must match the `TKey` set (compile-checked).
  */
+import { BOOT_COPY } from "./boot-copy";
+
 export const zh: Record<TKey, string> = {
+  ...BOOT_COPY["zh"],
   ...promptCacheBreakCopy['zh'],
   "tokens.sent": "已发送", "tokens.received": "已接收", "tokens.cacheRead": "缓存读取", "tokens.cacheWrite": "缓存写入",
   "tokens.ofSent": "占发送量的 {percent}", "tokens.cacheWriteNotReported": "缓存写入：未报告",
@@ -274,10 +277,6 @@ export const zh: Record<TKey, string> = {
   "codexAuth.quotaAutoRefreshPartial": "部分设置未能保存。重试将完成同一项更改。",
   // sidebar / nav / common
   "nav.dashboard": "仪表盘",
-  "uptime.day": "天",
-  "uptime.hour": "小时",
-  "uptime.minute": "分钟",
-  "uptime.second": "秒",
   "nav.startup": "启动安全",
   "nav.providers": "提供方",
   "nav.models": "模型",
@@ -420,9 +419,7 @@ export const zh: Record<TKey, string> = {
   "sidebar.checkUpdate": "检查更新",
   "sidebar.desktopUpdate": "打开桌面应用更新",
   "sidebar.terminalCommand": "终端命令",
-  "common.save": "保存",
   "common.saving": "保存中…",
-  "common.cancel": "取消",
 "common.discard": "丢弃",
   "common.delete": "删除",
   "common.remove": "移除",
@@ -432,18 +429,8 @@ export const zh: Record<TKey, string> = {
   "prov.affinityResetComplete": "对话路由更新已完成。",
   "prov.affinityResetRetryUnavailable": "此账户目前无法重试。请刷新账户列表，并在需要时恢复账户或重新登录。",
   "common.undo": "撤销",
-  "auth.adminTokenTitle": "OpenCodex 管理员令牌 (OPENCODEX_ADMIN_AUTH_TOKEN)",
-  "auth.adminAccountLabel": "账户",
-  "auth.adminTokenFieldLabel": "管理员令牌",
-  "auth.adminTokenRejected": "管理员令牌被拒绝。请检查后重试。",
-  "auth.adminTokenUnavailable": "无法验证管理员令牌。请重试。",
-  "auth.adminTokenHelp": "这是 OpenCodex 管理 API 的管理员令牌，不是服务商 API 密钥。代理首次启动时会写入 ~/.opencodex/admin-api-token（或 $OPENCODEX_HOME/admin-api-token），设置 OPENCODEX_ADMIN_AUTH_TOKEN 可覆盖该值。",
-  "auth.rememberDevice": "记住此设备",
-  "auth.rememberDeviceHint": "保留可撤销的 HttpOnly 会话30天，不保存管理员令牌。需要直接访问与 API 同源的 HTTPS 仪表板（或本地回环）。",
-  "auth.rememberUnsupported": "OpenCodex 无法在此地址记住此设备。记住设备需要直接访问 HTTPS 仪表板（或本地回环）；在反向代理后面，请不勾选此项登录。",
   "connection.forgetDevice": "忘记此设备",
   "connection.forgetDeviceFailed": "无法忘记此设备。会话已保留。",
-  "auth.adminTokenDocsLink": "如何查找",
   "theme.label": "主题",
   "theme.light": "浅色",
   "theme.dark": "深色",
@@ -453,7 +440,6 @@ export const zh: Record<TKey, string> = {
   "zoom.in": "放大",
   "zoom.reset": "将缩放重置为 100%",
   "lang.label": "语言",
-  "lang.nativeName": "中文",
   "provider.name.commandCodeAuth": "Command Code - Auth",
   "provider.name.commandCodeApi": "Command Code - API",
   "provider.name.orcaRouterApi": "OrcaRouter - API",
@@ -2854,8 +2840,6 @@ export const zh: Record<TKey, string> = {
   "claude.networkError": "网络错误 — 代理是否在运行？",
   "claude.toggleAria": "切换 Claude 连接",
   "claude.none": "无",
-  "common.close": "关闭",
-  "common.ok": "确定",
   "app.logoAria": "opencodex 徽标",
   "app.claudeOn": "Claude 开",
   "app.claudeOff": "Claude 关",

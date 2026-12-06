@@ -1,6 +1,9 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { expect, test } from "bun:test";
-import { DICTS, type Locale } from "../src/i18n/catalogs";
+import { type Locale } from "../src/i18n/catalogs";
 import { LAB_CATALOG_OVERRIDES, labSupplement } from "../src/i18n/lab-translations";
+
+const DICTS = await loadCatalogFixtures();
 
 const NON_ENGLISH: Locale[] = ["de", "fr", "ja", "ko", "ru", "tr", "zh"];
 

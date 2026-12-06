@@ -1,5 +1,8 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { expect, test } from "bun:test";
-import { DICTS, type Locale } from "../src/i18n/shared";
+import { type Locale } from "../src/i18n/shared";
+
+const DICTS = await loadCatalogFixtures();
 
 async function apiKeysSources(): Promise<string> {
   const page = await Bun.file(new URL("../src/pages/ApiKeys.tsx", import.meta.url)).text();

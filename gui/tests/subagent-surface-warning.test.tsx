@@ -1,11 +1,14 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
-import { DICTS, LOCALES } from "../src/i18n/shared";
+import { LOCALES } from "../src/i18n/shared";
 import SubagentSurfaceWarningModal from "../src/components/SubagentSurfaceWarningModal";
 import { SUBAGENT_SURFACE_GUIDE_URL, readSubagentSurfaceAdvisory, subagentSurfaceLabel } from "../src/subagent-surface";
+
+const DICTS = await loadCatalogFixtures();
 
 const KEYS = [
   "subagentSurface.selectionTitle",

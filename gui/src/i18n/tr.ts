@@ -18,7 +18,10 @@ import type { TKey } from "./en";
 /**
  * Turkish i18n catalog. Must match the `TKey` set (compile-checked).
  */
+import { BOOT_COPY } from "./boot-copy";
+
 export const tr: Record<TKey, string> = {
+  ...BOOT_COPY["tr"],
   ...promptCacheBreakCopy['tr'],
   "tokens.sent": "Gönderilen", "tokens.received": "Alınan", "tokens.cacheRead": "Önbellek okuma", "tokens.cacheWrite": "Önbellek yazma",
   "tokens.ofSent": "gönderilenlerin {percent} kadarı", "tokens.cacheWriteNotReported": "Önbellek yazma: bildirilmedi",
@@ -275,10 +278,6 @@ export const tr: Record<TKey, string> = {
   "codexAuth.quotaAutoRefreshPartial": "Bazı ayarlar kaydedilemedi. Aynı değişikliği tamamlamak için yeniden deneyin.",
   // sidebar / nav / common
   "nav.dashboard": "Gösterge Paneli",
-  "uptime.day": " gün",
-  "uptime.hour": " saat",
-  "uptime.minute": " dk",
-  "uptime.second": " sn",
   "nav.startup": "Başlatma Güvenliği",
   "nav.providers": "Sağlayıcılar",
   "nav.models": "Modeller",
@@ -352,13 +351,9 @@ export const tr: Record<TKey, string> = {
   "sidebar.checkUpdate": "Güncellemeleri kontrol et",
   "sidebar.desktopUpdate": "Masaüstü güncellemelerini aç",
   "sidebar.terminalCommand": "Terminal komutu",
-  "common.save": "Kaydet",
   "common.saving": "Kaydediliyor…",
-  "common.cancel": "İptal",
 "common.discard": "Vazgeç",
   "common.delete": "Sil",
-  "common.close": "Kapat",
-  "common.ok": "Tamam",
   "common.remove": "Kaldır",
   "common.loading": "Yükleniyor…",
   "common.retry": "Tekrar Dene",
@@ -366,18 +361,8 @@ export const tr: Record<TKey, string> = {
   "prov.affinityResetComplete": "Konuşma yönlendirmesi güncellendi.",
   "prov.affinityResetRetryUnavailable": "Bu hesap için şu anda yeniden denenemiyor. Hesap listesini yenileyin ve gerekirse hesabı devam ettirin veya yeniden oturum açın.",
   "common.undo": "Geri al",
-  "auth.adminTokenTitle": "OpenCodex yönetici jetonu (OPENCODEX_ADMIN_AUTH_TOKEN)",
-  "auth.adminAccountLabel": "Hesap",
-  "auth.adminTokenFieldLabel": "Yönetici jetonu",
-  "auth.adminTokenRejected": "Bu yönetici jetonu reddedildi. Kontrol edip tekrar deneyin.",
-  "auth.adminTokenUnavailable": "Yönetici jetonu doğrulanamadı. Tekrar deneyin.",
-  "auth.adminTokenHelp": "Bu, sağlayıcı API anahtarı değil, OpenCodex yönetim API’sinin yönetici jetonudur. Proxy ilk açılışta bunu ~/.opencodex/admin-api-token (veya $OPENCODEX_HOME/admin-api-token) dosyasına yazar; OPENCODEX_ADMIN_AUTH_TOKEN bu değeri geçersiz kılar.",
-  "auth.rememberDevice": "Bu cihazı hatırla",
-  "auth.rememberDeviceHint": "Yönetici belirteci yerine iptal edilebilir HttpOnly oturumunu 30 gün tutar. API ile aynı origin'de doğrudan bir HTTPS paneli (veya yerel loopback) gerekir.",
-  "auth.rememberUnsupported": "OpenCodex bu adreste bu cihazı hatırlayamıyor. Hatırlama, doğrudan bir HTTPS paneli (veya yerel loopback) gerektirir; ters proxy arkasında bu seçenek olmadan oturum açın.",
   "connection.forgetDevice": "Bu cihazı unut",
   "connection.forgetDeviceFailed": "Bu cihaz unutulamadı. Oturum korundu.",
-  "auth.adminTokenDocsLink": "Nasıl bulunur",
   "app.logoAria": "opencodex logosu",
   "app.claudeOn": "Claude AÇIK",
   "app.claudeOff": "Claude KAPALI",
@@ -390,7 +375,6 @@ export const tr: Record<TKey, string> = {
   "zoom.in": "Yakınlaştır",
   "zoom.reset": "Yakınlaştırmayı %100'e sıfırla",
   "lang.label": "Dil",
-  "lang.nativeName": "Türkçe",
   "provider.name.commandCodeAuth": "Command Code - Auth",
   "provider.name.commandCodeApi": "Command Code - API",
   "provider.name.orcaRouterApi": "OrcaRouter - API",

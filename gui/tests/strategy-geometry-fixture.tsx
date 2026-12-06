@@ -1,9 +1,12 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { StrategySeg } from "../src/components/combo-workspace-controls";
 import type { ComboStrategy } from "../src/combo-workspace-data";
-import { DICTS, I18nContext, LOCALES, interpolate, type Locale, type TFn } from "../src/i18n/shared";
+import { I18nContext, LOCALES, interpolate, type Locale, type TFn } from "../src/i18n/shared";
 import "../src/design/theme.css";
+
+const DICTS = await loadCatalogFixtures();
 
 const requested = new URLSearchParams(location.search).get("locale");
 document.documentElement.dataset.locales = JSON.stringify(LOCALES.map(entry => entry.code));

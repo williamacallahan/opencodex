@@ -1,3 +1,4 @@
+import { loadCatalogFixtures } from "../../gui/tests/helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
 import {
   oauthAccountDisplayLabel,
@@ -7,8 +8,10 @@ import type { WorkspaceItem } from "../../gui/src/provider-workspace/catalog";
 import type { TFn } from "../../gui/src/i18n";
 import { createElement } from "../../gui/node_modules/react";
 import { renderToStaticMarkup } from "../../gui/node_modules/react-dom/server";
-import { DICTS, I18nContext } from "../../gui/src/i18n/shared";
+import { I18nContext } from "../../gui/src/i18n/shared";
 import ProviderAccountQuota from "../../gui/src/components/provider-workspace/ProviderAccountQuota";
+
+const DICTS = await loadCatalogFixtures();
 
 function provider(name: string, overrides: Partial<WorkspaceItem> = {}): WorkspaceItem {
   return {

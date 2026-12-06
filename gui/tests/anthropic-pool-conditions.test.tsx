@@ -1,3 +1,4 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 /**
  * The Claude account-pool card explains its conditions quietly and keeps failures loud.
  *
@@ -13,7 +14,9 @@ import { act } from "react";
 import type { Root } from "react-dom/client";
 import AnthropicAccountPoolSettings from "../src/components/provider-workspace/AnthropicAccountPoolSettings";
 import { LanguageProvider } from "../src/i18n/provider";
-import { DICTS, LOCALES } from "../src/i18n/shared";
+import { LOCALES } from "../src/i18n/shared";
+
+const DICTS = await loadCatalogFixtures();
 
 const domGlobals = ["document", "window", "navigator", "fetch", "IS_REACT_ACT_ENVIRONMENT"] as const;
 let previousDomGlobals: Record<(typeof domGlobals)[number], PropertyDescriptor | undefined>;

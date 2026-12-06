@@ -17,7 +17,10 @@ import type { TKey } from "./en";
 /**
  * Russian i18n catalog; must match the `TKey` set (compile-checked).
  */
+import { BOOT_COPY } from "./boot-copy";
+
 export const ru: Record<TKey, string> = {
+  ...BOOT_COPY["ru"],
   ...promptCacheBreakCopy['ru'],
   "tokens.sent": "Отправлено", "tokens.received": "Получено", "tokens.cacheRead": "Чтение кэша", "tokens.cacheWrite": "Запись кэша",
   "tokens.ofSent": "{percent} отправленных", "tokens.cacheWriteNotReported": "Запись кэша: нет данных",
@@ -274,10 +277,6 @@ export const ru: Record<TKey, string> = {
   "codexAuth.quotaAutoRefreshPartial": "Не удалось сохранить часть настроек. Повторите попытку для завершения того же изменения.",
   // sidebar / nav / common
   "nav.dashboard": "Дашборд",
-  "uptime.day": "д",
-  "uptime.hour": "ч",
-  "uptime.minute": "мин",
-  "uptime.second": "с",
   "nav.startup": "Безопасность запуска",
   "nav.providers": "Провайдеры",
   "nav.models": "Модели",
@@ -420,13 +419,9 @@ export const ru: Record<TKey, string> = {
   "sidebar.checkUpdate": "Проверить обновления",
   "sidebar.desktopUpdate": "Открыть обновления приложения",
   "sidebar.terminalCommand": "Команда терминала",
-  "common.save": "Сохранить",
   "common.saving": "Сохранение…",
-  "common.cancel": "Отмена",
 "common.discard": "Отбросить",
   "common.delete": "Удалить",
-  "common.close": "Закрыть",
-  "common.ok": "ОК",
   "common.remove": "Удалить",
   "common.loading": "Загрузка…",
   "common.retry": "Повторить",
@@ -434,18 +429,8 @@ export const ru: Record<TKey, string> = {
   "prov.affinityResetComplete": "Маршрутизация разговоров обновлена.",
   "prov.affinityResetRetryUnavailable": "Повторная попытка для этого аккаунта сейчас недоступна. Обновите список аккаунтов и при необходимости возобновите работу аккаунта или войдите снова.",
   "common.undo": "Отменить",
-  "auth.adminTokenTitle": "Токен администратора OpenCodex (OPENCODEX_ADMIN_AUTH_TOKEN)",
-  "auth.adminAccountLabel": "Учётная запись",
-  "auth.adminTokenFieldLabel": "Токен администратора",
-  "auth.adminTokenRejected": "Токен администратора отклонён. Проверьте его и повторите попытку.",
-  "auth.adminTokenUnavailable": "Не удалось проверить токен администратора. Повторите попытку.",
-  "auth.adminTokenHelp": "Это административный токен управляющего API OpenCodex, а не ключ API провайдера. При первом запуске прокси записывает его в ~/.opencodex/admin-api-token (или $OPENCODEX_HOME/admin-api-token), а OPENCODEX_ADMIN_AUTH_TOKEN переопределяет это значение.",
-  "auth.rememberDevice": "Запомнить это устройство",
-  "auth.rememberDeviceHint": "Сохраняет отзываемую HttpOnly-сессию на 30 дней, а не токен администратора. Требуется прямой доступ к панели по HTTPS с тем же источником, что и API (или локальный loopback).",
-  "auth.rememberUnsupported": "OpenCodex не может запомнить это устройство по этому адресу. Для запоминания нужен прямой доступ к панели по HTTPS (или локальный loopback); за обратным прокси входите без этой опции.",
   "connection.forgetDevice": "Забыть это устройство",
   "connection.forgetDeviceFailed": "Не удалось забыть это устройство. Сессия сохранена.",
-  "auth.adminTokenDocsLink": "Как его найти",
   "app.logoAria": "Логотип opencodex",
   "app.claudeOn": "Claude ВКЛ",
   "app.claudeOff": "Claude ВЫКЛ",
@@ -458,7 +443,6 @@ export const ru: Record<TKey, string> = {
   "zoom.in": "Увеличить",
   "zoom.reset": "Сбросить масштаб до 100 %",
   "lang.label": "Язык",
-  "lang.nativeName": "Русский",
   "provider.name.commandCodeAuth": "Command Code - Auth",
   "provider.name.commandCodeApi": "Command Code - API",
   "provider.name.orcaRouterApi": "OrcaRouter — API",

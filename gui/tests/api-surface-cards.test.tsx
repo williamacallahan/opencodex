@@ -1,12 +1,14 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
-import { DICTS } from "../src/i18n/shared";
 import { ApiKeysEndpointsPanel } from "../src/pages/api-keys-endpoints-panel";
 import { parseApiSurfaces, type ApiSurfacesInfo } from "../src/pages/api-keys-utils";
 import { patchProtocolSettings } from "../src/protocol-api";
+
+const DICTS = await loadCatalogFixtures("en");
 
 const en = DICTS.en;
 const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;

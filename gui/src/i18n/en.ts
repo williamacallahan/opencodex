@@ -19,7 +19,10 @@ import { telemetryProfileCopy } from "./v2-pages/telemetry-profile-copy";
  * other locales must match (compile-checked). `{cmd}` renders a <code> chip via <Trans>;
  * `{var}` are plain interpolations.
  */
+import { BOOT_COPY } from "./boot-copy";
+
 export const en = {
+  ...BOOT_COPY["en"],
   ...promptCacheBreakCopy['en'],
   "tokens.sent": "Sent", "tokens.received": "Received", "tokens.cacheRead": "Cache read", "tokens.cacheWrite": "Cache write",
   "tokens.ofSent": "{percent} of sent", "tokens.cacheWriteNotReported": "Cache write: not reported",
@@ -277,10 +280,6 @@ export const en = {
   "codexAuth.quotaAutoRefreshPartial": "Some settings could not be saved. Retry to finish the same change.",
   // sidebar / nav / common
   "nav.dashboard": "Dashboard",
-  "uptime.day": "d",
-  "uptime.hour": "h",
-  "uptime.minute": "m",
-  "uptime.second": "s",
   "nav.startup": "Startup",
   "nav.providers": "Providers",
   "nav.models": "Models",
@@ -354,13 +353,9 @@ export const en = {
   "sidebar.checkUpdate": "Check for updates",
   "sidebar.desktopUpdate": "Open desktop updates",
   "sidebar.terminalCommand": "Terminal command",
-  "common.save": "Save",
   "common.saving": "Saving…",
-  "common.cancel": "Cancel",
 "common.discard": "Discard",
   "common.delete": "Delete",
-  "common.close": "Close",
-  "common.ok": "OK",
   "common.remove": "Remove",
   "common.loading": "Loading…",
   "common.retry": "Retry",
@@ -368,18 +363,8 @@ export const en = {
   "prov.affinityResetComplete": "Conversation routing has been updated.",
   "prov.affinityResetRetryUnavailable": "This account is unavailable for retry. Refresh the account list and, if needed, resume the account or sign in again.",
   "common.undo": "Undo",
-  "auth.adminTokenTitle": "OpenCodex admin token (OPENCODEX_ADMIN_AUTH_TOKEN)",
-  "auth.adminAccountLabel": "Account",
-  "auth.adminTokenFieldLabel": "Admin token",
-  "auth.adminTokenRejected": "That admin token was rejected. Check it and try again.",
-  "auth.adminTokenUnavailable": "The admin token could not be verified. Try again.",
-  "auth.adminTokenHelp": "This is the OpenCodex management admin token, not a provider API key. The proxy writes it to ~/.opencodex/admin-api-token (or $OPENCODEX_HOME/admin-api-token) on first start, and OPENCODEX_ADMIN_AUTH_TOKEN overrides it.",
-  "auth.rememberDevice": "Remember this device",
-  "auth.rememberDeviceHint": "Keep a revocable HttpOnly dashboard session for 30 days, not the admin token. Requires a direct HTTPS dashboard that is same-origin with the API (or local loopback).",
-  "auth.rememberUnsupported": "OpenCodex cannot remember this device at this address. Remember needs a direct HTTPS dashboard (or local loopback); behind a reverse proxy, sign in without it.",
   "connection.forgetDevice": "Forget this device",
   "connection.forgetDeviceFailed": "Could not forget this device. The session was kept.",
-  "auth.adminTokenDocsLink": "How to find it",
   "app.logoAria": "opencodex logo",
   "app.claudeOn": "Claude ON",
   "app.claudeOff": "Claude OFF",
@@ -392,7 +377,6 @@ export const en = {
   "zoom.in": "Zoom in",
   "zoom.reset": "Reset zoom to 100%",
   "lang.label": "Language",
-  "lang.nativeName": "English",
   "provider.name.commandCodeAuth": "Command Code - Auth",
   "provider.name.commandCodeApi": "Command Code - API",
   "provider.name.orcaRouterApi": "OrcaRouter - API",

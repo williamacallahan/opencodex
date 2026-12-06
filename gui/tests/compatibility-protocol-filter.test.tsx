@@ -1,7 +1,8 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
-import { DICTS, I18nContext, interpolate, type TFn } from "../src/i18n/shared";
+import { I18nContext, interpolate, type TFn } from "../src/i18n/shared";
 import {
   buildMatrixRows,
   filterMatrixRowsByProtocol,
@@ -12,6 +13,8 @@ import {
 } from "../src/pages/compatibility-matrix-shared";
 import { ProtocolPairStatus } from "../src/pages/compatibility-protocol-filter";
 import { EMPTY_PROTOCOL_PAIR, type ProtocolPairFilter } from "../src/protocol-deep-links";
+
+const DICTS = await loadCatalogFixtures("en");
 
 const t: TFn = (key, vars) => interpolate(DICTS.en[key], vars);
 function LanguageProvider({ children }: { children: ReactNode }) {

@@ -1,12 +1,12 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
-import {
-  DICTS,
-  LOCALES,
+import { LOCALES,
   localeDisplayName,
-  detectInitial,
-} from "../src/i18n/shared";
+  detectInitial } from "../src/i18n/shared";
 import { en } from "../src/i18n/en";
 import { formatUptime } from "../src/formatUptime";
+
+const DICTS = await loadCatalogFixtures();
 
 describe("i18n locale contracts", () => {
   test("LOCALES and DICTS contain exactly the same locales", () => {

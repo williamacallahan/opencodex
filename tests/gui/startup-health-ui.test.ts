@@ -1,3 +1,4 @@
+import { loadCatalogFixtures } from "../../gui/tests/helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { dirname, join } from "node:path";
 import { Window } from "../../gui/node_modules/happy-dom";
 import { createElement } from "../../gui/node_modules/react";
 import { renderToStaticMarkup } from "../../gui/node_modules/react-dom/server";
-import { DICTS, I18nContext, type TFn } from "../../gui/src/i18n/shared";
+import { I18nContext, type TFn } from "../../gui/src/i18n/shared";
 import { StartupHeroSection } from "../../gui/src/pages/startup-sections";
 import { DashboardOverviewHead } from "../../gui/src/pages/dashboard-overview-head";
 import type { StartupHealthData } from "../../gui/src/pages/startup-shared";
@@ -25,6 +26,8 @@ import {
   startupPresentation,
   startupRiskDetailKey,
 } from "../../gui/src/startup-health-ui";
+
+const DICTS = await loadCatalogFixtures();
 
 // Classic is a partial overlay: resolve its relative imports as Vite's classic overlay does.
 const classicRoot = repoPath("gui/classic/src");

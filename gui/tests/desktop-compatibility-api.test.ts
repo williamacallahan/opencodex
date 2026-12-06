@@ -1,6 +1,8 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { afterEach, expect, test } from "bun:test";
 import { parseCompatibilityCertificate, parseCompatibilityRuntime, runCompatibilityAction } from "../src/desktop-compatibility-api";
-import { DICTS } from "../src/i18n/catalogs";
+
+const DICTS = await loadCatalogFixtures();
 const originalFetch = globalThis.fetch;
 test("observation counters never upgrade response observations into native recovery proof", () => {
   const observation = { jsonSnapshots: 1, streamSnapshots: 3, validatedActiveStreams: 1, lastSnapshotAt: 1000,

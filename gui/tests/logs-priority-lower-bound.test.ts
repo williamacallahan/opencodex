@@ -1,11 +1,13 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
-import { DICTS } from "../src/i18n/catalogs";
 import { interpolate, type TFn } from "../src/i18n/shared";
 import {
   formatEstimatedUsd,
   formatEstimatedUsdValue,
   summarizeEstimatedCosts,
 } from "../src/pages/logs-cost-format";
+
+const DICTS = await loadCatalogFixtures();
 
 function translator(locale: keyof typeof DICTS): TFn {
   return (key, vars) => interpolate(DICTS[locale][key], vars);

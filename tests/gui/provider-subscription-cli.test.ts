@@ -1,3 +1,4 @@
+import { loadCatalogFixtures } from "../../gui/tests/helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
 import { buildProviderWorkspace, isFreeProvider, providerTier, type WorkspaceItem } from "../../gui/src/provider-workspace/catalog";
 import { bucketPresets, presetTier, type CatalogPreset } from "../../gui/src/components/provider-catalog/provider-presets";
@@ -5,8 +6,9 @@ import { isSubscriptionCliProvider } from "../../gui/src/provider-workspace/subs
 import { authModeLabel } from "../../gui/src/components/provider-workspace/ProviderRail";
 import { providerAuthSurface } from "../../gui/src/provider-workspace/auth";
 import { en } from "../../gui/src/i18n/en";
-import { DICTS } from "../../gui/src/i18n/catalogs";
 import { interpolate, type TFn } from "../../gui/src/i18n/shared";
+
+const DICTS = await loadCatalogFixtures();
 
 /**
  * `claude-cli` is keyless because the signed-in Claude Code CLI owns the account and bills the

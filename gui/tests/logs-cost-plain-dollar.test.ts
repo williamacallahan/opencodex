@@ -1,8 +1,10 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
-import { DICTS } from "../src/i18n/catalogs";
 import { interpolate, type Locale, type TFn } from "../src/i18n/shared";
 import { formatEstimatedUsdValue as formatLogsUsd } from "../src/pages/logs-cost-format";
 import { formatEstimatedUsdValue as formatUsageUsd } from "../src/intl-formatters";
+
+const DICTS = await loadCatalogFixtures();
 
 const LOCALE_TAGS: Record<Locale, string> = {
   en: "en-US",

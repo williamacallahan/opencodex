@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
-import { DICTS, localeDisplayName, type Locale, type TKey } from "./catalogs";
+import { localeDisplayName, type Locale, type TKey } from "./catalogs";
 
-export { DICTS, localeDisplayName, type Locale, type TKey };
+export { localeDisplayName, type Locale, type TKey };
 
 export const LOCALES: { code: Locale; htmlLang: string }[] = [
   { code: "en", htmlLang: "en" },
@@ -18,6 +18,10 @@ export const LOCALES: { code: Locale; htmlLang: string }[] = [
 ];
 
 const LANG_KEY = "ocx-lang";
+
+export function saveLocalePreference(locale: Locale): void {
+  try { localStorage.setItem(LANG_KEY, locale); } catch { /* unavailable browser storage */ }
+}
 
 let activeLocale: Locale | null = null;
 

@@ -1,3 +1,4 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 /**
  * The OAuth terms dialog, rendered.
  *
@@ -12,7 +13,9 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import OAuthTosWarningModal from "../src/components/OAuthTosWarningModal";
 import { LanguageProvider } from "../src/i18n/provider";
-import { DICTS, LOCALES } from "../src/i18n/shared";
+import { LOCALES } from "../src/i18n/shared";
+
+const DICTS = await loadCatalogFixtures();
 
 const globals = ["document", "window", "navigator", "IS_REACT_ACT_ENVIRONMENT"] as const;
 let previousGlobals: Record<(typeof globals)[number], PropertyDescriptor | undefined>;

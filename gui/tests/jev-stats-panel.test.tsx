@@ -1,3 +1,4 @@
+import { loadLocale } from "../src/i18n/catalogs";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
@@ -156,6 +157,7 @@ test("JEV stats shows picks, model tokens and separately labelled decision token
 });
 
 test("JEV stats renders the fail-open summary in Simplified Chinese", async () => {
+  await loadLocale("zh");
   localStorage.setItem("ocx-lang", "zh");
   Object.defineProperty(globalThis, "fetch", {
     configurable: true,

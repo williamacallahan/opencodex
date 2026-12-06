@@ -17,7 +17,10 @@ import type { TKey } from "./en";
 /**
  * Japanese i18n catalog; must match the `TKey` set (compile-checked).
  */
+import { BOOT_COPY } from "./boot-copy";
+
 export const ja: Record<TKey, string> = {
+  ...BOOT_COPY["ja"],
   ...promptCacheBreakCopy['ja'],
   "tokens.sent": "送信", "tokens.received": "受信", "tokens.cacheRead": "キャッシュ読み取り", "tokens.cacheWrite": "キャッシュ書き込み",
   "tokens.ofSent": "送信の{percent}", "tokens.cacheWriteNotReported": "キャッシュ書き込み：未報告",
@@ -274,10 +277,6 @@ export const ja: Record<TKey, string> = {
   "codexAuth.quotaAutoRefreshPartial": "一部の設定を保存できませんでした。再試行で同じ変更を完了します。",
   // sidebar / nav / common
   "nav.dashboard": "ダッシュボード",
-  "uptime.day": "日",
-  "uptime.hour": "時間",
-  "uptime.minute": "分",
-  "uptime.second": "秒",
   "nav.startup": "起動安全性",
   "nav.providers": "プロバイダー",
   "nav.models": "モデル",
@@ -420,13 +419,9 @@ export const ja: Record<TKey, string> = {
   "sidebar.checkUpdate": "更新を確認",
   "sidebar.desktopUpdate": "デスクトップアプリの更新を開く",
   "sidebar.terminalCommand": "ターミナルコマンド",
-  "common.save": "保存",
   "common.saving": "保存中…",
-  "common.cancel": "キャンセル",
 "common.discard": "破棄",
   "common.delete": "削除",
-  "common.close": "閉じる",
-  "common.ok": "OK",
   "common.remove": "削除",
   "common.loading": "読み込み中…",
   "common.retry": "再試行",
@@ -434,18 +429,8 @@ export const ja: Record<TKey, string> = {
   "prov.affinityResetComplete": "会話の接続情報を更新しました。",
   "prov.affinityResetRetryUnavailable": "このアカウントでは現在再試行できません。アカウント一覧を更新し、必要に応じてアカウントを再開するか、再度ログインしてください。",
   "common.undo": "元に戻す",
-  "auth.adminTokenTitle": "OpenCodex 管理者トークン (OPENCODEX_ADMIN_AUTH_TOKEN)",
-  "auth.adminAccountLabel": "アカウント",
-  "auth.adminTokenFieldLabel": "管理者トークン",
-  "auth.adminTokenRejected": "管理者トークンが拒否されました。確認してもう一度お試しください。",
-  "auth.adminTokenUnavailable": "管理者トークンを確認できませんでした。もう一度お試しください。",
-  "auth.adminTokenHelp": "これは OpenCodex 管理 API の管理者トークンで、プロバイダーの API キーではありません。プロキシは初回起動時に ~/.opencodex/admin-api-token（または $OPENCODEX_HOME/admin-api-token）へ書き込み、OPENCODEX_ADMIN_AUTH_TOKEN を設定するとそちらが優先されます。",
-  "auth.rememberDevice": "このデバイスを記憶する",
-  "auth.rememberDeviceHint": "管理者トークンではなく、取り消し可能な HttpOnly セッションを30日間保持します。API と同一オリジンの HTTPS ダッシュボードへの直接アクセス（またはローカルループバック）が必要です。",
-  "auth.rememberUnsupported": "このアドレスでは OpenCodex はこのデバイスを記憶できません。記憶には HTTPS ダッシュボードへの直接アクセス（またはローカルループバック）が必要です。リバースプロキシ経由の場合は、このオプションなしでサインインしてください。",
   "connection.forgetDevice": "このデバイスを解除",
   "connection.forgetDeviceFailed": "デバイスを解除できませんでした。セッションは保持されています。",
-  "auth.adminTokenDocsLink": "確認方法",
   "app.logoAria": "opencodex ロゴ",
   "app.claudeOn": "Claude オン",
   "app.claudeOff": "Claude オフ",
@@ -458,7 +443,6 @@ export const ja: Record<TKey, string> = {
   "zoom.in": "拡大",
   "zoom.reset": "倍率を100%に戻す",
   "lang.label": "言語",
-  "lang.nativeName": "日本語",
   "provider.name.commandCodeAuth": "Command Code - Auth",
   "provider.name.commandCodeApi": "Command Code - API",
   "provider.name.orcaRouterApi": "OrcaRouter - API",

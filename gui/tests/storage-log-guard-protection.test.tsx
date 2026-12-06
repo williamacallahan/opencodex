@@ -1,9 +1,12 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import StorageWorkspace, { type StorageReport } from "../src/components/storage-workspace/StorageWorkspace";
 import { LanguageProvider } from "../src/i18n/provider";
-import { DICTS, I18nContext, interpolate, type TFn } from "../src/i18n/shared";
+import { I18nContext, interpolate, type TFn } from "../src/i18n/shared";
+
+const DICTS = await loadCatalogFixtures("de", "en");
 
 function report(state: "off" | "active" | "drifted" = "active"): StorageReport {
   const desiredMode = state === "off" ? "off" : "compat";

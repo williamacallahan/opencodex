@@ -1,3 +1,4 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
@@ -6,9 +7,11 @@ import ProviderAuthPanel from "../src/components/provider-workspace/ProviderAuth
 import { CodexAccountPoolCards } from "../src/components/codex-account-pool-cards";
 import type { ProviderAuthHandlers } from "../src/components/provider-workspace/types";
 import type { WorkspaceItem } from "../src/provider-workspace/catalog";
-import { I18nContext, DICTS, interpolate, LOCALES, type Locale, type TFn } from "../src/i18n/shared";
+import { I18nContext, interpolate, LOCALES, type Locale, type TFn } from "../src/i18n/shared";
 import { formatAccountPauseTooltip } from "../src/account-pause-display";
 import { ACCOUNT_PAUSE_REASONS } from "../../src/types/account-auto-pause";
+
+const DICTS = await loadCatalogFixtures();
 
 const details = { reason: "subscription_expired", pausedAt: Date.UTC(2026, 0, 15, 13, 42) };
 const translator = (locale: Locale): TFn => (key, vars) => interpolate(DICTS[locale][key], vars);

@@ -17,7 +17,10 @@ import type { TKey } from "./en";
 /**
  * Korean i18n catalog; must match the `TKey` set (compile-checked).
  */
+import { BOOT_COPY } from "./boot-copy";
+
 export const ko: Record<TKey, string> = {
+  ...BOOT_COPY["ko"],
   ...promptCacheBreakCopy['ko'],
   "tokens.sent": "전송", "tokens.received": "수신", "tokens.cacheRead": "캐시 읽기", "tokens.cacheWrite": "캐시 쓰기",
   "tokens.ofSent": "전송량의 {percent}", "tokens.cacheWriteNotReported": "캐시 쓰기: 보고되지 않음",
@@ -274,10 +277,6 @@ export const ko: Record<TKey, string> = {
   "codexAuth.quotaAutoRefreshPartial": "일부 설정을 저장하지 못했습니다. 다시 시도하면 같은 작업을 마저 적용합니다.",
   // sidebar / nav / common
   "nav.dashboard": "대시보드",
-  "uptime.day": "일",
-  "uptime.hour": "시간",
-  "uptime.minute": "분",
-  "uptime.second": "초",
   "nav.startup": "시작 안전성",
   "nav.providers": "프로바이더",
   "nav.models": "모델",
@@ -420,9 +419,7 @@ export const ko: Record<TKey, string> = {
   "sidebar.checkUpdate": "업데이트 확인",
   "sidebar.desktopUpdate": "데스크톱 앱 업데이트 열기",
   "sidebar.terminalCommand": "터미널 명령",
-  "common.save": "저장",
   "common.saving": "저장 중…",
-  "common.cancel": "취소",
 "common.discard": "버리기",
   "common.delete": "삭제",
   "common.remove": "삭제",
@@ -432,18 +429,8 @@ export const ko: Record<TKey, string> = {
   "prov.affinityResetComplete": "대화 연결 정보 갱신을 완료했습니다.",
   "prov.affinityResetRetryUnavailable": "이 계정으로는 지금 재시도할 수 없습니다. 계정 목록을 새로고침하고, 필요하면 계정을 재개하거나 다시 로그인하세요.",
   "common.undo": "실행 취소",
-  "auth.adminTokenTitle": "OpenCodex 관리자 토큰 (OPENCODEX_ADMIN_AUTH_TOKEN)",
-  "auth.adminAccountLabel": "계정",
-  "auth.adminTokenFieldLabel": "관리자 토큰",
-  "auth.adminTokenRejected": "관리자 토큰이 거부되었습니다. 확인한 후 다시 시도하세요.",
-  "auth.adminTokenUnavailable": "관리자 토큰을 확인할 수 없습니다. 다시 시도하세요.",
-  "auth.adminTokenHelp": "이 값은 OpenCodex 관리 API의 관리자 토큰이며 공급자 API 키가 아닙니다. 프록시가 처음 실행될 때 ~/.opencodex/admin-api-token(또는 $OPENCODEX_HOME/admin-api-token)에 기록하고, OPENCODEX_ADMIN_AUTH_TOKEN을 설정하면 그 값이 우선합니다.",
-  "auth.rememberDevice": "이 기기 기억하기",
-  "auth.rememberDeviceHint": "관리자 토큰이 아닌 취소 가능한 HttpOnly 세션을 30일 동안 유지합니다. API와 동일한 오리진의 HTTPS 대시보드에 직접 연결(또는 로컬 루프백)이 필요합니다.",
-  "auth.rememberUnsupported": "이 주소에서는 OpenCodex가 이 기기를 기억할 수 없습니다. 기기 기억에는 HTTPS 대시보드 직접 연결(또는 로컬 루프백)이 필요합니다. 리버스 프록시 뒤에서는 이 옵션 없이 로그인하세요.",
   "connection.forgetDevice": "이 기기 잊기",
   "connection.forgetDeviceFailed": "이 기기를 해제하지 못했습니다. 세션은 유지됩니다.",
-  "auth.adminTokenDocsLink": "찾는 방법",
   "theme.label": "테마",
   "theme.light": "라이트",
   "theme.dark": "다크",
@@ -453,7 +440,6 @@ export const ko: Record<TKey, string> = {
   "zoom.in": "확대",
   "zoom.reset": "확대/축소를 100%로 재설정",
   "lang.label": "언어",
-  "lang.nativeName": "한국어",
   "provider.name.commandCodeAuth": "Command Code - Auth",
   "provider.name.commandCodeApi": "Command Code - API",
   "provider.name.orcaRouterApi": "OrcaRouter - API",
@@ -2881,8 +2867,6 @@ export const ko: Record<TKey, string> = {
   "claude.networkError": "네트워크 오류 — 프록시가 실행 중인가요?",
   "claude.toggleAria": "Claude 인바운드 켜기/끄기",
   "claude.none": "없음",
-  "common.close": "닫기",
-  "common.ok": "확인",
   "app.logoAria": "opencodex 로고",
   "app.claudeOn": "Claude ON",
   "app.claudeOff": "Claude OFF",

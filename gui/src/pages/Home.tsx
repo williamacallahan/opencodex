@@ -1,7 +1,7 @@
 import { useKeyedClientResource } from "../client-resource";
 import { TokenBreakdown } from "../components/token-breakdown";
 import type { TokenBreakdownSource } from "../../../src/usage/token-breakdown";
-import { useT, getActiveLocale } from "../i18n/shared";
+import { useI18n } from "../i18n/shared";
 import type { Page } from "../app-routing";
 import { IconRefresh } from "../icons";
 import { Button } from "@/components/ui-v2/button";
@@ -42,8 +42,7 @@ async function getJson<T>(url: string, signal: AbortSignal): Promise<T | null> {
 }
 
 export default function Home({ apiBase, targetKey, navigate, onReloadCodex, reloadingCodex }: HomeProps) {
-  const t = useT();
-  const locale = getActiveLocale();
+  const { t, locale } = useI18n();
   const number = new Intl.NumberFormat(locale);
   const compact = new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 });
 

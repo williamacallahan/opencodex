@@ -1,10 +1,12 @@
+import { BOOT_COPY } from "../src/i18n/boot-copy";
+import type { Locale } from "../src/i18n/catalogs";
 import { expect, test } from "bun:test";
 
 const LOCALES = ["en", "de", "fr", "ja", "ko", "ru", "zh", "zh-TW"] as const;
 
-async function readDict(locale: string): Promise<Map<string, string>> {
+async function readDict(locale: Locale): Promise<Map<string, string>> {
   const src = await Bun.file(new URL(`../src/i18n/${locale}.ts`, import.meta.url)).text();
-  const out = new Map<string, string>();
+  const out = new Map<string, string>(Object.entries(BOOT_COPY[locale]));
   // NOT anchored to the line start: these catalogs pack several entries onto one line, and a
   // `^\s*`-anchored pattern silently reads only the first of them. That made this parity check
   // report a phantom missing key while the catalogs were in fact identical.

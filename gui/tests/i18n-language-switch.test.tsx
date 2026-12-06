@@ -3,7 +3,9 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { LanguageProvider, useI18n } from "../src/i18n";
-import { LOCALES, localeDisplayName } from "../src/i18n/shared";
+import { mountDashboard } from "../src/i18n/bootstrap";
+import { loadLocale } from "../src/i18n/catalogs";
+import { getActiveLocale, LOCALES, localeDisplayName } from "../src/i18n/shared";
 import { Select } from "../src/ui";
 
 // lidge-jun's review asked for a rendered language-switch smoke test demonstrating the
@@ -120,7 +122,7 @@ afterEach(async () => {
   await teardownDom();
 });
 
-async function mountSurface(): Promise<void> {
+async function mountSurface(Surface = LanguageSurface): Promise<void> {
   const host = testWindow.document.createElement("div");
   testWindow.document.body.appendChild(host as never);
   const { createRoot } = await import("react-dom/client");
@@ -128,7 +130,7 @@ async function mountSurface(): Promise<void> {
     mountedRoot = createRoot(host);
     mountedRoot.render(
       <LanguageProvider>
-        <LanguageSurface />
+        <Surface />
       </LanguageProvider>,
     );
   });
@@ -153,8 +155,75 @@ async function choose(labels: string[]): Promise<void> {
   const option = [...testWindow.document.querySelectorAll<HTMLElement>('[role="option"]')]
     .find((o) => labels.includes(o.textContent ?? ""));
   if (!option) throw new Error(`option ${labels.join("/")} missing; got ${optionLabels().join(",")}`);
-  await act(async () => option.click());
+  const chosen = LOCALES.find(({ code }) => labels.includes(localeDisplayName(code)));
+  if (!chosen) throw new Error(`Unknown language: ${labels.join("/")}`);
+  await act(async () => {
+    option.click();
+    await loadLocale(chosen.code);
+  });
 }
+
+test("the saved language renders on boot without overwriting a newer stored choice", async () => {
+  localStorage.setItem("ocx-lang", "ja");
+  const host = testWindow.document.createElement("div");
+  testWindow.document.body.appendChild(host);
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(host);
+  mountedRoot = root;
+  let releaseScreen!: (screen: { default: typeof LanguageSurface }) => void;
+  const screen = new Promise<{ default: typeof LanguageSurface }>(resolve => { releaseScreen = resolve; });
+  let screenRequested = false;
+  await act(async () => {
+    const boot = mountDashboard(root, () => { screenRequested = true; return screen; });
+    expect(screenRequested).toBe(true);
+    await loadLocale("ja");
+    expect(navLabels()).toEqual([]);
+    localStorage.setItem("ocx-lang", "de");
+    releaseScreen({ default: LanguageSurface });
+    await boot;
+  });
+  expect(navLabels()).toContain("ダッシュボード");
+  expect(navLabels()).not.toContain("Dashboard");
+  expect(getActiveLocale()).toBe("ja");
+  expect(testWindow.document.documentElement.lang).toBe("ja");
+  expect(localStorage.getItem("ocx-lang")).toBe("de");
+});
+
+test("reselecting the visible language supersedes a pending selection", async () => {
+  function LanguageChoices() {
+    const { setLocale } = useI18n();
+    return <><NavRows /><button type="button" onClick={() => setLocale("vi")}>Tiếng Việt</button>
+      <button type="button" onClick={() => setLocale("en")}>English</button></>;
+  }
+  await mountSurface(LanguageChoices);
+  const [vietnamese, english] = testWindow.document.querySelectorAll("button");
+  await act(async () => {
+    vietnamese!.click();
+    expect(localStorage.getItem("ocx-lang")).toBe("vi");
+    english!.click();
+    await loadLocale("vi");
+  });
+  expect(navLabels()).toContain("Dashboard");
+  expect(getActiveLocale()).toBe("en");
+  expect(testWindow.document.documentElement.lang).toBe("en");
+  expect(localStorage.getItem("ocx-lang")).toBe("en");
+});
+
+test("French Advanced search still finds a card by its English term", async () => {
+  localStorage.setItem("ocx-lang", "fr");
+  await loadLocale("fr");
+  const { default: AdvancedHub } = await import("../src/pages/AdvancedHub");
+  await mountSurface(() => <AdvancedHub navigate={() => {}} />);
+  const input = testWindow.document.querySelector<HTMLInputElement>('input[type="search"]');
+  if (!input) throw new Error("Advanced search input is missing");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(testWindow.HTMLInputElement.prototype, "value")?.set?.call(input, "Debug");
+    input.dispatchEvent(new testWindow.Event("input", { bubbles: true }) as unknown as Event);
+    input.dispatchEvent(new testWindow.Event("change", { bubbles: true }) as unknown as Event);
+  });
+  expect(testWindow.document.querySelector('[role="status"]')).not.toBeNull();
+  expect(testWindow.document.body.textContent).toContain("Débogage");
+});
 
 describe("zh-TW language switch on the real GUI surface", () => {
   test("same mounted root starts English and flips to Traditional Chinese", async () => {

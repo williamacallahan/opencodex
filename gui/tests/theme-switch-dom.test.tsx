@@ -4,9 +4,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { ThemeSwitch, type ThemeMode } from "../src/components/theme-switch";
 import { en } from "../src/i18n/en";
-import { ko } from "../src/i18n/ko";
+import { loadLocale } from "../src/i18n/catalogs";
 import { LanguageProvider } from "../src/i18n/provider";
 import { getActiveLocale, setActiveLocale, type Locale } from "../src/i18n/shared";
+
+const { catalog: ko } = await loadLocale("ko");
 
 const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
 const modes: ThemeMode[] = ["light", "dark", "system"];

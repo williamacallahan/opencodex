@@ -1,14 +1,17 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
 import { formatResetFuture } from "../src/components/QuotaBars";
 import { formatUptime } from "../src/formatUptime";
 import type { TKey } from "../src/i18n";
-import { DICTS, LOCALES } from "../src/i18n/shared";
+import { LOCALES } from "../src/i18n/shared";
 import { labSupplement } from "../src/i18n/lab-translations";
 import { ROUTING_COMPATIBILITY_FIELD_LABELS } from "../src/i18n/routing-compatibility-labels";
 import { visionReasoningLabel } from "../src/i18n/vision-reasoning-labels";
 import { formatCreditDate, formatCreditDateTime } from "../src/intl-formatters";
 import { formatCreatedDate } from "../src/pages/api-keys-utils";
 import { statusCodeInfo } from "../src/status-codes";
+
+const DICTS = await loadCatalogFixtures("en", "fr");
 
 const FR_CATALOG_URL = new URL("../src/i18n/fr.ts", import.meta.url);
 const PLACEHOLDER_RE = /\{([a-zA-Z0-9_]+)\}/g;

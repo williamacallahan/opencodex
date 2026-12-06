@@ -1,33 +1,51 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { DICTS, I18nContext, LOCALES, detectInitial, interpolate, setActiveLocale, type Locale, type TFn, type TKey, type Vars } from "./shared";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { getLoadedLocale, loadInitialLocale, loadLocale, type LoadedLocale } from "./catalogs";
 import { en } from "./en";
-import { useI18n } from "./shared";
+import { I18nContext, LOCALES, detectInitial, interpolate, saveLocalePreference, setActiveLocale, useI18n, type Locale, type TFn, type TKey, type Vars } from "./shared";
 
-export function LanguageProvider({ children }: { children: ReactNode }) {
-  const [locale, setLocaleState] = useState(() => {
-    const initial = detectInitial();
-    setActiveLocale(initial);
-    return initial;
+export function LanguageProvider({ children, initial }: { children: ReactNode; initial?: LoadedLocale }) {
+  const [first] = useState(() => {
+    const locale = initial?.locale ?? detectInitial();
+    return { locale, view: initial ?? getLoadedLocale(locale) };
   });
-
-  const setLocale = useCallback((next: Locale) => {
-    setActiveLocale(next);
-    setLocaleState(next);
-  }, []);
+  const [selection, setSelection] = useState({ revision: 0, view: first.view });
+  const latestRequest = useRef(0);
 
   useEffect(() => {
-    const meta = LOCALES.find(l => l.code === locale) ?? LOCALES[0];
-    document.documentElement.lang = meta.htmlLang;
-    try { localStorage.setItem("ocx-lang", locale); } catch { /* ignore */ }
-  }, [locale]);
+    if (first.view) return;
+    let cancelled = false;
+    void loadInitialLocale(first.locale).then(view => {
+      if (!cancelled) setSelection({ revision: 0, view });
+    });
+    return () => { cancelled = true; };
+  }, [first]);
 
-  const t: TFn = useCallback(
-    (key, vars) => interpolate(DICTS[locale][key] ?? en[key] ?? key, vars),
-    [locale],
-  );
-  const value = useMemo(() => ({ locale, setLocale, t }), [locale, t]);
+  const setLocale = useCallback((next: Locale) => {
+    // Even selecting the visible locale supersedes an outstanding request.
+    const revision = ++latestRequest.current;
+    saveLocalePreference(next);
+    const ready = getLoadedLocale(next);
+    setSelection(previous => ({ revision, view: ready ?? previous.view }));
+    if (ready) return;
+    void loadLocale(next).then(view => {
+      setSelection(previous => previous.revision === revision ? { revision, view } : previous);
+    }, error => {
+      if (latestRequest.current === revision) console.warn("Could not load the dashboard language.", error);
+    });
+  }, []);
 
-  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+  const { view } = selection;
+  const locale = view?.locale ?? "en";
+  const catalog = view?.catalog;
+  useLayoutEffect(() => {
+    if (!catalog) return;
+    setActiveLocale(locale);
+    document.documentElement.lang = LOCALES.find(meta => meta.code === locale)?.htmlLang ?? "en";
+  }, [catalog, locale]);
+
+  const t: TFn = useCallback((key, vars) => interpolate(catalog?.[key] ?? en[key] ?? key, vars), [catalog]);
+  const value = useMemo(() => ({ locale, setLocale, t }), [locale, setLocale, t]);
+  return view ? <I18nContext.Provider value={value}>{children}</I18nContext.Provider> : null;
 }
 
 export function Trans({ k, cmd, vars }: { k: TKey; cmd: string; vars?: Vars }) {

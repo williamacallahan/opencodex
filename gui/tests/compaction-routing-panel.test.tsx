@@ -1,3 +1,4 @@
+import { loadLocale } from "../src/i18n/catalogs";
 /** @jsxImportSource react */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
@@ -259,6 +260,7 @@ test("the scoped combo disclosure covers retry to multiple targets", async () =>
 });
 
 test("Japanese scoped disclosure describes retry as a possibility", async () => {
+  await loadLocale("ja");
   win.localStorage.setItem("ocx-lang", "ja");
   setting = { model: "combo/compact", sourceModels: ["gateway/*"] };
   await render();
@@ -270,6 +272,7 @@ test("Japanese scoped disclosure describes retry as a possibility", async () => 
 
 for (const scoped of [false, true]) {
   test(`Russian ${scoped ? "scoped" : "unscoped"} disclosure identifies targets as conversation recipients`, async () => {
+    await loadLocale("ru");
     win.localStorage.setItem("ocx-lang", "ru");
     setting = { model: "combo/compact", ...(scoped ? { sourceModels: ["gateway/*"] } : {}) };
     await render();

@@ -15,7 +15,10 @@ import { telemetryProfileCopy } from "./v2-pages/telemetry-profile-copy";
 import type { TKey } from "./en";
 
 /** Traditional Chinese (Taiwan) UI strings — keys must match `en.ts` 1:1. */
+import { BOOT_COPY } from "./boot-copy";
+
 export const zhTW: Record<TKey, string> = {
+  ...BOOT_COPY["zh-TW"],
   ...promptCacheBreakCopy['zh-TW'],
   "tokens.sent": "已傳送", "tokens.received": "已接收", "tokens.cacheRead": "快取讀取", "tokens.cacheWrite": "快取寫入",
   "tokens.ofSent": "占傳送量的 {percent}", "tokens.cacheWriteNotReported": "快取寫入：未回報",
@@ -324,13 +327,9 @@ export const zhTW: Record<TKey, string> = {
   "nav.logs": "日誌與除錯",
   "nav.usage": "用量",
   "common.github": "GitHub",
-  "common.save": "儲存",
   "common.saving": "儲存中…",
-  "common.cancel": "取消",
 "common.discard": "捨棄",
   "common.delete": "刪除",
-  "common.close": "關閉",
-  "common.ok": "確定",
   "common.remove": "移除",
   "common.loading": "載入中…",
   "common.retry": "重試",
@@ -3132,23 +3131,8 @@ export const zhTW: Record<TKey, string> = {
   "api.clientConfig.whereBody": "上述目標是全域路徑。工作目錄中的專案本地設定檔優先於它，且用戶端從設定中指定的環境變數讀取金鑰 — 絕不從此檔案讀取。",
   "api.attribution.totalRequestsAvailable": "可用歷史紀錄中的請求",
   "api.attribution.sinceAvailable": "可用歸因起始自",
-  "uptime.day": "天",
-  "uptime.hour": "小時",
-  "uptime.minute": "分鐘",
-  "uptime.second": "秒",
-  "auth.adminTokenTitle": "OpenCodex 管理員金鑰 (OPENCODEX_ADMIN_AUTH_TOKEN)",
-  "auth.adminAccountLabel": "帳號",
-  "auth.adminTokenFieldLabel": "管理員金鑰",
-  "auth.adminTokenRejected": "該管理員金鑰被拒絕。請檢查後再試一次。",
-  "auth.adminTokenUnavailable": "無法驗證管理員金鑰。請再試一次。",
-  "auth.adminTokenHelp": "這是 OpenCodex 管理 API 的管理員金鑰，不是服務商 API 金鑰。代理首次啟動時會寫入 ~/.opencodex/admin-api-token（或 $OPENCODEX_HOME/admin-api-token），設定 OPENCODEX_ADMIN_AUTH_TOKEN 可覆寫該值。",
-  "auth.rememberDevice": "記住此裝置",
-  "auth.rememberDeviceHint": "保留可撤銷的 HttpOnly 工作階段30天，不儲存管理員權杖。需要直接存取與 API 同源的 HTTPS 儀表板（或本機回環）。",
-  "auth.rememberUnsupported": "OpenCodex 無法在此位址記住此裝置。記住裝置需要直接存取 HTTPS 儀表板（或本機回環）；在反向代理後方，請不勾選此項登入。",
   "connection.forgetDevice": "忘記此裝置",
   "connection.forgetDeviceFailed": "無法忘記此裝置。工作階段已保留。",
-  "auth.adminTokenDocsLink": "如何尋找",
-  "lang.nativeName": "繁體中文",
   "provider.name.commandCodeAuth": "Command Code - Auth",
   "provider.name.commandCodeApi": "Command Code - API",
   "provider.name.orcaRouterApi": "OrcaRouter - API",

@@ -1,3 +1,4 @@
+import { loadLocale } from "../src/i18n/catalogs";
 /**
  * The operator-facing quota refresh controls.
  *
@@ -310,6 +311,7 @@ test("changing active account discards the previous refresh feedback", async () 
 });
 
 test("Antigravity badges expose canonical tier IDs across locales and preserve account controls", async () => {
+  await loadLocale("zh");
   win.localStorage.setItem("ocx-lang", "zh");
   const item = { ...oauthItem, name: "google-antigravity" };
   const calls: string[] = [];

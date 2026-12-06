@@ -1,3 +1,4 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { expect, test } from "bun:test";
 import { effectiveDeclaration, withoutComments } from "./helpers/css-declarations";
 
@@ -75,7 +76,7 @@ test("the three opaque provider-header controls now carry visible meaning", asyn
 });
 
 test("no new i18n key was invented: every string used already exists in all locales", async () => {
-  const { DICTS } = await import("../src/i18n/shared");
+  const DICTS = await loadCatalogFixtures();
   const keys = ["models.useDefaultAliases", "models.customAdd", "models.contextCapLabel"] as const;
   for (const [locale, dict] of Object.entries(DICTS)) {
     for (const key of keys) {

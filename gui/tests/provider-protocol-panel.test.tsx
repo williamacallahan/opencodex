@@ -1,3 +1,4 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
@@ -6,8 +7,9 @@ import type { ProtocolProviderSummaryV1 } from "../../src/protocols/dto";
 import { ProviderProtocolPanel } from "../src/components/provider-workspace/ProviderProtocolPanel";
 import ProviderSettings from "../src/components/provider-workspace/ProviderSettings";
 import { LanguageProvider } from "../src/i18n/provider";
-import { DICTS } from "../src/i18n/shared";
 import { fetchProtocolProviderSummary } from "../src/protocol-api";
+
+const DICTS = await loadCatalogFixtures("en");
 
 const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
 let previousGlobals: Record<(typeof globals)[number], unknown>;

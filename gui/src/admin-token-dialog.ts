@@ -1,4 +1,5 @@
-import { DICTS, getActiveLocale, type Locale } from "./i18n/shared";
+import { BOOT_COPY } from "./i18n/boot-copy";
+import { getActiveLocale, type Locale } from "./i18n/shared";
 
 const ADMIN_TOKEN_DIALOG_ID = "opencodex-admin-token-dialog";
 const ADMIN_TOKEN_USERNAME = "OpenCodex";
@@ -17,7 +18,7 @@ export function promptForAdminToken(
   locale: Locale = getActiveLocale(),
   rememberAllowed = true,
 ): Promise<string | null> {
-  const messages = DICTS[locale];
+  const messages = BOOT_COPY[locale];
   const titleText = messages["auth.adminTokenTitle"];
   let canRemember = rememberAllowed;
 

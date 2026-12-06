@@ -1,9 +1,12 @@
+import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DICTS, I18nContext, type TFn } from "../src/i18n/shared";
+import { I18nContext, type TFn } from "../src/i18n/shared";
 import RaycastPlanNotice from "../src/pages/integrations/RaycastPlanNotice";
 import type { RaycastInstall } from "../src/pages/integrations/integration-api";
+
+const DICTS = await loadCatalogFixtures("en");
 
 /*
  * Raycast reads providers.yaml only on a Pro plan and only from a folder it
