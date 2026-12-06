@@ -12,18 +12,17 @@ import { setClientResourceData } from "../client-resource";
 import { useT } from "../i18n/shared";
 import { IconGithub, IconStar } from "../icons";
 import { isDesktopShell } from "../lib/desktop-shell";
-
-type StarState = "starred" | "not-starred" | "unauthenticated";
-
-interface StarStatus {
-  state?: StarState;
-  url?: string;
-}
+import {
+  readStarStatusForOnboarding,
+  STAR_REPO_URL,
+  starResourceKey,
+  writeStarSessionCache,
+  type StarStatus,
+} from "../lib/github-star";
 
 type Step = "prompt" | "starring" | "thanks" | "failed";
 
 export const STAR_ONBOARDING_KEY = "ocx-desktop-star-onboarding";
-const REPO_URL = "https://github.com/lidge-jun/opencodex";
 /** Lets the dashboard paint first so the prompt reads as a welcome rather than a gate. */
 const SHOW_DELAY_MS = 1200;
 
@@ -73,9 +72,7 @@ export function DesktopStarOnboarding({
     if (!enabled || done || !isDesktopShell()) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      void fetch(`${apiBase}/api/github/star`, { signal: controller.signal })
-        .then(async (res) => (res.ok ? await res.json() as StarStatus : {}))
-        .catch((): StarStatus | null => (controller.signal.aborted ? null : {}))
+      void readStarStatusForOnboarding(apiBase, controller.signal)
         .then((next) => {
           if (!next) return;
           if (next.state === "starred") {
@@ -115,7 +112,7 @@ function StarOnboardingDialog({
   const bodyId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [step, setStep] = useState<Step>("prompt");
-  const repoUrl = status.url ?? REPO_URL;
+  const repoUrl = status.url ?? STAR_REPO_URL;
   const viaGh = status.state === "not-starred";
 
   useEffect(() => {
@@ -140,7 +137,9 @@ function StarOnboardingDialog({
       const res = await fetch(`${apiBase}/api/github/star`, { method: "POST" });
       const data = res.ok ? await res.json() as StarStatus & { ok?: boolean } : null;
       if (data?.ok === true) {
-        setClientResourceData<StarStatus>(`sidebar-star:${apiBase}`, { state: "starred", url: repoUrl });
+        const starredStatus: StarStatus = { state: "starred", url: repoUrl };
+        writeStarSessionCache(apiBase, starredStatus);
+        setClientResourceData<StarStatus>(starResourceKey(apiBase), starredStatus);
         setStep("thanks");
         return;
       }

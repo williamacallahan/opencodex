@@ -26,6 +26,17 @@ interface CleanupModule {
     now?: number;
     graceDays?: number;
   }) => { deletions: { branch: string; pullRequests: number[] }[]; keeps: { branch: string; reason: string }[] };
+  collectClosedPrCleanupInputs: (input: {
+    github: unknown;
+    owner: string;
+    repo: string;
+    core?: { info?: (msg: string) => void; warning?: (msg: string) => void };
+    maxPages?: number;
+    maxClosedBranchQueries?: number;
+    maxClosedFallbackPages?: number;
+    sleep?: (ms: number) => Promise<void>;
+  }) => Promise<{ branches: Array<{ name: string; oid?: string }>; protectedByGitHub: Set<string>; pullRequests: unknown[] }>;
+  withGitHubRetry: <T>(fn: () => Promise<T>, opts?: { sleep?: (ms: number) => Promise<void>; maxRetries?: number }) => Promise<T>;
 }
 
 const cleanup = await import("../../.github/scripts/closed-pr-branch-cleanup.cjs") as unknown as CleanupModule & { default?: CleanupModule };
@@ -34,7 +45,7 @@ const cleanup = await import("../../.github/scripts/closed-pr-branch-cleanup.cjs
 const api: CleanupModule = typeof cleanup.planClosedPrBranchDeletions === "function"
   ? cleanup
   : cleanup.default!;
-const { KEEP_REASONS, planClosedPrBranchDeletions } = api;
+const { KEEP_REASONS, collectClosedPrCleanupInputs, planClosedPrBranchDeletions, withGitHubRetry } = api;
 
 const NOW = Date.parse("2026-08-27T00:00:00Z");
 const LONG_AGO = new Date(NOW - 90 * 24 * 60 * 60 * 1000).toISOString();
@@ -215,5 +226,93 @@ describe("closed-PR branch cleanup planning", () => {
     const result = plan([closedPr()], [{ name: "codex/never-a-pr", oid: NEW_TIP }]);
     expect(result.deletions).toEqual([]);
     expect(keepReason(result, "codex/never-a-pr")).toBeUndefined();
+  });
+
+  test("skips PR queries completely when no disposable branch exists, and targets closed lookups when present", async () => {
+    const calls: string[] = [];
+    const sleeps: number[] = [];
+    let attempt = 0;
+    const clean = await collectClosedPrCleanupInputs({
+      owner: "williamacallahan",
+      repo: "opencodex",
+      sleep: async (ms) => { sleeps.push(ms); },
+      github: {
+        rest: {
+          repos: {
+            listBranches: async ({ page }: { page: number }) => {
+              calls.push(`branches:p${page}`);
+              return { data: [{ name: "main", protected: true, commit: { sha: OLD_TIP } }, { name: "feature/persistent", protected: false, commit: { sha: NEW_TIP } }] };
+            },
+          },
+          pulls: {
+            list: async () => {
+              calls.push("pulls:unexpected");
+              return { data: [] };
+            },
+          },
+        },
+      },
+    });
+    expect(clean.pullRequests).toEqual([]);
+    expect(calls).toEqual(["branches:p1"]);
+
+    calls.length = 0;
+    const targeted = await collectClosedPrCleanupInputs({
+      owner: "williamacallahan",
+      repo: "opencodex",
+      sleep: async (ms) => { sleeps.push(ms); },
+      github: {
+        rest: {
+          repos: {
+            listBranches: async ({ page }: { page: number }) => {
+              calls.push(`branches:p${page}`);
+              return { data: [{ name: "codex/stale", protected: false, commit: { sha: OLD_TIP } }] };
+            },
+          },
+          pulls: {
+            list: async ({ state, head, page }: { state: string; head?: string; page: number }) => {
+              calls.push(`pulls:${state}:${head ?? "*"}:p${page}`);
+              if (state === "closed" && attempt === 0) {
+                attempt += 1;
+                const err = new Error("rate limited") as Error & { status: number; response: { headers: Record<string, string> } };
+                err.status = 429;
+                err.response = { headers: { "retry-after": "1" } };
+                throw err;
+              }
+              if (state === "open") return { data: [] };
+              return {
+                data: [{
+                  number: 42,
+                  state: "closed",
+                  merged_at: null,
+                  closed_at: LONG_AGO,
+                  head: { ref: "codex/stale", sha: OLD_TIP, repo: { id: 1 } },
+                  base: { ref: "main", repo: { id: 1 } },
+                }],
+              };
+            },
+          },
+        },
+      },
+    });
+    expect(calls).toEqual([
+      "branches:p1",
+      "pulls:open:*:p1",
+      "pulls:closed:williamacallahan:codex/stale:p1",
+      "pulls:closed:williamacallahan:codex/stale:p1",
+    ]);
+    expect(sleeps).toEqual([1000]);
+    expect(targeted.pullRequests).toHaveLength(1);
+
+    // Raw non-rate-limit 403 rejects immediately without retrying.
+    let raw403Calls = 0;
+    await expect(withGitHubRetry(async () => {
+      raw403Calls += 1;
+      const err = new Error("forbidden") as Error & { status: number };
+      err.status = 403;
+      throw err;
+    }, { sleep: async (ms) => { sleeps.push(ms); } })).rejects.toThrow("forbidden");
+    expect(raw403Calls).toBe(1);
+    expect(sleeps).toEqual([1000]);
   });
 });

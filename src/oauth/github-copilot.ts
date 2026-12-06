@@ -4,6 +4,7 @@
  * Uses the public VS Code GitHub OAuth app client id (community-proven for Copilot Pro).
  * This is an unofficial bridge — GitHub may tighten or revoke access. See registry note.
  */
+import { createHash } from "node:crypto";
 import type { OAuthController, OAuthCredentials } from "./types";
 
 /** VS Code's public GitHub OAuth app — required for copilot_internal/v2/token to succeed. */
@@ -25,6 +26,102 @@ const MIN_POLL_MS = 1000;
 /** OAuth error codes that make a refresh terminally dead (safe to surface verbatim). */
 const TERMINAL_OAUTH_ERROR_CODES = new Set(["invalid_grant", "access_denied", "expired_token"]);
 const IDENTITY_RETRY_DELAY_MS = 500;
+const MAX_CACHE_ENTRIES = 64;
+const MIN_RATE_LIMIT_BACKOFF_MS = 30_000;
+const MAX_RATE_LIMIT_BACKOFF_MS = 10 * 60 * 1000;
+const SAFE_ETAG = /^(?:W\/)?"[^"\r\n]{1,512}"$/;
+
+interface RateLimitEntry {
+  until: number;
+  status: number;
+  consecutive: number;
+}
+
+interface UserIdentityCacheEntry {
+  etag: string;
+  identity: { email?: string; accountId?: string };
+}
+
+const rateLimitBackoffs = new Map<string, RateLimitEntry>();
+const userEtagCache = new Map<string, UserIdentityCacheEntry>();
+
+function tokenKey(token: string): string {
+  return createHash("sha256").update(token).digest("hex").slice(0, 16);
+}
+
+function setBoundedEntry<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+export function clearGithubCopilotCachesForTests(): void {
+  rateLimitBackoffs.clear();
+  userEtagCache.clear();
+}
+
+function parseRateLimitBackoffMs(headers: Headers | undefined, consecutive: number, nowMs = Date.now()): number {
+  let rawMs: number | undefined;
+  const retryAfter = headers?.get("retry-after");
+  if (retryAfter !== null && retryAfter !== undefined) {
+    const sec = Number(retryAfter);
+    if (Number.isFinite(sec) && sec >= 0) {
+      rawMs = sec * 1000;
+    } else {
+      const parsed = Date.parse(retryAfter);
+      if (Number.isFinite(parsed)) rawMs = Math.max(0, parsed - nowMs);
+    }
+  }
+  if (rawMs === undefined && headers?.get("x-ratelimit-remaining") === "0") {
+    const resetSec = Number(headers.get("x-ratelimit-reset"));
+    if (Number.isFinite(resetSec)) rawMs = Math.max(0, resetSec * 1000 - nowMs + 1000);
+  }
+  if (rawMs === undefined) {
+    rawMs = MIN_RATE_LIMIT_BACKOFF_MS * Math.pow(2, Math.min(consecutive, 5));
+  }
+  return Math.max(MIN_RATE_LIMIT_BACKOFF_MS, Math.min(MAX_RATE_LIMIT_BACKOFF_MS, rawMs));
+}
+
+function isRateLimitedStatus(status: number, headers?: Headers): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  return headers?.get("x-ratelimit-remaining") === "0" || Boolean(headers?.get("retry-after"));
+}
+
+function assertNotRateLimited(scope: string, action: string, nowMs = Date.now()): void {
+  const entry = rateLimitBackoffs.get(scope);
+  if (!entry) return;
+  if (nowMs >= entry.until) {
+    rateLimitBackoffs.delete(scope);
+    return;
+  }
+  throw githubCopilotHttpError(action, entry.status);
+}
+
+function recordRateLimit(scope: string, status: number, headers?: Headers, nowMs = Date.now()): void {
+  if (status !== 403 && status !== 429) return;
+  const prev = rateLimitBackoffs.get(scope);
+  const consecutive = prev ? prev.consecutive + 1 : 0;
+  const backoffMs = parseRateLimitBackoffMs(headers, consecutive, nowMs);
+  setBoundedEntry(rateLimitBackoffs, scope, {
+    until: nowMs + backoffMs,
+    status,
+    consecutive: consecutive + 1,
+  });
+}
+
+class GithubCopilotHttpError extends Error {
+  readonly status: number;
+  constructor(action: string, status: number) {
+    super(`GitHub Copilot ${action} failed (${status})`);
+    this.name = "GithubCopilotHttpError";
+    this.status = status;
+  }
+}
 
 /** Honest OpenCodex client fingerprint; VS Code-shaped values only if API requires them later. */
 export const GITHUB_COPILOT_EDITOR_HEADERS: Readonly<Record<string, string>> = {
@@ -82,7 +179,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 /** Status-only errors — never echo response bodies (may contain tokens). */
 export function githubCopilotHttpError(action: string, status: number): Error {
-  return new Error(`GitHub Copilot ${action} failed (${status})`);
+  return new GithubCopilotHttpError(action, status);
 }
 
 export function buildGithubDeviceVerifyUrl(userCode: string): string {
@@ -238,6 +335,14 @@ async function pollGithubDeviceToken(
     if (error === "unsupported_grant_type" || error === "incorrect_device_code") {
       throw new Error(`GitHub Copilot device flow failed (${error})`);
     }
+    if (!response.ok && isRateLimitedStatus(response.status, response.headers)) {
+      const remaining = deadline - Date.now();
+      const backoffMs = parseRateLimitBackoffMs(response.headers, 0);
+      if (remaining > backoffMs + MIN_POLL_MS) {
+        waitMs = Math.max(waitMs + 5000, backoffMs);
+        continue;
+      }
+    }
     if (!response.ok) throw githubCopilotHttpError("device token poll", response.status);
     throw new Error(`GitHub Copilot device flow failed (${error ?? "unknown"})`);
   }
@@ -245,6 +350,8 @@ async function pollGithubDeviceToken(
 }
 
 async function refreshGithubAccessToken(refreshToken: string, signal?: AbortSignal): Promise<{ access: string; refresh: string }> {
+  const scope = `refresh:${tokenKey(refreshToken)}`;
+  assertNotRateLimited(scope, "token refresh");
   const response = await fetch(ACCESS_TOKEN_URL, {
     method: "POST",
     headers: {
@@ -261,6 +368,9 @@ async function refreshGithubAccessToken(refreshToken: string, signal?: AbortSign
   });
   const payload = (await response.json().catch(() => ({}))) as GithubTokenResponse;
   if (!response.ok) {
+    if (response.status === 403 || response.status === 429) {
+      recordRateLimit(scope, response.status, response.headers);
+    }
     // Extract ONLY the allowlisted OAuth error code — never the body or error_description,
     // which can echo credential material. The code lets the shared terminal-refresh
     // detector mark the account needsReauth instead of retrying a revoked grant forever.
@@ -271,6 +381,7 @@ async function refreshGithubAccessToken(refreshToken: string, signal?: AbortSign
         : `GitHub Copilot token refresh failed (${response.status})`,
     );
   }
+  rateLimitBackoffs.delete(scope);
   if (!payload.access_token) throw new Error("GitHub Copilot token refresh missing access token");
   return {
     access: payload.access_token,
@@ -283,6 +394,8 @@ async function exchangeCopilotToken(githubAccessToken: string, signal?: AbortSig
   expires: number;
   apiBaseUrl: string;
 }> {
+  const scope = `copilot:${tokenKey(githubAccessToken)}`;
+  assertNotRateLimited(scope, "token exchange");
   const response = await fetch(COPILOT_TOKEN_URL, {
     method: "GET",
     headers: {
@@ -291,7 +404,13 @@ async function exchangeCopilotToken(githubAccessToken: string, signal?: AbortSig
     },
     signal,
   });
-  if (!response.ok) throw githubCopilotHttpError("token exchange", response.status);
+  if (!response.ok) {
+    if (response.status === 403 || response.status === 429) {
+      recordRateLimit(scope, response.status, response.headers);
+    }
+    throw githubCopilotHttpError("token exchange", response.status);
+  }
+  rateLimitBackoffs.delete(scope);
   const payload = (await response.json().catch(() => ({}))) as CopilotTokenResponse;
   if (!payload.token || typeof payload.token !== "string") {
     throw new Error("GitHub Copilot token exchange missing token");
@@ -316,16 +435,35 @@ async function fetchGithubIdentityOnce(githubAccessToken: string, signal?: Abort
   email?: string;
   accountId?: string;
 }> {
+  const key = tokenKey(githubAccessToken);
+  const scope = `user:${key}`;
+  assertNotRateLimited(scope, "identity lookup");
+  const cached = userEtagCache.get(key);
+  const reqHeaders: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${githubAccessToken}`,
+    "User-Agent": "opencodex",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (cached) reqHeaders["If-None-Match"] = cached.etag;
+
   const response = await fetch(GITHUB_USER_URL, {
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${githubAccessToken}`,
-      "User-Agent": "opencodex",
-      "X-GitHub-Api-Version": "2022-11-28",
-    },
+    headers: reqHeaders,
     signal,
   });
-  if (!response.ok) throw githubCopilotHttpError("identity lookup", response.status);
+  if (response.status === 304 && cached) {
+    rateLimitBackoffs.delete(scope);
+    const refreshedEtag = response.headers.get("etag");
+    if (refreshedEtag && SAFE_ETAG.test(refreshedEtag)) cached.etag = refreshedEtag;
+    return cached.identity;
+  }
+  if (!response.ok) {
+    if (response.status === 403 || response.status === 429) {
+      recordRateLimit(scope, response.status, response.headers);
+    }
+    throw githubCopilotHttpError("identity lookup", response.status);
+  }
+  rateLimitBackoffs.delete(scope);
   const user = (await response.json()) as GithubUserResponse;
   // Prefer numeric id for multiauth stability. Only persist email when GitHub returns one —
   // do not fabricate noreply addresses (privacy-scan + PII hygiene).
@@ -333,17 +471,22 @@ async function fetchGithubIdentityOnce(githubAccessToken: string, signal?: Abort
     ? String(user.id)
     : (typeof user.login === "string" && user.login ? user.login : undefined);
   const email = typeof user.email === "string" && user.email.includes("@") ? user.email : undefined;
-  return {
+  const identity = {
     ...(email ? { email } : {}),
     ...(accountId ? { accountId } : {}),
   };
+  const etag = response.headers.get("etag");
+  if (identity.accountId && etag && SAFE_ETAG.test(etag)) {
+    setBoundedEntry(userEtagCache, key, { etag, identity });
+  }
+  return identity;
 }
 
 /**
  * Identity is REQUIRED for multi-account safety: an identity-less credential would
  * replace the active slot in the auth store and clobber another GitHub account. One
- * retry covers transient /user failures; a persistent failure fails the login rather
- * than persisting an anonymous credential.
+ * retry covers transient 5xx/network /user failures; auth and rate-limit failures fail
+ * immediately without hammering GitHub.
  */
 async function fetchGithubIdentity(githubAccessToken: string, signal?: AbortSignal): Promise<{
   email?: string;
@@ -352,7 +495,14 @@ async function fetchGithubIdentity(githubAccessToken: string, signal?: AbortSign
   try {
     const identity = await fetchGithubIdentityOnce(githubAccessToken, signal);
     if (identity.accountId) return identity;
-  } catch { /* retry once below */ }
+  } catch (error) {
+    if (
+      error instanceof GithubCopilotHttpError &&
+      (error.status === 401 || error.status === 403 || error.status === 429)
+    ) {
+      throw error;
+    }
+  }
   await sleep(IDENTITY_RETRY_DELAY_MS, signal);
   const identity = await fetchGithubIdentityOnce(githubAccessToken, signal);
   if (!identity.accountId) {
@@ -366,12 +516,28 @@ async function fetchGithubIdentity(githubAccessToken: string, signal?: AbortSign
  * - `ghr_…` refresh token (expiring-token apps) → renewed via the refresh grant;
  * - `gho_…` access token (classic apps, no refresh token) → re-exchanged directly.
  * The `access` field always holds the short-lived Copilot API token.
+ * When `existingIdentity.accountId` is already persisted on refresh, skip `/user` to avoid
+ * redundant GitHub REST traffic on every 25-minute Copilot token renewal.
  */
 async function credentialsFromGithubAccess(
   githubAccess: string,
   durableGrant: string,
   signal?: AbortSignal,
+  existingIdentity?: { email?: string; accountId?: string },
 ): Promise<OAuthCredentials> {
+  if (existingIdentity?.accountId) {
+    const copilot = await exchangeCopilotToken(githubAccess, signal);
+    return {
+      access: copilot.access,
+      refresh: durableGrant,
+      expires: copilot.expires,
+      apiBaseUrl: copilot.apiBaseUrl,
+      source: "oauth",
+      ...(existingIdentity.email ? { email: existingIdentity.email } : {}),
+      accountId: existingIdentity.accountId,
+    };
+  }
+  assertNotRateLimited(`copilot:${tokenKey(githubAccess)}`, "token exchange");
   const [copilot, identity] = await Promise.all([
     exchangeCopilotToken(githubAccess, signal),
     fetchGithubIdentity(githubAccess, signal),
@@ -419,10 +585,14 @@ export async function loginGithubCopilot(ctrl: OAuthController): Promise<OAuthCr
 export async function refreshGithubCopilotToken(
   refreshToken: string,
   signal?: AbortSignal,
+  credential?: OAuthCredentials,
 ): Promise<OAuthCredentials> {
+  const existingIdentity = credential?.accountId
+    ? { accountId: credential.accountId, ...(credential.email ? { email: credential.email } : {}) }
+    : undefined;
   if (refreshToken.startsWith("ghr_")) {
     const github = await refreshGithubAccessToken(refreshToken, signal);
-    return credentialsFromGithubAccess(github.access, github.refresh, signal);
+    return credentialsFromGithubAccess(github.access, github.refresh, signal, existingIdentity);
   }
-  return credentialsFromGithubAccess(refreshToken, refreshToken, signal);
+  return credentialsFromGithubAccess(refreshToken, refreshToken, signal, existingIdentity);
 }

@@ -314,6 +314,42 @@ test('collector verifies both fixed legacy sources and refuses a forged legacy S
   await assert.rejects(collectPublicationHistory(args), /fixed expected SHA/);
 });
 
+test('collector uses ETag caching on repeated snapshots, backs off on 429, and rejects unknown candidate SHAs before API calls', async t => {
+  const f = collectorFixture(t);
+  let apiCalls = 0;
+  await assert.rejects(collectPublicationHistory({
+    ...f.args,
+    candidateSha: 'e'.repeat(40),
+    fetchImpl: async () => { apiCalls += 1; return new Response(''); },
+  }));
+  assert.equal(apiCalls, 0);
+
+  let tagsCalls = 0;
+  const sleeps = [];
+  const cachedFetch = async (url, options) => {
+    const u = new URL(url);
+    if (u.hostname === 'api.github.com' && u.pathname.endsWith('/tags')) {
+      tagsCalls += 1;
+      if (tagsCalls === 1) {
+        return new Response('', { status: 429, headers: { 'Retry-After': '1' } });
+      }
+      if (tagsCalls === 2) {
+        return new Response(JSON.stringify([...f.refs].map(([v, sha]) => ({ name: `v${v}`, commit: { sha } }))), {
+          status: 200,
+          headers: { ETag: '"tags-v1"' },
+        });
+      }
+      assert.equal(options.headers['If-None-Match'], '"tags-v1"');
+      return new Response(null, { status: 304, headers: { ETag: '"tags-v1"' } });
+    }
+    return f.fetchImpl(url, options);
+  };
+  const res = await collectPublicationHistory({ ...f.args, fetchImpl: cachedFetch, sleep: async ms => sleeps.push(ms) });
+  assert.equal(res.floor.sourceSha, f.second);
+  assert.equal(tagsCalls, 3);
+  assert.equal(sleeps.length, 1);
+});
+
 test('legacy tree evidence rejects other changes, wrong version values, and an uncontained baseline', t => {
   const dir = mkdtempSync(join(tmpdir(),'ocx-legacy-evidence-'));
   t.after(() => rmSync(dir,{recursive:true,force:true}));

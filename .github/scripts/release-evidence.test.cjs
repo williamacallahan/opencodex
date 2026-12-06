@@ -404,3 +404,112 @@ test('filtered searches fail closed beyond GitHub’s 1000-result coverage', asy
   const exact=boundedFixture({runs});
   await assert.rejects(createEvidence(exact.api,exact.policies, IDENT).select('ci',source), /coverage exceeds/);
 });
+
+test('apiClient reuses ETag responses on 304 and retries rate-limited 429/403 responses cleanly', async () => {
+  const { apiClient } = require('./release-evidence.cjs');
+  const original = global.fetch;
+  const requests = [];
+  const sleeps = [];
+  let mode = 'etag';
+  global.fetch = async (url, options) => {
+    requests.push({ url, ifNoneMatch: options.headers['If-None-Match'] });
+    if (mode === 'etag') {
+      if (requests.length === 1) {
+        return new Response(JSON.stringify({ id: 1438951846 }), {
+          status: 200,
+          headers: { ETag: '"repo-v1"' },
+        });
+      }
+      return new Response(null, { status: 304, headers: { ETag: '"repo-v2"' } });
+    }
+    if (mode === 'ratelimit') {
+      if (requests.length === 1) {
+        return new Response('', {
+          status: 429,
+          headers: { 'Retry-After': '1' },
+        });
+      }
+      if (requests.length === 2) {
+        return new Response('', {
+          status: 403,
+          headers: { 'X-RateLimit-Remaining': '0' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response('', { status: 403 });
+  };
+  try {
+    const etagClient = apiClient('williamacallahan/opencodex', 'token', { sleep: async ms => sleeps.push(ms) });
+    assert.deepEqual(await etagClient(''), { id: 1438951846 });
+    assert.deepEqual(await etagClient(''), { id: 1438951846 });
+    assert.equal(requests[1].ifNoneMatch, '"repo-v1"');
+
+    requests.length = 0;
+    mode = 'ratelimit';
+    const rlClient = apiClient('williamacallahan/opencodex', 'token', { sleep: async ms => sleeps.push(ms) });
+    assert.deepEqual(await rlClient(''), { ok: true });
+    assert.equal(requests.length, 3);
+    assert.equal(sleeps.length, 2);
+
+    mode = 'forbidden';
+    await assert.rejects(rlClient('/commits/main'), /failed \(403\)/);
+    assert.equal(sleeps.length, 2);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('createEvidence uses local non-shallow git history and trees before REST compare/tree calls', async () => {
+  const { execFileSync } = require('node:child_process');
+  const { createHash } = require('node:crypto');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocx-evidence-local-git-'));
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    git('init', '-q');
+    git('config', 'user.email', 'fixture@localhost');
+    git('config', 'user.name', 'fixture');
+    fs.mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
+    const wfBytes = Buffer.from('name: ci\n');
+    fs.writeFileSync(path.join(dir, '.github/workflows/ci.yml'), wfBytes);
+    git('add', '.');
+    git('commit', '-qm', 'older');
+    const older = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(dir, 'README.md'), 'second\n');
+    git('add', '.');
+    git('commit', '-qm', 'newer');
+    const newer = git('rev-parse', 'HEAD');
+
+    const { createEvidence, CI_JOBS } = require('./release-evidence.cjs');
+    const blob = createHash('sha1').update(`blob ${wfBytes.length}\0`).update(wfBytes).digest('hex');
+    const policies = [{ kind: 'ci', version: 1, files: { '.github/workflows/ci.yml': blob } }];
+    const jobs = CI_JOBS.map(name => ({ name, status: 'completed', conclusion: 'success' }));
+    const mkRun = (id, head) => ({
+      id, workflow_id: 42, repository: { id: 1438951846 }, head_repository: { id: 1438951846 },
+      event: 'workflow_dispatch', head_branch: 'main', status: 'completed', conclusion: 'success',
+      run_attempt: 1, head_sha: head, display_title: `ocx-ci-v1 lane=all sha=${head}`,
+    });
+    const calls = [];
+    const api = async url => {
+      calls.push(url);
+      if (url === '') return { id: 1438951846, full_name: 'williamacallahan/opencodex', default_branch: 'main' };
+      if (url === '/actions/workflows/ci.yml') return { id: 42, path: '.github/workflows/ci.yml' };
+      if (url === '/commits/main') return { sha: newer };
+      if (url.startsWith('/actions/workflows/42/runs?')) {
+        const head = new URL(url, 'https://fixture.invalid').searchParams.get('head_sha');
+        const list = head ? [older === head ? mkRun(1, older) : null].filter(Boolean) : [mkRun(1, older)];
+        return { total_count: list.length, workflow_runs: list };
+      }
+      if (/^\/actions\/runs\/\d+\/attempts\/1\/jobs\?/.test(url)) return { total_count: jobs.length, jobs };
+      throw new Error(`unexpected REST fallback ${url}`);
+    };
+    assert.deepEqual(
+      await createEvidence(api, policies, IDENT, { useLocalGit: true, repoPath: dir }).select('ci'),
+      { sourceSha: older, ciRunId: 1 },
+    );
+    assert.equal(calls.some(u => u.startsWith('/compare/') || u.startsWith('/git/')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

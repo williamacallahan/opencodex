@@ -107,9 +107,10 @@ async function watchRun(target: ReleaseTarget, id: number): Promise<void> {
 
 async function waitForReleaseWorkflowRun(target: ReleaseTarget, workflowId: number, id: number, startedAt: number): Promise<ReleaseRun> {
   const deadline = Date.now() + 120_000;
+  let pollDelayMs = 2_000;
   while (Date.now() < deadline) {
     const raw = await command(["gh", "run", "list", "--workflow", "release.yml", "--branch", target.defaultBranch,
-      "--repo", target.githubRepo, "--event", "workflow_dispatch", "--limit", "100", "--json", "createdAt,databaseId,headSha,status,url,headBranch,event,workflowDatabaseId"], "Release run lookup");
+      "--repo", target.githubRepo, "--event", "workflow_dispatch", "--limit", "20", "--json", "createdAt,databaseId,headSha,status,url,headBranch,event,workflowDatabaseId"], "Release run lookup");
     const matching = parseRuns(raw).filter(run => run?.databaseId === id);
     if (matching.length > 1) throw new Error("Release run lookup returned duplicate run IDs");
     const run = matching[0];
@@ -123,7 +124,10 @@ async function waitForReleaseWorkflowRun(target: ReleaseTarget, workflowId: numb
       }
       return run;
     }
-    await Bun.sleep(2_000);
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    await Bun.sleep(Math.min(pollDelayMs, remainingMs));
+    pollDelayMs = Math.min(pollDelayMs * 2, 10_000);
   }
   throw new Error(`Timed out locating release run ${id}; inspect Actions manually before retrying`);
 }

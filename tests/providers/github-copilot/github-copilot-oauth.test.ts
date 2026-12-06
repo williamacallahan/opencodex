@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   buildGithubDeviceVerifyUrl,
+  clearGithubCopilotCachesForTests,
   githubCopilotHttpError,
   isAllowedGithubDeviceVerifyUrl,
   loginGithubCopilot,
@@ -13,6 +14,7 @@ import type { OAuthController } from "../../../src/oauth/types";
 const realFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = realFetch;
+  clearGithubCopilotCachesForTests();
 });
 
 const GH_ACCESS = "gho_fixture_access_DO_NOT_LEAK";
@@ -309,6 +311,86 @@ describe("github-copilot security repairs (absorb hardening)", () => {
     const cred = await refreshGithubCopilotToken(GH_ACCESS);
     expect(cred.accountId).toBe("99");
     expect(userCalls).toBe(2);
+  });
+
+  test("refresh skips api.github.com/user when accountId is already cached on stored credential", async () => {
+    const { calls } = routeFetch((url) => {
+      if (url.includes("/copilot_internal/v2/token")) {
+        return new Response(JSON.stringify({ token: COPILOT_TOKEN, refresh_in: 1500 }), { status: 200 });
+      }
+      throw new Error(`unexpected lookup: ${url}`);
+    });
+
+    const cred = await refreshGithubCopilotToken(GH_ACCESS, undefined, {
+      access: "old",
+      refresh: GH_ACCESS,
+      expires: 0,
+      accountId: "42",
+    });
+    expect(cred.accountId).toBe("42");
+    expect(cred.access).toBe(COPILOT_TOKEN);
+    expect(calls).toEqual(["https://api.github.com/copilot_internal/v2/token"]);
+  });
+
+  test("identity lookup sends If-None-Match ETag and reuses 304 responses", async () => {
+    let seenIfNoneMatch: string | null = null;
+    let userCalls = 0;
+    routeFetch((url, init) => {
+      if (url.includes("/copilot_internal/v2/token")) {
+        return new Response(JSON.stringify({ token: COPILOT_TOKEN, refresh_in: 1500 }), { status: 200 });
+      }
+      if (url.includes("api.github.com/user")) {
+        userCalls += 1;
+        if (userCalls === 1) {
+          return new Response(JSON.stringify({ id: 77 }), { status: 200, headers: { ETag: '"u-v1"' } });
+        }
+        seenIfNoneMatch = new Headers(init?.headers).get("If-None-Match");
+        return new Response(null, { status: 304, headers: { ETag: '"u-v1"' } });
+      }
+      return new Response("no", { status: 404 });
+    });
+
+    const first = await refreshGithubCopilotToken(GH_ACCESS);
+    const second = await refreshGithubCopilotToken(GH_ACCESS);
+    expect(first.accountId).toBe("77");
+    expect(second.accountId).toBe("77");
+    expect(seenIfNoneMatch).toBe('"u-v1"');
+  });
+
+  test("handles 403 and 429 with backoff without retrying /user or leaking response text", async () => {
+    const { calls } = routeFetch((url) => {
+      if (url.includes("/copilot_internal/v2/token")) {
+        return new Response(`rate limited ${GH_ACCESS}`, {
+          status: 429,
+          headers: { "Retry-After": "120" },
+        });
+      }
+      return new Response(`unexpected ${url}`, { status: 403 });
+    });
+
+    await expect(refreshGithubCopilotToken(GH_ACCESS)).rejects.toThrow("GitHub Copilot token exchange failed (429)");
+    const callsAfterFirst = calls.length;
+    await expect(refreshGithubCopilotToken(GH_ACCESS)).rejects.toThrow("GitHub Copilot token exchange failed (429)");
+    // Second call fails fast from backoff without hitting GitHub again.
+    expect(calls).toHaveLength(callsAfterFirst);
+
+    clearGithubCopilotCachesForTests();
+    let identityCalls = 0;
+    routeFetch((url) => {
+      if (url.includes("/copilot_internal/v2/token")) {
+        return new Response(JSON.stringify({ token: COPILOT_TOKEN, refresh_in: 1500 }), { status: 200 });
+      }
+      if (url.includes("api.github.com/user")) {
+        identityCalls += 1;
+        return new Response(`abuse rate limit ${GH_ACCESS}`, {
+          status: 403,
+          headers: { "X-RateLimit-Remaining": "0" },
+        });
+      }
+      return new Response("no", { status: 404 });
+    });
+    await expect(refreshGithubCopilotToken(GH_ACCESS)).rejects.toThrow("GitHub Copilot identity lookup failed (403)");
+    expect(identityCalls).toBe(1);
   });
 });
 

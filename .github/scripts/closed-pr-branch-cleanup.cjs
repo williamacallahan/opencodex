@@ -21,6 +21,199 @@ const DISPOSABLE_BRANCH_PREFIXES = Object.freeze(["codex/", "ingw/"]);
 
 /** Default grace period before a closed PR's head branch becomes eligible. */
 const DEFAULT_GRACE_DAYS = 14;
+const DEFAULT_MAX_PAGES = 100;
+const DEFAULT_MAX_CLOSED_BRANCH_QUERIES = 25;
+const DEFAULT_MAX_CLOSED_FALLBACK_PAGES = 50;
+const DEFAULT_MAX_DELETIONS_PER_RUN = 100;
+const MAX_RATE_LIMIT_RETRIES = 3;
+const MAX_RATE_LIMIT_DELAY_MS = 15_000;
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function headerFrom(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === "function") return headers.get(name);
+  const direct = headers[name] ?? headers[name.toLowerCase()];
+  return direct !== undefined && direct !== null ? String(direct) : null;
+}
+
+function isRateLimitError(err) {
+  const status = err && (err.status ?? (err.response && err.response.status));
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const headers = err && (err.response && err.response.headers ? err.response.headers : err.headers);
+  return (
+    headerFrom(headers, "x-ratelimit-remaining") === "0" ||
+    Boolean(headerFrom(headers, "retry-after")) ||
+    /rate\s*limit/i.test(String(err && err.message ? err.message : ""))
+  );
+}
+
+function rateLimitDelayMs(err, attempt, nowMs = Date.now()) {
+  const headers = err && (err.response && err.response.headers ? err.response.headers : err.headers);
+  const retryAfter = headerFrom(headers, "retry-after");
+  let rawMs;
+  if (retryAfter !== null) {
+    const sec = Number(retryAfter);
+    if (Number.isFinite(sec) && sec >= 0) {
+      rawMs = sec * 1000;
+    } else {
+      const parsed = Date.parse(retryAfter);
+      if (Number.isFinite(parsed)) rawMs = Math.max(0, parsed - nowMs);
+    }
+  }
+  if (rawMs === undefined && headerFrom(headers, "x-ratelimit-remaining") === "0") {
+    const resetSec = Number(headerFrom(headers, "x-ratelimit-reset"));
+    if (Number.isFinite(resetSec)) rawMs = Math.max(0, resetSec * 1000 - nowMs + 1000);
+  }
+  if (rawMs === undefined) rawMs = 1000 * Math.pow(2, attempt);
+  return Math.max(250, Math.min(MAX_RATE_LIMIT_DELAY_MS, rawMs));
+}
+
+async function withGitHubRetry(fn, { sleep = defaultSleep, maxRetries = MAX_RATE_LIMIT_RETRIES } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt < maxRetries && isRateLimitError(err)) {
+        await sleep(rateLimitDelayMs(err, attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function boundedListPages(fetchPage, { maxPages = DEFAULT_MAX_PAGES, sleep = defaultSleep, onTruncated } = {}) {
+  const items = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const response = await withGitHubRetry(() => fetchPage(page), { sleep });
+    const data = Array.isArray(response && response.data) ? response.data : [];
+    items.push(...data);
+    if (data.length < 100) return items;
+  }
+  if (typeof onTruncated === "function") onTruncated(maxPages);
+  return items;
+}
+
+function mapPullRequest(pr) {
+  return {
+    number: pr.number,
+    state: String(pr.state || "").toUpperCase(),
+    merged: Boolean(pr.merged_at),
+    closedAt: pr.closed_at,
+    headRefName: pr.head && pr.head.ref,
+    // The tip this PR actually pointed at. Without it the planner cannot
+    // tell a genuinely abandoned branch from a name someone reused, and
+    // keeps the branch instead of deleting it.
+    headRefOid: pr.head && pr.head.sha,
+    baseRefName: pr.base && pr.base.ref,
+    // A fork head lives in the contributor's repository. Comparing
+    // repo ids (not names) keeps a same-name fork from looking local.
+    isCrossRepository: !pr.head || !pr.head.repo || !pr.base || !pr.base.repo || pr.head.repo.id !== pr.base.repo.id,
+  };
+}
+
+/**
+ * Fetches live branches first so PR endpoints are skipped completely when no
+ * disposable branches exist, and otherwise queries bounded open PRs plus
+ * targeted closed PRs per disposable head before falling back to bounded pages.
+ */
+async function collectClosedPrCleanupInputs({
+  github,
+  owner,
+  repo,
+  core,
+  maxPages = DEFAULT_MAX_PAGES,
+  maxClosedBranchQueries = DEFAULT_MAX_CLOSED_BRANCH_QUERIES,
+  maxClosedFallbackPages = DEFAULT_MAX_CLOSED_FALLBACK_PAGES,
+  sleep = defaultSleep,
+}) {
+  const rawBranches = await boundedListPages(
+    (page) => github.rest.repos.listBranches({ owner, repo, per_page: 100, page }),
+    {
+      maxPages,
+      sleep,
+      onTruncated: (limit) => core && core.warning && core.warning(`branch listing reached maxPages (${limit})`),
+    },
+  );
+  const branches = rawBranches.map((branch) => ({
+    name: branch.name,
+    oid: branch.commit && branch.commit.sha,
+  }));
+  const protectedByGitHub = new Set(
+    rawBranches.filter((branch) => branch.protected).map((branch) => branch.name),
+  );
+  const disposableBranches = rawBranches.filter(
+    (branch) =>
+      !protectedByGitHub.has(branch.name) &&
+      !isProtectedBranch(branch.name) &&
+      DISPOSABLE_BRANCH_PREFIXES.some((prefix) => branch.name.startsWith(prefix)),
+  );
+
+  if (disposableBranches.length === 0) {
+    if (core && core.info) core.info("No disposable candidate branches present; skipping pull request lookup.");
+    return { branches, protectedByGitHub, pullRequests: [] };
+  }
+
+  const byNumber = new Map();
+  const recordPrs = (list) => {
+    for (const pr of list) {
+      if (pr && Number.isFinite(Number(pr.number))) {
+        byNumber.set(pr.number, mapPullRequest(pr));
+      }
+    }
+  };
+
+  const openPulls = await boundedListPages(
+    (page) => github.rest.pulls.list({ owner, repo, state: "open", per_page: 100, page }),
+    {
+      maxPages,
+      sleep,
+      onTruncated: (limit) => core && core.warning && core.warning(`open pull-request listing reached maxPages (${limit})`),
+    },
+  );
+  recordPrs(openPulls);
+
+  if (disposableBranches.length <= maxClosedBranchQueries) {
+    for (const branch of disposableBranches) {
+      const closedForHead = await boundedListPages(
+        (page) =>
+          github.rest.pulls.list({
+            owner,
+            repo,
+            state: "closed",
+            head: `${owner}:${branch.name}`,
+            per_page: 100,
+            page,
+          }),
+        { maxPages: 10, sleep },
+      );
+      recordPrs(closedForHead);
+    }
+  } else {
+    const closedPulls = await boundedListPages(
+      (page) =>
+        github.rest.pulls.list({
+          owner,
+          repo,
+          state: "closed",
+          sort: "updated",
+          direction: "desc",
+          per_page: 100,
+          page,
+        }),
+      {
+        maxPages: maxClosedFallbackPages,
+        sleep,
+        onTruncated: (limit) =>
+          core && core.warning && core.warning(`closed pull-request listing reached maxPages (${limit})`),
+      },
+    );
+    recordPrs(closedPulls);
+  }
+
+  return { branches, protectedByGitHub, pullRequests: [...byNumber.values()] };
+}
 
 function normalizeBranchName(value) {
   // Git permits non-ASCII whitespace in ref names, while String#trim removes
@@ -236,9 +429,13 @@ function planClosedPrBranchDeletions({
 
 module.exports = {
   DEFAULT_GRACE_DAYS,
+  DEFAULT_MAX_DELETIONS_PER_RUN,
   DISPOSABLE_BRANCH_PREFIXES,
   KEEP_REASONS,
   PROTECTED_BRANCHES,
+  boundedListPages,
+  collectClosedPrCleanupInputs,
   isProtectedBranch,
   planClosedPrBranchDeletions,
+  withGitHubRetry,
 };

@@ -6,6 +6,7 @@ import {
   resolveTrustedGhExecutable,
   starRepository,
   STAR_REPO,
+  type GhResult,
   type StarDeps,
 } from "../../src/github/star-state";
 
@@ -54,10 +55,10 @@ const GH_HOSTNAME = "github.com";
 
 /**
  * Fake `gh` runner. `script` maps a command shape to its result so a test can say
- * "auth is fine but the star read 404s" without spawning a process.
+ * "api answered 404" without spawning a process.
  */
 function ghDeps(
-  script: (args: string[]) => { status: number | null } | null,
+  script: (args: string[]) => GhResult | null,
   clock: { now: number } = { now: 1_000 },
 ): StarDeps & { calls: GhCall[] } {
   const calls: GhCall[] = [];
@@ -67,25 +68,26 @@ function ghDeps(
       calls.push({ args, timeoutMs });
       const result = script(args);
       if (!result) return null;
-      return { status: result.status };
+      return result;
     },
     nowMs: () => clock.now,
   };
 }
-
-const isAuthCall = (args: string[]) => args[0] === "auth";
 
 afterEach(() => {
   invalidateStarStatusCache();
 });
 
 describe("probeStarState", () => {
-  test("reports unauthenticated and never asks about the star when gh is logged out", async () => {
-    const deps = ghDeps(args => (isAuthCall(args) ? { status: 1 } : { status: 0 }));
-    expect(await probeStarState(deps)).toBe("unauthenticated");
-    // A star read on a logged-out CLI would 401 and be indistinguishable from "not starred".
-    expect(deps.calls).toHaveLength(1);
-    expect(deps.calls[0].args).toEqual(["auth", "status", "--hostname", GH_HOSTNAME]);
+  test("reports unauthenticated on a single gh api call when gh exits 4 locally or answers 401", async () => {
+    const loggedOut = ghDeps(() => ({ status: 4, stdout: "" }));
+    expect(await probeStarState(loggedOut)).toBe("unauthenticated");
+    expect(loggedOut.calls).toHaveLength(1);
+    expect(loggedOut.calls[0].args).toEqual(["api", "-i", "--hostname", GH_HOSTNAME, `/user/starred/${STAR_REPO}`]);
+
+    const unauthorized = ghDeps(() => ({ status: 1, stdout: "HTTP/2.0 401 Unauthorized\r\n\r\n" }));
+    expect(await probeStarState(unauthorized)).toBe("unauthenticated");
+    expect(unauthorized.calls).toHaveLength(1);
   });
 
   test("reports unauthenticated when gh is not installed at all", async () => {
@@ -93,12 +95,12 @@ describe("probeStarState", () => {
     expect(await probeStarState(deps)).toBe("unauthenticated");
   });
 
-  test("maps a 204 star read to starred and a non-zero exit to not-starred", async () => {
-    const starred = ghDeps(args => ({ status: isAuthCall(args) ? 0 : 0 }));
+  test("maps 204/0 to starred and 404/non-zero to not-starred", async () => {
+    const starred = ghDeps(() => ({ status: 0, stdout: 'HTTP/2.0 204 No Content\r\nETag: "abc"\r\n\r\n' }));
     expect(await probeStarState(starred)).toBe("starred");
-    expect(starred.calls[1].args).toEqual(["api", "--hostname", GH_HOSTNAME, `/user/starred/${STAR_REPO}`]);
+    expect(starred.calls[0].args).toEqual(["api", "-i", "--hostname", GH_HOSTNAME, `/user/starred/${STAR_REPO}`]);
 
-    const notStarred = ghDeps(args => ({ status: isAuthCall(args) ? 0 : 1 }));
+    const notStarred = ghDeps(() => ({ status: 1, stdout: "HTTP/2.0 404 Not Found\r\n\r\n" }));
     expect(await probeStarState(notStarred)).toBe("not-starred");
   });
 
@@ -127,18 +129,91 @@ describe("getStarStatus caching", () => {
     const deps = ghDeps(() => ({ status: 0 }));
     const [a, b, c] = await Promise.all([getStarStatus(deps), getStarStatus(deps), getStarStatus(deps)]);
     expect([a.state, b.state, c.state]).toEqual(["starred", "starred", "starred"]);
-    // auth + api, once — not three times.
-    expect(deps.calls).toHaveLength(2);
+    // Single `gh api -i` probe, once — not three times and no `gh auth status` round trip.
+    expect(deps.calls).toHaveLength(1);
   });
 
-  test("re-probes once the TTL has elapsed", async () => {
+  test("re-probes once the TTL has elapsed for not-starred and keeps starred cached longer", async () => {
     const clock = { now: 1_000 };
-    const deps = ghDeps(args => ({ status: isAuthCall(args) ? 0 : 1 }), clock);
-    expect((await getStarStatus(deps)).state).toBe("not-starred");
-    const afterFirst = deps.calls.length;
+    const notStarredDeps = ghDeps(() => ({ status: 1, stdout: "HTTP/2.0 404 Not Found\r\n\r\n" }), clock);
+    expect((await getStarStatus(notStarredDeps)).state).toBe("not-starred");
+    const afterNotStarred = notStarredDeps.calls.length;
     clock.now += 11 * 60_000;
-    expect((await getStarStatus(deps)).state).toBe("not-starred");
-    expect(deps.calls.length).toBeGreaterThan(afterFirst);
+    expect((await getStarStatus(notStarredDeps)).state).toBe("not-starred");
+    expect(notStarredDeps.calls.length).toBeGreaterThan(afterNotStarred);
+
+    invalidateStarStatusCache();
+    const starredDeps = ghDeps(() => ({ status: 0, stdout: 'HTTP/2.0 204 No Content\r\nETag: "star-1"\r\n\r\n' }), clock);
+    expect((await getStarStatus(starredDeps)).state).toBe("starred");
+    clock.now += 30 * 60_000;
+    expect((await getStarStatus(starredDeps)).state).toBe("starred");
+    expect(starredDeps.calls).toHaveLength(1);
+    clock.now += 31 * 60_000;
+    expect((await getStarStatus(starredDeps)).state).toBe("starred");
+    expect(starredDeps.calls).toHaveLength(2);
+  });
+
+  test("sends If-None-Match after TTL expiry and refreshes TTL on HTTP 304", async () => {
+    const clock = { now: 1_000 };
+    let callIndex = 0;
+    const deps = ghDeps(() => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return { status: 0, stdout: 'HTTP/2.0 204 No Content\r\nETag: W/"tag-v1"\r\n\r\n' };
+      }
+      return { status: 0, stdout: 'HTTP/2.0 304 Not Modified\r\nETag: W/"tag-v2"\r\n\r\n' };
+    }, clock);
+
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    clock.now += 61 * 60_000;
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    expect(deps.calls[1].args).toEqual([
+      "api", "-i", "--hostname", GH_HOSTNAME, "-H", 'If-None-Match: W/"tag-v1"', `/user/starred/${STAR_REPO}`,
+    ]);
+
+    // 304 refreshed the TTL, so a read 10 minutes later is still cached.
+    clock.now += 10 * 60_000;
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    expect(deps.calls).toHaveLength(2);
+
+    // Next expiry sends updated ETag W/"tag-v2".
+    clock.now += 51 * 60_000;
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    expect(deps.calls[2].args).toContain('If-None-Match: W/"tag-v2"');
+  });
+
+  test("backs off on HTTP 403/429 using Retry-After or rate-limit headers and preserves known state", async () => {
+    const clock = { now: 100_000 };
+    let phase = 0;
+    const deps = ghDeps(() => {
+      phase += 1;
+      if (phase === 1) {
+        return { status: 0, stdout: 'HTTP/2.0 204 No Content\r\nETag: "t1"\r\n\r\n' };
+      }
+      if (phase === 2) {
+        return {
+          status: 1,
+          stdout: "HTTP/2.0 429 Too Many Requests\r\nRetry-After: 180\r\nX-RateLimit-Remaining: 0\r\n\r\n",
+        };
+      }
+      return { status: 0, stdout: 'HTTP/2.0 304 Not Modified\r\nETag: "t1"\r\n\r\n' };
+    }, clock);
+
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    clock.now += 61 * 60_000;
+    // Rate limited on refresh: preserves known "starred" state instead of flipping to unauthenticated.
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    expect(deps.calls).toHaveLength(2);
+
+    // Within 180s Retry-After window: skips spawning `gh`.
+    clock.now += 120_000;
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    expect(deps.calls).toHaveLength(2);
+
+    // Past Retry-After window: resumes normal conditional probe.
+    clock.now += 61_000;
+    expect((await getStarStatus(deps)).state).toBe("starred");
+    expect(deps.calls).toHaveLength(3);
   });
 
   test("exposes the repo slug and URL the sidebar links to", async () => {
@@ -161,7 +236,6 @@ describe("starRepository", () => {
       async runGh(args) {
         calls.push(args);
         if (args.includes("PUT")) { sawStarWrite = true; return { status: 0 }; }
-        if (args[0] === "auth") return { status: 0 };
         // The star READ blocks until the test releases it, and reports the pre-star truth.
         if (!sawStarWrite) await readGate;
         return { status: 1 };
@@ -185,7 +259,7 @@ describe("starRepository", () => {
     expect(result.ok).toBe(true);
     expect(result.status.state).toBe("starred");
     expect(deps.calls.at(-1)?.args).toEqual([
-      "api", "--hostname", GH_HOSTNAME, "-X", "PUT", `/user/starred/${STAR_REPO}`,
+      "api", "-i", "--hostname", GH_HOSTNAME, "-X", "PUT", `/user/starred/${STAR_REPO}`,
     ]);
 
     const callsAfterWrite = deps.calls.length;
@@ -193,8 +267,8 @@ describe("starRepository", () => {
     expect(deps.calls).toHaveLength(callsAfterWrite);
   });
 
-  test("reports unauthenticated without attempting the write", async () => {
-    const deps = ghDeps(args => (isAuthCall(args) ? { status: 1 } : { status: 0 }));
+  test("reports unauthenticated on single call when gh exits 4 or answers 401", async () => {
+    const deps = ghDeps(() => ({ status: 4, stdout: "" }));
     const result = await starRepository(deps);
     expect(result.ok).toBe(false);
     expect(result.status.state).toBe("unauthenticated");
@@ -203,7 +277,7 @@ describe("starRepository", () => {
   });
 
   test("reports a fixed code on failure and never forwards gh output", async () => {
-    const deps = ghDeps(args => (isAuthCall(args) ? { status: 0 } : { status: 1 }));
+    const deps = ghDeps(() => ({ status: 1 }));
     const result = await starRepository(deps);
     expect(result.ok).toBe(false);
     expect(result.status.state).toBe("not-starred");

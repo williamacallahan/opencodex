@@ -122,3 +122,27 @@ test('a repository whose id or name differs from the runner identity is rejected
   f.data.release={id:99,tag_name:`v${version}`,draft:true,prerelease:false,assets:[]};
   await assert.rejects(collectResumeDecision({...f.args,assetReceipt:{...f.data.receipt,repo:'lidge-jun/opencodex'}}),/receipt/i);
 });
+
+test('resume check reuses 304 ETag responses across double read and backs off on HTTP 429', async () => {
+  const f = fixture();
+  let tagReads = 0;
+  const sleeps = [];
+  const cachedFetch = async (url, options) => {
+    if (url.endsWith('/tags?per_page=100&page=1')) {
+      tagReads += 1;
+      if (tagReads === 1) {
+        return new Response('', { status: 429, headers: { 'Retry-After': '1' } });
+      }
+      if (tagReads === 2) {
+        return new Response(JSON.stringify(f.data.tags), { status: 200, headers: { ETag: '"resume-tags-v1"' } });
+      }
+      assert.equal(options.headers['If-None-Match'], '"resume-tags-v1"');
+      return new Response(null, { status: 304, headers: { ETag: '"resume-tags-v1"' } });
+    }
+    return f.args.fetchImpl(url, options);
+  };
+  const decision = await collectResumeDecision({ ...f.args, fetchImpl: cachedFetch, sleep: async ms => sleeps.push(ms) });
+  assert.equal(decision.tagExists, true);
+  assert.equal(tagReads, 3);
+  assert.equal(sleeps.length, 1);
+});

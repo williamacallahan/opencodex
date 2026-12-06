@@ -49,7 +49,12 @@ jobs:
         with:
           script: |
             const path = require("node:path");
-            const { planClosedPrBranchDeletions } = require(
+            const {
+              DEFAULT_MAX_DELETIONS_PER_RUN,
+              collectClosedPrCleanupInputs,
+              planClosedPrBranchDeletions,
+              withGitHubRetry,
+            } = require(
               path.join(process.cwd(), ".github", "scripts", "closed-pr-branch-cleanup.cjs"),
             );
 
@@ -57,41 +62,12 @@ jobs:
             const dryRun = String(process.env.DRY_RUN || "").toLowerCase() === "true";
             const graceDays = Number(process.env.GRACE_DAYS || "14");
 
-            const rawPulls = await github.paginate(github.rest.pulls.list, {
+            const { branches, protectedByGitHub, pullRequests } = await collectClosedPrCleanupInputs({
+              github,
               owner,
               repo,
-              state: "all",
-              per_page: 100,
+              core,
             });
-            const pullRequests = rawPulls.map((pr) => ({
-              number: pr.number,
-              state: String(pr.state || "").toUpperCase(),
-              merged: Boolean(pr.merged_at),
-              closedAt: pr.closed_at,
-              headRefName: pr.head && pr.head.ref,
-              // The tip this PR actually pointed at. Without it the planner cannot
-              // tell a genuinely abandoned branch from a name someone reused, and
-              // keeps the branch instead of deleting it.
-              headRefOid: pr.head && pr.head.sha,
-              baseRefName: pr.base && pr.base.ref,
-              // A fork head lives in the contributor's repository. Comparing
-              // repo ids (not names) keeps a same-name fork from looking local.
-              isCrossRepository:
-                !pr.head || !pr.head.repo || pr.head.repo.id !== pr.base.repo.id,
-            }));
-
-            const rawBranches = await github.paginate(github.rest.repos.listBranches, {
-              owner,
-              repo,
-              per_page: 100,
-            });
-            const branches = rawBranches.map((branch) => ({
-              name: branch.name,
-              oid: branch.commit && branch.commit.sha,
-            }));
-            const protectedByGitHub = new Set(
-              rawBranches.filter((branch) => branch.protected).map((branch) => branch.name),
-            );
 
             const { deletions, keeps } = planClosedPrBranchDeletions({
               pullRequests,
@@ -109,8 +85,14 @@ jobs:
             }
 
             let deleted = 0;
+            let capped = false;
             const failures = [];
             for (const entry of deletions) {
+              if (!dryRun && deleted >= DEFAULT_MAX_DELETIONS_PER_RUN) {
+                capped = true;
+                core.info(`stopped after ${DEFAULT_MAX_DELETIONS_PER_RUN} deletions; remaining branches wait for the next run`);
+                break;
+              }
               // Branch protection is authoritative over any plan this job made.
               if (protectedByGitHub.has(entry.branch)) {
                 core.info(`skip ${entry.branch}: branch protection`);
@@ -122,11 +104,13 @@ jobs:
                 continue;
               }
               try {
-                await github.rest.git.deleteRef({
-                  owner,
-                  repo,
-                  ref: `heads/${entry.branch}`,
-                });
+                await withGitHubRetry(() =>
+                  github.rest.git.deleteRef({
+                    owner,
+                    repo,
+                    ref: `heads/${entry.branch}`,
+                  }),
+                );
                 deleted += 1;
                 core.info(`deleted ${entry.branch} (closed: ${prs})`);
               } catch (err) {
@@ -144,7 +128,7 @@ jobs:
               .addRaw(
                 dryRun
                   ? `Dry run: ${deletions.length} branch(es) eligible.`
-                  : `Deleted ${deleted} of ${deletions.length} eligible branch(es).`,
+                  : `Deleted ${deleted} of ${deletions.length} eligible branch(es)${capped ? ` (capped at ${DEFAULT_MAX_DELETIONS_PER_RUN})` : ""}.`,
               )
               .addRaw(` Kept ${keeps.length} branch(es).`);
             await core.summary.write();
