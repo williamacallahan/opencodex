@@ -1,21 +1,21 @@
-/**
- * Copy missing keys from en.ts into de/fr/ko/zh/zh-TW/ru/ja/tr (English fallback for new keys).
- */
+/** Fill missing base-dictionary keys from English without overwriting shared translations. */
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
 import { en } from "../src/i18n/en.ts";
+import { LOCALES } from "../src/i18n/shared.ts";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-
-for (const loc of ["de", "fr", "ko", "zh", "zh-TW", "ru", "ja", "tr"]) {
-  const path = join(root, "src", "i18n", `${loc}.ts`);
-  let text = readFileSync(path, "utf8");
-  const missing = Object.entries(en).filter(([key]) => !text.includes(`"${key}":`));
+for (const { code } of LOCALES) {
+  if (code === "en") continue;
+  const source = new URL(`../src/i18n/${code}.ts`, import.meta.url);
+  const baseCatalog = (await import(source.href))[code.replaceAll("-", "")];
+  if (!baseCatalog || typeof baseCatalog !== "object") throw new Error(`${code}: missing base dictionary`);
+  const missing = Object.entries(en).filter(([key]) => !Object.hasOwn(baseCatalog, key));
+  const path = fileURLToPath(source);
   if (missing.length === 0) {
-    console.log(`${loc}: up to date`);
+    console.log(`${code}: up to date`);
     continue;
   }
+  let text = readFileSync(path, "utf8");
   const block = missing
     .map(([key, value]) => `  "${key}": ${JSON.stringify(value)},`)
     .join("\n");
@@ -29,5 +29,5 @@ for (const loc of ["de", "fr", "ko", "zh", "zh-TW", "ru", "ja", "tr"]) {
   }
 
   writeFileSync(path, text);
-  console.log(`${loc}: added ${missing.length} keys`);
+  console.log(`${code}: added ${missing.length} keys`);
 }
