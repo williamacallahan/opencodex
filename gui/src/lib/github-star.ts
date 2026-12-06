@@ -49,22 +49,19 @@ export async function fetchStarStatus(apiBase: string, signal: AbortSignal): Pro
   return data;
 }
 
-/**
- * Reuses an active/in-flight sidebar star resource or fresh session cache before issuing
- * a standalone `GET /api/github/star` from desktop onboarding.
- */
+function isFreshStarStatus(status: StarStatus | undefined, observedAt: number | null | undefined): boolean {
+  return typeof observedAt === "number" && Date.now() - observedAt < starStaleAfterMs(status);
+}
+
+/** Waits for the sidebar read, but only a fresh observation can skip the standalone GET. */
 export async function readStarStatusForOnboarding(apiBase: string, signal: AbortSignal): Promise<StarStatus | null> {
   const active = await awaitActiveClientResourceData<StarStatus>(starResourceKey(apiBase), signal);
   if (signal.aborted) return null;
-  if (active.hit) {
+  if (active.hit && isFreshStarStatus(active.data, active.observedAt)) {
     return active.data ?? {};
   }
   const cached = readStarSessionCacheEntry(apiBase);
-  if (
-    cached &&
-    typeof cached.cachedAt === "number" &&
-    Date.now() - cached.cachedAt < starStaleAfterMs(cached.data)
-  ) {
+  if (cached && isFreshStarStatus(cached.data, cached.cachedAt)) {
     return cached.data;
   }
   try {

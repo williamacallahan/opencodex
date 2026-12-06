@@ -11,10 +11,17 @@ export type ResourceSnapshot<T> = {
    * without blanking the surface.
    */
   refreshing: boolean;
-  /** Set once a fetch resolved successfully for this key. Survives later failures. */
+  /** A result or seed was published for display. Survives later failures. */
   hasSucceeded: boolean;
   /** False when the latest settled attempt failed, so stale-but-shown differs from healthy. */
   lastAttemptOk: boolean;
+};
+
+type ResourcePublication = {
+  kind: "observation" | "fallback-seed";
+  /** Epoch ms for revisit scheduling; for a fallback seed this is not its observation time. */
+  at: number;
+  revalidateOnSubscribe: boolean;
 };
 
 type Store<T> = {
@@ -45,17 +52,7 @@ type Store<T> = {
   /** Subscriber that started the current in-flight request (if any). */
   inflightOwner: (() => void) | null;
   generation: number;
-  /**
-   * Set when `setClientResourceData` publishes while nobody is subscribed (session-cache
-   * seed). The first subscribe must quiet-revalidate; otherwise mount never fetches and
-   * seeded rows stay indefinitely stale with `lastAttemptOk: true`.
-   */
-  seedNeedsRevalidate: boolean;
-  /**
-   * When the current data last settled successfully (epoch ms). Drives staleAfterMs
-   * for in-page re-subscribes; a seed carries its own age instead.
-   */
-  lastSettledAt: number | undefined;
+  publication: ResourcePublication | undefined;
 };
 
 /**
@@ -109,8 +106,7 @@ function getStore<T>(key: string): Store<T> {
       inflight: null,
       inflightOwner: null,
       generation: 0,
-      seedNeedsRevalidate: false,
-      lastSettledAt: undefined,
+      publication: undefined,
     };
     stores.set(key, store);
   }
@@ -119,6 +115,18 @@ function getStore<T>(key: string): Store<T> {
 
 function emit<T>(store: Store<T>) {
   for (const listener of store.listeners) listener();
+}
+
+function recordPublication<T>(store: Store<T>, payload: T, publication: ResourcePublication) {
+  store.publication = publication;
+  store.snapshot = {
+    data: payload,
+    error: undefined,
+    loading: false,
+    refreshing: false,
+    hasSucceeded: true,
+    lastAttemptOk: true,
+  };
 }
 
 /**
@@ -366,7 +374,7 @@ async function runFetch<T>(
   emit(store);
 
   try {
-    const data = await Promise.race([
+    const payload = await Promise.race([
       fetcher(controller.signal),
       new Promise<never>((resolve, reject) => {
         controller.signal.addEventListener("abort", () => {
@@ -378,24 +386,15 @@ async function runFetch<T>(
       }),
     ]);
     if (gen !== store.generation || controller.signal.aborted) return;
-    // Cleared on settle (not at subscribe) so StrictMode's aborted first mount still revalidates.
-    store.seedNeedsRevalidate = false;
     invalidatedKeys.delete(store.key);
-    store.lastSettledAt = Date.now();
-    store.snapshot = {
-      data,
-      error: undefined,
-      loading: false,
-      refreshing: false,
-      hasSucceeded: true,
-      lastAttemptOk: true,
-    };
+    recordPublication(store, payload, { kind: "observation", at: Date.now(), revalidateOnSubscribe: false });
   } catch (error) {
     if (gen !== store.generation) return;
     // Owner aborts (replace/unmount) never settle; only the deadline and real
     // fetcher rejections reach the failure path.
     if (controller.signal.aborted && !timedOut) return;
-    store.seedNeedsRevalidate = false;
+    // A settled failure clears the mount retry without validating the retained seed.
+    if (store.publication) store.publication.revalidateOnSubscribe = false;
     store.snapshot = {
       ...store.snapshot,
       // Normalize so a loader that rejects with `undefined` still reads as a failure.
@@ -489,10 +488,11 @@ function subscribeResource<T>(
   if (store.subscriberCount === 1) {
     // A surviving store (in-page enabled-gate churn) revalidates quietly once its data
     // ages past the window; cached data stays on screen while it runs.
+    const { publication } = store;
     const stale = typeof staleAfterMs === "number"
-      && store.lastSettledAt !== undefined
-      && Date.now() - store.lastSettledAt > staleAfterMs;
-    if (store.snapshot.data === undefined || store.seedNeedsRevalidate || invalidatedKeys.has(key) || stale) {
+      && publication !== undefined
+      && Date.now() - publication.at > staleAfterMs;
+    if (store.snapshot.data === undefined || publication?.revalidateOnSubscribe || invalidatedKeys.has(key) || stale) {
       void runFetch(store, fetcher, { replaceInflight: true, owner: onStoreChange, deadlineMs });
     }
   }
@@ -544,7 +544,7 @@ export interface ClientResourceOptions<T = unknown> {
   /**
    * Optional seed applied once before the first subscribe (session-cache revisit).
    * Lives in the store — not a render-time ref — so React Compiler / react-hooks/refs
-   * stay quiet while the mount fetch still quiet-revalidates via `seedNeedsRevalidate`.
+   * stay quiet while the store can still revalidate the seed on mount.
    */
   initialData?: T;
   /**
@@ -567,16 +567,15 @@ export interface ClientResourceOptions<T = unknown> {
 }
 
 /** Seed an empty, unsubscribed store. No-ops when data already exists or someone is listening. */
-function seedClientResourceIfEmpty<T>(key: string, data: T, cachedAt?: number | null, staleAfterMs?: number): void {
+function seedClientResourceIfEmpty<T>(key: string, payload: T, cachedAt?: number | null, staleAfterMs?: number): void {
   const store = getStore<T>(key);
   if (store.subscriberCount !== 0 || store.snapshot.data !== undefined) return;
-  setClientResourceData(key, data);
-  // A seed fresher than the staleness window skips the mount revalidation entirely:
-  // that is the whole request saved on a tab revisit. Unknown age counts as stale.
-  if (!invalidatedKeys.has(key) && typeof staleAfterMs === "number" && typeof cachedAt === "number" && Date.now() - cachedAt < staleAfterMs) {
-    store.seedNeedsRevalidate = false;
-    store.lastSettledAt = cachedAt;
-  }
+  const now = Date.now();
+  const fresh = !invalidatedKeys.has(key) && typeof staleAfterMs === "number"
+    && typeof cachedAt === "number" && now - cachedAt < staleAfterMs;
+  replaceClientResourceData(store, payload, fresh
+    ? { kind: "observation", at: cachedAt, revalidateOnSubscribe: false }
+    : { kind: "fallback-seed", at: now, revalidateOnSubscribe: true });
 }
 
 export function useClientResource<T>(
@@ -708,38 +707,35 @@ export function invalidateClientResource(key: string): void {
   }
 }
 
-/** Publish data for a key and invalidate any in-flight fetch so it cannot stomp this write. */
-export function setClientResourceData<T>(key: string, data: T) {
-  const store = getStore<T>(key);
+function replaceClientResourceData<T>(store: Store<T>, payload: T, publication: ResourcePublication) {
   store.inflight?.abort();
   store.inflight = null;
   store.inflightOwner = null;
   store.generation++;
-  store.snapshot = {
-    data,
-    error: undefined,
-    loading: false,
-    refreshing: false,
-    hasSucceeded: true,
-    lastAttemptOk: true,
-  };
-  // Only pre-subscribe seeds need a follow-up fetch. Live publishers (mutation
-  // results) already hold the fresh value and must not schedule a redundant GET.
-  store.seedNeedsRevalidate = store.subscriberCount === 0;
-  store.lastSettledAt = Date.now();
+  recordPublication(store, payload, publication);
   if (store.subscriberCount > 0) recomputePoll(store);
   emit(store);
+}
+
+/** Publish data for a key and invalidate any in-flight fetch so it cannot stomp this write. */
+export function setClientResourceData<T>(key: string, payload: T) {
+  const store = getStore<T>(key);
+  replaceClientResourceData(store, payload, {
+    kind: "observation",
+    at: Date.now(),
+    revalidateOnSubscribe: store.subscriberCount === 0,
+  });
 }
 
 /**
  * Coalesces with an active/in-flight subscriber store so companion components (such as
  * onboarding prompts) reuse the store's settled or in-progress read instead of firing a
- * duplicate HTTP request.
+ * duplicate HTTP request. A retained fallback seed is a hit without an observation time.
  */
 export async function awaitActiveClientResourceData<T>(
   key: string,
   signal?: AbortSignal,
-): Promise<{ hit: true; data: T | undefined } | { hit: false }> {
+): Promise<{ hit: true; data: T | undefined; observedAt: number | undefined } | { hit: false }> {
   const store = stores.get(key) as Store<T> | undefined;
   if (!store || store.subscriberCount === 0) return { hit: false };
   if (store.inflight) {
@@ -767,7 +763,12 @@ export async function awaitActiveClientResourceData<T>(
     });
   }
   if (!signal?.aborted && store.snapshot.hasSucceeded) {
-    return { hit: true, data: store.snapshot.data };
+    const { publication, snapshot } = store;
+    return {
+      hit: true,
+      data: snapshot.data,
+      observedAt: publication?.kind === "observation" ? publication.at : undefined,
+    };
   }
   return { hit: false };
 }
