@@ -14,7 +14,7 @@ test("#remote resolves to the Remote Link page", () => {
 });
 
 test("Remote Workspace route gates unavailable deep links and mounts when available", async () => {
-  const [{ RemoteWorkspaceRoute }, { act }, { createRoot }, { LanguageProvider }] = await Promise.all([
+  const [{ RemoteWorkspaceRoute }, { Suspense, act }, { createRoot }, { LanguageProvider }] = await Promise.all([
     import("../src/App"), import("react"), import("react-dom/client"), import("../src/i18n/provider"),
   ]);
   const host = win.document.createElement("div") as unknown as HTMLElement;
@@ -23,7 +23,7 @@ test("Remote Workspace route gates unavailable deep links and mounts when availa
   Object.defineProperty(globalThis, "fetch", { configurable: true, value: async () => jsonResponse({ available: false, devices: [], runtimes: {}, sessions: [] }) });
   await act(async () => {
     root = createRoot(host);
-    root.render(<LanguageProvider><RemoteWorkspaceRoute available={false} apiBase="" hubOrigin="https://hub.example.test" onOpenRemoteLink={() => { navigated = true; }} /></LanguageProvider>);
+    root.render(<LanguageProvider><Suspense fallback={null}><RemoteWorkspaceRoute available={false} apiBase="" hubOrigin="https://hub.example.test" onOpenRemoteLink={() => { navigated = true; }} /></Suspense></LanguageProvider>);
   });
   expect(host.textContent).toContain("Remote Workspace is unavailable");
   expect(host.querySelector("button.link-btn")?.textContent).toBe("Remote Link");
@@ -32,10 +32,9 @@ test("Remote Workspace route gates unavailable deep links and mounts when availa
   expect(navigated).toBe(true);
   Object.defineProperty(globalThis, "fetch", { configurable: true, value: async () => jsonResponse({ available: true, devices: [], runtimes: {}, sessions: [] }) });
   await act(async () => {
-    root?.render(<LanguageProvider><RemoteWorkspaceRoute available apiBase="" hubOrigin="https://hub.example.test" onOpenRemoteLink={() => { navigated = true; }} /></LanguageProvider>);
-    await Promise.resolve();
-    await Promise.resolve();
+    root?.render(<LanguageProvider><Suspense fallback={null}><RemoteWorkspaceRoute available apiBase="" hubOrigin="https://hub.example.test" onOpenRemoteLink={() => { navigated = true; }} /></Suspense></LanguageProvider>);
   });
+  await waitFor(act, () => host.querySelector(".remote-workspace-page") !== null);
   expect(host.querySelector(".remote-workspace-page")).not.toBeNull();
 });
 
@@ -52,6 +51,18 @@ let win: Window;
 let root: Root | null = null;
 let previous: Record<string, unknown>;
 const globals = ["window", "document", "navigator", "localStorage", "fetch", "IS_REACT_ACT_ENVIRONMENT"] as const;
+
+async function waitFor(act: typeof import("react").act, predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for RemoteWorkspaceRoute state`);
+    }
+    await act(async () => {
+      await new Promise<void>(resolve => setTimeout(resolve, 10));
+    });
+  }
+}
 
 beforeEach(() => {
   previous = Object.fromEntries(globals.map(key => [key, Reflect.get(globalThis, key)]));
