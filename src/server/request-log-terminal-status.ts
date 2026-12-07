@@ -164,11 +164,19 @@ export function noteUpstreamRequestId(
  */
 export function notePendingUpstreamResponseHeaders(
   logCtx: TerminalStatusContext,
-  headers: Headers,
+  headers: Headers | undefined,
   attempt: object | undefined = logCtx.activeAttempt,
 ): void {
+  if (!headers) {
+    clearUpstreamRequestState(logCtx, attempt);
+    return;
+  }
+  delete logCtx.upstreamRequestId;
   pendingUpstreamResponseHeaders.set(logCtx, headers);
-  if (attempt) pendingUpstreamResponseHeaders.set(attempt, headers);
+  if (attempt) {
+    attemptUpstreamRequestIds.delete(attempt);
+    pendingUpstreamResponseHeaders.set(attempt, headers);
+  }
 }
 
 /** Move deferred upstream headers and resolved request id when `noteProviderAttemptSend` splits an attempt. */

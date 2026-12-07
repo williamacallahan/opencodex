@@ -562,7 +562,7 @@ export async function prepareAdapterExchange(
     }
     if (reserve) upstreamResponse = await reserve.settle(upstreamResponse);
   } catch (err) {
-    cleanupUpstreamAbort();
+    cleanupUpstreamAbort(); notePendingUpstreamResponseHeaders(logCtx, undefined);
     upstream.abort();
     if (options.abortSignal?.aborted) return clientCancelledResponse();
     const storageRefusal = spendLedgerStorageErrorResponse(err, logCtx);
@@ -679,7 +679,7 @@ export async function prepareAdapterExchange(
           recordAdapterTier(logCtx, retryRequest);
         } catch (err) {
           const authRefusal = options.abortSignal?.aborted ? undefined : codexAdapterBuildRefusal(err, admissionState.authCtx, route.codexAccountNamespace, () => { cleanupUpstreamAbort(); upstream.abort(); });
-          if (authRefusal) return { failed: authRefusal };
+          if (authRefusal) { notePendingUpstreamResponseHeaders(logCtx, undefined); return { failed: authRefusal }; }
           // A rotated credential that cannot be shaped keeps the refusal it was meant to
           // replace. The image-tier and reasoning-effort rebuilds are different: the request itself
           // failed to shape, and their established build-error contracts stay authoritative.
@@ -688,7 +688,7 @@ export async function prepareAdapterExchange(
           }
           // A rotated/rebuilt adapter build failure is a request-shaping error, not an
           // upstream connect failure: tear the abort link down and map it as 400.
-          cleanupUpstreamAbort();
+          cleanupUpstreamAbort(); notePendingUpstreamResponseHeaders(logCtx, undefined);
           upstream.abort();
           if (options.abortSignal?.aborted) return { failed: clientCancelledResponse() };
           if (err instanceof OllamaLateAttributionBudgetError) {
@@ -842,6 +842,7 @@ export async function prepareAdapterExchange(
           retryRequest.releaseBodyObservation?.();
         }
       } catch (err) {
+        notePendingUpstreamResponseHeaders(logCtx, undefined);
         const storageRefusal = !options.abortSignal?.aborted && spendLedgerStorageErrorResponse(err, logCtx);
         if (storageRefusal) {
           cleanupUpstreamAbort();
@@ -865,8 +866,9 @@ export async function prepareAdapterExchange(
           releaseCodexAuthContextProbeLease(admissionState.authCtx);
           return { failed: codexRefusal };
         }
-        if (preserveFailureResponse && (recovery !== "reasoning-effort-downgrade" || err instanceof SendBudgetExhaustedError) && !replacementAdmitted && !options.abortSignal?.aborted)
-          return { failed: preserveFailureResponse };
+        if (preserveFailureResponse && (recovery !== "reasoning-effort-downgrade" || err instanceof SendBudgetExhaustedError) && !replacementAdmitted && !options.abortSignal?.aborted) {
+          notePendingUpstreamResponseHeaders(logCtx, preserveFailureResponse.headers); return { failed: preserveFailureResponse };
+        }
         cleanupUpstreamAbort();
         upstream.abort();
         if (options.abortSignal?.aborted) {

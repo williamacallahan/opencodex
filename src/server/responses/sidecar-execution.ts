@@ -576,7 +576,9 @@ export async function executeResponsesSidecars(
         ...sidecarBudget.fetchOptions(transportState.adapter),
       },
     );
-    const imgLoopResponse = await runWithImageBridge({
+    let imgLoopResponse: Response;
+    try {
+      imgLoopResponse = await runWithImageBridge({
       parsed, adapter: transportState.adapter,
       chatRawReasoningVisible: options.chatRawReasoningVisible,
       ...(transportState.adapter.name === "anthropic" ? { thinkingRecovery } : {}),
@@ -651,6 +653,10 @@ export async function executeResponsesSidecars(
         notifyResponseComplete(response);
       },
     });
+    } catch (err) {
+      notePendingUpstreamResponseHeaders(logCtx, undefined);
+      throw err;
+    }
     const imgScopeRefusal = sidecarScopeRefusal(imgLoopResponse);
     if (imgScopeRefusal) return imgScopeRefusal;
     // A provider overflow on the first iteration answers as the main path's context failure (#7316).
@@ -708,7 +714,9 @@ export async function executeResponsesSidecars(
         onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...sidecarBudget.fetchOptions(transportState.adapter),
       })(input, init)) as typeof globalThis.fetch;
-    const loopResponse = await runWithWebSearch({
+    let loopResponse: Response;
+    try {
+      loopResponse = await runWithWebSearch({
       dispatchSidecarSend: sendBudgetState.dispatchSidecarSend,
       parsed, adapter: transportState.adapter,
       ...(webSearchAdvisor ? { advisor: createAdvisorSidecarStep(webSearchAdvisor as Parameters<typeof createAdvisorSidecarStep>[0]) } : {}),
@@ -787,6 +795,10 @@ export async function executeResponsesSidecars(
         notifyResponseComplete(response);
       },
     });
+    } catch (err) {
+      notePendingUpstreamResponseHeaders(logCtx, undefined);
+      throw err;
+    }
     const wsScopeRefusal = sidecarScopeRefusal(loopResponse);
     if (wsScopeRefusal) return wsScopeRefusal;
     // A routed Anthropic model whose last pool account refused on spent quota fails the loop's

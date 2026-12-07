@@ -761,8 +761,9 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   /** Send the native Messages request under the transient retry policy, re-validating the selected OAuth account or API key at the dispatch boundary. */
   const send = async (recovery?: "rate-limit-429" | "oauth-401" | "oauth-account-403" | "key-429" | "key-401" | "transient-5xx"): Promise<Response> => {
     const remaining = remainingTransientSends();
-    if (sendBudget && remaining <= 0) throw new SendBudgetExhaustedError();
+    if (sendBudget && remaining <= 0) { notePendingUpstreamResponseHeaders(logCtx, undefined); throw new SendBudgetExhaustedError(); }
     if (requestTransientPolicy && remaining <= 0) {
+      notePendingUpstreamResponseHeaders(logCtx, undefined);
       throw markProxyError(new Error("native Messages transient send budget exhausted before recovery dispatch"));
     }
     const fetchWithPolicy = requestTransientPolicy ? fetchWithTransientRetry : fetchWithResetRetry;
@@ -1121,6 +1122,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
           const fallback = new Response(null, { status: response.status, headers: response.headers });
           carryAnthropicRefusalCredential(response, fallback);
           response = fallback;
+          notePendingUpstreamResponseHeaders(logCtx, fallback.headers);
           dispatchMask = responseCredentialMask(response, refusedHeaders);
           break;
         }
@@ -1132,6 +1134,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       anthropicRoutingFor(oauthBinding.instance).releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
     }
   } catch (error) {
+    notePendingUpstreamResponseHeaders(logCtx, undefined);
     if (!readOnlyAffinity && initialOAuthAccountId && oauthBinding?.sessionKey) {
       anthropicRoutingFor(oauthBinding.instance).releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
     }

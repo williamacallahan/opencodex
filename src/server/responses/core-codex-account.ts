@@ -744,6 +744,7 @@ export async function retryCodexPoolOnAlternateAccount(
         if (!(error instanceof StaleReserveSeat) || !args.reserveWalk?.remaining.delete(error.accountId)) throw error;
       }
     } while (args.reserveWalk?.remaining.size && !deadline.signal.aborted && Date.now() < args.reserveDeadline);
+    notePendingUpstreamResponseHeaders(args.logCtx, args.firstResponse.headers);
     return { kind: "no-alternate" };
   } finally { deadline.clear(); }
 }
@@ -1026,6 +1027,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
       translatorBudget: options.translatorBudget,
     });
   } catch (error) {
+    notePendingUpstreamResponseHeaders(logCtx, undefined);
     if (!(error instanceof CodexInstallationIdUnavailableError)) throw error;
     accountMovePermit?.release();
     releaseCodexAuthContextProbeLease(firstAuthCtx);
@@ -1191,9 +1193,13 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
         const response = args.reserveWalk && executionBudget && permit
           ? await sendReserveSeat(args.reserveWalk, executionBudget, permit, signal, send, args.upstream.signal) : await send(permit);
         if (!response) {
-          if (retrySendCount > 0) break;
+          if (retrySendCount > 0) {
+            notePendingUpstreamResponseHeaders(logCtx, upstreamResponse.headers);
+            break;
+          }
           releaseCodexAuthContextProbeLease(retryAuthCtx);
           recordUnmovedTransientOutcome();
+          notePendingUpstreamResponseHeaders(logCtx, firstResponse.headers);
           return { kind: "no-alternate" };
         }
         upstreamResponse = response;
@@ -1201,6 +1207,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
         if (error instanceof StaleReserveSeat) { releaseCodexAuthContextProbeLease(retryAuthCtx); throw error; }
         // Only the forward send is a transport boundary. Entitlement resolver throws below are
         // deliberately outside this catch so programming errors retain their original path.
+        notePendingUpstreamResponseHeaders(logCtx, undefined);
         return { kind: "transport", error, authCtx: retryAuthCtx };
       } finally {
         permit?.release();
@@ -1239,6 +1246,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
           options.turnAdmissionLease,
         );
       } catch (error) {
+        notePendingUpstreamResponseHeaders(logCtx, undefined);
         await upstreamResponse.body?.cancel().catch(() => undefined);
         await firstResponse.body?.cancel().catch(() => undefined);
         releaseCodexAuthContextProbeLease(firstAuthCtx);

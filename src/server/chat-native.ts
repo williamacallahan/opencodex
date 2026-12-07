@@ -427,6 +427,7 @@ export async function runNativeChatAttempt(
     activeRequest = buildActiveRequest();
     retainRequest(activeRequest);
   } catch (error) {
+    notePendingUpstreamResponseHeaders(logCtx, undefined);
     releaseRetainedRequest();
     cleanupAbort();
     upstream.abort();
@@ -512,8 +513,9 @@ export async function runNativeChatAttempt(
       // #2643: opted-in key-auth openai-chat providers retry pre-stream transient statuses on
       // the native chat lane too; everyone else keeps reset-only semantics.
       const remaining = remainingTransientSends();
-      if (sendBudget && remaining <= 0) throw new SendBudgetExhaustedError(errorDestinationLabel(request.url));
+      if (sendBudget && remaining <= 0) { notePendingUpstreamResponseHeaders(logCtx, undefined); throw new SendBudgetExhaustedError(errorDestinationLabel(request.url)); }
       if (requestTransientPolicy && remaining <= 0) {
+        notePendingUpstreamResponseHeaders(logCtx, undefined);
         throw new Error("native Chat transient send budget exhausted before recovery dispatch");
       }
       const dispatch = (transportRecovery?: UpstreamSendRecovery) => {
@@ -717,6 +719,7 @@ export async function runNativeChatAttempt(
     }
 
   } catch (error) {
+    notePendingUpstreamResponseHeaders(logCtx, undefined);
     releaseRetainedRequest();
     cleanupAbort();
     upstream.abort();

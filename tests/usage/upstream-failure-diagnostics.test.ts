@@ -1513,8 +1513,10 @@ describe("hub upstream failure correlation metadata", () => {
     expect(infWarnings[1]).not.toContain("upstream_request_id=");
     expect(infRow?.upstreamRequestId).toBeUndefined();
 
-    const child1: RequestLogContext = { model: "m1", provider: "p1", upstreamRequestId: "lgw-child-1" };
+    const child1: RequestLogContext = { model: "m1", provider: "p1", upstreamRequestId: "lgw-stale-child" };
     notePendingUpstreamResponseHeaders(child1, new Headers({ "x-lgw-request-id": "lgw-child-1" }));
+    expect(child1.upstreamRequestId).toBeUndefined();
+    noteUpstreamRequestId(child1, new Headers({ "x-lgw-request-id": "lgw-child-1" }));
     const parentLog: RequestLogContext = { model: "combo", provider: "combo" };
     transferUpstreamResponseContext(child1, parentLog);
     expect(parentLog.upstreamRequestId).toBe("lgw-child-1");
