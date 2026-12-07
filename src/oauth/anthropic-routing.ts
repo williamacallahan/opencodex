@@ -1,4 +1,4 @@
-import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
+import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, formatPoolSeatProviderId, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
 /**
  * Opt-in Anthropic OAuth account pool (#294).
  *
@@ -266,7 +266,7 @@ export function formatAnthropicProviderForLog(
   _config?: OcxConfig,
 ): string {
   if (!accountId) return providerName;
-  return `${providerName}-${formatAnthropicAccountOrdinal(accountId)}`;
+  return formatPoolSeatProviderId(providerName, accountId);
 }
 
 export { oauthSessionKeyFromParts as anthropicSessionKeyFromParts } from "./session-affinity-key";

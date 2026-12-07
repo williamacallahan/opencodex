@@ -15,6 +15,8 @@ import {
   getAnthropicAccountHealthSnapshot, recordAnthropicAccount429, recordAnthropicAccountRefusal,
 } from "../../../src/oauth/anthropic-routing";
 import { claimAnthropicFamilyRevalidation, clearAllAnthropicFamilyQuota, observeAnthropicFamilyQuota } from "../../../src/oauth/anthropic-model-quota";
+import { clearPoolSeatReleases, poolSeatReleaseAt } from "../../../src/lib/pool-seat-release";
+import { formatAnthropicProviderForLog } from "../../../src/oauth/anthropic-routing";
 import { clearGenericFailoverHealth } from "../../../src/oauth/generic-account-failover";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
 import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests } from "../../../src/providers/quota";
@@ -39,6 +41,7 @@ beforeEach(() => {
   clearAnthropicAccountPoolState();
   forgetAnthropicFailoverQuorum();
   clearAllAnthropicFamilyQuota();
+  clearPoolSeatReleases();
   clearGenericFailoverHealth();
   clearAccountQuotaCache();
   resetProviderQuotaReconcileStateForTests();
@@ -329,4 +332,24 @@ test("a combo child keeps the retryable form and wording so its combo still owns
   const direct = anthropicPoolCooldownResponse(refusal, { logCtx });
   expect(await errorOf(direct)).toMatchObject({ type: "usage_limit_reached", resets_at: Math.ceil((now + MINUTE) / 1000) });
   expect(logCtx.errorCode).toBe("usage_limit_reached");
+});
+
+test("a spent family window releases its seat once, under the id a 429 release uses, so the move off it reads pool_usage_limit", async () => {
+  const [id] = await seed();
+  const seat = formatAnthropicProviderForLog("anthropic", id);
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const now = Date.now();
+    observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 80 }], now);
+    expect(poolSeatReleaseAt(seat, now)).toBeUndefined();
+
+    observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 100, rejected: true }], now + 1_000);
+    expect(poolSeatReleaseAt(seat, now + 1_000)).toBe(now + 1_000);
+
+    // A repeat reading of the same spent window is not a new release.
+    observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 100, rejected: true }], now + 9_000);
+    expect(poolSeatReleaseAt(seat, now + 9_000)).toBe(now + 1_000);
+  } finally {
+    warn.mockRestore();
+  }
 });

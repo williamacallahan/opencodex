@@ -1,6 +1,7 @@
 /** Model-scoped passive quota evidence. Reimplemented from documented behavior, not ported code. */
 import { credentialGeneration, getAccountCredential } from "./store";
 import { fallbackCodexAccountLogLabel } from "../codex/account-label";
+import { recordPoolSeatRelease } from "../lib/pool-seat-release";
 import { getCachedProviderAccountQuota } from "../providers/quota/account-cache";
 import type { ProviderQuota, ProviderQuotaWindow } from "../providers/quota-types";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
@@ -16,6 +17,10 @@ export function anthropicModelPercents(quota: ProviderQuota | null, model?: stri
   return [quota?.fiveHourPercent, quota?.weeklyPercent, ...(!model ? [quota?.monthlyPercent] : []),
     ...(quota?.customWindows ?? []).filter(window => !model || window.scope !== "model" || (family && window.label === family)).map(window => window.percent)]
     .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+}
+/** The provider id a seat carries in logs and in the pool-seat release record (`anthropic-p4d9928`). */
+export function formatPoolSeatProviderId(providerName: string, accountId: string): string {
+  return `${providerName}-${fallbackCodexAccountLogLabel(accountId)}`;
 }
 interface FamilyObservation { generation: string; seenAt: number; resetAt?: number; busy: boolean; }
 const keyFor = (id: string, family: string) => `${id}\0${family}`;
@@ -56,8 +61,12 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
       const key = keyFor(id, window.label);
       if (!window.rejected) { observations.delete(key); continue; }
       // Once per spent window: this hold moves a session's requests for that family and has no other record.
-      if (!alreadySpent.has(key)) console.warn(`[${instance}-pool] ${window.label} usage limit on ${fallbackCodexAccountLogLabel(id)};`
-        + ` requests for ${window.label} models go to another account until it resets`);
+      if (!alreadySpent.has(key)) {
+        console.warn(`[${instance}-pool] ${window.label} usage limit on ${fallbackCodexAccountLogLabel(id)};`
+          + ` requests for ${window.label} models go to another account until it resets`);
+        // The hold moves conversations off this seat exactly as a 429 does, so a later move names it as its cause.
+        recordPoolSeatRelease(formatPoolSeatProviderId(instance, id), now);
+      }
       observations.set(key, { generation: credentialGeneration(credential), seenAt: now, resetAt: window.resetAt, busy: false });
     }
   }
