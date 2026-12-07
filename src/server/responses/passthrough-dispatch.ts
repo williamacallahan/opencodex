@@ -738,7 +738,7 @@ export async function preparePassthroughExchange(
       nativeHostState.lease = null;
     };
     let upstreamResponse: Response, lastDistributedResponse: Response | undefined;
-    const onResponseHeaders = (headers: Headers) => notePendingUpstreamResponseHeaders(logCtx, headers);
+    const onResponseHeaders = (headers: Headers | undefined) => notePendingUpstreamResponseHeaders(logCtx, headers);
     const adoptObservedResponse = <T extends Response>(response: T): T => {
       if (!isNonReplayableResponse(response)) lastDistributedResponse = response.status === 401 || response.status === 429 ? response : undefined;
       settleObservedHostResponse();
@@ -891,6 +891,7 @@ export async function preparePassthroughExchange(
       upstream.abort();
       releaseHostLease();
       releaseCodexAuthContextProbeLease(refusalAuthCtx);
+      onResponseHeaders(undefined);
       logCtx.errorCode = "outbound_body_too_large";
       console.warn(
         `[responses] refused an oversized outbound body: bytes=${result.bytes} limit=${result.limit} `
@@ -915,6 +916,7 @@ export async function preparePassthroughExchange(
     const transportFailureResponse = (err: unknown): Response | PassthroughAdapterHandoff => {
       cleanupUpstreamAbort();
       upstream.abort();
+      onResponseHeaders(undefined);
       if (options.abortSignal?.aborted || req.signal.aborted) {
         releaseHostLease();
         releaseCodexAuthContextProbeLease(admissionState.authCtx);

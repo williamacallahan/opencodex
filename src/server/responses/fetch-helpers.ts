@@ -354,8 +354,8 @@ export interface ProviderFetchOptions {
   /** Revalidate/rebuild a queued request at its physical send boundary, after pacing. */
   dispatchOverride?: (input: Parameters<typeof globalThis.fetch>[0], init: RequestInit, execute: typeof globalThis.fetch,
     reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>) => Promise<Response>;
-  /** Observe upstream HTTP response headers once each fetch resolves (before retry/delivery filtering). */
-  onResponseHeaders?: (headers: Headers) => void;
+  /** Observe upstream HTTP response headers once each fetch resolves (or `undefined` when it throws pre-headers). */
+  onResponseHeaders?: (headers: Headers | undefined) => void;
 }
 
 /** Compose provider pacing and transport admission; receipts run only at executor entry. */
@@ -551,34 +551,44 @@ export function providerFetch(
   };
   const unpaced = async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit,
     reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>) => {
-    const observe = options.accountAutoPause?.(providerName, provider,
-      new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)));
-    const observedInit = observe?.physical
-      ? { ...init, ...physicalSendObserverInit(observe, input instanceof Request ? input.url : String(input)) } : init;
-    const response = await unobserved(input, observedInit, reacquirePacing);
-    const finalized = observe ? await observe(response) : response;
-    options.onResponseHeaders?.(finalized.headers);
-    return finalized;
+    try {
+      const observe = options.accountAutoPause?.(providerName, provider,
+        new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)));
+      const observedInit = observe?.physical
+        ? { ...init, ...physicalSendObserverInit(observe, input instanceof Request ? input.url : String(input)) } : init;
+      const response = await unobserved(input, observedInit, reacquirePacing);
+      const finalized = observe ? await observe(response) : response;
+      options.onResponseHeaders?.(finalized.headers);
+      return finalized;
+    } catch (error) {
+      options.onResponseHeaders?.(undefined);
+      throw error;
+    }
   };
   let pacingSlotAcquired = options.pacingSlotAcquired === true;
   const waitForPacing = async (signal?: AbortSignal): Promise<ProviderRequestSlot | undefined> => {
-    if (pacingSlotAcquired) {
-      pacingSlotAcquired = false;
-      if (!options.pacingSlot && requestPacingMaxConcurrentRequests(provider, options.modelId) > 0) {
-        throw new Error("A pre-acquired concurrency slot must be passed to providerFetch");
+    try {
+      if (pacingSlotAcquired) {
+        pacingSlotAcquired = false;
+        if (!options.pacingSlot && requestPacingMaxConcurrentRequests(provider, options.modelId) > 0) {
+          throw new Error("A pre-acquired concurrency slot must be passed to providerFetch");
+        }
+        // Cursor RunSSE and BidiAppend can overlap. The runTurn owner releases this slot when
+        // the whole turn finishes; transferring it to RunSSE's body would admit another turn
+        // while a BidiAppend from this one is still active.
+        return options.turnScopedPacing ? undefined : options.pacingSlot;
       }
-      // Cursor RunSSE and BidiAppend can overlap. The runTurn owner releases this slot when
-      // the whole turn finishes; transferring it to RunSSE's body would admit another turn
-      // while a BidiAppend from this one is still active.
-      return options.turnScopedPacing ? undefined : options.pacingSlot;
-    }
-    if (options.providerName) {
-      return waitForProviderRequestSlot(options.providerName, provider, options.modelId, signal,
-        options.turnScopedPacing && options.pacingSlot?.leased && !options.pacingSlot.released
-          ? { concurrency: false } : undefined);
-    }
-    if (requestPacingMaxConcurrentRequests(provider, options.modelId) > 0) {
-      throw new Error("A provider name is required for request concurrency pacing");
+      if (options.providerName) {
+        return await waitForProviderRequestSlot(options.providerName, provider, options.modelId, signal,
+          options.turnScopedPacing && options.pacingSlot?.leased && !options.pacingSlot.released
+            ? { concurrency: false } : undefined);
+      }
+      if (requestPacingMaxConcurrentRequests(provider, options.modelId) > 0) {
+        throw new Error("A provider name is required for request concurrency pacing");
+      }
+    } catch (error) {
+      options.onResponseHeaders?.(undefined);
+      throw error;
     }
   };
   const fetchWithPacingSlot = async (slot: ProviderRequestSlot | undefined, input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {

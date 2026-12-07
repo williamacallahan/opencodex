@@ -909,6 +909,7 @@ export async function handleResponsesCompact(
         }
       }
     } catch (err) {
+      notePendingUpstreamResponseHeaders(logCtx, undefined);
       if (req.signal.aborted) {
         return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
       }
@@ -1386,6 +1387,7 @@ export async function handleResponsesCompact(
       // compact hits the same ChatGPT host and must soft-avoid / clear affinity (#186).
       upstream = await sendCompactAttempt(compactProvider, headers, "normal", authCtx);
     } catch (err) {
+      notePendingUpstreamResponseHeaders(logCtx, undefined);
       if (req.signal.aborted) {
         recordCompactPoolOutcome(outcomeCtx, 499);
         return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
@@ -1450,6 +1452,7 @@ export async function handleResponsesCompact(
           options,
         });
       if (!replay.ok) {
+        notePendingUpstreamResponseHeaders(logCtx, undefined);
         // A transient refresh failure must not retire the account; only a dead grant
         // does, and only while the rejected credential is still the stored one (#2887).
         if (poolAuthCtx) {
@@ -1501,6 +1504,7 @@ export async function handleResponsesCompact(
     // The settle for an alternate send that threw, shared by the quota and transient moves. By the
     // time it runs the request already names the alternate (outcomeCtx), so health goes to it.
     const failedAlternateCompactSend = (err: unknown): Response => {
+      notePendingUpstreamResponseHeaders(logCtx, undefined);
       if (req.signal.aborted) {
         recordCompactPoolOutcome(outcomeCtx, 499);
         return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
@@ -1600,6 +1604,7 @@ export async function handleResponsesCompact(
           recordCompactPoolOutcome(authCtx, upstream.status, firstOutcome);
         }
         await upstream.body?.cancel().catch(() => undefined);
+        notePendingUpstreamResponseHeaders(logCtx, undefined);
         return alternate.failure;
       }
       // Resolution can await a credential refresh, so the client may have gone away
@@ -1662,6 +1667,7 @@ export async function handleResponsesCompact(
           releaseCodexAuthContextProbeLease(alternate.authCtx);
           if (outcomeCtx === alternate.authCtx) return failedAlternateCompactSend(err);
           logCtx.accountLogLabel = firstLabel;
+          notePendingUpstreamResponseHeaders(logCtx, firstResponse.headers);
         }
       }
     }
@@ -1702,6 +1708,7 @@ export async function handleResponsesCompact(
         await applyCompactPoolQuotaHeaders(authCtx, upstream);
         recordCompactPoolOutcome(authCtx, firstStatus, { retryAfter: firstRetryAfter, resetAt: firstResetAt });
         await upstream.body?.cancel().catch(() => undefined);
+        notePendingUpstreamResponseHeaders(logCtx, undefined);
         return alternate.failure;
       }
       if (alternate && req.signal.aborted) {
@@ -1736,6 +1743,7 @@ export async function handleResponsesCompact(
           }
           // Refused before anything left: A's answer and identity stand, recorded once below.
           logCtx.accountLogLabel = firstLabel;
+          notePendingUpstreamResponseHeaders(logCtx, upstream.headers);
           releaseCodexAuthContextProbeLease(alternate.authCtx);
         }
         if (alternateResponse) {
@@ -1826,6 +1834,7 @@ export async function handleResponsesCompact(
           // The previous-model rejection is the authoritative failure when the
           // remembered handoff route can no longer compact this thread.
         }
+        notePendingUpstreamResponseHeaders(logCtx, buffered.headers);
       }
     }
     // A native compact 404 falls back to a regular Responses compaction turn.
