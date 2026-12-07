@@ -119,6 +119,7 @@ import {
   recordKeyAttemptFailure,
   recordKeyAttemptUsage,
   rebindCacheDiagnosticBody,
+  notePendingUpstreamResponseHeaders,
 } from "../request-log";
 import type { AttemptRecoveryKind } from "../../usage/log";
 import { bindAttemptDeliveryRecorder } from "../../usage/attempt-delivery";
@@ -771,6 +772,7 @@ export async function prepareResponsesTransport(
           // fetch lease; reacquiring that same concurrency slot would deadlock at a limit of one.
           const uploadFetch = providerFetch(fileProvider, options.codexWsRuntimeIdentity, {
             httpOnly: true, providerName: fileProviderName, modelId: requestParsed.modelId,
+            onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
             beforeDispatch: () => {
               if (!selectionIsCurrent(binding)) throw new Error("Credential selection changed before image upload");
               // A queued upload must not outlive a revoked opt-in or a configuration reload.
@@ -946,6 +948,7 @@ export async function prepareResponsesTransport(
         };
         const fetch = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
           providerName: route.providerName, modelId: route.modelId, pacingSlotAcquired: true,
+          onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           pacingSlot: attemptSlot,
           turnScopedPacing: true,
           accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, oauth: binding?.kind === "oauth" ? binding.snapshot : undefined }, headers),

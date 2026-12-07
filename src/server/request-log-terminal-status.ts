@@ -32,7 +32,26 @@ interface TerminalStatusContext extends UpstreamErrorDiagnostics {
   bareContextOverflow?: true;
   terminalErrorCode?: typeof CYBER_POLICY_ERROR_CODE;
   causeHint?: RequestFailureCause;
+  activeAttempt?: object;
 }
+
+/**
+ * Response headers searched in order for upstream request correlation.
+ * `x-lgw-request-id` comes first so traffic through llm-gateway keeps the edge
+ * queue's `request_id` join key before falling back to relayed provider headers.
+ */
+const UPSTREAM_REQUEST_ID_HEADERS = [
+  "x-lgw-request-id",
+  "openai-request-id",
+  "x-request-id",
+  "request-id",
+  "x-lgw-trace-id",
+] as const;
+
+// Per-attempt upstream request ids and deferred response headers live out-of-band so
+// usage rows never store unvetted headers and HTTP 200 responses skip credential disk scans.
+const attemptUpstreamRequestIds = new WeakMap<object, string>();
+const pendingUpstreamResponseHeaders = new WeakMap<object, Headers>();
 
 export interface UpstreamErrorPayload {
   type?: unknown;
@@ -117,11 +136,105 @@ export function diagnosticValueAllowed(
   return !registry.matches(value) && !configured.matches(value);
 }
 
-export function noteUpstreamRequestId(logCtx: TerminalStatusContext, headers: Headers): void {
-  noteBoundedDiagnostic(logCtx, "upstreamRequestId", headers.get("openai-request-id") ?? headers.get("x-request-id"));
+function firstSafeUpstreamRequestId(headers: Headers, snapshot?: DiagnosticSources): string | undefined {
+  let resolvedSnapshot = snapshot;
+  for (const header of UPSTREAM_REQUEST_ID_HEADERS) {
+    const candidate = headers.get(header)?.trim();
+    if (!candidate || !isSafeDiagnosticToken(candidate)) continue;
+    resolvedSnapshot ??= { registry: outboundCredentials(), configured: configuredCredentials() };
+    if (diagnosticValueAllowed(candidate, resolvedSnapshot.registry, resolvedSnapshot.configured)) return candidate;
+  }
+  return undefined;
 }
 
-const ATTRIBUTION_LABEL = /^[A-Za-z0-9_.:@+/[\]-]{1,160}$/;
+export function noteUpstreamRequestId(
+  logCtx: TerminalStatusContext,
+  headers: Headers,
+  attempt: object | undefined = logCtx.activeAttempt,
+): void {
+  const safeId = firstSafeUpstreamRequestId(headers);
+  if (safeId === undefined) return;
+  if (logCtx.upstreamRequestId === undefined) logCtx.upstreamRequestId = safeId;
+  if (attempt && !attemptUpstreamRequestIds.has(attempt)) attemptUpstreamRequestIds.set(attempt, safeId);
+}
+
+/**
+ * Defer upstream response header inspection until the turn actually fails, avoiding
+ * credential-registry disk checks on healthy HTTP 200 completions while covering mid-stream SSE errors.
+ */
+export function notePendingUpstreamResponseHeaders(
+  logCtx: TerminalStatusContext,
+  headers: Headers,
+  attempt: object | undefined = logCtx.activeAttempt,
+): void {
+  pendingUpstreamResponseHeaders.set(logCtx, headers);
+  if (attempt) pendingUpstreamResponseHeaders.set(attempt, headers);
+}
+
+/** Move deferred upstream headers and resolved request id when `noteProviderAttemptSend` splits an attempt. */
+export function transferAttemptUpstreamState(fromAttempt: object, toAttempt: object): void {
+  const headers = pendingUpstreamResponseHeaders.get(fromAttempt);
+  if (headers) {
+    pendingUpstreamResponseHeaders.set(toAttempt, headers);
+    pendingUpstreamResponseHeaders.delete(fromAttempt);
+  }
+  const requestId = attemptUpstreamRequestIds.get(fromAttempt);
+  if (requestId !== undefined) {
+    attemptUpstreamRequestIds.set(toAttempt, requestId);
+    attemptUpstreamRequestIds.delete(fromAttempt);
+  }
+}
+
+export function attemptUpstreamRequestIdOf(attempt: object): string | undefined {
+  return attemptUpstreamRequestIds.get(attempt);
+}
+
+export function resolvePendingUpstreamRequestIds(
+  logCtx: TerminalStatusContext & { attempts?: readonly (object & { status?: number })[] },
+  includeLogCtx: boolean,
+): void {
+  const attempts = logCtx.attempts;
+  const lastIndex = attempts ? attempts.length - 1 : -1;
+  const needsAttemptResolution = attempts?.some((attempt, index) => {
+    if (attemptUpstreamRequestIds.has(attempt)) return false;
+    const status = attempt.status ?? 0;
+    const failed = status !== 499 && (status >= 400 || (index === lastIndex && includeLogCtx));
+    return failed && pendingUpstreamResponseHeaders.has(attempt);
+  }) ?? false;
+  const needsContextResolution = includeLogCtx && logCtx.upstreamRequestId === undefined && (
+    pendingUpstreamResponseHeaders.has(logCtx)
+    || (lastIndex >= 0 && (pendingUpstreamResponseHeaders.has(attempts![lastIndex]!) || attemptUpstreamRequestIds.has(attempts![lastIndex]!)))
+  );
+  if (!needsAttemptResolution && !needsContextResolution) return;
+  const snapshot: DiagnosticSources = { registry: outboundCredentials(), configured: configuredCredentials() };
+  if (attempts) {
+    attempts.forEach((attempt, index) => {
+      if (attemptUpstreamRequestIds.has(attempt)) return;
+      const status = attempt.status ?? 0;
+      const failed = status !== 499 && (status >= 400 || (index === lastIndex && includeLogCtx));
+      if (!failed) return;
+      const headers = pendingUpstreamResponseHeaders.get(attempt);
+      if (!headers) return;
+      const safeId = firstSafeUpstreamRequestId(headers, snapshot);
+      if (safeId !== undefined) attemptUpstreamRequestIds.set(attempt, safeId);
+    });
+  }
+  if (includeLogCtx && logCtx.upstreamRequestId === undefined) {
+    const lastAttempt = lastIndex >= 0 ? attempts![lastIndex] : undefined;
+    const fromLastAttempt = lastAttempt ? attemptUpstreamRequestIds.get(lastAttempt) : undefined;
+    if (fromLastAttempt !== undefined) {
+      logCtx.upstreamRequestId = fromLastAttempt;
+    } else {
+      const headers = pendingUpstreamResponseHeaders.get(logCtx) ?? (lastAttempt ? pendingUpstreamResponseHeaders.get(lastAttempt) : undefined);
+      if (headers) {
+        const safeId = firstSafeUpstreamRequestId(headers, snapshot);
+        if (safeId !== undefined) logCtx.upstreamRequestId = safeId;
+      }
+    }
+  }
+}
+
+const ATTRIBUTION_LABEL = /^[A-Za-z0-9_.:@+/[\]-]{1,180}$/;
 
 function attributionLabel(value: unknown, snapshot: DiagnosticSources): string {
   return typeof value === "string" && ATTRIBUTION_LABEL.test(value) && redactSecretString(value) === value
@@ -142,15 +255,16 @@ const FAILURE_CAUSES: ReadonlySet<string> = new Set(REQUEST_FAILURE_CAUSES);
 
 /**
  * One warning per failed attempt, written by the final request log owner so every transport
- * reaches it. A client abort (499) is not an upstream failure. Prints no upstream request id,
- * body, or credential: type and code come from closed vocabularies, labels pass the credential check.
- * `cause` is the hub's own attribution (REQUEST_FAILURE_CAUSES), derived without upstream text, so
- * a failure whose upstream code is outside the known set still says why it failed.
+ * reaches it. A client abort (499) is not an upstream failure. Emits only credential-vetted
+ * correlation labels (`request`, `caller`, `route`, optional `upstream_request_id`), closed
+ * vocabularies for type and code, and never logs raw URLs, bodies, or auth values.
  */
 export function warnUpstreamFailures(input: {
   requestId: string;
   finalStatus: number;
   terminalStatus?: string;
+  caller?: string | undefined;
+  route?: string | undefined;
   provider: string;
   model: string;
   attempts: readonly FailedAttemptView[] | undefined;
@@ -158,6 +272,8 @@ export function warnUpstreamFailures(input: {
   localRefusals?: readonly (CodexLocalRefusalNote | undefined)[] | undefined;
   /** The provider class an attempt's own error body named, by attempt index; read only for a failed attempt. */
   attemptErrorType?: (index: number) => string | undefined;
+  /** Vetted upstream request id recorded on each attempt, by attempt index. */
+  attemptUpstreamRequestId?: (index: number) => string | undefined;
   diagnostics: UpstreamErrorDiagnostics;
   /** The request's attribution, for the synthetic attempt of a request that recorded none. */
   failureCause?: RequestFailureCause | undefined;
@@ -166,6 +282,12 @@ export function warnUpstreamFailures(input: {
 }): void {
   const terminalFailed = input.terminalStatus === "failed" || input.terminalStatus === "incomplete";
   const snapshot: DiagnosticSources = { registry: outboundCredentials(), configured: configuredCredentials() };
+  const caller = attributionLabel(input.caller, snapshot);
+  const route = attributionLabel(input.route, snapshot);
+  const safeUpstreamRequestId = (value: unknown): string | undefined =>
+    isSafeDiagnosticToken(value) && diagnosticValueAllowed(value, snapshot.registry, snapshot.configured)
+      ? value
+      : undefined;
   const attempts: readonly FailedAttemptView[] = input.attempts?.length
     ? input.attempts
     : [{ ordinal: 0, provider: input.provider, model: input.model, status: input.finalStatus, failureCause: input.failureCause }];
@@ -174,8 +296,11 @@ export function warnUpstreamFailures(input: {
     const failed = attempt.status >= 400 || (index === lastIndex && terminalFailed);
     if (!failed || attempt.status === 499) return;
     // Captured diagnostics describe the terminal, which belongs to the last attempt.
-    const { upstreamErrorCode: rawCode, upstreamErrorType: terminalType } = index === lastIndex
-      ? upstreamDiagnosticLogFields(input.diagnostics) : {};
+    const {
+      upstreamErrorCode: rawCode,
+      upstreamErrorType: terminalType,
+      upstreamRequestId: terminalUpstreamRequestId,
+    } = index === lastIndex ? upstreamDiagnosticLogFields(input.diagnostics) : {};
     // An attempt's own class, when its transport read it, passes the same projection; the terminal's wins.
     const attemptType = terminalType === undefined ? input.attemptErrorType?.(index) : undefined;
     const type = terminalType ?? (attemptType === undefined ? undefined : upstreamDiagnosticLogFields({ upstreamErrorType: attemptType }).upstreamErrorType);
@@ -183,10 +308,12 @@ export function warnUpstreamFailures(input: {
     // operator that the account is spent rather than briefly throttled.
     const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode) || ACCOUNT_REFUSAL_CODES.has(rawCode))
       ? rawCode : index === lastIndex && (input.errorCode === "account_quota_retry" || input.errorCode === "account_refusal_retry") ? input.errorCode : undefined;
+    const upstreamRequestId = safeUpstreamRequestId(input.attemptUpstreamRequestId?.(index))
+      ?? (index === lastIndex ? terminalUpstreamRequestId : undefined);
     const refusal = input.localRefusals?.[index];
     const validCause = FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : undefined;
     recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
-    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) + comboWsWarningSuffix(attempt.codexWsStage) : ""}`);
+    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) + comboWsWarningSuffix(attempt.codexWsStage) : ""}`);
   });
 }
 

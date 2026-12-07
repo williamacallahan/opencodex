@@ -90,8 +90,9 @@ rewritten; they are dropped on every read and hydration. The bounded `upstreamEr
 only through `upstreamDiagnosticLogFields` in `src/server/request-log-terminal-status.ts`, which admits a
 value only while it is a safe token, is not a configured or outbound credential, and (for the type) is a
 closed vocabulary member; hydration and history reads re-check the same rule against the credentials
-current at read time. The service warning prints only closed-vocabulary type and code values. The Logs
-detail shows the localized condition and the failure detail.
+current at read time. The service warning prints only credential-vetted correlation fields (`request`,
+`caller`, `route`, optional `upstream_request_id` preferring `x-lgw-request-id`) and closed-vocabulary type
+and code values. The Logs detail shows the localized condition and the failure detail.
 `tests/usage/request-log-error-detail.test.ts` covers the vocabulary, projection, hydration and the Muse
 round trip; `tests/server/upstream-error-detail-boundaries.test.ts` drives native Chat, Responses
 passthrough and both Messages lanes against an upstream that echoes its credential, and checks the live

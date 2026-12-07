@@ -84,6 +84,7 @@ import {
   sealRequestAttemptIdentity,
   recordAttemptCredentialSource,
   noteAttemptRecoveryWithheld,
+  notePendingUpstreamResponseHeaders,
   type RequestLogContext,
 } from "../request-log";
 import {
@@ -737,10 +738,12 @@ export async function preparePassthroughExchange(
       nativeHostState.lease = null;
     };
     let upstreamResponse: Response, lastDistributedResponse: Response | undefined;
+    const onResponseHeaders = (headers: Headers) => notePendingUpstreamResponseHeaders(logCtx, headers);
     const adoptObservedResponse = <T extends Response>(response: T): T => {
       if (!isNonReplayableResponse(response)) lastDistributedResponse = response.status === 401 || response.status === 429 ? response : undefined;
       settleObservedHostResponse();
       adoptCodexWsStage(response, logCtx);
+      onResponseHeaders(response.headers);
       return response;
     };
     let passthroughEstimate = typeof request.usageLog?.inputTokens === "number"
@@ -838,6 +841,7 @@ export async function preparePassthroughExchange(
         httpOnly: true,
         providerName: route.providerName,
         modelId: route.modelId,
+        onResponseHeaders,
         dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
         onPhysicalDispatch: recordPhysicalSend(() => {
           noteAttemptSend("connection-reset");
@@ -1033,6 +1037,7 @@ export async function preparePassthroughExchange(
               dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
               providerName: route.providerName,
               modelId: route.modelId,
+              onResponseHeaders,
               onPhysicalDispatch: recordPhysicalSend(() => {
                 (receiptMode ? sendBudgetState.noteInitialDispatch : initialAccounting.onPhysicalDispatch)?.();
                 if (options.reserveWalk) {
@@ -1176,6 +1181,7 @@ export async function preparePassthroughExchange(
                 onPhysicalDispatch: recordPhysicalSend(recoveryAccounting.onPhysicalDispatch),
                 providerName: route.providerName,
                 modelId: route.modelId,
+                onResponseHeaders,
                 onContinuationDispatch,
                 accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
                 onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
@@ -1306,6 +1312,7 @@ export async function preparePassthroughExchange(
             }),
             providerName: route.providerName,
             modelId: route.modelId,
+            onResponseHeaders,
             onContinuationDispatch,
             accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
             onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
@@ -1441,6 +1448,7 @@ export async function preparePassthroughExchange(
                 onPhysicalDispatch: recordPhysicalSend(oauthReplayAccounting.onPhysicalDispatch),
                 providerName: route.providerName,
                 modelId: route.modelId,
+                onResponseHeaders,
                 onContinuationDispatch,
                 accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
                 onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
@@ -1587,6 +1595,7 @@ export async function preparePassthroughExchange(
                 onPhysicalDispatch: recordPhysicalSend(failoverAccounting.onPhysicalDispatch),
                 providerName: route.providerName,
                 modelId: route.modelId,
+                onResponseHeaders,
                 onContinuationDispatch,
                 accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
                 onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),

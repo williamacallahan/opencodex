@@ -1327,7 +1327,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           provider: "unknown",
           ...requestMetricsLogContext,
           ...admissionFields(admission),
-          inboundProtocol: "responses",
+          inboundProtocol: "responses", route: "/v1/responses/compact",
         };
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1362,13 +1362,13 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const start = Date.now();
         const requestId = nextRequestLogId(start);
+        const endpoint = url.pathname.endsWith("/edits") ? "edits" as const : "generations" as const;
         const logCtx: RequestLogContext = {
           model: "image_gen",
           provider: "unknown",
-          ...requestMetricsLogContext, metricsProtocol: "images",
+          ...requestMetricsLogContext, metricsProtocol: "images", route: endpoint === "edits" ? "/v1/images/edits" : "/v1/images/generations",
           ...admissionFields(admission),
         };
-        const endpoint = url.pathname.endsWith("/edits") ? "edits" as const : "generations" as const;
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
           const response = await handleImages(req, config, endpoint, logCtx, turnAdmissionLease, admission);
           addFinalRequestLog(requestId, start, logCtx, response.status, response.status === 499 ? { closeReason: "client_cancel" } : undefined);
@@ -1423,7 +1423,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "context_history",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, route: "/v1/opencodex/artifacts",
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1450,7 +1450,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "web_search",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, route: "/v1/alpha/search",
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1477,7 +1477,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           provider: "unknown",
           ...requestMetricsLogContext,
           ...admissionFields(admission),
-          inboundProtocol: "responses",
+          inboundProtocol: "responses", route: "/v1/responses",
         };
         if (req.headers.get("x-opencodex-grok") === "1") logCtx.surface = "grok";
         let logged = false;
@@ -1556,7 +1556,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (!isAllowedRequestOrigin(req, policy)) {
           return withCors(anthropicErrorResponse(403, "cross-origin data-plane request blocked", "permission_error"), req, policy);
         }
-        const start = Date.now(), requestId = nextRequestLogId(start), logCtx: RequestLogContext = { model: "unknown", provider: "unknown", ...requestMetricsLogContext, ...admissionFields(admission), inboundProtocol: "messages" };
+        const start = Date.now(), requestId = nextRequestLogId(start), logCtx: RequestLogContext = { model: "unknown", provider: "unknown", ...requestMetricsLogContext, ...admissionFields(admission), inboundProtocol: "messages", route: `${strictMessagesPath ? "/strict" : hybridMessagesPath ? "/hybrid" : ingress === "claude-intercept" ? "/claude" : ""}/v1/messages/count_tokens` };
         return runAdmittedHttpTurn(messagesReq, policy, async (turnAdmissionLease) => withCors(
           await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext }),
           req,
@@ -1583,7 +1583,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           provider: "unknown",
           ...requestMetricsLogContext,
           ...admissionFields(admission),
-          inboundProtocol: "messages",
+          inboundProtocol: "messages", route: `${strictMessagesPath ? "/strict" : hybridMessagesPath ? "/hybrid" : ingress === "claude-intercept" ? "/claude" : ""}/v1/messages`,
         };
         // Logging is finalized inside handleClaudeMessages (Responses-vocab tap on the
         // pre-translation stream + native passthrough callbacks) — do not re-wrap the
@@ -1629,7 +1629,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           provider: "unknown",
           ...requestMetricsLogContext,
           ...admissionFields(admission),
-          inboundProtocol: "chat",
+          inboundProtocol: "chat", route: "/v1/chat/completions",
         };
         // `policy`, not `config`: this route is now served on the unauthenticated loopback
         // listener too (#4236), and only the receiving listener's view produces CORS headers
@@ -1665,7 +1665,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: TRANSCRIPTION_MODEL,
           provider: "unknown",
-          ...requestMetricsLogContext, metricsProtocol: "audio",
+          ...requestMetricsLogContext, metricsProtocol: "audio", route: "/v1/audio/transcriptions",
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async lease => {
@@ -1698,7 +1698,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext, metricsProtocol: "live",
+          ...requestMetricsLogContext, metricsProtocol: "live", route: url.pathname === "/v1/realtime/calls" ? "/v1/realtime/calls" : "/v1/live",
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1746,7 +1746,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext, metricsProtocol: dictationSocket ? "audio" : "live",
+          ...requestMetricsLogContext, metricsProtocol: dictationSocket ? "audio" : "live", route: dictationSocket ? "ws:/v1/audio/transcriptions/stream" : url.pathname.startsWith("/v1/realtime/") ? "ws:/v1/realtime/calls" : "ws:/v1/live",
           ...admissionFields(admission),
         };
         let liveRequestFinalized = false;

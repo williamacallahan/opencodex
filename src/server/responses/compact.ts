@@ -214,6 +214,7 @@ import {
   requestLogSpeedLabel,
   sealRequestAttemptIdentity,
   usageFromResponsesPayload,
+  notePendingUpstreamResponseHeaders,
   type RequestLogContext,
 } from "../request-log";
 import type { AttemptRecoveryKind } from "../../usage/log";
@@ -1268,6 +1269,7 @@ export async function handleResponsesCompact(
         providerFetch(sendProvider, undefined, {
           providerName: route.providerName,
           modelId: route.modelId,
+          onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: sendAuthCtx }, headers),
           beforeDispatch: isCanonicalOpenAiForwardProvider(sendProvider)
             ? createCodexAuthDispatchGuard(sendAuthCtx, config, selectedModelId, admission) : undefined,

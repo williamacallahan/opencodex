@@ -43,7 +43,7 @@ import { readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-dec
 import { ForwardAdmissionCredentialError, validateForwardAdmissionCredential } from "./auth-cors";
 import type { DataPlaneAdmission } from "./auth-cors";
 import { admissionScopeDenial } from "./admission-model-scope";
-import type { RequestLogContext } from "./request-log";
+import { notePendingUpstreamResponseHeaders, type RequestLogContext } from "./request-log";
 import { codexLogAccountId, decodeRequestErrorResponse } from "./responses";
 import { getValidAccessToken, getOAuthCredentialProjectId, OAuthAccountPausedError } from "../oauth/index";
 import { safeAntigravityHttpErrorMessage } from "../adapters/google-errors";
@@ -344,6 +344,7 @@ async function tryCcaImageGeneration(
         body: JSON.stringify(envelope),
         signal: linkedSignal.signal,
       });
+      notePendingUpstreamResponseHeaders(logCtx, upstream.headers);
     } catch (err) {
       if (signal.aborted) return formatErrorResponse(499, "client_closed_request", "CCA image request canceled by client");
       if (err instanceof Error && err.name === "TimeoutError") {
@@ -919,6 +920,7 @@ export async function handleImages(
       // compact already set this; the credential-bearing sidecars did not.
       redirect: "manual",
     });
+    notePendingUpstreamResponseHeaders(logCtx, upstreamResponse.headers);
     if (upstreamResponse.ok) recordKeySuccess();
     else if ((upstreamResponse.status === 401 || upstreamResponse.status === 429) && !isNonReplayableResponse(upstreamResponse)) {
       recordKeyFailure(upstreamResponse.status, upstreamResponse.headers.get("retry-after"));

@@ -55,7 +55,7 @@ import { bindRouteReasoningReplayScope, adapterNeedsForcedContinuation, adapterN
 import { namespacedToolName, toolChoiceToolPredicate } from "../../types";
 import { providerFetch } from "./fetch-helpers";
 import type { AttemptRecoveryKind } from "../../usage/log";
-import { recordAdapterReasoning, recordAdapterTier } from "../request-log";
+import { notePendingUpstreamResponseHeaders, recordAdapterReasoning, recordAdapterTier } from "../request-log";
 import { assignNativeLogConversationId, normalizeLogConversationId } from "../request-log-conversation";
 import { attemptAccountChanged } from "../request-log-account-rotation";
 import { rememberResponseState } from "../../responses/state";
@@ -569,7 +569,12 @@ export async function executeResponsesSidecars(
     const imageProviderFetch = providerFetch(
       route.provider,
       options.codexWsRuntimeIdentity,
-      { providerName: route.providerName, modelId: route.modelId, ...sidecarBudget.fetchOptions(transportState.adapter) },
+      {
+        providerName: route.providerName,
+        modelId: route.modelId,
+        onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
+        ...sidecarBudget.fetchOptions(transportState.adapter),
+      },
     );
     const imgLoopResponse = await runWithImageBridge({
       parsed, adapter: transportState.adapter,
@@ -599,6 +604,7 @@ export async function executeResponsesSidecars(
         const fetch = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
           dispatchOverride: oauthDispatch(request, iterParsed),
           providerName: route.providerName, modelId: route.modelId, ...sidecarBudget.fetchOptions(adapter),
+          onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           ...thinkingReceipt(request, adapter, recovery),
         });
         return fetch.unpacedFetch ?? fetch;
@@ -699,6 +705,7 @@ export async function executeResponsesSidecars(
       providerFetch(route.provider, options.codexWsRuntimeIdentity, {
         providerName: route.providerName,
         modelId: route.modelId,
+        onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...sidecarBudget.fetchOptions(transportState.adapter),
       })(input, init)) as typeof globalThis.fetch;
     const loopResponse = await runWithWebSearch({

@@ -99,6 +99,7 @@ import {
   recordAdapterReasoning,
   recordAdapterTier,
   noteAffinityMove,
+  notePendingUpstreamResponseHeaders,
   noteProviderAttemptSend,
 } from "../request-log";
 import { codexAuthContextLogLabel } from "../../codex/account-label";
@@ -1144,6 +1145,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
                   httpOnly,
                   providerName: route.providerName,
                   modelId: route.modelId,
+                  onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
                   onPhysicalDispatch: body => {
                     if (args.reserveWalk) {
                       if (retryAuthCtx.kind !== "pool" || !retryAuthCtx.poolReserve || !permitsPoolWireModel(options.poolCapacityIntent, request.outboundModelId)) throw withheld;

@@ -16,7 +16,7 @@ import {
   adapterNeedsToolCallContinuation,
   adapterResponseReachedServingTerminal,
 } from "./core-replay";
-import { noteAttemptRecoveryWithheld, sealRequestAttemptIdentity, recordAttemptCredentialSource } from "../request-log";
+import { noteAttemptRecoveryWithheld, notePendingUpstreamResponseHeaders, sealRequestAttemptIdentity, recordAttemptCredentialSource } from "../request-log";
 import { releaseProviderRequestSlot, waitForProviderRequestSlot, RequestPacingQueueOverloadError, type ProviderRequestSlot } from "../../providers/request-pacing";
 import type { AdapterEventQueue } from "../../adapters/run-turn-queue";
 import type { AttemptRecoveryKind } from "../../usage/log";
@@ -352,6 +352,7 @@ export async function executeResponsesRunTurn(
             pacingSlotAcquired: true,
             pacingSlot,
             turnScopedPacing: true,
+            onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           },
         );
         if (inboundWire === "anthropic" && transportState.runTurnAdapter.name === "devin" && !routedCompaction) {

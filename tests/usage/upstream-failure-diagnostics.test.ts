@@ -18,7 +18,7 @@ import { INCOMPLETE_RETRY_MS, configuredCredentials } from "../../src/server/con
 import { setProviderKeychainEntryFactoryForTests } from "../../src/providers/api-key-resolve";
 import { classifyCodexUpstreamOutcome } from "../../src/codex/routing/cooldown-math";
 import { httpStatusFromTerminalError } from "../../src/lib/errors";
-import { addFinalRequestLog, httpStatusForRequestLogTerminal, inspectResponseLogJson, noteProviderAttemptSend, noteUpstreamRequestId, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
+import { addFinalRequestLog, beginRequestAttempt, httpStatusForRequestLogTerminal, inspectResponseLogJson, notePendingUpstreamResponseHeaders, noteProviderAttemptSend, noteUpstreamRequestId, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
 
 function context(): RequestLogContext {
   return { model: "fixture-model", provider: "openai" };
@@ -74,9 +74,9 @@ test("upstream failures record the error code and request id without the body", 
   expect(warnings).toEqual([]);
   const lines = finalWarnings(log, 502, "failed");
   expect(lines).toEqual([
-    "[opencodex] level=warn upstream failure request=req-final-1 attempt=0 provider=openai model=fixture-model status=502 type=server_error code=server_error cause=upstream-fault final=502",
+    "[opencodex] level=warn upstream failure request=req-final-1 caller=unknown route=unknown attempt=0 provider=openai model=fixture-model status=502 type=server_error code=server_error cause=upstream-fault final=502 upstream_request_id=req_abc123",
   ]);
-  expect(lines.join("\n")).not.toContain("req_abc123");
+  expect(lines.join("\n")).not.toContain("not a token");
   expect(lines.join("\n")).not.toContain("secret upstream body");
 });
 
@@ -1198,5 +1198,242 @@ describe("prompt_cache.outcome line", () => {
       .toContain("telemetry=reported cache_eligible=true");
     expect(coldTurnLine([{ name: "codex-lb", provider: relay }, { name: "xiaomi", provider: thirdParty }]))
       .toContain("telemetry=unavailable cache_eligible=false");
+  });
+});
+
+describe("hub upstream failure correlation metadata", () => {
+  let corrHome: string;
+  let corrRelease: (() => void) | undefined;
+  const corrPreviousHome = process.env.OPENCODEX_HOME;
+  let restoreRegistry: (() => void) | undefined;
+
+  beforeEach(() => {
+    corrHome = mkdtempSync(join(tmpdir(), "ocx-corr-meta-"));
+    process.env.OPENCODEX_HOME = corrHome;
+    corrRelease = acquireOwnedSpendHome();
+    restoreRegistry = setOutboundCredentialRegistryForTests(new OutboundCredentialRegistry());
+  });
+
+  afterEach(() => {
+    restoreRegistry?.();
+    corrRelease?.();
+    if (corrPreviousHome === undefined) delete process.env.OPENCODEX_HOME;
+    else process.env.OPENCODEX_HOME = corrPreviousHome;
+    removeTreeWithRetry(corrHome);
+  });
+
+  test("prefers llm-gateway x-lgw-request-id and falls back across upstream request id headers", () => {
+    const gatewayFirst = context();
+    noteUpstreamRequestId(gatewayFirst, new Headers({
+      "x-lgw-request-id": "lgw-edge-123",
+      "openai-request-id": "req_openai_ignored",
+      "x-request-id": "req_generic_ignored",
+      "request-id": "req_anthropic_ignored",
+      "x-lgw-trace-id": "lgw-trace-ignored",
+    }));
+    expect(gatewayFirst.upstreamRequestId).toBe("lgw-edge-123");
+
+    const fallbackCases: Array<[Record<string, string>, string]> = [
+      [{ "x-lgw-request-id": "not valid whitespace", "openai-request-id": "req_openai_2" }, "req_openai_2"],
+      [{ "request-id": "req_anthropic_3", "x-lgw-trace-id": "lgw-trace-ignored" }, "req_anthropic_3"],
+      [{ "x-lgw-trace-id": "lgw-trace-4" }, "lgw-trace-4"],
+    ];
+    for (const [headers, expected] of fallbackCases) {
+      const log = context();
+      noteUpstreamRequestId(log, new Headers(headers));
+      expect(log.upstreamRequestId).toBe(expected);
+    }
+  });
+
+  test("emits caller and route when upstream request id headers are absent without adding upstream_request_id", () => {
+    const log: RequestLogContext = {
+      ...context(),
+      workload: "researchly:session-abc",
+      route: "/v1/responses",
+    };
+    const { warnings } = captureWarnings(() => addFinalRequestLog("ocx-no-hdr-1", Date.now(), log, 502, {
+      terminalStatus: "failed",
+      closeReason: "terminal",
+    }, () => {}));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toBe(
+      "[opencodex] level=warn upstream failure request=ocx-no-hdr-1 caller=researchly:session-abc route=/v1/responses attempt=0 provider=openai model=fixture-model status=502 type=unknown code=unknown cause=upstream-fault final=502",
+    );
+    expect(warnings[0]).not.toContain("upstream_request_id=");
+  });
+
+  test("masks unsafe or credential-shaped caller and route labels as unknown", () => {
+    const credential = ["sk", "proj", "abcdefghijklmnopqrstuvwxyz0123456789"].join("-");
+    const log: RequestLogContext = {
+      ...context(),
+      workload: credential,
+      route: "bad route\n/v1/responses",
+    };
+    const { warnings } = captureWarnings(() => addFinalRequestLog("ocx-unsafe-meta", Date.now(), log, 503, undefined, () => {}));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("request=ocx-unsafe-meta caller=unknown route=unknown ");
+    expect(warnings[0]).not.toContain(credential);
+    expect(warnings[0]).not.toContain("\n");
+  });
+
+  test("tracks distinct upstream request ids per attempt across retries, including failed attempt followed by 200", () => {
+    const firstAttempt = beginRequestAttempt(1, "gateway-a", "fixture-model", "openai-responses");
+    firstAttempt.sendCount = 1;
+    const retryFailedLog: RequestLogContext = {
+      ...context(),
+      provider: "gateway-a",
+      accountLogLabel: "acct-a",
+      workload: "codex-cli:turn-1",
+      route: "/v1/responses",
+      activeAttempt: firstAttempt,
+      attempts: [firstAttempt],
+    };
+    const provider = { adapter: "openai-responses", baseUrl: "https://gateway.invalid/v1", authMode: "key" as const };
+    notePendingUpstreamResponseHeaders(retryFailedLog, new Headers({ "x-lgw-request-id": "lgw-attempt-1" }));
+    retryFailedLog.activeAttempt!.status = 503;
+
+    noteProviderAttemptSend(retryFailedLog, "gateway-b", provider, undefined, "transient-5xx", { model: "fixture-model-2" });
+    notePendingUpstreamResponseHeaders(retryFailedLog, new Headers({ "x-request-id": "up-attempt-2" }));
+    retryFailedLog.activeAttempt!.status = 502;
+
+    const twoFailWarnings = captureWarnings(() =>
+      addFinalRequestLog("ocx-retry-fail", Date.now(), retryFailedLog, 502, { terminalStatus: "failed", closeReason: "terminal" }, () => {}),
+    ).warnings.filter(line => line.includes("level=warn upstream failure"));
+    expect(twoFailWarnings).toHaveLength(2);
+    expect(twoFailWarnings[0]).toContain("caller=codex-cli:turn-1 route=/v1/responses attempt=1");
+    expect(twoFailWarnings[0]).toContain("status=503");
+    expect(twoFailWarnings[0]).toContain("upstream_request_id=lgw-attempt-1");
+    expect(twoFailWarnings[1]).toContain("attempt=2");
+    expect(twoFailWarnings[1]).toContain("status=502");
+    expect(twoFailWarnings[1]).toContain("upstream_request_id=up-attempt-2");
+
+    const okFirstAttempt = beginRequestAttempt(1, "gateway-a", "fixture-model", "openai-responses");
+    okFirstAttempt.sendCount = 1;
+    const recoveredLog: RequestLogContext = {
+      ...context(),
+      provider: "gateway-a",
+      accountLogLabel: "acct-a",
+      workload: "codex-cli:turn-2",
+      route: "/v1/chat/completions",
+      activeAttempt: okFirstAttempt,
+      attempts: [okFirstAttempt],
+    };
+    notePendingUpstreamResponseHeaders(recoveredLog, new Headers({ "x-lgw-request-id": "lgw-recovered-attempt-1" }));
+    recoveredLog.activeAttempt!.status = 503;
+
+    noteProviderAttemptSend(recoveredLog, "gateway-b", provider, undefined, "transient-5xx", { model: "fixture-model-2" });
+    notePendingUpstreamResponseHeaders(recoveredLog, new Headers({ "x-lgw-request-id": "lgw-recovered-attempt-2" }));
+    recoveredLog.activeAttempt!.status = 200;
+
+    let recoveredRow: RequestLogEntry | undefined;
+    const recoveredWarnings = captureWarnings(() =>
+      addFinalRequestLog("ocx-retry-ok", Date.now(), recoveredLog, 200, { terminalStatus: "completed", closeReason: "non_stream" }, entry => { recoveredRow = entry; }),
+    ).warnings.filter(line => line.includes("level=warn upstream failure"));
+    expect(recoveredWarnings).toHaveLength(1);
+    expect(recoveredWarnings[0]).toContain("caller=codex-cli:turn-2 route=/v1/chat/completions attempt=1");
+    expect(recoveredWarnings[0]).toContain("status=503");
+    expect(recoveredWarnings[0]).toContain("final=200 upstream_request_id=lgw-recovered-attempt-1");
+    expect(recoveredRow?.upstreamRequestId).toBeUndefined();
+  });
+
+  test("defers header resolution on HTTP 200 and emits upstream_request_id when SSE stream fails mid-stream", () => {
+    const okLog: RequestLogContext = { ...context(), route: "/v1/responses", workload: "claude-code:s1" };
+    notePendingUpstreamResponseHeaders(okLog, new Headers({ "x-lgw-request-id": "lgw-200-ok" }));
+    let okRow: RequestLogEntry | undefined;
+    const okWarnings = captureWarnings(() =>
+      addFinalRequestLog("ocx-200-ok", Date.now(), okLog, 200, { terminalStatus: "completed", closeReason: "terminal" }, entry => { okRow = entry; }),
+    ).warnings;
+    expect(okWarnings).toEqual([]);
+    expect(okRow?.upstreamRequestId).toBeUndefined();
+
+    const sseFailLog: RequestLogContext = { ...context(), route: "/v1/responses", workload: "claude-code:s2" };
+    notePendingUpstreamResponseHeaders(sseFailLog, new Headers({ "x-lgw-request-id": "lgw-sse-fail-9" }));
+    let sseFailRow: RequestLogEntry | undefined;
+    const sseFailWarnings = captureWarnings(() =>
+      addFinalRequestLog("ocx-sse-fail", Date.now(), sseFailLog, 502, { terminalStatus: "failed", closeReason: "terminal" }, entry => { sseFailRow = entry; }),
+    ).warnings;
+    expect(sseFailWarnings).toHaveLength(1);
+    expect(sseFailWarnings[0]).toContain(
+      "request=ocx-sse-fail caller=claude-code:s2 route=/v1/responses attempt=0 provider=openai model=fixture-model status=502",
+    );
+    expect(sseFailWarnings[0]).toContain("final=502 upstream_request_id=lgw-sse-fail-9");
+    expect(sseFailRow?.upstreamRequestId).toBe("lgw-sse-fail-9");
+  });
+
+  test("end-to-end handleResponses upstream failure emits caller, route, and gateway id without auth secrets or bodies", async () => {
+    const upstreamApiKey = "sk-fixture-secret-" + randomBytes(12).toString("hex");
+    const runResponses = async (responseHeaders: Record<string, string>, status: number) => {
+      const config = {
+        port: 0,
+        defaultProvider: "lgw",
+        providers: {
+          lgw: {
+            adapter: "openai-responses",
+            authMode: "key",
+            apiKey: upstreamApiKey,
+            baseUrl: "https://lgw.invalid/v1",
+            models: ["fixture-model"],
+            defaultModel: "fixture-model",
+            fetch: (async () => Response.json(
+              { error: { type: "server_error", code: "server_is_overloaded", message: "do-not-leak-upstream-body" } },
+              { status, headers: responseHeaders },
+            )) as typeof fetch,
+          },
+        },
+      } as unknown as OcxConfig;
+      await saveConfig(config);
+      const log: RequestLogContext = {
+        model: "",
+        provider: "",
+        inboundProtocol: "responses",
+        route: "/v1/responses",
+        workload: "aventure:enrich-run-42",
+      };
+      let row: RequestLogEntry | undefined;
+      const { allWarnings, upstreamWarnings } = await (async () => {
+        const lines: string[] = [];
+        const warn = console.warn;
+        console.warn = ((line: string) => { lines.push(String(line)); }) as typeof console.warn;
+        try {
+          const response = await handleResponses(new Request("http://localhost/v1/responses", {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: "Bearer client-secret-token" },
+            body: JSON.stringify({ model: "lgw/fixture-model", input: "secret-prompt-body", stream: false }),
+          }), config, log);
+          await response.text().catch(() => "");
+          addFinalRequestLog("ocx-e2e-1", Date.now(), log, response.status, undefined, entry => { row = entry; });
+        } finally {
+          console.warn = warn;
+        }
+        return { allWarnings: lines, upstreamWarnings: lines.filter(line => line.includes("level=warn upstream failure")) };
+      })();
+      return { allWarnings, upstreamWarnings, row };
+    };
+
+    const withHeader = await runResponses({ "x-lgw-request-id": "lgw-e2e-777", "x-request-id": "up-ignored" }, 503);
+    expect(withHeader.upstreamWarnings.length).toBeGreaterThanOrEqual(1);
+    for (const line of withHeader.upstreamWarnings) {
+      expect(line).toContain("request=ocx-e2e-1 caller=aventure:enrich-run-42 route=/v1/responses");
+      expect(line).toContain("status=503");
+      expect(line).toContain("cause=upstream-declined");
+      expect(line).toContain("final=503 upstream_request_id=lgw-e2e-777");
+    }
+    expect(withHeader.allWarnings.join("\n")).not.toContain(upstreamApiKey);
+    expect(withHeader.allWarnings.join("\n")).not.toContain("client-secret-token");
+    expect(withHeader.allWarnings.join("\n")).not.toContain("secret-prompt-body");
+    expect(withHeader.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
+    expect(withHeader.row?.upstreamRequestId).toBe("lgw-e2e-777");
+
+    const withoutHeader = await runResponses({}, 502);
+    expect(withoutHeader.upstreamWarnings.length).toBeGreaterThanOrEqual(1);
+    for (const line of withoutHeader.upstreamWarnings) {
+      expect(line).toContain("request=ocx-e2e-1 caller=aventure:enrich-run-42 route=/v1/responses");
+      expect(line).toContain("status=502");
+      expect(line).toContain("final=502");
+      expect(line).not.toContain("upstream_request_id=");
+    }
+    expect(withoutHeader.allWarnings.join("\n")).not.toContain(upstreamApiKey);
+    expect(withoutHeader.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
+    expect(withoutHeader.row?.upstreamRequestId).toBeUndefined();
   });
 });

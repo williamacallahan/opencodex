@@ -25,7 +25,7 @@ import { beginInferenceAttempt } from "./inference/attempt";
 import { isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
-import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, recordFirstOutput, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, notePendingUpstreamResponseHeaders, recordFirstOutput, type RequestLogContext } from "./request-log";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import {
   createSettledPassthroughBody,
@@ -305,6 +305,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     provider: VIBE_PROVIDER_ID,
     ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
     metricsProtocol: "vibe",
+    route: "/vibe",
     ...admissionFields(admission),
   };
   const lease = tryAdmitTurn(undefined, req.signal, logCtx);
@@ -515,6 +516,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     }
 
     upstreamStatus = upstream.status;
+    notePendingUpstreamResponseHeaders(logCtx, upstream.headers, inferenceAttempt?.attempt);
 
     if (upstream.status === 429) {
       recordVibe429Cooldown(activeChoice.key.id, upstream.headers);

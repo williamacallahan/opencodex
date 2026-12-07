@@ -34,7 +34,7 @@ import {
   recordAdapterReasoning,
   recordAdapterTier,
   sealRequestAttemptIdentity,
-  recordAttemptCredentialSource,
+  recordAttemptCredentialSource, notePendingUpstreamResponseHeaders,
 } from "../request-log";
 import { anthropicPoolCooldownResponse, clientCancelledResponse, readDisplaySafeErrorText } from "./core-errors";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
@@ -433,7 +433,7 @@ export async function prepareAdapterExchange(
             pacingSlot,
             dispatchOverride: oauthDispatch(builtInitialRequest),
             providerName: route.providerName,
-            modelId: route.modelId,
+            modelId: route.modelId, onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
             beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
               ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
           }),
@@ -510,7 +510,7 @@ export async function prepareAdapterExchange(
             providerFetch(route.provider, options.codexWsRuntimeIdentity, {
               dispatchOverride: oauthDispatch(builtInitialRequest),
               providerName: route.providerName,
-              modelId: route.modelId,
+              modelId: route.modelId, onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
               preOutputRefusalHold: reserve?.hold,
               onPhysicalDispatch: () => {
                 reserve?.assertWire(builtInitialRequest);
@@ -745,7 +745,7 @@ export async function prepareAdapterExchange(
                   pacingSlot,
                   dispatchOverride: oauthDispatch(retryRequest),
                   providerName: route.providerName,
-                  modelId: route.modelId,
+                  modelId: route.modelId, onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
                   beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
                     ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
                 }),
@@ -816,7 +816,7 @@ export async function prepareAdapterExchange(
                       confirmDispatch();
                     } : undefined,
                     providerName: route.providerName,
-                    modelId: route.modelId,
+                    modelId: route.modelId, onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
                     beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
                       ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
                   }));

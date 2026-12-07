@@ -87,6 +87,7 @@ import {
   recordKeyWireAttemptUsage,
   recordFirstOutput,
   recordAttemptCredentialSource,
+  notePendingUpstreamResponseHeaders,
   type RequestLogContext,
 } from "./request-log";
 import { chatResponseHasUndeclaredToolCalls, UNDECLARED_CHAT_TOOL_MESSAGE, jsonCompletionSse, nativeChatSse, structuredError, usageFromChat } from "./chat-native-sse";
@@ -531,6 +532,7 @@ export async function runNativeChatAttempt(
           providerFetch(activeProvider, undefined, {
             providerName: route.providerName,
             modelId: route.modelId,
+            onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
             dispatchOverride: async (_input, init, execute, reacquirePacing) => {
               for (let attempt = 0; !providerApiKeySelectionIsCurrent(config, route.providerName, activeProvider); attempt++) {
                 if (outputDelivered) throw new Error("Provider key selection is unavailable during the native Chat turn");

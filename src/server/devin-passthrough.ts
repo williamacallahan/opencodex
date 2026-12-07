@@ -14,7 +14,7 @@ import { isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
 import { beginInferenceAttempt } from "./inference/attempt";
-import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, recordFirstOutput, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, notePendingUpstreamResponseHeaders, recordFirstOutput, type RequestLogContext } from "./request-log";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import {
   createSettledPassthroughBody,
@@ -392,6 +392,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     provider: DEVIN_PROVIDER,
     ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
     metricsProtocol: "devin",
+    route: "/devin",
     ...admissionFields(admission),
   };
   const lease = tryAdmitTurn(undefined, req.signal, logCtx);
@@ -537,6 +538,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
         () => noteAttemptSend(inferenceAttempt.attempt, undefined),
         pinnedAddress,
       );
+      notePendingUpstreamResponseHeaders(logCtx, upstream.headers, inferenceAttempt.attempt);
     } catch (error) {
       outgoingBody = null;
       const cancelled = req.signal.aborted || controller.signal.aborted;

@@ -174,6 +174,7 @@ import {
   httpStatusFromTerminalError,
   inspectResponseLogJson,
   inspectResponseLogSsePayloadParsed,
+  notePendingUpstreamResponseHeaders,
   noteUpstreamRequestId,
   recordKeyWireAttemptUsage,
   usageFromResponsesPayload,
@@ -515,9 +516,10 @@ export async function deliverPassthroughResponse(
       knownModels: [...routeKnownModels(logCtx), ...providerKnownModels(route.provider)],
       provider: logCtx.provider,
     };
+    notePendingUpstreamResponseHeaders(logCtx, upstreamResponse.headers);
     const headers = sanitizePassthroughHeaders(upstreamResponse.headers, passthroughHeaderOptions);
     if (admissionState.authCtx.kind === "pool" && admissionState.authCtx.poolReserve) logCtx.wireModel = nativeExchange.request.outboundModelId;
-    if (!upstreamResponse.ok) noteUpstreamRequestId(logCtx, headers);
+    if (!upstreamResponse.ok) noteUpstreamRequestId(logCtx, upstreamResponse.headers);
     const resolvedModel = headers.get("openai-model") ?? undefined;
     if (resolvedModel) {
       logCtx.servedModel = resolvedModel;
@@ -809,6 +811,7 @@ export async function deliverPassthroughResponse(
                 },
                 providerName: route.providerName,
                 modelId: route.modelId,
+                onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
               }),
               false,
             );

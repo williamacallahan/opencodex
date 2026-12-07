@@ -354,6 +354,8 @@ export interface ProviderFetchOptions {
   /** Revalidate/rebuild a queued request at its physical send boundary, after pacing. */
   dispatchOverride?: (input: Parameters<typeof globalThis.fetch>[0], init: RequestInit, execute: typeof globalThis.fetch,
     reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>) => Promise<Response>;
+  /** Observe upstream HTTP response headers once each fetch resolves (before retry/delivery filtering). */
+  onResponseHeaders?: (headers: Headers) => void;
 }
 
 /** Compose provider pacing and transport admission; receipts run only at executor entry. */
@@ -554,7 +556,9 @@ export function providerFetch(
     const observedInit = observe?.physical
       ? { ...init, ...physicalSendObserverInit(observe, input instanceof Request ? input.url : String(input)) } : init;
     const response = await unobserved(input, observedInit, reacquirePacing);
-    return observe ? observe(response) : response;
+    const finalized = observe ? await observe(response) : response;
+    options.onResponseHeaders?.(finalized.headers);
+    return finalized;
   };
   let pacingSlotAcquired = options.pacingSlotAcquired === true;
   const waitForPacing = async (signal?: AbortSignal): Promise<ProviderRequestSlot | undefined> => {

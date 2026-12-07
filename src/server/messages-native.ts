@@ -145,6 +145,7 @@ import {
   recordKeyAttemptFailure,
   recordKeyWireAttemptUsage,
   recordRequestBodyRead,
+  notePendingUpstreamResponseHeaders,
   type RequestLogContext,
 } from "./request-log";
 import { fetchWithHeaderTimeout, physicalSendCommitInit, physicalSendObserverInit, providerFetch, safeHostLabel, sendWithConnectionPolicy } from "./responses/fetch-helpers";
@@ -776,6 +777,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         providerFetch(activeProvider, undefined, {
           providerName: route.providerName,
           modelId: route.modelId,
+          onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           onPhysicalDispatch: sendBudget && comboDispatchPermit ? () => {
             if (!physicalBudget.spendEnforced) {
               // As native Chat: an observe-only start was already claimed before the send.

@@ -328,6 +328,7 @@ export function createWebsocketHandler(
         }
         const logCtx: RequestLogContext = {
           model: "unknown", provider: "unknown", inboundProtocol: "responses",
+          route: "ws:/v1/responses",
           client: ws.data.client ?? "unknown",
           ...(requestMetricsRecorder ? { requestMetricsRecorder } : {}),
           ...(wsAdmission ? admissionFields(wsAdmission) : {}),

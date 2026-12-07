@@ -1916,7 +1916,8 @@ async function handleClaudeCountTokensInner(
   if ((ingress.hybridMessages && !ingress.parsedBody) || (!ingress.hybridMessages && config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false)) {
     const start = Date.now();
     return handleClaudeMessages(req, config, {
-      model: "unknown", provider: "unknown", inboundProtocol: "messages", ...(ingress.admission ? admissionFields(ingress.admission) : {}), ...(ingress.requestMetricsRecorder ? { requestMetricsRecorder: ingress.requestMetricsRecorder } : {}),
+      model: "unknown", provider: "unknown", inboundProtocol: "messages", route: ingress.hybridMessages ? "/hybrid/v1/messages" : ingress.claudeIntercept ? "/claude/v1/messages" : "/v1/messages",
+      ...(ingress.admission ? admissionFields(ingress.admission) : {}), ...(ingress.requestMetricsRecorder ? { requestMetricsRecorder: ingress.requestMetricsRecorder } : {}),
     }, { requestId: nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
   }
   const cc = claudeCodeForIngress(config.claudeCode, ingress.claudeIntercept === true);

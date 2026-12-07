@@ -18,7 +18,7 @@ import {
   sealRequestAttemptIdentity,
   recordAttemptCredentialSource,
 } from "../request-log";
-import { noteAttemptRecoveryWithheld } from "../request-log";
+import { noteAttemptRecoveryWithheld, notePendingUpstreamResponseHeaders } from "../request-log";
 import { withProviderRequestSlot } from "../../providers/request-pacing";
 import { providerFetch, fetchWithHeaderTimeout, safeHostLabel } from "./fetch-helpers";
 import { isLocalUpstream } from "../../lib/local-upstream";
@@ -270,6 +270,7 @@ export function createAdapterContinuations(
                 dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
                 providerName: route.providerName,
                 modelId: nextParsed.modelId,
+                onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
               }),
             }));
           } finally { producer?.close(); }
@@ -305,6 +306,7 @@ export function createAdapterContinuations(
                 } : undefined,
                 providerName: route.providerName,
                 modelId: nextParsed.modelId,
+                onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
               }),
             );
           },

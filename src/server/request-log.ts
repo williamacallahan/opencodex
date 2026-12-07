@@ -10,8 +10,12 @@ import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log
 export { sealRequestAttemptIdentity };
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
 import { attemptLocalRefusalOf, type CodexLocalRefusalCode } from "../codex/local-refusal";
-import { captureUpstreamTerminalDiagnostics, warnUpstreamFailures, upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics, type UpstreamErrorPayload } from "./request-log-terminal-status";
-export { noteUpstreamRequestId } from "./request-log-terminal-status";
+import {
+  attemptUpstreamRequestIdOf, captureUpstreamTerminalDiagnostics, resolvePendingUpstreamRequestIds,
+  transferAttemptUpstreamState, upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection,
+  warnUpstreamFailures, type UpstreamErrorDiagnostics, type UpstreamErrorPayload,
+} from "./request-log-terminal-status";
+export { notePendingUpstreamResponseHeaders, noteUpstreamRequestId } from "./request-log-terminal-status";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { ServerShutdownError } from "../lib/abort";
 import type { ResponsesTerminalStatus } from "../bridge";
@@ -195,6 +199,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
    *  product: widening that enum would merge Responses and Chat Completions,
    *  since both leave it undefined. */
   inboundProtocol?: "responses" | "chat" | "messages";
+  /** Static sanitized HTTP/WS ingress route path for upstream failure correlation. */
+  route?: string;
   /** Adapter-supplied fixed identifier set when an adapter answered locally (`ProviderAdapter.localTerminal`), so zero sends is explainable. */
   localTerminalReason?: string;
   /** Stable non-PII Codex Pool account identity for durable usage attribution. */
@@ -1561,6 +1567,11 @@ function writeFinalRequestLog(
     contextWindowForModel(logCtx.providerAdapter ?? logCtx.provider, logCtx.model),
     logCtx.localTerminalReason !== undefined,
   );
+  const requestFailed = effectiveStatus !== 499
+    && (effectiveStatus >= 400 || meta?.terminalStatus === "failed" || meta?.terminalStatus === "incomplete");
+  if (requestFailed || logCtx.attempts?.some(attempt => attempt.status >= 400 && attempt.status !== 499)) {
+    resolvePendingUpstreamRequestIds(logCtx, requestFailed);
+  }
   const attempts = logCtx.attempts?.map(attempt => ({
     ...attempt,
     recoveryKinds: [...attempt.recoveryKinds],
@@ -1572,11 +1583,18 @@ function writeFinalRequestLog(
     // it was written.
     ...(attempt.deliverySummary ? { deliverySummary: { ...attempt.deliverySummary } } : {}),
   }));
+  const caller = logCtx.workload
+    ?? (logCtx.client && logCtx.client !== "unknown" ? logCtx.client : undefined)
+    ?? logCtx.apiKeyId
+    ?? logCtx.client;
   warnUpstreamFailures({
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
+    caller,
+    route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
+    attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
     errorCode,
   });
@@ -1844,6 +1862,7 @@ export function noteProviderAttemptSend(
       ...(attempt.usage ? { usage: { ...attempt.usage } } : {}),
       ...(attempt.deliverySummary ? { deliverySummary: { ...attempt.deliverySummary } } : {}),
       ...(attempt.tierOutcome ? { tierOutcome: { ...attempt.tierOutcome } } : {}) };
+    transferAttemptUpstreamState(attempt, completed);
     const attempts = logCtx.attempts ??= [attempt];
     const index = attempts.indexOf(attempt);
     if (index >= 0) attempts.splice(index, 0, completed);

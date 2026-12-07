@@ -31,7 +31,7 @@ import { inferenceRefused, isDraining, tryAdmitTurn } from "./lifecycle";
 import { messagesEndToEndHeaders } from "./messages-native-integrity";
 import { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
 import { beginInferenceAttempt } from "./inference/attempt";
-import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, recordFirstOutput, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, nextRequestLogId, noteAttemptSend, notePendingUpstreamResponseHeaders, recordFirstOutput, type RequestLogContext } from "./request-log";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import { attributePhysicalAttempt } from "./request-log-failure-attribution";
 import { decodeRequestBody } from "./request-decompress";
@@ -1032,6 +1032,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       ...(agyDecision.detour ? { affinity: "detour" as const, affinityReason: "transient" as const } : {}),
       ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
       metricsProtocol,
+      route: metricsProtocol === "agy_rpc" ? "/agy/rpc" : "/agy",
       ...admissionFields(admission),
       ...(admission.attribution
         ? withHubWorkloadOperation(withBodyHarnessSession(admission.attribution, body.session, body.agent), sessionlessOperation(parts.method, body))
@@ -1123,6 +1124,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         return refuseAbortedOrUnreachable();
       }
       upstreamStatus = upstream.status;
+      notePendingUpstreamResponseHeaders(logCtx, upstream.headers, inferenceAttempt.attempt);
       noteAgySent(activeAccountId, quotaLogin);
 
       const retryCause = upstream.status === 503 ? deriveRequestFailureCause({ status: upstream.status }) : undefined;
