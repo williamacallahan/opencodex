@@ -2,6 +2,7 @@ import http, { type ClientRequest, type IncomingMessage, type RequestOptions } f
 import https from "node:https";
 import type { Socket } from "node:net";
 import { classifyContentCoding, isNullBodyStatus } from "./http-response-semantics";
+import { pinnedDialOptions, type PinnedAddress } from "./pinned-dial";
 
 const PINNED_IDLE_SOCKET_TIMEOUT_MS = 10_000;
 function destroyPinnedIdleSocket(this: Socket): void {
@@ -36,7 +37,7 @@ const pinnedHttpAgent = createPinnedAgent(new http.Agent({
   scheduling: "lifo",
 }));
 
-export type PinnedAddress = { address: string; family: number };
+export type { PinnedAddress };
 
 export type PinnedHttpErrorCode =
   | "connect_timeout"
@@ -167,9 +168,13 @@ function decodedBody(
   });
 }
 
+function asAddressList(pinned: PinnedAddress | readonly PinnedAddress[]): readonly PinnedAddress[] {
+  return Array.isArray(pinned) ? pinned : [pinned as PinnedAddress];
+}
+
 function pinnedHttpRequest(
   url: string,
-  pinned: PinnedAddress,
+  pinned: readonly PinnedAddress[],
   method: "GET" | "POST",
   body: string | undefined,
   signal?: AbortSignal,
@@ -241,8 +246,7 @@ function pinnedHttpRequest(
       path: `${parsed.pathname}${parsed.search}`,
       method,
       headers: requestHeaders,
-      family: pinned.family,
-      _pinnedPoolKey: `${pinned.address}:${pinned.family}`,
+      ...pinnedDialOptions(pinned),
       agent: parsed.protocol === "https:"
         ? (options?.rejectUnauthorized === false ? false : pinnedHttpsAgent)
         : pinnedHttpAgent,
@@ -252,23 +256,6 @@ function pinnedHttpRequest(
           rejectUnauthorized: options?.rejectUnauthorized ?? true,
         }
         : {}),
-      lookup(_hostname, lookupOptions, callback) {
-        const opts = typeof lookupOptions === "function" ? undefined : lookupOptions;
-        const cb = typeof lookupOptions === "function" ? lookupOptions : callback;
-        if (!cb) return;
-        if (opts && typeof opts === "object" && "all" in opts && opts.all) {
-          (cb as (error: NodeJS.ErrnoException | null, addresses: PinnedAddress[]) => void)(
-            null,
-            [{ address: pinned.address, family: pinned.family }],
-          );
-          return;
-        }
-        (cb as (error: NodeJS.ErrnoException | null, address: string, family: 4 | 6) => void)(
-          null,
-          pinned.address,
-          pinned.family as 4 | 6,
-        );
-      },
     };
 
     const onResponse = (response: IncomingMessage) => {
@@ -458,28 +445,28 @@ function pinnedHttpRequest(
 }
 
 /**
- * GET a URL through one previously validated address. The original hostname
+ * GET a URL through previously validated addresses (one, or several the socket may fall back across). The original hostname
  * remains authoritative for Host, SNI, and certificate verification.
  */
 export function pinnedHttpGet(
   url: string,
-  pinned: PinnedAddress,
+  pinned: PinnedAddress | readonly PinnedAddress[],
   signal?: AbortSignal,
   options?: PinnedHttpRequestOptions,
 ): Promise<Response> {
-  return pinnedHttpRequest(url, pinned, "GET", undefined, signal, options);
+  return pinnedHttpRequest(url, asAddressList(pinned), "GET", undefined, signal, options);
 }
 
 /**
- * POST a string body through one previously validated address. The original
+ * POST a string body through previously validated addresses (one, or several the socket may fall back across). The original
  * hostname remains authoritative for Host, SNI, and certificate verification.
  */
 export function pinnedHttpPost(
   url: string,
-  pinned: PinnedAddress,
+  pinned: PinnedAddress | readonly PinnedAddress[],
   body: string,
   signal?: AbortSignal,
   options?: PinnedHttpRequestOptions,
 ): Promise<Response> {
-  return pinnedHttpRequest(url, pinned, "POST", body, signal, options);
+  return pinnedHttpRequest(url, asAddressList(pinned), "POST", body, signal, options);
 }

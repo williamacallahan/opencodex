@@ -270,6 +270,10 @@ answers decode asynchronously via promisified `node:zlib` helpers. Caught transp
 `message`, `reusedSocket`, and `elapsedMs`, omitting clean client-aborted streams); non-cancelled pre-header
 send failures return HTTP 503 while client-cancelled ones return HTTP 499. Cooled-down project
 owners rotate onto another healthy owner of the same project in `src/server/agy-passthrough-accounts.ts`.
+Every address the destination policy validated for the host reaches the dial through `pinnedDialOptions`
+(`src/lib/pinned-dial.ts`, shared with devin, vibe and `src/lib/pinned-http.ts`): `lookup` answers with all of them and
+`autoSelectFamily` falls back to the next on a refused or unreachable connect, so one dead IPv6 route does not fail a
+request an IPv4 address serves (`tests/lib/pinned-dial.test.ts`). A 503 resend starts from the next address in the list.
 The response streams back through a wrapper that writes the request
 log and releases the active-turn lease when the body ends or the client cancels, so a hub drain waits
 for open streams; the lease it releases is the one taken at admission, and every refusal between

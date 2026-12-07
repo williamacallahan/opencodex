@@ -503,7 +503,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
     }, error);
 
     let targetUrl: URL;
-    let pinnedAddress: { address: string; family: number } | undefined;
+    let pinnedAddresses: readonly { address: string; family: number }[] | undefined;
     try {
       targetUrl = new URL(resolveDevinPassthroughBaseUrl(config, choice.apiBaseUrl) + rpcPath + url.search);
       const resolved = await resolvePublicAddresses(targetUrl.toString(), {
@@ -511,7 +511,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
         allowPrivateNetwork: config.providers[DEVIN_PROVIDER]?.allowPrivateNetwork === true,
         cacheTtlMs: 60_000,
       });
-      pinnedAddress = resolved.addresses[0];
+      pinnedAddresses = resolved.addresses;
     } catch (error) {
       failLog("unknown", error);
       settle(502);
@@ -536,7 +536,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
         undefined,
         "POST",
         () => noteAttemptSend(inferenceAttempt.attempt, undefined),
-        pinnedAddress,
+        pinnedAddresses,
       );
       notePendingUpstreamResponseHeaders(logCtx, upstream.headers, inferenceAttempt.attempt);
     } catch (error) {

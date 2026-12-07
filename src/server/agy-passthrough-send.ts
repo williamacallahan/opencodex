@@ -9,6 +9,7 @@
 import { Agent as HttpAgent, request as httpRequest, type IncomingMessage } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import type { Socket } from "node:net";
+import { pinnedDialOptions, type PinnedAddress } from "../lib/pinned-dial";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { sseFieldValue } from "../lib/sse-decoder";
 
@@ -375,7 +376,7 @@ function sendExactlyOnce(
   connectTimeoutMs: number,
   method: "POST" | "GET",
   onSend: (() => void) | undefined,
-  pinnedAddress: { address: string; family: number } | undefined,
+  pinnedAddresses: readonly PinnedAddress[] | undefined,
   forceFreshSocket: boolean,
 ): Promise<ExactResponse> {
   return new Promise((resolve, reject) => {
@@ -426,30 +427,12 @@ function sendExactlyOnce(
     }
     const secure = url.protocol === "https:";
     const send = secure ? httpsRequest : httpRequest;
-    const pinnedLookup = pinnedAddress
-      ? ((_hostname: string, lookupOptions: unknown, callback?: (...args: unknown[]) => void) => {
-        const opts = typeof lookupOptions === "function" ? undefined : lookupOptions;
-        const cb = typeof lookupOptions === "function" ? (lookupOptions as (...args: unknown[]) => void) : callback;
-        if (!cb) return;
-        if (opts && typeof opts === "object" && "all" in opts && (opts as { all?: boolean }).all) {
-          cb(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
-          return;
-        }
-        cb(null, pinnedAddress.address, pinnedAddress.family);
-      })
-      : undefined;
     const req = send(url, {
       method,
       headers: outgoing,
       agent: forceFreshSocket ? false : (secure ? httpsAgent : httpAgent),
       signal,
-      ...(pinnedAddress && pinnedLookup
-        ? {
-          family: pinnedAddress.family,
-          _pinnedPoolKey: `${pinnedAddress.address}:${pinnedAddress.family}`,
-          lookup: pinnedLookup as never,
-        }
-        : {}),
+      ...(pinnedAddresses && pinnedAddresses.length > 0 ? pinnedDialOptions(pinnedAddresses) : {}),
     } as Parameters<typeof send>[1], message => {
       if (settled) {
         message.destroy();
@@ -596,7 +579,7 @@ export async function sendExactly(
   connectTimeoutMs = DEFAULT_AGY_CONNECT_TIMEOUT_MS,
   method: "POST" | "GET" = "POST",
   onSend?: () => void,
-  pinnedAddress?: { address: string; family: number },
+  pinnedAddresses?: readonly PinnedAddress[],
 ): Promise<ExactResponse> {
   let sendNoted = false;
   const onceSend = onSend ? () => {
@@ -605,7 +588,7 @@ export async function sendExactly(
     onSend();
   } : undefined;
   try {
-    return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddress, false);
+    return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddresses, false);
   } catch (error) {
     if (
       !signal.aborted
@@ -615,7 +598,7 @@ export async function sendExactly(
       && STALE_REUSED_SOCKET_CODES.has(error.code)
       && error.elapsedMs < 2_000
     ) {
-      return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddress, true);
+      return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddresses, true);
     }
     throw error;
   }

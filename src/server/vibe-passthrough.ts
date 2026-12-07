@@ -437,14 +437,14 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     }, error);
 
     const responseFor = (response: Response) => route.isInference ? withRequestLogId(response, requestId) : response;
-    let pinnedAddress: { address: string; family: number } | undefined;
+    let pinnedAddresses: readonly { address: string; family: number }[] | undefined;
     try {
       const resolved = await resolvePublicAddresses(route.targetUrl.toString(), {
         context: "Mistral Vibe upstream",
         allowPrivateNetwork: providerRow?.allowPrivateNetwork === true,
         cacheTtlMs: 60_000,
       });
-      pinnedAddress = resolved.addresses[0];
+      pinnedAddresses = resolved.addresses;
     } catch (error) {
       failLog("unknown", error);
       settle(502);
@@ -507,7 +507,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         undefined,
         route.method,
         () => noteAttemptSend(inferenceAttempt?.attempt, undefined),
-        pinnedAddress,
+        pinnedAddresses,
       );
     } catch (error) {
       const response = retryAfterFailure(error, "unknown");

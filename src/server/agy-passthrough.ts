@@ -1104,8 +1104,10 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         adapter: "google",
       });
       inferenceAttempt.seal(logCtx.accountLogLabel);
-      const pinnedAddress = resolvedAddresses.length > 0
-        ? resolvedAddresses[attempt % resolvedAddresses.length]
+      // Every validated address is offered to the dial, so a refused family falls back to the next
+      // one; a 503 resend starts from the next address in the list.
+      const pinnedAddresses = resolvedAddresses.length > 0
+        ? [...resolvedAddresses.slice(attempt % resolvedAddresses.length), ...resolvedAddresses.slice(0, attempt % resolvedAddresses.length)]
         : undefined;
       try {
         upstream = await sendExactly(
@@ -1117,7 +1119,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           undefined,
           "POST",
           () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
-          pinnedAddress,
+          pinnedAddresses,
         );
       } catch (error) {
         failLog("unknown", error);
