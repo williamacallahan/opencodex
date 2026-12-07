@@ -419,17 +419,19 @@ export async function prepareResponsesRequest(
       }
     }
   }
-  // The hard-lock fallback owns ordinary turns only, and only after every more specific
-  // routing setting had its chance above: a shadow-intercepted, memory-phased, compaction
-  // or decision turn keeps its own destination, and an intercepted combo selector is
-  // already owned by the intercept. A spawned sub-agent turn names its model on purpose,
-  // the same reason the shadow intercept leaves it alone. Like the sites above it, this
-  // must run before comboIdFromRawBody reads `model`.
+  // The hard-lock fallback owns ordinary turns across every inbound wire routed here
+  // (responses, anthropic, chat), only after every more specific routing setting had its
+  // chance above: a shadow-intercepted, memory-phased, compaction or decision turn keeps
+  // its own destination, and an intercepted combo selector is already owned by the intercept.
+  // A spawned sub-agent turn names its model on purpose, the same reason the shadow intercept
+  // leaves it alone. Like the sites above it, this must run before comboIdFromRawBody reads
+  // `model`.
   if (!concreteSelection && !options.compactionRoutingOverride && !isCompactionTrigger && !options.internalDecisionCall
-    && !shadowCallIntercepted && !shadowCallMatches && !memoryModelApplies && !threadSpawn && inboundWire === "responses") {
+    && !shadowCallIntercepted && !shadowCallMatches && !memoryModelApplies && !threadSpawn) {
     try {
       options.mainHardLockFallbackOverride = await applyMainHardLockFallbackOverride(
         body, config, undefined, mainHardLockFallbackCallerCheck(req, config, options), options.admission,
+        options.hybridMessages ? { hybridMessages: true } : undefined,
       );
     } catch (error) {
       if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();

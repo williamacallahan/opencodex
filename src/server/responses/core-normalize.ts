@@ -391,10 +391,10 @@ export async function applyFinalRouteRequestNormalization(args: {
       logCtx.requestedEffort = `${logCtx.requestedEffort ?? (rawUltra ? "ultra" : "max")}->${clamped}`;
     }
   }
-  // Chat ingress cannot strip effort against a provisional policy pick. Apply the
-  // concrete target's restriction to BOTH adapter options and the raw wire copy;
+  // Chat and deferred Anthropic ingresses cannot strip effort against a provisional pick.
+  // Apply the concrete target's restriction to BOTH adapter options and the raw wire copy;
   // policy-fallback retains the original body before this attempt-local mutation.
-  if (inboundWire === "chat" && supportedLadderFor(route)?.length === 0) {
+  if ((inboundWire === "chat" || inboundWire === "anthropic") && supportedLadderFor(route)?.length === 0) {
     parsed.options.reasoning = undefined;
     const raw = parsed._rawBody as { reasoning?: unknown } | undefined;
     if (raw) {
