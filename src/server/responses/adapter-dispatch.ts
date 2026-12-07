@@ -254,7 +254,7 @@ export async function prepareAdapterExchange(
   const resolveRotatedCopilotSelection = async (provider = route.provider): Promise<Response | undefined> => {
     try { await resolveCopilotSelection(parsed, false, provider); }
     catch (error) {
-      cleanupUpstreamAbort();
+      cleanupUpstreamAbort(); notePendingUpstreamResponseHeaders(logCtx, undefined);
       upstream.abort();
       if ((options.abortSignal ?? req.signal).aborted) return clientCancelledResponse();
       return copilotRefusalResponse(error)
@@ -947,7 +947,7 @@ export async function prepareAdapterExchange(
       if (wasAccountAutoPaused(upstreamResponse) && route.provider.authMode !== "forward") {
         const recovered = await recoverAutoPausedAccount({ requestKey: transportState, reserve: reserveCredentialHop,
           remaining: transientSendCapFor(transientRetryPolicyFor(route.provider)?.attempts, sendBudgetState.targetSendsUsed),
-          mapRefreshError: createAutoPauseRefreshErrorMapper(upstreamResponse, upstream, cleanupUpstreamAbort, copilotRefusalResponse, () => (options.abortSignal ?? req.signal).aborted, clientCancelledResponse),
+          mapRefreshError: createAutoPauseRefreshErrorMapper(upstreamResponse, upstream, () => { cleanupUpstreamAbort(); notePendingUpstreamResponseHeaders(logCtx, undefined); }, copilotRefusalResponse, () => (options.abortSignal ?? req.signal).aborted, clientCancelledResponse),
           refresh: () => transportState.recoverAutoPausedSelection(parsed), refetch: () => rebuildAndRefetch("oauth-account-429"), setPermit: permit => { sendBudgetState.pendingHopPermit = permit; } });
         if (!recovered) break;
         if ("failed" in recovered) return recovered.failed;
@@ -986,7 +986,7 @@ export async function prepareAdapterExchange(
         } catch (err) {
           const cancelled = options.abortSignal?.aborted || req.signal.aborted;
           if (cancelled || err instanceof OAuthTokenRefreshBusyError) {
-            cleanupUpstreamAbort();
+            cleanupUpstreamAbort(); notePendingUpstreamResponseHeaders(logCtx, undefined);
             upstream.abort();
             try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already closed */ }
             releaseCodexAuthContextProbeLease(admissionState.authCtx);
@@ -1041,14 +1041,14 @@ export async function prepareAdapterExchange(
               }
             }
           }
-          cleanupUpstreamAbort();
+          cleanupUpstreamAbort(); notePendingUpstreamResponseHeaders(logCtx, undefined);
           if (err instanceof OAuthAccountPausedError) {
             return markProxyError(formatErrorResponse(403, "permission_error", publicOAuthAuthenticationErrorMessage(err)), publicOAuthErrorPresentation(err));
           }
           return markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(err)), publicOAuthErrorPresentation(err));
         }
         if (route.provider.googleMode === "cloud-code-assist" && !refreshed.projectId) {
-          cleanupUpstreamAbort();
+          cleanupUpstreamAbort(); notePendingUpstreamResponseHeaders(logCtx, undefined);
           return markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(new Error("Cloud Code Assist project is required"))));
         }
         if (route.providerName === "kiro") {

@@ -397,6 +397,8 @@ export interface ImageBridgeDeps {
   terminalRefusalAsFailed?: boolean;
   /** False for Chat/Messages inbound: their clients never parse `<oai-mem-citation>`, so text stays raw. */
   escapeMemoryCitationTags?: boolean;
+  /** Observe or clear pending upstream response headers on pre-dispatch errors. */
+  onUpstreamHeaders?: (headers: Headers | undefined) => void;
 }
 
 /**
@@ -942,6 +944,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       firstPrepared = await prepareIterationDrained(maxRounds <= 0);
     } catch (e) {
       if (abortSignal) abortSignal.removeEventListener("abort", linkAbort);
+      if (!(e instanceof LoopError && e.sourceResponse)) deps.onUpstreamHeaders?.(undefined);
       if (e instanceof LoopError) {
         const failure = loopFailure(e);
         const failed = carryProxyError(e, markSidecarContextOverflow(jsonError(e.status, e.message, e.event), failure));
@@ -1192,6 +1195,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
             });
           }
         } catch (e) {
+          if (!(e instanceof LoopError && e.sourceResponse)) deps.onUpstreamHeaders?.(undefined);
           ledgerUsage = hiddenUsage;
           const usage = addUsage(rotatedUsage, hiddenUsage);
           if (isTranslatorBudgetExceededError(e)) {

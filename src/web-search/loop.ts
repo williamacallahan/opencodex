@@ -467,6 +467,8 @@ export interface WebSearchLoopDeps {
   retryOn429Policy?: Required<RateLimitRetryPolicy> | null;
   /** Called only when the final bridged Responses stream reaches completed or incomplete. */
   onCompletedResponse?: (response: Record<string, unknown>) => void;
+  /** Observe or clear pending upstream response headers across retries and retained refusals. */
+  onUpstreamHeaders?: (headers: Headers | undefined) => void;
 }
 
 /**
@@ -815,6 +817,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
           replacement = await fetchOnce(adapter, rotated.recoveryKind);
         } catch (error) {
           if (!retainRefusal || signal.aborted || headerDeadline.didExpire() || isTranslatorBudgetExceededError(error)) throw error;
+          deps.onUpstreamHeaders?.(prepared.response.headers);
           break; // Format the original 403 safely; replacement diagnostics are not client errors.
         }
         if (retainRefusal) {
@@ -1138,6 +1141,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
     firstPrepared = await prepareIterationDrained(false);
   } catch (e) {
     if (abortSignal) abortSignal.removeEventListener("abort", linkAbort);
+    if (!(e instanceof LoopError && e.sourceResponse)) deps.onUpstreamHeaders?.(undefined);
     if (e instanceof LoopError) {
       const failure = loopFailure(e);
       const failed = carryProxyError(e, markSidecarContextOverflow(jsonError(e.status, e.message, e.event), failure));
@@ -1300,6 +1304,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
           }
           if (split.calls.some(call => call.kind === "advisor")) yield { type: "assistant_boundary" };
         } catch (e) {
+          if (!(e instanceof LoopError && e.sourceResponse)) deps.onUpstreamHeaders?.(undefined);
           // The bridge reports no usage for either error; the iterations already sent still count.
           if (hiddenUsage) deps.onUsage?.(hiddenUsage);
           if (isTranslatorBudgetExceededError(e)) {
@@ -1325,6 +1330,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
         }
       }
       if (hiddenUsage) deps.onUsage?.(hiddenUsage);
+      deps.onUpstreamHeaders?.(undefined);
       yield { type: "error", message: "web-search loop exceeded its iteration cap" };
     } finally {
       for (const snapshot of replaySnapshots) snapshot.release();

@@ -1215,6 +1215,7 @@
     "request-log-protocol-trace.test.ts": "usage",
     "request-log-served-model.test.ts": "usage", "request-log-model-filter.test.ts": "usage",
     "request-log-generation-window.test.ts": "usage", "upstream-failure-diagnostics.test.ts": "usage",
+    "upstream-failure-header-clearing.test.ts": "usage",
     "compact-alternate-attempt-status.test.ts": "usage",
     "prompt-cache-breaks.test.ts": "server",
     "prompt-cache-compact-forward.test.ts": "usage",

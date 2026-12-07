@@ -805,6 +805,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
         options.turnAdmissionLease,
       );
     } catch (error) {
+      notePendingUpstreamResponseHeaders(logCtx, undefined);
       await firstResponse.body?.cancel().catch(() => undefined);
       releaseCodexAuthContextProbeLease(firstAuthCtx);
       throw error;
@@ -875,6 +876,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
       && !(error instanceof CodexAccountCooldownError)
       && !(error instanceof CodexMainProfileDrainingError);
     if (unexpectedRetryError && !(args.reserveDeadline !== undefined && signal.aborted && !args.upstream.signal.aborted)) {
+      notePendingUpstreamResponseHeaders(logCtx, undefined);
       // The reservation is the charge now, so an abandoned move has to hand its send back.
       accountMovePermit?.release();
       await firstResponse.body?.cancel().catch(() => undefined);

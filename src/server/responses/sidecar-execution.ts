@@ -593,6 +593,7 @@ export async function executeResponsesSidecars(
       onAttemptSend: (recovery?: AttemptRecoveryKind) =>
         transportState.noteRoutedAttemptSend(logCtx.usageLogInputTokens, recovery),
       abortSignal: options.abortSignal,
+      onUpstreamHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
       maxRounds: imgPlan && vidPlan
         ? clampImageMaxRounds(Math.min(config.images?.maxRounds ?? 3, config.images?.videoMaxRounds ?? 2))
         : imgPlan
@@ -758,6 +759,7 @@ export async function executeResponsesSidecars(
       terminalRefusalAsFailed: inboundWire !== "chat" && inboundWire !== "anthropic",
       escapeMemoryCitationTags: inboundWire !== "chat" && inboundWire !== "anthropic",
       abortSignal: options.abortSignal,
+      onUpstreamHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
       onFirstOutput: noteSidecarOutput,
       onRequestBuilt: request => {
         if (typeof request.usageLog?.inputTokens === "number") logCtx.usageLogInputTokens = request.usageLog.inputTokens;

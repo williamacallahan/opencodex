@@ -1480,6 +1480,7 @@ export async function handleResponsesCompact(
       try {
         upstream = await sendCompactAttempt(compactProvider, headers, "single", authCtx);
       } catch (err) {
+        notePendingUpstreamResponseHeaders(logCtx, undefined);
         if (req.signal.aborted) {
           recordCompactPoolOutcome(outcomeCtx, 499);
           return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");

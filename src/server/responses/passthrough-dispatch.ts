@@ -1119,6 +1119,7 @@ export async function preparePassthroughExchange(
       );
       if (!("passthrough" in retryAdapter) || !retryAdapter.passthrough) {
         upstream.abort();
+        onResponseHeaders(undefined);
         return { failed: formatErrorResponse(502, "upstream_error", "Recovery changed the provider wire unexpectedly") };
       }
       try {
@@ -1134,6 +1135,7 @@ export async function preparePassthroughExchange(
       } catch (err) {
         if (err instanceof CodexInstallationIdUnavailableError) return { failed: transportFailureResponse(err) };
         upstream.abort();
+        onResponseHeaders(undefined);
         if (options.abortSignal?.aborted) return { failed: clientCancelledResponse() };
         const msg = err instanceof Error ? err.message : String(err);
         return { failed: formatErrorResponse(400, "invalid_request_error", redactSecretString(msg)) };
@@ -1249,6 +1251,7 @@ export async function preparePassthroughExchange(
         }
         if (stop401) break; // Deliver the original refusal even when refresh quarantined the seat.
         upstream.abort();
+        onResponseHeaders(undefined);
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
         return replay.response;
       }
@@ -1263,6 +1266,7 @@ export async function preparePassthroughExchange(
       );
       if (!("passthrough" in replayAdapter) || !replayAdapter.passthrough) {
         upstream.abort();
+        onResponseHeaders(undefined);
         return formatErrorResponse(502, "upstream_error", "Native main refresh changed the provider wire unexpectedly");
       }
       bindRouteReasoningReplayScope({
@@ -1373,6 +1377,7 @@ export async function preparePassthroughExchange(
         refreshed = await refreshResolvedOAuthSelection(transportState.sentOAuthSnapshot);
       } catch (err) {
         upstream.abort();
+        onResponseHeaders(undefined);
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
         if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
         if (err instanceof OAuthTokenRefreshBusyError) return markProxyError(formatErrorResponse(503, "server_error", publicOAuthAuthenticationErrorMessage(err), { retryAfter: "1" }), publicOAuthErrorPresentation(err));
@@ -1380,6 +1385,7 @@ export async function preparePassthroughExchange(
       }
       if (route.provider.googleMode === "cloud-code-assist" && !refreshed.projectId) {
         upstream.abort();
+        onResponseHeaders(undefined);
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
         return markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(new Error("Cloud Code Assist project is required"))));
       }
@@ -1415,6 +1421,7 @@ export async function preparePassthroughExchange(
           return handoffToChat(refreshedAdapter);
         }
         upstream.abort();
+        onResponseHeaders(undefined);
         return formatErrorResponse(502, "upstream_error", "OAuth refresh changed the provider wire unexpectedly");
       }
       try {
@@ -1428,6 +1435,7 @@ export async function preparePassthroughExchange(
       } catch (err) {
         if (err instanceof CodexInstallationIdUnavailableError) return transportFailureResponse(err);
         upstream.abort();
+        onResponseHeaders(undefined);
         if (options.abortSignal?.aborted) return clientCancelledResponse();
         const msg = err instanceof Error ? err.message : String(err);
         return formatErrorResponse(400, "invalid_request_error", redactSecretString(msg));

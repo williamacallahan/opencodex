@@ -9,9 +9,17 @@ import { resolveCodexAuthContext } from "../../src/codex/auth-context";
 import { resetMainCodexAccountIdentityTrackingForTests } from "../../src/codex/account-lifecycle";
 import { MAIN_CODEX_ACCOUNT_ID, setMainAccountPlan } from "../../src/codex/main-account";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
+import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "../../src/codex/catalog/native-models";
+import type { ProviderAdapter } from "../../src/adapters/base";
 import { saveConfig } from "../../src/config";
+import { runWithImageBridge } from "../../src/images/loop";
+import type { ImageBridgePlan } from "../../src/images/types";
+import { NativeHarnessRefusal } from "../../src/lib/native-harness";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { OutboundCredentialRegistry, setOutboundCredentialRegistryForTests } from "../../src/lib/outbound-credential-registry";
+import { SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
+import { clearAuthStoreCacheForTests, saveCredential } from "../../src/oauth/store";
+import { createAdapterPhysicalSend } from "../../src/adapters/physical-send";
 import {
   RequestPacingQueueOverloadError,
   resetProviderRequestPacingForTest,
@@ -30,10 +38,11 @@ import {
   type RequestLogContext,
   type RequestLogEntry,
 } from "../../src/server/request-log";
-import { handleResponses } from "../../src/server/responses";
+import { handleResponses, handleResponsesCompact } from "../../src/server/responses";
 import { retryCodexPoolOnAlternateAccount } from "../../src/server/responses/core-codex-account";
 import { providerFetch } from "../../src/server/responses/fetch-helpers";
 import type { OcxConfig } from "../../src/types";
+import { runWithWebSearch } from "../../src/web-search/loop";
 import { fakeChatGptJwt } from "../helpers/agent-task-recovery";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -542,5 +551,459 @@ describe("upstream failure header clearing across transports and retry owners", 
     expect(warnsC[1]).toContain("upstream_request_id=lgw-key-2");
     expect(rowC?.upstreamRequestId).toBe("lgw-key-2");
     turnC.release();
+  });
+
+  test("compact 401 replay catch clears discarded 401 headers on local replay refusal", async () => {
+    const { codexHome } = withEnvHomes();
+    const POOL_COMPACT = "pool-compact-401";
+    const originalFetch = globalThis.fetch;
+    const originalWs = globalThis.WebSocket;
+    cleanups.push(() => {
+      globalThis.fetch = originalFetch;
+      globalThis.WebSocket = originalWs;
+      clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
+      clearAccountNeedsReauth(POOL_COMPACT);
+      clearAccountQuota();
+      clearMainAccountInfoCache();
+      clearCodexUpstreamHealth();
+      clearThreadAccountMap();
+      resetMainCodexAccountIdentityTrackingForTests();
+      setMainAccountPlan(null);
+    });
+
+    writeFileSync(join(codexHome, "auth.json"), JSON.stringify({
+      tokens: {
+        access_token: fakeChatGptJwt("acct-main-compact", { exp: 1 }),
+        refresh_token: "refresh-main-compact",
+        account_id: "acct-main-compact",
+      },
+    }));
+    saveCodexAccountCredential(POOL_COMPACT, {
+      accessToken: "fixture-compact-pool-401",
+      refreshToken: "fixture-compact-pool-grant",
+      chatgptAccountId: "acct-pool-compact",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    globalThis.WebSocket = function refusedWebSocket() {
+      throw new Error("unexpected WebSocket dial");
+    } as unknown as typeof WebSocket;
+
+    let compactCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === "https://auth.openai.com/oauth/token") {
+        setProviderRequestPacingLimitsForTest({ maxQueueDepth: 0 });
+        return Response.json({ access_token: fakeChatGptJwt("acct-main-compact", { exp: Math.floor(Date.now() / 1000) + 3600 }), refresh_token: "rotated-main-compact", expires_in: 3600 });
+      }
+      compactCalls += 1;
+      return new Response(JSON.stringify({ error: { message: "unauthorized" } }), {
+        status: 401,
+        headers: { "content-type": "application/json", "x-lgw-request-id": "lgw-compact-401" },
+      });
+    }) as unknown as typeof fetch;
+
+    const cfg = {
+      port: 0,
+      defaultProvider: "openai",
+      activeCodexAccountId: POOL_COMPACT,
+      providers: {
+        openai: {
+          adapter: "openai-responses",
+          authMode: "forward",
+          codexAccountMode: "pool",
+          baseUrl: "https://chatgpt.com/backend-api/codex",
+          upstreamWebsocket: false,
+          requestPacing: { enabled: true, minIntervalMs: 100 },
+        },
+      },
+      codexAccounts: [{ id: POOL_COMPACT, label: "compact-pool" }],
+    } as unknown as OcxConfig;
+    await saveConfig(cfg);
+
+    const turn = tryAdmitTurn()!;
+    const logCtx: RequestLogContext = {
+      model: "",
+      provider: "",
+      inboundProtocol: "responses",
+      route: "/v1/responses/compact",
+      workload: "codex-cli:compact-401",
+    };
+    let row: RequestLogEntry | undefined;
+    let warns: string[] = [];
+    const cap = captureUpstreamWarnings();
+    let response: Response;
+    try {
+      response = await handleResponsesCompact(new Request("http://localhost/v1/responses/compact", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-5.4", input: [{ role: "user", content: "hi" }] }),
+      }), cfg, logCtx, turn);
+      addFinalRequestLog("ocx-compact-401", Date.now(), logCtx, response.status, { terminalStatus: "failed", closeReason: "terminal" }, e => { row = e; });
+    } finally {
+      turn.release();
+      warns = cap.stop();
+    }
+    expect(compactCalls).toBeGreaterThanOrEqual(1);
+    expect({ status: response.status, text: await response.text() }).toEqual({
+      status: 429,
+      text: expect.stringContaining("request pacing queue"),
+    });
+    expect(warns.length).toBeGreaterThanOrEqual(1);
+    for (const line of warns) {
+      expect(line).not.toContain("lgw-compact-401");
+      expect(line).not.toContain("upstream_request_id=");
+    }
+    expect(row?.upstreamRequestId).toBeUndefined();
+  });
+
+  test("passthrough-dispatch and adapter-dispatch clear Send 1 x-lgw-request-id when OAuth 401 refresh fails locally", async () => {
+    withEnvHomes();
+    const originalFetch = globalThis.fetch;
+    cleanups.push(() => {
+      globalThis.fetch = originalFetch;
+      clearAuthStoreCacheForTests();
+    });
+
+    for (const mode of ["passthrough", "adapter"] as const) {
+      clearAuthStoreCacheForTests();
+      await saveCredential("xai", {
+        access: "xai-access-fixture",
+        refresh: "xai-refresh-fixture",
+        expires: Date.now() + 86_400_000,
+        accountId: "xai-acct-1",
+        source: "local-cli",
+      });
+      let calls = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/responses") || url.includes("/chat/completions")) {
+          calls += 1;
+          return new Response(JSON.stringify({ error: { message: "expired oauth token", type: "authentication_error" } }), {
+            status: 401,
+            headers: { "content-type": "application/json", "x-lgw-request-id": "lgw-oauth-401" },
+          });
+        }
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }) as unknown as typeof fetch;
+
+      const cfg = {
+        port: 0,
+        defaultProvider: "xai",
+        providers: {
+          xai: {
+            adapter: mode === "passthrough" ? "openai-responses" : "openai-chat",
+            authMode: "oauth",
+            baseUrl: "https://api.x.ai/v1",
+            models: ["grok-3"],
+            defaultModel: "grok-3",
+          },
+        },
+      } as unknown as OcxConfig;
+      await saveConfig(cfg);
+
+      const logCtx: RequestLogContext = {
+        model: "",
+        provider: "",
+        inboundProtocol: "responses",
+        route: "/v1/responses",
+        workload: `codex-cli:oauth-${mode}`,
+      };
+      let row: RequestLogEntry | undefined;
+      let warns: string[] = [];
+      let res: Response;
+      let resText = "";
+      const cap = captureUpstreamWarnings();
+      try {
+        res = await handleResponses(new Request("http://localhost/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "xai/grok-3", input: "hello", stream: false }),
+        }), cfg, logCtx);
+        resText = await res.text();
+        addFinalRequestLog(`ocx-oauth-${mode}`, Date.now(), logCtx, res.status, { terminalStatus: "failed", closeReason: "terminal" }, e => { row = e; });
+      } finally {
+        warns = cap.stop();
+      }
+      expect({ mode, calls, status: res.status, resText }).toEqual({ mode, calls: 1, status: 401, resText: expect.any(String) });
+      expect(warns.length).toBeGreaterThanOrEqual(1);
+      for (const line of warns) {
+        expect(line).not.toContain("lgw-oauth-401");
+        expect(line).not.toContain("upstream_request_id=");
+      }
+      expect(row?.upstreamRequestId).toBeUndefined();
+    }
+  });
+
+  test("sidecar loops clear discarded headers on pre-stream failures and preserve retained 403 headers on retainRefusal", async () => {
+    withEnvHomes();
+
+    const makeLoopParsed = () => ({
+      modelId: "claude-sonnet-4-6",
+      stream: true,
+      options: { maxOutputTokens: 64 },
+      context: { systemPrompt: [], messages: [{ role: "user" as const, content: "hi", timestamp: 1 }], tools: [] },
+    });
+
+    // 1. runWithWebSearch: discarded 429 then buildRequest throws NativeHarnessRefusal -> clears lgw-ws-discarded-1.
+    const wsLog: RequestLogContext = { model: "claude-sonnet-4-6", provider: "ws-prov", route: "/v1/responses", workload: "test:ws-discard" };
+    const wsProvider = { adapter: "anthropic" as const, authMode: "key" as const, apiKey: ["sk", "ws", "1"].join("-"), baseUrl: "https://ws.invalid" };
+    const wsPrimaryAdapter: ProviderAdapter = {
+      name: "anthropic",
+      buildRequest: async () => ({ url: "https://ws.invalid/v1/messages", method: "POST", headers: {}, body: "{}" }),
+      fetchResponse: async (req, ctx) => createAdapterPhysicalSend(ctx)({
+        url: req.url,
+        dispatch: () => providerFetch(wsProvider, undefined, {
+          providerName: "ws-prov",
+          modelId: "claude-sonnet-4-6",
+          onResponseHeaders: headers => notePendingUpstreamResponseHeaders(wsLog, headers),
+          dispatchOverride: async () => new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+            status: 429,
+            headers: { "content-type": "application/json", "x-lgw-request-id": "lgw-ws-discarded-1" },
+          }),
+        })(req.url, { method: req.method, headers: req.headers, body: req.body }),
+      }),
+      async *parseStream() {},
+    };
+    const wsRefusalAdapter: ProviderAdapter = {
+      name: "anthropic",
+      buildRequest: async () => { throw new NativeHarnessRefusal("harness blocked"); },
+      async *parseStream() {},
+    };
+    const wsRes = await runWithWebSearch({
+      parsed: makeLoopParsed(),
+      adapter: wsPrimaryAdapter,
+      backend: "exa",
+      exaApiKey: "fixture-exa",
+      hostedTool: { type: "web_search" },
+      settings: { model: "claude-sonnet-4-6", reasoning: "low", timeoutMs: 1000 },
+      maxSearches: 1,
+      selectedForwardHeaders: new Headers(),
+      incomingMeta: { headers: new Headers(), translatorBudget: createTranslatorBudget(), providerName: "ws-prov" },
+      onUpstreamHeaders: headers => notePendingUpstreamResponseHeaders(wsLog, headers),
+      on429: async () => ({ adapter: wsRefusalAdapter, recoveryKind: "oauth-account-429" }),
+    });
+    expect(wsRes.status).toBe(400);
+    let wsRow: RequestLogEntry | undefined;
+    const wsCap = captureUpstreamWarnings();
+    addFinalRequestLog("ocx-ws-discard", Date.now(), wsLog, 400, { terminalStatus: "failed", closeReason: "terminal" }, e => { wsRow = e; });
+    const wsWarns = wsCap.stop();
+    expect(wsWarns).toHaveLength(1);
+    expect(wsWarns[0]).not.toContain("lgw-ws-discarded-1");
+    expect(wsWarns[0]).not.toContain("upstream_request_id=");
+    expect(wsRow?.upstreamRequestId).toBeUndefined();
+
+    // 2. runWithWebSearch: google-antigravity 403 retainRefusal preserves lgw-ag-403 when replacement fetch fails.
+    const agLog: RequestLogContext = { model: "gemini-2.5-pro", provider: "google-antigravity", route: "/v1/responses", workload: "test:ag-403" };
+    const agProvider = { adapter: "google" as const, authMode: "oauth" as const, apiKey: "ag-tok", baseUrl: "https://ag.invalid" };
+    const agPrimaryAdapter: ProviderAdapter = {
+      name: "google",
+      buildRequest: async () => ({ url: "https://ag.invalid/v1", method: "POST", headers: {}, body: "{}" }),
+      fetchResponse: async (req, ctx) => createAdapterPhysicalSend(ctx)({
+        url: req.url,
+        dispatch: () => providerFetch(agProvider, undefined, {
+          providerName: "google-antigravity",
+          modelId: "gemini-2.5-pro",
+          onResponseHeaders: headers => notePendingUpstreamResponseHeaders(agLog, headers),
+          dispatchOverride: async () => new Response(JSON.stringify({ error: { message: "validation blocked" } }), {
+            status: 403,
+            headers: { "content-type": "application/json", "x-lgw-request-id": "lgw-ag-403" },
+          }),
+        })(req.url, { method: req.method, headers: req.headers, body: req.body }),
+      }),
+      async *parseStream() {},
+    };
+    const agReplacementAdapter: ProviderAdapter = {
+      name: "google",
+      buildRequest: async () => ({ url: "https://ag.invalid/v1", method: "POST", headers: {}, body: "{}" }),
+      fetchResponse: async (req, ctx) => createAdapterPhysicalSend(ctx)({
+        url: req.url,
+        dispatch: () => providerFetch(agProvider, undefined, {
+          providerName: "google-antigravity",
+          modelId: "gemini-2.5-pro",
+          onResponseHeaders: headers => notePendingUpstreamResponseHeaders(agLog, headers),
+          beforeDispatch: () => { throw new Error("sibling transport unavailable"); },
+        })(req.url, { method: req.method, headers: req.headers, body: req.body }),
+      }),
+      async *parseStream() {},
+    };
+    const agRes = await runWithWebSearch({
+      parsed: { ...makeLoopParsed(), modelId: "gemini-2.5-pro" },
+      adapter: agPrimaryAdapter,
+      backend: "exa",
+      exaApiKey: "fixture-exa",
+      hostedTool: { type: "web_search" },
+      settings: { model: "gemini-2.5-pro", reasoning: "low", timeoutMs: 1000 },
+      maxSearches: 1,
+      selectedForwardHeaders: new Headers(),
+      incomingMeta: { headers: new Headers(), translatorBudget: createTranslatorBudget(), providerName: "google-antigravity" },
+      onUpstreamHeaders: headers => notePendingUpstreamResponseHeaders(agLog, headers),
+      on429: async () => ({ adapter: agReplacementAdapter, recoveryKind: "oauth-account-403" }),
+    });
+    expect(agRes.status).toBe(403);
+    let agRow: RequestLogEntry | undefined;
+    const agCap = captureUpstreamWarnings();
+    addFinalRequestLog("ocx-ag-retain-403", Date.now(), agLog, 403, { terminalStatus: "failed", closeReason: "terminal" }, e => { agRow = e; });
+    const agWarns = agCap.stop();
+    expect(agWarns).toHaveLength(1);
+    expect(agWarns[0]).toContain("upstream_request_id=lgw-ag-403");
+    expect(agRow?.upstreamRequestId).toBe("lgw-ag-403");
+
+    // 3. runWithImageBridge: discarded 429 then buildRequest throws SendBudgetExhaustedError -> clears lgw-img-discarded-1.
+    const imgLog: RequestLogContext = { model: "claude-sonnet-4-6", provider: "img-prov", route: "/v1/responses", workload: "test:img-discard" };
+    const imgPrimaryAdapter: ProviderAdapter = {
+      name: "anthropic",
+      buildRequest: async () => ({ url: "https://img.invalid/v1/messages", method: "POST", headers: {}, body: "{}" }),
+      fetchResponse: async (req, ctx) => createAdapterPhysicalSend(ctx)({
+        url: req.url,
+        dispatch: () => providerFetch(wsProvider, undefined, {
+          providerName: "img-prov",
+          modelId: "claude-sonnet-4-6",
+          onResponseHeaders: headers => notePendingUpstreamResponseHeaders(imgLog, headers),
+          dispatchOverride: async () => new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+            status: 429,
+            headers: { "content-type": "application/json", "x-lgw-request-id": "lgw-img-discarded-1" },
+          }),
+        })(req.url, { method: req.method, headers: req.headers, body: req.body }),
+      }),
+      async *parseStream() {},
+    };
+    const imgBudgetAdapter: ProviderAdapter = {
+      name: "anthropic",
+      buildRequest: async () => { throw new SendBudgetExhaustedError("img.invalid"); },
+      async *parseStream() {},
+    };
+    const imgRes = await runWithImageBridge({
+      parsed: makeLoopParsed(),
+      adapter: imgPrimaryAdapter,
+      plan: { provider: {} as never, auth: { baseUrl: "https://images.test", token: "fixture" }, model: "fixture-image", toolNames: new Set(["image_gen"]) } as ImageBridgePlan,
+      incomingMeta: { headers: new Headers(), translatorBudget: createTranslatorBudget(), providerName: "img-prov" },
+      onUpstreamHeaders: headers => notePendingUpstreamResponseHeaders(imgLog, headers),
+      on429: async () => ({ adapter: imgBudgetAdapter, recoveryKind: "oauth-account-429" }),
+    });
+    expect(imgRes.status).toBe(429);
+    let imgRow: RequestLogEntry | undefined;
+    const imgCap = captureUpstreamWarnings();
+    addFinalRequestLog("ocx-img-discard", Date.now(), imgLog, 429, { terminalStatus: "failed", closeReason: "terminal" }, e => { imgRow = e; });
+    const imgWarns = imgCap.stop();
+    expect(imgWarns).toHaveLength(1);
+    expect(imgWarns[0]).not.toContain("lgw-img-discarded-1");
+    expect(imgWarns[0]).not.toContain("upstream_request_id=");
+    expect(imgRow?.upstreamRequestId).toBeUndefined();
+  });
+
+  test("core-codex-account entitlement probe and unexpected auth-context throws clear firstResponse headers", async () => {
+    const { codexHome } = withEnvHomes();
+    const POOL_E = "pool-clear-err";
+    cleanups.push(() => {
+      clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
+      clearAccountNeedsReauth(POOL_E);
+      clearAccountQuota();
+      clearMainAccountInfoCache();
+      clearCodexUpstreamHealth();
+      clearThreadAccountMap();
+      resetMainCodexAccountIdentityTrackingForTests();
+      setMainAccountPlan(null);
+    });
+    writeFileSync(join(codexHome, "auth.json"), JSON.stringify({
+      tokens: {
+        access_token: fakeChatGptJwt("acct-main-err", { exp: Math.floor(Date.now() / 1000) + 3600 }),
+        refresh_token: "refresh-main-err",
+        account_id: "acct-main-err",
+      },
+    }));
+    saveCodexAccountCredential(POOL_E, {
+      accessToken: "fixture-pool-access-e", refreshToken: "fixture-pool-grant-e",
+      chatgptAccountId: "acct-pool-e", expiresAt: Date.now() + 3_600_000,
+    });
+    const cfg = {
+      defaultProvider: "openai",
+      activeCodexAccountId: POOL_E,
+      providers: {
+        openai: {
+          adapter: "openai-responses",
+          authMode: "forward",
+          codexAccountMode: "pool",
+          baseUrl: "https://chatgpt.com/backend-api/codex",
+          upstreamWebsocket: false,
+        },
+      },
+      codexAccounts: [{ id: POOL_E, label: "pool-e" }],
+    } as OcxConfig;
+
+    // 1. resolveCodexRetryModelEntitlements catch (:808) clears firstResponse headers.
+    const gatedModel = [...ACCOUNT_GATED_NATIVE_OPENAI_MODELS][0]!;
+    const turn808 = tryAdmitTurn()!;
+    const ac808 = new AbortController();
+    const headers808 = new Headers();
+    const auth808 = await resolveCodexAuthContext(headers808, cfg, "pool", {
+      modelId: "gpt-5.5", signal: ac808.signal, beginCodexAccountSelection: codexAccountSelectionForTurn(turn808),
+    });
+    const attempt808 = beginRequestAttempt(1, "openai", gatedModel, "openai-responses");
+    attempt808.sendCount = 1;
+    const log808: RequestLogContext = {
+      model: gatedModel, provider: "openai", route: "/v1/responses", workload: "codex-cli:err-808",
+      activeAttempt: attempt808, attempts: [attempt808],
+    };
+    const resp808 = new Response("model refused", { status: 400, headers: { "x-lgw-request-id": "lgw-pool-808" } });
+    notePendingUpstreamResponseHeaders(log808, resp808.headers);
+    await expect(retryCodexPoolOnAlternateAccount({
+      callerAuthHeaders: headers808, config: cfg, firstAuthCtx: auth808, firstResponse: resp808,
+      outcomeStatus: 400, route: { providerName: "openai", modelId: gatedModel, provider: cfg.providers.openai! },
+      parsed: parseRequest({ model: gatedModel, input: "hi", stream: false }),
+      logCtx: log808,
+      options: {
+        abortSignal: ac808.signal, translatorBudget: createTranslatorBudget(), turnAdmissionLease: turn808,
+        resolveCodexModelEntitlements: async () => { throw new Error("entitlement probe failed"); },
+      },
+      upstream: ac808, connectMs: 10_000, stream: false, httpOnly: true,
+    })).rejects.toThrow("entitlement probe failed");
+    let row808: RequestLogEntry | undefined;
+    const cap808 = captureUpstreamWarnings();
+    addFinalRequestLog("ocx-err-808", Date.now(), log808, 502, { terminalStatus: "failed", closeReason: "terminal" }, e => { row808 = e; });
+    const warns808 = cap808.stop();
+    expect(warns808).toHaveLength(1);
+    expect(warns808[0]).not.toContain("lgw-pool-808");
+    expect(warns808[0]).not.toContain("upstream_request_id=");
+    expect(row808?.upstreamRequestId).toBeUndefined();
+    turn808.release();
+
+    // 2. unexpectedRetryError in resolveCodexAuthContext catch (:879) clears firstResponse headers.
+    const turn879 = tryAdmitTurn()!;
+    const ac879 = new AbortController();
+    const headers879 = new Headers();
+    const auth879 = await resolveCodexAuthContext(headers879, cfg, "pool", {
+      modelId: "gpt-5.5", signal: ac879.signal, beginCodexAccountSelection: codexAccountSelectionForTurn(turn879),
+    });
+    const attempt879 = beginRequestAttempt(1, "openai", "gpt-5.5", "openai-responses");
+    attempt879.sendCount = 1;
+    const log879: RequestLogContext = {
+      model: "gpt-5.5", provider: "openai", route: "/v1/responses", workload: "codex-cli:err-879",
+      activeAttempt: attempt879, attempts: [attempt879],
+    };
+    const resp879 = new Response("rate limited", { status: 429, headers: { "x-lgw-request-id": "lgw-pool-879" } });
+    notePendingUpstreamResponseHeaders(log879, resp879.headers);
+    const throwingPolicy = new Proxy({}, {
+      get() { throw new Error("unexpected auth store failure"); },
+    }) as OcxConfig;
+    await expect(retryCodexPoolOnAlternateAccount({
+      callerAuthHeaders: headers879, config: cfg, firstAuthCtx: auth879, firstResponse: resp879,
+      outcomeStatus: 429, route: { providerName: "openai", modelId: "gpt-5.5", provider: cfg.providers.openai! },
+      parsed: parseRequest({ model: "gpt-5.5", input: "hi", stream: false }),
+      logCtx: log879,
+      options: {
+        abortSignal: ac879.signal, translatorBudget: createTranslatorBudget(), turnAdmissionLease: turn879,
+        codexAuthPolicy: throwingPolicy,
+      },
+      upstream: ac879, connectMs: 10_000, stream: false, httpOnly: true,
+    })).rejects.toThrow("unexpected auth store failure");
+    let row879: RequestLogEntry | undefined;
+    const cap879 = captureUpstreamWarnings();
+    addFinalRequestLog("ocx-err-879", Date.now(), log879, 502, { terminalStatus: "failed", closeReason: "terminal" }, e => { row879 = e; });
+    const warns879 = cap879.stop();
+    expect(warns879).toHaveLength(1);
+    expect(warns879[0]).not.toContain("lgw-pool-879");
+    expect(warns879[0]).not.toContain("upstream_request_id=");
+    expect(row879?.upstreamRequestId).toBeUndefined();
+    turn879.release();
   });
 });
