@@ -20,6 +20,7 @@ import {
   type PersistedUsageAttempt,
   type UsageStatus,
 } from "../usage/log";
+import { clearAttemptUpstreamState } from "./request-log-terminal-status";
 
 export interface FinalizedUsageResult {
   usage?: OcxUsage;
@@ -156,6 +157,7 @@ export function noteAttemptSend(
   recovery?: AttemptRecoveryKind,
 ): void {
   if (!attempt) return;
+  clearAttemptUpstreamState(attempt);
   attempt.sendCount += 1;
   if (typeof inputTokenEstimate === "number"
     && Number.isFinite(inputTokenEstimate)

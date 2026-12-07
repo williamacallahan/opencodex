@@ -1406,7 +1406,8 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }), req, policy);
       }
 
-      if (contextEndpoint(url.pathname) !== undefined && req.method === "POST" && contextRelayActivated()) {
+      const historyEndpoint = req.method === "POST" && contextRelayActivated() ? contextEndpoint(url.pathname) : undefined;
+      if (historyEndpoint !== undefined) {
         // No timeout disable here. The relay is a bounded JSON round trip that owns one deadline
         // from entry; removing the idle timeout first would let an unfinished body hold an
         // admitted turn slot indefinitely, before that deadline ever starts.
@@ -1418,16 +1419,15 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (!isAllowedRequestOrigin(req, policy)) {
           return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
         }
-        const start = Date.now();
-        const requestId = nextRequestLogId(start);
+        const start = Date.now(), requestId = nextRequestLogId(start);
         const logCtx: RequestLogContext = {
           model: "context_history",
           provider: "unknown",
-          ...requestMetricsLogContext, route: "/v1/opencodex/artifacts",
+          ...requestMetricsLogContext, route: `/v1/${historyEndpoint}`,
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
-          const response = await handleContextHistory(req, config, logCtx, contextEndpoint(url.pathname)!,
+          const response = await handleContextHistory(req, config, logCtx, historyEndpoint,
             turnAdmissionLease, admission, () => resolveApiAuth(req, ingress === "hub-link" ? linkPolicy() : policy));
           addFinalRequestLog(requestId, start, logCtx, response.status,
             response.status === 499 ? { closeReason: "client_cancel" } : undefined);
@@ -1558,7 +1558,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const start = Date.now(), requestId = nextRequestLogId(start), logCtx: RequestLogContext = { model: "unknown", provider: "unknown", ...requestMetricsLogContext, ...admissionFields(admission), inboundProtocol: "messages", route: `${strictMessagesPath ? "/strict" : hybridMessagesPath ? "/hybrid" : ingress === "claude-intercept" ? "/claude" : ""}/v1/messages/count_tokens` };
         return runAdmittedHttpTurn(messagesReq, policy, async (turnAdmissionLease) => withCors(
-          await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext }),
+          await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, strictMessages: strictMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext }),
           req,
           policy,
         ), { requestId, start, logCtx });

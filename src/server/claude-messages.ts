@@ -100,18 +100,13 @@ import type { OcxConfig } from "../types";
 import { readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
-import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, clearUpstreamRequestState, httpStatusForRequestLogTerminal, nextRequestLogId, notePendingUpstreamResponseHeaders, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
+import { outboundCredentials } from "../lib/outbound-credential-registry";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import { requestWorkload } from "./request-attribution";
 import { admissionFields } from "./auth-cors";
 import { createFinalRequestLog } from "./inference/final-log";
-import {
-  conversationIdFromClaudeMetadata,
-  getOrAllocateRequestSessionLane,
-  linkRequestSessionLane,
-  normalizeLogConversationId,
-  sessionLaneIdFromRequest,
-} from "./request-log-conversation";
+import { conversationIdFromClaudeMetadata, getOrAllocateRequestSessionLane, linkRequestSessionLane, normalizeLogConversationId, sessionLaneIdFromRequest } from "./request-log-conversation";
 import { responseWithDeferredRequestLog } from "./relay";
 import { clientWireOf } from "./inference/client-wire";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
@@ -165,6 +160,7 @@ type Rec = Record<string, unknown>;
 /** Which listener a Claude Messages request arrived on. Only the intercept ingress honours bindings. */
 export interface ClaudeIngressOptions {
   claudeIntercept?: boolean;
+  strictMessages?: boolean;
   admission?: DataPlaneAdmission;
   turnAdmissionLease?: AdmissionLease;
   requestMetricsRecorder?: RequestMetricsRecorder;
@@ -398,6 +394,8 @@ async function anthropicNativePassthrough(
     if (shouldForwardNativeHeader(name, value, config)) headers.set(name, value);
   });
   headers.set("content-type", "application/json");
+  clearUpstreamRequestState(logCtx);
+  outboundCredentials().remember(headers);
 
   const result = await fetchWithHeaderDeadline(
     `${base}${pathname}${search}`,
@@ -415,6 +413,7 @@ async function anthropicNativePassthrough(
     return fail(502, "non_stream", "anthropic passthrough failed: upstream connection error", "api_error", { code: "connect_failed" }, "anthropic passthrough failed: upstream connection error", `anthropic passthrough failed: ${originalMessage}`);
   }
   const upstream = result.upstream;
+  notePendingUpstreamResponseHeaders(logCtx, upstream.headers);
 
   const contentType = upstream.headers.get("content-type") ?? "application/json";
   const rateLimitHeaders = {
@@ -1916,7 +1915,7 @@ async function handleClaudeCountTokensInner(
   if ((ingress.hybridMessages && !ingress.parsedBody) || (!ingress.hybridMessages && config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false)) {
     const start = Date.now();
     return handleClaudeMessages(req, config, {
-      model: "unknown", provider: "unknown", inboundProtocol: "messages", route: ingress.hybridMessages ? "/hybrid/v1/messages" : ingress.claudeIntercept ? "/claude/v1/messages" : "/v1/messages",
+      model: "unknown", provider: "unknown", inboundProtocol: "messages", route: ingress.hybridMessages ? "/hybrid/v1/messages/count_tokens" : ingress.claudeIntercept ? "/claude/v1/messages/count_tokens" : (ingress.strictMessages || new URL(req.url, "http://localhost").pathname.startsWith("/strict/")) ? "/strict/v1/messages/count_tokens" : "/v1/messages/count_tokens",
       ...(ingress.admission ? admissionFields(ingress.admission) : {}), ...(ingress.requestMetricsRecorder ? { requestMetricsRecorder: ingress.requestMetricsRecorder } : {}),
     }, { requestId: nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
   }

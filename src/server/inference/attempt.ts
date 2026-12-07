@@ -2,6 +2,7 @@ import type { OcxUsage } from "../../types";
 import type { PersistedUsageAttempt } from "../../usage/log";
 import {
   beginRequestAttempt,
+  clearUpstreamRequestState,
   finishRequestAttempt,
   sealRequestAttemptIdentity,
   type RequestLogContext,
@@ -32,6 +33,7 @@ export function beginInferenceAttempt(
   logCtx: RequestLogContext,
   target: InferenceAttemptTarget,
 ): InferenceAttempt {
+  clearUpstreamRequestState(logCtx);
   const attempt = beginRequestAttempt(
     (logCtx.attempts?.length ?? 0) + 1,
     target.provider,

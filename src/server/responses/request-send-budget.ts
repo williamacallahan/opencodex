@@ -13,7 +13,7 @@ import {
 import { currentWorkflowBudgetPolicy } from "../../lib/workflow-budget-config";
 import { poolContinuityRefusalReason, workflowRefusalResponse } from "../workflow-refusal";
 import type { AttemptRecoveryKind, AttemptRecoveryWithheld } from "../../usage/log";
-import { noteAttemptRecoveryWithheld, noteAttemptSend } from "../request-log";
+import { clearUpstreamRequestState, noteAttemptRecoveryWithheld, noteAttemptSend } from "../request-log";
 import { TRANSIENT_RETRY_MAX_ATTEMPTS, SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import { estimateTokens } from "../../lib/token-estimate";
 import type {
@@ -242,6 +242,7 @@ export function createResponsesSendBudget(
     // logged where it actually happens rather than before admission could still refuse it.
     targetSendsUsed += 1;
     if (send.ordinal <= 1 && options.includeFirst !== true) return;
+    clearUpstreamRequestState(logCtx, logCtx.activeAttempt);
     noteAttemptSend(logCtx.activeAttempt, inputTokens, send.recovery);
   };
   /**

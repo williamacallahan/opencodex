@@ -185,6 +185,35 @@ export function transferAttemptUpstreamState(fromAttempt: object, toAttempt: obj
   }
 }
 
+/** Drop prior response headers and request id on an attempt reused for another physical send. */
+export function clearAttemptUpstreamState(attempt: object | undefined): void {
+  if (!attempt) return;
+  pendingUpstreamResponseHeaders.delete(attempt);
+  attemptUpstreamRequestIds.delete(attempt);
+}
+
+/** Drop prior send headers and request ids when a new physical send begins on `logCtx` / optional `attempt`. */
+export function clearUpstreamRequestState(
+  logCtx: TerminalStatusContext,
+  attempt?: object,
+): void {
+  delete logCtx.upstreamRequestId;
+  pendingUpstreamResponseHeaders.delete(logCtx);
+  clearAttemptUpstreamState(attempt);
+}
+
+/** Sync deferred response headers and `upstreamRequestId` when adopting a child log context. */
+export function transferUpstreamResponseContext(
+  fromLogCtx: TerminalStatusContext,
+  toLogCtx: TerminalStatusContext,
+): void {
+  const headers = pendingUpstreamResponseHeaders.get(fromLogCtx);
+  if (headers) pendingUpstreamResponseHeaders.set(toLogCtx, headers);
+  else pendingUpstreamResponseHeaders.delete(toLogCtx);
+  if (fromLogCtx.upstreamRequestId !== undefined) toLogCtx.upstreamRequestId = fromLogCtx.upstreamRequestId;
+  else delete toLogCtx.upstreamRequestId;
+}
+
 export function attemptUpstreamRequestIdOf(attempt: object): string | undefined {
   return attemptUpstreamRequestIds.get(attempt);
 }
@@ -194,6 +223,7 @@ export function resolvePendingUpstreamRequestIds(
   includeLogCtx: boolean,
 ): void {
   const attempts = logCtx.attempts;
+  const hasAttempts = (attempts?.length ?? 0) > 0;
   const lastIndex = attempts ? attempts.length - 1 : -1;
   const needsAttemptResolution = attempts?.some((attempt, index) => {
     if (attemptUpstreamRequestIds.has(attempt)) return false;
@@ -202,7 +232,7 @@ export function resolvePendingUpstreamRequestIds(
     return failed && pendingUpstreamResponseHeaders.has(attempt);
   }) ?? false;
   const needsContextResolution = includeLogCtx && logCtx.upstreamRequestId === undefined && (
-    pendingUpstreamResponseHeaders.has(logCtx)
+    (!hasAttempts && pendingUpstreamResponseHeaders.has(logCtx))
     || (lastIndex >= 0 && (pendingUpstreamResponseHeaders.has(attempts![lastIndex]!) || attemptUpstreamRequestIds.has(attempts![lastIndex]!)))
   );
   if (!needsAttemptResolution && !needsContextResolution) return;
@@ -224,8 +254,8 @@ export function resolvePendingUpstreamRequestIds(
     const fromLastAttempt = lastAttempt ? attemptUpstreamRequestIds.get(lastAttempt) : undefined;
     if (fromLastAttempt !== undefined) {
       logCtx.upstreamRequestId = fromLastAttempt;
-    } else {
-      const headers = pendingUpstreamResponseHeaders.get(logCtx) ?? (lastAttempt ? pendingUpstreamResponseHeaders.get(lastAttempt) : undefined);
+    } else if (!hasAttempts) {
+      const headers = pendingUpstreamResponseHeaders.get(logCtx);
       if (headers) {
         const safeId = firstSafeUpstreamRequestId(headers, snapshot);
         if (safeId !== undefined) logCtx.upstreamRequestId = safeId;
@@ -288,8 +318,9 @@ export function warnUpstreamFailures(input: {
     isSafeDiagnosticToken(value) && diagnosticValueAllowed(value, snapshot.registry, snapshot.configured)
       ? value
       : undefined;
-  const attempts: readonly FailedAttemptView[] = input.attempts?.length
-    ? input.attempts
+  const hasAttempts = (input.attempts?.length ?? 0) > 0;
+  const attempts: readonly FailedAttemptView[] = hasAttempts
+    ? input.attempts!
     : [{ ordinal: 0, provider: input.provider, model: input.model, status: input.finalStatus, failureCause: input.failureCause }];
   const lastIndex = attempts.length - 1;
   attempts.forEach((attempt, index) => {
@@ -309,7 +340,7 @@ export function warnUpstreamFailures(input: {
     const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode) || ACCOUNT_REFUSAL_CODES.has(rawCode))
       ? rawCode : index === lastIndex && (input.errorCode === "account_quota_retry" || input.errorCode === "account_refusal_retry") ? input.errorCode : undefined;
     const upstreamRequestId = safeUpstreamRequestId(input.attemptUpstreamRequestId?.(index))
-      ?? (index === lastIndex ? terminalUpstreamRequestId : undefined);
+      ?? (!hasAttempts && index === lastIndex ? terminalUpstreamRequestId : undefined);
     const refusal = input.localRefusals?.[index];
     const validCause = FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : undefined;
     recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);

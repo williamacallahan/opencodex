@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test";
 import { afterEach, beforeEach, describe } from "bun:test";
 import { mkdtempSync, statSync, utimesSync, writeFileSync, type Stats } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { handleResponses } from "../../src/server/responses";
+import { handleClaudeMessages, handleClaudeCountTokens } from "../../src/server/claude-messages";
+import { startServer } from "../../src/server";
+import { resetContextRelayActivationForTests } from "../../src/codex/context-compat";
 import { saveConfig } from "../../src/config";
 import { providerFetch } from "../../src/server/responses/fetch-helpers";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
@@ -18,7 +22,8 @@ import { INCOMPLETE_RETRY_MS, configuredCredentials } from "../../src/server/con
 import { setProviderKeychainEntryFactoryForTests } from "../../src/providers/api-key-resolve";
 import { classifyCodexUpstreamOutcome } from "../../src/codex/routing/cooldown-math";
 import { httpStatusFromTerminalError } from "../../src/lib/errors";
-import { addFinalRequestLog, beginRequestAttempt, httpStatusForRequestLogTerminal, inspectResponseLogJson, notePendingUpstreamResponseHeaders, noteProviderAttemptSend, noteUpstreamRequestId, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
+import { beginInferenceAttempt } from "../../src/server/inference/attempt";
+import { addFinalRequestLog, beginRequestAttempt, clearUpstreamRequestState, httpStatusForRequestLogTerminal, inspectResponseLogJson, noteAttemptSend, notePendingUpstreamResponseHeaders, noteProviderAttemptSend, noteUpstreamRequestId, transferUpstreamResponseContext, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
 
 function context(): RequestLogContext {
   return { model: "fixture-model", provider: "openai" };
@@ -1435,5 +1440,331 @@ describe("hub upstream failure correlation metadata", () => {
     expect(withoutHeader.allWarnings.join("\n")).not.toContain(upstreamApiKey);
     expect(withoutHeader.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
     expect(withoutHeader.row?.upstreamRequestId).toBeUndefined();
+  });
+
+  test("pre-header failure or local refusal after an earlier header-bearing send never bleeds stale upstream_request_id", async () => {
+    const provider = { adapter: "openai-responses", baseUrl: "https://gateway.invalid/v1", authMode: "key" as const };
+
+    // 1. Unsplit same-attempt resend: attempt 1 headers and logCtx.upstreamRequestId are cleared before send 2.
+    const sameAttempt = beginRequestAttempt(1, "gateway", "fixture-model", "openai-responses");
+    const unsplitLog: RequestLogContext = {
+      ...context(),
+      provider: "gateway",
+      route: "/v1/responses",
+      activeAttempt: sameAttempt,
+      attempts: [sameAttempt],
+    };
+    noteProviderAttemptSend(unsplitLog, "gateway", provider);
+    notePendingUpstreamResponseHeaders(unsplitLog, new Headers({ "x-lgw-request-id": "lgw-stale-send-1" }));
+    noteUpstreamRequestId(unsplitLog, new Headers({ "x-lgw-request-id": "lgw-stale-send-1" }));
+    noteProviderAttemptSend(unsplitLog, "gateway", provider, undefined, "transient-5xx");
+    unsplitLog.activeAttempt!.status = 504;
+    let unsplitRow: RequestLogEntry | undefined;
+    const unsplitWarnings = captureWarnings(() =>
+      addFinalRequestLog("ocx-stale-unsplit", Date.now(), unsplitLog, 504, { terminalStatus: "failed", closeReason: "terminal" }, row => { unsplitRow = row; }),
+    ).warnings.filter(line => line.includes("level=warn upstream failure"));
+    expect(unsplitWarnings).toHaveLength(1);
+    expect(unsplitWarnings[0]).not.toContain("lgw-stale-send-1");
+    expect(unsplitWarnings[0]).not.toContain("upstream_request_id=");
+    expect(unsplitRow?.upstreamRequestId).toBeUndefined();
+
+    // 2. Split attempt where attempt 2 fails pre-header: only attempt 1 keeps lgw-split-1; attempt 2 & row omit it.
+    const splitFirst = beginRequestAttempt(1, "gateway-a", "fixture-model", "openai-responses");
+    const splitLog: RequestLogContext = {
+      ...context(),
+      provider: "gateway-a",
+      accountLogLabel: "acct-a",
+      route: "/v1/responses",
+      activeAttempt: splitFirst,
+      attempts: [splitFirst],
+    };
+    noteProviderAttemptSend(splitLog, "gateway-a", provider);
+    notePendingUpstreamResponseHeaders(splitLog, new Headers({ "x-lgw-request-id": "lgw-split-1" }));
+    noteUpstreamRequestId(splitLog, new Headers({ "x-lgw-request-id": "lgw-split-1" }));
+    splitLog.activeAttempt!.status = 503;
+    noteProviderAttemptSend(splitLog, "gateway-b", provider, undefined, "transient-5xx", { model: "fixture-model-2" });
+    splitLog.activeAttempt!.status = 504;
+    let splitRow: RequestLogEntry | undefined;
+    const splitWarnings = captureWarnings(() =>
+      addFinalRequestLog("ocx-stale-split", Date.now(), splitLog, 504, { terminalStatus: "failed", closeReason: "terminal" }, row => { splitRow = row; }),
+    ).warnings.filter(line => line.includes("level=warn upstream failure"));
+    expect(splitWarnings).toHaveLength(2);
+    expect(splitWarnings[0]).toContain("attempt=1");
+    expect(splitWarnings[0]).toContain("upstream_request_id=lgw-split-1");
+    expect(splitWarnings[1]).toContain("attempt=2");
+    expect(splitWarnings[1]).not.toContain("upstream_request_id=");
+    expect(splitRow?.upstreamRequestId).toBeUndefined();
+
+    // 3. beginInferenceAttempt, direct noteAttemptSend, and transferUpstreamResponseContext clear stale context.
+    const infLog: RequestLogContext = { ...context(), route: "/agy" };
+    const inf1 = beginInferenceAttempt(infLog, { provider: "google-antigravity", model: "gemini", adapter: "google" });
+    noteAttemptSend(inf1.attempt, undefined);
+    notePendingUpstreamResponseHeaders(infLog, new Headers({ "x-lgw-request-id": "lgw-inf-1" }), inf1.attempt);
+    inf1.finish(503);
+    const inf2 = beginInferenceAttempt(infLog, { provider: "google-antigravity", model: "gemini", adapter: "google" });
+    noteAttemptSend(inf2.attempt, undefined, "transient-5xx");
+    inf2.finish(502);
+    let infRow: RequestLogEntry | undefined;
+    const infWarnings = captureWarnings(() =>
+      addFinalRequestLog("ocx-inf-preheader", Date.now(), infLog, 502, { terminalStatus: "failed", closeReason: "terminal" }, row => { infRow = row; }),
+    ).warnings.filter(line => line.includes("level=warn upstream failure"));
+    expect(infWarnings).toHaveLength(2);
+    expect(infWarnings[0]).toContain("upstream_request_id=lgw-inf-1");
+    expect(infWarnings[1]).not.toContain("upstream_request_id=");
+    expect(infRow?.upstreamRequestId).toBeUndefined();
+
+    const child1: RequestLogContext = { model: "m1", provider: "p1", upstreamRequestId: "lgw-child-1" };
+    notePendingUpstreamResponseHeaders(child1, new Headers({ "x-lgw-request-id": "lgw-child-1" }));
+    const parentLog: RequestLogContext = { model: "combo", provider: "combo" };
+    transferUpstreamResponseContext(child1, parentLog);
+    expect(parentLog.upstreamRequestId).toBe("lgw-child-1");
+    transferUpstreamResponseContext({ model: "m2", provider: "p2" }, parentLog);
+    expect(parentLog.upstreamRequestId).toBeUndefined();
+    clearUpstreamRequestState(parentLog);
+
+    // 4. E2E combo: target 1 answers 503 + x-lgw-request-id, target 2 rejects pre-header -> attempt 2 omits upstream_request_id.
+    let call = 0;
+    const comboCfg = {
+      port: 0,
+      defaultProvider: "combo/pair",
+      combos: {
+        pair: { targets: [{ provider: "p1", model: "m1" }, { provider: "p2", model: "m2" }] },
+      },
+      providers: {
+        p1: {
+          adapter: "openai-responses", authMode: "key", apiKey: "sk-p1-secret", baseUrl: "https://p1.invalid/v1",
+          models: ["m1"], defaultModel: "m1",
+          fetch: (async () => { call += 1; return Response.json({ error: { type: "server_error", message: "p1 failed" } }, { status: 503, headers: { "x-lgw-request-id": "lgw-combo-p1" } }); }) as typeof fetch,
+        },
+        p2: {
+          adapter: "openai-responses", authMode: "key", apiKey: "sk-p2-secret", baseUrl: "https://p2.invalid/v1",
+          models: ["m2"], defaultModel: "m2",
+          fetch: (async () => { throw new DOMException("connect timeout", "TimeoutError"); }) as typeof fetch,
+        },
+      },
+    } as unknown as OcxConfig;
+    await saveConfig(comboCfg);
+    const comboLog: RequestLogContext = { model: "", provider: "", inboundProtocol: "responses", route: "/v1/responses", workload: "codex-cli:combo-1" };
+    let comboRow: RequestLogEntry | undefined;
+    const comboWarnings: string[] = [];
+    const warn = console.warn;
+    console.warn = ((line: string) => { comboWarnings.push(String(line)); }) as typeof console.warn;
+    try {
+      const res = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "combo/pair", input: "hello", stream: false }),
+      }), comboCfg, comboLog);
+      await res.text().catch(() => "");
+      addFinalRequestLog("ocx-combo-stale", Date.now(), comboLog, res.status, undefined, row => { comboRow = row; });
+    } finally {
+      console.warn = warn;
+    }
+    expect(call).toBeGreaterThanOrEqual(1);
+    const upstreamComboWarnings = comboWarnings.filter(line => line.includes("level=warn upstream failure"));
+    const p1Warn = upstreamComboWarnings.filter(line => line.includes("provider=p1"));
+    const p2Warn = upstreamComboWarnings.filter(line => line.includes("provider=p2"));
+    expect(p1Warn.length).toBeGreaterThanOrEqual(1);
+    expect(p1Warn.every(line => line.includes("upstream_request_id=lgw-combo-p1"))).toBe(true);
+    expect(p2Warn.length).toBeGreaterThanOrEqual(1);
+    expect(p2Warn.every(line => !line.includes("upstream_request_id="))).toBe(true);
+    expect(comboRow?.upstreamRequestId).toBeUndefined();
+  });
+
+  test("captures upstream_request_id on web-search routed-model calls and caller-forward native Anthropic passthrough without leaking opaque tokens", async () => {
+    // 1. Web Search sidecar routed-model (`fetchForRequest` in sidecar-execution.ts).
+    const wsCfg = {
+      port: 0,
+      defaultProvider: "routed",
+      search: { backend: "exa", exaApiKey: "exa-secret-key" },
+      providers: {
+        routed: {
+          adapter: "openai-chat", authMode: "key", apiKey: "sk-routed-secret", baseUrl: "https://routed.invalid/v1",
+          models: ["routed-model"], defaultModel: "routed-model",
+          fetch: (async () => Response.json(
+            { error: { type: "server_error", message: "routed search backend failed" } },
+            { status: 503, headers: { "x-lgw-request-id": "lgw-ws-503" } },
+          )) as typeof fetch,
+        },
+      },
+    } as unknown as OcxConfig;
+    await saveConfig(wsCfg);
+    const wsLog: RequestLogContext = { model: "", provider: "", inboundProtocol: "responses", route: "/v1/responses", workload: "aventure:ws-1" };
+    let wsRow: RequestLogEntry | undefined;
+    const wsWarnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = ((line: string) => { wsWarnings.push(String(line)); }) as typeof console.warn;
+    try {
+      const res = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "routed/routed-model", input: "search test", tools: [{ type: "web_search" }], stream: false }),
+      }), wsCfg, wsLog);
+      await res.text().catch(() => "");
+      addFinalRequestLog("ocx-ws-routed", Date.now(), wsLog, res.status, undefined, row => { wsRow = row; });
+    } finally {
+      console.warn = origWarn;
+    }
+    const wsFailLines = wsWarnings.filter(line => line.includes("level=warn upstream failure"));
+    expect(wsFailLines.length).toBeGreaterThanOrEqual(1);
+    expect(wsFailLines[0]).toContain("route=/v1/responses");
+    expect(wsFailLines[0]).toContain("upstream_request_id=lgw-ws-503");
+    expect(wsRow?.upstreamRequestId).toBe("lgw-ws-503");
+
+    // 2. Caller-forward native Anthropic passthrough: remembers opaque caller tokens and captures x-lgw-request-id.
+    let upstreamMode: "safe" | "echo" = "safe";
+    const opaqueCallerToken = "opaque-caller-token-" + randomBytes(8).toString("hex");
+    const anthUpstream = createServer((_req, res) => {
+      res.writeHead(503, {
+        "content-type": "application/json",
+        "x-lgw-request-id": upstreamMode === "echo" ? opaqueCallerToken : "lgw-anth-native-503",
+      });
+      res.end(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "upstream overloaded" } }));
+    });
+    await new Promise<void>(resolve => anthUpstream.listen(0, "127.0.0.1", resolve));
+    const anthPort = (anthUpstream.address() as { port: number }).port;
+    try {
+      const anthCfg = {
+        port: 0,
+        defaultProvider: "dummy",
+        providers: {},
+        claudeCode: { anthropicBaseUrl: `http://127.0.0.1:${anthPort}` },
+      } as unknown as OcxConfig;
+      await saveConfig(anthCfg);
+
+      const runAnth = async (mode: "safe" | "echo") => {
+        upstreamMode = mode;
+        const lines: string[] = [];
+        let row: RequestLogEntry | undefined;
+        const w = console.warn;
+        console.warn = ((line: string) => { lines.push(String(line)); }) as typeof console.warn;
+        try {
+          const logCtx: RequestLogContext = { model: "unknown", provider: "unknown", inboundProtocol: "messages", route: "/v1/messages", workload: "claude-code:native-1" };
+          const res = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-api-key": ["sk", "ant", "caller", "fixture", "key"].join("-"),
+              authorization: `Bearer ${opaqueCallerToken}`,
+              "anthropic-version": "2023-06-01",
+            },
+            body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+          }), anthCfg, logCtx, { requestId: `ocx-anth-${mode}`, start: Date.now() });
+          await res.text().catch(() => "");
+          addFinalRequestLog(`ocx-anth-${mode}`, Date.now(), logCtx, res.status, undefined, entry => { row = entry; });
+        } finally {
+          console.warn = w;
+        }
+        return { warnings: lines.filter(l => l.includes("level=warn upstream failure")), all: lines.join("\n"), row };
+      };
+
+      const safeResult = await runAnth("safe");
+      expect(safeResult.warnings.length).toBeGreaterThanOrEqual(1);
+      expect(safeResult.warnings[0]).toContain("caller=claude-code:native-1 route=/v1/messages");
+      expect(safeResult.warnings[0]).toContain("upstream_request_id=lgw-anth-native-503");
+      expect(safeResult.all).not.toContain(opaqueCallerToken);
+      expect(safeResult.row?.upstreamRequestId).toBe("lgw-anth-native-503");
+
+      const echoResult = await runAnth("echo");
+      expect(echoResult.all).not.toContain(opaqueCallerToken);
+      expect(echoResult.warnings[0]).not.toContain("upstream_request_id=");
+      expect(echoResult.row?.upstreamRequestId).toBeUndefined();
+    } finally {
+      anthUpstream.closeAllConnections?.();
+      await new Promise<void>(resolve => anthUpstream.close(() => resolve()));
+    }
+  });
+
+  test("HTTP ingress preserves static context-history endpoint and messages count_tokens routes", async () => {
+    const prevCodexHome = process.env.CODEX_HOME;
+    const codexHome = mkdtempSync(join(tmpdir(), "ocx-ctx-route-"));
+    process.env.CODEX_HOME = codexHome;
+    writeFileSync(join(codexHome, "config.toml"), "[features]\ncontext_management = true\n");
+    resetContextRelayActivationForTests();
+
+    const upstream = createServer((req, res) => {
+      res.writeHead(503, {
+        "content-type": "application/json",
+        "x-lgw-request-id": `lgw-http-${req.url?.includes("count_tokens") ? "count" : "other"}`,
+      });
+      res.end(JSON.stringify({ error: { type: "server_error", message: "down" } }));
+    });
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const hubKey = "ocx-route-test-key";
+    const cfg = {
+      port: 0,
+      hostname: "127.0.0.1",
+      defaultProvider: "lgw",
+      apiKeys: [{ id: "k-route", name: "route-test", createdAt: "2026-01-01T00:00:00.000Z", key: hubKey }],
+      providers: {
+        lgw: {
+          adapter: "openai-responses", authMode: "key", apiKey: "sk-route-secret",
+          baseUrl: `http://127.0.0.1:${upstreamPort}/v1`, allowPrivateNetwork: true,
+          models: ["fixture-model"], defaultModel: "fixture-model",
+        },
+        anth: {
+          adapter: "anthropic", authMode: "key", apiKey: "sk-anth-secret",
+          baseUrl: `http://127.0.0.1:${upstreamPort}`, allowPrivateNetwork: true,
+          models: ["claude-sonnet-4-6"], defaultModel: "claude-sonnet-4-6",
+        },
+      },
+      claudeCode: {
+        anthropicBaseUrl: `http://127.0.0.1:${upstreamPort}`,
+        modelMapping: { "claude-sonnet-4-6": "lgw/fixture-model" },
+      },
+    } as unknown as OcxConfig;
+    await saveConfig(cfg);
+    const server = startServer(0);
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = ((line: string) => { warnings.push(String(line)); }) as typeof console.warn;
+    try {
+      const baseUrl = `http://127.0.0.1:${server.port}`;
+      // 1. Context history POST emits exact /v1/alpha/history/v2/list_windows route (never /v1/opencodex/artifacts).
+      const ctxRes = await fetch(`${baseUrl}/v1/alpha/history/v2/list_windows`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-opencodex-api-key": hubKey },
+        body: JSON.stringify({ context: { session_id: "sess-1" } }),
+      });
+      await ctxRes.text().catch(() => "");
+      expect(warnings.some(l => l.includes("level=warn upstream failure") && l.includes("route=/v1/alpha/history/v2/list_windows"))).toBe(true);
+      expect(warnings.some(l => l.includes("route=/v1/opencodex/artifacts"))).toBe(false);
+
+      // 2. strict and hybrid count_tokens preserve exact /count_tokens ingress route.
+      for (const path of ["/strict/v1/messages/count_tokens", "/hybrid/v1/messages/count_tokens"]) {
+        const marker = warnings.length;
+        const res = await fetch(`${baseUrl}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-opencodex-api-key": hubKey, "x-api-key": "sk-ant-caller", "anthropic-version": "2023-06-01" },
+          body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", content: "count" }] }),
+        });
+        await res.text().catch(() => "");
+        const added = warnings.slice(marker).filter(l => l.includes("level=warn upstream failure"));
+        expect(added.length).toBeGreaterThanOrEqual(1);
+        expect(added.some(l => l.includes(`route=${path}`))).toBe(true);
+      }
+
+      // 3. Direct handleClaudeCountTokens on /v1/messages/count_tokens with strictPassthrough also preserves /v1/messages/count_tokens.
+      const strictOnlyCfg = { ...cfg, claudeCode: { ...cfg.claudeCode, strictPassthrough: true, modelMapping: undefined } };
+      const countMarker = warnings.length;
+      const directRes = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": "sk-ant-caller", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", content: "count" }] }),
+      }), strictOnlyCfg, strictOnlyCfg);
+      await directRes.text().catch(() => "");
+      const directLines = warnings.slice(countMarker).filter(l => l.includes("level=warn upstream failure"));
+      expect(directLines.some(l => l.includes("route=/v1/messages/count_tokens") && l.includes("upstream_request_id=lgw-http-count"))).toBe(true);
+    } finally {
+      console.warn = origWarn;
+      await server.stop(true);
+      upstream.closeAllConnections?.();
+      await new Promise<void>(resolve => upstream.close(() => resolve()));
+      resetContextRelayActivationForTests();
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+      removeTreeWithRetry(codexHome);
+    }
   });
 });

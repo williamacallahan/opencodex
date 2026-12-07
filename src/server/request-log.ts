@@ -11,11 +11,15 @@ export { sealRequestAttemptIdentity };
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
 import { attemptLocalRefusalOf, type CodexLocalRefusalCode } from "../codex/local-refusal";
 import {
-  attemptUpstreamRequestIdOf, captureUpstreamTerminalDiagnostics, resolvePendingUpstreamRequestIds,
-  transferAttemptUpstreamState, upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection,
+  attemptUpstreamRequestIdOf, captureUpstreamTerminalDiagnostics, clearAttemptUpstreamState,
+  clearUpstreamRequestState, resolvePendingUpstreamRequestIds, transferAttemptUpstreamState,
+  transferUpstreamResponseContext, upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection,
   warnUpstreamFailures, type UpstreamErrorDiagnostics, type UpstreamErrorPayload,
 } from "./request-log-terminal-status";
-export { notePendingUpstreamResponseHeaders, noteUpstreamRequestId } from "./request-log-terminal-status";
+export {
+  clearAttemptUpstreamState, clearUpstreamRequestState, notePendingUpstreamResponseHeaders,
+  noteUpstreamRequestId, transferUpstreamResponseContext,
+} from "./request-log-terminal-status";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { ServerShutdownError } from "../lib/abort";
 import type { ResponsesTerminalStatus } from "../bridge";
@@ -1884,6 +1888,7 @@ export function noteProviderAttemptSend(
     sealRequestAttemptIdentity(attempt, logCtx.provider, attempt.adapter, next);
     recordAttemptCredentialSource(attempt, providerName, provider, attempt.adapter);
   }
+  clearUpstreamRequestState(logCtx, attempt);
   noteAttemptSend(attempt, inputTokenEstimate, recovery);
   if (attempt && keyUsageOwners.has(attempt)) {
     keyWireUsageBaselines.set(attempt, cloneKeyUsage(attempt.usage));

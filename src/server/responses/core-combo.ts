@@ -122,7 +122,7 @@ import {
 } from "../request-log-conversation";
 import type { CodexAuthContext } from "../../codex/auth-context";
 import type { ResponsesTerminalStatus } from "../../bridge";
-import { beginRequestAttempt, sealRequestAttemptIdentity, finishRequestAttempt } from "../request-log";
+import { beginRequestAttempt, sealRequestAttemptIdentity, finishRequestAttempt, transferUpstreamResponseContext } from "../request-log";
 import { recallComboOwnerForLane, rememberComboForLane } from "./combo-session-recall";
 import { COMBO_CONVERSATION_PIN_REASON, conversationPinnedPick } from "./combo-conversation-pin";
 import { JEV_SESSION_PIN_ROUTE_REASON, jevSessionPinScope } from "./jev-session-pin";
@@ -175,8 +175,8 @@ export const COMBO_TARGET_BASE_SENDS = CODEX_TEXT_GUARDED_BUDGET_POLICY.baseSend
  * outcome would credit the wrong provider's counter to the answering one.
  */
 function dropStaleSendIdentity(logCtx: RequestLogContext, childLog: RequestLogContext): void {
-  if (childLog.sentProvider === undefined) delete logCtx.sentProvider;
-  if (childLog.nativeCacheProvider === undefined) delete logCtx.nativeCacheProvider;
+  if (childLog.sentProvider === undefined) delete logCtx.sentProvider; if (childLog.nativeCacheProvider === undefined) delete logCtx.nativeCacheProvider;
+  transferUpstreamResponseContext(childLog, logCtx);
 }
 
 function resolvedComboDestination(config: OcxConfig, target: { provider: string; model: string }): { provider: string; model: string } {

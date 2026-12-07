@@ -119,6 +119,7 @@ import {
   recordKeyAttemptFailure,
   recordKeyAttemptUsage,
   rebindCacheDiagnosticBody,
+  clearUpstreamRequestState,
   notePendingUpstreamResponseHeaders,
 } from "../request-log";
 import type { AttemptRecoveryKind } from "../../usage/log";
@@ -774,6 +775,7 @@ export async function prepareResponsesTransport(
             httpOnly: true, providerName: fileProviderName, modelId: requestParsed.modelId,
             onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
             beforeDispatch: () => {
+              clearUpstreamRequestState(logCtx);
               if (!selectionIsCurrent(binding)) throw new Error("Credential selection changed before image upload");
               // A queued upload must not outlive a revoked opt-in or a configuration reload.
               if (captureConfigGeneration() !== fileConsentGeneration
@@ -797,6 +799,7 @@ export async function prepareResponsesTransport(
             uploadSignal, {
               allowedModels: allowedImageFileModels, budget: incoming.translatorBudget,
             });
+          clearUpstreamRequestState(logCtx);
           if (body !== undefined) {
             request.releaseBodyObservation?.();
             request.body = body;

@@ -719,6 +719,7 @@ export async function executeResponsesSidecars(
       fetchForRequest: (request, iterParsed, adapter, recovery) => providerFetch(route.provider, options.codexWsRuntimeIdentity, {
         dispatchOverride: oauthDispatch(request, iterParsed),
         providerName: route.providerName, modelId: route.modelId, ...sidecarBudget.fetchOptions(adapter),
+        onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...thinkingReceipt(request, adapter, recovery),
       }),
       incomingMeta: {
