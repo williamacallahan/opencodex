@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { pinnedHttpGet } from "../../src/lib/pinned-http";
 import { pinnedDialOptions } from "../../src/lib/pinned-dial";
-import { sendExactly } from "../../src/server/agy-passthrough-send";
+import { describeUpstreamTransportError, sendExactly } from "../../src/server/agy-passthrough-send";
 
 describe("pinned dial", () => {
   let server: Server | undefined;
@@ -56,5 +56,28 @@ describe("pinned dial", () => {
       { connectTimeoutMs: 5_000 },
     );
     expect(response.status).toBe(200);
+  });
+
+  test("a send where every pinned address refuses reports the refused addresses, code, and syscall", async () => {
+    const port = await listenIpv4Only();
+    await new Promise<void>(resolve => server!.close(() => resolve()));
+    server = undefined;
+    const error = await sendExactly(
+      new URL(`http://pinned.test:${port}/ping`),
+      new Headers(),
+      new Uint8Array(),
+      new AbortController().signal,
+      5_000,
+      5_000,
+      "GET",
+      undefined,
+      [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }],
+    ).then(() => undefined, caught => caught as Error);
+    expect(error).toBeDefined();
+    const described = describeUpstreamTransportError(error);
+    expect(described.code).toBe("ECONNREFUSED");
+    expect(described.syscall).toBe("connect");
+    expect(described.message).toContain("127.0.0.1");
+    expect(error!.message).toContain("ECONNREFUSED");
   });
 });

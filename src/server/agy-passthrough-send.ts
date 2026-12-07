@@ -154,7 +154,7 @@ export class AgyUpstreamSendError extends Error {
   }
 }
 
-type TransportErrorShape = { code?: unknown; syscall?: unknown; cause?: unknown };
+type TransportErrorShape = { code?: unknown; syscall?: unknown; cause?: unknown; errors?: unknown };
 
 function pickTransportErrorField(error: unknown, field: "code" | "syscall"): string | null {
   let current: unknown = error;
@@ -165,12 +165,19 @@ function pickTransportErrorField(error: unknown, field: "code" | "syscall"): str
     const raw = (current as TransportErrorShape)[field];
     if (typeof raw === "string" && raw.length > 0) return raw;
     if (typeof raw === "number") return String(raw);
-    current = (current as TransportErrorShape).cause;
+    const { cause, errors } = current as TransportErrorShape;
+    // An AggregateError (every pinned address failed to connect) holds the per-address errors, each with its own syscall.
+    current = cause ?? (Array.isArray(errors) ? errors[0] : undefined);
   }
   return null;
 }
 
 function readErrorMessage(error: unknown): string {
+  // Node and Bun leave an AggregateError's own message empty; the per-address errors name each refused address.
+  if (error instanceof AggregateError && error.message === "") {
+    const parts = error.errors.map(readErrorMessage).filter(message => message !== "");
+    if (parts.length > 0) return [...new Set(parts)].join("; ");
+  }
   if (error instanceof Error) return error.message;
   try {
     return String(error);
