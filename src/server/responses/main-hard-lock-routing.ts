@@ -1,6 +1,8 @@
 import type { OcxConfig } from "../../types";
-import { getCombo, resolveComboId } from "../../combos";
-import { isBareOpenAiFamilyModel, previewRouteModel, routeConcreteModel } from "../../router";
+import { comboTargetProviderUnconfigured, getCombo, resolveComboId } from "../../combos";
+import { isBareOpenAiFamilyModel, previewRouteModel, routeConcreteModel, type RouteResult } from "../../router";
+import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
+import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { resolveChosenTarget } from "./shadow-target-availability";
 import { getRoutingProfile, resolvePolicyProfileId } from "../../routing/profile";
 import { NATIVE_RESERVE_MODEL } from "../../codex/catalog/native-models";
@@ -36,6 +38,49 @@ function targetsBlockedCanonicalOpenAi(config: OcxConfig, modelId: string): bool
     ...provider,
     ...(provider.authMode === undefined ? { authMode: "forward" as const } : {}),
   });
+}
+
+function hybridMessagesFallbackTargetAllowed(config: OcxConfig, candidate: RouteResult): boolean {
+  return resolveWireProtocolOverride(candidate.providerName, candidate.modelId, candidate.provider, "anthropic").adapter !== "anthropic"
+    && !configuredAnthropicInstance(config, candidate.providerName)
+    && candidate.routeKind !== "policy";
+}
+
+function hybridMessagesFallbackAllows(config: OcxConfig, modelId: string): boolean {
+  const comboId = resolveComboId(config, modelId);
+  if (comboId && Object.hasOwn(config.combos ?? {}, comboId)) {
+    const targets = getCombo(config, comboId)?.targets;
+    if (!targets) return false;
+    const selectable = targets.filter(target => !comboTargetProviderUnconfigured(config, target));
+    return (selectable.length > 0 ? selectable : targets).every(target => {
+      try {
+        const route = previewRouteModel(config, `${target.provider}/${target.model}`);
+        return !route.combo && hybridMessagesFallbackTargetAllowed(config, route);
+      } catch {
+        return false;
+      }
+    });
+  }
+  try {
+    const route = previewRouteModel(config, modelId);
+    return !route.combo && hybridMessagesFallbackTargetAllowed(config, route);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Static eligibility for hard-lock fallback before live lock state and pool checks run.
+ * Translating ingresses use this to defer target-specific request shaping when fallback may
+ * rewrite a bare OpenAI selector to a different adapter or effort ladder.
+ */
+export function mayApplyMainHardLockFallback(config: OcxConfig, modelId: string): boolean {
+  const fallback = resolveMainAccountHardLockFallback(config);
+  if (!fallback) return false;
+  if (targetsBlockedCanonicalOpenAi(config, fallback.model)) return false;
+  return isBareOpenAiFamilyModel(modelId)
+    && modelId !== NATIVE_RESERVE_MODEL
+    && !isConfiguredComboSelector(config, modelId);
 }
 
 /**
@@ -86,15 +131,15 @@ export async function applyMainHardLockFallbackOverride(
   now?: number,
   callerCheck?: MainHardLockCallerCheck,
   admission?: FallbackAdmission,
+  overrideOptions?: { hybridMessages?: boolean },
 ): Promise<MainHardLockFallbackOverride | null> {
   const parsed = rawModelOf(body);
   if (!parsed) return null;
-  const fallback = resolveMainAccountHardLockFallback(config);
-  if (!fallback) return null;
-  if (targetsBlockedCanonicalOpenAi(config, fallback.model)) return null;
-  if (!isBareOpenAiFamilyModel(parsed.model)
-    || parsed.model === NATIVE_RESERVE_MODEL
-    || isConfiguredComboSelector(config, parsed.model)) return null;
+  if (!mayApplyMainHardLockFallback(config, parsed.model)) return null;
+  const fallback = resolveMainAccountHardLockFallback(config)!;
+  if (overrideOptions?.hybridMessages && !hybridMessagesFallbackAllows(config, fallback.model)) {
+    return null;
+  }
   const accountMode = providerCodexAccountMode(
     OPENAI_CODEX_PROVIDER_ID,
     config.providers?.[OPENAI_CODEX_PROVIDER_ID],

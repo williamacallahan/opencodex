@@ -99,7 +99,11 @@ protects:
   to the same blocked route would re-enter the refusal, so the honest behavior is the refusal.
 - Rewritten turns mark a credential-domain rewrite, strip foreign reasoning ciphertext, preserve
   the caller's inbound selector for API-key scope checks and `requestedModel` logging (including
-  combo fallback targets), and do not overwrite the session lane's remembered combo.
+  combo fallback targets), and do not overwrite the session lane's remembered combo. Non-`responses`
+  inbound wires translated through `handleResponses` (`anthropic`, `chat`) share the same rewrite;
+  when `mayApplyMainHardLockFallback` holds, Anthropic/Chat ingresses defer canonical sampling and
+  empty-ladder effort stripping until `core-normalize.ts` / the settled adapter inspects the final
+  route, and `/hybrid/v1/messages` refuses hard-lock fallbacks that target Anthropic.
 - A malformed section (blank or padded model, undeclared effort) disables the reroute entirely —
   the same disable-don't-widen reading as the compaction override — while the load and write
   boundaries report the malformation. The lock's own refusal behavior is untouched either way.
@@ -113,7 +117,8 @@ The dashboard row mirrors the shadow-call row: the model pick, the effort and th
 save immediately, and the switch writes `enabled: false` — a remembered pause that keeps the
 model — rather than clearing it. Settings projection and writes live beside the hard-lock keys in
 `src/server/management/config-routes.ts`; `null` clears the section. Coverage:
-`tests/codex-integration/main-account-hard-lock-fallback-routing.test.ts` and the fallback cases in
+`tests/codex-integration/main-account-hard-lock-fallback-routing.test.ts`,
+`tests/codex-integration/main-account-hard-lock-inbound-wires.test.ts`, and the fallback cases in
 `tests/config/settings-main-account-hard-lock.test.ts` plus
 `gui/tests/main-account-hard-lock-setting.test.tsx`. Startup-binding rechecks are covered by
 `tests/codex-integration/main-account-policy-binding-wait.test.ts`.

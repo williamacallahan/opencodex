@@ -81,6 +81,7 @@ import { attachAdvisorReasoning } from "./inference/advisor-diagnostics";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
 import { responseWithDeferredRequestLog } from "./relay";
 import { handleResponses } from "./responses";
+import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
 import { providerConsumesCallerAuthorization } from "../providers/caller-authorization";
 import { captureExplicitOpenAiCallerAuth } from "../providers/openai-sidecar";
@@ -283,7 +284,8 @@ async function handleChatCompletionsWithBudget(
       getOrAllocateRequestSessionLane(req),
       routedProvider,
     );
-    if (!route.combo && route.routeKind !== "policy") {
+    if (!route.combo && route.routeKind !== "policy"
+      && !mayApplyMainHardLockFallback(config, String(chatBody.model ?? ""))) {
       applyDroidReasoningDefault(chatBody, droidDefaultEffort, { provider: route.provider, modelId: route.modelId });
     }
     logCtx.model = route.modelId;
@@ -494,6 +496,7 @@ async function handleChatCompletionsWithBudget(
     internalBody.store = false;
   }
   if (settledRoute && !settledRoute.combo && settledRoute.routeKind !== "policy"
+    && !mayApplyMainHardLockFallback(config, String(internalBody.model ?? ""))
     && internalBody.reasoning !== undefined) {
     const { stripEmptyLadderEffort, supportedLadderFor } = await import("./effort-policy");
     const ladder = supportedLadderFor({ provider: settledRoute.provider, modelId: settledRoute.modelId });
@@ -613,7 +616,8 @@ async function handleChatCompletionsWithBudget(
     // translation drops along with the whole catalog. Carried separately so the
     // undeclared-tool guard can still enforce it; absent/partial catalogs stay deferred.
     clientDeclaredEmptyToolCatalog: Array.isArray(chatBody.tools) && chatBody.tools.length === 0,
-    ...((settledRoute?.combo || settledRoute?.routeKind === "policy") && droidDefaultEffort
+    ...((settledRoute?.combo || settledRoute?.routeKind === "policy"
+      || mayApplyMainHardLockFallback(config, String(internalBody.model ?? ""))) && droidDefaultEffort
       ? { droidDefaultEffort }
       : {}),
     // PF-07: the combo sends eligible candidates natively from this envelope.

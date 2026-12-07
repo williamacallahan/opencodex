@@ -117,6 +117,7 @@ import { clientWireOf } from "./inference/client-wire";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
 import type { ClientEncoderOption } from "./responses/core-options";
 import { handleResponses } from "./responses";
+import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { resolveComboId } from "../combos";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
 import { upstreamWireForAdapter } from "../protocols/contract";
@@ -1170,20 +1171,16 @@ async function handleClaudeMessagesWithBudget(
     if (directEncodersApply(config, route)) {
       clientEncoder = { protocol: "messages", stream, model: clientFacingModelText(clientModelLabel), inputTokenFloor: claudeRequestTokenFloor() };
     }
-    // A combo or policy route settles its concrete target later in the Responses pipeline, so
-    // the ingress pick below is only its first candidate. Shaping the shared body for it would
-    // strip controls a later candidate accepts; the final adapter shapes each target instead.
-    const ingressTargetIsFinal = !route.combo && route.routeKind !== "policy";
+    // Combos, policies, and hard-lock fallbacks settle their concrete target in handleResponses,
+    // so defer target-specific shaping here until the final adapter runs.
+    const ingressTargetIsFinal = !route.combo && route.routeKind !== "policy"
+      && !mayApplyMainHardLockFallback(config, String(internalBody.model ?? ""));
     if (ingressTargetIsFinal && route.provider.adapter === "openai-responses") {
       // max_output_tokens is the caller's spend cap: the adapter strips it only for the canonical
       // ChatGPT backend that rejects it (#5753), so other Responses gateways keep the cap.
-      if ("temperature" in internalBody || "top_p" in internalBody || "stop" in internalBody || "user" in internalBody) {
-        internalBodyMutated = true;
+      for (const k of ["temperature", "top_p", "stop", "user"] as const) {
+        if (k in internalBody) { delete internalBody[k]; internalBodyMutated = true; }
       }
-      delete internalBody.temperature;
-      delete internalBody.top_p;
-      delete internalBody.stop;
-      delete internalBody.user;
     }
     // Estimated-usage adapters (cursor/kiro) report no per-turn input tokens; stash a
     // request-side estimate so the log's in:0 rows get a floor. NEVER set this for
@@ -1549,6 +1546,7 @@ async function handleClaudeMessagesWithBudget(
     // Without this the replay would look native and a Responses-scoped wire default
     // would fire, disagreeing with the pre-flight decision above.
     inboundWire: "anthropic",
+    ...(ingress.hybridMessages ? { hybridMessages: true } : {}),
     preParsedBody: internalBody,
     preParsedBodyBytes,
     preParsedBodyCharged: true,

@@ -339,6 +339,7 @@
   "issue-914-transport-attribution.test.ts": "codex-integration",
   "main-account-hard-lock-auth.test.ts": "codex-integration",
   "main-account-hard-lock-fallback-routing.test.ts": "codex-integration",
+  "main-account-hard-lock-inbound-wires.test.ts": "codex-integration",
   "main-account-hard-lock-usage-limit.test.ts": "codex-integration",
   "main-account-hard-lock-default.test.ts": "codex-integration",
   "main-account-hard-lock-policy.test.ts": "codex-integration",

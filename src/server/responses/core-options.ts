@@ -238,14 +238,15 @@ export interface HandleResponsesOptions {
    * (whose body key collapses to its parent's). Absent for the main loop. Scopes route continuity.
    */
   claudeAgentId?: string;
-  /**
-   * Wire protocol the ORIGINAL client spoke. The Chat and Anthropic surfaces translate
+  /** Wire protocol the ORIGINAL client spoke. The Chat and Anthropic surfaces translate
    * their body into a Responses shape and replay through this function, so without an
    * explicit value the replay would look like a native Responses request and an
    * inbound-scoped registry wire default would fire for a client that never asked for
    * it. Omitted means a genuine Responses inbound.
    */
   inboundWire?: InboundWire;
+  /** Set by `/hybrid/v1/messages` so late hard-lock fallback keeps Anthropic targets disallowed. */
+  hybridMessages?: boolean;
   /** Already-constructed Responses body passed in-memory by a sibling surface or combo child. */
   preParsedBody?: unknown;
   /** Exact UTF-8 JSON byte size of {@link preParsedBody}, when already measured. */
