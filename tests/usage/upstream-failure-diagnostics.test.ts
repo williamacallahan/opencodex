@@ -460,16 +460,27 @@ describe("outbound credential registry", () => {
       "X-Gateway-Credential": "gw-short", "content-api-key": "cak-1", "x-gateway-request-id": "gw-req-opaque-1",
       "x-request-id": "req_client_123", "x-correlation-id": "corr_client_123", "x-codex-turn-metadata": "tokens",
       "x-user-id": "infra:probe-1002", "x-lgw-cache-key": "claude-oc:conv-1",
+      "x-lgw-client-host": "laptop-1", "x-lgw-client-address": "127.0.0.1",
     });
     for (const value of ["gw-short", "cak-1", "gw-req-opaque-1"]) expect(reg.matches(value)).toBe(true);
-    for (const value of ["req_client_123", "corr_client_123", "tokens", "infra:probe-1002", "claude-oc:conv-1"]) expect(reg.matches(value)).toBe(false);
+    for (const value of ["req_client_123", "corr_client_123", "tokens", "infra:probe-1002", "claude-oc:conv-1", "laptop-1", "127.0.0.1"]) {
+      expect(reg.matches(value)).toBe(false);
+    }
 
     const configured = new OutboundCredentialRegistry();
     configured.remember(
-      { "x-user-id": "cfg-user-secret", "x-lgw-cache-key": "cfg-cache-secret", "x-correlation-id": "cfg-corr-secret" },
-      { "X-User-ID": "cfg-user-secret", "X-LGW-Cache-Key": "cfg-cache-secret", "X-Correlation-ID": "cfg-corr-secret" },
+      {
+        "x-user-id": "cfg-user-secret", "x-lgw-cache-key": "cfg-cache-secret", "x-correlation-id": "cfg-corr-secret",
+        "x-lgw-client-host": "cfg-host-secret", "x-lgw-client-address": "cfg-addr-secret",
+      },
+      {
+        "X-User-ID": "cfg-user-secret", "X-LGW-Cache-Key": "cfg-cache-secret", "X-Correlation-ID": "cfg-corr-secret",
+        "X-LGW-Client-Host": "cfg-host-secret", "X-LGW-Client-Address": "cfg-addr-secret",
+      },
     );
-    for (const value of ["cfg-user-secret", "cfg-cache-secret", "cfg-corr-secret"]) expect(configured.matches(value)).toBe(true);
+    for (const value of ["cfg-user-secret", "cfg-cache-secret", "cfg-corr-secret", "cfg-host-secret", "cfg-addr-secret"]) {
+      expect(configured.matches(value)).toBe(true);
+    }
   });
   test("compound values register every part a server could authenticate with", () => {
     expect(credentialComponents("Token opaque-part-1")).toEqual(["Token opaque-part-1", "opaque-part-1"]);
@@ -1375,84 +1386,15 @@ describe("hub upstream failure correlation metadata", () => {
     expect(sseFailRow?.upstreamRequestId).toBe("lgw-sse-fail-9");
   });
 
-  test("end-to-end handleResponses upstream failure emits caller, route, and gateway id without auth secrets or bodies", async () => {
-    const upstreamApiKey = "sk-fixture-secret-" + randomBytes(12).toString("hex");
-    const runResponses = async (responseHeaders: Record<string, string>, status: number) => {
-      const config = {
-        port: 0,
-        defaultProvider: "lgw",
-        providers: {
-          lgw: {
-            adapter: "openai-responses",
-            authMode: "key",
-            apiKey: upstreamApiKey,
-            baseUrl: "https://lgw.invalid/v1",
-            models: ["fixture-model"],
-            defaultModel: "fixture-model",
-            fetch: (async () => Response.json(
-              { error: { type: "server_error", code: "server_is_overloaded", message: "do-not-leak-upstream-body" } },
-              { status, headers: responseHeaders },
-            )) as typeof fetch,
-          },
-        },
-      } as unknown as OcxConfig;
-      await saveConfig(config);
-      const log: RequestLogContext = {
-        model: "",
-        provider: "",
-        inboundProtocol: "responses",
-        route: "/v1/responses",
-        workload: "aventure:enrich-run-42",
-      };
-      let row: RequestLogEntry | undefined;
-      const { allWarnings, upstreamWarnings } = await (async () => {
-        const lines: string[] = [];
-        const warn = console.warn;
-        console.warn = ((line: string) => { lines.push(String(line)); }) as typeof console.warn;
-        try {
-          const response = await handleResponses(new Request("http://localhost/v1/responses", {
-            method: "POST",
-            headers: { "content-type": "application/json", authorization: "Bearer client-secret-token" },
-            body: JSON.stringify({ model: "lgw/fixture-model", input: "secret-prompt-body", stream: false }),
-          }), config, log);
-          await response.text().catch(() => "");
-          addFinalRequestLog("ocx-e2e-1", Date.now(), log, response.status, undefined, entry => { row = entry; });
-        } finally {
-          console.warn = warn;
-        }
-        return { allWarnings: lines, upstreamWarnings: lines.filter(line => line.includes("level=warn upstream failure")) };
-      })();
-      return { allWarnings, upstreamWarnings, row };
-    };
-
-    const withHeader = await runResponses({ "x-lgw-request-id": "lgw-e2e-777", "x-request-id": "up-ignored" }, 503);
-    expect(withHeader.upstreamWarnings.length).toBeGreaterThanOrEqual(1);
-    for (const line of withHeader.upstreamWarnings) {
-      expect(line).toContain("request=ocx-e2e-1 caller=aventure:enrich-run-42 route=/v1/responses");
-      expect(line).toContain("status=503");
-      expect(line).toContain("cause=upstream-declined");
-      expect(line).toContain("final=503 upstream_request_id=lgw-e2e-777");
-    }
-    expect(withHeader.allWarnings.join("\n")).not.toContain(upstreamApiKey);
-    expect(withHeader.allWarnings.join("\n")).not.toContain("client-secret-token");
-    expect(withHeader.allWarnings.join("\n")).not.toContain("secret-prompt-body");
-    expect(withHeader.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
-    expect(withHeader.row?.upstreamRequestId).toBe("lgw-e2e-777");
-
-    const withoutHeader = await runResponses({}, 502);
-    expect(withoutHeader.upstreamWarnings.length).toBeGreaterThanOrEqual(1);
-    for (const line of withoutHeader.upstreamWarnings) {
-      expect(line).toContain("request=ocx-e2e-1 caller=aventure:enrich-run-42 route=/v1/responses");
-      expect(line).toContain("status=502");
-      expect(line).toContain("final=502");
-      expect(line).not.toContain("upstream_request_id=");
-    }
-    expect(withoutHeader.allWarnings.join("\n")).not.toContain(upstreamApiKey);
-    expect(withoutHeader.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
-    expect(withoutHeader.row?.upstreamRequestId).toBeUndefined();
-  });
-
-  test("forwarded x-user-id and x-lgw-cache-key preserve caller workload on upstream failure warnings", async () => {
+  async function runLgwResponsesFailure(input: {
+    requestId: string;
+    workload: string;
+    responseHeaders: Record<string, string>;
+    status: number;
+    forwardClientHeaders?: string[];
+    requestHeaders?: Record<string, string>;
+    options?: Parameters<typeof handleResponses>[3];
+  }) {
     const upstreamApiKey = "sk-fixture-secret-" + randomBytes(12).toString("hex");
     let seenHeaders: Headers | undefined;
     const config = {
@@ -1466,26 +1408,26 @@ describe("hub upstream failure correlation metadata", () => {
           baseUrl: "https://lgw.invalid/v1",
           models: ["fixture-model"],
           defaultModel: "fixture-model",
-          forwardClientHeaders: ["x-user-id", "x-lgw-cache-key"],
-          fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          ...(input.forwardClientHeaders ? { forwardClientHeaders: input.forwardClientHeaders } : {}),
+          fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
             seenHeaders = new Headers(init?.headers);
             return Response.json(
               { error: { type: "server_error", code: "server_is_overloaded", message: "do-not-leak-upstream-body" } },
-              { status: 503, headers: { "x-lgw-request-id": "lgw-e2e-probe" } },
+              { status: input.status, headers: input.responseHeaders },
             );
           }) as typeof fetch,
         },
       },
     } as unknown as OcxConfig;
     await saveConfig(config);
-
     const log: RequestLogContext = {
       model: "",
       provider: "",
       inboundProtocol: "responses",
       route: "/v1/responses",
-      workload: "infra:probe-1002",
+      workload: input.workload,
     };
+    let row: RequestLogEntry | undefined;
     const lines: string[] = [];
     const warn = console.warn;
     console.warn = ((line: string) => { lines.push(String(line)); }) as typeof console.warn;
@@ -1495,28 +1437,103 @@ describe("hub upstream failure correlation metadata", () => {
         headers: {
           "content-type": "application/json",
           authorization: "Bearer client-secret-token",
-          "x-user-id": "infra:probe-1002",
-          "x-lgw-cache-key": "infra:probe-1002",
+          ...input.requestHeaders,
         },
         body: JSON.stringify({ model: "lgw/fixture-model", input: "secret-prompt-body", stream: false }),
-      }), config, log);
+      }), config, log, input.options);
       await response.text().catch(() => "");
-      addFinalRequestLog("ocx-probe-1002", Date.now(), log, response.status, undefined, () => {});
+      addFinalRequestLog(input.requestId, Date.now(), log, response.status, undefined, entry => { row = entry; });
     } finally {
       console.warn = warn;
     }
+    return {
+      upstreamApiKey,
+      seenHeaders,
+      allWarnings: lines,
+      upstreamWarnings: lines.filter(line => line.includes("level=warn upstream failure")),
+      row,
+    };
+  }
 
-    expect(seenHeaders?.get("x-user-id")).toBe("infra:probe-1002");
-    expect(seenHeaders?.get("x-lgw-cache-key")).toBe("infra:probe-1002");
-    const upstreamWarnings = lines.filter(line => line.includes("level=warn upstream failure"));
-    expect(upstreamWarnings.length).toBeGreaterThanOrEqual(1);
-    for (const line of upstreamWarnings) {
-      expect(line).toContain("request=ocx-probe-1002 caller=infra:probe-1002 route=/v1/responses");
+  test("end-to-end handleResponses upstream failure emits caller, route, and gateway id without auth secrets or bodies", async () => {
+    const withHeader = await runLgwResponsesFailure({
+      requestId: "ocx-e2e-1",
+      workload: "aventure:enrich-run-42",
+      responseHeaders: { "x-lgw-request-id": "lgw-e2e-777", "x-request-id": "up-ignored" },
+      status: 503,
+    });
+    expect(withHeader.upstreamWarnings.length).toBeGreaterThanOrEqual(1);
+    for (const line of withHeader.upstreamWarnings) {
+      expect(line).toContain("request=ocx-e2e-1 caller=aventure:enrich-run-42 route=/v1/responses");
+      expect(line).toContain("status=503");
+      expect(line).toContain("cause=upstream-declined");
+      expect(line).toContain("final=503 upstream_request_id=lgw-e2e-777");
+    }
+    expect(withHeader.allWarnings.join("\n")).not.toContain(withHeader.upstreamApiKey);
+    expect(withHeader.allWarnings.join("\n")).not.toContain("client-secret-token");
+    expect(withHeader.allWarnings.join("\n")).not.toContain("secret-prompt-body");
+    expect(withHeader.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
+    expect(withHeader.row?.upstreamRequestId).toBe("lgw-e2e-777");
+
+    const withoutHeader = await runLgwResponsesFailure({
+      requestId: "ocx-e2e-1",
+      workload: "aventure:enrich-run-42",
+      responseHeaders: {},
+      status: 502,
+    });
+    expect(withoutHeader.upstreamWarnings.length).toBeGreaterThanOrEqual(1);
+    for (const line of withoutHeader.upstreamWarnings) {
+      expect(line).toContain("request=ocx-e2e-1 caller=aventure:enrich-run-42 route=/v1/responses");
+      expect(line).toContain("status=502");
+      expect(line).toContain("final=502");
+      expect(line).not.toContain("upstream_request_id=");
+    }
+    expect(withoutHeader.allWarnings.join("\n")).not.toContain(withoutHeader.upstreamApiKey);
+    expect(withoutHeader.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
+    expect(withoutHeader.row?.upstreamRequestId).toBeUndefined();
+  });
+
+  test("forwarded gateway attribution headers preserve caller workload on upstream failure warnings", async () => {
+    const result = await runLgwResponsesFailure({
+      requestId: "ocx-probe-1002",
+      workload: "laptop-1:probe-1",
+      forwardClientHeaders: ["x-user-id", "x-lgw-cache-key"],
+      requestHeaders: {
+        "x-user-id": "laptop-1:probe-1",
+        "x-lgw-cache-key": "laptop-1:probe-1",
+      },
+      responseHeaders: { "x-lgw-request-id": "lgw-e2e-probe" },
+      status: 503,
+      options: {
+        admission: {
+          kind: "loopback",
+          source: "loopback",
+          attribution: {
+            client: "unknown",
+            clientHost: "laptop-1",
+            clientAddress: "127.0.0.1",
+            workload: "laptop-1:probe-1",
+            conversationKey: "laptop-1:probe-1",
+            workloadSource: "declared",
+          },
+        },
+      },
+    });
+
+    expect(result.seenHeaders?.get("x-user-id")).toBe("laptop-1:probe-1");
+    expect(result.seenHeaders?.get("x-lgw-cache-key")).toBe("laptop-1:probe-1");
+    expect(result.seenHeaders?.get("x-lgw-client-host")).toBe("laptop-1");
+    expect(result.seenHeaders?.get("x-lgw-client-address")).toBe("127.0.0.1");
+    expect(result.upstreamWarnings.length).toBeGreaterThanOrEqual(1);
+    for (const line of result.upstreamWarnings) {
+      expect(line).toContain("request=ocx-probe-1002 caller=laptop-1:probe-1 route=/v1/responses");
       expect(line).toContain("upstream_request_id=lgw-e2e-probe");
       expect(line).not.toContain("caller=unknown");
     }
-    expect(lines.join("\n")).not.toContain(upstreamApiKey);
-    expect(lines.join("\n")).not.toContain("client-secret-token");
+    expect(result.allWarnings.join("\n")).not.toContain(result.upstreamApiKey);
+    expect(result.allWarnings.join("\n")).not.toContain("client-secret-token");
+    expect(result.allWarnings.join("\n")).not.toContain("secret-prompt-body");
+    expect(result.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
   });
 
   test("pre-header failure or local refusal after an earlier header-bearing send never bleeds stale upstream_request_id", async () => {
