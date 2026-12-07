@@ -454,12 +454,22 @@ for (const field of ["error", "last_error", "response"] as const) {
 // ---- #6911: sent-credential registry (private instances; no global state) ----
 const noConfigured = { complete: true, matches: () => false };
 describe("outbound credential registry", () => {
-  test("credential-named headers match at any length; other headers only at 8+ chars; correlation ids are skipped", () => {
+  test("credential-named headers match at any length; other headers only at 8+ chars; correlation and attribution ids are skipped unless configured", () => {
     const reg = new OutboundCredentialRegistry();
-    reg.remember({ "X-Gateway-Credential": "gw-short", "content-api-key": "cak-1", "x-gateway-request-id": "gw-req-opaque-1",
-      "x-request-id": "req_client_123", "x-codex-turn-metadata": "tokens" });
+    reg.remember({
+      "X-Gateway-Credential": "gw-short", "content-api-key": "cak-1", "x-gateway-request-id": "gw-req-opaque-1",
+      "x-request-id": "req_client_123", "x-correlation-id": "corr_client_123", "x-codex-turn-metadata": "tokens",
+      "x-user-id": "infra:probe-1002", "x-lgw-cache-key": "claude-oc:conv-1",
+    });
     for (const value of ["gw-short", "cak-1", "gw-req-opaque-1"]) expect(reg.matches(value)).toBe(true);
-    for (const value of ["req_client_123", "tokens"]) expect(reg.matches(value)).toBe(false);
+    for (const value of ["req_client_123", "corr_client_123", "tokens", "infra:probe-1002", "claude-oc:conv-1"]) expect(reg.matches(value)).toBe(false);
+
+    const configured = new OutboundCredentialRegistry();
+    configured.remember(
+      { "x-user-id": "cfg-user-secret", "x-lgw-cache-key": "cfg-cache-secret", "x-correlation-id": "cfg-corr-secret" },
+      { "X-User-ID": "cfg-user-secret", "X-LGW-Cache-Key": "cfg-cache-secret", "X-Correlation-ID": "cfg-corr-secret" },
+    );
+    for (const value of ["cfg-user-secret", "cfg-cache-secret", "cfg-corr-secret"]) expect(configured.matches(value)).toBe(true);
   });
   test("compound values register every part a server could authenticate with", () => {
     expect(credentialComponents("Token opaque-part-1")).toEqual(["Token opaque-part-1", "opaque-part-1"]);
@@ -1440,6 +1450,73 @@ describe("hub upstream failure correlation metadata", () => {
     expect(withoutHeader.allWarnings.join("\n")).not.toContain(upstreamApiKey);
     expect(withoutHeader.allWarnings.join("\n")).not.toContain("do-not-leak-upstream-body");
     expect(withoutHeader.row?.upstreamRequestId).toBeUndefined();
+  });
+
+  test("forwarded x-user-id and x-lgw-cache-key preserve caller workload on upstream failure warnings", async () => {
+    const upstreamApiKey = "sk-fixture-secret-" + randomBytes(12).toString("hex");
+    let seenHeaders: Headers | undefined;
+    const config = {
+      port: 0,
+      defaultProvider: "lgw",
+      providers: {
+        lgw: {
+          adapter: "openai-responses",
+          authMode: "key",
+          apiKey: upstreamApiKey,
+          baseUrl: "https://lgw.invalid/v1",
+          models: ["fixture-model"],
+          defaultModel: "fixture-model",
+          forwardClientHeaders: ["x-user-id", "x-lgw-cache-key"],
+          fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+            seenHeaders = new Headers(init?.headers);
+            return Response.json(
+              { error: { type: "server_error", code: "server_is_overloaded", message: "do-not-leak-upstream-body" } },
+              { status: 503, headers: { "x-lgw-request-id": "lgw-e2e-probe" } },
+            );
+          }) as typeof fetch,
+        },
+      },
+    } as unknown as OcxConfig;
+    await saveConfig(config);
+
+    const log: RequestLogContext = {
+      model: "",
+      provider: "",
+      inboundProtocol: "responses",
+      route: "/v1/responses",
+      workload: "infra:probe-1002",
+    };
+    const lines: string[] = [];
+    const warn = console.warn;
+    console.warn = ((line: string) => { lines.push(String(line)); }) as typeof console.warn;
+    try {
+      const response = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer client-secret-token",
+          "x-user-id": "infra:probe-1002",
+          "x-lgw-cache-key": "infra:probe-1002",
+        },
+        body: JSON.stringify({ model: "lgw/fixture-model", input: "secret-prompt-body", stream: false }),
+      }), config, log);
+      await response.text().catch(() => "");
+      addFinalRequestLog("ocx-probe-1002", Date.now(), log, response.status, undefined, () => {});
+    } finally {
+      console.warn = warn;
+    }
+
+    expect(seenHeaders?.get("x-user-id")).toBe("infra:probe-1002");
+    expect(seenHeaders?.get("x-lgw-cache-key")).toBe("infra:probe-1002");
+    const upstreamWarnings = lines.filter(line => line.includes("level=warn upstream failure"));
+    expect(upstreamWarnings.length).toBeGreaterThanOrEqual(1);
+    for (const line of upstreamWarnings) {
+      expect(line).toContain("request=ocx-probe-1002 caller=infra:probe-1002 route=/v1/responses");
+      expect(line).toContain("upstream_request_id=lgw-e2e-probe");
+      expect(line).not.toContain("caller=unknown");
+    }
+    expect(lines.join("\n")).not.toContain(upstreamApiKey);
+    expect(lines.join("\n")).not.toContain("client-secret-token");
   });
 
   test("pre-header failure or local refusal after an earlier header-bearing send never bleeds stale upstream_request_id", async () => {

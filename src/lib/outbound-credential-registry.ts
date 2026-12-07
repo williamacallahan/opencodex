@@ -11,9 +11,10 @@
  * strict: they match at any length, and once one is evicted coverage is incomplete for the rest of
  * the process, so callers fail closed. Every other header value is best effort: it matches only at
  * eight characters or more and its eviction never disables diagnostics, so per-turn metadata cannot
- * exhaust anything that matters. Correlation ids (request ids, trace context) are left out of the
- * best-effort tier because a gateway legitimately echoes them as its request id; a configured header
- * of that name is still covered by the configured set. Values are held in memory only: nothing here
+ * exhaust anything that matters. Correlation and attribution headers (request/correlation ids, trace
+ * context, gateway workload and cache keys, routing hints) are left out of the best-effort tier
+ * because logs and gateways legitimately carry or echo them; a configured header of that name is
+ * still covered by the configured set. Values are held in memory only: nothing here
  * is serialized, persisted or exposed.
  */
 import { REDACTED_SECRET, SENSITIVE_KEY_PATTERN } from "./redact";
@@ -21,7 +22,7 @@ import { REDACTED_SECRET, SENSITIVE_KEY_PATTERN } from "./redact";
 /** Containment only for credentials long enough that a diagnostic cannot contain one by chance. */
 export const CREDENTIAL_SUBSTRING_MIN_LENGTH = 8;
 const CREDENTIAL_HEADER_NAME = /api[-_]?key|secret|passw|credential|auth|(?:^|[-_])token$/i;
-const CORRELATION_HEADER_NAME = /^(?:x-(?:client-)?request-id|request-id|traceparent|tracestate|x-codex-routing-hint)$/i;
+const CORRELATION_HEADER_NAME = /^(?:x-(?:client-)?request-id|request-id|x-correlation-id|traceparent|tracestate|x-codex-routing-hint|x-user-id|x-lgw-cache-key)$/i;
 const AUTH_SCHEMES = new Set(["bearer", "basic", "token", "digest", "apikey", "api-key", "key", "sso-key", "negotiate", "dpop"]);
 const TOKEN_CHAR = /[!#$%&'*+.^_`|~0-9A-Za-z-]/;
 const BASIC_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
