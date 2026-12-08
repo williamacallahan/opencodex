@@ -384,3 +384,60 @@ test("resolveNativeOAuthBindingForInstance records detour origin and poolMove ac
   expect(resolveAnthropicAccountForSession(SESSION, rrConfig, Date.now(), null, "claude-sonnet-4-5", { readOnly: true }))
     .toMatchObject({ accountId: a!, reason: "affinity", poolMove: { fromAccountId: c!, cause: "pool_transient_detour" } });
 });
+
+test("subagent family detour binds missing family affinity without moving base affinity, while count_tokens stays read-only", async () => {
+  const [a, b, c] = await seed(3);
+  const config = poolConfig({ enabled: true, strategy: "fill-first", autoSwitchThreshold: 80, quotaWindow: "max-utilization" });
+  const now = Date.now();
+  const { resolveNativeOAuthBindingForInstance } = await import("../../../src/server/messages-native-oauth");
+  // Bind parent session to A, then advance store active to B as in production fill-first.
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  expect(await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: "other-session", model: "claude-sonnet-4-5", intent: "place",
+  })).not.toBeNull();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 70,
+    customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 19, weeklyPercent: 78 });
+  setCachedProviderAccountQuotaForTests("anthropic", c!, { fiveHourPercent: 20, weeklyPercent: 23 });
+
+  // count_tokens (allowFamilyAffinityBind: false) never binds family affinity.
+  const countBinding = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-fable-5-2", readOnlyAffinity: true, allowFamilyAffinityBind: false,
+  });
+  expect(countBinding.snapshot.accountId).toBe(b!);
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 85, weeklyPercent: 78 });
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 1000, null, "claude-fable-5-2", { readOnly: true }).accountId).toBe(c!);
+
+  // Restore B under threshold: a real subagent (allowFamilyAffinityBind: true) binds Fable -> B
+  // without mutating base affinity (A) or the active pointer.
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 19, weeklyPercent: 78 });
+  const subagentBinding = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-fable-5-2", readOnlyAffinity: true, allowFamilyAffinityBind: true,
+  });
+  expect(subagentBinding.snapshot.accountId).toBe(b!);
+
+  // Even after B crosses the 80% threshold, sibling subagents and the parent stay pinned on B for Fable,
+  // while Sonnet stays pinned on A.
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 85, weeklyPercent: 78 });
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 2000, null, "claude-fable-5-2", { readOnly: true }))
+    .toMatchObject({ accountId: b!, reason: "affinity" });
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 2000, null, "claude-sonnet-4-5", { readOnly: true }))
+    .toMatchObject({ accountId: a!, reason: "affinity" });
+
+  // A concurrent racing bind for another account preserves the healthy recent family seat B,
+  // but once B's Fable window is exhausted, C replaces it cleanly.
+  const { bindAnthropicFamilyAffinity } = anthropicRoutingFor("anthropic");
+  bindAnthropicFamilyAffinity(SESSION, "claude-fable-5-2", c!, now + 2500);
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 2600, null, "claude-fable-5-2", { readOnly: true }))
+    .toMatchObject({ accountId: b!, reason: "affinity" });
+
+  setCachedProviderAccountQuotaForTests("anthropic", b!, {
+    fiveHourPercent: 85, weeklyPercent: 78,
+    customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  bindAnthropicFamilyAffinity(SESSION, "claude-fable-5-2", c!, now + 3000);
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 3100, null, "claude-fable-5-2", { readOnly: true }))
+    .toMatchObject({ accountId: c!, reason: "affinity" });
+});

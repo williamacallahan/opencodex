@@ -261,6 +261,21 @@ describe("prompt cache reuse evidence", () => {
     expect(movedAgainResult.account_move_since).toBe(7200000);
   });
 
+  test("a later prefix change on the new seat uses the latest predecessor and does not blame an older anchor", async () => {
+    const { ledger, send, fill, ready, time } = fixture();
+    const account = (id: string) => `oauth:anthropic:${id}:1`;
+    const domain = (id: string) => classifyCredential({ credentialId: id, provider: "anthropic", workspaceId: "org" }).cacheDomain;
+    (await fill((await prompt("turn-1")), { account: account("acct-a"), cacheDomain: domain("acct-a"), conversation: "thread" }));
+    time(1000);
+    (await fill((await prompt("turn-2")), { account: account("acct-b"), cacheDomain: domain("acct-b"), conversation: "thread" }));
+    time(1000);
+    const sameSeatPrefixChanged = send({ account: account("acct-b"), cacheDomain: domain("acct-b"), conversation: "thread" });
+    (await ready(sameSeatPrefixChanged, (await prompt("turn-3-compacted")), 0, 0));
+    const result = outcome(ledger, sameSeatPrefixChanged, "unknown", "prefix_changed");
+    expect(result.account_move_from).toBeUndefined();
+    expect(result.account_move_since).toBeUndefined();
+  });
+
   test.each([
     { workspace: "shared", next: "shared", expectation: "reuse", reason: "shared_cache_domain" },
     { workspace: "first", next: "second", expectation: "moved", reason: "cache_domain_changed" },

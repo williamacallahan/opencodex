@@ -122,6 +122,10 @@ class NativeCacheObserver {
       : options.provider.apiKey ? `key:${digest(options.provider.apiKey)}` : null;
     const cacheDomain = classifyCredential({ provider: "anthropic", credentialId: credential ?? "" }).cacheDomain;
     const conversation = options.sessionKey ?? logCtx.conversationId;
+    const agentId = logCtx.claudeRequestShape?.agentId ?? logCtx.harnessAgentId;
+    const transcript = conversation && conversation.length <= 1024
+      ? (agentId && agentId !== "absent" ? `${conversation}\0${agentId}` : conversation)
+      : undefined;
     const sourceBytes = typeof body === "string" ? body.length * 2 : body.byteLength;
     const chunkCount = Math.ceil(typeof body === "string" ? body.length / (handoffLimits.stringChunkUnits - 1) : body.byteLength / handoffLimits.binaryChunkBytes);
     // Reserve the retained source, transferred chunks, worker concatenation, and bounded copy scratch.
@@ -129,7 +133,7 @@ class NativeCacheObserver {
     const ticket = this.ledger.observeSend({ sendId: `${this.ledger.epoch}:${send.id}`, account: credential, cacheDomain,
       destination: JSON.stringify([url.origin + url.pathname + url.search, headers.get("anthropic-version"), headers.get("anthropic-beta")]),
       model: send.model, bodyBytes: reservation,
-      ...(conversation && conversation.length <= 1024 ? { conversation: digest(conversation) } : {}),
+      ...(transcript !== undefined ? { conversation: digest(transcript) } : {}),
     });
     send.ticket = ticket;
     if (ticket.rejected) return;

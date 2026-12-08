@@ -1317,11 +1317,17 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     sessionAffinity.set(key, { accountId, lastUsedAt: now }, set);
   }
 
+  function keepHealthyFamilyBinding(key: string, family: string, accountId: string, model: string, now: number, set: ReturnType<typeof getAccountSet>): boolean {
+    const existing = sessionAffinity.getFamily(key, family, set, now);
+    return existing !== undefined && existing.accountId !== accountId && now - existing.lastUsedAt <= PROMPT_CACHE_MAX_LIFETIME_MS
+      && anthropicBindingSurvives(anthropicAdmissionFor(existing.accountId, now, model, set))
+      && !anthropicModelExhausted(existing.accountId, model) && !anthropicFamilyRejected(existing.accountId, model, now);
+  }
   function bindAnthropicFamilyAffinity(sessionKey: string | null | undefined, model: string, accountId: string, now = Date.now()): void {
     const key = affinityKey(sessionKey), family = anthropicModelFamily(model), set = getAccountSet(PROVIDER);
     if (!key || !family || !normalizeAffinityComponent(accountId) || !set?.accounts.some(r => r.id === accountId && !r.paused && !r.needsReauth)) return;
-    if (sessionAffinity.get(key, set, now)?.accountId === accountId) sessionAffinity.deleteFamily(key, family);
-    else sessionAffinity.setFamily(key, family, accountId, now, set);
+    if (sessionAffinity.get(key, set, now, true)?.accountId === accountId) sessionAffinity.deleteFamily(key, family);
+    else if (!keepHealthyFamilyBinding(key, family, accountId, model, now, set)) sessionAffinity.setFamily(key, family, accountId, now, set);
   }
 
   function recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, _now = Date.now()): void {
@@ -1579,12 +1585,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       const boundSurvives = bound !== undefined && anthropicBindingSurvives(anthropicAdmissionFor(bound.accountId, now, options.model, set));
       const boundFamilyExhausted = bound !== undefined && bound.accountId !== accountId && family !== undefined && !boundAccountExhausted
         && boundSurvives && (anthropicModelExhausted(bound.accountId, options.model) || anthropicFamilyRejected(bound.accountId, options.model, now));
-      const existingFam = key && family ? sessionAffinity.getFamily(key, family, set, now) : undefined;
-      const keepExistingFam = existingFam !== undefined && existingFam.accountId !== accountId
-        && anthropicBindingSurvives(anthropicAdmissionFor(existingFam.accountId, now, options.model, set))
-        && (!options.model || (!anthropicModelExhausted(existingFam.accountId, options.model) && !anthropicFamilyRejected(existingFam.accountId, options.model, now)));
       if (key && options.intent === "serve" && boundFamilyExhausted) {
-        if (!keepExistingFam) sessionAffinity.setFamily(key, family, accountId, now, set);
+        if (!keepHealthyFamilyBinding(key, family, accountId, options.model!, now, set)) sessionAffinity.setFamily(key, family, accountId, now, set);
       } else if (!(options.intent === "serve" && bound !== undefined && bound.accountId !== accountId && boundSurvives && !boundAccountExhausted)) {
         bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
         if (options.intent === "place" && key && (!bound || bound.accountId !== accountId)) {

@@ -133,6 +133,8 @@ export interface NativeOAuthBindingOptions {
   expectedAffinityResetGeneration?: number;
   /** Read parent session affinity without touching, binding, or mutating store/RR state (count_tokens, subagents). */
   readOnlyAffinity?: boolean;
+  /** Allow binding a missing/retired per-family override even while `readOnlyAffinity` keeps parent base affinity read-only (real subagents, never count_tokens). */
+  allowFamilyAffinityBind?: boolean;
 }
 
 /** Compatibility entrypoint: the original instance only. */
@@ -266,10 +268,10 @@ export async function resolveNativeOAuthBindingForInstance(
         }
         const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
-          if (!options.readOnlyAffinity && sessionKey) {
-            if (skipStoreCommit && allowFamilyBind && model) {
+          if (sessionKey) {
+            if (skipStoreCommit && allowFamilyBind && model && (!options.readOnlyAffinity || options.allowFamilyAffinityBind)) {
               routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
-            } else if (recordRecoveryDetourHome && poolMove) {
+            } else if (!options.readOnlyAffinity && recordRecoveryDetourHome && poolMove) {
               routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model);
             }
           }
