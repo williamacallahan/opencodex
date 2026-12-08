@@ -9,3 +9,15 @@ export function parseOutboundRequestBody(bodyText: string): Record<string, unkno
     return undefined;
   }
 }
+
+/** Reuse an already-built wire object when available, and skip parsing when no consumer needs it. */
+export function resolvePassthroughOutboundRequestBody(
+  builtRequest: { readonly body: string; readonly wireBodyObject?: Record<string, unknown> },
+  needsOutboundBody: boolean,
+): Record<string, unknown> | undefined {
+  if (!needsOutboundBody) return undefined;
+  if (builtRequest.wireBodyObject && isPlainObject(builtRequest.wireBodyObject)) {
+    return builtRequest.wireBodyObject;
+  }
+  return parseOutboundRequestBody(builtRequest.body);
+}

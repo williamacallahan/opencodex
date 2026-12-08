@@ -27,7 +27,8 @@ export function assertNoDuplicateTopLevelKey(text: string): void {
       }
       if (end === -1) end = text.length;
       if (depth === 1 && expectKey) {
-        const key = JSON.parse(text.slice(i, end + 1)) as string;
+        const rawKey = text.slice(i + 1, end);
+        const key = rawKey.includes("\\") ? (JSON.parse(text.slice(i, end + 1)) as string) : rawKey;
         if (seen.has(key)) throw new DuplicateJsonKeyError(key);
         seen.add(key);
         expectKey = false;

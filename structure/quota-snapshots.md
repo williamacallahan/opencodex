@@ -68,10 +68,15 @@ Coverage: `tests/codex-integration/codex-pool-reserve.test.ts` and `codex-pool-r
 
 ## Bounded write deferral
 
-Both writers coalesce updates with a 250 ms idle debounce and a one-second maximum
-deferral from the first pending update, measured on the monotonic clock. Continued
+Both writers coalesce updates with a 2 s idle debounce and a 10 s maximum
+deferral from the first pending update, measured on the monotonic clock, and skip
+rewrites whose serialized content matches the last persisted snapshot. Codex history
+observations deduplicate unchanged same-source (`wham` or `response-header`) samples
+within a 5-minute window while preserving source transitions, and startup/periodic
+temp recovery reclaims stale `codex-quota-cache` and `provider-account-quota-cache`
+atomic-write temps. Continued
 observations cannot postpone the scheduled write beyond that deadline; event-loop delays
-and disk failures remain best-effort. This uses the same maximum deferral as the quota
+and disk failures remain best-effort. This uses bounded deferral matching the quota
 reset ledger in `src/quota/reset-seen-store.ts` without making producer calls write synchronously.
 
 Each timer queues at most one write behind an in-flight write, replacing the queued request;

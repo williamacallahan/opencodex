@@ -21,6 +21,7 @@
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { getConfigDir } from "../config";
+import { recordStorageWrite } from "../lib/runtime-telemetry-store";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import {
   currentSpendLedgerOwnerGeneration,
@@ -266,8 +267,10 @@ type LandOutcome =
 
 /** Write one row, or count it failed. Never writes a byte of a failed row again. */
 function landRow(active: Coordinator, row: HeldRow): LandOutcome {
+  const startedAt = performance.now();
   let stage: "owner" | "open" | "verify" | "write" = "owner";
   let endOffset = 0;
+  let wrote = false;
   try {
     // The lease is judged without touching the path, so a missing directory cannot read as a lost lease.
     if (!leaseHeld(active)) throw ledgerError("SPEND_LEDGER_OWNER_NOT_HELD");
@@ -301,7 +304,10 @@ function landRow(active: Coordinator, row: HeldRow): LandOutcome {
     endOffset = handle.endOffset += row.bytes.length;
     handle.tailSettled = true;
     handle.torn = false;
+    wrote = true;
+    recordStorageWrite("usage_ledger", performance.now() - startedAt, false);
   } catch (error) {
+    if (!wrote) recordStorageWrite("usage_ledger", performance.now() - startedAt, true);
     if (stage === "verify" && active.handle) {
       retire(active.handle);
       active.handle = null;

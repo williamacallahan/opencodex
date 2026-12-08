@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { RequestSendObserver } from "../../lib/request-execution-budget";
-import { sharedSpendLedger, sharedSpendPolicy, type SpendReservationLedger, type SpendScopes, type SpendSeed, type SpendReservationProof, type SpendAdmissionPolicy } from "../../lib/spend-reservation-ledger";
+import { BATCHABLE_SPEND_LEDGER, sharedSpendLedger, sharedSpendPolicy, type SpendReservationLedger, type SpendScopes, type SpendSeed, type SpendReservationProof, type SpendAdmissionPolicy } from "../../lib/spend-reservation-ledger";
 import { SpendLedgerOwnerError } from "../../lib/spend-ledger-owner";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import { chargeWorkflowSends, recordWorkflowRefusalEvent, reserveWorkflowSend, workflowDenialSummary, workflowSpendCeilingReached, WORKFLOW_LOCAL_REFUSAL_HEADER, type WorkflowDenial, type WorkflowSpendDenialDetail } from "../../lib/workflow-budget";
@@ -290,6 +290,38 @@ export function createRequestSpendTracker(
   function settleOrdinary(usage: TerminalSpendUsage | undefined): boolean {
     if (live.length === 0 && resolvedOrdinarySendIds.size === 0) return true;
     const activeLedger = ledger();
+    if (
+      !seededAccounting
+      && (activeLedger as SpendReservationLedger & { [BATCHABLE_SPEND_LEDGER]?: true })[BATCHABLE_SPEND_LEDGER] === true
+      && activeLedger.resolveAndForget
+    ) {
+      const resolutions: Array<{ sendId: string; outcome: "settled" | "lost" | "abandoned"; usage?: { inputTokens: number; outputTokens: number } }> = [];
+      const terminalIndex = !terminalProcessed && live.length > 0
+        ? live.findLastIndex(sendId => !auxiliarySendIds.has(sendId))
+        : -1;
+      if (terminalIndex >= 0) {
+        const terminal = live[terminalIndex]!;
+        if (typeof usage?.inputTokens === "number" || typeof usage?.outputTokens === "number") {
+          resolutions.push({ sendId: terminal, outcome: "settled", usage: { inputTokens: usage?.inputTokens ?? 0, outputTokens: usage?.outputTokens ?? 0 } });
+        } else {
+          resolutions.push({ sendId: terminal, outcome: "lost" });
+        }
+      }
+      for (let i = live.length - 1; i >= 0; i -= 1) {
+        if (i === terminalIndex) continue;
+        resolutions.push({ sendId: live[i]!, outcome: "lost" });
+      }
+      const extraForget = [...resolvedOrdinarySendIds];
+      const ok = activeLedger.resolveAndForget(resolutions, extraForget, tracker);
+      live.length = 0;
+      terminalProcessed = true;
+      if (ok) {
+        resolvedOrdinarySendIds.clear();
+        return true;
+      }
+      for (const item of resolutions) resolvedOrdinarySendIds.add(item.sendId);
+      return false;
+    }
     if (!terminalProcessed && live.length > 0) {
       const terminalIndex = live.findLastIndex(sendId => !auxiliarySendIds.has(sendId));
       const terminal = live[terminalIndex];
@@ -482,7 +514,7 @@ export function createRequestSpendTracker(
         scopes,
         admissionPolicy,
         ...(options?.auxiliary && options.estimate ? options.estimate : estimates()),
-        ...(alreadySent ? { alreadySent: true } : {}),
+        ...(alreadySent ? { alreadySent: true, dispatchImmediately: true } : {}),
       });
       if (!decision.reserved) {
         // An applicable ceiling cannot authorize an unbooked send, including when tracking
@@ -501,7 +533,8 @@ export function createRequestSpendTracker(
         confirmOlderSends();
       }
       // It has already left, so the reservation cannot be handed back for free: from here only
-      // a settlement or unresolved spend is honest about it.
+      // a settlement or unresolved spend is honest about it. (`reserve` already wrote `dispatch`
+      // atomically when `dispatchImmediately` was honored; `markDispatched` is a no-op if already dispatched.)
       if (alreadySent) ledger().markDispatched(sendId);
       return true;
     },

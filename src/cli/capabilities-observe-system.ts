@@ -528,7 +528,7 @@ export const OBSERVE_SYSTEM_CAPABILITIES: readonly Capability[] = [
   },
   {
     command: ["config", "set"], summary: "Local configuration set.",
-    usage: "ocx config set <dot.path> <json-or-string> [--json]",
+    usage: "ocx config set <dot.path> <json-or-string> [<dot.path2> <json-or-string2> ...] [--json]",
     routes: [],
     flags: [{"name": "--json", "value": "boolean", "summary": "Emit the result as JSON."}],
     mutates: true, json: "envelope",

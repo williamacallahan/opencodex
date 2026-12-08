@@ -136,7 +136,7 @@ const ZERO_RUNTIME_SNAPSHOT: RequestMetricsRuntimeSnapshot = {
   responseStateBytes: { hot: 0, spilled: 0 },
   responseSpillEvents: { spilled: 0, reloaded: 0, evicted: 0, failed: 0 },
   storageWriteDuration: Object.fromEntries(STORAGE_WRITE_STORES.map(store => [store, emptyBoundedHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS)])) as Record<StorageWriteStore, BoundedHistogramSnapshot>,
-  storageWriteFailures: { config: 0, auth: 0, spend_journal: 0, response_spill: 0, routing_history: 0, affinity: 0, quota: 0 },
+  storageWriteFailures: Object.fromEntries(STORAGE_WRITE_STORES.map(store => [store, 0])) as Record<StorageWriteStore, number>,
   usageLedgerUnderPressure: 0,
   poolAccounts: Object.fromEntries(POOL_METRIC_NAMES.map(pool => [pool, emptyPoolStates()])) as Record<PoolMetricName, Record<PoolAccountState, number>>,
   upstreamFailures: [],

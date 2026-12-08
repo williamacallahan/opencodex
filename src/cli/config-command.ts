@@ -14,7 +14,7 @@ import { CliUsageError, printData, rejectArgs, runCliAction, takeFlag } from "./
 const USAGE = `Usage:
   ocx config [show] [--json] [--source]
   ocx config get <dot.path> [--json]
-  ocx config set <dot.path> <json-or-string> [--json]
+  ocx config set <dot.path> <json-or-string> [<dot.path2> <json-or-string2> ...] [--json]
   ocx config unset <dot.path> [--json]
   ocx config validate [path|-] [--json]
   ocx config export <path|-> [--json]
@@ -274,25 +274,60 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
     }
     if (action === "set" || action === "unset") {
       await (await import("./link-child")).printLinkChildLocalWriteNotice();
-      const path = args.shift();
-      const raw = action === "set" ? args.shift() : undefined;
-      if (!path || (action === "set" && raw === undefined)) throw new CliUsageError(action === "unset" ? "config path is required" : "config path and value are required", USAGE);
-      rejectArgs(args, USAGE);
-      if (pathSegments(path)[0] === "telemetry") {
-        throw new CliUsageError("telemetry cannot be modified via ocx config; use `ocx telemetry enable` or `ocx telemetry disable`", USAGE);
+      const pairs: Array<{ path: string; raw?: string }> = [];
+      if (action === "unset") {
+        const path = args.shift();
+        if (!path) throw new CliUsageError("config path is required", USAGE);
+        rejectArgs(args, USAGE);
+        pairs.push({ path });
+      } else {
+        if (args.length < 2 || args.length % 2 !== 0) {
+          throw new CliUsageError(
+            args.length < 2 ? "config path and value are required" : "config set expects <path> <value> pairs",
+            USAGE,
+          );
+        }
+        while (args.length > 0) {
+          const path = args.shift()!;
+          const raw = args.shift()!;
+          pairs.push({ path, raw });
+        }
       }
+      for (const pair of pairs) {
+        if (pathSegments(pair.path)[0] === "telemetry") {
+          throw new CliUsageError("telemetry cannot be modified via ocx config; use `ocx telemetry enable` or `ocx telemetry disable`", USAGE);
+        }
+      }
+      const formatSetOutput = (values: unknown[], committed: boolean): void => {
+        if (pairs.length === 1) {
+          const singlePath = pairs[0]!.path;
+          printData({ ok: true, path: singlePath, value: redact(values[0], pathSegments(singlePath).at(-1)) }, wantsJson, [
+            `${action === "unset" ? "Unset" : "Set"} ${singlePath}.`,
+            ...(committed ? startupOnlyConfigNotes(singlePath) : []),
+          ]);
+          return;
+        }
+        const updates = pairs.map((pair, idx) => ({
+          path: pair.path,
+          value: redact(values[idx], pathSegments(pair.path).at(-1)),
+        }));
+        const notes = committed ? [...new Set(pairs.flatMap(pair => startupOnlyConfigNotes(pair.path)))] : [];
+        printData({ ok: true, updates }, wantsJson, [
+          `Set ${pairs.map(pair => pair.path).join(", ")}.`,
+          ...notes,
+        ]);
+      };
       if (action === "set") {
         const diagnostics = readConfigDiagnostics({ passive: true });
-        if (!diagnostics.error && diagnostics.source !== "fallback") {
+        if (!diagnostics.error && diagnostics.source === "file") {
           const before = JSON.stringify(diagnostics.config);
           const candidate = structuredClone(diagnostics.config) as unknown as Record<string, unknown>;
           try {
-            setPath(candidate, path, parseValue(raw!), false);
+            for (const pair of pairs) setPath(candidate, pair.path, parseValue(pair.raw!), false);
             const validated = validate(candidate);
-            if (pathSegments(path)[0] === "codexAccountPriorities") clearCodexAccountPin(validated);
+            if (pairs.some(pair => pathSegments(pair.path)[0] === "codexAccountPriorities")) clearCodexAccountPin(validated);
             if (JSON.stringify(validated) === before) {
-              const unchangedValue = getPath(validated, path);
-              printData({ ok: true, path, value: redact(unchangedValue, pathSegments(path).at(-1)) }, wantsJson, [`Set ${path}.`]);
+              formatSetOutput(pairs.map(pair => getPath(validated, pair.path)), false);
               return;
             }
           } catch {
@@ -304,15 +339,17 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
       // edit landing between it and the save was reverted by this whole-snapshot write.
       // `mutatePersistedConfig` reruns this callback against the latest validated disk
       // state, so the operation is applied to what is actually there at commit time.
-      let savedValue: unknown = null;
+      let savedValues: unknown[] = pairs.map(() => null);
       const outcome = await withConfigDirHardeningSettled(getConfigDir(), () => mutatePersistedConfig(fresh => {
         // Snapshot BEFORE mutating: comparing after the write compares a value with
         // itself and would report every no-op as a change, bumping the generation.
         const before = JSON.stringify(fresh);
         const candidate = structuredClone(fresh) as unknown as Record<string, unknown>;
-        setPath(candidate, path, raw === undefined ? undefined : parseValue(raw), action === "unset");
+        for (const pair of pairs) {
+          setPath(candidate, pair.path, pair.raw === undefined ? undefined : parseValue(pair.raw), action === "unset");
+        }
         const config = validate(candidate);
-        savedValue = action === "unset" ? null : getPath(config, path);
+        savedValues = pairs.map(pair => (action === "unset" ? null : getPath(config, pair.path)));
         // Setting the order here is the operator restating it, exactly as through
         // `ocx account priority` or the management route, so it releases the manual pin
         // for the same reason those do: a pin made before any order existed would
@@ -320,7 +357,7 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
         // account's tier with nothing on any surface explaining why. `import` is
         // deliberately not covered — that file supplies its own pin, so there is no
         // stale one to release.
-        if (pathSegments(path)[0] === "codexAccountPriorities") clearCodexAccountPin(config);
+        if (pairs.some(pair => pathSegments(pair.path)[0] === "codexAccountPriorities")) clearCodexAccountPin(config);
         // REPLACE rather than merge: `Object.assign` alone cannot remove a key that
         // `unset` deleted, which would make unset silently succeed while changing nothing.
         for (const key of Object.keys(fresh)) {
@@ -336,11 +373,7 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
           ? "config changed while applying this update; retry"
           : `config is ${outcome.reason}`);
       }
-      printData({ ok: true, path, value: redact(savedValue, pathSegments(path).at(-1)) }, wantsJson,
-        [
-          `${action === "unset" ? "Unset" : "Set"} ${path}.`,
-          ...(outcome.status === "committed" ? startupOnlyConfigNotes(path) : []),
-        ]);
+      formatSetOutput(savedValues, outcome.status === "committed");
       return;
     }
     if (action === "validate") {

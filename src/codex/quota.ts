@@ -465,14 +465,13 @@ export function setAccountQuotaFromParsed(
     const windows = historyWindows(historyEvidence.raw);
     const previousSamples = quotaHistory.peekSamples(historyEvidence.writer.accountId, historyEvidence.writer.historyIdentity);
     const previousSample = previousSamples.at(-1);
-    const duplicateRecentHeaderSample = historyEvidence.source === "response-header"
-      && previousSample !== undefined
-      && previousSample.source === "response-header"
+    const duplicateRecentSameSourceSample = previousSample !== undefined
+      && previousSample.source === historyEvidence.source
       && previousSample.credentialGeneration === historyEvidence.writer.credentialGeneration
       && historyEvidence.observedAt >= previousSample.observedAt
       && historyEvidence.observedAt - previousSample.observedAt < CODEX_HEADER_HISTORY_TOUCH_INTERVAL_MS
       && historyWindowsEqual(previousSample.windows, windows);
-    if (!duplicateRecentHeaderSample) {
+    if (!duplicateRecentSameSourceSample) {
       quotaHistory.append(historyEvidence.writer, { observedAt: historyEvidence.observedAt, source: historyEvidence.source,
         credentialGeneration: historyEvidence.writer.credentialGeneration, windows,
       }, updatedAt);

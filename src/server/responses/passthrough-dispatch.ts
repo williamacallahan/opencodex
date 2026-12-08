@@ -181,6 +181,7 @@ import { upstreamErrorMessageFromPayload, ENCRYPTED_FUNCTION_OUTPUT_REJECTION } 
 import { isTransientConsoleGoUploadRejection } from "../../providers/opencode-zen-rate-limit";
 import { unboundPoolSpendRefusalResponse } from "../workflow-refusal";
 import { createNativeContinuationDispatch } from "./native-continuation-send";
+import { resolvePassthroughOutboundRequestBody } from "./outbound-request-body";
 import { guardPassthroughCompletion, isResetReplacementStream, parseOutboundRequestBody, selectPassthroughResetResponse } from "./passthrough-completion";
 
 /** Transfer an uncommitted Copilot exchange to the existing translated pipeline without new admission. */
@@ -473,7 +474,10 @@ export async function preparePassthroughExchange(
     let undeclaredToolGuardActive = false;
     const refreshUndeclaredToolGuard = (builtRequest: AdapterRequest): void => {
       inspectedWireText = builtRequest.body;
-      outboundRequestBody = parseOutboundRequestBody(inspectedWireText);
+      const needsOutboundBody = hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair)
+        || isXaiResponsesDestination(route.provider) || logCtx.surface === "grok"
+        || (replayedInputPrefixLength === 0 && route.provider.authMode !== "forward");
+      outboundRequestBody = resolvePassthroughOutboundRequestBody(builtRequest, needsOutboundBody);
       providerExecutedCallTypes.clear();
       if (isXaiResponsesDestination(route.provider)) {
         // Preserve the caller-declared authorization recognized by the original classifier, then
@@ -1690,7 +1694,7 @@ export async function preparePassthroughExchange(
 
     const recoveryContentType = upstreamResponse.headers.get("content-type")?.toLowerCase() ?? "";
     // Reuse the detached snapshot of the physical send, never the mutable input draft.
-    const inspectedBody = request.body === inspectedWireText ? outboundRequestBody : request.body;
+    const inspectedBody = request.body === inspectedWireText ? (outboundRequestBody ?? request.wireBodyObject ?? request.body) : request.body;
     const streamedFunctionOutputCandidate = upstreamResponse.ok
       && !!upstreamResponse.body
       && (recoveryContentType.includes("text/event-stream") || (!recoveryContentType && upstreamRequestsStream))
@@ -1761,7 +1765,7 @@ export async function preparePassthroughExchange(
           && rejection.message === "The previous response owner is out of usage. Resend the full conversation without previous_response_id."
           && replayGuard.isSelfContained()) {
           const wire = new Headers(request.headers);
-          const body = parseOutboundRequestBody(request.body);
+          const body = request.wireBodyObject ?? parseOutboundRequestBody(request.body);
           if (wire.has("thread-id") && !wire.has("x-codex-turn-state") && body && !body.conversation && !body.prompt
             && !(isPlainObject(body.client_metadata) && "x-codex-turn-state" in body.client_metadata)
             && portUnavailableLunaTurn(body, wire) !== undefined) {

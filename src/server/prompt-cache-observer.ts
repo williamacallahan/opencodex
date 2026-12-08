@@ -163,24 +163,34 @@ class NativeCacheObserver {
     await Bun.sleep(0);
     if (!this.pending.has(send.id) || send.body === undefined) return;
     const body = send.body;
-    const chunks: Uint8Array[] = [];
+    let chunks: Uint8Array[];
     let copied = 0;
-    for (let offset = 0; offset < body.length;) {
-      let chunk: Uint8Array;
-      if (typeof body === "string") {
+    if (typeof body === "string") {
+      chunks = [];
+      for (let offset = 0; offset < body.length;) {
         let end = Math.min(offset + handoffLimits.stringChunkUnits, body.length);
         const last = body.charCodeAt(end - 1);
         if (end < body.length && last >= 0xd800 && last <= 0xdbff) end--;
-        chunk = utf8Encoder.encode(body.slice(offset, end));
+        const chunk = utf8Encoder.encode(body.slice(offset, end));
         offset = end;
-      } else {
-        chunk = new Uint8Array(body.subarray(offset, offset + handoffLimits.binaryChunkBytes));
-        offset += chunk.byteLength;
+        chunks.push(chunk);
+        copied += chunk.byteLength;
+        await Bun.sleep(0);
+        if (!this.pending.has(send.id)) return;
       }
-      chunks.push(chunk);
-      copied += chunk.byteLength;
-      await Bun.sleep(0);
-      if (!this.pending.has(send.id)) return;
+    } else {
+      // Copy binary wire payloads into one contiguous transferable ArrayBuffer so postMessage
+      // transfers a single handle instead of N per-chunk buffers while still yielding per slice.
+      const combined = new Uint8Array(body.byteLength);
+      for (let offset = 0; offset < body.byteLength;) {
+        const end = Math.min(offset + handoffLimits.binaryChunkBytes, body.byteLength);
+        combined.set(body.subarray(offset, end), offset);
+        copied += end - offset;
+        offset = end;
+        await Bun.sleep(0);
+        if (!this.pending.has(send.id)) return;
+      }
+      chunks = [combined];
     }
     if (copied !== send.wireBytes) { this.failSend(send, "bytes_changed", `copied=${copied} wire=${send.wireBytes}`); return; }
     send.body = undefined;

@@ -134,8 +134,19 @@ export class CodexQuotaHistory {
 
   serialize(now = Date.now()): { version: 1; accounts: Record<string, Envelope> } {
     this.prune(now);
-    return { version: 1, accounts: Object.fromEntries([...this.accounts].map(([id, bucket]) => [id,
-      { identity: bucket.identity, samples: structuredClone(bucket.samples) }])) };
+    const accounts: Record<string, Envelope> = {};
+    for (const [id, bucket] of this.accounts) {
+      accounts[id] = {
+        identity: bucket.identity,
+        samples: bucket.samples.map(sample => ({
+          observedAt: sample.observedAt,
+          source: sample.source,
+          credentialGeneration: sample.credentialGeneration,
+          windows: sample.windows.map(window => ({ ...window })),
+        })),
+      };
+    }
+    return { version: 1, accounts };
   }
 
   hydrate(value: unknown, now = Date.now()): void {

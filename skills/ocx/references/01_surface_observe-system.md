@@ -1606,7 +1606,7 @@ Drives no management route.
 
 ### `ocx config set`
 
-Usage: `ocx config set <dot.path> <json-or-string> [--json]`
+Usage: `ocx config set <dot.path> <json-or-string> [<dot.path2> <json-or-string2> ...] [--json]`
 
 Local configuration set.
 

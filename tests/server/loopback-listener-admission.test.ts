@@ -74,7 +74,7 @@ describe("loopback listener policy view", () => {
     expect(chatStart).toBeGreaterThan(messagesStart);
     expect(source.slice(countTokensStart, messagesStart)).toContain(
       // First-party bindings ride on the same call: only the intercept ingress sets the flag.
-      'await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext })',
+      'await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, strictMessages: strictMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext })',
     );
     expect(source.slice(messagesStart, chatStart)).toContain(
       'await handleClaudeMessages(sessionReq, messagesConfig, logCtx, { requestId, start, turnAdmissionLease, admission, advisorAdmissionPolicy }, policy, {\n            claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath,',

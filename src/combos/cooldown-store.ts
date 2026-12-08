@@ -25,7 +25,7 @@
  * while unexpired and gets a fresh revision from the caller's counter (revisions are never stored).
  * A running process does not re-read other processes' rows later.
  */
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile } from "../config/atomic-write";
 import { withConfigMutationLockSync } from "../config/mutation-lock";
@@ -158,6 +158,7 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
     try {
       withConfigMutationLockSync(() => {
         const file = readStoredRows(path);
+        const beforeSerialized = JSON.stringify(file);
         const now = Date.now();
         const out: Record<string, StoredRow> = {};
         const clearedPrefixes = [...this.clearedPrefixes];
@@ -178,8 +179,11 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
           const { revision: _revision, ...row } = own;
           out[key] = other && other.cooldownUntil > row.cooldownUntil ? other : row;
         }
-        mkdirSync(dir, { recursive: true });
-        atomicWriteFile(path, JSON.stringify(out));
+        const serialized = JSON.stringify(out);
+        if (serialized !== beforeSerialized || !existsSync(path)) {
+          mkdirSync(dir, { recursive: true });
+          atomicWriteFile(path, serialized);
+        }
       }, dir);
     } catch {
       // Lock held by another process (busy_timeout 0) or an I/O error: keep everything and retry.

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { LOG_CONVERSATION_ID_LEN, normalizeLogConversationId } from "./request-log-conversation";
 
 /**
@@ -56,15 +55,77 @@ export function isClaudeRequestShapeHash(value: unknown): value is string {
   return typeof value === "string" && DIGEST.test(value);
 }
 
+function resolveToJson(value: unknown, key: string): unknown {
+  if (value !== null && typeof value === "object") {
+    const toJson = (value as { toJSON?: (k?: string) => unknown }).toJSON;
+    if (typeof toJson === "function") return toJson.call(value, key);
+  }
+  return value;
+}
+
+function hashResolvedJsonWithoutCacheControl(hasher: Bun.CryptoHasher, value: unknown): boolean {
+  if (value === null) {
+    hasher.update("null");
+    return true;
+  }
+  const kind = typeof value;
+  if (kind === "string") {
+    hasher.update(JSON.stringify(value));
+    return true;
+  }
+  if (kind === "number") {
+    hasher.update(Number.isFinite(value) ? String(value) : "null");
+    return true;
+  }
+  if (kind === "boolean") {
+    hasher.update(value ? "true" : "false");
+    return true;
+  }
+  if (kind !== "object") return false;
+  if (Array.isArray(value)) {
+    hasher.update("[");
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) hasher.update(",");
+      const resolved = resolveToJson(value[i], String(i));
+      if (!hashResolvedJsonWithoutCacheControl(hasher, resolved)) hasher.update("null");
+    }
+    hasher.update("]");
+    return true;
+  }
+  hasher.update("{");
+  let first = true;
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (key === "cache_control" || item === undefined) continue;
+    const itemType = typeof item;
+    if (itemType === "function" || itemType === "symbol") continue;
+    const resolved = resolveToJson(item, key);
+    if (resolved === undefined || typeof resolved === "function" || typeof resolved === "symbol") continue;
+    if (!first) hasher.update(",");
+    first = false;
+    hasher.update(JSON.stringify(key));
+    hasher.update(":");
+    hashResolvedJsonWithoutCacheControl(hasher, resolved);
+  }
+  hasher.update("}");
+  return true;
+}
+
+function hashJsonWithoutCacheControl(hasher: Bun.CryptoHasher, value: unknown): boolean {
+  return hashResolvedJsonWithoutCacheControl(hasher, resolveToJson(value, ""));
+}
+
 function contentDigest(value: unknown): ClaudeRequestShapeDigest {
   if (value === undefined || value === null) return "absent";
-  // Claude Code moves `cache_control` breakpoints between turns; strip them in one stringify pass.
-  const normalized = JSON.stringify(value, (key, item) => (key === "cache_control" ? undefined : item));
-  return createHash("sha256").update(normalized).digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
+  // Claude Code moves `cache_control` breakpoints between turns; stream-hash without allocating full JSON strings.
+  const hasher = new Bun.CryptoHasher("sha256");
+  if (!hashJsonWithoutCacheControl(hasher, value)) return "absent";
+  return hasher.digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
 }
 
 function textDigest(text: string): ClaudeRequestShapeDigest {
-  return createHash("sha256").update(text).digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(text);
+  return hasher.digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
 }
 
 /** A system block's text only; a block with no text hashes as its whole JSON, so it still differs by content. */

@@ -60,6 +60,7 @@ let persistStartedAt: number | null = null;
 let persistGeneration = 0;
 let persistWrite: Promise<void> = Promise.resolve();
 let queuedPersist: (() => Promise<void>) | undefined;
+let lastPersistedContent: { dir: string; content: string } | null = null;
 /** Test seam: wait for a fired persistence callback's admitted write (as settleQuotaPersistenceForTests). */
 export function settleAccountQuotaPersistForTests(): Promise<void> { return persistWrite; }
 
@@ -186,12 +187,23 @@ export function schedulePersistAccountQuotas(
       const body: DiskFile = { version: 1, rows: out, kiroVerdicts };
       const path = join(dir, FILENAME);
       const content = `${JSON.stringify(body)}\n`;
+      if (lastPersistedContent?.dir === dir && lastPersistedContent.content === content) return;
       // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
-      if (windowsHardeningApplies()) return atomicWriteFile(path, content);
+      if (windowsHardeningApplies()) {
+        atomicWriteFile(path, content);
+        lastPersistedContent = { dir, content };
+        return;
+      }
+      let committed = false;
       return atomicWriteFileAsync(path, content, undefined, undefined, {
         atomicSyncRename: true,
         ownershipRoot: dir,
-        shouldCommit: () => generation === persistGeneration,
+        shouldCommit: () => {
+          committed = generation === persistGeneration;
+          return committed;
+        },
+      }).then(() => {
+        if (committed && generation === persistGeneration) lastPersistedContent = { dir, content };
       });
     }).then(() => undefined);
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
@@ -224,4 +236,5 @@ export function cancelPendingAccountQuotaPersist(): void {
   pendingPersistFire = null;
   persistStartedAt = null;
   persistGeneration += 1;
+  lastPersistedContent = null;
 }

@@ -19,6 +19,7 @@
  * and live responses disagree.
  */
 import { readQuotaPoolIdentity } from "../quota-pool/identity";
+import { isShutdownStarted } from "../server/lifecycle";
 
 export const SERVED_BY_HEADER = "x-opencodex-served-by";
 
@@ -34,24 +35,33 @@ export function homeInstanceId(): string | undefined {
   return typeof homeId === "string" && INSTANCE_ID.test(homeId) ? homeId : undefined;
 }
 
-/** Stamp {@link SERVED_BY_HEADER} with this Home's instance id; leaves the response alone without one. */
-export function withServedBy(response: Response, instanceId = homeInstanceId()): Response {
-  if (!instanceId) return response;
+function withResponseHeader(response: Response, name: string, value: string): Response {
   try {
-    response.headers.set(SERVED_BY_HEADER, instanceId);
+    response.headers.set(name, value);
     return response;
   } catch {
     const headers = new Headers(response.headers);
-    headers.set(SERVED_BY_HEADER, instanceId);
+    headers.set(name, value);
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   }
 }
 
+/** Stamp {@link SERVED_BY_HEADER} with this Home's instance id; leaves the response alone without one. */
+export function withServedBy(response: Response, instanceId = homeInstanceId()): Response {
+  if (!instanceId) return response;
+  return withResponseHeader(response, SERVED_BY_HEADER, instanceId);
+}
+
 /**
  * The server's last step for every answered request: `GET /v1/models` names the serving Home,
- * whichever branch produced the response. `pathname` is the dispatch path the router matched.
+ * whichever branch produced the response, and draining responses emit `Connection: close` so
+ * upstream keep-alive pools retire connections immediately. `pathname` is the dispatch path.
  */
 export function stampServedBy(method: string, pathname: string, response: Response): Response {
-  if (!response || method !== "GET" || pathname !== "/v1/models") return response;
-  return withServedBy(response);
+  if (!response) return response;
+  let stamped = method === "GET" && pathname === "/v1/models" ? withServedBy(response) : response;
+  if (isShutdownStarted() && stamped.status !== 101) {
+    stamped = withResponseHeader(stamped, "Connection", "close");
+  }
+  return stamped;
 }

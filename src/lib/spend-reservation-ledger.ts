@@ -192,6 +192,8 @@ export interface SpendReservationRequest {
    * cannot account for the send at all, which no flag here can change.
    */
   readonly alreadySent?: boolean;
+  /** When true alongside `alreadySent`, journal `reserve` and `dispatch` in one atomic batch write. */
+  readonly dispatchImmediately?: boolean;
 }
 
 /**
@@ -389,6 +391,7 @@ export function parseSpendJournalRecord(line: string): JournalRecord | undefined
 export interface SpendJournal {
   read(): string[];
   append(line: string): void;
+  appendMany?(lines: readonly string[]): void;
   rewrite?(lines: string[]): void;
 }
 
@@ -568,6 +571,72 @@ export function createOwnedFileSpendJournal(storage: SpendLedgerStorage): SpendJ
       offset += writeSync(fd, payload, offset, payload.byteLength - offset);
     }
   };
+  const appendLines = (lines: readonly string[]): void => {
+    if (lines.length === 0) return;
+    const startedAt = performance.now();
+    let failed = true;
+    try {
+      assertStorageOwned(storage);
+      ensureDir();
+      const before = inspectSafeLedgerFile(path, "journal");
+      const text = `${lines.join("\n")}\n`;
+      if (process.platform === "win32") {
+        const created = before === null;
+        appendFileSync(path, text, { encoding: "utf8", mode: 0o600 });
+        assertSafeLedgerFile(path, "journal");
+        hardenLedgerFile(path, { force: created });
+        failed = false;
+        return;
+      }
+      const payload = Buffer.from(text, "utf8");
+      if (before !== null && appendFd !== undefined && before.dev === appendDev && before.ino === appendIno) {
+        if ((Number(before.mode) & 0o777) !== 0o600) {
+          try { chmodSync(path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
+        }
+        try {
+          writeBufferAll(appendFd, payload);
+          failed = false;
+          return;
+        } catch {
+          closeAppendFd();
+          // Fall through to reopen on a stale handle; real I/O errors rethrow below.
+        }
+      }
+      closeAppendFd();
+      let fd: number;
+      const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
+      try {
+        fd = openSync(path, flags, 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+          dirEnsured = false;
+          ensureDir();
+          fd = openSync(path, flags, 0o600);
+        } else {
+          throw error;
+        }
+      }
+      try {
+        const opened = fstatSync(fd, { bigint: true });
+        const refusal = refusalForLedgerStat(opened);
+        if (refusal !== undefined) throw new SpendLedgerFileRefusedError("journal", refusal);
+        if ((Number(opened.mode) & 0o777) !== 0o600) {
+          try { chmodSync(path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
+        }
+        writeBufferAll(fd, payload);
+        appendFd = fd;
+        appendDev = opened.dev;
+        appendIno = opened.ino;
+        openJournalClosers.add(closeAppendFd);
+        failed = false;
+      } catch (error) {
+        try { closeSync(fd); } catch { /* best effort */ }
+        throw error;
+      }
+    } finally {
+      recordStorageWrite("spend_journal", performance.now() - startedAt, failed);
+    }
+  };
   return {
     read(): string[] {
       assertStorageOwned(storage);
@@ -578,68 +647,10 @@ export function createOwnedFileSpendJournal(storage: SpendLedgerStorage): SpendJ
       return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0);
     },
     append(line: string): void {
-      const startedAt = performance.now();
-      let failed = true;
-      try {
-        assertStorageOwned(storage);
-        ensureDir();
-        const before = inspectSafeLedgerFile(path, "journal");
-        if (process.platform === "win32") {
-          const created = before === null;
-          appendFileSync(path, line + "\n", { encoding: "utf8", mode: 0o600 });
-          assertSafeLedgerFile(path, "journal");
-          hardenLedgerFile(path, { force: created });
-          failed = false;
-          return;
-        }
-        const payload = Buffer.from(line + "\n", "utf8");
-        if (before !== null && appendFd !== undefined && before.dev === appendDev && before.ino === appendIno) {
-          if ((Number(before.mode) & 0o777) !== 0o600) {
-            try { chmodSync(path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
-          }
-          try {
-            writeBufferAll(appendFd, payload);
-            failed = false;
-            return;
-          } catch {
-            closeAppendFd();
-            // Fall through to reopen on a stale handle; real I/O errors rethrow below.
-          }
-        }
-        closeAppendFd();
-        let fd: number;
-        const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
-        try {
-          fd = openSync(path, flags, 0o600);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
-            dirEnsured = false;
-            ensureDir();
-            fd = openSync(path, flags, 0o600);
-          } else {
-            throw error;
-          }
-        }
-        try {
-          const opened = fstatSync(fd, { bigint: true });
-          const refusal = refusalForLedgerStat(opened);
-          if (refusal !== undefined) throw new SpendLedgerFileRefusedError("journal", refusal);
-          if ((Number(opened.mode) & 0o777) !== 0o600) {
-            try { chmodSync(path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
-          }
-          writeBufferAll(fd, payload);
-          appendFd = fd;
-          appendDev = opened.dev;
-          appendIno = opened.ino;
-          openJournalClosers.add(closeAppendFd);
-          failed = false;
-        } catch (error) {
-          try { closeSync(fd); } catch { /* best effort */ }
-          throw error;
-        }
-      } finally {
-        recordStorageWrite("spend_journal", performance.now() - startedAt, failed);
-      }
+      appendLines([line]);
+    },
+    appendMany(lines: readonly string[]): void {
+      appendLines(lines);
     },
     rewrite(lines: string[]): void {
       const startedAt = performance.now();
@@ -741,11 +752,20 @@ export interface SpendReservationProof {
 export interface SpendSeed { readonly sendId: string }
 export type SpendSeedDecision = { reserved: true; seed: SpendSeed } | { reserved: false; denial: SpendDenial };
 
+/** Non-enumerable marker present only on unmodified ledgers from `createSpendReservationLedger`. */
+export const BATCHABLE_SPEND_LEDGER = Symbol("opencodex.batchableSpendLedger");
+
 export interface SpendReservationLedger {
   /** Tracker owners isolate cleanup barriers; omitted owners retain the installation barrier. */
   reserveSeed(request: SpendReservationRequest, owner?: object): SpendSeedDecision;
   reserveReportedFromSeed(seed: SpendSeed, request: { sendId: string; inputTokens: number; outputCeilingTokens: number }): boolean;
   forgetResolved(sendIds: readonly string[], owner?: object): boolean;
+  /** Resolve live sends and forget them in one journal write when no pending debt blocks forgetting. */
+  resolveAndForget?(
+    resolutions: readonly { sendId: string; outcome: "settled" | "lost" | "abandoned"; usage?: SpendUsage }[],
+    extraForgetSendIds?: readonly string[],
+    owner?: object,
+  ): boolean;
   finishSeed(seed: SpendSeed, owner?: object): boolean;
   registerReporter(owner?: object): { close(): void };
   /** Retry completed tracker cleanup on later admission or maintenance after storage recovers. */
@@ -986,6 +1006,27 @@ export function createSpendReservationLedger(options: {
     }
   };
 
+  const appendRecords = (records: readonly JournalRecord[]): boolean => {
+    if (records.length === 0) return true;
+    if (records.length === 1) return append(records[0]!);
+    if (!journal) return true;
+    if (journal.appendMany) {
+      try {
+        journal.appendMany(records.map(record => JSON.stringify(record)));
+        recordsOnDisk += records.length;
+        return true;
+      } catch (error) {
+        if (error instanceof SpendLedgerOwnerError) throw error;
+        persistFailures += 1;
+        return false;
+      }
+    }
+    for (const record of records) {
+      if (!append(record)) return false;
+    }
+    return true;
+  };
+
   // Already-sent debt owns its record before I/O, including an owner error that propagates.
   const appendReported = (record: JournalRecord): void => {
     pendingRecords.push(record);
@@ -993,6 +1034,14 @@ export function createSpendReservationLedger(options: {
   };
 
   const flushPending = (): boolean => {
+    if (pendingRecords.length === 0) return true;
+    if (journal?.appendMany && pendingRecords.length > 1) {
+      if (appendRecords(pendingRecords)) {
+        pendingRecords.length = 0;
+        return true;
+      }
+      return false;
+    }
     while (pendingRecords.length > 0) {
       if (!append(pendingRecords[0]!)) return false;
       pendingRecords.shift();
@@ -1429,12 +1478,96 @@ export function createSpendReservationLedger(options: {
       const sends = [...new Set(sendIds.map(id => aliasFor("send", id)))];
       if (sends.some(send => { const seed = seedForSend(send); return seed && seed.owner !== owner; }) || !flushPending()) return false;
       if (sends.some(send => { const entry = reservations.get(send); return entry && isLive(entry.status); })) return false;
-      for (const send of sends) {
-        if (!reservations.has(send)) continue;
-        if (!append({ v: 1, kind: "forget", send, at: now() })) return false;
+      const liveToForget = sends.filter(send => reservations.has(send));
+      if (liveToForget.length === 0) return true;
+      const at = now();
+      if (journal?.appendMany && liveToForget.length > 1) {
+        if (!appendRecords(liveToForget.map(send => ({ v: 1 as const, kind: "forget" as const, send, at })))) return false;
+        for (const send of liveToForget) applyForget(send);
+        return true;
+      }
+      for (const send of liveToForget) {
+        if (!append({ v: 1, kind: "forget", send, at })) return false;
         applyForget(send);
       }
       return true;
+    },
+    resolveAndForget(resolutions, extraForgetSendIds = [], owner): boolean {
+      assertOwnedAccounting?.();
+      const at = now();
+      const canBatchForget = activeReporters(owner) === 0;
+      const batchRecords: JournalRecord[] = [];
+      const toApply: Array<{ send: string; outcome: "settled" | "lost" | "abandoned"; tokens: number; record: JournalRecord; seeded?: SeedState }> = [];
+      const seenApply = new Set<string>();
+      const forgetCandidates = new Set<string>();
+      for (const item of resolutions) {
+        const send = aliasFor("send", item.sendId);
+        forgetCandidates.add(send);
+        if (seenApply.has(send)) continue;
+        const reservation = reservations.get(send);
+        if (!reservation || !isLive(reservation.status)) continue;
+        if (item.outcome === "abandoned") {
+          if (reservation.status !== "open") continue;
+          const seeded = seedForSend(send);
+          if (seeded && !flushPending()) continue;
+          seenApply.add(send);
+          toApply.push({ send, outcome: "abandoned", tokens: 0, record: { v: 1, kind: "abandon", send, at }, seeded });
+          continue;
+        }
+        repairReservePrefix(send, reservation);
+        const tokens = item.outcome === "settled"
+          ? sanitizeTokens(item.usage?.inputTokens ?? 0) + sanitizeTokens(item.usage?.outputTokens ?? 0)
+          : 0;
+        const record: JournalRecord = item.outcome === "settled"
+          ? { v: 1, kind: "settle", send, tokens, at }
+          : { v: 1, kind: "lost", send, at };
+        seenApply.add(send);
+        toApply.push({ send, outcome: item.outcome, tokens, record });
+      }
+      for (const extra of extraForgetSendIds) forgetCandidates.add(aliasFor("send", extra));
+      const allForgettable = canBatchForget
+        && [...forgetCandidates].every(send => {
+          const seed = seedForSend(send);
+          if (seed && seed.owner !== owner) return false;
+          const entry = reservations.get(send);
+          if (!entry) return true;
+          return !isLive(entry.status) || seenApply.has(send);
+        });
+      const forgetList = allForgettable
+        ? [...forgetCandidates].filter(send => reservations.has(send))
+        : [];
+      if (pendingRecords.length === 0 && journal?.appendMany && toApply.length + forgetList.length > 1) {
+        for (const item of toApply) batchRecords.push(item.record);
+        for (const send of forgetList) batchRecords.push({ v: 1, kind: "forget", send, at });
+        if (appendRecords(batchRecords)) {
+          for (const item of toApply) {
+            applyResolve(item.send, item.outcome, item.tokens, at);
+            if (item.seeded) item.seeded.abandoned = true;
+          }
+          for (const send of forgetList) applyForget(send);
+          return allForgettable;
+        }
+        // Preserve exact ordering semantics on write failure: resolve locally and queue records.
+        for (const item of toApply) {
+          if (item.seeded) continue;
+          pendingRecords.push(item.record);
+          applyResolve(item.send, item.outcome, item.tokens, at);
+        }
+        return false;
+      }
+      for (const item of toApply) {
+        if (item.seeded) {
+          if (!flushPending() || !append(item.record)) continue;
+          applyResolve(item.send, item.outcome, item.tokens, at);
+          item.seeded.abandoned = true;
+          continue;
+        }
+        if (pendingRecords.length > 0 || !append(item.record)) pendingRecords.push(item.record);
+        applyResolve(item.send, item.outcome, item.tokens, at);
+      }
+      if (!canBatchForget) return false;
+      const allIds = [...resolutions.map(r => r.sendId), ...extraForgetSendIds];
+      return ledger.forgetResolved(allIds, owner);
     },
     finishSeed(seed, owner): boolean {
       assertOwnedAccounting?.();
@@ -1566,12 +1699,27 @@ export function createSpendReservationLedger(options: {
       // limit a failed write refuses the request rather than admitting one that a restart
       // would forget -- which is exactly the disk-full and permission case durability is for.
       const record: JournalRecord = { v: 1, kind: "reserve", send, targets: refs, tokens, at };
-      const durable = append(record);
+      const dispatchNow = request.alreadySent === true && request.dispatchImmediately === true;
+      const dispatchRecord: JournalRecord | undefined = dispatchNow ? { v: 1, kind: "dispatch", send, at } : undefined;
+      const durable = dispatchRecord
+        ? (pendingRecords.length === 0 && (journal?.appendMany ? appendRecords([record, dispatchRecord]) : append(record)))
+        : append(record);
       if (!durable && enforced && request.alreadySent !== true) {
         return { reserved: false, denial: { reason: "reserve-not-durable", sendId: request.sendId } };
       }
       applyReserve(send, refs, tokens, at);
-      if (!durable) nondurableReserves.set(send, record);
+      if (dispatchRecord) {
+        applyDispatch(send, at);
+        if (!durable) {
+          retainedOrdinary.add(send);
+          pendingRecords.push(record, dispatchRecord);
+        } else if (!journal?.appendMany && !append(dispatchRecord)) {
+          retainedOrdinary.add(send);
+          pendingRecords.push(dispatchRecord);
+        }
+      } else if (!durable) {
+        nondurableReserves.set(send, record);
+      }
       compact(at);
       return { reserved: true, sendId: request.sendId, tokens, durable };
     },
@@ -1692,6 +1840,7 @@ export function createSpendReservationLedger(options: {
       nextScopeExpiryAt = -Infinity;
     },
   };
+  Object.defineProperty(ledger, BATCHABLE_SPEND_LEDGER, { value: true });
   return ledger;
 }
 

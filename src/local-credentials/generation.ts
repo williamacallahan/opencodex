@@ -41,7 +41,18 @@ function accountList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= MAX_ACCOUNTS && new Set(value).size === value.length
     && value.every(k => typeof k === "string" && k.length > 0 && k.length <= 1024);
 }
-const observers = new Map<string, { sync: () => void; async: () => void | Promise<void> }>();
+type ObserverRegistration = {
+  sync: () => void;
+  async: () => void | Promise<void>;
+  inline?: {
+    owner: string;
+    observe: (accounts: readonly string[]) => string;
+    isActive?: () => boolean;
+    onObserved?: () => void;
+    runAsync?: <T>(work: () => Promise<T>) => Promise<T>;
+  };
+};
+const observers = new Map<string, ObserverRegistration>();
 const metadataRevision = new Map<string, number>();
 function bumpMetadataRevision(home: string): void {
   metadataRevision.set(home, (metadataRevision.get(home) ?? 0) + 1);
@@ -183,42 +194,75 @@ async function beginAsync(home: string, accounts: readonly string[], references:
   throw new Error("Credential begin exceeded concurrency retries");
 }
 
-function prepareFinishState(home: string, ticket: Ticket, removed: readonly string[]): CredentialGeneration | null {
+function prepareFinishState(
+  home: string,
+  ticket: Ticket,
+  removed: readonly string[],
+  inline?: ObserverRegistration["inline"],
+): { state: CredentialGeneration; observedInline: boolean } | null {
   const state = loadForWrite(home);
   if (!state.pending.some(t => t.id === ticket.id && t.pid === ticket.pid)) return null;
   state.pending = state.pending.filter(t => t.id !== ticket.id);
   state.keyAccounts = state.keyAccounts.filter(k => !removed.includes(k));
   state.absentAccounts = [...new Set([...state.absentAccounts, ...removed])].slice(-MAX_ACCOUNTS);
   advance(state);
-  return state;
+  let observedInline = false;
+  if (inline && state.coverage?.owner === inline.owner && (!inline.isActive || inline.isActive())) {
+    try {
+      seedConfiguredAccounts(home, state);
+      state.coverage.vector = inline.observe(state.keyAccounts);
+      observedInline = true;
+    } catch {
+      // Fall back to separate observer reconcile below so retry policy stays intact.
+    }
+  }
+  return { state, observedInline };
 }
 
 /** Inside the fence. Never throws: a ticket that cannot be closed keeps withholding attestation. */
 function finish(home: string, ticket: Ticket | null, removed: readonly string[]): void {
+  const observer = observers.get(home);
+  let observedInline = false;
   if (ticket) {
     try {
-      const state = prepareFinishState(home, ticket, removed);
-      if (state) save(home, state);
+      const prepared = prepareFinishState(home, ticket, removed, observer?.inline);
+      if (prepared) {
+        save(home, prepared.state);
+        observedInline = prepared.observedInline;
+        if (observedInline) observer?.inline?.onObserved?.();
+      }
     } catch { /* the pending ticket keeps the field omitted until a runtime restart clears it */ }
   }
-  observers.get(home)?.sync();
+  if (!observedInline) observer?.sync();
 }
 async function finishAsync(home: string, ticket: Ticket | null, removed: readonly string[]): Promise<void> {
+  const observer = observers.get(home);
+  let observedInline = false;
   if (ticket) {
-    try {
+    const runFinish = async (allowInline: boolean): Promise<void> => {
+      const inline = allowInline ? observer?.inline : undefined;
       for (let attempt = 0; attempt < 8; attempt += 1) {
-        const state = prepareFinishState(home, ticket, removed);
-        if (!state) break;
+        const prepared = prepareFinishState(home, ticket, removed, inline);
+        if (!prepared) break;
         try {
-          await saveAsync(home, state);
+          await saveAsync(home, prepared.state, prepared.observedInline ? inline?.isActive : undefined);
+          observedInline = prepared.observedInline;
+          if (observedInline) inline?.onObserved?.();
           break;
         } catch (error) {
           if (!(error instanceof StaleCredentialMetadataError) || attempt === 7) throw error;
         }
       }
+    };
+    try {
+      if (observer?.inline?.runAsync && (!observer.inline.isActive || observer.inline.isActive())) {
+        await observer.inline.runAsync(() => runFinish(true));
+      } else {
+        await runFinish(false);
+      }
     } catch { /* the pending ticket keeps the field omitted until a runtime restart clears it */ }
   }
-  await observers.get(home)?.async();
+  if (!observedInline) await observer?.async();
 }
 
 export interface CredentialPublication {
@@ -351,8 +395,9 @@ export function registerCredentialObserver(
   home: string,
   reconcile: () => void,
   reconcileAsync: () => void | Promise<void> = reconcile,
+  inline?: ObserverRegistration["inline"],
 ): () => void {
   if (observers.has(home)) throw new Error("Credential observer already registered");
-  observers.set(home, { sync: reconcile, async: reconcileAsync });
+  observers.set(home, { sync: reconcile, async: reconcileAsync, ...(inline ? { inline } : {}) });
   return () => { if (observers.get(home)?.sync === reconcile) observers.delete(home); };
 }

@@ -733,48 +733,118 @@ export function estimateClaudeRequestTokens(
     }
     return copy ?? messages;
   };
-  // A string measured this turn is serialized as "" and its recorded quoted length and CJK count
-  // are added back, so the totals equal serializing and scanning the full text.
-  let reusedChars = 0;
-  let reusedCjk = 0;
-  const serialize = (value: unknown): string => {
-    if (!sizes || sizes.empty) return JSON.stringify(value);
-    const measured = sizes.projectedJsonMeasure(value);
-    if (measured) {
-      reusedChars += measured.chars;
-      reusedCjk += measured.cjk;
-      return "";
+  // Accumulate exact JSON.stringify UTF-16 length and CJK counts directly over the AST without
+  // allocating concatenated multi-MB JSON strings or invoking a JSON.stringify replacer callback.
+  let totalChars = 0;
+  let totalCjk = 0;
+  let partCount = 0;
+  const quotedStringChars = (text: string): number => {
+    let chars = text.length + 2;
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x0c || code === 0x0a || code === 0x0d || code === 0x09) {
+        chars += 1;
+      } else if (code < 0x20) {
+        chars += 5;
+      } else if (code >= 0xd800 && code <= 0xdfff) {
+        if (code <= 0xdbff && i + 1 < text.length) {
+          const next = text.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            i += 1;
+            continue;
+          }
+        }
+        chars += 5;
+      }
     }
-    return JSON.stringify(value, (_key, field) => {
-      const measure = typeof field === "string" ? sizes?.lookup(field) : undefined;
-      if (!measure) return field;
-      reusedChars += measure.chars - 2;
-      reusedCjk += measure.cjk;
-      return "";
-    });
+    return chars;
   };
-  const parts: string[] = [];
-  if (typeof raw.system === "string") {
-    // Counted as-is, unquoted: its length is the text's and its CJK count is the recorded one.
-    const recorded = sizes?.lookup(raw.system);
+  const measureString = (text: string, quoted: boolean): void => {
+    const recorded = sizes?.lookup(text);
     if (recorded) {
-      reusedChars += raw.system.length;
-      reusedCjk += recorded.cjk;
-      parts.push("");
-    } else parts.push(raw.system);
-  } else if (raw.system !== undefined) parts.push(serialize(raw.system));
+      totalChars += quoted ? recorded.chars : text.length;
+      totalCjk += recorded.cjk;
+      return;
+    }
+    totalChars += quoted ? quotedStringChars(text) : text.length;
+    totalCjk += countCjk(text);
+  };
+  const resolveToJson = (value: unknown, key: string): unknown => {
+    if (value !== null && typeof value === "object") {
+      const toJson = (value as { toJSON?: (k?: string) => unknown }).toJSON;
+      if (typeof toJson === "function") return toJson.call(value, key);
+    }
+    return value;
+  };
+  const walkResolvedJson = (value: unknown): boolean => {
+    if (value === null) {
+      totalChars += 4;
+      return true;
+    }
+    const kind = typeof value;
+    if (kind === "string") {
+      measureString(value as string, true);
+      return true;
+    }
+    if (kind === "number") {
+      totalChars += Number.isFinite(value) ? String(value).length : 4;
+      return true;
+    }
+    if (kind === "boolean") {
+      totalChars += value ? 4 : 5;
+      return true;
+    }
+    if (kind !== "object") return false;
+    if (Array.isArray(value)) {
+      totalChars += 2; // []
+      for (let i = 0; i < value.length; i += 1) {
+        if (i > 0) totalChars += 1; // ,
+        if (!walkResolvedJson(resolveToJson(value[i], String(i)))) totalChars += 4; // null
+      }
+      return true;
+    }
+    totalChars += 2; // {}
+    let first = true;
+    for (const [key, field] of Object.entries(value as Record<string, unknown>)) {
+      if (field === undefined) continue;
+      const fieldType = typeof field;
+      if (fieldType === "function" || fieldType === "symbol") continue;
+      const resolved = resolveToJson(field, key);
+      if (resolved === undefined || typeof resolved === "function" || typeof resolved === "symbol") continue;
+      if (!first) totalChars += 1; // ,
+      first = false;
+      measureString(key, true);
+      totalChars += 1; // :
+      walkResolvedJson(resolved);
+    }
+    return true;
+  };
+  const walkJson = (value: unknown): boolean => walkResolvedJson(resolveToJson(value, ""));
+  const measurePart = (value: unknown): void => {
+    partCount += 1;
+    if (sizes && !sizes.empty) {
+      const measured = sizes.projectedJsonMeasure(value);
+      if (measured) {
+        totalChars += measured.chars;
+        totalCjk += measured.cjk;
+        return;
+      }
+    }
+    walkJson(value);
+  };
+  if (typeof raw.system === "string") {
+    partCount += 1;
+    measureString(raw.system, false);
+  } else if (raw.system !== undefined) {
+    measurePart(raw.system);
+  }
   if (raw.messages !== undefined) {
     const projected = projectClaudeRequest(raw, thinking);
-    parts.push(serialize(sanitizedMessages(projected.messages)));
+    measurePart(sanitizedMessages(projected.messages));
   }
-  if (raw.tools !== undefined) parts.push(serialize(raw.tools));
-  if (parts.length === 0) return Math.max(1, attachmentTokens);
-  let totalChars = reusedChars + parts.length - 1; // Matches "\n" join separators as non-CJK chars.
-  let totalCjk = reusedCjk;
-  for (const part of parts) {
-    totalChars += part.length;
-    totalCjk += countCjk(part);
-  }
+  if (raw.tools !== undefined) measurePart(raw.tools);
+  if (partCount === 0) return Math.max(1, attachmentTokens);
+  totalChars += partCount - 1; // Matches "\n" join separators as non-CJK chars.
   const textTokens = totalChars === 0
     ? 0
     : estimateTokensFromCharacterCounts(totalChars - totalCjk, totalCjk, modelId);

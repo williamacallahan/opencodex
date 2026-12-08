@@ -429,7 +429,23 @@ export function startLocalCredentialObservation(): { stop(): Promise<void>; reco
   let retry: ReturnType<typeof setTimeout> | undefined;
   let asyncFlight: Promise<void> | null = null;
   let pubFlight: Promise<void> | null = null;
+  let inlineGate: Promise<void> | null = null;
   let asyncQueued = false;
+  const drainQueuedAfterPub = (): void => {
+    if (asyncQueued && !asyncFlight && !pubFlight && !failed && owner) {
+      let unchanged = false;
+      if (lastPubVector !== undefined && lastPubTargetsJson !== undefined) {
+        try {
+          const current = scanLocalCredentials(lastPubKeys);
+          unchanged = current.vector === lastPubVector && JSON.stringify(current.targets) === lastPubTargetsJson;
+        } catch { /* rescan changed or failed: fall back to full reconcile */ }
+      }
+      if (unchanged) asyncQueued = false;
+      else void reconcileAsync(false);
+    }
+    lastPubVector = undefined;
+    lastPubTargetsJson = undefined;
+  };
   const scheduleRetry = () => {
     if (failed) return;
     // A peer holding the config lock only delays this; the stale vector withholds attestation meanwhile.
@@ -457,19 +473,7 @@ export function startLocalCredentialObservation(): { stop(): Promise<void>; reco
       pubFlight = run;
       return run.finally(() => {
         if (pubFlight === run) pubFlight = null;
-        if (asyncQueued && !asyncFlight && !failed && owner) {
-          let unchanged = false;
-          if (lastPubVector !== undefined && lastPubTargetsJson !== undefined) {
-            try {
-              const current = scanLocalCredentials(lastPubKeys);
-              unchanged = current.vector === lastPubVector && JSON.stringify(current.targets) === lastPubTargetsJson;
-            } catch { /* rescan changed or failed: fall back to full reconcile */ }
-          }
-          if (unchanged) asyncQueued = false;
-          else void reconcileAsync(false);
-        }
-        lastPubVector = undefined;
-        lastPubTargetsJson = undefined;
+        drainQueuedAfterPub();
       });
     }
     if (asyncFlight || pubFlight) { asyncQueued = true; return (asyncFlight ?? pubFlight)!; }
@@ -490,7 +494,33 @@ export function startLocalCredentialObservation(): { stop(): Promise<void>; reco
     const claim = claimCredentialObservation(home, observe);
     owner = claim.owner;
     releaseLease = claim.close;
-    unregister = registerCredentialObserver(home, reconcile, () => reconcileAsync(true));
+    unregister = registerCredentialObserver(home, reconcile, () => reconcileAsync(true), {
+      owner,
+      observe: observeForPublication,
+      isActive: () => !failed && !asyncFlight && (!pubFlight || pubFlight === inlineGate),
+      onObserved: () => {
+        retries = 0;
+        if (retry) { clearTimeout(retry); retry = undefined; }
+        if (!pubFlight) {
+          lastPubVector = undefined;
+          lastPubTargetsJson = undefined;
+        }
+      },
+      runAsync: async <T>(work: () => Promise<T>): Promise<T> => {
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        inlineGate = gate;
+        pubFlight = gate;
+        try {
+          return await work();
+        } finally {
+          if (pubFlight === gate) pubFlight = null;
+          if (inlineGate === gate) inlineGate = null;
+          release();
+          drainQueuedAfterPub();
+        }
+      },
+    });
     return { stop: async () => {
       fail();
       await Promise.all([asyncFlight, pubFlight]);
