@@ -29,6 +29,7 @@ import { anthropicRoutingFor, anthropicSessionAffinitySizeForTests, bindAnthropi
 import { NativeOAuthSelectionChangedError, nativeOAuthBindingIsCurrent, resolveNativeOAuthBinding } from "../../src/server/messages-native-oauth";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
+import { setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -1822,5 +1823,48 @@ describe("strict Messages OAuth public HTTP transport", () => {
       expect(claimed).toHaveBeenCalledTimes(1);
       expect(releases).toBe(1);
     } finally { restoreClaimed(); }
+  });
+
+  test("strict OAuth subagent binds missing family affinity so parent and sibling subagents do not split seats", async () => {
+    const ids = await seed(3);
+    const fableBody = raw.replace('"claude-sonnet-4-5"', '"claude-fable-5-2"');
+    const sessionHeaders = { "x-claude-code-session-id": "strict-subagent-family-bind" };
+    await launch(() => new Response(answer, { headers: { "content-type": "application/json" } }), cfg => {
+      cfg.anthropicAccountPool = { enabled: true, strategy: "fill-first", autoSwitchThreshold: 80, quotaWindow: "max-utilization" };
+      cfg.providers.anthropic!.models = ["claude-sonnet-4-5", "claude-fable-5-2"];
+    });
+    // Main agent warms Sonnet on account 0, then account 0 hits a Fable family hold while account 1 is active under threshold.
+    const parentSonnet = await post("/v1/messages", raw, undefined, sessionHeaders);
+    expect(parentSonnet.status).toBe(200); await parentSonnet.arrayBuffer();
+    expect(captured[0]!.headers.get("authorization")).toBe(`Bearer ${credential(0).access}`);
+
+    setCachedProviderAccountQuotaForTests("anthropic", ids[0]!, { fiveHourPercent: 20, weeklyPercent: 70 });
+    setCachedProviderAccountQuotaForTests("anthropic", ids[1]!, { fiveHourPercent: 19, weeklyPercent: 78 });
+    setCachedProviderAccountQuotaForTests("anthropic", ids[2]!, { fiveHourPercent: 20, weeklyPercent: 23 });
+    familyQuota.observeAnthropicFamilyQuota(
+      ids[0]!,
+      [{ label: "Fable", scope: "model", percent: 100, rejected: true, resetAt: Date.now() + 3_600_000 }],
+      Date.now(),
+    );
+
+    // Subagent arrives first on Fable -> picks account 1 and pins Fable family affinity to account 1.
+    const sub1 = await post("/v1/messages", fableBody, undefined, { ...sessionHeaders, "x-claude-code-agent-id": "sub-1" });
+    expect(sub1.status).toBe(200); await sub1.arrayBuffer();
+    const firstFableBearer = captured[1]!.headers.get("authorization");
+    expect(firstFableBearer).not.toBe(`Bearer ${credential(0).access}`);
+    const boundFableIdx = firstFableBearer === `Bearer ${credential(1).access}` ? 1 : 2;
+    const otherIdx = boundFableIdx === 1 ? 2 : 1;
+
+    // Even after the chosen Fable seat crosses 80% threshold while the third seat is lower,
+    // subsequent parent and subagent Fable turns stay on that bound seat while Sonnet stays on account 0.
+    setCachedProviderAccountQuotaForTests("anthropic", ids[boundFableIdx]!, { fiveHourPercent: 88, weeklyPercent: 78 });
+    setCachedProviderAccountQuotaForTests("anthropic", ids[otherIdx]!, { fiveHourPercent: 10, weeklyPercent: 10 });
+    const parentFable = await post("/v1/messages", fableBody, undefined, sessionHeaders);
+    expect(parentFable.status).toBe(200); await parentFable.arrayBuffer();
+    expect(captured[2]!.headers.get("authorization")).toBe(firstFableBearer);
+
+    const parentSonnetAgain = await post("/v1/messages", raw, undefined, sessionHeaders);
+    expect(parentSonnetAgain.status).toBe(200); await parentSonnetAgain.arrayBuffer();
+    expect(captured[3]!.headers.get("authorization")).toBe(`Bearer ${credential(0).access}`);
   });
 });

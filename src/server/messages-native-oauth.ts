@@ -131,8 +131,10 @@ export interface NativeOAuthBindingOptions {
   expectedRecoverySelection?: Selection | null;
   expectedRecoveryRouteDecision?: AnthropicRouteDecision | null;
   expectedAffinityResetGeneration?: number;
-  /** Read parent session affinity without touching, binding, or mutating store/RR state (count_tokens, subagents). */
+  /** Read parent session affinity without touching, binding, or mutating base/store/RR state (count_tokens, subagents). */
   readOnlyAffinity?: boolean;
+  /** Allow binding/retiring per-family overrides even while `readOnlyAffinity` keeps parent base affinity read-only (real subagents, never count_tokens). */
+  allowFamilyAffinityBind?: boolean;
   /** Keep per-subagent detour origins isolated from count_tokens while parent affinity stays read-only. */
   recordDetour?: boolean;
   detourAgentId?: string;
@@ -176,12 +178,17 @@ export async function resolveNativeOAuthBindingForInstance(
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
     const detourAgentId = options.detourAgentId || undefined;
-    const readOnlyOpt = options.readOnlyAffinity
-      ? { readOnly: true, ...(options.recordDetour ? { recordDetour: true } : {}), ...(detourAgentId ? { detourAgentId } : {}) }
+    const routingOpts = options.readOnlyAffinity
+      ? {
+          readOnly: true,
+          ...(options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : {}),
+          ...(options.recordDetour ? { recordDetour: true } : {}),
+          ...(detourAgentId ? { detourAgentId } : {}),
+        }
       : undefined;
     const dispatchSelection = recoveryAccountId
       ? undefined
-      : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, readOnlyOpt);
+      : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, routingOpts);
     assertOwner();
     if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
     const proposed: AnthropicAccountSelection = dispatchSelection
@@ -237,7 +244,9 @@ export async function resolveNativeOAuthBindingForInstance(
           affinityReason = "no_conversation";
         } else if (detours && affinityMove !== "detour") {
           affinityMove = "detour";
-          affinityReason = "transient";
+          if (affinityReason !== "quota_headroom" && affinityReason !== "quota_refusal" && affinityReason !== "unusable") {
+            affinityReason = "transient";
+          }
         }
         let poolMove: AnthropicPoolMove | undefined = proposed.poolMove && proposed.poolMove.fromAccountId !== candidate.accountId
           ? proposed.poolMove
@@ -275,10 +284,10 @@ export async function resolveNativeOAuthBindingForInstance(
         }
         const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
-          if ((!options.readOnlyAffinity || options.recordDetour) && sessionKey) {
-            if (!options.readOnlyAffinity && skipStoreCommit && allowFamilyBind && model) {
+          if (sessionKey) {
+            if (skipStoreCommit && allowFamilyBind && model && (!options.readOnlyAffinity || options.allowFamilyAffinityBind)) {
               routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
-            } else if (recordRecoveryDetourHome && poolMove) {
+            } else if ((!options.readOnlyAffinity || options.recordDetour) && recordRecoveryDetourHome && poolMove) {
               routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model, undefined, detourAgentId);
             }
           }

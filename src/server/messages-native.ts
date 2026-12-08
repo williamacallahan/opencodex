@@ -629,13 +629,18 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   const claudeAgentId = claudeCodeAgentId(req.headers);
   const isSubagent = claudeAgentId !== undefined;
   const readOnlyAffinity = isCountTokens || isSubagent;
+  const allowFamilyAffinityBind = !isCountTokens;
   const recordDetour = isSubagent && !isCountTokens;
-  const detourBindingOpts = recordDetour ? { recordDetour: true, detourAgentId: claudeAgentId } : undefined;
+  const routingBindingOpts = {
+    readOnlyAffinity,
+    allowFamilyAffinityBind,
+    ...(recordDetour ? { recordDetour: true, detourAgentId: claudeAgentId } : {}),
+  };
   let oauthBinding: NativeOAuthBinding | undefined;
   const oauthProvider = (binding: NativeOAuthBinding): OcxProviderConfig => ({ ...route.provider, apiKey: binding.snapshot.accessToken });
   if (route.provider.authMode === "oauth") {
     try {
-      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, readOnlyAffinity, ...detourBindingOpts });
+      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, ...routingBindingOpts });
     } catch (error) {
       cleanupAbort();
       upstream.abort();
@@ -817,7 +822,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
               for (let attempt = 0; !nativeOAuthBindingIsCurrent(oauthBinding); attempt++) {
                 if (attempt >= 3 || (oauthBinding.sameAccountRetry && oauthBinding.manualSelectionGeneration === anthropicRoutingFor(oauthBinding.instance).captureAnthropicManualSelectionGeneration())) throw new NativeOAuthSelectionChangedError();
                 try {
-                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, readOnlyAffinity, ...detourBindingOpts });
+                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, ...routingBindingOpts });
                 } catch (error) {
                   if (error instanceof OAuthAccountPausedError || error instanceof OAuthLoginRequiredError
                     || error instanceof AnthropicAccountCooldownError || error instanceof NativeOAuthModelRouteError) throw error;
@@ -1141,7 +1146,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
           recoveryStatus: response.status, recoveryHeaders: response.headers,
           expectedRecoverySelection: sendingBinding.selection,
           expectedRecoveryRouteDecision: sendingBinding.routeDecision, expectedAffinityResetGeneration: sendingBinding.affinityResetGeneration,
-          readOnlyAffinity, ...detourBindingOpts,
+          ...routingBindingOpts,
         });
         oauthFailovers++;
         rebuildFor(oauthProvider(oauthBinding));
