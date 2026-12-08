@@ -305,7 +305,7 @@ export async function prepareResponsesTransport(
       if (anthropicRouting && anthropicManualSelectionGeneration !== anthropicRouting.captureAnthropicManualSelectionGeneration()) return null;
       // An already-bound session uses its own account without becoming the default for new sessions,
       // as on native Messages. Committing it would replace the active account an operator selected.
-      const bound = anthropicInstance !== undefined && candidate.accountId !== oauthSelection.accountId
+      const bound = anthropicInstance !== undefined
         ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true }) : null;
       const retainsAffinity = bound?.reason === "affinity" && bound.accountId === candidate.accountId;
       // A stale affinity proposal or same-account retry: the session moved while this request waited.
@@ -542,18 +542,29 @@ export async function prepareResponsesTransport(
     route.provider = { ...route.provider, apiKey: admitted.accessToken };
     logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
     logCtx.anthropicInstance = anthropicInstance;
-    logCtx.affinity = "detour";
-    logCtx.affinityReason = "transient";
+    const adm = previousAccountId ? anthropicRouting!.anthropicAdmissionFor(previousAccountId, Date.now(), route.modelId) : null;
+    const quotaCause = statusCode === 401 || statusCode === 403 || (adm !== null && !adm.recoverable)
+      || (adm?.kind === "held" && (adm.reason === "family" || adm.hold?.quota === true));
+    const cause: "pool_usage_limit" | "pool_transient_detour" = quotaCause ? "pool_usage_limit" : "pool_transient_detour";
+    if (cause === "pool_transient_detour") {
+      logCtx.affinity = "detour";
+      logCtx.affinityReason = "transient";
+    } else {
+      logCtx.affinity = "rebound";
+      logCtx.affinityReason = quotaCause ? "quota_refusal" : "transient";
+    }
     if (!previousAccountId || previousAccountId === admitted.accountId) {
       delete logCtx.poolMove;
       return;
     }
-    const adm = anthropicRouting!.anthropicAdmissionFor(previousAccountId, Date.now(), route.modelId);
-    const quotaCause = statusCode === 401 || statusCode === 403 || !adm.recoverable
-      || (adm.kind === "held" && (adm.reason === "family" || adm.hold?.quota === true));
-    const cause: "pool_usage_limit" | "pool_transient_detour" = quotaCause ? "pool_usage_limit" : "pool_transient_detour";
-    if (anthropicSessionKey) {
-      anthropicRouting!.recordAnthropicDetourOrigin(anthropicSessionKey, previousAccountId, admitted.accountId, cause, route.modelId);
+    if (anthropicSessionKey && cause === "pool_transient_detour") {
+      const boundHome = anthropicRouting!.resolveAnthropicAccountForSession(
+        anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true },
+      );
+      const homeId = boundHome.reason === "affinity" && boundHome.accountId
+        ? boundHome.accountId
+        : previousAccountId;
+      anthropicRouting!.recordAnthropicDetourOrigin(anthropicSessionKey, homeId, admitted.accountId, cause, route.modelId);
     }
     logCtx.poolMove = {
       from: formatAnthropicProviderForLog(anthropicInstance!, previousAccountId, config),

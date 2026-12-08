@@ -445,5 +445,7 @@ describe("extractAgyOpeningShape", () => {
     expect(extractAgyOpeningShape(enc('{"model":"m"}'))).toBeUndefined();
     expect(extractAgyOpeningShape(enc('{"request":{"contents":[{ broken'))).toBeUndefined();
     expect(extractAgyOpeningShape(enc('{"request":{"contents":[{"role":"user"}],"tools":[{broken'))).toBeUndefined();
+    expect(extractAgyOpeningShape(enc('{"request":{"contents":[{"role":"user"}],"systemInstruction":{},"tools":[{broken'))).toBeUndefined();
+    expect(extractAgyOpeningShape(enc('{"request":{"contents":[{"role":"user"}],"tools":[],"systemInstruction":{broken'))).toBeUndefined();
   });
 });

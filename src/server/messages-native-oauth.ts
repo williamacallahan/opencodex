@@ -165,14 +165,17 @@ export async function resolveNativeOAuthBindingForInstance(
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
     const readOnlyOpt = options.readOnlyAffinity ? { readOnly: true } : undefined;
-    const accountId = recoveryAccountId
-      ?? await routing.resolveAnthropicDispatchAccountId(config, sessionKey, routeDecision, model, readOnlyOpt);
-    assertOwner();
-    if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
     const proposed = routing.resolveAnthropicAccountForSession(
       sessionKey, config, Date.now(), routeDecision, model,
       recoveryAccountId !== undefined ? { readOnly: true } : readOnlyOpt,
     );
+    const accountId = recoveryAccountId ?? (
+      proposed.accountId && routing.anthropicAdmissionFor(proposed.accountId, Date.now(), model).kind === "ok"
+        ? proposed.accountId
+        : await routing.resolveAnthropicDispatchAccountId(config, sessionKey, routeDecision, model, { readOnly: true })
+    );
+    assertOwner();
+    if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
     if (!selection) continue;
     if (!routing.isAnthropicAccountAdmitted(accountId, { model, decision: routeDecision })) {
       throw new NativeOAuthSelectionChangedError();
@@ -246,8 +249,8 @@ export async function resolveNativeOAuthBindingForInstance(
         }
         const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
-          if (skipStoreCommit && !options.readOnlyAffinity && sessionKey) {
-            if (allowFamilyBind && model) {
+          if (!options.readOnlyAffinity && sessionKey) {
+            if (skipStoreCommit && allowFamilyBind && model) {
               routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
             } else if (recordRecoveryDetourHome && poolMove) {
               routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model);
