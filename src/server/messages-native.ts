@@ -859,8 +859,6 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
               || !nativeOAuthRouteIsCurrent(oauthBinding) || !nativeOAuthBindingIsCurrent(oauthBinding))) {
               throw new NativeOAuthSelectionChangedError();
             }
-            const releaseFamily = snapshot && oauthBinding ? anthropicModelQuotaFor(oauthBinding.instance).claimAnthropicFamilyRevalidation(snapshot.accountId, route.modelId) : () => {};
-            if (!releaseFamily) throw new AnthropicAccountCooldownError(1);
             const observeAutoPause = captureAccountAutoPauseAttempt(route.providerName, activeProvider, { config, oauth: sendingBinding?.snapshot,
               decodeBody: isStrictIntegrity ? decodeRequestBody : undefined }, headers);
             const selection = activeProvider._apiKeyAttempt;
@@ -868,9 +866,18 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
             const spendReport = createPhysicalSendReporter(physicalBudget, () => ({
               poolId: logCtx.spendPoolId ?? route.providerName, identityId: logCtx.accountLogLabel,
             }), comboDispatchPermit);
+            let releaseFamily: (() => void) | undefined;
             let sendOwner: AnthropicPhysicalSendOwnership | null = null;
             let sent = false;
             const commitSend = () => {
+              if (init.signal?.aborted) throw init.signal.reason;
+              // Claim single-flight revalidation after strict integrity/binding re-checks pass so
+              // nativeOAuthBindingIsCurrent does not treat our own in-flight lease as a hold.
+              if (snapshot && sendingBinding) {
+                const claim = anthropicModelQuotaFor(sendingBinding.instance).claimAnthropicFamilyRevalidation(snapshot.accountId, route.modelId);
+                if (!claim) throw new AnthropicAccountCooldownError(1);
+                releaseFamily = claim;
+              }
               if (init.signal?.aborted) throw init.signal.reason;
               sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot, readOnlyAffinity ? null : sessionKey, route.modelId) : null;
               if (snapshot && !sendOwner) throw new NativeOAuthSelectionChangedError();
@@ -923,7 +930,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
               try { if (sent && physicalBudget.spendEnforced) spendReport(1); }
               finally {
                 try { spendReport.close?.(); }
-                finally { releaseFamily(); }
+                finally { releaseFamily?.(); }
               }
             }
             if (ownsBearer && snapshot && sendOwner && sendingBinding) {

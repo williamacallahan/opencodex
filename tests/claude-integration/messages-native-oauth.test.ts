@@ -1755,4 +1755,72 @@ describe("strict Messages OAuth public HTTP transport", () => {
       expect(captured[3]!.headers.get("authorization")).not.toBe(firstBearer);
     });
   }
+
+  for (const path of ["/v1/messages", "/v1/messages/count_tokens"] as const) {
+    test(`strict OAuth revalidates a stale family hold on ${path} without 409 self-deadlock and preserves single-flight`, async () => {
+      const ids = await seed(2);
+      const fableBody = raw.replace('"claude-sonnet-4-5"', '"claude-fable-5-2"');
+      const sticky = { "x-claude-code-session-id": `strict-stale-family-${path}` };
+      const gate = deferred<void>();
+      await launch(async request => {
+        if (captured.length === 2) await gate.promise;
+        return new Response(request.path.endsWith("count_tokens") ? encode('{ "input_tokens":731, "future":-0 }') : answer, {
+          headers: { "content-type": "application/json" },
+        });
+      }, cfg => {
+        cfg.anthropicAccountPool = { enabled: true, strategy: "fill-first" };
+        cfg.providers.anthropic!.models = ["claude-sonnet-4-5", "claude-fable-5-2"];
+      });
+      const warm = await post("/v1/messages", fableBody, undefined, sticky);
+      expect(warm.status).toBe(200); await warm.arrayBuffer();
+      familyQuota.observeAnthropicFamilyQuota(
+        ids[0]!,
+        [{ label: "Fable", scope: "model", percent: 77, rejected: true, resetAt: Date.now() + 3_600_000 }],
+        Date.now() - familyQuota.ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS - 60_000,
+      );
+      expect(familyQuota.anthropicFamilyRejected(ids[0]!, "claude-fable-5-2")).toBe(false);
+
+      const revalidating = post(path, fableBody, undefined, sticky);
+      try {
+        const deadline = Date.now() + 2_000;
+        while (captured.length < 2 && Date.now() < deadline) await Bun.sleep(5);
+        expect(captured).toHaveLength(2);
+        expect(captured[1]!.headers.get("authorization")).toBe(`Bearer ${credential(0).access}`);
+        expect(familyQuota.anthropicFamilyRejected(ids[0]!, "claude-fable-5-2")).toBe(true);
+        expect(familyQuota.claimAnthropicFamilyRevalidation(ids[0]!, "claude-fable-5-2")).toBeNull();
+      } finally {
+        gate.resolve();
+      }
+      const res = await revalidating;
+      expect(res.status).toBe(200); await res.arrayBuffer();
+      expect(familyQuota.anthropicFamilyRejected(ids[0]!, "claude-fable-5-2")).toBe(false);
+    });
+  }
+
+  test("strict OAuth denied family lease records no upstream send and releases lease on upstream error", async () => {
+    await seed(1);
+    const { claim: denied, restoreClaim: restoreDenied } = mockPrimaryFamilyClaim(() => null);
+    try {
+      await launch();
+      const response = await post("/v1/messages", raw);
+      expect(response.status).toBe(429); await response.arrayBuffer();
+      expect(denied).toHaveBeenCalledTimes(1);
+      expect(captured).toHaveLength(0);
+      expect(existsSync(join(home, "spend-ledger.jsonl"))).toBe(false);
+    } finally { restoreDenied(); }
+
+    let releases = 0;
+    const { claim: claimed, restoreClaim: restoreClaimed } = mockPrimaryFamilyClaim(() => () => { releases++; });
+    try {
+      await proxy?.stop(true); proxy = undefined;
+      await upstream?.stop(true); upstream = undefined;
+      await launch(() => new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: "boom" } }), {
+        status: 500, headers: { "content-type": "application/json" },
+      }));
+      const response = await post("/v1/messages", raw);
+      expect(response.status).toBe(500); await response.arrayBuffer();
+      expect(claimed).toHaveBeenCalledTimes(1);
+      expect(releases).toBe(1);
+    } finally { restoreClaimed(); }
+  });
 });
