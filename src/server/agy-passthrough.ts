@@ -660,23 +660,23 @@ export function extractAgyOpeningShape(plainInput: Uint8Array, agentId?: string)
     let seenContents = false;
     const end = walkMembers(plain, requestStart, AGY_SHAPE_KEYS, (index, valueStart) => {
       if (index === 0 && !seenSystem) {
-        seenSystem = true;
         const end = skipVal(plain, valueStart);
         if (end < 0) return -1;
+        seenSystem = true;
         if (plain[valueStart] !== 0x6E) system = agyDigest16(plain.subarray(valueStart, end));
         return seenTools && seenContents ? -1 : end;
       }
       if (index === 1 && !seenTools) {
-        seenTools = true;
         const end = skipVal(plain, valueStart);
         if (end < 0) return -1;
+        seenTools = true;
         if (plain[valueStart] !== 0x6E) tools = agyDigest16(plain.subarray(valueStart, end));
         return seenSystem && seenContents ? -1 : end;
       }
       if (index === 2 && !seenContents) {
-        seenContents = true;
         const end = inspectContents(valueStart);
         if (end < 0) return -1;
+        seenContents = true;
         return seenSystem && seenTools ? -1 : end;
       }
       return skipVal(plain, valueStart);

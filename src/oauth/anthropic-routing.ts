@@ -1306,29 +1306,27 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     config: OcxConfig, sessionKey: string | null = null, decision: AnthropicRouteDecision | null = null, model?: string, options?: { readOnly?: boolean },
   ): Promise<string> => (await resolveAnthropicDispatchSelection(config, sessionKey, decision, model, options)).accountId;
 
-  function bindAnthropicSessionAffinity(
-    sessionKey: string | null | undefined, accountId: string, now = Date.now(), set?: ReturnType<typeof getAccountSet>,
-  ): void {
+  function bindAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now(), set?: ReturnType<typeof getAccountSet>): void {
     const key = affinityKey(sessionKey);
     if (!key || !normalizeAffinityComponent(accountId)) return;
     unconfirmedNewBinds.delete(key);
-    sessionAffinity.clearFamilyForKey(key);
-    sessionAffinity.clearDetourForKey(key);
+    if (sessionAffinity.get(key, set, now)?.accountId !== accountId) {
+      sessionAffinity.clearFamilyForKey(key);
+      sessionAffinity.clearDetourForKey(key);
+    }
     sessionAffinity.set(key, { accountId, lastUsedAt: now }, set);
   }
 
   function bindAnthropicFamilyAffinity(sessionKey: string | null | undefined, model: string, accountId: string, now = Date.now()): void {
     const key = affinityKey(sessionKey), family = anthropicModelFamily(model), set = getAccountSet(PROVIDER);
     if (!key || !family || !normalizeAffinityComponent(accountId) || !set?.accounts.some(r => r.id === accountId && !r.paused && !r.needsReauth)) return;
-    sessionAffinity.setFamily(key, family, accountId, now, set);
+    if (sessionAffinity.get(key, set, now)?.accountId === accountId) sessionAffinity.deleteFamily(key, family);
+    else sessionAffinity.setFamily(key, family, accountId, now, set);
   }
 
-  function recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, now = Date.now()): void {
+  function recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, _now = Date.now()): void {
     const key = affinityKey(sessionKey);
-    if (key && normalizeAffinityComponent(homeAccountId) && normalizeAffinityComponent(detourAccountId)) {
-      sessionAffinity.recordDetourOrigin(key, homeAccountId, detourAccountId, cause, model, getAccountSet(PROVIDER));
-    }
-    void now;
+    if (key && normalizeAffinityComponent(homeAccountId) && normalizeAffinityComponent(detourAccountId)) sessionAffinity.recordDetourOrigin(key, homeAccountId, detourAccountId, cause, model, getAccountSet(PROVIDER));
   }
 
   /** Confirm a fresh Turn-1 binding on its first 2xx; if a detour served Turn 1, rebind to it. */

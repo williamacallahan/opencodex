@@ -309,7 +309,7 @@ export async function prepareResponsesTransport(
       if (anthropicRouting && anthropicManualSelectionGeneration !== anthropicRouting.captureAnthropicManualSelectionGeneration()) return null;
       // An already-bound session uses its own account without becoming the default for new sessions,
       // as on native Messages. Committing it would replace the active account an operator selected.
-      const bound = anthropicInstance !== undefined && candidate.accountId !== oauthSelection.accountId
+      const bound = anthropicInstance !== undefined
         ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true }) : null;
       const retainsAffinity = bound?.reason === "affinity" && bound.accountId === candidate.accountId;
       // A stale affinity proposal or same-account retry: the session moved while this request waited.
@@ -558,8 +558,14 @@ export async function prepareResponsesTransport(
     const adm = anthropicRouting!.anthropicAdmissionFor(previousAccountId, Date.now(), route.modelId);
     const outcome = classifyAnthropicRecoveryOutcome(adm, statusCode, headers);
     applyAnthropicRecoveryAttribution(logCtx, anthropicInstance!, previousProvider, admitted.accountId, outcome);
-    if (outcome.cause !== "unusable" && previousAccountId !== admitted.accountId && anthropicSessionKey) {
-      anthropicRouting!.recordAnthropicDetourOrigin(anthropicSessionKey, previousAccountId, admitted.accountId, outcome.cause, route.modelId);
+    if (outcome.cause === "pool_transient_detour" && previousAccountId !== admitted.accountId && anthropicSessionKey) {
+      const boundHome = anthropicRouting!.resolveAnthropicAccountForSession(
+        anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true },
+      );
+      const homeId = boundHome.reason === "affinity" && boundHome.accountId
+        ? boundHome.accountId
+        : previousAccountId;
+      anthropicRouting!.recordAnthropicDetourOrigin(anthropicSessionKey, homeId, admitted.accountId, outcome.cause, route.modelId);
     }
   };
   const applyFailoverSnapshot = async (

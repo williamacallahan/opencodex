@@ -266,8 +266,8 @@ export async function resolveNativeOAuthBindingForInstance(
         }
         const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
-          if (skipStoreCommit && !options.readOnlyAffinity && sessionKey) {
-            if (allowFamilyBind && model) {
+          if (!options.readOnlyAffinity && sessionKey) {
+            if (skipStoreCommit && allowFamilyBind && model) {
               routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
             } else if (recordRecoveryDetourHome && poolMove) {
               routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model);

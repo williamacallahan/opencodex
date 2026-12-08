@@ -329,7 +329,7 @@ test("in-place slot re-login invalidates family affinity, and detour origins iso
 });
 
 test("resolveNativeOAuthBindingForInstance records detour origin and poolMove across 529 recovery retries", async () => {
-  const [a, b] = await seed(2);
+  const [a, b, c] = await seed(3);
   const config = poolConfig({ enabled: true });
   expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
   const { resolveNativeOAuthBindingForInstance } = await import("../../../src/server/messages-native-oauth");
@@ -342,4 +342,45 @@ test("resolveNativeOAuthBindingForInstance records detour origin and poolMove ac
   expect(detourBinding.poolMove).toEqual({ fromAccountId: a!, cause: "pool_transient_detour" });
   const returnBinding = resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-sonnet-4-5", { readOnly: true });
   expect(returnBinding).toMatchObject({ accountId: a!, reason: "affinity", poolMove: { fromAccountId: b!, cause: "pool_transient_detour" } });
+
+  // Multi-hop detour preserves original home account A and returning home clears detour origin.
+  const { recordAnthropicDetourOrigin } = anthropicRoutingFor("anthropic");
+  recordAnthropicDetourOrigin(SESSION, b!, c!, "pool_transient_detour", "claude-sonnet-4-5");
+  expect(resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-sonnet-4-5", { readOnly: true }))
+    .toMatchObject({ accountId: a!, reason: "affinity", poolMove: { fromAccountId: c!, cause: "pool_transient_detour" } });
+  recordAnthropicDetourOrigin(SESSION, c!, a!, "pool_transient_detour", "claude-sonnet-4-5");
+  expect(resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-sonnet-4-5", { readOnly: true }).poolMove)
+    .toBeUndefined();
+
+  // Retiring familyRows preserves poolMove in single-pass resolveNativeOAuthBindingForInstance,
+  // same-account session affinity bind preserves surviving families, and self-loop family bind is suppressed.
+  const now = Date.now();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "serve" })).not.toBeNull();
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 1, null, "claude-fable-5-2", { readOnly: true }))
+    .toMatchObject({ accountId: b!, reason: "affinity" });
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, {
+    fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  const retiredReturn = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-fable-5-2",
+  });
+  expect(retiredReturn.snapshot.accountId).toBe(a!);
+  expect(retiredReturn.poolMove).toEqual({ fromAccountId: b!, cause: "pool_usage_limit" });
+
+  // Under round-robin strategy, skipStoreCommit is false for detour picks yet recovery still records detourOrigin.
+  const rrConfig = poolConfig({ enabled: true, strategy: "round-robin" });
+  const rrSel = captureOAuthAccountSelection("anthropic");
+  const rrDetour = await resolveNativeOAuthBindingForInstance("anthropic", rrConfig, {
+    sessionKey: SESSION, model: "claude-sonnet-4-5", candidateAccountId: c!, previousAccountId: a!,
+    expectedRecoverySelection: rrSel, expectedRecoveryRouteDecision: null,
+  });
+  expect(rrDetour.poolMove).toEqual({ fromAccountId: a!, cause: "pool_transient_detour" });
+  expect(resolveAnthropicAccountForSession(SESSION, rrConfig, Date.now(), null, "claude-sonnet-4-5", { readOnly: true }))
+    .toMatchObject({ accountId: a!, reason: "affinity", poolMove: { fromAccountId: c!, cause: "pool_transient_detour" } });
 });

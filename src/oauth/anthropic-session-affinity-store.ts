@@ -236,13 +236,22 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     for (const dKey of this.detourOrigins.keys()) if (dKey.startsWith(prefix)) this.detourOrigins.delete(dKey);
   }
   recordDetourOrigin(key: string, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, snapshot: AccountSnapshot = getAccountSet(this.instance)): void {
-    if (homeAccountId === detourAccountId) return;
     const dKey = `${key}\0${model ?? ""}`;
     const fences = this.fences(snapshot);
+    const existing = this.detourOrigins.get(dKey);
+    const existingHomeValid = existing !== undefined
+      && existing.detourAccountId === homeAccountId
+      && fences.has(existing.homeAccountId)
+      && fences.get(existing.homeAccountId) === existing.homeLoginFence;
+    const effectiveHome = existingHomeValid ? existing.homeAccountId : homeAccountId;
+    if (effectiveHome === detourAccountId) {
+      this.detourOrigins.delete(dKey);
+      return;
+    }
     this.detourOrigins.delete(dKey);
     this.detourOrigins.set(dKey, {
-      homeAccountId, detourAccountId, cause,
-      homeLoginFence: fences.get(homeAccountId), detourLoginFence: fences.get(detourAccountId),
+      homeAccountId: effectiveHome, detourAccountId, cause,
+      homeLoginFence: fences.get(effectiveHome), detourLoginFence: fences.get(detourAccountId),
     });
     if (this.detourOrigins.size > MAX_AFFINITY_ENTRIES) {
       const oldest = this.detourOrigins.keys().next().value;
