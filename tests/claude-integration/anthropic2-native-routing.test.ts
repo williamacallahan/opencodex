@@ -403,9 +403,9 @@ describe("binding and physical dispatch await fences", () => {
       const facade = real("anthropic2");
       let tokenLookups = 0;
       const scoped = { ...facade,
-        resolveAnthropicDispatchAccountId: async (...args: Parameters<typeof facade.resolveAnthropicDispatchAccountId>) => {
-          const id = await facade.resolveAnthropicDispatchAccountId(...args);
-          entered.release(); await resume.wait; return id;
+        resolveAnthropicDispatchSelection: async (...args: Parameters<typeof facade.resolveAnthropicDispatchSelection>) => {
+          const selection = await facade.resolveAnthropicDispatchSelection(...args);
+          entered.release(); await resume.wait; return selection;
         },
         getAnthropicPoolAccessSnapshot: (...args: Parameters<typeof facade.getAnthropicPoolAccessSnapshot>) => {
           tokenLookups++; return facade.getAnthropicPoolAccessSnapshot(...args);
