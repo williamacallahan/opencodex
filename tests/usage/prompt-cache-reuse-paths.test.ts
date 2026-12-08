@@ -6,7 +6,8 @@ import { saveConfig } from "../../src/config";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
 import { appOwnedBytesSnapshot } from "../../src/lib/app-owned-memory";
 import { clearKeyCooldowns } from "../../src/providers/key-failover";
-import { clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum } from "../../src/oauth/anthropic-routing";
+import { clearAnthropicAccountCooldownForReset, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, recordAnthropicAccount429 } from "../../src/oauth/anthropic-routing";
+import { clearAnthropicRatePauses } from "../../src/oauth/anthropic-rate-limit-policy";
 import { getAccountSet, getAccountCredential, saveAccountCredential, saveCredential, setAccountPaused, setActiveAccount } from "../../src/oauth/store";
 import { routeModel } from "../../src/router";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
@@ -672,5 +673,61 @@ describe("native prompt cache observation paths", () => {
     });
     expect(siblingSecond.line).toContain("reuse_expectation=reuse reuse_reason=token_continuity");
     expect(siblingSecond.line).not.toContain("account_move_cause=");
+  });
+
+  test("subagent transient detour preserves pool_transient_detour across a concurrent parent 2xx when returning home", async () => {
+    const sharedSession = "subagent-detour-return-session";
+    await setAccountPaused("anthropic", accountIds[0]!, false);
+    await setActiveAccount("anthropic", accountIds[0]!);
+    forgetAnthropicFailoverQuorum();
+    const parentBody = JSON.stringify({
+      ...requestBody(true),
+      messages: [{ role: "user", content: [{ type: "text", text: "parent context ".repeat(500), cache_control: marker }] }],
+    });
+    const subTurn = (text: string) => JSON.stringify({
+      ...requestBody(true),
+      messages: [{ role: "user", content: [{ type: "text", text: text.repeat(500), cache_control: marker }] }],
+    });
+
+    // Parent confirms warm affinity on accountIds[0], then subagent warms on accountIds[0].
+    respond = () => streamingReply(0, 2048);
+    await send(parentBody, "/strict/v1/messages", { "x-claude-code-session-id": sharedSession });
+    await warm(subTurn("subagent turn-1 "), "/strict/v1/messages", 0, {
+      "x-claude-code-session-id": sharedSession,
+      "x-claude-code-agent-id": "sub-detour",
+    });
+
+    // Transient cooldown on accountIds[0] detours subagent onto accountIds[1].
+    recordAnthropicAccount429(config, accountIds[0]!, "30", Date.now());
+    const detoured = await send(subTurn("subagent turn-2 "), "/strict/v1/messages", {
+      "x-claude-code-session-id": sharedSession,
+      "x-claude-code-agent-id": "sub-detour",
+    });
+    expect(received.at(-1)?.key).toBe(authorization("b"));
+    expect(detoured.line).toContain("account_move_cause=pool_transient_detour");
+    expect(detoured.line).not.toContain("account_move_cause=credential_changed");
+
+    // Once accountIds[0] cools off, a concurrent parent 2xx on accountIds[0] must not erase sub-detour's return provenance.
+    clearAnthropicAccountCooldownForReset(accountIds[0]!);
+    clearAnthropicRatePauses();
+    respond = () => streamingReply(2048, 0);
+    await send(parentBody, "/strict/v1/messages", { "x-claude-code-session-id": sharedSession });
+
+    // Subagent returns home to accountIds[0]: attributes pool_transient_detour, not credential_changed.
+    const returned = await send(subTurn("subagent turn-3 "), "/strict/v1/messages", {
+      "x-claude-code-session-id": sharedSession,
+      "x-claude-code-agent-id": "sub-detour",
+    });
+    expect(received.at(-1)?.key).toBe(authorization("a"));
+    expect(returned.line).toContain("account_move_cause=pool_transient_detour");
+    expect(returned.line).not.toContain("account_move_cause=credential_changed");
+
+    // Once returned home 2xx confirms, subsequent turns on accountIds[0] emit no move cause.
+    const settled = await send(subTurn("subagent turn-4 "), "/strict/v1/messages", {
+      "x-claude-code-session-id": sharedSession,
+      "x-claude-code-agent-id": "sub-detour",
+    });
+    expect(received.at(-1)?.key).toBe(authorization("a"));
+    expect(settled.line).not.toContain("account_move_cause=");
   });
 });

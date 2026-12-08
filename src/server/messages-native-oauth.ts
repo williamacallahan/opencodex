@@ -135,6 +135,9 @@ export interface NativeOAuthBindingOptions {
   readOnlyAffinity?: boolean;
   /** Allow binding/retiring per-family overrides even while `readOnlyAffinity` keeps parent base affinity read-only (real subagents, never count_tokens). */
   allowFamilyAffinityBind?: boolean;
+  /** Keep per-subagent detour origins isolated from count_tokens while parent affinity stays read-only. */
+  recordDetour?: boolean;
+  detourAgentId?: string;
 }
 
 /** Compatibility entrypoint: the original instance only. */
@@ -174,8 +177,14 @@ export async function resolveNativeOAuthBindingForInstance(
       || JSON.stringify(options.expectedRecoveryRouteDecision) === JSON.stringify(routeDecision);
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
+    const detourAgentId = options.detourAgentId || undefined;
     const routingOpts = options.readOnlyAffinity
-      ? { readOnly: true, ...(options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : {}) }
+      ? {
+          readOnly: true,
+          ...(options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : {}),
+          ...(options.recordDetour ? { recordDetour: true } : {}),
+          ...(detourAgentId ? { detourAgentId } : {}),
+        }
       : undefined;
     const dispatchSelection = recoveryAccountId
       ? undefined
@@ -267,6 +276,15 @@ export async function resolveNativeOAuthBindingForInstance(
               allowFamilyBind = false;
             } else if (outcome.cause === "pool_usage_limit" && candidate.accountId === homeId) {
               allowFamilyBind = false;
+            } else if (
+              outcome.cause === "pool_usage_limit"
+              && options.readOnlyAffinity
+              && options.recordDetour
+              && candidate.accountId !== homeId
+              && !(allowFamilyBind && model && options.allowFamilyAffinityBind)
+            ) {
+              recordRecoveryDetourHome = homeId;
+              allowFamilyBind = false;
             }
           }
         }
@@ -275,8 +293,8 @@ export async function resolveNativeOAuthBindingForInstance(
           if (sessionKey) {
             if (skipStoreCommit && allowFamilyBind && model && (!options.readOnlyAffinity || options.allowFamilyAffinityBind)) {
               routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
-            } else if (!options.readOnlyAffinity && recordRecoveryDetourHome && poolMove) {
-              routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model);
+            } else if ((!options.readOnlyAffinity || options.recordDetour) && recordRecoveryDetourHome && poolMove) {
+              routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model, undefined, detourAgentId);
             }
           }
           return binding;
