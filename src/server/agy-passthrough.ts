@@ -653,12 +653,12 @@ export function extractAgyOpeningShape(plainInput: Uint8Array, agentId?: string)
     return -1;
   };
 
-  const inspectRequest = (requestStart: number): number => {
-    if (plain[requestStart] !== 0x7B) return skipVal(plain, requestStart);
+  const inspectRequest = (requestStart: number): boolean => {
+    if (plain[requestStart] !== 0x7B) return skipVal(plain, requestStart) >= 0;
     let seenSystem = false;
     let seenTools = false;
     let seenContents = false;
-    return walkMembers(plain, requestStart, AGY_SHAPE_KEYS, (index, valueStart) => {
+    const end = walkMembers(plain, requestStart, AGY_SHAPE_KEYS, (index, valueStart) => {
       if (index === 0 && !seenSystem) {
         seenSystem = true;
         const end = skipVal(plain, valueStart);
@@ -681,18 +681,20 @@ export function extractAgyOpeningShape(plainInput: Uint8Array, agentId?: string)
       }
       return skipVal(plain, valueStart);
     });
+    return end >= 0 || (seenSystem && seenTools && seenContents);
   };
 
+  let requestValid = false;
   walkMembers(plain, skipWs(plain, 0), AGY_REQUEST_KEYS, (index, valueStart) => {
     if (index === 0 && !requestFound) {
       requestFound = true;
-      inspectRequest(valueStart);
+      requestValid = inspectRequest(valueStart);
       return -1;
     }
     return skipVal(plain, valueStart);
   });
 
-  if (!requestFound || messageCount < 0) return undefined;
+  if (!requestFound || !requestValid || messageCount < 0) return undefined;
   return {
     agentId: agentId ? agyDigest16(Buffer.from(agentId, "utf8")) : "absent",
     parentAgentId: "absent",

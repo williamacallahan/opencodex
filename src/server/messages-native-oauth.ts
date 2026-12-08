@@ -169,7 +169,10 @@ export async function resolveNativeOAuthBindingForInstance(
       ?? await routing.resolveAnthropicDispatchAccountId(config, sessionKey, routeDecision, model, readOnlyOpt);
     assertOwner();
     if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
-    const proposed = routing.resolveAnthropicAccountForSession(sessionKey, config, Date.now(), routeDecision, model, readOnlyOpt);
+    const proposed = routing.resolveAnthropicAccountForSession(
+      sessionKey, config, Date.now(), routeDecision, model,
+      recoveryAccountId !== undefined ? { readOnly: true } : readOnlyOpt,
+    );
     if (!selection) continue;
     if (!routing.isAnthropicAccountAdmitted(accountId, { model, decision: routeDecision })) {
       throw new NativeOAuthSelectionChangedError();
@@ -220,13 +223,35 @@ export async function resolveNativeOAuthBindingForInstance(
           ? "no_conversation"
           : detours ? "transient"
           : "healthy";
-        const poolMove = proposed.poolMove && proposed.poolMove.fromAccountId !== candidate.accountId
+        let poolMove = proposed.poolMove && proposed.poolMove.fromAccountId !== candidate.accountId
           ? proposed.poolMove
           : undefined;
+        let recordRecoveryDetourHome: string | undefined;
+        let allowFamilyBind = proposed.familyAffinityBind === true;
+        if (recoveryAccountId !== undefined && options.previousAccountId && candidate.accountId !== options.previousAccountId) {
+          const prevAdm = routing.anthropicAdmissionFor(options.previousAccountId, Date.now(), model);
+          const quotaCause = !prevAdm.recoverable
+            || (prevAdm.kind === "held" && (prevAdm.reason === "family" || prevAdm.hold?.quota === true));
+          const cause: AnthropicPoolMove["cause"] = quotaCause ? "pool_usage_limit" : "pool_transient_detour";
+          poolMove = { fromAccountId: options.previousAccountId, cause };
+          const homeId = proposed.reason === "affinity" && proposed.accountId
+            ? proposed.accountId
+            : (proposed.poolMove?.fromAccountId ?? options.previousAccountId);
+          if (detours && cause === "pool_transient_detour" && candidate.accountId !== homeId) {
+            recordRecoveryDetourHome = homeId;
+            allowFamilyBind = false;
+          } else if (cause === "pool_usage_limit" && candidate.accountId === homeId) {
+            allowFamilyBind = false;
+          }
+        }
         const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
-          if (skipStoreCommit && !options.readOnlyAffinity && proposed.familyAffinityBind && sessionKey && model) {
-            routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
+          if (skipStoreCommit && !options.readOnlyAffinity && sessionKey) {
+            if (allowFamilyBind && model) {
+              routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
+            } else if (recordRecoveryDetourHome && poolMove) {
+              routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model);
+            }
           }
           return binding;
         }

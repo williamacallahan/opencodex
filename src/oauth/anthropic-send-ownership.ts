@@ -18,10 +18,12 @@ export type AnthropicPhysicalSendOwnership = Readonly<{
   startedAt: number;
   /** The chat this send serves; a 2xx settles that chat's proposed account move. */
   sessionKey?: string;
+  /** Target model served on this send so detour confirmation stays scoped per model. */
+  model?: string;
 }>;
 
 /** Namespace API: config/target admission remains with the config-aware physical caller. */
-export function captureAnthropicPhysicalSendOwnership(snapshot: OAuthAccessSnapshot, sessionKey?: string | null): AnthropicPhysicalSendOwnership | null {
+export function captureAnthropicPhysicalSendOwnership(snapshot: OAuthAccessSnapshot, sessionKey?: string | null, model?: string): AnthropicPhysicalSendOwnership | null {
   if (!isAnthropicInstanceId(snapshot.provider)) return null;
   const row = getAccountSet(snapshot.provider)?.accounts.find(account => account.id === snapshot.accountId);
   if (!row || row.paused || row.needsReauth || row.credential.access !== snapshot.accessToken
@@ -34,6 +36,7 @@ export function captureAnthropicPhysicalSendOwnership(snapshot: OAuthAccessSnaps
     quotaEpoch: captureProviderAccountQuotaEpoch(snapshot.provider),
     startedAt: Date.now(),
     ...(sessionKey ? { sessionKey } : {}),
+    ...(model ? { model } : {}),
   });
 }
 

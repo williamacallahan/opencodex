@@ -244,3 +244,102 @@ test("idle over-threshold move attaches pool_usage_limit provenance even past th
   expect(pick.detour).toBeUndefined();
   expect(pick.poolMove).toEqual({ fromAccountId: a!, cause: "pool_usage_limit" });
 });
+
+test("transient throttle on family affinity keeps family binding, returning home clears detour, and leavesIdle moves whole session", async () => {
+  const [a, b, c] = await seed(3);
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 80, quotaWindow: "five-hour" });
+  const now = Date.now();
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  setCachedProviderAccountQuotaForTests("anthropic", c!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "serve" })).not.toBeNull();
+
+  // Transient throttle on family override B picks C without clobbering B's family affinity.
+  recordAnthropicAccount429(config, b!, "30", now);
+  const transientDetour = resolveAnthropicAccountForSession(SESSION, config, now + 1000, null, "claude-fable-5-2");
+  expect(transientDetour.accountId).toBe(c!);
+  expect(transientDetour.detour).toBe(true);
+  expect(transientDetour.familyAffinityBind).toBeUndefined();
+  expect(transientDetour.poolMove).toEqual({ fromAccountId: b!, cause: "pool_transient_detour" });
+  expect(await commitFor(c!, config, { model: "claude-fable-5-2", intent: "serve" })).not.toBeNull();
+  const afterCooldown = now + 35_000;
+  expect(resolveAnthropicAccountForSession(SESSION, config, afterCooldown, null, "claude-fable-5-2"))
+    .toMatchObject({ accountId: b!, reason: "affinity", poolMove: { fromAccountId: c!, cause: "pool_transient_detour" } });
+
+  // Returning home to baseAffined A after B retires clears detour without self-looping familyRows.
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, {
+    fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", c!, {
+    fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  const returnedHome = resolveAnthropicAccountForSession(SESSION, config, afterCooldown, null, "claude-fable-5-2");
+  expect(returnedHome.accountId).toBe(a!);
+  expect(returnedHome.detour).toBeUndefined();
+  expect(returnedHome.familyAffinityBind).toBeUndefined();
+  expect(returnedHome.poolMove).toEqual({ fromAccountId: b!, cause: "pool_usage_limit" });
+
+  // leavesIdle whole-session place commit overrides boundFamilyExhausted so base affinity moves cleanly.
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 90, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  bindAnthropicSessionAffinity(SESSION, a!, afterCooldown - 90 * MINUTE);
+  const idlePick = resolveAnthropicAccountForSession(SESSION, config, afterCooldown, null, "claude-fable-5-2");
+  expect(idlePick.accountId).toBe(b!);
+  expect(idlePick.detour).toBeUndefined();
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "place" })).not.toBeNull();
+  expect(resolveAnthropicAccountForSession(SESSION, config, afterCooldown, null, "claude-sonnet-4-5"))
+    .toMatchObject({ accountId: b!, reason: "affinity" });
+});
+
+test("in-place slot re-login invalidates family affinity, and detour origins isolate per model and readOnly", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true });
+  const now = Date.now();
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  const { recordAnthropicDetourOrigin, confirmAnthropicSessionAffinity } = anthropicRoutingFor("anthropic");
+
+  // Per-model detour origins: Opus 2xx does not erase Sonnet's detour return provenance.
+  recordAnthropicDetourOrigin(SESSION, a!, b!, "pool_transient_detour", "claude-sonnet-4-5");
+  recordAnthropicDetourOrigin(SESSION, a!, b!, "pool_transient_detour", "claude-opus-4-5");
+  confirmAnthropicSessionAffinity(SESSION, a!, now, "claude-opus-4-5");
+  const readOnlySonnet = resolveAnthropicAccountForSession(SESSION, config, now, null, "claude-sonnet-4-5", { readOnly: true });
+  expect(readOnlySonnet.poolMove).toEqual({ fromAccountId: b!, cause: "pool_transient_detour" });
+  expect(resolveAnthropicAccountForSession(SESSION, config, now, null, "claude-opus-4-5").poolMove).toBeUndefined();
+
+  // In-place loginId rotation invalidates familyRows without wiping intact base affinity.
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "serve" })).not.toBeNull();
+  const prevLoginId = getAccountSet("anthropic")!.accounts.find(account => account.id === b!)!.loginId;
+  await saveCredential("anthropic", {
+    access: "binding-access-rotated", refresh: "binding-refresh-rotated",
+    expires: now + 3_600_000, accountId: "binding-account-1",
+  });
+  expect(getAccountSet("anthropic")!.accounts.find(account => account.id === b!)!.loginId).not.toBe(prevLoginId);
+  const afterRelogin = resolveAnthropicAccountForSession(SESSION, config, now, null, "claude-fable-5-2");
+  expect(afterRelogin.poolMove?.fromAccountId).toBe(a!);
+});
+
+test("resolveNativeOAuthBindingForInstance records detour origin and poolMove across 529 recovery retries", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true });
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  const { resolveNativeOAuthBindingForInstance } = await import("../../../src/server/messages-native-oauth");
+  const selection = captureOAuthAccountSelection("anthropic");
+  const detourBinding = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-sonnet-4-5", candidateAccountId: b!, previousAccountId: a!,
+    expectedRecoverySelection: selection, expectedRecoveryRouteDecision: null,
+  });
+  expect(detourBinding.snapshot.accountId).toBe(b!);
+  expect(detourBinding.poolMove).toEqual({ fromAccountId: a!, cause: "pool_transient_detour" });
+  const returnBinding = resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-sonnet-4-5", { readOnly: true });
+  expect(returnBinding).toMatchObject({ accountId: a!, reason: "affinity", poolMove: { fromAccountId: b!, cause: "pool_transient_detour" } });
+});

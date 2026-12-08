@@ -306,7 +306,7 @@ export async function prepareResponsesTransport(
       // An already-bound session uses its own account without becoming the default for new sessions,
       // as on native Messages. Committing it would replace the active account an operator selected.
       const bound = anthropicInstance !== undefined && candidate.accountId !== oauthSelection.accountId
-        ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId) : null;
+        ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true }) : null;
       const retainsAffinity = bound?.reason === "affinity" && bound.accountId === candidate.accountId;
       // A stale affinity proposal or same-account retry: the session moved while this request waited.
       // Committing the old candidate would replace both the active account and the newer binding.
@@ -532,6 +532,35 @@ export async function prepareResponsesTransport(
    *   tolerates project discovery failing, so a stored account can legitimately have no project;
    *   sending that account's bearer with the FAILED account's project is worse than not rotating.
    */
+  const applyAnthropicPoolFailover = (
+    previousAccountId: string | null,
+    admitted: OAuthAccessSnapshot,
+    statusCode?: number,
+  ): void => {
+    anthropicPoolAccountId = admitted.accountId;
+    anthropicPoolFailovers += 1;
+    route.provider = { ...route.provider, apiKey: admitted.accessToken };
+    logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
+    logCtx.anthropicInstance = anthropicInstance;
+    logCtx.affinity = "detour";
+    logCtx.affinityReason = "transient";
+    if (!previousAccountId || previousAccountId === admitted.accountId) {
+      delete logCtx.poolMove;
+      return;
+    }
+    const adm = anthropicRouting!.anthropicAdmissionFor(previousAccountId, Date.now(), route.modelId);
+    const quotaCause = statusCode === 401 || statusCode === 403 || !adm.recoverable
+      || (adm.kind === "held" && (adm.reason === "family" || adm.hold?.quota === true));
+    const cause: "pool_usage_limit" | "pool_transient_detour" = quotaCause ? "pool_usage_limit" : "pool_transient_detour";
+    if (anthropicSessionKey) {
+      anthropicRouting!.recordAnthropicDetourOrigin(anthropicSessionKey, previousAccountId, admitted.accountId, cause, route.modelId);
+    }
+    logCtx.poolMove = {
+      from: formatAnthropicProviderForLog(anthropicInstance!, previousAccountId, config),
+      to: logCtx.provider,
+      cause,
+    };
+  };
   const applyFailoverSnapshot = async (
     snapshot: OAuthAccessSnapshot,
     retryParsed: OcxParsedRequest = parsed,
@@ -655,7 +684,7 @@ export async function prepareResponsesTransport(
       // so a reset or a move of the session since admission withdraws it.
       if (binding.selection.accountId !== binding.snapshot.accountId) {
         if (anthropicManualSelectionGeneration !== anthropicRouting!.captureAnthropicManualSelectionGeneration()) return false;
-        const live = anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId);
+        const live = anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true });
         if (live.reason !== "affinity" || live.accountId !== binding.snapshot.accountId) return false;
       }
     }
@@ -1017,7 +1046,7 @@ export async function prepareResponsesTransport(
             if (!rebindPhysicalSend(options.sendBudget, responsesSpendTarget(logCtx, route.providerName))) throw new SendBudgetExhaustedError();
             if (snapshot) {
               // Reserve the incarnation at this synchronous send boundary, never on return.
-              physicalOwner = captureAnthropicPhysicalSendOwnership(snapshot, anthropicSessionKey);
+              physicalOwner = captureAnthropicPhysicalSendOwnership(snapshot, anthropicSessionKey, route.modelId);
               if (!physicalOwner || !anthropicPhysicalSendOwnershipIsCurrent(physicalOwner)) {
                 throw new OAuthLoginRequiredError(anthropicInstance!);
               }
@@ -1616,6 +1645,7 @@ export async function prepareResponsesTransport(
     refreshResolvedOAuthSelection,
     get passiveQuotaWriterGeneration(): number { return passiveQuotaWriterGeneration; },
     applyFailoverSnapshot,
+    applyAnthropicPoolFailover,
     selectionIsCurrent,
     resolveSelectionAdapter, bindClaudeToolLoading,
     resolveCopilotSelection,

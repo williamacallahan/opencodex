@@ -101,6 +101,7 @@ export function createAdapterContinuations(
     | "anthropicPoolFailovers"
     | "anthropicSessionKey"
     | "commitResolvedOAuthSelection"
+    | "applyAnthropicPoolFailover"
     | "genericFailoverAccountId"
     | "genericFailovers"
     | "genericFailoverLimit"
@@ -143,6 +144,7 @@ export function createAdapterContinuations(
     currentAnthropicRouteDecision,
     anthropicSessionKey,
     commitResolvedOAuthSelection,
+    applyAnthropicPoolFailover,
     applyFailoverSnapshot,
   } = transportState;
   const { route, translatorBudget, inboundWire, parsed } = requestState;
@@ -460,15 +462,12 @@ export function createAdapterContinuations(
         });
         if (nextAccountId) {
           try {
+            const previousAccountId = transportState.anthropicPoolAccountId!;
             const admitted = await commitResolvedOAuthSelection(await anthropicRoutingFor(anthropicInstance).getAnthropicPoolAccessSnapshot(nextAccountId), { intent: "serve" });
             if (!admitted) throw new Error("OAuth selection changed during recovery");
             try { void response.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
-            transportState.anthropicPoolAccountId = admitted.accountId;
-            transportState.anthropicPoolFailovers += 1;
-            route.provider = { ...route.provider, apiKey: admitted.accessToken };
             invalidateSameTargetRequest();
-            logCtx.provider = formatAnthropicProviderForLog(anthropicInstance, admitted.accountId, config);
-            logCtx.anthropicInstance = anthropicInstance;
+            applyAnthropicPoolFailover(previousAccountId, admitted, response.status);
             transportState.activeAdapter = resolveSelectionAdapter(
               resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
               config.cacheRetention,

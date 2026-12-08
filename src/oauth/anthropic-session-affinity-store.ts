@@ -17,8 +17,8 @@ const WRITE_DELAY_MS = 1_000;
 /** Pure timestamp touches on an unchanged binding coalesce over 5m; explicit flush/shutdown still writes immediately. */
 const TOUCH_WRITE_DELAY_MS = 5 * 60_000;
 type Entry = { accountId: string; lastUsedAt: number; loginFence?: string };
-type FamilyEntry = { accountId: string; lastUsedAt: number };
-type DetourOrigin = { homeAccountId: string; detourAccountId: string; cause: AnthropicPoolMove["cause"] };
+type FamilyEntry = { accountId: string; lastUsedAt: number; loginFence?: string };
+type DetourOrigin = { homeAccountId: string; detourAccountId: string; cause: AnthropicPoolMove["cause"]; homeLoginFence?: string; detourLoginFence?: string };
 type AccountSnapshot = ReturnType<typeof getAccountSet>;
 type Fences = ReadonlyMap<string, string | undefined>;
 type Scope = { home: string; rows: Map<string, Entry>; dirty: boolean; active: boolean; revision: number;
@@ -102,14 +102,16 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (scope.rows.size <= MAX_AFFINITY_ENTRIES) return;
     if (scope.rows.size > MAX_AFFINITY_ENTRIES + 1) {
       const ordered = [...scope.rows].sort((a, b) => b[1].lastUsedAt - a[1].lastUsedAt);
-      for (const [key] of ordered.slice(MAX_AFFINITY_ENTRIES)) scope.rows.delete(key);
+      for (const [key] of ordered.slice(MAX_AFFINITY_ENTRIES)) {
+        scope.rows.delete(key); this.clearFamilyForKey(key); this.clearDetourForKey(key);
+      }
       return;
     }
     let oldest: [string, Entry] | undefined;
     for (const row of scope.rows) {
       if (!oldest || row[1].lastUsedAt <= oldest[1].lastUsedAt) oldest = row;
     }
-    if (oldest) scope.rows.delete(oldest[0]);
+    if (oldest) { scope.rows.delete(oldest[0]); this.clearFamilyForKey(oldest[0]); this.clearDetourForKey(oldest[0]); }
   }
   private changed(scope: Scope, touchOnly = false): void {
     scope.dirty = true;
@@ -189,12 +191,15 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     this.detourOrigins.clear();
   }
   get size(): number { return this.current().rows.size; }
-  get(key: string, snapshot: AccountSnapshot = getAccountSet(this.instance), now = Date.now()): Entry | undefined {
+  get(key: string, snapshot: AccountSnapshot = getAccountSet(this.instance), now = Date.now(), readOnly = false): Entry | undefined {
     const fences = this.fences(snapshot);
     const scope = this.current(fences);
     const row = scope.rows.get(key);
     if (row && (!this.valid(row, fences) || now - row.lastUsedAt > AFFINITY_IDLE_TTL_MS)) {
-      scope.rows.delete(key); this.clearFamilyForKey(key); this.detourOrigins.delete(key); this.changed(scope); return undefined;
+      if (!readOnly) {
+        scope.rows.delete(key); this.clearFamilyForKey(key); this.clearDetourForKey(key); this.changed(scope);
+      }
+      return undefined;
     }
     return row;
   }
@@ -202,17 +207,20 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const famKey = `${key}\0${family}`;
     const entry = this.familyRows.get(famKey);
     if (!entry) return undefined;
+    const fences = this.fences(snapshot);
     const account = snapshot?.accounts.find(row => row.id === entry.accountId);
-    if (!account || account.paused || account.needsReauth || now - entry.lastUsedAt > AFFINITY_IDLE_TTL_MS) {
+    if (!account || account.paused || account.needsReauth || !fences.has(entry.accountId)
+      || fences.get(entry.accountId) !== entry.loginFence || now - entry.lastUsedAt > AFFINITY_IDLE_TTL_MS) {
       if (!readOnly) this.familyRows.delete(famKey);
       return undefined;
     }
     return entry;
   }
-  setFamily(key: string, family: string, accountId: string, now = Date.now()): void {
+  setFamily(key: string, family: string, accountId: string, now = Date.now(), snapshot: AccountSnapshot = getAccountSet(this.instance)): void {
     const famKey = `${key}\0${family}`;
+    const loginFence = this.fences(snapshot).get(accountId);
     this.familyRows.delete(famKey);
-    this.familyRows.set(famKey, { accountId, lastUsedAt: now });
+    this.familyRows.set(famKey, { accountId, lastUsedAt: now, loginFence });
     if (this.familyRows.size > MAX_AFFINITY_ENTRIES) {
       const oldest = this.familyRows.keys().next().value;
       if (oldest !== undefined) this.familyRows.delete(oldest);
@@ -223,22 +231,43 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const prefix = `${key}\0`;
     for (const famKey of this.familyRows.keys()) if (famKey.startsWith(prefix)) this.familyRows.delete(famKey);
   }
-  recordDetourOrigin(key: string, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"]): void {
+  clearDetourForKey(key: string): void {
+    const prefix = `${key}\0`;
+    for (const dKey of this.detourOrigins.keys()) if (dKey.startsWith(prefix)) this.detourOrigins.delete(dKey);
+  }
+  recordDetourOrigin(key: string, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, snapshot: AccountSnapshot = getAccountSet(this.instance)): void {
     if (homeAccountId === detourAccountId) return;
-    this.detourOrigins.delete(key);
-    this.detourOrigins.set(key, { homeAccountId, detourAccountId, cause });
+    const dKey = `${key}\0${model ?? ""}`;
+    const fences = this.fences(snapshot);
+    this.detourOrigins.delete(dKey);
+    this.detourOrigins.set(dKey, {
+      homeAccountId, detourAccountId, cause,
+      homeLoginFence: fences.get(homeAccountId), detourLoginFence: fences.get(detourAccountId),
+    });
     if (this.detourOrigins.size > MAX_AFFINITY_ENTRIES) {
       const oldest = this.detourOrigins.keys().next().value;
       if (oldest !== undefined) this.detourOrigins.delete(oldest);
     }
   }
-  detourReturnMove(key: string, homeAccountId: string): AnthropicPoolMove | undefined {
-    const pending = this.detourOrigins.get(key);
-    return pending && pending.homeAccountId === homeAccountId
-      ? { fromAccountId: pending.detourAccountId, cause: pending.cause } : undefined;
+  detourReturnMove(key: string, homeAccountId: string, model?: string, snapshot: AccountSnapshot = getAccountSet(this.instance)): AnthropicPoolMove | undefined {
+    const pending = this.detourOrigins.get(`${key}\0${model ?? ""}`);
+    if (!pending || pending.homeAccountId !== homeAccountId) return undefined;
+    const fences = this.fences(snapshot);
+    if (!fences.has(pending.homeAccountId) || !fences.has(pending.detourAccountId)
+      || fences.get(pending.homeAccountId) !== pending.homeLoginFence
+      || fences.get(pending.detourAccountId) !== pending.detourLoginFence) return undefined;
+    return { fromAccountId: pending.detourAccountId, cause: pending.cause };
   }
-  confirmDetourHome(key: string, accountId: string): void {
-    if (this.detourOrigins.get(key)?.homeAccountId === accountId) this.detourOrigins.delete(key);
+  confirmDetourHome(key: string, accountId: string, model?: string): void {
+    if (model !== undefined) {
+      const dKey = `${key}\0${model}`;
+      if (this.detourOrigins.get(dKey)?.homeAccountId === accountId) this.detourOrigins.delete(dKey);
+      return;
+    }
+    const prefix = `${key}\0`;
+    for (const [dKey, origin] of this.detourOrigins) {
+      if (dKey.startsWith(prefix) && origin.homeAccountId === accountId) this.detourOrigins.delete(dKey);
+    }
   }
   set(key: string, value: Entry, snapshot: AccountSnapshot = getAccountSet(this.instance)): void {
     if (!/^[a-f0-9]{64}$/.test(key) || !Number.isFinite(value.lastUsedAt)) return;
@@ -252,7 +281,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     }
     if (previous && previous.accountId !== value.accountId) {
       this.clearFamilyForKey(key);
-      this.detourOrigins.delete(key);
+      this.clearDetourForKey(key);
     }
     const sizeBefore = scope.rows.size;
     scope.rows.set(key, { accountId: value.accountId, lastUsedAt: value.lastUsedAt, loginFence });
@@ -273,16 +302,18 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     for (const [key, row] of scope.rows) {
       if (this.valid(row, fences) && keep(row.accountId)
         && row.lastUsedAt <= now && now - row.lastUsedAt <= AFFINITY_IDLE_TTL_MS) continue;
-      scope.rows.delete(key); this.clearFamilyForKey(key); this.detourOrigins.delete(key); removed++;
+      scope.rows.delete(key); this.clearFamilyForKey(key); this.clearDetourForKey(key); removed++;
     }
     for (const [famKey, entry] of this.familyRows) {
-      if (!fences.has(entry.accountId) || !keep(entry.accountId)
+      if (!fences.has(entry.accountId) || fences.get(entry.accountId) !== entry.loginFence || !keep(entry.accountId)
         || entry.lastUsedAt > now || now - entry.lastUsedAt > AFFINITY_IDLE_TTL_MS) {
         this.familyRows.delete(famKey);
       }
     }
     for (const [key, origin] of this.detourOrigins) {
       if (!fences.has(origin.homeAccountId) || !fences.has(origin.detourAccountId)
+        || fences.get(origin.homeAccountId) !== origin.homeLoginFence
+        || fences.get(origin.detourAccountId) !== origin.detourLoginFence
         || !keep(origin.homeAccountId) || !keep(origin.detourAccountId)) {
         this.detourOrigins.delete(key);
       }
@@ -293,7 +324,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   delete(key: string): boolean {
     const scope = this.current();
     this.clearFamilyForKey(key);
-    this.detourOrigins.delete(key);
+    this.clearDetourForKey(key);
     const deleted = scope.rows.delete(key);
     if (deleted) this.changed(scope);
     return deleted;

@@ -444,5 +444,6 @@ describe("extractAgyOpeningShape", () => {
     expect(extractAgyOpeningShape(enc('{"request":{"contents":[]}}'))?.messageCount).toBe(0);
     expect(extractAgyOpeningShape(enc('{"model":"m"}'))).toBeUndefined();
     expect(extractAgyOpeningShape(enc('{"request":{"contents":[{ broken'))).toBeUndefined();
+    expect(extractAgyOpeningShape(enc('{"request":{"contents":[{"role":"user"}],"tools":[{broken'))).toBeUndefined();
   });
 });
