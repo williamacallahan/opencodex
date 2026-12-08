@@ -240,18 +240,10 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     const manual = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "manual"), anthropic("anthropic-pd4e5f6"));
     expect(field(manual, "account_move_cause")).toBe("credential_changed");
 
-    // A held turn on the same account names no cause, even if the prefix ledger saw a stale cross-account prefix_changed anchor.
+    // A held turn on the same account names no cause and reports token continuity.
     promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "held"), anthropic("anthropic-pa1b2c3"));
     const held = promptCacheOutcomeLine(
-      {
-        ...served("anthropic-pa1b2c3", 1, "held"),
-        usage: { promptTokens: 60_000, cachedTokens: 59_904 },
-        reuse: {
-          reuse_expectation: "unknown", reuse_reason: "prefix_changed", reuse_scope: "process",
-          reuse_epoch: "epoch-test", reuse_coverage: "partial", reuse_coverage_reason: "unmeasured_anchor",
-          account_move_from: "anthropic-pf7a8b9", account_move_since: T0 - 60_000,
-        },
-      },
+      { ...served("anthropic-pa1b2c3", 1, "held"), usage: { inputTokens: 60_000, outputTokens: 40, cachedInputTokens: 59_904 } },
       anthropic("anthropic-pa1b2c3"),
     );
     expect(outcome(held)).toBe("reuse/token_continuity");

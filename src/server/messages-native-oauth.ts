@@ -131,8 +131,10 @@ export interface NativeOAuthBindingOptions {
   expectedRecoverySelection?: Selection | null;
   expectedRecoveryRouteDecision?: AnthropicRouteDecision | null;
   expectedAffinityResetGeneration?: number;
-  /** Read parent session affinity without touching, binding, or mutating store/RR state (count_tokens, subagents). */
+  /** Read parent session affinity without touching, binding, or mutating base/store/RR state (count_tokens, subagents). */
   readOnlyAffinity?: boolean;
+  /** Allow retiring exhausted family affinities and pinning replacements (enabled for subagents, disabled for count_tokens). */
+  allowFamilyAffinity?: boolean;
 }
 
 /** Compatibility entrypoint: the original instance only. */
@@ -172,10 +174,12 @@ export async function resolveNativeOAuthBindingForInstance(
       || JSON.stringify(options.expectedRecoveryRouteDecision) === JSON.stringify(routeDecision);
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
-    const readOnlyOpt = options.readOnlyAffinity ? { readOnly: true } : undefined;
+    const routingOpts = options.readOnlyAffinity
+      ? { readOnly: true, ...(options.allowFamilyAffinity ? { allowFamilyAffinity: true } : {}) }
+      : undefined;
     const dispatchSelection = recoveryAccountId
       ? undefined
-      : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, readOnlyOpt);
+      : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, routingOpts);
     assertOwner();
     if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
     const proposed: AnthropicAccountSelection = dispatchSelection
@@ -231,7 +235,9 @@ export async function resolveNativeOAuthBindingForInstance(
           affinityReason = "no_conversation";
         } else if (detours && affinityMove !== "detour") {
           affinityMove = "detour";
-          affinityReason = "transient";
+          if (affinityReason !== "quota_headroom" && affinityReason !== "quota_refusal" && affinityReason !== "unusable") {
+            affinityReason = "transient";
+          }
         }
         let poolMove: AnthropicPoolMove | undefined = proposed.poolMove && proposed.poolMove.fromAccountId !== candidate.accountId
           ? proposed.poolMove
@@ -266,10 +272,10 @@ export async function resolveNativeOAuthBindingForInstance(
         }
         const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
-          if (!options.readOnlyAffinity && sessionKey) {
-            if (skipStoreCommit && allowFamilyBind && model) {
+          if (sessionKey) {
+            if (skipStoreCommit && allowFamilyBind && model && (!options.readOnlyAffinity || options.allowFamilyAffinity)) {
               routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
-            } else if (recordRecoveryDetourHome && poolMove) {
+            } else if (!options.readOnlyAffinity && recordRecoveryDetourHome && poolMove) {
               routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model);
             }
           }

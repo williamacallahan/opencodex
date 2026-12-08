@@ -573,4 +573,60 @@ describe("native prompt cache observation paths", () => {
     expect(result.line).toContain("reuse_expectation=unknown reuse_reason=prefill_unconfirmed");
     expect(retainedObservations()).toBe(0);
   });
+
+  test("sibling subagents sharing one session id do not cross-attribute prefix_changed moves in PromptCacheReuseLedger", async () => {
+    const session = `subagent-ledger-isolation-${crypto.randomUUID()}`;
+    const subSend = async (agentId: string, toolName: string, promptText: string) => {
+      const context: RequestLogContext = { model: "", provider: "" };
+      const body = {
+        model, max_tokens: 64, stream: true,
+        tools: [{ name: toolName, description: "fixture", input_schema: { type: "object", properties: {} } }],
+        messages: [{ role: "user", content: [{ type: "text", text: promptText, cache_control: marker }] }],
+      };
+      const request = new Request("http://localhost/strict/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json", "anthropic-version": "2023-06-01",
+          "user-agent": "claude-cli/2.1.0", "x-claude-code-session-id": session, "x-claude-code-agent-id": agentId,
+        },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+      });
+      const response = await handleClaudeMessages(request, config, context, { requestId: crypto.randomUUID(), start: Date.now() }, config);
+      expect(response.status).toBe(200);
+      await response.text();
+      return { context, line: lines.at(-1)! };
+    };
+
+    respond = () => streamingReply(0, 2048);
+    // Warm sub-alpha until the worker is running and sub-alpha's entry is confirmed in the ledger.
+    const deadline = Date.now() + 4000;
+    let warmedAlpha = false;
+    for (let attempt = 0; attempt < 40 && Date.now() < deadline; attempt++) {
+      const alpha = await subSend("sub-alpha", "alpha_lookup", "alpha prompt ".repeat(400));
+      if (alpha.line.includes("reuse_expectation=reuse")) { warmedAlpha = true; break; }
+      await Bun.sleep(20);
+    }
+    expect(warmedAlpha).toBe(true);
+
+    // Move to the second account (`accountIds[0]`) before sub-beta starts its own transcript.
+    await setAccountPaused("anthropic", accountIds[0]!, false);
+    await setAccountPaused("anthropic", accountIds[1]!, true);
+    // Stream a sub-threshold cache write (`502 < 1024`) while sleeping briefly before `message_stop`
+    // so prefill confirms and `eligible=false` leaves PromptCacheReuseLedger.#conversations unmasked.
+    respond = () => new Response(new ReadableStream<Uint8Array>({ async start(controller) {
+      const opening = frame("message_start", { type: "message_start", message: reply(0, 500) })
+        + frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } })
+        + frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } });
+      controller.enqueue(new TextEncoder().encode(opening));
+      await Bun.sleep(100);
+      controller.enqueue(new TextEncoder().encode(frame("message_stop", { type: "message_stop" })));
+      controller.close();
+    } }), { headers: { "content-type": "text/event-stream" } });
+    const subBeta = await subSend("sub-beta", "beta_lookup", "beta different prompt ".repeat(200));
+
+    expect(subBeta.line).not.toContain("reuse_reason=prefill_unconfirmed");
+    expect(subBeta.line).not.toContain("reuse_reason=prefix_changed");
+    expect(subBeta.line).not.toContain("account_move_cause=");
+    expect(subBeta.line).not.toContain("account_move_from=");
+  });
 });

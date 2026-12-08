@@ -14,6 +14,7 @@ import { classifyCredential } from "../routing/identity-domains";
 import type { OcxProviderConfig, OcxUsage } from "../types";
 import { anthropicUsageToOcx, type PassthroughBodyGuard } from "./messages-shared";
 import type { NativeOAuthBinding } from "./messages-native-oauth";
+import { isClaudeRequestShapeHash } from "./claude-request-shape";
 import { PromptCacheContinuity, type ContinuityEstimate, type ContinuityTurn } from "./prompt-cache-continuity";
 import { resetPromptCacheBreaks } from "./prompt-cache-breaks";
 import type { PromptCacheOutcomeInput } from "./prompt-cache-outcome";
@@ -121,7 +122,13 @@ class NativeCacheObserver {
       ? `oauth:${options.account.provider}:${options.account.accountId}:${options.providerAccountUuid ?? options.account.generation}`
       : options.provider.apiKey ? `key:${digest(options.provider.apiKey)}` : null;
     const cacheDomain = classifyCredential({ provider: "anthropic", credentialId: credential ?? "" }).cacheDomain;
-    const conversation = options.sessionKey ?? logCtx.conversationId;
+    const conversationBase = options.sessionKey ?? logCtx.conversationId;
+    const agentScope = isClaudeRequestShapeHash(logCtx.claudeRequestShape?.agentId)
+      ? logCtx.claudeRequestShape.agentId
+      : logCtx.harnessAgentId;
+    const conversation = conversationBase && conversationBase.length <= 1024
+      ? digest(agentScope ? `${conversationBase}\0${agentScope}` : conversationBase)
+      : undefined;
     const sourceBytes = typeof body === "string" ? body.length * 2 : body.byteLength;
     const chunkCount = Math.ceil(typeof body === "string" ? body.length / (handoffLimits.stringChunkUnits - 1) : body.byteLength / handoffLimits.binaryChunkBytes);
     // Reserve the retained source, transferred chunks, worker concatenation, and bounded copy scratch.
@@ -129,7 +136,7 @@ class NativeCacheObserver {
     const ticket = this.ledger.observeSend({ sendId: `${this.ledger.epoch}:${send.id}`, account: credential, cacheDomain,
       destination: JSON.stringify([url.origin + url.pathname + url.search, headers.get("anthropic-version"), headers.get("anthropic-beta")]),
       model: send.model, bodyBytes: reservation,
-      ...(conversation && conversation.length <= 1024 ? { conversation: digest(conversation) } : {}),
+      ...(conversation ? { conversation } : {}),
     });
     send.ticket = ticket;
     if (ticket.rejected) return;
