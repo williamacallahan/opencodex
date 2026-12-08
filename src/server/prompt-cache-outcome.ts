@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { poolSeatReleaseAt } from "../lib/pool-seat-release";
+import { poolMoveCauseForRelease } from "../codex/routing/thread-affinity";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
 import {
   observePromptCacheBreakStreak, PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, PROMPT_CACHE_BREAK_MIN_STREAK, recordPromptCacheBreak,
@@ -184,23 +185,31 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   // A pool decision counts only when the resolve that made it moved this conversation off the same seat onto the serving one.
   const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === servingAccount
     ? logCtx.poolMove.cause : undefined;
+  // A rebound reports the release reason even when the resolve could not carry the moved seat
+  // (a mass clear on a cooled account leaves no per-thread label). The reason is the same
+  // classifier the routing uses, so a spent, refused, or rate-limited seat still reads as a pool
+  // move. `quota_headroom` is also the fallback for an unrelated block, so it stays a credential change.
+  const reboundCause = logCtx?.affinity === "rebound" && logCtx?.affinityReason !== undefined
+    && logCtx.affinityReason !== "quota_headroom"
+    ? poolMoveCauseForRelease(logCtx.affinityReason, false) : undefined;
   const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "pool_placement" | "pool_binding_moved" | "credential_changed" | undefined = moveFrom === undefined ? undefined
     : logCtx?.affinityReason === "unusable"
       ? "credential_changed"
       : poolMove
         ?? (transientDetourMove ? "pool_transient_detour"
           : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince ? "pool_usage_limit"
-          // A read-only request with no binding at all was placed fresh by the pool. One whose
-          // binding was dropped keeps credential_changed, because a replaced login or a paused
-          // seat looks the same from here and the alert should still see it.
-          : logCtx?.affinityReadOnly === true && logCtx?.affinityAbsent === true
-            && logCtx?.affinity === "new_bind" && logCtx?.affinityReason === "healthy"
-            ? "pool_placement"
-            // The selection reused the session's binding, so this transcript followed a binding the
-            // pool moved (a released seat's re-place, or an operator's switch); the follow itself is
-            // not a credential event.
-            : logCtx?.affinity === "reused" ? "pool_binding_moved"
-            : "credential_changed");
+          : reboundCause
+            // A read-only request with no binding at all was placed fresh by the pool. One whose
+            // binding was dropped keeps credential_changed, because a replaced login or a paused
+            // seat looks the same from here and the alert should still see it.
+            ?? (logCtx?.affinityReadOnly === true && logCtx?.affinityAbsent === true
+              && logCtx?.affinity === "new_bind" && logCtx?.affinityReason === "healthy"
+              ? "pool_placement"
+              // The selection reused the session's binding, so this transcript followed a binding the
+              // pool moved (a released seat's re-place, or an operator's switch); the follow itself is
+              // not a credential event.
+              : logCtx?.affinity === "reused" ? "pool_binding_moved"
+              : "credential_changed"));
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
       expected_cached_tokens: estimate.expected_cached_tokens,

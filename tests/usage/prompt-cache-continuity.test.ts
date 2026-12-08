@@ -276,6 +276,21 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
       anthropic("anthropic-pd4e5f6", { affinity: "reused", affinityReason: "healthy" }));
     expect(field(followed, "account_move_cause")).toBe("pool_binding_moved");
     expect(field(followed, "account_move_class")).toBe("pool");
+
+    // A rebound reports its release reason even when the moved seat label was lost (a mass clear
+    // on a cooled account, the 2026-12-03 openai burst).
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "rebound"), anthropic("anthropic-pa1b2c3"));
+    const rebounded = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "rebound"),
+      anthropic("anthropic-pd4e5f6", { affinity: "rebound", affinityReason: "cooldown" }));
+    expect(field(rebounded, "account_move_cause")).toBe("pool_usage_limit");
+    expect(field(rebounded, "account_move_class")).toBe("pool");
+
+    // A credential release reason stays a credential event.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "paused"), anthropic("anthropic-pa1b2c3"));
+    const paused = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "paused"),
+      anthropic("anthropic-pd4e5f6", { affinity: "rebound", affinityReason: "paused" }));
+    expect(field(paused, "account_move_cause")).toBe("credential_changed");
+    expect(field(paused, "account_move_class")).toBe("credential");
   });
 
   test("a pool move names its cause only when it matches the observed seats", () => {
