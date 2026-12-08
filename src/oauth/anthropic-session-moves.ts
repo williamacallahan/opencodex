@@ -9,16 +9,10 @@ import { ANTHROPIC_DETOUR_GRACE_MS } from "./anthropic-rate-limit-policy";
 
 /** How long a proposal stays live without a newer refusal of the same chat. */
 export const ANTHROPIC_MOVE_PROPOSAL_TTL_MS = 60_000;
-const DETOUR_HISTORY_TTL_MS = 24 * 60 * 60_000;
-const EVICTION_HINT_TTL_MS = 30_000;
 const MAX_ROWS = 512;
 
 export type AnthropicSessionMove = Readonly<{ from: string; to: string; resetGeneration: number }>;
-export type AnthropicEvictionCause = "pool_usage_limit" | "credential_changed";
-export type AnthropicEvictionHint = Readonly<{ fromAccountId: string; cause: AnthropicEvictionCause; resetGeneration: number; now: number }>;
 type Proposal = AnthropicSessionMove & { lastAt: number };
-type DetourRow = { boundAccountId: string; detourAccountId: string; resetGeneration: number; at: number };
-type EvictionRow = { fromAccountId: string; cause: AnthropicEvictionCause; resetGeneration: number; at: number };
 
 /** Insert as newest and drop the oldest rows past the cap. */
 function remember<V>(rows: Map<string, V>, key: string, row: V): void {
@@ -33,8 +27,6 @@ function remember<V>(rows: Map<string, V>, key: string, row: V): void {
 function createAnthropicSessionMoves(instance: AnthropicInstanceId) {
   let tally: Map<string, { count: number; lastAt: number }> | undefined;
   let proposals: Map<string, Proposal> | undefined;
-  let detours: Map<string, DetourRow> | undefined;
-  let evictions: Map<string, EvictionRow> | undefined;
 
   /**
    * Count one chat's refused request on `accountId` inside the detour grace window (`counted: false` reads
@@ -90,67 +82,8 @@ function createAnthropicSessionMoves(instance: AnthropicInstanceId) {
     return proposal.from === from && proposal.resetGeneration === resetGeneration ? proposal.to : undefined;
   }
 
-  /** Remember the detour account that just served a bound chat on 2xx so returning home reports `pool_transient_detour`. */
-  function noteDetour(args: { sessionKey: string; boundAccountId: string; detourAccountId: string; resetGeneration: number; now: number }): void {
-    if (args.boundAccountId === args.detourAccountId) return;
-    remember(detours ??= new Map(), args.sessionKey, {
-      boundAccountId: args.boundAccountId, detourAccountId: args.detourAccountId,
-      resetGeneration: args.resetGeneration, at: args.now,
-    });
-  }
-
-  /** Read the last detour account that served this bound chat without consuming it during retries. */
-  function detourSource(sessionKey: string, boundAccountId: string, resetGeneration: number, now: number): string | undefined {
-    const row = detours?.get(sessionKey);
-    if (!row) return undefined;
-    if (row.resetGeneration !== resetGeneration || now - row.at > DETOUR_HISTORY_TTL_MS) {
-      detours!.delete(sessionKey);
-      return undefined;
-    }
-    return row.boundAccountId === boundAccountId ? row.detourAccountId : undefined;
-  }
-
-  function clearDetour(sessionKey: string): void { detours?.delete(sessionKey); }
-
-  /** Preserve an eviction cause briefly across commit retries after `sessionAffinity.delete(key)` already ran. */
-  function noteEviction(sessionKey: string, hint: AnthropicEvictionHint): void {
-    remember(evictions ??= new Map(), sessionKey, {
-      fromAccountId: hint.fromAccountId, cause: hint.cause, resetGeneration: hint.resetGeneration, at: hint.now,
-    });
-  }
-
-  function pendingEviction(sessionKey: string, resetGeneration: number, now: number): { readonly fromAccountId: string; readonly cause: AnthropicEvictionCause } | undefined {
-    const row = evictions?.get(sessionKey);
-    if (!row) return undefined;
-    if (row.resetGeneration !== resetGeneration || now - row.at > EVICTION_HINT_TTL_MS) {
-      evictions!.delete(sessionKey);
-      return undefined;
-    }
-    return { fromAccountId: row.fromAccountId, cause: row.cause };
-  }
-
-  function clearEviction(sessionKey: string): void { evictions?.delete(sessionKey); }
-
-  function handleBoundAccountCleared(accountId: string, cause: AnthropicEvictionCause | undefined, resetGeneration: number, now: number): void {
-    if (evictions) for (const [k, row] of evictions) if (row.fromAccountId === accountId) evictions.delete(k);
-    if (!detours) return;
-    for (const [key, row] of detours) {
-      if (row.boundAccountId === accountId) {
-        detours.delete(key);
-        if (cause === "pool_usage_limit") {
-          noteEviction(key, { fromAccountId: row.detourAccountId, cause, resetGeneration, now });
-        }
-      } else if (row.detourAccountId === accountId) {
-        detours.delete(key);
-      }
-    }
-  }
-
-  function clear(): void { tally = undefined; proposals = undefined; detours = undefined; evictions = undefined; }
-  return Object.freeze({
-    instance, refused, served, cancel, proposedTarget,
-    noteDetour, detourSource, clearDetour, noteEviction, pendingEviction, clearEviction, handleBoundAccountCleared, clear,
-  });
+  function clear(): void { tally = undefined; proposals = undefined; }
+  return Object.freeze({ instance, refused, served, cancel, proposedTarget, clear });
 }
 export type AnthropicSessionMoves = ReturnType<typeof createAnthropicSessionMoves>;
 const instances = new Map<AnthropicInstanceId, AnthropicSessionMoves>();

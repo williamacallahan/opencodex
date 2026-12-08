@@ -48,14 +48,13 @@ import { sidecarContextOverflowResponse } from "./context-overflow";
 import {
   ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
   anthropicRoutingFor,
-  formatAnthropicProviderForLog,
 } from "../../oauth/anthropic-routing";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { bindRouteReasoningReplayScope, adapterNeedsForcedContinuation, adapterNeedsToolCallContinuation } from "./core-replay";
 import { namespacedToolName, toolChoiceToolPredicate } from "../../types";
 import { providerFetch } from "./fetch-helpers";
 import type { AttemptRecoveryKind } from "../../usage/log";
-import { noteAnthropicRecoveryAffinity, notePendingUpstreamResponseHeaders, recordAdapterReasoning, recordAdapterTier } from "../request-log";
+import { notePendingUpstreamResponseHeaders, recordAdapterReasoning, recordAdapterTier } from "../request-log";
 import { assignNativeLogConversationId, normalizeLogConversationId } from "../request-log-conversation";
 import { attemptAccountChanged } from "../request-log-account-rotation";
 import { rememberResponseState } from "../../responses/state";
@@ -96,6 +95,7 @@ export async function executeResponsesSidecars(
     | "anthropicPoolFailovers"
     | "anthropicSessionKey"
     | "commitResolvedOAuthSelection"
+    | "applyAnthropicPoolFailover"
     | "resolveSelectionAdapter"
     | "resolveCopilotSelection"
     | "oauthDispatch"
@@ -121,6 +121,7 @@ export async function executeResponsesSidecars(
     currentAnthropicRouteDecision,
     anthropicSessionKey,
     commitResolvedOAuthSelection,
+    applyAnthropicPoolFailover,
     resolveSelectionAdapter,
     resolveCopilotSelection,
     oauthDispatch,
@@ -432,14 +433,10 @@ export async function executeResponsesSidecars(
         // carries none, and getAnthropicPoolAccessToken is what enforces its fail-closed
         // local-cli credential rule. Both existing Anthropic rotation sites apply the token the
         // same way.
+        const previousAccountId = transportState.anthropicPoolAccountId!;
         const admitted = await commitResolvedOAuthSelection(await anthropicRoutingFor(anthropicInstance).getAnthropicPoolAccessSnapshot(nextAccountId), { intent: "serve" });
         if (!admitted) throw new Error("OAuth selection changed during recovery");
-        transportState.anthropicPoolAccountId = admitted.accountId;
-        transportState.anthropicPoolFailovers += 1;
-        route.provider = { ...route.provider, apiKey: admitted.accessToken };
-        noteAnthropicRecoveryAffinity(logCtx, anthropicInstance, logCtx.provider, admitted.accountId, originalResponse?.status ?? 429, originalResponse?.headers ?? responseHeaders);
-        logCtx.provider = formatAnthropicProviderForLog(anthropicInstance, admitted.accountId, config);
-        logCtx.anthropicInstance = anthropicInstance;
+        applyAnthropicPoolFailover(previousAccountId, admitted, originalResponse?.status, originalResponse?.headers ?? responseHeaders);
       } catch {
         hop.permit?.release();
         return null;

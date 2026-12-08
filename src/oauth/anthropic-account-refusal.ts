@@ -72,7 +72,7 @@ export function bindAnthropicRefusalCredentialForSend(response: Response, owner:
   const move = owner.sessionKey ? anthropicSessionMovesFor(owner.provider).served(owner.sessionKey, owner.accountId, Date.now(), owner.startedAt) : undefined;
   const routing = anthropicRoutingFor(owner.provider);
   if (move) routing.moveAnthropicSessionAffinity(owner.sessionKey, move.from, move.to, move.resetGeneration);
-  if (owner.sessionKey) routing.confirmAnthropicSessionAffinity(owner.sessionKey, owner.accountId);
+  if (owner.sessionKey) routing.confirmAnthropicSessionAffinity(owner.sessionKey, owner.accountId, Date.now(), owner.model);
 }
 
 /** Preserve the original send proof across internal error normalization, without renewing it. */

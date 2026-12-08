@@ -6,8 +6,14 @@ import { normalizeRecordedClient, type UsageClient } from "../usage/client";
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
 import { KEY_ACCOUNT_LOG_LABEL_RE, codexPoolAccountLogLabel } from "../codex/account-label";
 import { MAIN_CODEX_ACCOUNT_ID } from "../codex/account-id";
-import { attemptAccountChanged, noteAnthropicRecoveryAffinity, noteAnthropicSelectionAffinity, sealRequestAttemptIdentity } from "./request-log-account-rotation";
-export { noteAnthropicRecoveryAffinity, noteAnthropicSelectionAffinity, sealRequestAttemptIdentity };
+import {
+  applyAnthropicRecoveryAttribution, attemptAccountChanged, classifyAnthropicRecoveryOutcome,
+  describeAnthropicSelectionAffinity, noteAnthropicSelectionAffinity, sealRequestAttemptIdentity,
+} from "./request-log-account-rotation";
+export {
+  applyAnthropicRecoveryAttribution, classifyAnthropicRecoveryOutcome,
+  describeAnthropicSelectionAffinity, noteAnthropicSelectionAffinity, sealRequestAttemptIdentity,
+};
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
 import { attemptLocalRefusalOf, type CodexLocalRefusalCode } from "../codex/local-refusal";
 import {
@@ -211,6 +217,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   accountLogLabel?: string;
   /** Hash-only prefix shape of a Claude Code Messages request (src/server/claude-request-shape.ts). */
   claudeRequestShape?: ClaudeRequestShape;
+  /** True when the route's caching is optional and uncached turns before the first cache read should not count as breaks. */
+  observeCacheBeforeJudge?: true;
   /**
    * The model a prompt-cache history is kept per, for a lane whose `model` is not one. The Antigravity
    * pass-through logs the RPC method as `model`, so it starts this at null (no history is judged) and

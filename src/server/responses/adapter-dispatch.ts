@@ -34,7 +34,7 @@ import {
   recordAdapterReasoning,
   recordAdapterTier,
   sealRequestAttemptIdentity,
-  recordAttemptCredentialSource, notePendingUpstreamResponseHeaders, noteAnthropicRecoveryAffinity,
+  recordAttemptCredentialSource, notePendingUpstreamResponseHeaders,
 } from "../request-log";
 import { anthropicPoolCooldownResponse, clientCancelledResponse, readDisplaySafeErrorText } from "./core-errors";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
@@ -84,7 +84,6 @@ import {
   AnthropicAccountCooldownError,
   ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
   anthropicRoutingFor,
-  formatAnthropicProviderForLog,
 } from "../../oauth/anthropic-routing";
 import {
   isGenericOAuthFailoverEnabled,
@@ -169,6 +168,7 @@ export async function prepareAdapterExchange(
     | "anthropicPoolFailovers"
     | "anthropicSessionKey"
     | "commitResolvedOAuthSelection"
+    | "applyAnthropicPoolFailover"
     | "genericFailoverAccountId"
     | "genericFailovers"
     | "genericFailoverLimit"
@@ -211,6 +211,7 @@ export async function prepareAdapterExchange(
     currentAnthropicRouteDecision,
     anthropicSessionKey,
     commitResolvedOAuthSelection,
+    applyAnthropicPoolFailover,
     applyFailoverSnapshot,
   } = transportState;
   const {
@@ -1403,15 +1404,12 @@ export async function prepareAdapterExchange(
           break;
         }
         try {
+          const previousAccountId = transportState.anthropicPoolAccountId!;
           const admitted = await commitResolvedOAuthSelection(await anthropicRoutingFor(anthropicInstance).getAnthropicPoolAccessSnapshot(nextAccountId), { intent: "serve" });
           if (!admitted) throw new Error("OAuth selection changed during recovery");
           try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
-          transportState.anthropicPoolAccountId = admitted.accountId; transportState.anthropicPoolFailovers += 1;
-          route.provider = { ...route.provider, apiKey: admitted.accessToken };
           invalidateSameTargetRequest();
-          noteAnthropicRecoveryAffinity(logCtx, anthropicInstance, logCtx.provider, admitted.accountId, upstreamResponse.status, upstreamResponse.headers);
-          logCtx.provider = formatAnthropicProviderForLog(anthropicInstance, admitted.accountId, config);
-          logCtx.anthropicInstance = anthropicInstance;
+          applyAnthropicPoolFailover(previousAccountId, admitted, upstreamResponse.status, upstreamResponse.headers);
           transportState.activeAdapter = resolveSelectionAdapter(
             resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
             config.cacheRetention,

@@ -238,6 +238,13 @@ text, headers, and any key name or mode the caller chose outside those lists are
 `request`'s direct members only when no session was found, never throws, and leaves the forwarded bytes
 untouched. `tests/server/agy-unlabelled-shape.test.ts` covers it.
 
+For non-monitoring generation calls, `agyBodyView` also runs `extractAgyOpeningShape` over the decoded body
+without copying prompt text, computing 16-hex SHA-256 digests of `request.systemInstruction`, `request.tools`,
+and `request.contents[0]` plus the `contents` item count into `claudeRequestShape` alongside `observeCacheBeforeJudge: true`.
+Uncached models before any observed cache read continue to classify as `unknown/no_observed_cache_read`, while
+breaks after a held cache report `tools_changed`, `system_changed`, `first_message_changed`, or `prompt_shrunk`
+instead of `opening_unknown`.
+
 ## Calls that name no session
 
 agy 1.5.16 sends its `agent_monitoring` generate calls with no labels and no `sessionId`, and builds their

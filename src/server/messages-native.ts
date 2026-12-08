@@ -129,7 +129,6 @@ import { messagesSecondaryInstanceUnavailable } from "./messages-native-selector
 import { guardNativeMessagesEmptyToolCatalog, nativeMessagesClientToolName, nativeMessagesInlineToolNames } from "./messages-native-tool-guard";
 import { UNDECLARED_TOOL_CALL_ERROR_CODE, undeclaredToolCallMessage } from "./responses-undeclared-tool-guard";
 import {
-  applyNativeOAuthBindingAttribution,
   nativeOAuthBindingIsCurrent,
   NativeOAuthSelectionChangedError,
   NativeOAuthModelRouteError,
@@ -444,6 +443,28 @@ export function handleNativeMessages(options: HandleNativeMessagesOptions): Prom
   return runNativeMessagesAttempt(execution, attemptHandle);
 }
 
+function applyNativeOAuthLogIdentity(
+  logCtx: RequestLogContext,
+  providerName: string,
+  oauthBinding: NativeOAuthBinding,
+  config: OcxConfig,
+): void {
+  logCtx.provider = formatAnthropicProviderForLog(providerName, oauthBinding.snapshot.accountId, config);
+  if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
+  else delete logCtx.affinity;
+  if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
+  else delete logCtx.affinityReason;
+  if (oauthBinding.poolMove) {
+    logCtx.poolMove = {
+      from: formatAnthropicProviderForLog(providerName, oauthBinding.poolMove.fromAccountId, config),
+      to: logCtx.provider,
+      cause: oauthBinding.poolMove.cause,
+    };
+  } else {
+    delete logCtx.poolMove;
+  }
+}
+
 /** The client retry delay a quota hold advertises, and the delay the routing owner proves the refused account stays excluded past. */
 const QUOTA_RETRY_HINT_DELAY_MS = 1_000;
 
@@ -642,8 +663,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   let activeProvider: OcxProviderConfig = oauthBinding ? oauthProvider(oauthBinding) : route.provider;
   stampApiKeyAccountLabel(logCtx, route.providerName, activeProvider);
   if (oauthBinding) {
-    logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
-    applyNativeOAuthBindingAttribution(logCtx, oauthBinding);
+    applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
   }
   const spendTracker = sendBudget ? undefined : attachRequestSpendTracker(req, logCtx);
   const physicalBudget = sendBudget ?? createInferenceSendBudget(req, logCtx);
@@ -801,8 +821,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
                   throw new NativeOAuthSelectionChangedError();
                 }
                 rebuildFor(oauthProvider(oauthBinding));
-                logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
-                applyNativeOAuthBindingAttribution(logCtx, oauthBinding);
+                applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
               }
             } else {
               for (let attempt = 0; !providerApiKeySelectionIsCurrent(config, route.providerName, activeProvider); attempt++) {
@@ -853,7 +872,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
             let sent = false;
             const commitSend = () => {
               if (init.signal?.aborted) throw init.signal.reason;
-              sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot, readOnlyAffinity ? null : sessionKey) : null;
+              sendOwner = snapshot ? captureAnthropicPhysicalSendOwnership(snapshot, readOnlyAffinity ? null : sessionKey, route.modelId) : null;
               if (snapshot && !sendOwner) throw new NativeOAuthSelectionChangedError();
               // Capture before either accounting path so this request retains its start policy.
               if (spendReport.beforeSend && !spendReport.beforeSend()) {
@@ -1102,7 +1121,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget,
           sessionKey, model: route.modelId, candidateAccountId: nextAccountId,
           previousAccountId: sendingBinding.snapshot.accountId,
-          previousLogProvider: sendingBinding.poolMove?.from ?? refusedLogProvider,
+          previousPoolMoveFromAccountId: sendingBinding.poolMove?.fromAccountId ?? sendingBinding.snapshot.accountId,
           recoveryStatus: response.status, recoveryHeaders: response.headers,
           expectedRecoverySelection: sendingBinding.selection,
           expectedRecoveryRouteDecision: sendingBinding.routeDecision, expectedAffinityResetGeneration: sendingBinding.affinityResetGeneration,
@@ -1110,8 +1129,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         });
         oauthFailovers++;
         rebuildFor(oauthProvider(oauthBinding));
-        logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
-        applyNativeOAuthBindingAttribution(logCtx, oauthBinding);
+        applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
         response = await send(recovery);
       } catch (error) {
         const cause = error instanceof UpstreamRetryEvidenceError ? error.cause : error;
@@ -1119,8 +1137,8 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
           && sendingBinding.affinityResetGeneration !== anthropicRoutingFor(sendingBinding.instance).affinityResetGeneration()) {
           oauthBinding = sendingBinding;
           activeProvider = refusedProvider;
+          applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
           logCtx.provider = refusedLogProvider;
-          applyNativeOAuthBindingAttribution(logCtx, oauthBinding);
           const fallback = new Response(null, { status: response.status, headers: response.headers });
           carryAnthropicRefusalCredential(response, fallback);
           response = fallback;

@@ -163,6 +163,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
       promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
       startedAt: input.startedAt ?? finishedAt, finishedAt,
       ...(shape ? { shape } : {}),
+      ...(logCtx?.observeCacheBeforeJudge ? { observeCacheBeforeJudge: true } : {}),
     })
     : undefined;
   // Why this turn's conversation moved onto another account, when it did. The verdict can read
