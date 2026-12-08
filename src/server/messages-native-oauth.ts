@@ -133,8 +133,8 @@ export interface NativeOAuthBindingOptions {
   expectedAffinityResetGeneration?: number;
   /** Read parent session affinity without touching, binding, or mutating base/store/RR state (count_tokens, subagents). */
   readOnlyAffinity?: boolean;
-  /** Allow retiring exhausted family affinities and pinning replacements (enabled for subagents, disabled for count_tokens). */
-  allowFamilyAffinity?: boolean;
+  /** Allow binding/retiring per-family overrides even while `readOnlyAffinity` keeps parent base affinity read-only (real subagents, never count_tokens). */
+  allowFamilyAffinityBind?: boolean;
 }
 
 /** Compatibility entrypoint: the original instance only. */
@@ -175,7 +175,7 @@ export async function resolveNativeOAuthBindingForInstance(
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
     const routingOpts = options.readOnlyAffinity
-      ? { readOnly: true, ...(options.allowFamilyAffinity ? { allowFamilyAffinity: true } : {}) }
+      ? { readOnly: true, ...(options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : {}) }
       : undefined;
     const dispatchSelection = recoveryAccountId
       ? undefined
@@ -273,7 +273,7 @@ export async function resolveNativeOAuthBindingForInstance(
         const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
           if (sessionKey) {
-            if (skipStoreCommit && allowFamilyBind && model && (!options.readOnlyAffinity || options.allowFamilyAffinity)) {
+            if (skipStoreCommit && allowFamilyBind && model && (!options.readOnlyAffinity || options.allowFamilyAffinityBind)) {
               routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
             } else if (!options.readOnlyAffinity && recordRecoveryDetourHome && poolMove) {
               routing.recordAnthropicDetourOrigin(sessionKey, recordRecoveryDetourHome, candidate.accountId, poolMove.cause, model);

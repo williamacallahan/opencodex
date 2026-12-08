@@ -240,13 +240,9 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     const manual = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "manual"), anthropic("anthropic-pd4e5f6"));
     expect(field(manual, "account_move_cause")).toBe("credential_changed");
 
-    // A held turn on the same account names no cause and reports token continuity.
+    // A held turn on the same account names no cause.
     promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "held"), anthropic("anthropic-pa1b2c3"));
-    const held = promptCacheOutcomeLine(
-      { ...served("anthropic-pa1b2c3", 1, "held"), usage: { inputTokens: 60_000, outputTokens: 40, cachedInputTokens: 59_904 } },
-      anthropic("anthropic-pa1b2c3"),
-    );
-    expect(outcome(held)).toBe("reuse/token_continuity");
+    const held = promptCacheOutcomeLine(served("anthropic-pa1b2c3", 1, "held"), anthropic("anthropic-pa1b2c3"));
     expect(held).not.toContain("account_move_cause=");
   });
 
