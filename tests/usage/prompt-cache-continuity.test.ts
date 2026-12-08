@@ -246,6 +246,30 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(held).not.toContain("account_move_cause=");
   });
 
+  test("a read-only placement between turns is the pool's move, not a credential change", () => {
+    const anthropic = (provider: string, extra: Partial<RequestLogContext> = {}) => ({
+      model: "claude-sonnet-5-5", provider, claudeRequestShape: shape("a".repeat(16)), ...extra,
+    });
+    const served = (provider: string, startMinute: number, conversationId: string) => turn({
+      provider, requestedModel: "claude-sonnet-5-5", servedModel: "claude-sonnet-5-5",
+      prompt: 60_000, cached: 0, startMinute, conversationId,
+    });
+    // A subagent or count_tokens request resolves affinity read-only, so it never owns the seat
+    // it is placed on: a new seat between its turns is the pool placing it, not a credential event.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "read-only"),
+      anthropic("anthropic-pa1b2c3", { affinityReadOnly: true }));
+    const placed = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "read-only"),
+      anthropic("anthropic-pd4e5f6", { affinity: "new_bind", affinityReason: "healthy", affinityReadOnly: true }));
+    expect(field(placed, "account_move_cause")).toBe("pool_placement");
+    expect(field(placed, "account_move_class")).toBe("pool");
+
+    // The same account change on a request that owns its seat stays a credential event.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "owned"), anthropic("anthropic-pa1b2c3"));
+    const owned = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "owned"), anthropic("anthropic-pd4e5f6"));
+    expect(field(owned, "account_move_cause")).toBe("credential_changed");
+    expect(field(owned, "account_move_class")).toBe("credential");
+  });
+
   test("a pool move names its cause only when it matches the observed seats", () => {
     const seat = (accountLogLabel: string, poolMove?: RequestLogContext["poolMove"]) => ({
       model: "claude-sonnet-5-5", provider: "anthropic", accountLogLabel, claudeRequestShape: shape("a".repeat(16)), ...(poolMove ? { poolMove } : {}),

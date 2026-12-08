@@ -629,6 +629,9 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   const claudeAgentId = claudeCodeAgentId(req.headers);
   const isSubagent = claudeAgentId !== undefined;
   const readOnlyAffinity = isCountTokens || isSubagent;
+  // A read-only request never owns the seat it is placed on, so an account change between its
+  // turns is the pool's placement, not a credential event on the conversation.
+  logCtx.affinityReadOnly = readOnlyAffinity;
   const allowFamilyAffinityBind = !isCountTokens;
   const recordDetour = isSubagent && !isCountTokens;
   const routingBindingOpts = {

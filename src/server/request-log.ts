@@ -311,6 +311,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   affinity?: CodexAffinityMove;
   /** Why the binding was kept, moved, or released (#4546). */
   affinityReason?: CodexAffinityReason;
+  /** The request resolved affinity read-only (a subagent or count_tokens), so it cannot own the seat it is placed on. */
+  affinityReadOnly?: boolean;
   /** The first local refusal when the final check replaced the selected seat; the replacement served the turn. */
   seatRefusal?: CodexLocalRefusalCode;
   /**

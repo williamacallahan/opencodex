@@ -184,13 +184,15 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   // A pool decision counts only when the resolve that made it moved this conversation off the same seat onto the serving one.
   const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === servingAccount
     ? logCtx.poolMove.cause : undefined;
-  const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "credential_changed" | undefined = moveFrom === undefined ? undefined
+  const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "pool_placement" | "credential_changed" | undefined = moveFrom === undefined ? undefined
     : logCtx?.affinityReason === "unusable"
       ? "credential_changed"
       : poolMove
         ?? (transientDetourMove ? "pool_transient_detour"
           : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince ? "pool_usage_limit"
-          : "credential_changed");
+          : logCtx?.affinityReadOnly === true && logCtx?.affinity === "new_bind" && logCtx?.affinityReason === "healthy"
+            ? "pool_placement"
+            : "credential_changed");
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
       expected_cached_tokens: estimate.expected_cached_tokens,
@@ -246,6 +248,9 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["break_streak", breakStreak],
     // Why the conversation's serving account changed on this turn; absent while it held.
     ["account_move_cause", accountMoveCause],
+    // The one classification a consumer needs: a pool placement or release stays quiet, and only a
+    // credential change pages. Derived here so no rule re-lists the pool causes.
+    ["account_move_class", accountMoveCause === undefined ? undefined : accountMoveCause === "credential_changed" ? "credential" : "pool"],
     // The account that served the turn, for providers whose provider_id does not carry one (the
     // Antigravity pass-through), and the harness session where no conversation id exists: a
     // conversation key served by two accounts lost its prompt cache at the provider.
