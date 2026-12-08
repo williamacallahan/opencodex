@@ -424,20 +424,25 @@ export class PromptCacheReuseLedger {
     if (unreachable) return this.#result(send, "unknown", pending.prefix.breakpoints.length ? "lookback_gap" : "breakpoints_removed");
     const conversation = this.#conversation(send);
     if (conversation !== undefined) {
-      let latestAnchor: Anchor | undefined;
+      let latestPredecessor: Anchor | undefined;
       let prefixChanged = false;
       for (const id of this.#conversations.get(conversation) ?? []) {
         const anchor = this.#records.get(id)!;
-        if (anchor.readySequence < send.sequence && anchor.dispatchSequence < send.sequence) {
-          if (!latestAnchor || anchor.dispatchSequence > latestAnchor.dispatchSequence) latestAnchor = anchor;
-          if (pending.prefix.positions[anchor.position.index]?.digest !== anchor.position.digest) prefixChanged = true;
+        if (anchor.readySequence >= send.sequence || anchor.dispatchSequence >= send.sequence) continue;
+        if (latestPredecessor === undefined || anchor.dispatchSequence > latestPredecessor.dispatchSequence) {
+          latestPredecessor = anchor;
+        }
+        if (pending.prefix.positions[anchor.position.index]?.digest !== anchor.position.digest) {
+          prefixChanged = true;
         }
       }
-      if (prefixChanged && latestAnchor) {
-        // The prefix changed, but a different serving account on the latest predecessor is still an
-        // account move: report it beside the verdict so the alert counts only real handoffs.
+      if (prefixChanged && latestPredecessor !== undefined) {
+        // The prefix changed, so compare against the conversation's newest predecessor rather than
+        // an older pre-handoff anchor; only a change from the newest serving account is a move.
         return this.#result(send, "unknown", "prefix_changed", undefined,
-          latestAnchor.account !== send.account ? { account: latestAnchor.account, since: latestAnchor.dispatchedAt } : undefined);
+          latestPredecessor.account !== send.account
+            ? { account: latestPredecessor.account, since: latestPredecessor.dispatchedAt }
+            : undefined);
       }
     }
     for (const [other, observation] of this.#pending) {

@@ -166,14 +166,14 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
       ...(logCtx?.observeCacheBeforeJudge ? { observeCacheBeforeJudge: true } : {}),
     })
     : undefined;
+  const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
   // Why this turn's conversation moved onto another account, when it did. The verdict can read
   // `expired` or `prefix_changed` instead of `credential_changed`, so the move is reported on its
   // own: a release the pool recorded for the previous seat is the pool working as designed, and
   // anything else is the conversation's own account change. The prefix ledger names the move for
   // first-party sends whose request shape is unavailable to the token estimate (the translated
-  // Claude lanes) or when it owns the verdict (`credential_changed`); when the token estimate
-  // supersedes a non-owned `unknown` verdict, its own per-transcript move answer is authoritative.
-  const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
+  // Claude lanes) or when the ledger owns the verdict; once the shaped estimate takes ownership,
+  // its per-transcript predecessor alone decides whether the account changed.
   const moveFrom = estimated ? estimate.account_move_from : (estimate?.account_move_from ?? ledgerReuse.account_move_from);
   const moveSince = estimated ? estimate.account_move_since : (estimate?.account_move_since ?? ledgerReuse.account_move_since);
   const releasedAt = moveFrom === undefined ? undefined : poolSeatReleaseAt(moveFrom, finishedAt);

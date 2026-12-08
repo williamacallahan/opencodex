@@ -160,7 +160,11 @@ describe("native prompt cache observation paths", () => {
     expect(unexpectedNetwork).toBe(0);
   });
 
+<<<<<<< HEAD
   async function send(raw = JSON.stringify(requestBody()), path = "/strict/v1/messages", extraHeaders?: Record<string, string>) {
+=======
+  async function send(raw = JSON.stringify(requestBody()), path = "/strict/v1/messages", extraHeaders: Record<string, string> = {}) {
+>>>>>>> origin/main
     const context: RequestLogContext = { model: "", provider: "" };
     const request = new Request(`http://localhost${path}`, { method: "POST", body: raw,
       headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", ...extraHeaders }, signal: AbortSignal.timeout(5000) });
@@ -170,7 +174,11 @@ describe("native prompt cache observation paths", () => {
     expect(response.status).toBe(200);
     return { context, bytes, line: lines.at(-1)! };
   }
+<<<<<<< HEAD
   async function warm(raw = JSON.stringify(requestBody(true)), path = "/strict/v1/messages", read = 0, extraHeaders?: Record<string, string>) {
+=======
+  async function warm(raw = JSON.stringify(requestBody(true)), path = "/strict/v1/messages", read = 0, extraHeaders: Record<string, string> = {}) {
+>>>>>>> origin/main
     respond = () => streamingReply(read, 2048 - read);
     // The public result is intentionally unknown while the worker is unfinished.
     // Poll only this local fixture's observable outcome, under a fixed request/deadline cap.
@@ -574,28 +582,47 @@ describe("native prompt cache observation paths", () => {
     expect(retainedObservations()).toBe(0);
   });
 
-  test("sibling subagent transcripts in one session do not emit bogus credential_changed across accounts", async () => {
-    const sessionHeaders = (agentId: string) => ({
-      "x-claude-code-session-id": "shared-session-subagents",
-      "x-claude-code-agent-id": agentId,
-    });
-    const subABody = JSON.stringify({
+  test("a sibling subagent on another account does not leak account_move_cause through a shaped estimate", async () => {
+    const sharedSession = "shared-subagent-session";
+    const agentABody = JSON.stringify({
       ...requestBody(true),
-      messages: [{ role: "user", content: [{ type: "text", text: "subagent alpha context ".repeat(500), cache_control: marker }] }],
+      messages: [{ role: "user", content: [{ type: "text", text: "agent-a context ".repeat(500), cache_control: marker }] }],
     });
-    const subBBody = JSON.stringify({
+    const agentBFirstBody = JSON.stringify({
       ...requestBody(true),
-      messages: [{ role: "user", content: [{ type: "text", text: "subagent beta context ".repeat(500), cache_control: marker }] }],
+      messages: [{ role: "user", content: [{ type: "text", text: "agent-b context ".repeat(500), cache_control: marker }] }],
     });
-    await warm(subABody, "/hybrid/v1/messages", 0, sessionHeaders("subagent-alpha"));
+    const agentBSecondBody = JSON.stringify({
+      ...requestBody(true),
+      messages: [{ role: "user", content: [{ type: "text", text: "agent-b turn-2 context ".repeat(500), cache_control: marker }] }],
+    });
+    // Warm agent-a on accountIds[1] so PromptCacheReuseLedger holds a finalized anchor under sharedSession.
+    await warm(agentABody, "/strict/v1/messages", 0, {
+      "x-claude-code-session-id": sharedSession,
+      "x-claude-code-agent-id": "agent-a",
+    });
 
-    // Move active routing to account A for a brand-new sibling subagent transcript in the same session.
+    // Switch the active account to accountIds[0] for a brand-new sibling subagent sharing sharedSession.
+    await setAccountPaused("anthropic", accountIds[1]!, true);
     await setAccountPaused("anthropic", accountIds[0]!, false);
     await setActiveAccount("anthropic", accountIds[0]!);
-    await setAccountPaused("anthropic", accountIds[1]!, true);
+    forgetAnthropicFailoverQuorum();
     respond = () => streamingReply(0, 2048);
-    const subBFirst = await send(subBBody, "/hybrid/v1/messages", sessionHeaders("subagent-beta"));
-    expect(subBFirst.line).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
-    expect(subBFirst.line).not.toContain("account_move_cause=");
+
+    const siblingFirst = await send(agentBFirstBody, "/strict/v1/messages", {
+      "x-claude-code-session-id": sharedSession,
+      "x-claude-code-agent-id": "agent-b",
+    });
+    expect(siblingFirst.line).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
+    expect(siblingFirst.line).not.toContain("account_move_cause=");
+
+    // A follow-up turn for agent-b on the same accountIds[0] with a changed prefix stays on-account.
+    respond = () => streamingReply(2048, 0);
+    const siblingSecond = await send(agentBSecondBody, "/strict/v1/messages", {
+      "x-claude-code-session-id": sharedSession,
+      "x-claude-code-agent-id": "agent-b",
+    });
+    expect(siblingSecond.line).toContain("reuse_expectation=reuse reuse_reason=token_continuity");
+    expect(siblingSecond.line).not.toContain("account_move_cause=");
   });
 });

@@ -229,16 +229,36 @@ describe("prompt cache reuse evidence", () => {
     expect(result.account_move_since).toBe(0);
   });
 
-  test("a prefix change on another account still names the account move", async () => {
+  test("a prefix change on another account still names the account move, and later same-account turns do not repeat it", async () => {
     const { ledger, send, fill, ready, time } = fixture();
     const account = (id: string) => `oauth:anthropic:${id}:1`;
     const domain = (id: string) => classifyCredential({ credentialId: id, provider: "anthropic", workspaceId: "org" }).cacheDomain;
     (await fill((await prompt()), { account: account("acct-a"), cacheDomain: domain("acct-a"), conversation: "thread" }));
     time(3600000);
     const moved = send({ account: account("acct-b"), cacheDomain: domain("acct-b"), conversation: "thread" });
-    (await ready(moved, (await prompt("changed")), 0, 0));
+    (await ready(moved, (await prompt("changed")), 0, 5000));
     const result = outcome(ledger, moved, "unknown", "prefix_changed");
     expect(result.account_move_from).toBe(`anthropic-${fallbackCodexAccountLogLabel("acct-a")}`);
+    expect(result.account_move_since).toBe(0);
+    ledger.reconcileUsage(moved, { read: 0, write: 5000 });
+    ledger.releaseSend(moved);
+
+    // A later finalized prefix-changed turn on acct-b compares against acct-b's newest anchor, not stale acct-a.
+    time(7200000);
+    const stayed = send({ account: account("acct-b"), cacheDomain: domain("acct-b"), conversation: "thread" });
+    (await ready(stayed, (await prompt("changed-again")), 0, 5000));
+    const stayedResult = outcome(ledger, stayed, "unknown", "prefix_changed");
+    expect(stayedResult.account_move_from).toBeUndefined();
+    ledger.reconcileUsage(stayed, { read: 0, write: 5000 });
+    ledger.releaseSend(stayed);
+
+    // A subsequent move off acct-b onto acct-c names acct-b and its newest dispatch timestamp.
+    time(10800000);
+    const movedAgain = send({ account: account("acct-c"), cacheDomain: domain("acct-c"), conversation: "thread" });
+    (await ready(movedAgain, (await prompt("changed-third")), 0, 5000));
+    const movedAgainResult = outcome(ledger, movedAgain, "unknown", "prefix_changed");
+    expect(movedAgainResult.account_move_from).toBe(`anthropic-${fallbackCodexAccountLogLabel("acct-b")}`);
+    expect(movedAgainResult.account_move_since).toBe(7200000);
   });
 
   test("a later prefix change on the new seat uses the latest predecessor and does not blame an older anchor", async () => {
