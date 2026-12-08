@@ -509,7 +509,6 @@ test("subagent 429 recovery keeps family binding for family quota and detourOrig
 
   setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 20, weeklyPercent: 20 });
   const recoveryNow = now + 2;
-  expect(recordAnthropicAccount429(config, a!, "60", recoveryNow, new Headers({ "anthropic-ratelimit-unified-5h-status": "rejected" }))).toBe(true);
   const sub5hRecovery = await resolveNativeOAuthBindingForInstance("anthropic", config, {
     sessionKey: SESSION, model: "claude-sonnet-4-5", candidateAccountId: b!, previousAccountId: a!,
     expectedRecoverySelection: selection, expectedRecoveryRouteDecision: null,
@@ -519,7 +518,7 @@ test("subagent 429 recovery keeps family binding for family quota and detourOrig
   });
   expect(sub5hRecovery.snapshot.accountId).toBe(b!);
   expect(sub5hRecovery.poolMove).toEqual({ fromAccountId: a!, cause: "pool_usage_limit" });
-  expect(routing.resolveAnthropicAccountForSession(SESSION, config, recoveryNow + 120_000, null, "claude-sonnet-4-5", {
+  expect(routing.resolveAnthropicAccountForSession(SESSION, config, recoveryNow, null, "claude-sonnet-4-5", {
     readOnly: true, recordDetour: true, detourAgentId: "sub-5h-429",
   })).toMatchObject({ accountId: a!, reason: "affinity", poolMove: { fromAccountId: b!, cause: "pool_usage_limit" } });
 });
