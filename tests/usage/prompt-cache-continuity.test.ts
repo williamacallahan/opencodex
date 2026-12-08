@@ -632,6 +632,41 @@ describe("Codex pool routing account_move_cause attribution", () => {
       affinityReason: "unusable",
     });
     expect(field(explicitUnusable, "account_move_cause")).toBe("credential_changed");
+
+    // A bystander seat release on the detour account (>= moveSince) must NOT override /agy or Codex transient detour return-home.
+    promptCacheOutcomeLine(turn({
+      provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel: "gemini-3.8-flash",
+      prompt: 80_000, cached: 0, startMinute: 6, conversationId: "agy-bystander-return",
+    }), {
+      model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o222222",
+      cacheHistoryModel: "gemini-3.8-flash", claudeRequestShape: shape("tools-d"),
+    });
+    recordPoolSeatRelease("o222222", T0 + 6 * MINUTE + 10_000);
+    const agyDetourReturn = promptCacheOutcomeLine(turn({
+      provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel: "gemini-3.8-flash",
+      prompt: 80_000, cached: 0, startMinute: 7, conversationId: "agy-bystander-return",
+    }), {
+      model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o111111",
+      cacheHistoryModel: "gemini-3.8-flash", claudeRequestShape: shape("tools-d"),
+      affinity: "reused", affinityReason: "healthy", returnedFromTransientDetourAccount: "o222222",
+    });
+    expect(field(agyDetourReturn, "account_move_cause")).toBe("pool_transient_detour");
+
+    promptCacheOutcomeLine(turn({
+      provider: "openai-pa11111", requestedModel: "gpt-5.4", servedModel: "gpt-5.4",
+      prompt: 80_000, cached: 0, startMinute: 8, conversationId: "codex-bystander-return",
+    }), {
+      model: "gpt-5.4", provider: "openai-pa11111", cacheHistoryModel: "gpt-5.4", claudeRequestShape: shape("tools-e"),
+    });
+    recordPoolSeatRelease("openai-pa11111", T0 + 8 * MINUTE + 10_000);
+    const codexDetourReturn = promptCacheOutcomeLine(turn({
+      provider: "openai-pb22222", requestedModel: "gpt-5.4", servedModel: "gpt-5.4",
+      prompt: 80_000, cached: 0, startMinute: 9, conversationId: "codex-bystander-return",
+    }), {
+      model: "gpt-5.4", provider: "openai-pb22222", cacheHistoryModel: "gpt-5.4", claudeRequestShape: shape("tools-e"),
+      affinity: "rebound", affinityReason: "transient_hold_expired",
+    });
+    expect(field(codexDetourReturn, "account_move_cause")).toBe("pool_transient_detour");
   });
 
   test("observeCacheBeforeJudge preserves no_observed_cache_read before held cache and reports real break_cause afterward", () => {

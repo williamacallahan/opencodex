@@ -186,9 +186,9 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     : logCtx?.affinityReason === "unusable"
       ? "credential_changed"
       : poolMove
-        ?? (releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince
-          ? "pool_usage_limit"
-          : transientDetourMove ? "pool_transient_detour" : "credential_changed");
+        ?? (transientDetourMove ? "pool_transient_detour"
+          : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince ? "pool_usage_limit"
+          : "credential_changed");
   const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,

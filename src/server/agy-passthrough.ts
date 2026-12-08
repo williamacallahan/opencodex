@@ -1094,6 +1094,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     let activeAccountId = choice.accountId;
     let hasLiveWarmPinDetour = Boolean(agyDecision.detour);
     let coldFallbackDetour = false;
+    let pendingColdRebindFrom: string | undefined;
     let pendingDetourOrigin: { readonly pinnedAccountId: string; readonly detourAccountId: string } | undefined =
       hasLiveWarmPinDetour && agyDecision.poolMove
         ? { pinnedAccountId: agyDecision.poolMove.fromAccountId, detourAccountId: activeAccountId }
@@ -1121,11 +1122,16 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         quotaLogin = agyLogin(activeAccountId);
         if (agyDecision.warmPinned || hasLiveWarmPinDetour) {
           const boundFrom = agyDecision.warmPinned ? failedAccountId : (pendingDetourOrigin?.pinnedAccountId ?? agyDecision.poolMove?.fromAccountId ?? failedAccountId);
+          const moveFrom = agyDecision.returnedFromDetourAccountId ?? agyDecision.poolMove?.fromAccountId ?? boundFrom;
           pendingDetourOrigin = { pinnedAccountId: boundFrom, detourAccountId: alternateId };
           hasLiveWarmPinDetour = true;
-          agyDecision = { detour: true, poolMove: { fromAccountId: boundFrom, cause: "pool_transient_detour" } };
+          agyDecision = {
+            detour: true,
+            ...(agyDecision.returnedFromDetourAccountId ? { returnedFromDetourAccountId: agyDecision.returnedFromDetourAccountId } : {}),
+            poolMove: { fromAccountId: moveFrom, cause: "pool_transient_detour" },
+          };
         } else {
-          rebindAgyFallbackAccount({ session: body.session, callerKey: caller, fromAccountId: failedAccountId, toAccountId: alternateId });
+          pendingColdRebindFrom ??= failedAccountId;
           const priorFrom = agyDecision.poolMove?.fromAccountId ?? agyDecision.returnedFromDetourAccountId ?? failedAccountId;
           const priorCause = agyDecision.poolMove?.cause ?? "pool_transient_detour";
           coldFallbackDetour = priorCause === "pool_transient_detour";
@@ -1332,7 +1338,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
                   const boundFrom = pendingDetourOrigin?.pinnedAccountId ?? agyDecision.poolMove?.fromAccountId;
                   if (boundFrom) pendingDetourOrigin = { pinnedAccountId: boundFrom, detourAccountId: alternateId };
                 } else {
-                  rebindAgyFallbackAccount({ session: body.session, callerKey: caller, fromAccountId: previousAccountId, toAccountId: alternateId });
+                  pendingColdRebindFrom ??= previousAccountId;
                 }
                 logCtx.accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
                 delete logCtx.returnedFromTransientDetourAccount;
@@ -1361,11 +1367,20 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       return refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable", {}, true);
     }
 
-    // Record/clear /agy detour origin strictly after upstream 2xx so failed detours never clobber valid provenance.
+    // Record/clear /agy detour origin and apply cold fallback affinity strictly after upstream 2xx
+    // so failed detours or failed fallback candidates never clobber valid provenance or move pins.
     if (upstream.status >= 200 && upstream.status < 300) {
+      if (pendingColdRebindFrom && pendingColdRebindFrom !== activeAccountId) {
+        rebindAgyFallbackAccount({
+          session: body.session,
+          callerKey: caller,
+          fromAccountId: pendingColdRebindFrom,
+          toAccountId: activeAccountId,
+        });
+      }
       if (pendingDetourOrigin && pendingDetourOrigin.detourAccountId === activeAccountId && pendingDetourOrigin.pinnedAccountId !== activeAccountId) {
         noteAgyDetourForSession(body.session, pendingDetourOrigin.pinnedAccountId, activeAccountId);
-      } else if (agyDecision.returnedFromDetourAccountId || agyDecision.warmPinned) {
+      } else {
         confirmAgyDetourHome(body.session, activeAccountId);
       }
     }

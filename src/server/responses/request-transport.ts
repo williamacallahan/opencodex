@@ -897,7 +897,10 @@ export async function prepareResponsesTransport(
           requestParsed,
           true,
           refreshedAnthropicSelection
-            ? { anthropicSelection: refreshedAnthropicSelection, intent: refreshedAnthropicSelection.detour ? "serve" : "place" }
+            ? {
+              anthropicSelection: refreshedAnthropicSelection,
+              intent: anthropicPoolFailovers > 0 || refreshedAnthropicSelection.detour ? "serve" : "place",
+            }
             : undefined,
         )
         : null;
@@ -906,8 +909,19 @@ export async function prepareResponsesTransport(
         throw new Error("OAuth account selection changed before dispatch");
       }
       if (anthropicInstance !== undefined) {
-        const finalSelection = settledAnthropicSelection ?? refreshedAnthropicSelection;
-        if (finalSelection) noteAnthropicSelectionAffinity(logCtx, anthropicInstance, committed.accountId, finalSelection, Boolean(anthropicSessionKey));
+        if (anthropicPoolFailovers > 0) {
+          const nextLabel = formatAnthropicProviderForLog(anthropicInstance, committed.accountId, config);
+          if (logCtx.poolMove) {
+            if (logCtx.poolMove.from === nextLabel) delete logCtx.poolMove;
+            else logCtx.poolMove = { ...logCtx.poolMove, to: nextLabel };
+          }
+          if (logCtx.returnedFromTransientDetourAccount === nextLabel) {
+            delete logCtx.returnedFromTransientDetourAccount;
+          }
+        } else {
+          const finalSelection = settledAnthropicSelection ?? refreshedAnthropicSelection;
+          if (finalSelection) noteAnthropicSelectionAffinity(logCtx, anthropicInstance, committed.accountId, finalSelection, Boolean(anthropicSessionKey));
+        }
       }
     } else {
       let current = resolveCurrentProviderApiKeyTransport(config, route.providerName, route.provider);

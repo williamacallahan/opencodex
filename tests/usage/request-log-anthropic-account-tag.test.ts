@@ -591,5 +591,103 @@ describe("Anthropic account-move prompt_cache.outcome attribution", () => {
       reason: "affinity",
     });
   });
+
+  test("post-failover refreshDispatchAdapter preserves recovery poolMove and affinityReason instead of clobbering with healthy", async () => {
+    clearPoolSeatReleases();
+    const ids = await seed(3);
+    const session = `anthropic-post-failover-refresh-${crypto.randomUUID()}`;
+    let holdReq2Send1!: () => void;
+    const req2Send1Entered = new Promise<void>(resolve => { holdReq2Send1 = resolve; });
+    let releaseReq2Send1!: () => void;
+    const req2Send1Gate = new Promise<void>(resolve => { releaseReq2Send1 = resolve; });
+    let holdBlocker!: () => void;
+    const blockerEntered = new Promise<void>(resolve => { holdBlocker = resolve; });
+    let releaseBlocker!: () => void;
+    const blockerGate = new Promise<void>(resolve => { releaseBlocker = resolve; });
+
+    const config = poolConfig(() => Response.json(CACHEABLE_MESSAGE), false);
+    config.providers.anthropic!.requestPacing = { enabled: true, maxConcurrentRequests: 1 };
+    const origFetch = config.providers.anthropic!.fetch!;
+    let call = 0;
+    config.providers.anthropic!.fetch = (async (input, init) => {
+      call++;
+      if (call === 2) {
+        holdReq2Send1();
+        await req2Send1Gate;
+        return limited(); // req2 fails 429 on seat A -> rotates A -> B (anthropicPoolFailovers = 1)
+      }
+      if (call === 3) {
+        holdBlocker();
+        await blockerGate;
+        return limited(); // blocker fails 429 on seat B -> cools B so req2 wakes into refreshDispatchAdapter (B -> C)
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    saveConfig(config);
+
+    // Warm session onto seat A.
+    const r1LogCtx: RequestLogContext = { model: "", provider: "" };
+    const r1Start = Date.now();
+    const r1 = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: session },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 1", stream: false }),
+    }), config, r1LogCtx);
+    expect(r1.status).toBe(200);
+    await r1.text();
+    promptCacheOutcomeLine({
+      provider: r1LogCtx.provider,
+      requestedModel: "anthropic/claude-sonnet-4-5",
+      servedModel: "claude-sonnet-4-5",
+      nativeCacheWire: true,
+      usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+      usageStatus: "reported", wireParsed: true, succeeded: true,
+      startedAt: r1Start, finishedAt: Date.now(), conversationId: session,
+    }, { ...r1LogCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+
+    const req2LogCtx: RequestLogContext = { model: "", provider: "" };
+    const req2Start = Date.now();
+    const req2 = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: session },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 2", stream: false }),
+    }), config, req2LogCtx);
+    await req2Send1Entered;
+
+    // Queue blocker behind req2's send 1 so blocker acquires the single slot next while req2 rotates A -> B and queues on rebuildAndRefetch.
+    const blocker = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: `blocker-${crypto.randomUUID()}` },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "blocker", stream: false }),
+    }), config, { model: "", provider: "" });
+    await Bun.sleep(15);
+    releaseReq2Send1();
+
+    await blockerEntered;
+    await Bun.sleep(15);
+    releaseBlocker();
+
+    const [res2, resBlocker] = await Promise.all([req2, blocker]);
+    expect(res2.status).toBe(200);
+    expect(resBlocker.status).toBe(200);
+    await res2.text();
+    await resBlocker.text();
+
+    const pA = formatAnthropicProviderForLog("anthropic", ids[0]!);
+    const pC = formatAnthropicProviderForLog("anthropic", ids[2]!);
+    expect(req2LogCtx.provider).toBe(pC);
+    expect(req2LogCtx.affinity).toBe("rebound");
+    expect(req2LogCtx.affinityReason).toBe("quota_refusal");
+    expect(req2LogCtx.poolMove).toEqual({ from: pA, to: pC, cause: "pool_usage_limit" });
+
+    const outcome = promptCacheOutcomeLine({
+      provider: req2LogCtx.provider,
+      requestedModel: "anthropic/claude-sonnet-4-5",
+      servedModel: "claude-sonnet-4-5",
+      nativeCacheWire: true,
+      usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+      usageStatus: "reported", wireParsed: true, succeeded: true,
+      startedAt: req2Start, finishedAt: Date.now(), conversationId: session,
+    }, { ...req2LogCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+    expect(outcome).toContain("account_move_cause=pool_usage_limit");
+    expect(outcome).toContain("reuse_expectation=moved");
+  });
 });
 

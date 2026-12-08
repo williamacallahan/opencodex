@@ -484,12 +484,13 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       sessionAffinity.set(digest!, accountId, accountSet, now);
       return { kind: "account", accountId };
     }
-    const detourFrom = pinned ? consumeDetour(digest, pinned.accountId) : undefined;
+    const detourFrom = pinned ? peekDetour(digest, pinned.accountId) : undefined;
     const evictedPinnedFrom = pinned && usable(pinned.accountId) && ownerIds.has(pinned.accountId)
       ? (detourFrom ?? pinned.accountId)
       : undefined;
     const manualId = takeAgyManualSelection(accountSet, eligibleOwners, eligibleSet, isSpent);
     if (manualId !== undefined) {
+      if (pinned) consumeDetour(digest, pinned.accountId);
       if (digest) sessionAffinity.set(digest, manualId, accountSet, now);
       if (digest === undefined || callerEntry?.steered === true || callerAccount === undefined) {
         rememberCaller(request.callerKey, manualId, now, digest === undefined);
@@ -503,6 +504,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     const preferCaller = callerFresh && callerEntry?.steered === true && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount);
     const ownerId = preferCaller ? callerAccount : leastUsed(eligibleOwners, now, rosterById) ?? owners.find(usableRow)?.id;
     if (!ownerId) return { kind: "project-account-unavailable" };
+    if (pinned) consumeDetour(digest, pinned.accountId);
     if (digest) sessionAffinity.set(digest, ownerId, accountSet, now);
     if (digest === undefined || callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, ownerId, now);
     if (evictedPinnedFrom && evictedPinnedFrom !== ownerId && pinned) {
@@ -543,10 +545,11 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       sessionAffinity.set(digest, callerAccount, accountSet, now);
       return { kind: "account", accountId: callerAccount };
     }
-    const detourFrom = pinned ? consumeDetour(digest, pinned.accountId) : undefined;
+    const detourFrom = pinned ? peekDetour(digest, pinned.accountId) : undefined;
     const evictedPinnedFrom = pinned && usable(pinned.accountId) ? (detourFrom ?? pinned.accountId) : undefined;
     const manualId = takeAgyManualSelection(accountSet, eligible, eligibleSet, isSpent);
     if (manualId !== undefined) {
+      if (pinned) consumeDetour(digest, pinned.accountId);
       sessionAffinity.set(digest, manualId, accountSet, now);
       if (callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, manualId, now);
       if (evictedPinnedFrom && evictedPinnedFrom !== manualId && pinned) {
@@ -559,6 +562,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (accountId === undefined) {
       return { kind: "pool-exhausted", retryAfterSeconds: genericFailoverRetryAfterSeconds(ANTIGRAVITY_OAUTH_STORE_KEY, now) };
     }
+    if (pinned) consumeDetour(digest, pinned.accountId);
     sessionAffinity.set(digest, accountId, accountSet, now);
     if (callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, accountId, now);
     if (evictedPinnedFrom && evictedPinnedFrom !== accountId && pinned) {
