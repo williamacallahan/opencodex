@@ -487,6 +487,13 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     });
     expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.quota).toBe(0);
 
+    await atomicWriteFileAsync(join(home, "local-credentials.json"), '{"version":1}\n', undefined, undefined, {
+      durable: true,
+      atomicSyncRename: true,
+      shouldCommit: () => false,
+    });
+    expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.auth).toBe(0);
+
     reloadCodexHealthCooldownsForTests();
     resetRuntimeTelemetryForTests();
     deleteAccountHealth("acct-absent");
