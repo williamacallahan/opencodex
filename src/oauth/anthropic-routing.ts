@@ -310,6 +310,7 @@ export interface AnthropicAccountSelection {
 
 /** "serve" is a recovery or detour answered by an account other than the session's binding, which must stay put; default "place". */
 export type AnthropicCommitIntent = "place" | "serve";
+export interface AnthropicResolveOptions { readOnly?: boolean; recordDetour?: boolean; detourAgentId?: string }
 
 export interface AnthropicSelectionRoutingOptions {
   config: OcxConfig;
@@ -373,7 +374,7 @@ type RoutingFacadeSymbol =
   | "getAnthropicPoolAccessToken"
   | "getAnthropicPoolAccessSnapshot"
   | "canRefreshAnthropicPoolAccount";
-export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number; resolveAnthropicDispatchSelection(config: OcxConfig, sessionKey?: string | null, decision?: AnthropicRouteDecision | null, model?: string, options?: { readOnly?: boolean }): Promise<AnthropicAccountSelection & { accountId: string }>; moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, resetGeneration: number, now?: number): boolean; confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now?: number, model?: string): void; recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, now?: number): void; releaseUnconfirmedAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string): boolean; isAnthropicAccountAdmitted(accountId: string, query: AnthropicAdmissionQuery): boolean; anthropicAdmissionFor(accountId: string, now: number, model?: string): AnthropicAdmission } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
+export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number; resolveAnthropicDispatchSelection(config: OcxConfig, sessionKey?: string | null, decision?: AnthropicRouteDecision | null, model?: string, options?: AnthropicResolveOptions): Promise<AnthropicAccountSelection & { accountId: string }>; moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, resetGeneration: number, now?: number): boolean; confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now?: number, model?: string, agentId?: string): void; recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, now?: number, agentId?: string): void; releaseUnconfirmedAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string): boolean; isAnthropicAccountAdmitted(accountId: string, query: AnthropicAdmissionQuery): boolean; anthropicAdmissionFor(accountId: string, now: number, model?: string): AnthropicAdmission } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
 type RoutingHandlers = { onPause(): void; onPolicy: Parameters<typeof subscribeOAuthAccountRoutingPolicyChanges>[0]; onSelection: Parameters<typeof subscribeAccountSelections>[0]; reconcile(context: GenerationContext, config?: OcxConfig): number };
 const instances = new Map<AnthropicInstanceId, AnthropicRouting>();
 const handlers = new Map<AnthropicInstanceId, RoutingHandlers>();
@@ -1114,7 +1115,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     now = Date.now(),
     decision: AnthropicRouteDecision | null = null,
     model?: string,
-    options?: { readOnly?: boolean },
+    options?: AnthropicResolveOptions,
   ): AnthropicAccountSelection {
     if (!admitted(config)) return { accountId: null, reason: "none", routePosition: decision?.position };
     const set = getAccountSet(PROVIDER);
@@ -1172,8 +1173,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       const keepDetour = detour && !returningHome;
       const bindFamily = keepDetour && family !== undefined && familyDetourRetires && pickedAccountId !== baseAffinedId;
       const move = resolvedPoolMove?.fromAccountId !== pickedAccountId ? resolvedPoolMove : undefined;
-      if (keepDetour && !bindFamily && key && move && !options?.readOnly) {
-        sessionAffinity.recordDetourOrigin(key, move.fromAccountId, pickedAccountId, move.cause, model, set);
+      if (key && move && (options?.readOnly ? Boolean(options?.recordDetour) : keepDetour && !bindFamily)) {
+        sessionAffinity.recordDetourOrigin(key, move.fromAccountId, pickedAccountId, move.cause, model, set, options?.detourAgentId);
       }
       return { accountId: pickedAccountId, reason: pickedReason, routePosition: decision?.position,
         ...(keepDetour ? { detour: true as const } : {}), ...(bindFamily ? { familyAffinityBind: true as const } : {}), ...(move ? { poolMove: move } : {}) };
@@ -1196,7 +1197,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         // A chat refused twice here is sent to the sibling proposed for it while its binding stays until that sibling serves it.
         const moveTo = modelCanUseBinding && sessionKey ? sessionMoves.proposedTarget(sessionKey, affined.accountId, now, affinityResetGeneration) : undefined;
         if (moveTo && eligible.includes(moveTo) && !(model && anthropicModelExhausted(moveTo, model))) {
-          if (!options?.readOnly) sessionAffinity.recordDetourOrigin(key, affined.accountId, moveTo, "pool_transient_detour", model, set);
+          if (!options?.readOnly || options?.recordDetour) sessionAffinity.recordDetourOrigin(key, affined.accountId, moveTo, "pool_transient_detour", model, set, options?.detourAgentId);
           return { accountId: moveTo, reason: "only-eligible", routePosition: decision?.position, detour: true,
             poolMove: { fromAccountId: affined.accountId, cause: "pool_transient_detour" } };
         }
@@ -1205,7 +1206,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
             if (usingFamilyAffinity && family) sessionAffinity.setFamily(key, family, affined.accountId, now, set);
             else sessionAffinity.set(key, { ...affined, lastUsedAt: now }, set);
           }
-          const returnMove = sessionAffinity.detourReturnMove(key, affined.accountId, model, set);
+          const returnMove = sessionAffinity.detourReturnMove(key, affined.accountId, model, set, options?.detourAgentId);
           return { accountId: affined.accountId, reason: "affinity", routePosition: decision?.position, ...(returnMove ? { poolMove: returnMove } : {}) };
         }
         if (usingFamilyAffinity) {
@@ -1288,7 +1289,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     sessionKey: string | null = null,
     decision: AnthropicRouteDecision | null = null,
     model?: string,
-    options?: { readOnly?: boolean },
+    options?: AnthropicResolveOptions,
   ): Promise<AnthropicAccountSelection & { accountId: string }> {
     const now = Date.now();
     const selection = resolveAnthropicAccountForSession(sessionKey, config, now, decision, model, options);
@@ -1303,7 +1304,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return selection as AnthropicAccountSelection & { accountId: string };
   }
   const resolveAnthropicDispatchAccountId = async (
-    config: OcxConfig, sessionKey: string | null = null, decision: AnthropicRouteDecision | null = null, model?: string, options?: { readOnly?: boolean },
+    config: OcxConfig, sessionKey: string | null = null, decision: AnthropicRouteDecision | null = null, model?: string, options?: AnthropicResolveOptions,
   ): Promise<string> => (await resolveAnthropicDispatchSelection(config, sessionKey, decision, model, options)).accountId;
 
   function bindAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now(), set?: ReturnType<typeof getAccountSet>): void {
@@ -1324,16 +1325,17 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     else sessionAffinity.setFamily(key, family, accountId, now, set);
   }
 
-  function recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, _now = Date.now()): void {
+  function recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, _now = Date.now(), agentId?: string): void {
     const key = affinityKey(sessionKey);
-    if (key && normalizeAffinityComponent(homeAccountId) && normalizeAffinityComponent(detourAccountId)) sessionAffinity.recordDetourOrigin(key, homeAccountId, detourAccountId, cause, model, getAccountSet(PROVIDER));
+    if (key && normalizeAffinityComponent(homeAccountId) && normalizeAffinityComponent(detourAccountId)) sessionAffinity.recordDetourOrigin(key, homeAccountId, detourAccountId, cause, model, getAccountSet(PROVIDER), agentId);
   }
 
   /** Confirm a fresh Turn-1 binding on its first 2xx; if a detour served Turn 1, rebind to it. */
-  function confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now(), model?: string): void {
+  function confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now(), model?: string, agentId?: string): void {
     const key = affinityKey(sessionKey);
     if (!key) return;
-    sessionAffinity.confirmDetourHome(key, accountId, model);
+    sessionAffinity.confirmDetourHome(key, accountId, model, agentId);
+    if (agentId) return;
     const pending = unconfirmedNewBinds.get(key);
     if (!pending) return;
     unconfirmedNewBinds.delete(key);
@@ -1896,7 +1898,7 @@ export function resolveAnthropicAccountForSession(
   now = Date.now(),
   decision: AnthropicRouteDecision | null = null,
   model?: string,
-  options?: { readOnly?: boolean },
+  options?: AnthropicResolveOptions,
 ): AnthropicAccountSelection {
   return anthropicRoutingFor("anthropic").resolveAnthropicAccountForSession(sessionKey, config, now, decision, model, options);
 }
@@ -1906,7 +1908,7 @@ export function resolveAnthropicDispatchAccountId(
   sessionKey: string | null = null,
   decision: AnthropicRouteDecision | null = null,
   model?: string,
-  options?: { readOnly?: boolean },
+  options?: AnthropicResolveOptions,
 ): Promise<string> {
   return anthropicRoutingFor("anthropic").resolveAnthropicDispatchAccountId(config, sessionKey, decision, model, options);
 }

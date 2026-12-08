@@ -626,13 +626,16 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   let localUpstream = false;
   // An OAuth route is served by the account the existing OAuth selection commits now, at
   // dispatch; the token lives on this lane's provider copy only, never on the shared route.
-  const isSubagent = claudeCodeAgentId(req.headers) !== undefined;
+  const claudeAgentId = claudeCodeAgentId(req.headers);
+  const isSubagent = claudeAgentId !== undefined;
   const readOnlyAffinity = isCountTokens || isSubagent;
+  const recordDetour = isSubagent && !isCountTokens;
+  const detourBindingOpts = recordDetour ? { recordDetour: true, detourAgentId: claudeAgentId } : undefined;
   let oauthBinding: NativeOAuthBinding | undefined;
   const oauthProvider = (binding: NativeOAuthBinding): OcxProviderConfig => ({ ...route.provider, apiKey: binding.snapshot.accessToken });
   if (route.provider.authMode === "oauth") {
     try {
-      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, readOnlyAffinity });
+      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, readOnlyAffinity, ...detourBindingOpts });
     } catch (error) {
       cleanupAbort();
       upstream.abort();
@@ -814,7 +817,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
               for (let attempt = 0; !nativeOAuthBindingIsCurrent(oauthBinding); attempt++) {
                 if (attempt >= 3 || (oauthBinding.sameAccountRetry && oauthBinding.manualSelectionGeneration === anthropicRoutingFor(oauthBinding.instance).captureAnthropicManualSelectionGeneration())) throw new NativeOAuthSelectionChangedError();
                 try {
-                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, readOnlyAffinity });
+                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, readOnlyAffinity, ...detourBindingOpts });
                 } catch (error) {
                   if (error instanceof OAuthAccountPausedError || error instanceof OAuthLoginRequiredError
                     || error instanceof AnthropicAccountCooldownError || error instanceof NativeOAuthModelRouteError) throw error;
@@ -942,6 +945,9 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
                   && current.credential.accountId === providerAccountUuid) {
                   bindAnthropicRefusalCredentialForSend(dispatched, sendOwner, providerAccountUuid);
                   recordAnthropicAccountQuotaFromHeadersForInstance(nativeInstance!, snapshot.accountId, dispatched.headers, writerGeneration, dispatched.status, route.modelId, snapshot.generation);
+                  if (dispatched.ok && !current.paused && recordDetour && sessionKey) {
+                    anthropicRoutingFor(sendingBinding.instance).confirmAnthropicSessionAffinity(sessionKey, snapshot.accountId, Date.now(), route.modelId, claudeAgentId);
+                  }
                 }
               } catch { /* Passive observation must not fail the response. */ }
             }
@@ -1135,7 +1141,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
           recoveryStatus: response.status, recoveryHeaders: response.headers,
           expectedRecoverySelection: sendingBinding.selection,
           expectedRecoveryRouteDecision: sendingBinding.routeDecision, expectedAffinityResetGeneration: sendingBinding.affinityResetGeneration,
-          readOnlyAffinity,
+          readOnlyAffinity, ...detourBindingOpts,
         });
         oauthFailovers++;
         rebuildFor(oauthProvider(oauthBinding));

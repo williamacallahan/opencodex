@@ -18,7 +18,7 @@ const WRITE_DELAY_MS = 1_000;
 const TOUCH_WRITE_DELAY_MS = 5 * 60_000;
 type Entry = { accountId: string; lastUsedAt: number; loginFence?: string };
 type FamilyEntry = { accountId: string; lastUsedAt: number; loginFence?: string };
-type DetourOrigin = { homeAccountId: string; detourAccountId: string; cause: AnthropicPoolMove["cause"]; homeLoginFence?: string; detourLoginFence?: string };
+type DetourOrigin = { homeAccountId: string; detourAccountId: string; cause: AnthropicPoolMove["cause"]; homeLoginFence?: string; detourLoginFence?: string; agentId?: string };
 type AccountSnapshot = ReturnType<typeof getAccountSet>;
 type Fences = ReadonlyMap<string, string | undefined>;
 type Scope = { home: string; rows: Map<string, Entry>; dirty: boolean; active: boolean; revision: number;
@@ -235,8 +235,12 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const prefix = `${key}\0`;
     for (const dKey of this.detourOrigins.keys()) if (dKey.startsWith(prefix)) this.detourOrigins.delete(dKey);
   }
-  recordDetourOrigin(key: string, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, snapshot: AccountSnapshot = getAccountSet(this.instance)): void {
-    const dKey = `${key}\0${model ?? ""}`;
+  private detourKey(key: string, model?: string, agentId?: string): string {
+    return `${key}\0${model ?? ""}\0${agentId || ""}`;
+  }
+  recordDetourOrigin(key: string, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, snapshot: AccountSnapshot = getAccountSet(this.instance), agentId?: string): void {
+    const normalizedAgentId = agentId || undefined;
+    const dKey = this.detourKey(key, model, normalizedAgentId);
     const fences = this.fences(snapshot);
     const existing = this.detourOrigins.get(dKey);
     const existingHomeValid = existing !== undefined
@@ -252,14 +256,15 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     this.detourOrigins.set(dKey, {
       homeAccountId: effectiveHome, detourAccountId, cause,
       homeLoginFence: fences.get(effectiveHome), detourLoginFence: fences.get(detourAccountId),
+      ...(normalizedAgentId !== undefined ? { agentId: normalizedAgentId } : {}),
     });
     if (this.detourOrigins.size > MAX_AFFINITY_ENTRIES) {
       const oldest = this.detourOrigins.keys().next().value;
       if (oldest !== undefined) this.detourOrigins.delete(oldest);
     }
   }
-  detourReturnMove(key: string, homeAccountId: string, model?: string, snapshot: AccountSnapshot = getAccountSet(this.instance)): AnthropicPoolMove | undefined {
-    const pending = this.detourOrigins.get(`${key}\0${model ?? ""}`);
+  detourReturnMove(key: string, homeAccountId: string, model?: string, snapshot: AccountSnapshot = getAccountSet(this.instance), agentId?: string): AnthropicPoolMove | undefined {
+    const pending = this.detourOrigins.get(this.detourKey(key, model, agentId));
     if (!pending || pending.homeAccountId !== homeAccountId) return undefined;
     const fences = this.fences(snapshot);
     if (!fences.has(pending.homeAccountId) || !fences.has(pending.detourAccountId)
@@ -267,15 +272,16 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       || fences.get(pending.detourAccountId) !== pending.detourLoginFence) return undefined;
     return { fromAccountId: pending.detourAccountId, cause: pending.cause };
   }
-  confirmDetourHome(key: string, accountId: string, model?: string): void {
+  confirmDetourHome(key: string, accountId: string, model?: string, agentId?: string): void {
+    const normalizedAgentId = agentId || undefined;
     if (model !== undefined) {
-      const dKey = `${key}\0${model}`;
+      const dKey = this.detourKey(key, model, normalizedAgentId);
       if (this.detourOrigins.get(dKey)?.homeAccountId === accountId) this.detourOrigins.delete(dKey);
       return;
     }
     const prefix = `${key}\0`;
     for (const [dKey, origin] of this.detourOrigins) {
-      if (dKey.startsWith(prefix) && origin.homeAccountId === accountId) this.detourOrigins.delete(dKey);
+      if (dKey.startsWith(prefix) && origin.agentId === normalizedAgentId && origin.homeAccountId === accountId) this.detourOrigins.delete(dKey);
     }
   }
   set(key: string, value: Entry, snapshot: AccountSnapshot = getAccountSet(this.instance)): void {
