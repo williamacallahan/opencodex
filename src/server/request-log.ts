@@ -313,6 +313,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   affinityReason?: CodexAffinityReason;
   /** The request resolved affinity read-only (a subagent or count_tokens), so it cannot own the seat it is placed on. */
   affinityReadOnly?: boolean;
+  /** The session held no binding at all, so a read-only placement is the pool's move rather than a dropped credential binding. */
+  affinityAbsent?: boolean;
   /** The first local refusal when the final check replaced the selected seat; the replacement served the turn. */
   seatRefusal?: CodexLocalRefusalCode;
   /**

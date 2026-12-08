@@ -246,7 +246,7 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(held).not.toContain("account_move_cause=");
   });
 
-  test("a read-only placement between turns is the pool's move, not a credential change", () => {
+  test("a read-only placement with no binding is the pool's move, while a dropped binding stays a credential event", () => {
     const anthropic = (provider: string, extra: Partial<RequestLogContext> = {}) => ({
       model: "claude-sonnet-5-5", provider, claudeRequestShape: shape("a".repeat(16)), ...extra,
     });
@@ -254,20 +254,28 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
       provider, requestedModel: "claude-sonnet-5-5", servedModel: "claude-sonnet-5-5",
       prompt: 60_000, cached: 0, startMinute, conversationId,
     });
-    // A subagent or count_tokens request resolves affinity read-only, so it never owns the seat
-    // it is placed on: a new seat between its turns is the pool placing it, not a credential event.
-    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "read-only"),
-      anthropic("anthropic-pa1b2c3", { affinityReadOnly: true }));
-    const placed = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "read-only"),
-      anthropic("anthropic-pd4e5f6", { affinity: "new_bind", affinityReason: "healthy", affinityReadOnly: true }));
+    // A session that never held a binding: each read-only turn is placed fresh by the pool.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "never-bound"),
+      anthropic("anthropic-pa1b2c3", { affinityReadOnly: true, affinityAbsent: true }));
+    const placed = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "never-bound"),
+      anthropic("anthropic-pd4e5f6", { affinity: "new_bind", affinityReason: "healthy", affinityReadOnly: true, affinityAbsent: true }));
     expect(field(placed, "account_move_cause")).toBe("pool_placement");
     expect(field(placed, "account_move_class")).toBe("pool");
 
-    // The same account change on a request that owns its seat stays a credential event.
-    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "owned"), anthropic("anthropic-pa1b2c3"));
-    const owned = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "owned"), anthropic("anthropic-pd4e5f6"));
-    expect(field(owned, "account_move_cause")).toBe("credential_changed");
-    expect(field(owned, "account_move_class")).toBe("credential");
+    // The same placement on a session whose binding was dropped (a replaced login, a paused seat,
+    // or an operator switch) keeps the account change as its cause.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "dropped"), anthropic("anthropic-pa1b2c3"));
+    const dropped = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "dropped"),
+      anthropic("anthropic-pd4e5f6", { affinity: "new_bind", affinityReason: "healthy", affinityReadOnly: true }));
+    expect(field(dropped, "account_move_cause")).toBe("credential_changed");
+    expect(field(dropped, "account_move_class")).toBe("credential");
+
+    // A transcript that follows the session's moved binding made no credential event of its own.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "followed"), anthropic("anthropic-pa1b2c3"));
+    const followed = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "followed"),
+      anthropic("anthropic-pd4e5f6", { affinity: "reused", affinityReason: "healthy" }));
+    expect(field(followed, "account_move_cause")).toBe("pool_binding_moved");
+    expect(field(followed, "account_move_class")).toBe("pool");
   });
 
   test("a pool move names its cause only when it matches the observed seats", () => {

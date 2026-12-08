@@ -39,6 +39,10 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   private cachedFences: Fences = new Map();
   private familyRows = new Map<string, FamilyEntry>();
   private detourOrigins = new Map<string, DetourOrigin>();
+  /** Every session digest that ever held a binding, so a read-only request can tell "never bound" from "binding dropped". */
+  private knownKeys = new Set<string>();
+  /** Sessions whose binding the pool released for a usage limit; their next placement is the pool's, not a credential event. */
+  private releasedKeys = new Set<string>();
   constructor(private readonly instance: AnthropicInstanceId, private readonly write?: (path: string, content: string) => void | Promise<void>) { owners.add(this); }
   private fences(snapshot: AccountSnapshot = getAccountSet(this.instance)): Fences {
     const accounts = snapshot?.accounts;
@@ -82,8 +86,12 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
         if (!row || typeof row.sessionDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.sessionDigest)
           || typeof row.accountId !== "string" || row.accountId.length > 512
           || typeof row.loginFence !== "string" || !/^[a-f0-9]{64}$/.test(row.loginFence)
-          || !Number.isFinite(row.lastUsedAt) || row.lastUsedAt > now
-          || now - row.lastUsedAt > AFFINITY_IDLE_TTL_MS || !this.valid(row, fences)) continue;
+          || !Number.isFinite(row.lastUsedAt) || row.lastUsedAt > now) continue;
+        // A well-formed row proves this session once held a binding, even when a changed login
+        // fence or the idle TTL now rejects it: a read-only request that finds no usable row must
+        // not call that a pool placement when the binding was dropped for a credential reason.
+        this.knownKeys.add(row.sessionDigest);
+        if (now - row.lastUsedAt > AFFINITY_IDLE_TTL_MS || !this.valid(row, fences)) continue;
         const previous = scope.rows.get(row.sessionDigest);
         if (!previous || previous.lastUsedAt < row.lastUsedAt) scope.rows.set(row.sessionDigest, {
           accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence,
@@ -299,6 +307,9 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       this.clearDetourForKey(key);
     }
     const sizeBefore = scope.rows.size;
+    this.knownKeys.add(key);
+    this.releasedKeys.delete(key);
+    this.trimBindingMemory();
     scope.rows.set(key, { accountId: value.accountId, lastUsedAt: value.lastUsedAt, loginFence });
     this.trim(scope);
     const touchOnly = previous !== undefined
@@ -307,6 +318,22 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       && scope.rows.size === sizeBefore
       && scope.rows.has(key);
     this.changed(scope, touchOnly);
+  }
+  /** A seat ran out: its bound sessions will be placed anew, and that placement is the pool's, not a credential event. */
+  markReleasedForAccount(accountId: string): void {
+    const scope = this.current();
+    for (const [key, row] of scope.rows) if (row.accountId === accountId) this.releasedKeys.add(key);
+    for (const [famKey, entry] of this.familyRows) if (entry.accountId === accountId) this.releasedKeys.add(famKey.split("\0", 1)[0]!);
+    this.trimBindingMemory();
+  }
+  /** Whether this session ever held a binding the pool has not just released for a usage limit. */
+  hasCredentialBinding(key: string, family?: string): boolean {
+    if (this.releasedKeys.has(key)) return false;
+    return this.knownKeys.has(key) || (family !== undefined && this.familyRows.has(`${key}\0${family}`));
+  }
+  private trimBindingMemory(): void {
+    for (const key of this.knownKeys) { if (this.knownKeys.size <= MAX_AFFINITY_ENTRIES * 4) break; this.knownKeys.delete(key); }
+    for (const key of this.releasedKeys) { if (this.releasedKeys.size <= MAX_AFFINITY_ENTRIES) break; this.releasedKeys.delete(key); }
   }
   /** Roster mutations validate every binding once, against one captured auth generation. */
   invalidate(snapshot: AccountSnapshot = getAccountSet(this.instance), keep: (accountId: string) => boolean = () => true): number {

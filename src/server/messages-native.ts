@@ -632,6 +632,11 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   // A read-only request never owns the seat it is placed on, so an account change between its
   // turns is the pool's placement, not a credential event on the conversation.
   logCtx.affinityReadOnly = readOnlyAffinity;
+  // Tell "never bound" apart from "binding dropped": only a session with no binding at all makes a
+  // read-only placement the pool's own move, while a dropped binding may be a credential event.
+  logCtx.affinityAbsent = readOnlyAffinity && nativeInstance !== undefined && sessionKey
+    ? !anthropicRoutingFor(nativeInstance).hasAnthropicSessionBinding(sessionKey, route.modelId)
+    : false;
   const allowFamilyAffinityBind = !isCountTokens;
   const recordDetour = isSubagent && !isCountTokens;
   const routingBindingOpts = {

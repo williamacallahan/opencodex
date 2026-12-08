@@ -184,14 +184,22 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   // A pool decision counts only when the resolve that made it moved this conversation off the same seat onto the serving one.
   const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === servingAccount
     ? logCtx.poolMove.cause : undefined;
-  const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "pool_placement" | "credential_changed" | undefined = moveFrom === undefined ? undefined
+  const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "pool_placement" | "pool_binding_moved" | "credential_changed" | undefined = moveFrom === undefined ? undefined
     : logCtx?.affinityReason === "unusable"
       ? "credential_changed"
       : poolMove
         ?? (transientDetourMove ? "pool_transient_detour"
           : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince ? "pool_usage_limit"
-          : logCtx?.affinityReadOnly === true && logCtx?.affinity === "new_bind" && logCtx?.affinityReason === "healthy"
+          // A read-only request with no binding at all was placed fresh by the pool. One whose
+          // binding was dropped keeps credential_changed, because a replaced login or a paused
+          // seat looks the same from here and the alert should still see it.
+          : logCtx?.affinityReadOnly === true && logCtx?.affinityAbsent === true
+            && logCtx?.affinity === "new_bind" && logCtx?.affinityReason === "healthy"
             ? "pool_placement"
+            // The selection reused the session's binding, so this transcript followed a binding the
+            // pool moved (a released seat's re-place, or an operator's switch); the follow itself is
+            // not a credential event.
+            : logCtx?.affinity === "reused" ? "pool_binding_moved"
             : "credential_changed");
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
@@ -248,8 +256,8 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["break_streak", breakStreak],
     // Why the conversation's serving account changed on this turn; absent while it held.
     ["account_move_cause", accountMoveCause],
-    // The one classification a consumer needs: a pool placement or release stays quiet, and only a
-    // credential change pages. Derived here so no rule re-lists the pool causes.
+    // The one classification a consumer needs: a pool placement, a replaced binding, or a release
+    // stays quiet, and only a credential change pages. Derived here so no rule re-lists the pool causes.
     ["account_move_class", accountMoveCause === undefined ? undefined : accountMoveCause === "credential_changed" ? "credential" : "pool"],
     // The account that served the turn, for providers whose provider_id does not carry one (the
     // Antigravity pass-through), and the harness session where no conversation id exists: a

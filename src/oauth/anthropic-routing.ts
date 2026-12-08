@@ -350,6 +350,7 @@ type RoutingFacadeSymbol =
   | "sweepExpiredAnthropicRoutingHealth"
   | "clearAnthropicAccountPoolState"
   | "anthropicSessionAffinitySizeForTests"
+  | "hasAnthropicSessionBinding"
   | "getEligibleAnthropicAccounts"
   | "hasAnthropicFailoverQuorum"
   | "forgetAnthropicFailoverQuorum"
@@ -591,6 +592,13 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
 
   function anthropicSessionAffinitySizeForTests(): number {
     return sessionAffinity.size;
+  }
+
+  /** Whether this session ever held a binding the pool has not just released for a usage limit. */
+  function hasAnthropicSessionBinding(sessionKey: string | null | undefined, model?: string): boolean {
+    const key = affinityKey(sessionKey);
+    if (!key) return false;
+    return sessionAffinity.hasCredentialBinding(key, model !== undefined ? anthropicModelFamily(model) : undefined);
   }
 
   function isCooled(accountId: string, now: number): boolean {
@@ -1499,6 +1507,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     sweepExpiredOnWrite(now);
     console.warn(`[${instance}-pool] ${status === 403 ? "account unavailable (403)" : "usage limit (429)"} on ${formatAnthropicAccountOrdinal(failedAccountId)};`
       + ` held ${Math.max(1, Math.ceil(cooldownMs / 1000))}s, its sessions move on their next turn`);
+    // A released seat's sessions are placed anew; that placement is the pool's, so a later
+    // read-only request that finds no binding must not be reported as a credential change.
+    if (status === 429) sessionAffinity.markReleasedForAccount(failedAccountId);
     clearAnthropicSessionAffinityForAccount(failedAccountId);
     // Every conversation bound to this seat moves on its next turn because the seat ran out, not
     // because its account changed for any other reason: the outcome line names that cause.
@@ -1756,7 +1767,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     isAnthropicAccountPoolEnabled, isAnthropicAccountAdmitted, anthropicAdmissionFor, anthropicAutoSwitchThreshold, anthropicAccountAutoSwitchThreshold,
     captureAnthropicCooldownRecovery, settleAnthropicCooldownRecovery, getAnthropicAccountHealthSnapshot,
     clearAnthropicAccountCooldown, clearAnthropicAccountCooldownForReset, clearAnthropicAccountCooldownForReading, sweepExpiredAnthropicRoutingHealth, clearAnthropicAccountPoolState,
-    anthropicSessionAffinitySizeForTests, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
+    anthropicSessionAffinitySizeForTests, hasAnthropicSessionBinding, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
     forgetAnthropicFailoverQuorum, getAnthropicPoolRetryAfterSeconds, anthropicPoolCooldownError,
     anthropicPoolUsageLimitAfterRefusal, anthropicRetryHasAlternate, pickAlternateAnthropicAccount,
     resolveAnthropicAccountForSession, resolveAnthropicDispatchSelection, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity, bindAnthropicFamilyAffinity, moveAnthropicSessionAffinity,
@@ -1858,6 +1869,10 @@ export function clearAnthropicAccountPoolState(): void {
 
 export function anthropicSessionAffinitySizeForTests(): number {
   return anthropicRoutingFor("anthropic").anthropicSessionAffinitySizeForTests();
+}
+
+export function hasAnthropicSessionBinding(sessionKey: string | null | undefined, model?: string): boolean {
+  return anthropicRoutingFor("anthropic").hasAnthropicSessionBinding(sessionKey, model);
 }
 
 export function getEligibleAnthropicAccounts(now = Date.now(), model?: string): string[] {
