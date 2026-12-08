@@ -276,7 +276,13 @@ export async function resolveNativeOAuthBindingForInstance(
               allowFamilyBind = false;
             } else if (outcome.cause === "pool_usage_limit" && candidate.accountId === homeId) {
               allowFamilyBind = false;
-            } else if (outcome.cause === "pool_usage_limit" && options.readOnlyAffinity && options.recordDetour && candidate.accountId !== homeId) {
+            } else if (
+              outcome.cause === "pool_usage_limit"
+              && options.readOnlyAffinity
+              && options.recordDetour
+              && candidate.accountId !== homeId
+              && !(allowFamilyBind && model && options.allowFamilyAffinityBind)
+            ) {
               recordRecoveryDetourHome = homeId;
               allowFamilyBind = false;
             }

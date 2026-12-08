@@ -482,6 +482,48 @@ test("subagent readOnlyAffinity preserves detour provenance per agentId while le
   expect(routing.resolveAnthropicAccountForSession(SESSION, config, now, null, "claude-fable-5-2", { readOnly: true }).poolMove).toBeUndefined();
 });
 
+test("subagent 429 recovery keeps family binding for family quota and detourOrigins for 5h quota", async () => {
+  const [a, b, c] = await seed(3);
+  const config = poolConfig({ enabled: true });
+  const now = Date.now();
+  const routing = anthropicRoutingFor("anthropic");
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  const selection = captureOAuthAccountSelection("anthropic");
+
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", c!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  const subFamilyBindRecovery = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-fable-5-2", candidateAccountId: c!, previousAccountId: a!,
+    expectedRecoverySelection: selection, expectedRecoveryRouteDecision: null,
+    recoveryStatus: 429,
+    recoveryHeaders: new Headers({ "anthropic-ratelimit-unified-7d_oi-status": "rejected", "retry-after": "60" }),
+    readOnlyAffinity: true, allowFamilyAffinityBind: true, recordDetour: true, detourAgentId: "sub-family-bind-429",
+  });
+  expect(subFamilyBindRecovery.snapshot.accountId).toBe(c!);
+  expect(routing.resolveAnthropicAccountForSession(SESSION, config, now + 1, null, "claude-fable-5-2", { readOnly: true }))
+    .toMatchObject({ accountId: c!, reason: "affinity" });
+  expect(routing.resolveAnthropicAccountForSession(SESSION, config, now + 1, null, "claude-sonnet-4-5", { readOnly: true }))
+    .toMatchObject({ accountId: a!, reason: "affinity" });
+
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 20, weeklyPercent: 20 });
+  const recoveryNow = now + 2;
+  expect(recordAnthropicAccount429(config, a!, "60", recoveryNow, new Headers({ "anthropic-ratelimit-unified-5h-status": "rejected" }))).toBe(true);
+  const sub5hRecovery = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-sonnet-4-5", candidateAccountId: b!, previousAccountId: a!,
+    expectedRecoverySelection: selection, expectedRecoveryRouteDecision: null,
+    recoveryStatus: 429,
+    recoveryHeaders: new Headers({ "anthropic-ratelimit-unified-5h-status": "rejected", "retry-after": "60" }),
+    readOnlyAffinity: true, allowFamilyAffinityBind: true, recordDetour: true, detourAgentId: "sub-5h-429",
+  });
+  expect(sub5hRecovery.snapshot.accountId).toBe(b!);
+  expect(sub5hRecovery.poolMove).toEqual({ fromAccountId: a!, cause: "pool_usage_limit" });
+  expect(routing.resolveAnthropicAccountForSession(SESSION, config, recoveryNow + 120_000, null, "claude-sonnet-4-5", {
+    readOnly: true, recordDetour: true, detourAgentId: "sub-5h-429",
+  })).toMatchObject({ accountId: a!, reason: "affinity", poolMove: { fromAccountId: b!, cause: "pool_usage_limit" } });
+});
+
 test("429 quota cooldown on familyRows preserves pool_usage_limit, lets subagents retire/pin familyRows, and flags unusable seats", async () => {
   const [a, b, c] = await seed(3);
   const config = poolConfig({ enabled: true, strategy: "fill-first", autoSwitchThreshold: 80, stickyLimit: 1 });
