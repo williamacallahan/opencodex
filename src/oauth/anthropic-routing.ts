@@ -1326,7 +1326,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   function bindAnthropicFamilyAffinity(sessionKey: string | null | undefined, model: string, accountId: string, now = Date.now()): void {
     const key = affinityKey(sessionKey), family = anthropicModelFamily(model), set = getAccountSet(PROVIDER);
     if (!key || !family || !normalizeAffinityComponent(accountId) || !set?.accounts.some(r => r.id === accountId && !r.paused && !r.needsReauth)) return;
-    if (sessionAffinity.get(key, set, now)?.accountId === accountId) sessionAffinity.deleteFamily(key, family);
+    if (sessionAffinity.get(key, set, now, true)?.accountId === accountId) sessionAffinity.deleteFamily(key, family);
     else if (!keepHealthyFamilyBinding(key, family, accountId, model, now, set)) sessionAffinity.setFamily(key, family, accountId, now, set);
   }
 
