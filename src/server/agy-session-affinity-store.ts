@@ -7,6 +7,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFileNoFollowAsync } from "../config/atomic-write";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
@@ -127,23 +128,25 @@ function loadPersistedEntries(
   activeFences: ReadonlyMap<string, string>,
   now: number,
   upperNow: number,
-): Map<string, AgyAffinityEntry> {
+): { entries: Map<string, AgyAffinityEntry>; maxLastUsedAt: number; rawPayload: string | null } {
   const entries = new Map<string, AgyAffinityEntry>();
   let raw: Buffer;
   try {
     raw = readBoundedRegularFileSync(path, MAX_AGY_AFFINITY_FILE_BYTES);
   } catch {
-    return entries;
+    return { entries, maxLastUsedAt: -Infinity, rawPayload: null };
   }
+  const rawPayload = raw.toString("utf8");
   let parsed: PersistedAgyAffinity;
   try {
-    parsed = JSON.parse(raw.toString("utf8")) as PersistedAgyAffinity;
+    parsed = JSON.parse(rawPayload) as PersistedAgyAffinity;
   } catch {
-    return entries;
+    return { entries, maxLastUsedAt: -Infinity, rawPayload: null };
   }
   if (!parsed || typeof parsed !== "object" || parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== "object") {
-    return entries;
+    return { entries, maxLastUsedAt: -Infinity, rawPayload: null };
   }
+  const validRows: Array<[string, AgyAffinityEntry]> = [];
   for (const [digest, row] of Object.entries(parsed.entries)) {
     if (!DIGEST_RE.test(digest) || !row || typeof row !== "object") continue;
     if (typeof row.accountId !== "string" || typeof row.loginFence !== "string") continue;
@@ -151,23 +154,47 @@ function loadPersistedEntries(
     if (row.lastUsedAt <= 0 || row.lastUsedAt > upperNow) continue;
     if (now - row.lastUsedAt > AGY_AFFINITY_IDLE_TTL_MS) continue;
     if (activeFences.get(row.accountId) !== row.loginFence) continue;
-    entries.set(digest, { accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence });
+    validRows.push([digest, { accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence }]);
   }
-  if (entries.size > MAX_AGY_AFFINITY_ENTRIES) evictOldest(entries);
-  return entries;
+  // Keep Map insertion order ascending by lastUsedAt so steady-state eviction is O(1).
+  validRows.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+  const kept = validRows.length > MAX_AGY_AFFINITY_ENTRIES
+    ? validRows.slice(validRows.length - MAX_AGY_AFFINITY_ENTRIES)
+    : validRows;
+  let maxLastUsedAt = -Infinity;
+  for (const [digest, entry] of kept) {
+    entries.set(digest, entry);
+    if (entry.lastUsedAt > maxLastUsedAt) maxLastUsedAt = entry.lastUsedAt;
+  }
+  return { entries, maxLastUsedAt, rawPayload };
 }
 
-function evictOldest(entries: Map<string, AgyAffinityEntry>, onDelete?: (digest: string) => void): boolean {
-  if (entries.size <= MAX_AGY_AFFINITY_ENTRIES) return false;
-  const oldestFirst = [...entries.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
-  let removed = false;
-  for (const [digest] of oldestFirst) {
-    if (entries.size <= MAX_AGY_AFFINITY_ENTRIES) break;
-    entries.delete(digest);
-    onDelete?.(digest);
-    removed = true;
+function evictOldest(
+  entries: Map<string, AgyAffinityEntry>,
+  monotonicOrder: boolean,
+  onDelete?: (digest: string) => void,
+): { removed: boolean; reordered: boolean } {
+  if (entries.size <= MAX_AGY_AFFINITY_ENTRIES) return { removed: false, reordered: false };
+  if (monotonicOrder) {
+    let removed = false;
+    while (entries.size > MAX_AGY_AFFINITY_ENTRIES) {
+      const oldest = entries.keys().next().value;
+      if (oldest === undefined) break;
+      entries.delete(oldest);
+      onDelete?.(oldest);
+      removed = true;
+    }
+    return { removed, reordered: false };
   }
-  return removed;
+  const oldestFirst = [...entries.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+  const dropCount = entries.size - MAX_AGY_AFFINITY_ENTRIES;
+  entries.clear();
+  for (let i = 0; i < oldestFirst.length; i += 1) {
+    const [digest, entry] = oldestFirst[i]!;
+    if (i < dropCount) onDelete?.(digest);
+    else entries.set(digest, entry);
+  }
+  return { removed: dropCount > 0, reordered: true };
 }
 
 /** Flush all pending Antigravity session affinity writes to disk (used on shutdown and restart tests). */
@@ -186,6 +213,9 @@ export class AgySessionAffinityStore {
   private cachedFences = new Map<string, string>();
   private lastPruneAt = -Infinity;
   private persistedTouchAt = new Map<string, number>();
+  private monotonicOrder = true;
+  private maxLastUsedAt = -Infinity;
+  private lastWrittenPayload: string | null = null;
 
   constructor(private readonly write?: (path: string, content: string) => void | Promise<void>) {
     stores.add(this);
@@ -216,7 +246,11 @@ export class AgySessionAffinityStore {
       this.dirty = false;
       this.loadedHome = home;
       this.lastPruneAt = now;
-      this.entries = loadPersistedEntries(agyAffinityPath(home), fences, now, Math.max(Date.now(), now));
+      const loaded = loadPersistedEntries(agyAffinityPath(home), fences, now, Math.max(Date.now(), now));
+      this.entries = loaded.entries;
+      this.monotonicOrder = true;
+      this.maxLastUsedAt = loaded.maxLastUsedAt;
+      this.lastWrittenPayload = loaded.rawPayload;
       this.persistedTouchAt.clear();
       for (const [digest, entry] of this.entries) this.persistedTouchAt.set(digest, entry.lastUsedAt);
       return { home, fences, entries: this.entries };
@@ -285,8 +319,12 @@ export class AgySessionAffinityStore {
     }
     const prior = entries.get(digest);
     const bindingChanged = !prior || prior.accountId !== accountId || prior.loginFence !== fence;
+    if (now < this.maxLastUsedAt) this.monotonicOrder = false;
+    else this.maxLastUsedAt = now;
+    entries.delete(digest);
     entries.set(digest, { accountId, lastUsedAt: now, loginFence: fence });
-    const evicted = evictOldest(entries, removed => this.persistedTouchAt.delete(removed));
+    const { removed: evicted, reordered } = evictOldest(entries, this.monotonicOrder, removed => this.persistedTouchAt.delete(removed));
+    if (reordered) this.monotonicOrder = true;
     const lastPersistedAt = this.persistedTouchAt.get(digest);
     const touchPersistDue = lastPersistedAt === undefined || now < lastPersistedAt || now - lastPersistedAt >= TOUCH_WRITE_DELAY_MS;
     if (bindingChanged || evicted) this.scheduleWrite(WRITE_DELAY_MS);
@@ -307,6 +345,9 @@ export class AgySessionAffinityStore {
     this.lastPruneAt = -Infinity;
     this.entries.clear();
     this.persistedTouchAt.clear();
+    this.monotonicOrder = true;
+    this.maxLastUsedAt = -Infinity;
+    this.lastWrittenPayload = null;
   }
 
   async flush(): Promise<void> {
@@ -327,16 +368,26 @@ export class AgySessionAffinityStore {
       this.persistedTouchAt.set(digest, entry.lastUsedAt);
     }
     const payload = `${JSON.stringify({ version: 1, entries: snapshotEntries })}\n`;
+    const targetPath = agyAffinityPath(home);
+    if (!this.write && this.lastWrittenPayload === payload && existsSync(targetPath)) {
+      this.dirty = false;
+      await this.writeChain;
+      return;
+    }
     this.dirty = false;
     const write = this.writeChain.then(async () => {
       await trackBackgroundWork(
         "agy-session-affinity-flush",
         withConfigDirHardeningSettled(home, () =>
-          this.write ? this.write(agyAffinityPath(home), payload) : atomicWriteFileNoFollowAsync(agyAffinityPath(home), payload, home, { durable: false }),
+          this.write ? this.write(targetPath, payload) : atomicWriteFileNoFollowAsync(targetPath, payload, home, { durable: false }),
         ),
       );
+      if (this.loadedHome === home) this.lastWrittenPayload = payload;
     }).catch(() => {
-      if (this.loadedHome === home) this.dirty = true;
+      if (this.loadedHome === home) {
+        this.dirty = true;
+        this.lastWrittenPayload = null;
+      }
     });
     this.writeChain = write;
     await write;

@@ -486,6 +486,7 @@ function openIndexForWrite(dir: string, path: string, busyTimeoutMs = SQLITE_BUS
     // database, so a power loss that drops the last commits drops them together and the ingest replays
     // them. FULL would sync the WAL on every commit, on the serving thread.
     db.exec("PRAGMA synchronous = NORMAL");
+    db.exec("PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY");
     registerKeptSidecars(dir, path);
     ensureSchema(db, classification);
     return db;

@@ -55,7 +55,7 @@ const MAX_STORED_RESPONSES = 1_000;
  * moves eviction from the clock to those budgets rather than growing the ceiling.
  */
 export const RESPONSE_TTL_MS = 24 * 60 * 60 * 1_000;
-const SNAPSHOT_DEBOUNCE_MS = 2_000;
+const SNAPSHOT_DEBOUNCE_MS = 15_000;
 const SNAPSHOT_DEBOUNCE_SCALE_FROM_BYTES = 1 * 1024 * 1024;
 const SNAPSHOT_DEBOUNCE_PER_EXTRA_MIB_MS = 21_500;
 /** Continuation state is read only on restart and graceful shutdown flushes synchronously,
@@ -310,28 +310,25 @@ export function getAccountedResponseSpillBytesForTests(): number {
   return accountedResponseSpillBytes();
 }
 
-function serializedBytes(value: unknown): number | null {
-  try {
-    const serialized = JSON.stringify(value);
-    return serialized === undefined ? null : Buffer.byteLength(serialized, "utf8");
-  } catch {
-    return null;
-  }
-}
+import { measureResidentItemsBytes, serializedJsonBytes } from "./state/item-size";
 
 function measureResidentEntry(id: string, entry: ResidentInput): ResidentResponseState | null {
-  const sizeBytes = serializedBytes({
+  const envelopeBytes = serializedJsonBytes({
     responseId: id,
     createdAt: entry.createdAt,
     ...(entry.clientThreadId ? { clientThreadId: entry.clientThreadId } : {}),
     ...(entry.clientPrincipalId ? { clientPrincipalId: entry.clientPrincipalId } : {}),
-    items: entry.items,
+    items: [],
     selfContained: entry.selfContained,
     ...(entry.providerOutputStart !== undefined ? { providerOutputStart: entry.providerOutputStart } : {}),
     ...(entry.providers ? { providers: entry.providers } : {}),
     ...(entry.unforcedStoreFalse ? { unforcedStoreFalse: entry.unforcedStoreFalse } : {}),
   });
-  return sizeBytes === null ? null : { kind: "resident", ...entry, sizeBytes };
+  if (envelopeBytes === null) return null;
+  const itemsBytes = measureResidentItemsBytes(entry.items);
+  if (itemsBytes === null) return null;
+  const sizeBytes = envelopeBytes - 2 + itemsBytes;
+  return { kind: "resident", ...entry, sizeBytes };
 }
 
 function recomputeOldestResident(): void {
@@ -379,12 +376,12 @@ function replaceMapEntry(id: string, next: StoredResponseState, expected?: Store
 }
 
 function stubSize(id: string, entry: Omit<SpilledResponseState, "sizeBytes">): number {
-  return serializedBytes({ responseId: id, ...entry }) ?? 0;
+  return serializedJsonBytes({ responseId: id, ...entry }) ?? 0;
 }
 
 function tombstone(id: string, createdAt: number): SpillFailedResponseState {
   const base = { kind: "spill-failed" as const, createdAt };
-  return { ...base, sizeBytes: serializedBytes({ responseId: id, ...base }) ?? 0 };
+  return { ...base, sizeBytes: serializedJsonBytes({ responseId: id, ...base }) ?? 0 };
 }
 
 function deleteOwnedSpills(entry: StoredResponseState): void {
@@ -952,9 +949,9 @@ export function evictOldestResponseContinuationForBudget(): number {
   queuePendingResponseSpill(id, entry);
   schedulePersist();
   const replacement = states.get(id);
-  return !replacement || replacement.kind === "resident"
-    ? 0
-    : Math.max(0, entry.sizeBytes - replacement.sizeBytes);
+  if (!replacement) return entry.sizeBytes;
+  if (replacement.kind !== "resident") return Math.max(0, entry.sizeBytes - replacement.sizeBytes);
+  return spillQueueHoldsResidentCandidate(id, entry) ? entry.sizeBytes : 0;
 }
 
 function finalizeMaterializedSpill(

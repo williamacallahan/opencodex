@@ -93,11 +93,12 @@ export function decideEagerRelay(
 }
 
 /**
- * Apply the two-platform eager-relay policy to the runtime/config capability.
- * Windows preserves the decision for no-rewrite traffic. Darwin permits only
- * explicit config opt-in; `auto` remains tee even on a future fixed runtime.
+ * Apply the platform eager-relay policy to the runtime/config capability.
+ * Windows and Linux preserve the decision for no-rewrite traffic (Bun >= 1.4.0
+ * carries the Bun#32120 async-pull cancel fix). Darwin permits only explicit
+ * config opt-in; `auto` remains tee even on a fixed runtime.
  * Returns the normalized effective decision, or null when platform policy,
- * Windows rewrite needs, or a Darwin non-config-eager mode selects tee.
+ * rewrite needs on Windows/Linux, or a Darwin non-config-eager mode selects tee.
  */
 export function selectEagerPath(
   platform: NodeJS.Platform,
@@ -106,12 +107,12 @@ export function selectEagerPath(
   version: string = Bun.version,
   minFixed: string | null = MIN_FIXED_BUN_VERSION,
 ): EagerRelayDecision | null {
-  if (platform !== "win32" && platform !== "darwin") {
+  if (platform !== "win32" && platform !== "linux" && platform !== "darwin") {
     return null;
   }
 
   const decision = decideEagerRelay(mode, version, minFixed);
-  if (platform === "win32") return needsClientRewrite ? null : decision;
+  if (platform === "win32" || platform === "linux") return needsClientRewrite ? null : decision;
   return decision.reason === "config-eager" ? decision : null;
 }
 

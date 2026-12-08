@@ -1,9 +1,9 @@
 /**
- * Reads of catalog totals for a bound home: each request decodes the objects it needs, one at a time, through
- * a verified descriptor and an asynchronous read, folds or projects each and drops it before the next. Nothing
- * about a fold outlives its request: decoded totals are never cached, since retaining a window's worth costs
- * about 100 MiB and the fold of them about as much as reading them again. A rows read keeps only the span and
- * hour offsets of an attached object, which cannot change once attached.
+ * Reads of catalog totals for a bound home: each request verifies the objects it needs, one at a time, through
+ * a verified descriptor and an asynchronous read, folding or projecting each. Immutable attached totals objects
+ * up to 4 MiB are kept in a 16 MiB source-byte LRU keyed by segment id and revision so repeat queries skip
+ * disk reads and JSON parses while still verifying both raw and totals descriptors on every hit. A rows read
+ * keeps only the span and hour offsets of an attached object, which cannot change once attached.
  */
 import { read } from "node:fs";
 import { foldArchiveTotals, type ArchiveFilter, type ArchiveFoldReply, type ArchiveTotalsAnswer } from "./archive-answer";
@@ -14,7 +14,7 @@ import {
   archiveFileRevision, loadTotals, segmentMayOverlapNow, segmentOverlaps, segmentState, yieldToEventLoop,
   totalsPathOf, type ArchiveListing, type ArchiveSegmentBuilt, type ArchiveSegmentEntry, type ArchiveSegmentState,
 } from "./archive-query";
-import { readArchiveTotals } from "./archive-totals";
+import { readArchiveTotals, type ArchiveTotalsFile } from "./archive-totals";
 
 /**
  * Span and hour-offset projections a rows read reuses, least recently used first out. A production segment
@@ -28,6 +28,36 @@ const keepProjection = (key: string, built: ArchiveSegmentBuilt | undefined): vo
   projections.delete(key);
   if (projections.size >= MAX_PROJECTIONS) projections.delete(projections.keys().next().value!);
   projections.set(key, built);
+};
+
+/** Bounded LRU of decoded attached totals objects, capped by 16 MiB of source JSON bytes. */
+const MAX_DECODED_TOTALS_BYTES = 16 * 1024 * 1024;
+const decodedTotalsCache = new Map<string, { totals: ArchiveTotalsFile; bytes: number }>();
+let decodedTotalsBytes = 0;
+
+const getCachedDecodedTotals = (key: string): ArchiveTotalsFile | undefined => {
+  const hit = decodedTotalsCache.get(key);
+  if (!hit) return undefined;
+  decodedTotalsCache.delete(key);
+  decodedTotalsCache.set(key, hit);
+  return hit.totals;
+};
+
+const keepDecodedTotals = (key: string, totals: ArchiveTotalsFile, bytes: number): void => {
+  if (bytes <= 0 || bytes > CATALOG_TOTALS_MAX_BYTES) return;
+  const existing = decodedTotalsCache.get(key);
+  if (existing) {
+    decodedTotalsBytes -= existing.bytes;
+    decodedTotalsCache.delete(key);
+  }
+  while (decodedTotalsBytes + bytes > MAX_DECODED_TOTALS_BYTES && decodedTotalsCache.size > 0) {
+    const oldestKey = decodedTotalsCache.keys().next().value!;
+    const oldest = decodedTotalsCache.get(oldestKey)!;
+    decodedTotalsCache.delete(oldestKey);
+    decodedTotalsBytes -= oldest.bytes;
+  }
+  decodedTotalsCache.set(key, { totals, bytes });
+  decodedTotalsBytes += bytes;
 };
 
 /** One positional read on the thread pool: the serving thread keeps answering while the object is read. */
@@ -45,16 +75,31 @@ async function readObjectText(fd: number, bytes: number): Promise<string> {
   return buffer.toString("utf8");
 }
 
-/** One cold totals object: the raw segment still verifies, then the totals are read from their own verified descriptor and decoded. */
+/** One catalog totals object: verify descriptors first, reuse immutable decoded LRU hits, otherwise read and decode. */
 async function decodeTotals(entry: ArchiveSegmentEntry): Promise<ArchiveFoldReply> {
   const { binding, raw, totals: record } = entry.catalog!;
   const failed: ArchiveFoldReply = { failure: { reason: "segment-changed" } };
   try {
     if (!await archiveObjectVerifies(entry, raw)) return failed;
+    const cacheKey = `${record!.segmentId}:${record!.revision}`;
+    const cached = getCachedDecodedTotals(cacheKey);
+    if (cached) {
+      if (!await archiveObjectVerifies(entry, record!)) {
+        const hit = decodedTotalsCache.get(cacheKey);
+        if (hit) {
+          decodedTotalsBytes -= hit.bytes;
+          decodedTotalsCache.delete(cacheKey);
+        }
+        return failed;
+      }
+      return { totals: cached };
+    }
     const text = await withVerifiedArchiveObject(binding, record!, fd => readObjectText(fd, record!.bytes));
     if (text === undefined) return failed;
     const totals = await readArchiveTotals(entry.path, raw.bytes, undefined, text);
-    return totals ? { totals } : { failure: { reason: "build-error" } };
+    if (!totals) return { failure: { reason: "build-error" } };
+    keepDecodedTotals(cacheKey, totals, record!.bytes);
+    return { totals };
   } catch (error) {
     return { failure: failureOf(error) };
   }

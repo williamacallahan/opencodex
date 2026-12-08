@@ -419,6 +419,7 @@ function destroyAndRecreate(path: string, reason: string): Database {
   fresh.exec("PRAGMA journal_mode = WAL");
   fresh.exec(`PRAGMA journal_size_limit = ${HISTORY_WAL_SIZE_LIMIT_BYTES}`);
   fresh.exec("PRAGMA synchronous = NORMAL");
+  fresh.exec("PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY");
   fresh.exec("PRAGMA busy_timeout = 5000");
   resetAndCreateSchema(fresh);
   setMeta(fresh, HISTORY_META_KEYS.lastError, reason);
@@ -446,6 +447,7 @@ function openIndexDb(): Database {
     // The index is rebuilt from the ledger, so a power loss that drops its last commits costs a replay,
     // not data; FULL would sync the WAL on every commit on the serving thread.
     handle.exec("PRAGMA synchronous = NORMAL");
+    handle.exec("PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY");
     handle.exec("PRAGMA busy_timeout = 5000");
     // An index from another schema version is discarded by the first refresh. Applying this
     // version's DDL to it first would build new indexes over the old file on the event loop.

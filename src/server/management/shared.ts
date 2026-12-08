@@ -257,7 +257,15 @@ export function requestLogDto(
  */
 const WARM_MODELS_CACHE_TTL_MS = 15_000;
 const WARM_MODELS_CACHE_MAX_ENTRIES = 16;
-const warmModelsPayloadCache = new Map<string, { expiresAt: number; payloadBytes: Uint8Array<ArrayBuffer> }>();
+const WARM_MODELS_GZIP_MIN_BYTES = 1024;
+interface WarmModelsCacheEntry {
+  expiresAt: number;
+  payloadBytes: Uint8Array<ArrayBuffer>;
+  gzipBytes: Uint8Array<ArrayBuffer> | null;
+  etag: string;
+}
+const warmModelsPayloadCache = new Map<string, WarmModelsCacheEntry>();
+const frozenConfigHashMemo = new WeakMap<OcxConfig, { generation: number; hash: string }>();
 
 function fileStamp(path: string): string {
   try {
@@ -268,6 +276,21 @@ function fileStamp(path: string): string {
   }
 }
 
+function normalizeWarmVariantKey(variantKey: string): string {
+  const parts = variantKey.split("\0");
+  if (parts[0] !== "v1-models" || parts.length < 4 || !parts[3]) return variantKey;
+  const search = parts[3]!;
+  if (!search.startsWith("?")) return variantKey;
+  const params = new URLSearchParams(search);
+  const limit = params.get("limit");
+  if (limit !== null && /^\d+$/.test(limit.trim())) {
+    params.set("limit", String(Number(limit.trim())));
+  }
+  const sorted = [...params.entries()].sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  parts[3] = sorted.length > 0 ? `?${new URLSearchParams(sorted).toString()}` : "";
+  return parts.join("\0");
+}
+
 function warmModelsCacheKey(config: OcxConfig, variantKey: string): string | null {
   if (isPassiveRead()) return null;
   const providerNames = Object.keys(config.providers ?? {}).sort();
@@ -276,19 +299,136 @@ function warmModelsCacheKey(config: OcxConfig, variantKey: string): string | nul
     if (typeof (provider as { fetch?: unknown } | undefined)?.fetch === "function") return null;
     if (initialModelSelectionPending(provider)) return null;
   }
+  const configGen = captureConfigGeneration();
   let configHash: string;
-  try {
-    configHash = Bun.hash(JSON.stringify(config)).toString(36);
-  } catch {
-    return null;
+  if (Object.isFrozen(config) && (!config.providers || Object.isFrozen(config.providers))) {
+    const cached = frozenConfigHashMemo.get(config);
+    if (cached !== undefined && cached.generation === configGen) {
+      configHash = cached.hash;
+    } else {
+      try {
+        configHash = Bun.hash(JSON.stringify(config)).toString(36);
+        frozenConfigHashMemo.set(config, { generation: configGen, hash: configHash });
+      } catch {
+        return null;
+      }
+    }
+  } else {
+    try {
+      configHash = Bun.hash(JSON.stringify(config)).toString(36);
+    } catch {
+      return null;
+    }
   }
   const configDir = getConfigDir();
   const codexHome = resolveCodexHomeDir();
   const cacheGen = providerNames.map(name => `${name}:${captureModelCacheGeneration(name)}`).join(",");
-  return `${configDir}\0${codexHome}\0${fileStamp(join(configDir, "auth.json"))}\0${fileStamp(join(codexHome, "auth.json"))}\0${captureConfigGeneration()}\0${cacheGen}\0${codexCredentialMutationEpoch()}\0${codexEntitlementCacheEpoch()}\0${configHash}\0${variantKey}`;
+  const normalizedVariant = normalizeWarmVariantKey(variantKey);
+  return `${configDir}\0${codexHome}\0${fileStamp(join(configDir, "auth.json"))}\0${fileStamp(join(codexHome, "auth.json"))}\0${configGen}\0${cacheGen}\0${codexCredentialMutationEpoch()}\0${codexEntitlementCacheEpoch()}\0${configHash}\0${normalizedVariant}`;
 }
 
-export function getWarmModelsPayloadBytes(config: OcxConfig, variantKey: string, now = Date.now()): Uint8Array<ArrayBuffer> | null {
+function buildWarmModelsEntry(variantKey: string | null, payloadBytes: Uint8Array<ArrayBuffer>, now: number): WarmModelsCacheEntry {
+  const scopePrefix = normalizeWarmVariantKey(variantKey ?? "uncached");
+  const digest = new Bun.CryptoHasher("sha256").update(scopePrefix).update("\0").update(payloadBytes).digest("hex").slice(0, 24);
+  const gzipBytes = payloadBytes.byteLength >= WARM_MODELS_GZIP_MIN_BYTES
+    ? (() => {
+      const zipped = Bun.gzipSync(payloadBytes, { level: 1 });
+      return zipped.byteLength < payloadBytes.byteLength
+        ? new Uint8Array(zipped.buffer, zipped.byteOffset, zipped.byteLength) as Uint8Array<ArrayBuffer>
+        : null;
+    })()
+    : null;
+  return {
+    expiresAt: now + WARM_MODELS_CACHE_TTL_MS,
+    payloadBytes,
+    gzipBytes,
+    etag: `W/"${digest}"`,
+  };
+}
+
+function acceptsGzipEncoding(header: string | null | undefined): boolean {
+  if (!header) return false;
+  for (const part of header.split(",")) {
+    const [rawCoding, ...params] = part.trim().split(";");
+    const coding = rawCoding?.trim().toLowerCase();
+    if (coding !== "gzip") continue;
+    let q = 1;
+    for (const param of params) {
+      const match = /^q\s*=\s*([0-9.]+)$/i.exec(param.trim());
+      if (match) {
+        q = Number.parseFloat(match[1]!);
+        break;
+      }
+    }
+    if (Number.isFinite(q) && q > 0) return true;
+  }
+  return false;
+}
+
+function matchesIfNoneMatch(header: string | null | undefined, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === "*") return true;
+  const stripWeak = (value: string) => value.trim().replace(/^W\//i, "");
+  const target = stripWeak(etag);
+  for (const part of trimmed.split(",")) {
+    if (stripWeak(part) === target) return true;
+  }
+  return false;
+}
+
+function mergeVaryHeader(existing: string | undefined, tokens: readonly string[]): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of (existing ?? "").split(",")) {
+    const token = raw.trim();
+    if (!token) continue;
+    const key = token.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); out.push(token); }
+  }
+  for (const token of tokens) {
+    const key = token.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); out.push(token); }
+  }
+  return out.join(", ");
+}
+
+function materializeWarmModelsResponse(
+  entry: WarmModelsCacheEntry,
+  headers: Record<string, string>,
+  req?: Request,
+): Response {
+  const existingVaryKey = Object.keys(headers).find(k => k.toLowerCase() === "vary");
+  const mergedHeaders: Record<string, string> = {
+    ...headers,
+    ETag: entry.etag,
+    "Cache-Control": "private, no-cache",
+    Vary: mergeVaryHeader(existingVaryKey ? headers[existingVaryKey] : undefined, [
+      "Authorization", "x-api-key", "x-opencodex-api-key", "Accept-Encoding",
+    ]),
+  };
+  if (existingVaryKey && existingVaryKey !== "Vary") delete mergedHeaders[existingVaryKey];
+  if (req && matchesIfNoneMatch(req.headers.get("if-none-match"), entry.etag)) {
+    return new Response(null, { status: 304, headers: mergedHeaders });
+  }
+  const acceptsGzip = req !== undefined && acceptsGzipEncoding(req.headers.get("accept-encoding"));
+  if (acceptsGzip && entry.gzipBytes) {
+    return new Response(entry.gzipBytes, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        ...mergedHeaders,
+      },
+    });
+  }
+  return new Response(entry.payloadBytes, {
+    status: 200,
+    headers: { "Content-Type": "application/json", ...mergedHeaders },
+  });
+}
+
+function getWarmModelsEntry(config: OcxConfig, variantKey: string, now = Date.now()): WarmModelsCacheEntry | null {
   const key = warmModelsCacheKey(config, variantKey);
   if (!key) return null;
   const entry = warmModelsPayloadCache.get(key);
@@ -296,14 +436,18 @@ export function getWarmModelsPayloadBytes(config: OcxConfig, variantKey: string,
   if (entry.expiresAt <= now) { warmModelsPayloadCache.delete(key); return null; }
   warmModelsPayloadCache.delete(key);
   warmModelsPayloadCache.set(key, entry);
-  return entry.payloadBytes;
+  return entry;
+}
+
+export function getWarmModelsPayloadBytes(config: OcxConfig, variantKey: string, now = Date.now()): Uint8Array<ArrayBuffer> | null {
+  return getWarmModelsEntry(config, variantKey, now)?.payloadBytes ?? null;
 }
 
 export function setWarmModelsPayloadBytes(config: OcxConfig, variantKey: string, payloadBytes: Uint8Array<ArrayBuffer>, now = Date.now()): void {
   const key = warmModelsCacheKey(config, variantKey);
   if (!key) return;
   warmModelsPayloadCache.delete(key);
-  warmModelsPayloadCache.set(key, { expiresAt: now + WARM_MODELS_CACHE_TTL_MS, payloadBytes });
+  warmModelsPayloadCache.set(key, buildWarmModelsEntry(variantKey, payloadBytes, now));
   while (warmModelsPayloadCache.size > WARM_MODELS_CACHE_MAX_ENTRIES) {
     const oldest = warmModelsPayloadCache.keys().next().value;
     if (oldest === undefined) break;
@@ -315,9 +459,10 @@ export function cachedWarmModelsResponse(
   config: OcxConfig,
   variantKey: string | null,
   headers: Record<string, string>,
+  req?: Request,
 ): Response | null {
-  const cached = variantKey ? getWarmModelsPayloadBytes(config, variantKey) : null;
-  return cached ? new Response(cached, { status: 200, headers: { "Content-Type": "application/json", ...headers } }) : null;
+  const cached = variantKey ? getWarmModelsEntry(config, variantKey) : null;
+  return cached ? materializeWarmModelsResponse(cached, headers, req) : null;
 }
 
 export function warmModelsResponse(
@@ -325,10 +470,23 @@ export function warmModelsResponse(
   variantKey: string | null,
   headers: Record<string, string>,
   payload: unknown,
+  req?: Request,
 ): Response {
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
-  if (variantKey) setWarmModelsPayloadBytes(config, variantKey, bytes);
-  return new Response(bytes, { status: 200, headers: { "Content-Type": "application/json", ...headers } });
+  const entry = buildWarmModelsEntry(variantKey, bytes, Date.now());
+  if (variantKey) {
+    const key = warmModelsCacheKey(config, variantKey);
+    if (key) {
+      warmModelsPayloadCache.delete(key);
+      warmModelsPayloadCache.set(key, entry);
+      while (warmModelsPayloadCache.size > WARM_MODELS_CACHE_MAX_ENTRIES) {
+        const oldest = warmModelsPayloadCache.keys().next().value;
+        if (oldest === undefined) break;
+        warmModelsPayloadCache.delete(oldest);
+      }
+    }
+  }
+  return materializeWarmModelsResponse(entry, headers, req);
 }
 
 export async function fetchAllModels(

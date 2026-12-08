@@ -24,6 +24,7 @@
  * up to the drain window.
  */
 
+import { Buffer } from "node:buffer";
 import {
   adapterEofIncompleteFrame,
   type CodexSafetyBufferingFilterOptions,
@@ -152,16 +153,26 @@ export function relaySseEagerBounded(
   const rewriteEncoder = activeRewrite ? new TextEncoder() : null;
   const rewriteBudget = opts?.rewriteBudget;
   let frameBuffer = "";
+  let frameOffset = 0;
+  let frameScanOffset = 0;
+  let frameNeedsScan = false;
   let frameBufferBytes = 0;
-  /** Frame complete SSE blocks and rewrite each block's data payload in place. */
+  const delimiterPattern = /(?:\r\n|\r(?!\n)|\n){2}/g;
+  /** Frame complete SSE blocks in O(F) without repeated UTF-8 re-encoding or suffix copying. */
   const rewriteOutbound = (value: Uint8Array): Uint8Array => {
-    let out = "";
     const fragment = rewriteDecoder!.decode(value, { stream: true });
+    const fragmentBytes = fragment.length > 0 ? Buffer.byteLength(fragment, "utf8") : 0;
     if (rewriteBudget) {
-      const nextBytes = frameBufferBytes + rewriteEncoder!.encode(fragment).byteLength;
+      const nextBytes = frameBufferBytes + fragmentBytes;
       const reservation = rewriteBudget.reserveTransient(nextBytes, { kind: "live_transient" });
       try {
+        if (frameOffset > 0) {
+          frameBuffer = frameBuffer.slice(frameOffset);
+          frameScanOffset -= frameOffset;
+          frameOffset = 0;
+        }
         frameBuffer += fragment;
+        frameNeedsScan ||= fragment.includes("\r") || fragment.includes("\n");
         reservation.commitRetained();
         rewriteBudget.releaseRetained(frameBufferBytes, { kind: "live_transient" });
         frameBufferBytes = nextBytes;
@@ -170,41 +181,77 @@ export function relaySseEagerBounded(
         throw error;
       }
     } else {
-      frameBuffer += fragment;
-      frameBufferBytes += value.byteLength;
-    }
-    for (;;) {
-      const next = nextSseBlock(frameBuffer);
-      if (!next) break;
-      for (const outBlock of activeRewrite!(next.block)) {
-        out += outBlock + next.delimiter;
+      if (frameOffset > 0) {
+        frameBuffer = frameBuffer.slice(frameOffset);
+        frameScanOffset -= frameOffset;
+        frameOffset = 0;
       }
-      frameBuffer = next.rest;
+      frameBuffer += fragment;
+      frameNeedsScan ||= fragment.includes("\r") || fragment.includes("\n");
+      frameBufferBytes += fragmentBytes;
     }
-    if (rewriteBudget) {
-      const remaining = rewriteEncoder!.encode(frameBuffer).byteLength;
-      rewriteBudget.releaseRetained(frameBufferBytes - remaining, { kind: "live_transient" });
+    if (!frameNeedsScan) {
+      frameScanOffset = Math.max(frameOffset, frameBuffer.length - 3);
+      return new Uint8Array(0);
+    }
+    let out = "";
+    let consumedBytes = 0;
+    for (;;) {
+      delimiterPattern.lastIndex = frameScanOffset;
+      const match = delimiterPattern.exec(frameBuffer);
+      if (!match) {
+        frameScanOffset = Math.max(frameOffset, frameBuffer.length - 3);
+        frameNeedsScan = false;
+        break;
+      }
+      const start = match.index;
+      const end = start + match[0].length;
+      const block = frameBuffer.slice(frameOffset, start);
+      const delimiter = match[0];
+      consumedBytes += Buffer.byteLength(block, "utf8") + delimiter.length;
+      for (const outBlock of activeRewrite!(block)) {
+        out += outBlock + delimiter;
+      }
+      frameOffset = end;
+      frameScanOffset = end;
+    }
+    if (frameOffset === frameBuffer.length) {
+      frameBuffer = "";
+      frameOffset = 0;
+      frameScanOffset = 0;
+      frameNeedsScan = false;
+    } else if (frameOffset > 0) {
+      frameBuffer = frameBuffer.slice(frameOffset);
+      frameScanOffset -= frameOffset;
+      frameOffset = 0;
+    }
+    if (consumedBytes > 0) {
+      const remaining = Math.max(0, frameBufferBytes - consumedBytes);
+      if (rewriteBudget) {
+        rewriteBudget.releaseRetained(frameBufferBytes - remaining, { kind: "live_transient" });
+      }
       frameBufferBytes = remaining;
-    } else {
-      frameBufferBytes = rewriteEncoder!.encode(frameBuffer).byteLength;
     }
-    return rewriteEncoder!.encode(out);
+    return out.length > 0 ? rewriteEncoder!.encode(out) : new Uint8Array(0);
   };
   /** Flush any trailing partial block at upstream end (rewrite applied, matching the pull relay). */
   const flushRewriteTail = (): Uint8Array => {
     if (!activeRewrite) return new Uint8Array(0);
     // Decoder-flushed bytes logically follow everything already decoded.
-    let tail = frameBuffer + rewriteDecoder!.decode();
+    let tail = (frameOffset > 0 ? frameBuffer.slice(frameOffset) : frameBuffer) + rewriteDecoder!.decode();
     const rewritten = activeRewrite(tail);
     // Multiple emitted blocks must stay separately framed (#893 review);
     // join places the delimiter only between blocks, never after the last.
     tail = rewritten.join(tail.includes("\r\n") ? "\r\n\r\n" : "\n\n");
     frameBuffer = "";
+    frameOffset = 0;
+    frameScanOffset = 0;
+    frameNeedsScan = false;
     if (rewriteBudget && frameBufferBytes > 0) {
       rewriteBudget.releaseRetained(frameBufferBytes, { kind: "live_transient" });
     }
     frameBufferBytes = 0;
-    return rewriteEncoder!.encode(tail);
+    return tail.length > 0 ? rewriteEncoder!.encode(tail) : new Uint8Array(0);
   };
   let queuedBytes = 0;
   let cancelled = false;

@@ -98,7 +98,30 @@ export function concreteComboRequestBody(
   reasoningEffortMode: OcxComboReasoningEffortMode = "strict",
   defaultEffortMode: OcxComboDefaultEffortMode = "fallback",
 ): Record<string, unknown> {
-  const clone = clonePlainJson(body) as Record<string, unknown>;
+  // Shallow top-level clone: combo attempts only mutate top-level routing/reasoning keys directly,
+  // and `request-prepare.ts` mutates `input` via copy-on-write helpers before touching any item.
+  const proto = body && typeof body === "object" && !Array.isArray(body) ? Object.getPrototypeOf(body) : null;
+  let clone: Record<string, unknown>;
+  if (body && typeof body === "object" && !Array.isArray(body) && (proto === Object.prototype || proto === null)) {
+    const src = body as Record<string, unknown>;
+    clone = proto === null ? Object.create(null) : {};
+    for (const key in src) {
+      if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+      const val = src[key];
+      const copied = (key === "input" || key === "messages") && Array.isArray(val)
+        ? [...val]
+        : key === "reasoning" && val && typeof val === "object" && !Array.isArray(val)
+          ? { ...(val as Record<string, unknown>) }
+          : val;
+      if (key === "__proto__") {
+        Object.defineProperty(clone, key, { value: copied, enumerable: true, writable: true, configurable: true });
+      } else {
+        clone[key] = copied;
+      }
+    }
+  } else {
+    clone = clonePlainJson(body) as Record<string, unknown>;
+  }
   clone.model = `${target.provider}/${target.model}`;
   if (defaultEffortMode === "force" && (!defaultEffort || !isCodexReasoningEffort(defaultEffort))) {
     throw new Error("force combo default effort requires a valid defaultEffort");

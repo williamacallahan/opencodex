@@ -72,6 +72,7 @@ export function buildIndexFile(buildPath: string, reason: string, revision: Usag
   try {
     build.exec("PRAGMA journal_mode = MEMORY");
     build.exec("PRAGMA synchronous = OFF");
+    build.exec("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY");
     resetAndCreateSchema(build);
     setMeta(build, HISTORY_META_KEYS.lastError, reason);
     recordSourceMeta(build, revision);

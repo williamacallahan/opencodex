@@ -177,6 +177,20 @@ export function tapAnthropicSseForLog(
       .filter((v): v is string => v !== null)
       .join("\n");
     if (!dataLine) return;
+    // Fast prefilter for the hot content_block_delta path once first output is already recorded
+    // and no upstream error frame has been observed: avoids JSON.parse on every streamed token delta.
+    if (
+      firstOutputNotified
+      && !errorSeen
+      && event === "content_block_delta"
+      && dataLine.startsWith('{"type":"content_block_delta"')
+      && !dataLine.includes('"usage"')
+      && !dataLine.includes('"stop_reason"')
+    ) {
+      recordGenerationEvent(logCtx, "content_block_delta");
+      if (delivered) lastDeliveredStop = null;
+      return;
+    }
     let data: unknown;
     try { data = JSON.parse(dataLine); } catch { data = null; }
     if (errorSeen && !(isRec(data) && named(event, data, "ping"))) logCtx.streamErrorFollowed = true;

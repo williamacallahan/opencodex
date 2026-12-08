@@ -1389,7 +1389,7 @@ const RUNTIME_PROVIDER_FIELDS = Object.freeze(Object.entries(PROVIDER_CONFIG_FIE
   .filter(([, policy]) => policy === "runtime")
   .map(([field]) => field as RuntimeProviderField));
 
-const PROVIDER_EDITOR_DERIVED_FIELDS = [
+export const PROVIDER_EDITOR_DERIVED_FIELDS = [
   ...RUNTIME_PROVIDER_FIELDS,
   ...FORBIDDEN_PROVIDER_RUNTIME_FIELDS,
   "fetch",

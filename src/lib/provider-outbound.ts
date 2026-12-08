@@ -332,6 +332,7 @@ async function providerOutboundRequest(
   try {
     resolved = await resolveAddresses(url, {
       context: "provider URL",
+      cacheTtlMs: 30_000,
       allowPrivateNetwork: allowPrivate,
       // Clash/Surge/Mihomo fake-IP DNS (198.18.0.0/15) answers are admitted only
       // when this exact host will use the configured outbound proxy: the hostname

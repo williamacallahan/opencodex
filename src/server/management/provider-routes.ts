@@ -1,5 +1,6 @@
 import { contextTierRecordConfigError, modelCapabilitiesConfigError, mergeModelCapabilities } from "../../config/provider-validation";
 import { applyProviderSamplingPatch, applyProviderWindowsPatch } from "./provider-sampling-patch";
+import { computeProviderBatchDiff } from "./provider-batch-diff";
 import { DECLARABLE_HOSTED_TOOL_TYPES } from "../../responses/hosted-tool-policy";
 import { randomUUID } from "node:crypto";
 import { cleanupRemovedGcpCredentials, providerGcpCredentialMarkers, snapshotProviderGcpCredentialMarkers } from "../../providers/gcp-credential-cleanup";
@@ -1050,10 +1051,11 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const preview = providerEditorCandidate(observed.diagnostics.config, baselineResult.value, nextResult.value, config.runtimeRole);
     if (!preview.ok) return jsonResponse({ error: preview.error, code: preview.code }, preview.status);
 
-    // DNS/SSRF validation happens before the persistence callback. The callback repeats every
-    // synchronous check against a fresh snapshot and rejects a changed baseline, so this awaited
-    // phase can never authorize a stale provider set.
-    for (const [name, provider] of Object.entries(preview.config.providers)) {
+    // DNS/SSRF validation happens before the persistence callback, scoped to added or
+    // destination-changed providers so unchanged entries avoid redundant lookups.
+    const batchDiff = computeProviderBatchDiff(observed.diagnostics.config.providers, preview.config.providers);
+    for (const name of batchDiff.destinationChanged) {
+      const provider = preview.config.providers[name]!;
       const allowBenchmarkAddresses = name === "openai" && isCanonicalOpenAiForwardProvider(provider);
       const resolvedError = await providerDestinationResolvedError(name, provider, { allowBenchmarkAddresses });
       if (resolvedError) return jsonResponse({ error: resolvedError, code: "invalid_provider_destination" }, 400);
@@ -1108,20 +1110,24 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       return jsonResponse({ error: outcome.value.error, code: outcome.value.code }, outcome.value.status);
     }
 
+    const finalDiff = computeProviderBatchDiff(config.providers, outcome.value.config.providers);
     cleanupRemovedGcpCredentials(removedCredentials);
     adoptProviderEditorCandidate(config, outcome.value.config);
     reconcileLiveStateStores();
     refreshConfigDerivedRegistries(outcome.value.config);
-    clearGatherRoutedModelsInflight();
-    (deps.clearProviderQuotaCache ?? clearProviderQuotaCache)();
-    clearAccountQuotaCache();
-    clearKeyCooldowns();
-    // Cursors too, for the same reason the cooldown clear above takes no name: this PUT
-    // replaces the whole roster, and a cursor that outlives it still names a real id, so
-    // round-robin would resume after the pre-edit position instead of the new roster head.
-    forgetApiKeyRotationCursor();
-    clearModelCache();
-    (deps.clearThreadAccountMap ?? clearThreadAccountMap)();
+    if (finalDiff.changedProviders.length > 0) {
+      clearGatherRoutedModelsInflight();
+      (deps.clearProviderQuotaCache ?? clearProviderQuotaCache)();
+      for (const name of finalDiff.changedProviders) {
+        clearKeyCooldowns(name);
+        forgetApiKeyRotationCursor(name);
+        clearModelCache(name);
+      }
+      if (finalDiff.codexAffected) {
+        clearAccountQuotaCache();
+        (deps.clearThreadAccountMap ?? clearThreadAccountMap)();
+      }
+    }
     const catalogRefresh = await convergeCodexCatalog();
     return jsonResponse({ success: true, catalogRefresh });
   }

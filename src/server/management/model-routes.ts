@@ -446,8 +446,8 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
 
   if (url.pathname === "/api/models" && req.method === "GET") {
     const headers = corsHeaders();
-    return cachedWarmModelsResponse(config, "api-models", headers)
-      ?? warmModelsResponse(config, "api-models", headers, await listManagementModelRows(config));
+    return cachedWarmModelsResponse(config, "api-models", headers, req)
+      ?? warmModelsResponse(config, "api-models", headers, await listManagementModelRows(config), req);
   }
 
   const modelCostsMatch = url.pathname.match(/^\/api\/providers\/([^/]+)\/model-costs$/);

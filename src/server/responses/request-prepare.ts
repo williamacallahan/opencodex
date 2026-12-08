@@ -60,8 +60,8 @@ import {
 import { sanitizeLogMetadataString } from "../../lib/redact";
 import {
   hasUnreadableEncryptedAgentTask,
-  sanitizeEncryptedContentInPlace,
-  stripAgentMessageCiphertextInPlace,
+  sanitizeEncryptedContentCopyOnWrite,
+  stripAgentMessageCiphertextCopyOnWrite,
 } from "./encrypted-payload";
 import {
   codexPoolAffinityKey,
@@ -538,16 +538,18 @@ export async function prepareResponsesRequest(
   // verbatim). Structurally valid backend ciphertext stays byte-identical; encoded-looking unknown
   // slots remain opaque only until final-route handling can preserve or strip them safely.
   {
-    const rewritten = sanitizeEncryptedContentInPlace(
+    const result = sanitizeEncryptedContentCopyOnWrite(
       (body as { input?: unknown } | undefined)?.input,
       // The final destination is not known yet. Keep ambiguous encoded slots opaque until route
       // selection can either strip them for a third party or apply strict native classification.
       { preserveUnknownOpaqueSlots: true },
     );
-    if (rewritten > 0)
+    if (result.count > 0 && body && typeof body === "object") {
+      (body as { input?: unknown }).input = result.input;
       console.warn(
-        `[opencodex] rewrote ${rewritten} plaintext encrypted_content part(s) to input_text (spawn-message compatibility)`,
+        `[opencodex] rewrote ${result.count} plaintext encrypted_content part(s) to input_text (spawn-message compatibility)`,
       );
+    }
   }
 
   const skillsSnapshotScopeKey = resolveSkillsSnapshotScopeKey({
@@ -1447,12 +1449,13 @@ export async function prepareResponsesRequest(
   if (options.abortSignal?.aborted) return clientCancelledResponse();
 
   if (inboundWire === "responses" && isCanonicalOpenAiForwardProvider(route.provider)) {
-    const rewritten = sanitizeEncryptedContentInPlace(
+    const result = sanitizeEncryptedContentCopyOnWrite(
       (body as { input?: unknown } | undefined)?.input,
     );
-    if (rewritten > 0) {
+    if (result.count > 0 && body && typeof body === "object") {
+      (body as { input?: unknown }).input = result.input;
       console.warn(
-        `[opencodex] rewrote ${rewritten} non-Fernet encrypted_content part(s) before canonical native replay`,
+        `[opencodex] rewrote ${result.count} non-Fernet encrypted_content part(s) before canonical native replay`,
       );
     }
   }
@@ -1505,10 +1508,11 @@ export async function prepareResponsesRequest(
       route.staticPolicy,
     );
     if (wireProvider.adapter === "openai-responses" && !isCanonicalOpenAiForwardProvider(wireProvider)) {
-      const repaired = stripAgentMessageCiphertextInPlace((body as { input?: unknown } | undefined)?.input);
-      if (repaired > 0) {
+      const result = stripAgentMessageCiphertextCopyOnWrite((body as { input?: unknown } | undefined)?.input);
+      if (result.count > 0 && body && typeof body === "object") {
+        (body as { input?: unknown }).input = result.input;
         console.warn(
-          `[opencodex] replaced ciphertext in ${repaired} replayed agent message(s) with an omission marker; the selected provider cannot read native ChatGPT ciphertext`,
+          `[opencodex] replaced ciphertext in ${result.count} replayed agent message(s) with an omission marker; the selected provider cannot read native ChatGPT ciphertext`,
         );
       }
     }

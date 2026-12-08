@@ -1,5 +1,6 @@
 /** Private, bounded Anthropic affinity snapshots. No session or credential bytes reach disk. */
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFileNoFollowAsync } from "../config/atomic-write";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
@@ -22,6 +23,7 @@ type DetourOrigin = { homeAccountId: string; detourAccountId: string; cause: Ant
 type AccountSnapshot = ReturnType<typeof getAccountSet>;
 type Fences = ReadonlyMap<string, string | undefined>;
 type Scope = { home: string; rows: Map<string, Entry>; dirty: boolean; active: boolean; revision: number;
+  monotonicOrder: boolean; maxLastUsedAt: number; lastWrittenPayload: string | null;
   timer?: ReturnType<typeof setTimeout>; timerTouchOnly?: boolean; pending?: Promise<void> };
 const owners = new Set<AnthropicSessionAffinityStore>();
 const digest = (domain: string, value: string) => createHash("sha256").update(`${domain}\0${value}`).digest("hex");
@@ -71,17 +73,22 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const home = getConfigDir();
     if (this.scope?.home === home) return this.scope;
     this.resetMemory();
-    const scope: Scope = { home, rows: new Map(), dirty: false, active: true, revision: 0 };
+    const scope: Scope = {
+      home, rows: new Map(), dirty: false, active: true, revision: 0,
+      monotonicOrder: true, maxLastUsedAt: -Infinity, lastWrittenPayload: null,
+    };
     this.scope = scope;
     // Starts synchronously; retained ACL children are joined by the tracked writer.
     registerOptionalShutdownHook(`anthropic-affinity:${this.instance}`, () => { void this.flush(); });
     registerOptionalAsyncFlushHook(`anthropic-affinity:${this.instance}`, () => boundedSettle(this.flush(), 2_000));
     try {
       const bytes = readBoundedRegularFileSync(anthropicAffinityPath(home, this.instance), MAX_AFFINITY_FILE_BYTES);
-      const snapshot = JSON.parse(bytes.toString("utf8"));
+      const rawPayload = bytes.toString("utf8");
+      const snapshot = JSON.parse(rawPayload);
       if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.entries)) return scope;
       fences ??= this.fences();
       const now = Date.now();
+      const deduped = new Map<string, Entry>();
       for (const row of snapshot.entries) {
         if (!row || typeof row.sessionDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.sessionDigest)
           || typeof row.accountId !== "string" || row.accountId.length > 512
@@ -92,13 +99,20 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
         // not call that a pool placement when the binding was dropped for a credential reason.
         this.knownKeys.add(row.sessionDigest);
         if (now - row.lastUsedAt > AFFINITY_IDLE_TTL_MS || !this.valid(row, fences)) continue;
-        const previous = scope.rows.get(row.sessionDigest);
-        if (!previous || previous.lastUsedAt < row.lastUsedAt) scope.rows.set(row.sessionDigest, {
+        const previous = deduped.get(row.sessionDigest);
+        if (!previous || previous.lastUsedAt < row.lastUsedAt) deduped.set(row.sessionDigest, {
           accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence,
         });
       }
-      this.trim(scope);
+      // Keep Map insertion order ascending by lastUsedAt so steady-state eviction is O(1).
+      const ordered = [...deduped.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+      const kept = ordered.length > MAX_AFFINITY_ENTRIES ? ordered.slice(ordered.length - MAX_AFFINITY_ENTRIES) : ordered;
+      for (const [sessionDigest, entry] of kept) {
+        scope.rows.set(sessionDigest, entry);
+        if (entry.lastUsedAt > scope.maxLastUsedAt) scope.maxLastUsedAt = entry.lastUsedAt;
+      }
       if (scope.rows.size !== snapshot.entries.length) this.changed(scope);
+      else scope.lastWrittenPayload = rawPayload;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         console.warn("[anthropic-affinity] snapshot unavailable or invalid; using runtime affinity");
@@ -108,18 +122,43 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   }
   private trim(scope: Scope): void {
     if (scope.rows.size <= MAX_AFFINITY_ENTRIES) return;
-    if (scope.rows.size > MAX_AFFINITY_ENTRIES + 1) {
-      const ordered = [...scope.rows].sort((a, b) => b[1].lastUsedAt - a[1].lastUsedAt);
-      for (const [key] of ordered.slice(MAX_AFFINITY_ENTRIES)) {
-        scope.rows.delete(key); this.clearFamilyForKey(key); this.clearDetourForKey(key);
+    if (scope.monotonicOrder && scope.rows.size === MAX_AFFINITY_ENTRIES + 1) {
+      const iter = scope.rows.entries();
+      const first = iter.next().value;
+      const second = iter.next().value;
+      // Strictly unique oldest timestamp can be evicted in O(1); equal timestamps preserve `<=` tie-breaking below.
+      if (first && (!second || first[1].lastUsedAt < second[1].lastUsedAt)) {
+        scope.rows.delete(first[0]);
+        this.clearFamilyForKey(first[0]);
+        this.clearDetourForKey(first[0]);
+        return;
+      }
+    }
+    if (scope.rows.size === MAX_AFFINITY_ENTRIES + 1) {
+      let oldest: [string, Entry] | undefined;
+      for (const row of scope.rows) {
+        if (!oldest || row[1].lastUsedAt <= oldest[1].lastUsedAt) oldest = row;
+      }
+      if (oldest) {
+        scope.rows.delete(oldest[0]);
+        this.clearFamilyForKey(oldest[0]);
+        this.clearDetourForKey(oldest[0]);
       }
       return;
     }
-    let oldest: [string, Entry] | undefined;
-    for (const row of scope.rows) {
-      if (!oldest || row[1].lastUsedAt <= oldest[1].lastUsedAt) oldest = row;
+    const ordered = [...scope.rows].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+    const dropCount = scope.rows.size - MAX_AFFINITY_ENTRIES;
+    scope.rows.clear();
+    for (let i = 0; i < ordered.length; i += 1) {
+      const [key, entry] = ordered[i]!;
+      if (i < dropCount) {
+        this.clearFamilyForKey(key);
+        this.clearDetourForKey(key);
+      } else {
+        scope.rows.set(key, entry);
+      }
     }
-    if (oldest) { scope.rows.delete(oldest[0]); this.clearFamilyForKey(oldest[0]); this.clearDetourForKey(oldest[0]); }
+    scope.monotonicOrder = true;
   }
   private changed(scope: Scope, touchOnly = false): void {
     scope.dirty = true;
@@ -150,9 +189,17 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       const entries = [...scope.rows].filter(([, row]) => row.loginFence).map(([sessionDigest, row]) => ({ sessionDigest, ...row }));
       const path = anthropicAffinityPath(scope.home, this.instance);
       const payload = JSON.stringify({ version: 1, entries });
+      if (!this.write && scope.lastWrittenPayload === payload && existsSync(path)) {
+        if (scope.revision === snapshotRevision) scope.dirty = false;
+        return;
+      }
       await (this.write ? this.write(path, payload) : atomicWriteFileNoFollowAsync(path, payload, scope.home, { durable: false }));
+      scope.lastWrittenPayload = payload;
       if (scope.revision === snapshotRevision) scope.dirty = false;
-    } catch { warn(); }
+    } catch {
+      scope.lastWrittenPayload = null;
+      warn();
+    }
   }
   async flush(): Promise<void> {
     const scope = this.scope;
@@ -314,6 +361,9 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     this.knownKeys.add(key);
     this.releasedKeys.delete(key);
     this.trimBindingMemory();
+    if (value.lastUsedAt < scope.maxLastUsedAt) scope.monotonicOrder = false;
+    else scope.maxLastUsedAt = value.lastUsedAt;
+    scope.rows.delete(key);
     scope.rows.set(key, { accountId: value.accountId, lastUsedAt: value.lastUsedAt, loginFence });
     this.trim(scope);
     const touchOnly = previous !== undefined

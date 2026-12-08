@@ -268,7 +268,7 @@ function open(s: Scope): void {
   try {
     const before = prepareAffinityFile(s.home, s.token);
     db = new Database(path);
-    db.exec("PRAGMA busy_timeout = 0; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 64; BEGIN IMMEDIATE");
+    db.exec("PRAGMA busy_timeout = 0; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000; PRAGMA temp_store = MEMORY; BEGIN IMMEDIATE");
     const version = (
       db.query("PRAGMA user_version").get() as { user_version: number }
     ).user_version;

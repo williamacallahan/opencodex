@@ -305,6 +305,15 @@ export function createResponsesFieldBackfillBlockRewrite(): SseBlockRewrite {
   const rewrite: SseBlockRewrite = (block: string): readonly string[] => {
     const payload = sseDataPayload(block);
     if (payload === null) return [block];
+    // Fast prefilter: streaming text/reasoning/argument deltas carry no item, part, or response objects.
+    if (
+      !payload.includes('"item"')
+      && !payload.includes('"part"')
+      && !payload.includes('"response"')
+      && !payload.includes("\\u")
+    ) {
+      return [block];
+    }
     let event: unknown;
     try {
       event = JSON.parse(payload);

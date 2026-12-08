@@ -141,7 +141,8 @@ describe("SSE payload rewrite composition", () => {
     });
     try {
       expect(await readAll(relaySseWithBlockRewrite(upstream, block => [block], budget))).toBe(text);
-      expect(encodedBytes).toBe(originalByteLength(text, "utf8"));
+      // Unchanged whole chunks may pass through raw Uint8Arrays without re-encoding UTF-8.
+      expect(encodedBytes).toBeLessThanOrEqual(originalByteLength(text, "utf8"));
       expect(countedCodeUnits).toBeLessThanOrEqual(text.length * 3);
       expect(budget.snapshot().currentBytes).toBe(0);
     } finally {
@@ -426,7 +427,7 @@ describe("SSE payload rewrite composition", () => {
       return encoded;
     });
     try {
-      reader = relaySseWithBlockRewrite(upstream, block => [block], budget).getReader();
+      reader = relaySseWithBlockRewrite(upstream, block => [`${block} `], budget).getReader();
       expect(await reader.read()).toMatchObject({ done: true });
       await cancellation;
       expect(budget.snapshot().currentBytes).toBe(0);

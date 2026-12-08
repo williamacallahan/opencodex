@@ -336,9 +336,14 @@ export function relaySseWithBlockRewrite(
   const emitProcessedBlocks = (
     controller: ReadableStreamDefaultController<Uint8Array>,
     flushFinal = false,
+    rawWholeChunk?: Uint8Array,
   ): number => {
     let emitted = 0;
     let next: { block: string; delimiter: string } | null;
+    // Fast passthrough: when a whole incoming chunk starts and ends cleanly on SSE boundaries
+    // and every block rewrites to itself, forward the original Uint8Array without re-encoding UTF-8.
+    let canPassthroughRaw = rawWholeChunk !== undefined && !flushFinal && !frameHooks;
+    const bufferedBlocks: Array<{ block: string; delimiter: string; outBlocks: readonly string[] }> = [];
     while (!cancelled && (next = buffer.next())) {
       const { block, delimiter } = next;
       // A CR followed by buffered text is already settled; only an end-of-buffer CR
@@ -347,12 +352,42 @@ export function relaySseWithBlockRewrite(
       const outBlocks = rewrite(block);
       pendingLineFeedVisible = outBlocks.length > 0;
       if (cancelled) return emitted;
+      if (canPassthroughRaw) {
+        if (outBlocks.length === 1 && outBlocks[0] === block && !pendingLineFeed) {
+          bufferedBlocks.push({ block, delimiter, outBlocks });
+          continue;
+        }
+        canPassthroughRaw = false;
+        for (const prev of bufferedBlocks) {
+          emitted += enqueueText(controller, prev.outBlocks[0]! + prev.delimiter, prev.block + prev.delimiter);
+        }
+        bufferedBlocks.length = 0;
+      }
       for (let index = 0; index < outBlocks.length; index++) {
         // Synthetic earlier blocks need a settled delimiter; only the final one can
         // inherit an upstream LF in a later chunk. Completing CR as CRLF is equivalent.
         const settled = index < outBlocks.length - 1 && delimiter.endsWith("\r") ? delimiter + "\n" : delimiter;
         emitted += enqueueText(controller, outBlocks[index]! + settled, block + delimiter);
       }
+    }
+    if (canPassthroughRaw && bufferedBlocks.length > 0 && buffer.isEmpty() && rawWholeChunk) {
+      const bytes = rawWholeChunk.byteLength;
+      const reservation = translatorBudget.reserveTransient(bytes, { kind: "live_transient" });
+      try {
+        if (clientFilter) clientFilter.push(rawWholeChunk, value => { controller.enqueue(value); emitted++; });
+        else { controller.enqueue(rawWholeChunk); emitted++; }
+        reservation.commitRetained();
+        translatorBudget.releaseRetained(bytes, { kind: "live_transient" });
+      } catch (error) {
+        reservation.release();
+        throw error;
+      }
+      bufferedBlocks.length = 0;
+    } else if (bufferedBlocks.length > 0) {
+      for (const prev of bufferedBlocks) {
+        emitted += enqueueText(controller, prev.outBlocks[0]! + prev.delimiter, prev.block + prev.delimiter);
+      }
+      bufferedBlocks.length = 0;
     }
     buffer.compact();
     const tail = flushFinal ? buffer.tail() : "";
@@ -407,9 +442,12 @@ export function relaySseWithBlockRewrite(
             controller.close();
             return;
           }
+          const wasClean = buffer.isEmpty() && !pendingLineFeed;
           frameHooks?.input(value, buffer.isEmpty(), !buffer.isEmpty() && buffer.endsWithLineFeed(), pendingLineFeed);
-          const continuation = appendFragment(controller, decoder.decode(value, { stream: true }));
-          const emitted = continuation + emitProcessedBlocks(controller);
+          const decoded = decoder.decode(value, { stream: true });
+          const continuation = appendFragment(controller, decoded);
+          const rawCandidate = wasClean && continuation === 0 && !decoded.includes("\uFFFD") && Buffer.byteLength(decoded, "utf8") === value.byteLength ? value : undefined;
+          const emitted = continuation + emitProcessedBlocks(controller, false, rawCandidate);
           if (cancelled || emitted > 0) return;
         }
       } catch (error) {

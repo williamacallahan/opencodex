@@ -32,7 +32,7 @@ import { windowsSecretAclApplies } from "../../lib/windows-secret-acl";
 import type { ResidentResponseState, StoredResponseState } from "../state";
 
 const RESPONSE_SPILL_SHUTDOWN_BUDGET_MS = 5_000;
-const RESPONSE_SPILL_SHUTDOWN_FALLBACK_RESERVE_MS = 4_000;
+const RESPONSE_SPILL_SHUTDOWN_FALLBACK_RESERVE_MS = 500;
 const RESPONSE_SPILL_ASYNC_ACL_ATTEMPT_BUDGET_MS = 30_000;
 
 export interface SpillQueueStore {

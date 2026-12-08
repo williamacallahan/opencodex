@@ -408,6 +408,34 @@ function textWithRunsOmitted(payload: string, runs: readonly FernetTokenRun[]): 
  * `[A-Za-z0-9]` and would be replaced with a marker, silently deleting something a child
  * deliberately printed.
  */
+export function stripAgentMessageCiphertextCopyOnWrite(input: unknown): { input: unknown; count: number } {
+  if (!Array.isArray(input)) return { input, count: 0 };
+  let out: unknown[] = input;
+  let repaired = 0;
+  for (let index = 0; index < input.length; index += 1) {
+    const item = input[index];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (record.type !== "agent_message") continue;
+    const content = record.content;
+    if (typeof content === "string") {
+      const replaced = textWithoutCiphertext(content);
+      if (replaced === content) continue;
+      if (out === input) out = input.slice();
+      out[index] = { ...record, content: replaced };
+      repaired += 1;
+      continue;
+    }
+    if (!Array.isArray(content)) continue;
+    const parts = contentWithoutCiphertext(content);
+    if (parts === content) continue;
+    if (out === input) out = input.slice();
+    out[index] = { ...record, content: parts };
+    repaired += 1;
+  }
+  return { input: out, count: repaired };
+}
+
 export function stripAgentMessageCiphertextInPlace(input: unknown): number {
   if (!Array.isArray(input)) return 0;
   let repaired = 0;
@@ -509,6 +537,35 @@ function contentWithoutCiphertext(content: unknown[]): unknown[] {
 }
 
 
+
+function inputHasEncryptedContentSlot(input: unknown): boolean {
+  if (!Array.isArray(input)) return false;
+  const stack: unknown[] = [input];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) stack.push(node[i]);
+      continue;
+    }
+    const rec = node as { type?: unknown; encrypted_content?: unknown };
+    if (rec.type === "encrypted_content" && typeof rec.encrypted_content === "string") return true;
+    for (const value of Object.values(rec)) {
+      if (value && typeof value === "object") stack.push(value);
+    }
+  }
+  return false;
+}
+
+export function sanitizeEncryptedContentCopyOnWrite(
+  input: unknown,
+  options: { preserveUnknownOpaqueSlots?: boolean } = {},
+): { input: unknown; count: number } {
+  if (!inputHasEncryptedContentSlot(input)) return { input, count: 0 };
+  const cloned = structuredClone(input);
+  const count = sanitizeEncryptedContentInPlace(cloned, options);
+  return count > 0 ? { input: cloned, count } : { input, count: 0 };
+}
 
 export function sanitizeEncryptedContentInPlace(
   input: unknown,

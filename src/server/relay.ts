@@ -740,6 +740,7 @@ export function terminalStatusFromSsePayload(payload: string): ResponsesTerminal
 /** True when a native Responses SSE payload carries the FIRST kind of non-empty model output. */
 export function isFirstOutputSsePayload(payload: string | null): boolean {
   if (!payload || payload === "[DONE]") return false;
+  if (!payload.includes('.delta"') && !payload.includes("\\u")) return false;
   try {
     return firstOutputFromParsed(JSON.parse(payload));
   } catch {
@@ -794,6 +795,7 @@ export function terminalStatusFromParsed(parsed: unknown): ResponsesTerminalStat
 /** Extract the response object from a `response.completed` SSE payload, or null. */
 export function completedResponseFromSsePayload(payload: string): { id?: unknown; output?: unknown; status?: unknown } | null {
   if (payload === "[DONE]") return null;
+  if (!payload.includes("response.completed") && !payload.includes("\\u")) return null;
   try {
     const json = JSON.parse(payload) as { type?: unknown; response?: unknown };
     return completedResponseFromParsedEvent(json);

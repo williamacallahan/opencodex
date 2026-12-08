@@ -951,9 +951,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           ? `v1-models\0${hybridModelsPath ? 1 : 0}\0${wantsAnthropicList ? idStyle : ""}\0${url.search}\0${admission.kind}\0${admission.kind === "configured" ? admission.keyId : ""}`
           : null;
         const modelsHeaders = corsHeaders(req, policy);
-        const cachedModels = cachedWarmModelsResponse(config, warmModelsKey, modelsHeaders);
+        const cachedModels = cachedWarmModelsResponse(config, warmModelsKey, modelsHeaders, req);
         if (cachedModels) return cachedModels;
-        const cachedModelsResponse = (payload: unknown): Response => warmModelsResponse(config, warmModelsKey, modelsHeaders, payload);
+        const cachedModelsResponse = (payload: unknown): Response => warmModelsResponse(config, warmModelsKey, modelsHeaders, payload, req);
         let goModels;
         let modelEntitlements;
         try {

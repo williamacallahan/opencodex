@@ -59,16 +59,26 @@ const defaultCompressor: Compressor = (mode, body) => {
     const bytes = Bun.gzipSync(body, { level: 1 });
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
+  const bunZstd = (Bun as unknown as { zstdCompressSync?: (input: string, opts?: { level?: number }) => Uint8Array<ArrayBuffer> }).zstdCompressSync;
+  if (typeof bunZstd === "function") {
+    const bytes = bunZstd(body, { level: 3 });
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
   return zstdCompressSync(Buffer.from(body, "utf8"), { params: { [constants.ZSTD_c_compressionLevel]: 3 } }) as CodedBytes;
 };
 
 let compressor: Compressor = defaultCompressor;
 let maxBodyBytes = MAX_COMPRESSIBLE_BODY_BYTES;
+const COMPRESSED_MEMO_MAX_ENTRIES = 4;
+const COMPRESSED_MEMO_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
+const COMPRESSED_MEMO_TTL_MS = 10_000;
+const compressedMemo: Array<{ mode: Exclude<UpstreamRequestCompression, "off">; body: string; encoded: CodedBytes; expiresAt: number }> = [];
 
 /** Test seam: replace the codec (failure injection) and the size ceiling; null restores defaults. */
 export function setUpstreamRequestCompressionForTests(next: { compressor?: Compressor | null; maxBodyBytes?: number | null }): void {
   if (next.compressor !== undefined) compressor = next.compressor ?? defaultCompressor;
   if (next.maxBodyBytes !== undefined) maxBodyBytes = next.maxBodyBytes ?? MAX_COMPRESSIBLE_BODY_BYTES;
+  compressedMemo.length = 0;
 }
 
 export interface CompressedUpstreamBody {
@@ -94,8 +104,21 @@ export function compressUpstreamRequestBody(
   if (headers.has("content-encoding")) return null;
   const size = Buffer.byteLength(body, "utf8");
   if (size < MIN_COMPRESSIBLE_BODY_BYTES || size > maxBodyBytes) return null;
+  const now = Date.now();
+  while (compressedMemo.length > 0 && compressedMemo[0]!.expiresAt <= now) compressedMemo.shift();
+  for (let i = compressedMemo.length - 1; i >= 0; i -= 1) {
+    const hit = compressedMemo[i]!;
+    if (hit.expiresAt > now && hit.mode === mode && hit.body === body) {
+      return { body: Buffer.from(hit.encoded), encoding: mode };
+    }
+  }
   try {
-    return { body: compressor(mode, body), encoding: mode };
+    const encoded = compressor(mode, body);
+    if (size <= COMPRESSED_MEMO_MAX_ENTRY_BYTES) {
+      if (compressedMemo.length >= COMPRESSED_MEMO_MAX_ENTRIES) compressedMemo.shift();
+      compressedMemo.push({ mode, body, encoded: Buffer.from(encoded), expiresAt: now + COMPRESSED_MEMO_TTL_MS });
+    }
+    return { body: encoded, encoding: mode };
   } catch {
     // Deliberately silent: the error could only describe the body, and identity is still correct.
     return null;

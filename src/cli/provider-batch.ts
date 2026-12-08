@@ -1,4 +1,4 @@
-import { parseProviderEditorConfigDTO } from "../server/auth-cors";
+import { parseProviderEditorConfigDTO, PROVIDER_EDITOR_DERIVED_FIELDS } from "../server/auth-cors";
 import { readJsonInput, serializeManagementJson } from "./json-input";
 import { printProviderReceipt, runProviderAction } from "./provider-result";
 import {
@@ -22,11 +22,15 @@ async function snapshot(wantsJson: boolean, deps: RuntimeApiDeps): Promise<numbe
   const baseUrl = await runtimeBaseUrl(deps);
   const fetched = await runtimeRequest("/api/config", { method: "GET", redirect: "error" }, { ...deps, baseUrl });
   if (!record(fetched) || !record(fetched.providers)) throw new Error("Invalid provider snapshot response.");
+  const derivedFields = new Set<string>(PROVIDER_EDITOR_DERIVED_FIELDS);
   const entries = Object.entries(fetched.providers).map(([name, provider]) => {
     if (!record(provider)) throw new Error("Invalid provider snapshot response.");
-    // These are the four dashboard decorations, not editor fields. Any other
-    // unexpected field must reach the canonical parser and fail closed.
-    const { hasApiKey, hasHeaders, xaiResponsesOptInState, initialModelSelection, ...editable } = provider;
+    // Strip the canonical dashboard/runtime derived decorations owned by auth-cors.ts;
+    // any other unexpected field still reaches the canonical parser and fails closed.
+    const editable: Record<string, unknown> = {};
+    for (const [field, value] of Object.entries(provider)) {
+      if (!derivedFields.has(field)) editable[field] = value;
+    }
     return [name, editable] as const;
   });
   const parsed = parseProviderEditorConfigDTO({
