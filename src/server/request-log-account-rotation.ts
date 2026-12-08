@@ -67,6 +67,7 @@ export function sealRequestAttemptIdentity(
 export interface AnthropicAttributionTarget {
   affinity?: CodexAffinityMove;
   affinityReason?: CodexAffinityReason;
+  returnedFromTransientDetourAccount?: string;
   poolMove?: { from: string; to: string; cause: "pool_usage_limit" | "pool_transient_detour" };
 }
 
@@ -122,9 +123,10 @@ export function classifyAnthropicRecoveryOutcome(
     return { cause: "unusable", affinity: "rebound", affinityReason: "unusable" };
   }
   const isQuotaHold = admission.kind === "held" && (admission.reason === "family" || admission.hold?.quota === true);
+  const headerKind = headers !== undefined ? classifyAnthropic429(headers) : undefined;
   const transient = statusCode === 529
     || (!isQuotaHold && (
-      (headers !== undefined && classifyAnthropic429(headers) !== "shared-quota")
+      (headerKind !== undefined && headerKind !== "shared-quota" && headerKind !== "family-quota")
       || (admission.kind === "held" && admission.reason === "rate-paused")
       || statusCode === undefined
     ));
@@ -145,6 +147,7 @@ export function applyAnthropicRecoveryAttribution(
   const to = formatPoolSeatProviderId(instance, nextAccountId);
   target.affinity = outcome.affinity;
   target.affinityReason = outcome.affinityReason;
+  delete target.returnedFromTransientDetourAccount;
   if (outcome.cause !== "unusable" && originProvider && originProvider !== to) {
     target.poolMove = { from: originProvider, to, cause: outcome.cause };
   } else {

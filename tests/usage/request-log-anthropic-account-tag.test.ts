@@ -277,11 +277,15 @@ describe("Anthropic account-move prompt_cache.outcome attribution", () => {
       const ids = await seed(2);
       const sessionId = `anthropic-detour-${native ? "native" : "translated"}-${crypto.randomUUID()}`;
       let phase: "warm" | "overload" | "recovered" = "warm";
-      const config = poolConfig(() => {
-        if (native && phase === "overload" && sent.length === 2) {
-          return new Response(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }), {
-            status: 529, headers: { "content-type": "application/json" },
-          });
+      const config = poolConfig(sendCount => {
+        if (phase === "overload" && sendCount === 2) {
+          return native
+            ? new Response(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }), {
+              status: 529, headers: { "content-type": "application/json" },
+            })
+            : new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "Rate limit" } }), {
+              status: 429, headers: { "content-type": "application/json", "retry-after": "2", "anthropic-ratelimit-unified-status": "allowed" },
+            });
         }
         return Response.json(CACHEABLE_MESSAGE);
       }, native);
@@ -327,14 +331,11 @@ describe("Anthropic account-move prompt_cache.outcome attribution", () => {
         const line1 = await runTurn(); // Turn 1 on seat A
         if (line1) translatedLines.push(line1);
         phase = "overload";
+        const line2 = await runTurn(); // Turn 2 hits upstream 529 / transient 429 on seat A -> inline detour to seat B (200)
+        if (line2) translatedLines.push(line2);
         if (!native) {
-          const { anthropicRatePolicyFor, clearAllAnthropicRatePauses } = await import("../../src/oauth/anthropic-rate-limit-policy");
-          anthropicRatePolicyFor("anthropic").pauseAnthropicRateAdmission(ids[0]!, Date.now() + 60_000);
-          const line2 = await runTurn(); // Turn 2 proactive detour to seat B
-          if (line2) translatedLines.push(line2);
+          const { clearAllAnthropicRatePauses } = await import("../../src/oauth/anthropic-rate-limit-policy");
           clearAllAnthropicRatePauses();
-        } else {
-          await runTurn(); // Turn 2 hits 529 on seat A -> inline detour to seat B (200)
         }
         phase = "recovered";
         const line3 = await runTurn(); // Turn 3 returns home to seat A
@@ -457,6 +458,138 @@ describe("Anthropic account-move prompt_cache.outcome attribution", () => {
     expect(line2).toContain(`provider_id=${formatAnthropicProviderForLog("anthropic", ids[1])}`);
     expect(line2).toContain("reuse_expectation=moved");
     expect(line2).toContain("account_move_cause=pool_usage_limit");
+  });
+
+  test("native Messages: upstream 429 family-quota (7d_oi) attributes pool_usage_limit end-to-end", async () => {
+    clearPoolSeatReleases();
+    await seed(2);
+    const session = `anthropic-family-quota-${crypto.randomUUID()}`;
+    const config = poolConfig(sendCount => sendCount === 2
+      ? Response.json({ type: "error", error: { type: "rate_limit_error", message: "family exhausted" } }, {
+        status: 429, headers: { "anthropic-ratelimit-unified-7d_oi-status": "rejected", "retry-after": "30" },
+      })
+      : Response.json(CACHEABLE_MESSAGE), true);
+    const send = async () => {
+      await Bun.sleep(3);
+      const res = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "content-type": "application/json", "x-session-id": session },
+        body: JSON.stringify({ model: "anthropic/claude-fable-5-2", max_tokens: 64, stream: false,
+          messages: [{ role: "user", content: "fixture question" }] }),
+      }), config, { model: "", provider: "" }, { requestId: `fam-${crypto.randomUUID()}`, start: Date.now() });
+      expect(res.status).toBe(200);
+      await res.text();
+    };
+    const lines = await outcomeLinesFor(async () => { await send(); await send(); });
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain("account_move_cause=pool_usage_limit");
+  });
+
+  test("classifyAnthropicRecoveryOutcome handles family-quota, synthesized retry-after, and retriesSameAccount provenance", async () => {
+    const ids = await seed(2);
+    const routing = anthropicRoutingFor("anthropic");
+    const { classifyAnthropicRecoveryOutcome, applyAnthropicRecoveryAttribution } = await import("../../src/server/request-log");
+    const { resolveNativeOAuthBindingForInstance } = await import("../../src/server/messages-native-oauth");
+    const { captureOAuthAccountSelection } = await import("../../src/oauth/store");
+
+    const okAdm = routing.anthropicAdmissionFor(ids[0]!, Date.now(), "claude-sonnet-4-5");
+    expect(classifyAnthropicRecoveryOutcome(okAdm, 429, new Headers({ "anthropic-ratelimit-unified-7d_oi-status": "rejected" })).cause).toBe("pool_usage_limit");
+    expect(classifyAnthropicRecoveryOutcome(okAdm, 429, new Headers({ "retry-after": "2" })).cause).toBe("pool_transient_detour");
+
+    const logTarget: { affinity?: "reused" | "detour" | "new_bind" | "unbound" | "rebound"; affinityReason?: "healthy" | "transient" | "no_conversation" | "quota_headroom" | "quota_refusal" | "unusable"; returnedFromTransientDetourAccount?: string; poolMove?: { from: string; to: string; cause: "pool_usage_limit" | "pool_transient_detour" } } = {
+      returnedFromTransientDetourAccount: formatAnthropicProviderForLog("anthropic", ids[1]!),
+    };
+    applyAnthropicRecoveryAttribution(
+      logTarget, "anthropic", logTarget.returnedFromTransientDetourAccount, ids[1]!,
+      { cause: "pool_usage_limit", affinity: "rebound", affinityReason: "quota_refusal" },
+    );
+    expect(logTarget.returnedFromTransientDetourAccount).toBeUndefined();
+    expect(logTarget.poolMove).toBeUndefined();
+
+    applyAnthropicRecoveryAttribution(
+      logTarget, "anthropic", formatAnthropicProviderForLog("anthropic", ids[1]!), ids[0]!,
+      { cause: "pool_usage_limit", affinity: "rebound", affinityReason: "quota_refusal" },
+    );
+    expect(logTarget.poolMove).toEqual({
+      from: formatAnthropicProviderForLog("anthropic", ids[1]!),
+      to: formatAnthropicProviderForLog("anthropic", ids[0]!),
+      cause: "pool_usage_limit",
+    });
+
+    const config = poolConfig(() => Response.json(CACHEABLE_MESSAGE), true);
+    const preserved = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+      sessionKey: `same-retry-${crypto.randomUUID()}`,
+      model: "claude-sonnet-4-5",
+      candidateAccountId: ids[0]!,
+      previousAccountId: ids[0]!,
+      previousAffinityMove: "reused",
+      previousAffinityReason: "healthy",
+      previousPoolMove: { fromAccountId: ids[1]!, cause: "pool_transient_detour" },
+      expectedRecoverySelection: captureOAuthAccountSelection("anthropic"),
+      expectedRecoveryRouteDecision: null,
+    });
+    expect(preserved.sameAccountRetry).toBe(true);
+    expect(preserved.affinityMove).toBe("reused");
+    expect(preserved.poolMove).toEqual({ fromAccountId: ids[1]!, cause: "pool_transient_detour" });
+  });
+
+  test("translated Responses refreshDispatchAdapter re-commits non-detour move with intent=place", async () => {
+    clearPoolSeatReleases();
+    const ids = await seed(2);
+    const session = `anthropic-refresh-place-${crypto.randomUUID()}`;
+    let holdFirst!: () => void;
+    const firstEntered = new Promise<void>(resolve => { holdFirst = resolve; });
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const config = poolConfig(() => Response.json(CACHEABLE_MESSAGE), false);
+    config.providers.anthropic!.requestPacing = { enabled: true, maxConcurrentRequests: 1 };
+    const origFetch = config.providers.anthropic!.fetch!;
+    let call = 0;
+    config.providers.anthropic!.fetch = (async (input, init) => {
+      call++;
+      if (call === 2) {
+        holdFirst();
+        await gate;
+        return limited();
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    saveConfig(config);
+
+    // Warm session onto seat A first.
+    const r1 = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: session },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 1", stream: false }),
+    }), config, { model: "", provider: "" });
+    expect(r1.status).toBe(200);
+    await r1.text();
+
+    // Concurrent request triggers 429 on seat A while session queued request waits on dispatchGate -> refreshDispatchAdapter commits B as "place".
+    const reqA = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: `other-${crypto.randomUUID()}` },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "other", stream: false }),
+    }), config, { model: "", provider: "" });
+    await firstEntered;
+
+    const queuedLogCtx: RequestLogContext = { model: "", provider: "" };
+    const reqQueued = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: session },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 2", stream: false }),
+    }), config, queuedLogCtx);
+    await Bun.sleep(20);
+    releaseFirst();
+
+    const [resA, resQueued] = await Promise.all([reqA, reqQueued]);
+    expect(resA.status).toBe(200);
+    expect(resQueued.status).toBe(200);
+    await resA.text();
+    await resQueued.text();
+    expect(queuedLogCtx.provider).toBe(formatAnthropicProviderForLog("anthropic", ids[1]!));
+    // Verify affinity moved cleanly onto seat B ("place") even if seat A is uncooled afterwards.
+    anthropicRoutingFor("anthropic").clearAnthropicAccountCooldown(ids[0]!);
+    expect(anthropicRoutingFor("anthropic").resolveAnthropicAccountForSession(session, config, Date.now(), null, "claude-sonnet-4-5")).toMatchObject({
+      accountId: ids[1]!,
+      reason: "affinity",
+    });
   });
 });
 

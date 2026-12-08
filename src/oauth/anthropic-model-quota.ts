@@ -66,33 +66,37 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     const credential = getAccountCredential(instance, id);
     if (!credential) return;
     const gen = credentialGeneration(credential);
-    if (exhaustedWindows) {
+    if (!authoritative && !windows.some(window => window.scope === "model")) return;
+    bump(id);
+    const observations = spentFamilies ??= new Map();
+    // Read before an authoritative reading replaces the account's rows, so a still-spent window is not announced again.
+    const alreadySpent = new Set(
+      [...observations.entries()]
+        .filter(([key, entry]) => key.startsWith(`${id}\0`) && entry.generation === gen)
+        .map(([key]) => key),
+    );
+    if (authoritative) for (const key of observations.keys()) if (key.startsWith(`${id}\0`)) observations.delete(key);
+    if (exhaustedWindows && authoritative) {
       const prefix = `${id}\0`;
-      if (authoritative) for (const key of exhaustedWindows.keys()) if (key.startsWith(prefix)) {
-        const label = key.slice(prefix.length);
-        if (!windows.some(w => w.label === label && ((w.percent !== undefined && w.percent >= 100) || w.rejected))) exhaustedWindows.delete(key);
+      for (const key of exhaustedWindows.keys()) {
+        if (key.startsWith(prefix)) {
+          const label = key.slice(prefix.length);
+          if (!windows.some(w => w.scope === "model" && w.label === label && ((w.percent !== undefined && w.percent >= 100) || w.rejected))) {
+            exhaustedWindows.delete(key);
+          }
+        }
       }
     }
-    const observations = spentFamilies ??= new Map();
-    const alreadySpent = new Set([...observations.keys()].filter(key => key.startsWith(`${id}\0`)));
-    if (authoritative) for (const key of observations.keys()) if (key.startsWith(`${id}\0`)) observations.delete(key);
     let recordedRelease = false;
     for (const window of windows) {
+      if (window.scope !== "model") continue;
       const key = keyFor(id, window.label);
       const reached100 = window.percent !== undefined && Number.isFinite(window.percent) && window.percent >= 100;
-      if (window.scope !== "model") {
-        if (reached100 || window.rejected) {
-          if (exhaustedWindows?.get(key) !== gen && !recordedRelease) {
-            recordPoolSeatRelease(formatPoolSeatProviderId(instance, id), now);
-            recordedRelease = true;
-          }
-          (exhaustedWindows ??= new Map()).set(key, gen);
-        } else {
-          exhaustedWindows?.delete(key);
-        }
+      if (!window.rejected && !reached100) {
+        observations.delete(key);
+        exhaustedWindows?.delete(key);
         continue;
       }
-      if (!window.rejected && !reached100) { observations.delete(key); exhaustedWindows?.delete(key); continue; }
       const wasExhausted = exhaustedWindows?.get(key) === gen;
       if (window.rejected && !alreadySpent.has(key)) {
         console.warn(`[${instance}-pool] ${window.label} usage limit on ${fallbackCodexAccountLogLabel(id)};`
@@ -106,11 +110,10 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
         recordPoolSeatRelease(formatPoolSeatProviderId(instance, id), now);
         recordedRelease = true;
       }
-      if (reached100 || window.rejected) (exhaustedWindows ??= new Map()).set(key, gen);
+      (exhaustedWindows ??= new Map()).set(key, gen);
       if (window.rejected) observations.set(key, { generation: gen, seenAt: now, resetAt: window.resetAt, busy: false });
       else observations.delete(key);
     }
-    if (authoritative || windows.some(window => window.scope === "model")) bump(id);
   }
   function anthropicFamilyRejected(id: string, model?: string, now = Date.now()): boolean {
     const family = anthropicModelFamily(model);

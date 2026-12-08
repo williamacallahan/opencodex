@@ -122,6 +122,9 @@ export interface NativeOAuthBindingOptions {
   /** The account that served the original attempt, not a vote to change Active. */
   previousAccountId?: string;
   previousPoolMoveFromAccountId?: string;
+  previousPoolMove?: AnthropicPoolMove;
+  previousAffinityMove?: NativeOAuthBinding["affinityMove"];
+  previousAffinityReason?: NativeOAuthBinding["affinityReason"];
   recoveryStatus?: number;
   recoveryHeaders?: Headers;
   /** Selection captured before asynchronous refusal classification or throttle wait. */
@@ -235,7 +238,11 @@ export async function resolveNativeOAuthBindingForInstance(
           : undefined;
         let recordRecoveryDetourHome: string | undefined;
         let allowFamilyBind = proposed.familyAffinityBind === true;
-        if (recoveryAccountId !== undefined && options.previousAccountId && candidate.accountId !== options.previousAccountId) {
+        if (retriesSameAccount) {
+          if (options.previousAffinityMove) affinityMove = options.previousAffinityMove;
+          if (options.previousAffinityReason) affinityReason = options.previousAffinityReason;
+          if (options.previousPoolMove) poolMove = options.previousPoolMove;
+        } else if (recoveryAccountId !== undefined && options.previousAccountId && candidate.accountId !== options.previousAccountId) {
           const prevAdm = routing.anthropicAdmissionFor(options.previousAccountId, Date.now(), model);
           const outcome = classifyAnthropicRecoveryOutcome(prevAdm, options.recoveryStatus, options.recoveryHeaders);
           affinityMove = outcome.affinity;

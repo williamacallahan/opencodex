@@ -35,7 +35,6 @@ import { oauthAccountLogLabel } from "../../src/codex/account-label";
 import { antigravityLoginIdentity } from "../../src/providers/antigravity-quota-identity";
 import { clearAccountQuotaCache, recordPassiveAccountQuota } from "../../src/providers/quota";
 import { AGY_CACHE_LIFETIME_MS } from "../../src/server/agy-passthrough-accounts";
-import { rotateGenericOAuthAccountOn429 } from "../../src/oauth/generic-account-failover";
 
 type UpstreamFailureLogFields = {
   method?: unknown;
@@ -1518,5 +1517,217 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     rotateGenericOAuthAccountOn429(poolConfig, "google-antigravity", otherId, "30", tExpired, "gemini-3.8-flash", false);
     const second = chooseAgyAccount({ project: "proj-shared", callerKey: "k1", mayRotate: false, session, model: "gemini-3.8-flash" }, tExpired);
     expect(second).toEqual({ kind: "account", accountId: chosenId });
+  });
+
+  test("cold refresh failure followed by pre-header 503 failover rebinds sessionAffinity to C so Turn 2 stays on C", async () => {
+    clearRequestLogsForTests();
+    const originalFetch = globalThis.fetch;
+    await saveCredential("google-antigravity", {
+      access: "synthetic-c-access",
+      refresh: "synthetic-c-refresh",
+      expires: Date.now() + 3_600_000,
+      accountId: "acct-shared-c",
+      projectId: "proj-shared",
+    });
+    const accounts = getAccountSet("google-antigravity")!.accounts;
+    const acctA = accounts.find(row => row.credential.accountId === "acct-shared-a")!;
+    const acctB = accounts.find(row => row.credential.accountId === "acct-shared-b")!;
+    const acctC = accounts.find(row => row.credential.accountId === "acct-shared-c")!;
+    const now = Date.now();
+    await saveCredential("google-antigravity", {
+      access: "synthetic-a-expired",
+      refresh: "synthetic-a-refresh",
+      expires: now - 60_000,
+      accountId: "acct-shared-a",
+      projectId: "proj-shared",
+    }, { accountId: acctA.id });
+    const latestA = getAccountSet("google-antigravity")!.accounts.find(row => row.id === acctA.id)!;
+
+    globalThis.fetch = (async () => {
+      throw new Error("simulated refresh rejection for acct-a");
+    }) as unknown as typeof fetch;
+
+    const seenAuths: string[] = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const auth = req.headers.get("authorization") ?? "";
+        seenAuths.push(auth);
+        if (auth === "Bearer synthetic-b-access") {
+          return new Response('{"error":{"code":503,"status":"UNAVAILABLE"}}', {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash", usageMetadata: { promptTokenCount: 18_000, cachedContentTokenCount: 0, candidatesTokenCount: 20 } } })}\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    const gen = captureConfigGeneration();
+    recordPassiveAccountQuota("google-antigravity", acctA.id, { updatedAt: now, customWindows: [{ label: "Gemini 5h", percent: 10, resetAt: now + 3_600_000 }] }, gen, antigravityLoginIdentity(latestA.id, latestA.credential)!);
+    recordPassiveAccountQuota("google-antigravity", acctB.id, { updatedAt: now, customWindows: [{ label: "Gemini 5h", percent: 20, resetAt: now + 3_600_000 }] }, gen, antigravityLoginIdentity(acctB.id, acctB.credential)!);
+    recordPassiveAccountQuota("google-antigravity", acctC.id, { updatedAt: now, customWindows: [{ label: "Gemini 5h", percent: 30, resetAt: now + 3_600_000 }] }, gen, antigravityLoginIdentity(acctC.id, acctC.credential)!);
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const payload = JSON.stringify({
+        project: "proj-shared",
+        model: "gemini-3.8-flash",
+        request: { labels: { trajectory_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } },
+      });
+      const sendTurn = () => handleAgyPassthrough(new Request("http://localhost/agy/v1internal:streamGenerateContent?alt=sse", {
+        method: "POST",
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer cold-refresh-503", "content-type": "application/json" },
+        body: payload,
+      }), { config, draining: false });
+
+      const t1 = await sendTurn();
+      expect(t1.status).toBe(200);
+      await t1.text();
+      await Bun.sleep(3);
+
+      const t2 = await sendTurn();
+      expect(t2.status).toBe(200);
+      await t2.text();
+
+      expect(seenAuths).toEqual([
+        "Bearer synthetic-b-access",
+        "Bearer synthetic-c-access",
+        "Bearer synthetic-c-access",
+      ]);
+    } finally {
+      warnSpy.mockRestore();
+      globalThis.fetch = originalFetch;
+      await upstream.stop(true);
+    }
+  });
+
+  test("failed warm detour does not overwrite prior 2xx detour provenance on return home", async () => {
+    clearRequestLogsForTests();
+    clearPoolSeatReleases();
+    await saveCredential("google-antigravity", {
+      access: "synthetic-c-access",
+      refresh: "synthetic-c-refresh",
+      expires: Date.now() + 3_600_000,
+      accountId: "acct-shared-c",
+      projectId: "proj-shared",
+    });
+    const accounts = getAccountSet("google-antigravity")!.accounts;
+    const acctA = accounts.find(row => row.credential.accountId === "acct-shared-a")!;
+    const acctB = accounts.find(row => row.credential.accountId === "acct-shared-b")!;
+    const acctC = accounts.find(row => row.credential.accountId === "acct-shared-c")!;
+    const now = Date.now();
+    const outcomes: string[] = [];
+    const infoSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      const line = args.map(String).join(" ");
+      if (line.includes("event=prompt_cache.outcome")) outcomes.push(line);
+    });
+    const seenAuths: string[] = [];
+    let mode: "warm" | "cool-a" | "fail-c" | "return-home" = "warm";
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const auth = req.headers.get("authorization") ?? "";
+        seenAuths.push(auth);
+        if (mode === "cool-a" && auth === "Bearer synthetic-a-access") {
+          return new Response(JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Rate limit exceeded; retry shortly" } }), {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after": "3" },
+          });
+        }
+        if (mode === "fail-c" && auth === "Bearer synthetic-c-access") {
+          return new Response(JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Rate limit exceeded; retry shortly" } }), {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after": "3" },
+          });
+        }
+        return new Response(
+          `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash", usageMetadata: { promptTokenCount: 20_000, cachedContentTokenCount: 16_000, candidatesTokenCount: 25 } } })}\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "google-antigravity",
+      apiKeys: [{ id: "k1", key: hubKey }],
+      nativeHarnessOnly: true,
+      providers: {
+        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
+      },
+    };
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    const gen = captureConfigGeneration();
+    recordPassiveAccountQuota("google-antigravity", acctA.id, { updatedAt: now, customWindows: [{ label: "Gemini 5h", percent: 5, resetAt: now + 3_600_000 }] }, gen, antigravityLoginIdentity(acctA.id, acctA.credential)!);
+    recordPassiveAccountQuota("google-antigravity", acctB.id, { updatedAt: now, customWindows: [{ label: "Gemini 5h", percent: 15, resetAt: now + 3_600_000 }] }, gen, antigravityLoginIdentity(acctB.id, acctB.credential)!);
+    recordPassiveAccountQuota("google-antigravity", acctC.id, { updatedAt: now, customWindows: [{ label: "Gemini 5h", percent: 25, resetAt: now + 3_600_000 }] }, gen, antigravityLoginIdentity(acctC.id, acctC.credential)!);
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const payload = JSON.stringify({
+        project: "proj-shared",
+        model: "gemini-3.8-flash",
+        request: { labels: { trajectory_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" } },
+      });
+      const sendTurn = () => handleAgyPassthrough(new Request("http://localhost/agy/v1internal:streamGenerateContent?alt=sse", {
+        method: "POST",
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer warm-detour-preserve", "content-type": "application/json" },
+        body: payload,
+      }), { config, draining: false });
+
+      const t1 = await sendTurn(); // Turn 1 warms A
+      expect(t1.status).toBe(200);
+      await t1.text();
+      await Bun.sleep(3);
+
+      mode = "cool-a";
+      const t2 = await sendTurn(); // Turn 2 transiently cools A
+      expect(t2.status).toBe(429);
+      await t2.text();
+      await Bun.sleep(3);
+      const t3 = await sendTurn(); // Turn 3 succeeds on detour B -> establishes { A, B }
+      expect(t3.status).toBe(200);
+      await t3.text();
+      await Bun.sleep(3);
+
+      // Cool B momentarily too, so Turn 4 detours to C which fails 429 (non-2xx): must NOT overwrite { A, B }!
+      rotateGenericOAuthAccountOn429(config, "google-antigravity", acctB.id, "5", Date.now(), "gemini-3.8-flash", false);
+      mode = "fail-c";
+      const t4 = await sendTurn();
+      expect(t4.status).toBe(429);
+      await t4.text();
+      await Bun.sleep(3);
+
+      // A recovers -> Turn 5 returns home to A with pool_transient_detour provenance intact (matching Turn 3 on B!).
+      clearGenericFailoverHealth("google-antigravity");
+      mode = "return-home";
+      const t5 = await sendTurn();
+      expect(t5.status).toBe(200);
+      await t5.text();
+
+      const successLines = outcomes.filter(line => line.includes("succeeded=true"));
+      expect(successLines).toHaveLength(3);
+      expect(seenAuths[seenAuths.length - 1]).toBe("Bearer synthetic-a-access");
+      expect(successLines[2]).toContain("reuse_expectation=moved");
+      expect(successLines[2]).toContain("account_move_cause=pool_transient_detour");
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+      await upstream.stop(true);
+    }
   });
 });

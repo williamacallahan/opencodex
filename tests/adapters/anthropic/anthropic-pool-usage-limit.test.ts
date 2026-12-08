@@ -350,12 +350,24 @@ test("a spent family window releases its seat once, under the id a 429 release u
     observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 100, rejected: true }], now + 9_000);
     expect(poolSeatReleaseAt(seat, now + 9_000)).toBe(now + 1_000);
 
-    // Exhausted non-rejected 100% shared/model quota windows also release the seat once until capacity returns.
+    // Exhausted non-rejected 100% model window also releases the seat once until capacity returns or credential re-auths.
+    observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 50 }], now + 9_500, true);
     clearPoolSeatReleases();
-    observeAnthropicFamilyQuota(id!, [{ label: "5h", scope: "five-hour", percent: 100 }], now + 10_000, true);
+    observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 100 }], now + 10_000, true);
     expect(poolSeatReleaseAt(seat, now + 10_000)).toBe(now + 10_000);
-    observeAnthropicFamilyQuota(id!, [{ label: "5h", scope: "five-hour", percent: 100 }], now + 15_000, true);
+    observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 100 }], now + 15_000, true);
     expect(poolSeatReleaseAt(seat, now + 15_000)).toBe(now + 10_000);
+
+    // Re-authenticating the slot clears prior-generation suppression so a new exhaustion warning/release fires.
+    clearPoolSeatReleases();
+    await saveCredential("anthropic", {
+      access: "synthetic-anthropic-access-reauthed",
+      refresh: "synthetic-anthropic-refresh-reauthed",
+      expires: Date.now() + 3_600_000,
+      accountId: "synthetic-account-0",
+    });
+    observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 100, rejected: true }], now + 20_000);
+    expect(poolSeatReleaseAt(seat, now + 20_000)).toBe(now + 20_000);
   } finally {
     warn.mockRestore();
   }

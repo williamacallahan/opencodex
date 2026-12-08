@@ -544,6 +544,7 @@ export async function prepareResponsesTransport(
     headers?: Pick<Headers, "get">,
   ): void => {
     const previousProvider = logCtx.poolMove?.from
+      ?? logCtx.returnedFromTransientDetourAccount
       ?? (logCtx.provider || (previousAccountId ? formatAnthropicProviderForLog(anthropicInstance!, previousAccountId, config) : undefined));
     anthropicPoolAccountId = admitted.accountId;
     anthropicPoolFailovers += 1;
@@ -565,6 +566,7 @@ export async function prepareResponsesTransport(
     snapshot: OAuthAccessSnapshot,
     retryParsed: OcxParsedRequest = parsed,
     insideDispatch = false,
+    commitOptions?: { anthropicSelection?: AnthropicAccountSelection; intent?: AnthropicCommitIntent },
   ): Promise<OAuthAccessSnapshot | null> => {
     requireAnthropicAdmission();
     if (snapshot.provider !== route.providerName) return null;
@@ -575,7 +577,14 @@ export async function prepareResponsesTransport(
     if (speculative && (options.accountLoad?.cancelled || signal.aborted)) { speculative.release(); return null; }
     if (kiroLoadEnabled && options.accountLoad?.lease?.accountId !== snapshot.accountId && !speculative) return null;
     let committed: OAuthAccessSnapshot | null;
-    try { committed = await commitResolvedOAuthSelection(snapshot, { intent: "serve" }); }
+    try {
+      committed = await commitResolvedOAuthSelection(snapshot, {
+        intent: commitOptions?.intent ?? "serve",
+        ...(commitOptions?.anthropicSelection
+          ? { anthropicSelection: commitOptions.anthropicSelection, anthropicReason: commitOptions.anthropicSelection.reason }
+          : {}),
+      });
+    }
     catch (error) { speculative?.release(); throw error; }
     if (!committed) { speculative?.release(); return null; }
     if (speculative && (options.accountLoad?.cancelled || signal.aborted)) { speculative.release(); return null; }
@@ -876,12 +885,23 @@ export async function prepareResponsesTransport(
           ?? captureOAuthAccountSelection(route.providerName)?.accountId;
         candidate = accountId ? await getValidAccessSnapshotForAccount(route.providerName, accountId, { requireUsableAccount: true }) : undefined;
       }
-      if (!candidate || !await applyFailoverSnapshot(candidate, requestParsed, true)) {
+      const committed = candidate
+        ? await applyFailoverSnapshot(
+          candidate,
+          requestParsed,
+          true,
+          refreshedAnthropicSelection
+            ? { anthropicSelection: refreshedAnthropicSelection, intent: refreshedAnthropicSelection.detour ? "serve" : "place" }
+            : undefined,
+        )
+        : null;
+      if (!committed) {
         if (anthropicInstance !== undefined) await anthropicRouting!.resolveAnthropicDispatchAccountId(config, anthropicSessionKey, anthropicRouteDecision, route.modelId);
         throw new Error("OAuth account selection changed before dispatch");
       }
-      if (anthropicInstance !== undefined && refreshedAnthropicSelection) {
-        noteAnthropicSelectionAffinity(logCtx, anthropicInstance, candidate.accountId, refreshedAnthropicSelection, Boolean(anthropicSessionKey));
+      if (anthropicInstance !== undefined) {
+        const finalSelection = settledAnthropicSelection ?? refreshedAnthropicSelection;
+        if (finalSelection) noteAnthropicSelectionAffinity(logCtx, anthropicInstance, committed.accountId, finalSelection, Boolean(anthropicSessionKey));
       }
     } else {
       let current = resolveCurrentProviderApiKeyTransport(config, route.providerName, route.provider);

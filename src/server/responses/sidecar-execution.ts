@@ -416,8 +416,9 @@ export async function executeResponsesSidecars(
         "auth-recovery",
         `${route.providerName}|${route.modelId}|sidecar-anthropic-429`,
       );
+      const refusalHeaders = responseHeaders ?? (retryAfter ? new Headers({ "retry-after": retryAfter }) : undefined);
       const nextAccountId = await rotateAnthropicAccountOnResponseForInstance(anthropicInstance,
-        originalResponse ?? new Response(null, { status: 429, headers: responseHeaders ?? (retryAfter ? { "retry-after": retryAfter } : undefined) }), {
+        originalResponse ?? new Response(null, { status: 429, headers: refusalHeaders }), {
           config, accountId: transportState.anthropicPoolAccountId, sessionKey: anthropicSessionKey,
           model: route.modelId, requestKey: transportState, strikeRequestKey: options.anthropicStrikeKey, decision: transportState.anthropicRouteDecision, currentDecision: currentAnthropicRouteDecision, signal: options.abortSignal,
           allow429Recovery: !sidecarHasCommittedOutput(), allowAccountRefusal: !sidecarHasCommittedOutput(),
@@ -436,7 +437,7 @@ export async function executeResponsesSidecars(
         const previousAccountId = transportState.anthropicPoolAccountId!;
         const admitted = await commitResolvedOAuthSelection(await anthropicRoutingFor(anthropicInstance).getAnthropicPoolAccessSnapshot(nextAccountId), { intent: "serve" });
         if (!admitted) throw new Error("OAuth selection changed during recovery");
-        applyAnthropicPoolFailover(previousAccountId, admitted, originalResponse?.status, originalResponse?.headers ?? responseHeaders);
+        applyAnthropicPoolFailover(previousAccountId, admitted, originalResponse?.status, originalResponse?.headers ?? refusalHeaders);
       } catch {
         hop.permit?.release();
         return null;

@@ -144,6 +144,12 @@ function rememberDetour(digest: string, pinnedAccountId: string, detourAccountId
   }
 }
 
+function peekDetour(digest: string | undefined, pinnedAccountId: string): string | undefined {
+  if (!digest) return undefined;
+  const row = detourByDigest.get(digest);
+  return row && row.pinnedAccountId === pinnedAccountId ? row.detourAccountId : undefined;
+}
+
 function consumeDetour(digest: string | undefined, pinnedAccountId: string): string | undefined {
   if (!digest) return undefined;
   const row = detourByDigest.get(digest);
@@ -151,10 +157,18 @@ function consumeDetour(digest: string | undefined, pinnedAccountId: string): str
   return row && row.pinnedAccountId === pinnedAccountId ? row.detourAccountId : undefined;
 }
 
-/** Remember a transport-level transient detour on a warm-pinned session so returning home attributes properly. */
+/** Remember a transport-level transient detour after upstream 2xx so returning home attributes properly. */
 export function noteAgyDetourForSession(session: string | undefined, pinnedAccountId: string, detourAccountId: string): void {
   if (!session) return;
   rememberDetour(agySessionDigest(session), pinnedAccountId, detourAccountId);
+}
+
+/** Clear detour return provenance strictly after returning home receives upstream 2xx. */
+export function confirmAgyDetourHome(session: string | undefined, accountId: string): void {
+  if (!session) return;
+  const digest = agySessionDigest(session);
+  const row = detourByDigest.get(digest);
+  if (row?.pinnedAccountId === accountId) detourByDigest.delete(digest);
 }
 
 /** Move a cold session or caller pin onto the alternate account that succeeded after refresh or pre-header 503 failure. */
@@ -337,6 +351,7 @@ export function chooseAgy503RetryAccount(
   project: string | undefined,
   model?: string,
   now = Date.now(),
+  excludeAccountIds?: ReadonlySet<string>,
 ): string | undefined {
   const set = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY);
   const roster = set?.accounts ?? [];
@@ -344,7 +359,7 @@ export function chooseAgy503RetryAccount(
   const rosterById = new Map(roster.map(row => [row.id, row]));
   const family = model ? classifyModelFamilyForQuota(ANTIGRAVITY_OAUTH_STORE_KEY, model) : undefined;
   const eligible = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, family, set ?? { activeAccountId: roster[0]!.id, accounts: roster })
-    .filter(id => id !== currentAccountId);
+    .filter(id => id !== currentAccountId && !excludeAccountIds?.has(id));
   if (eligible.length === 0) return undefined;
   const targetProject = project ?? (() => {
     const currentRow = rosterById.get(currentAccountId);
@@ -432,7 +447,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && warmPinned
       && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
       sessionAffinity.set(digest!, pinned.accountId, accountSet, now);
-      const returnedFromDetourAccountId = consumeDetour(digest, pinned.accountId);
+      const returnedFromDetourAccountId = peekDetour(digest, pinned.accountId);
       request.onDecision?.({ warmPinned: true, ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) });
       return { kind: "account", accountId: pinned.accountId };
     }
@@ -441,7 +456,6 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       && eligibleOwners.length > 0 && remainingAgyHoldSeconds(pinned.accountId, now) === undefined && !isSpent(pinned.accountId)) {
       const detourId = leastUsed(eligibleOwners, now, rosterById);
       if (detourId !== undefined) {
-        rememberDetour(digest!, pinned.accountId, detourId);
         request.onDecision?.({ detour: true, poolMove: { fromAccountId: pinned.accountId, cause: "pool_transient_detour" } });
         return { kind: "account", accountId: detourId };
       }
@@ -459,12 +473,13 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       const accountId = eligibleOwners.length === 0
         ? pinned.accountId
         : rebalancedAccount(pinned.accountId, eligibleOwners.filter(id => id !== pinned.accountId), now, rosterById);
-      const returnedFrom = consumeDetour(digest, pinned.accountId);
       if (accountId !== pinned.accountId) {
+        const returnedFrom = consumeDetour(digest, pinned.accountId);
         recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
         request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
-      } else if (returnedFrom) {
-        request.onDecision?.({ returnedFromDetourAccountId: returnedFrom });
+      } else {
+        const returnedFrom = peekDetour(digest, pinned.accountId);
+        if (returnedFrom) request.onDecision?.({ returnedFromDetourAccountId: returnedFrom });
       }
       sessionAffinity.set(digest!, accountId, accountSet, now);
       return { kind: "account", accountId };
@@ -501,7 +516,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && (warmPinned || !request.mayRotate)
       && (request.mayRotate ? eligibleSet.has(pinned.accountId) : usable(pinned.accountId))) {
       sessionAffinity.set(digest, pinned.accountId, accountSet, now);
-      const returnedFromDetourAccountId = consumeDetour(digest, pinned.accountId);
+      const returnedFromDetourAccountId = peekDetour(digest, pinned.accountId);
       if (warmPinned || returnedFromDetourAccountId) {
         request.onDecision?.({ ...(warmPinned ? { warmPinned: true } : {}), ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) });
       }
@@ -510,12 +525,13 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && eligibleSet.has(pinned.accountId)) {
       const sameProject = sameProjectEligible(pinned.accountId, rosterById, eligible);
       const accountId = rebalancedAccount(pinned.accountId, sameProject, now, rosterById);
-      const returnedFrom = consumeDetour(digest, pinned.accountId);
       if (accountId !== pinned.accountId) {
+        const returnedFrom = consumeDetour(digest, pinned.accountId);
         recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
         request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
-      } else if (returnedFrom) {
-        request.onDecision?.({ returnedFromDetourAccountId: returnedFrom });
+      } else {
+        const returnedFrom = peekDetour(digest, pinned.accountId);
+        if (returnedFrom) request.onDecision?.({ returnedFromDetourAccountId: returnedFrom });
       }
       sessionAffinity.set(digest, accountId, accountSet, now);
       return { kind: "account", accountId };
