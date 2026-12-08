@@ -22,6 +22,7 @@ import {
 } from "../../src/codex/routing/health-store";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import { atomicWriteFileAsync } from "../../src/config/atomic-write";
+import { updateCredentialObservationAsync } from "../../src/local-credentials/generation";
 import { getDefaultConfig } from "../../src/config/proxy-env";
 import { boundedModelIdentity } from "../../src/lib/model-identity";
 import { bindNativeHarnessConfig } from "../../src/lib/native-harness";
@@ -487,12 +488,16 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     });
     expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.quota).toBe(0);
 
-    await atomicWriteFileAsync(join(home, "local-credentials.json"), '{"version":1}\n', undefined, undefined, {
-      durable: true,
-      atomicSyncRename: true,
-      shouldCommit: () => false,
+    // Exercise saveAsync in src/local-credentials/generation.ts: observer becomes inactive between
+    // pre-check and shouldCommit, so saveAsync throws StaleCredentialMetadataError (caught by
+    // updateCredentialObservationAsync) without incrementing storageWriteFailures.auth.
+    resetRuntimeTelemetryForTests();
+    let activeChecks = 0;
+    await updateCredentialObservationAsync(home, "test-owner", () => "sig-1", {
+      isActive: () => ++activeChecks <= 2,
     });
     expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.auth).toBe(0);
+    expect(existsSync(join(home, "local-credentials.json"))).toBe(false);
 
     reloadCodexHealthCooldownsForTests();
     resetRuntimeTelemetryForTests();

@@ -663,8 +663,19 @@ export async function atomicWriteFileAsync(
     // An uninstall can tombstone the manifest while the temp is being written; refuse then, not after publishing.
     if (ownershipRoot !== undefined) recordOwnedConfigPath(ownershipRoot, path);
     if (options.shouldCommit && !options.shouldCommit()) {
-      try { await effective.unlink(tmp); } catch { /* best effort */ }
-      forgetEphemeralSecretPath(tmp);
+      let removed = false;
+      try {
+        await effective.unlink(tmp);
+        removed = true;
+      } catch (error) {
+        if (isMissingPathError(error)) removed = true;
+        else {
+          try { await effective.unlink(tmp); removed = true; }
+          catch (retryError) { if (isMissingPathError(retryError)) removed = true; }
+        }
+      }
+      if (removed) forgetEphemeralSecretPath(tmp);
+      else throw new AtomicWriteResidualTempError(tmp, hardened);
       return;
     }
     await effective.rename(tmp, target);

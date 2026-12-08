@@ -107,7 +107,8 @@ function save(home: string, state: CredentialGeneration): void {
 async function saveAsync(home: string, state: CredentialGeneration, isActive?: () => boolean): Promise<void> {
   const capturedRev = metadataRevision.get(home) ?? 0;
   const isFresh = () => (metadataRevision.get(home) ?? 0) === capturedRev && (!isActive || isActive());
-  if (!isFresh()) throw new StaleCredentialMetadataError();
+  const assertFresh = () => { if (!isFresh()) throw new StaleCredentialMetadataError(); };
+  assertFresh();
   let committed = true;
   await atomicWriteFileAsync(pathFor(home), JSON.stringify(state) + "\n", undefined, undefined, {
     durable: true,
@@ -116,6 +117,7 @@ async function saveAsync(home: string, state: CredentialGeneration, isActive?: (
       committed = isFresh();
       return committed;
     },
+    renameHooks: { validateBeforeRename: assertFresh },
   });
   if (!committed) throw new StaleCredentialMetadataError();
   bumpMetadataRevision(home);
