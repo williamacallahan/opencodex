@@ -523,7 +523,11 @@ A string message content or system prompt and its single `type,text` block share
 Claude Code sends the block form only while that message carries the cache marker.
 `src/server/prompt-cache-reuse.ts` owns dispatch-time history, bounded pending memory, expiry and
 measured anchors. Each prefix indexes the retained records directly, in account and insertion order;
-classifying a send does not look each historical version up again by ID. Exact credentials share their observed cache namespace; different credentials
+classifying a send does not look each historical version up again by ID. On `prefix_changed`, account
+move attribution compares against the conversation's newest ready predecessor rather than an older
+pre-handoff anchor, and when the per-transcript continuity estimate takes ownership of an unknown
+ledger verdict, `src/server/prompt-cache-outcome.ts` derives `account_move_cause` solely from that
+estimate. Exact credentials share their observed cache namespace; different credentials
 share only with evidence from `src/routing/identity-domains.ts`. With no workspace evidence a
 credential change reports `unknown/credential_changed`, not a proven cache-domain move.
 Expected and per-event lost tokens require a reachable, unexpired measured anchor. The

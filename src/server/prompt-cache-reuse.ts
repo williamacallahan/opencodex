@@ -424,15 +424,25 @@ export class PromptCacheReuseLedger {
     if (unreachable) return this.#result(send, "unknown", pending.prefix.breakpoints.length ? "lookback_gap" : "breakpoints_removed");
     const conversation = this.#conversation(send);
     if (conversation !== undefined) {
+      let latestPredecessor: Anchor | undefined;
+      let prefixChanged = false;
       for (const id of this.#conversations.get(conversation) ?? []) {
         const anchor = this.#records.get(id)!;
-        if (anchor.readySequence < send.sequence && anchor.dispatchSequence < send.sequence
-          && pending.prefix.positions[anchor.position.index]?.digest !== anchor.position.digest) {
-          // The prefix changed, but a different serving account is still an account move: report it
-          // beside the verdict so the account-moved alert can count a handoff it could not name.
-          return this.#result(send, "unknown", "prefix_changed", undefined,
-            anchor.account !== send.account ? { account: anchor.account, since: anchor.dispatchedAt } : undefined);
+        if (anchor.readySequence >= send.sequence || anchor.dispatchSequence >= send.sequence) continue;
+        if (latestPredecessor === undefined || anchor.dispatchSequence > latestPredecessor.dispatchSequence) {
+          latestPredecessor = anchor;
         }
+        if (pending.prefix.positions[anchor.position.index]?.digest !== anchor.position.digest) {
+          prefixChanged = true;
+        }
+      }
+      if (prefixChanged && latestPredecessor !== undefined) {
+        // The prefix changed, so compare against the conversation's newest predecessor rather than
+        // an older pre-handoff anchor; only a change from the newest serving account is a move.
+        return this.#result(send, "unknown", "prefix_changed", undefined,
+          latestPredecessor.account !== send.account
+            ? { account: latestPredecessor.account, since: latestPredecessor.dispatchedAt }
+            : undefined);
       }
     }
     for (const [other, observation] of this.#pending) {

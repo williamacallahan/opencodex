@@ -229,16 +229,23 @@ describe("prompt cache reuse evidence", () => {
     expect(result.account_move_since).toBe(0);
   });
 
-  test("a prefix change on another account still names the account move", async () => {
+  test("a prefix change on another account still names the account move, and later same-account turns do not repeat it", async () => {
     const { ledger, send, fill, ready, time } = fixture();
     const account = (id: string) => `oauth:anthropic:${id}:1`;
     const domain = (id: string) => classifyCredential({ credentialId: id, provider: "anthropic", workspaceId: "org" }).cacheDomain;
     (await fill((await prompt()), { account: account("acct-a"), cacheDomain: domain("acct-a"), conversation: "thread" }));
     time(3600000);
     const moved = send({ account: account("acct-b"), cacheDomain: domain("acct-b"), conversation: "thread" });
-    (await ready(moved, (await prompt("changed")), 0, 0));
+    (await ready(moved, (await prompt("changed")), 0, 5000));
     const result = outcome(ledger, moved, "unknown", "prefix_changed");
     expect(result.account_move_from).toBe(`anthropic-${fallbackCodexAccountLogLabel("acct-a")}`);
+
+    // A later prefix-changed turn on acct-b must compare against acct-b's newest anchor, not stale acct-a.
+    time(3600000);
+    const stayed = send({ account: account("acct-b"), cacheDomain: domain("acct-b"), conversation: "thread" });
+    (await ready(stayed, (await prompt("changed-again")), 0, 5000));
+    const stayedResult = outcome(ledger, stayed, "unknown", "prefix_changed");
+    expect(stayedResult.account_move_from).toBeUndefined();
   });
 
   test.each([

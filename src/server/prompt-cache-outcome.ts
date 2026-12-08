@@ -166,14 +166,16 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
       ...(logCtx?.observeCacheBeforeJudge ? { observeCacheBeforeJudge: true } : {}),
     })
     : undefined;
+  const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
   // Why this turn's conversation moved onto another account, when it did. The verdict can read
   // `expired` or `prefix_changed` instead of `credential_changed`, so the move is reported on its
   // own: a release the pool recorded for the previous seat is the pool working as designed, and
   // anything else is the conversation's own account change. The prefix ledger names the move for
   // first-party sends whose request shape is unavailable to the token estimate (the translated
-  // Claude lanes); the estimate names it elsewhere.
-  const moveFrom = estimate?.account_move_from ?? ledgerReuse.account_move_from;
-  const moveSince = estimate?.account_move_since ?? ledgerReuse.account_move_since;
+  // Claude lanes) or when the ledger owns the verdict; once the shaped estimate takes ownership,
+  // its per-transcript predecessor alone decides whether the account changed.
+  const moveFrom = estimated ? estimate.account_move_from : (estimate?.account_move_from ?? ledgerReuse.account_move_from);
+  const moveSince = estimated ? estimate.account_move_since : (estimate?.account_move_since ?? ledgerReuse.account_move_since);
   const releasedAt = moveFrom === undefined ? undefined : poolSeatReleaseAt(moveFrom, finishedAt);
   const transientDetourMove = (logCtx?.affinity === "detour" && logCtx.affinityReason === "transient")
     || (logCtx?.affinity === "rebound" && logCtx.affinityReason === "transient_hold_expired")
@@ -189,7 +191,6 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
         ?? (transientDetourMove ? "pool_transient_detour"
           : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince ? "pool_usage_limit"
           : "credential_changed");
-  const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
       expected_cached_tokens: estimate.expected_cached_tokens,
