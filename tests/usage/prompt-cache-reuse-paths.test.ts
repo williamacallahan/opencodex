@@ -160,23 +160,23 @@ describe("native prompt cache observation paths", () => {
     expect(unexpectedNetwork).toBe(0);
   });
 
-  async function send(raw = JSON.stringify(requestBody()), path = "/strict/v1/messages") {
+  async function send(raw = JSON.stringify(requestBody()), path = "/strict/v1/messages", extraHeaders?: Record<string, string>) {
     const context: RequestLogContext = { model: "", provider: "" };
     const request = new Request(`http://localhost${path}`, { method: "POST", body: raw,
-      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" }, signal: AbortSignal.timeout(5000) });
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", ...extraHeaders }, signal: AbortSignal.timeout(5000) });
     const response = await handleClaudeMessages(request, config, context,
       { requestId: crypto.randomUUID(), start: Date.now() }, config, { hybridMessages: path.startsWith("/hybrid/") });
     const bytes = await response.text();
     expect(response.status).toBe(200);
     return { context, bytes, line: lines.at(-1)! };
   }
-  async function warm(raw = JSON.stringify(requestBody(true)), path = "/strict/v1/messages", read = 0) {
+  async function warm(raw = JSON.stringify(requestBody(true)), path = "/strict/v1/messages", read = 0, extraHeaders?: Record<string, string>) {
     respond = () => streamingReply(read, 2048 - read);
     // The public result is intentionally unknown while the worker is unfinished.
     // Poll only this local fixture's observable outcome, under a fixed request/deadline cap.
     const deadline = Date.now() + 4000;
     for (let attempt = 0; attempt < 40 && Date.now() < deadline; attempt++) {
-      const result = await send(raw, path);
+      const result = await send(raw, path, extraHeaders);
       if (result.line.includes("reuse_expectation=reuse")) return result;
       await Bun.sleep(20);
     }
@@ -572,5 +572,30 @@ describe("native prompt cache observation paths", () => {
     const result = await send(JSON.stringify(requestBody(true)));
     expect(result.line).toContain("reuse_expectation=unknown reuse_reason=prefill_unconfirmed");
     expect(retainedObservations()).toBe(0);
+  });
+
+  test("sibling subagent transcripts in one session do not emit bogus credential_changed across accounts", async () => {
+    const sessionHeaders = (agentId: string) => ({
+      "x-claude-code-session-id": "shared-session-subagents",
+      "x-claude-code-agent-id": agentId,
+    });
+    const subABody = JSON.stringify({
+      ...requestBody(true),
+      messages: [{ role: "user", content: [{ type: "text", text: "subagent alpha context ".repeat(500), cache_control: marker }] }],
+    });
+    const subBBody = JSON.stringify({
+      ...requestBody(true),
+      messages: [{ role: "user", content: [{ type: "text", text: "subagent beta context ".repeat(500), cache_control: marker }] }],
+    });
+    await warm(subABody, "/hybrid/v1/messages", 0, sessionHeaders("subagent-alpha"));
+
+    // Move active routing to account A for a brand-new sibling subagent transcript in the same session.
+    await setAccountPaused("anthropic", accountIds[0]!, false);
+    await setActiveAccount("anthropic", accountIds[0]!);
+    await setAccountPaused("anthropic", accountIds[1]!, true);
+    respond = () => streamingReply(0, 2048);
+    const subBFirst = await send(subBBody, "/hybrid/v1/messages", sessionHeaders("subagent-beta"));
+    expect(subBFirst.line).toContain("reuse_expectation=fill reuse_reason=no_observed_predecessor");
+    expect(subBFirst.line).not.toContain("account_move_cause=");
   });
 });
