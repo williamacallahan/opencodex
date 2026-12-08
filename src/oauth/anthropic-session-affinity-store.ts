@@ -304,7 +304,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (previous && previous.accountId === value.accountId && previous.loginFence === loginFence && previous.lastUsedAt === value.lastUsedAt) {
       return;
     }
-    if (previous && previous.accountId !== value.accountId) {
+    if (previous && (previous.accountId !== value.accountId || previous.loginFence !== loginFence)) {
       this.clearFamilyForKey(key);
       this.clearDetourForKey(key);
     } else {
@@ -330,6 +330,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     for (const [famKey, entry] of this.familyRows) if (entry.accountId === accountId) this.releasedKeys.add(famKey.split("\0", 1)[0]!);
     this.trimBindingMemory();
   }
+  hasKnownBaseKey(key: string): boolean { return this.knownKeys.has(key); }
   /** Whether this session ever held a binding the pool has not just released for a usage limit. */
   hasCredentialBinding(key: string, family?: string): boolean {
     if (this.releasedKeys.has(key)) return false;
@@ -366,6 +367,13 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     }
     if (removed) this.changed(scope);
     return removed;
+  }
+  deleteBase(key: string, dropUnconfirmedKnown = false): boolean {
+    const scope = this.current();
+    if (dropUnconfirmedKnown) this.knownKeys.delete(key);
+    const deleted = scope.rows.delete(key);
+    if (deleted) this.changed(scope);
+    return deleted;
   }
   delete(key: string): boolean {
     const scope = this.current();

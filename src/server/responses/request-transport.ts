@@ -330,7 +330,7 @@ export async function prepareResponsesTransport(
         if (anthropicInstance) anthropicRouteDecision = currentAnthropicRouteDecision();
         if (anthropicInstance !== undefined && !retainsAffinity && !anthropicRouting!.commitAnthropicSelectionRouting(
           candidate.accountId, oauthSelection, committed,
-          { config, sessionKey: anthropicSessionKey, reason: anthropicReason, intent, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId },
+          { config, sessionKey: anthropicSessionKey, reason: anthropicReason, intent, familyAffinityBind: anthropicSelection?.familyAffinityBind === true, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId },
         )) return null;
         oauthSelection = committed;
         servingOAuthSnapshot = candidate;

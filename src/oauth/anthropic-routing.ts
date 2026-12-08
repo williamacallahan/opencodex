@@ -261,6 +261,7 @@ export interface AnthropicSelectionRoutingOptions {
   routeDecision?: AnthropicRouteDecision | null;
   model?: string;
   intent?: AnthropicCommitIntent;
+  familyAffinityBind?: boolean;
 }
 
 /** No health/affinity bucket is allocated by a read or an event for a dormant instance. */
@@ -334,7 +335,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const refusedCredential = new Map<string, string>();
   const sessionAffinity = new AnthropicSessionAffinityStore(instance);
   const MAX_UNCONFIRMED_BINDS = 2_000, UNCONFIRMED_BIND_TTL_MS = 10 * 60_000;
-  const unconfirmedNewBinds = new Map<string, { accountId: string; at: number }>();
+  const unconfirmedNewBinds = new Map<string, { accountId: string; at: number; hadKnownBase: boolean }>();
   const sessionMoves = anthropicSessionMovesFor(instance);
   const affinityKey = (key: string | null | undefined) => anthropicAffinityDigest(instance, normalizeAffinityComponent(key));
   // Undefined means this runtime has not admitted a selection yet; null means consumed.
@@ -1101,14 +1102,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const canMutateFamily = !options?.readOnly || options?.allowFamilyAffinityBind === true;
     const baseAffined = key ? sessionAffinity.get(key, set, now, options?.readOnly) : undefined;
     const validFamilyAffined = key && family ? sessionAffinity.getFamily(key, family, set, now, !canMutateFamily) : undefined;
-    // A manual choice is a one-dispatch preference, not a lower-priority quota hint.
-    // Consume it only after admission commits, so a failed token lookup cannot spend it.
-    if (manualPreference && !baseAffined && !validFamilyAffined) {
-      const chosen = manualPreference.accountId;
-      if (!anthropicModelExhausted(chosen, model) && eligible.includes(chosen)) {
-        return { accountId: chosen, reason: "manual", routePosition: decision?.position };
-      }
-    }
 
     let detour = false, familyDetourRetires = false, usingFamilyAffinity = false, baseAffinedId: string | undefined, affinedId: string | undefined, resolvedPoolMove: AnthropicPoolMove | undefined, unusableBinding = false;
     const finishResolvedMove = (pickedAccountId: string, pickedReason: AnthropicAccountSelectionReason): AnthropicAccountSelection => {
@@ -1171,6 +1164,17 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
           resolvedPoolMove = { fromAccountId: affined.accountId, cause: quotaOrIdle ? "pool_usage_limit" : "pool_transient_detour" };
           if (quotaOrIdle && (!options?.readOnly || (usingFamilyAffinity && canMutateFamily))) recordPoolSeatRelease(formatPoolSeatProviderId(instance, affined.accountId), now);
         } else unusableBinding = true;
+      }
+    }
+
+    // A manual choice is a one-dispatch preference, not a lower-priority quota hint.
+    // Consume it only after admission commits, so a failed token lookup cannot spend it.
+    // Applied after checking any surviving/retired family affinity so poolMove and
+    // detour provenance are preserved cleanly without bypassing finishResolvedMove.
+    if (manualPreference && !baseAffined) {
+      const chosen = manualPreference.accountId;
+      if (!anthropicModelExhausted(chosen, model) && eligible.includes(chosen)) {
+        return finishResolvedMove(chosen, "manual");
       }
     }
 
@@ -1302,7 +1306,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const pending = key ? unconfirmedNewBinds.get(key) : undefined;
     if (!key || !pending || pending.accountId !== accountId) return false;
     unconfirmedNewBinds.delete(key);
-    if (sessionAffinity.get(key)?.accountId === pending.accountId) sessionAffinity.delete(key);
+    if (sessionAffinity.get(key)?.accountId === pending.accountId) sessionAffinity.deleteBase(key, !pending.hadKnownBase);
     return true;
   }
 
@@ -1538,14 +1542,20 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       const boundSurvives = bound !== undefined && anthropicBindingSurvives(anthropicAdmissionFor(bound.accountId, now, options.model, set));
       const boundFamilyExhausted = bound !== undefined && bound.accountId !== accountId && family !== undefined && !boundAccountExhausted
         && boundSurvives && (anthropicModelExhausted(bound.accountId, options.model) || anthropicFamilyRejected(bound.accountId, options.model, now));
-      if (key && options.intent === "serve" && boundFamilyExhausted) {
+      const boundFamily = key && family !== undefined ? sessionAffinity.getFamily(key, family, set, now, true) : undefined;
+      const boundFamilySurvives = boundFamily !== undefined && boundFamily.accountId !== accountId
+        && anthropicBindingSurvives(anthropicAdmissionFor(boundFamily.accountId, now, options.model, set))
+        && !anthropicAccountQuotaExhausted(boundFamily.accountId);
+      const preParentFamilyRetire = bound === undefined && family !== undefined && options.familyAffinityBind === true;
+      if (key && options.intent === "serve" && (boundFamilyExhausted || preParentFamilyRetire)) {
         if (!keepHealthyFamilyBinding(key, family, accountId, options.model!, now, set)) sessionAffinity.setFamily(key, family, accountId, now, set);
-      } else if (!(options.intent === "serve" && bound !== undefined && bound.accountId !== accountId && boundSurvives && !boundAccountExhausted)) {
+      } else if (!(options.intent === "serve" && ((bound !== undefined && bound.accountId !== accountId && boundSurvives && !boundAccountExhausted) || (bound === undefined && boundFamilySurvives)))) {
+        const hadKnownBase = key ? (bound !== undefined || sessionAffinity.hasKnownBaseKey(key)) : false;
         bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
         if (options.intent === "place" && key && (!bound || bound.accountId !== accountId)) {
           for (const [k, row] of unconfirmedNewBinds) { if (now - row.at > UNCONFIRMED_BIND_TTL_MS) unconfirmedNewBinds.delete(k); else break; }
           unconfirmedNewBinds.delete(key);
-          unconfirmedNewBinds.set(key, { accountId, at: now });
+          unconfirmedNewBinds.set(key, { accountId, at: now, hadKnownBase });
           for (const oldest of unconfirmedNewBinds.keys()) { if (unconfirmedNewBinds.size <= MAX_UNCONFIRMED_BINDS) break; unconfirmedNewBinds.delete(oldest); }
         }
       }

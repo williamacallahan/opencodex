@@ -235,6 +235,7 @@ export async function resolveNativeOAuthBindingForInstance(
         config, sessionKey, model, routeDecision,
         reason: accountId === proposed.accountId ? proposed.reason : undefined,
         intent: detours ? "serve" : "place",
+        familyAffinityBind: proposed.familyAffinityBind === true,
         expectedCredentialGeneration: candidate.generation,
       })) continue;
       const row = getAccountCredentialWithStatus(instance, candidate.accountId);
@@ -273,9 +274,10 @@ export async function resolveNativeOAuthBindingForInstance(
             const homeId = proposed.reason === "affinity" && proposed.accountId
               ? proposed.accountId
               : (proposed.poolMove?.fromAccountId ?? options.previousAccountId);
-            const isFamilyQuotaRefusal = model !== undefined && anthropicModelFamily(model) !== undefined
+            const modelFamily = model !== undefined ? anthropicModelFamily(model) : undefined;
+            const isFamilyQuotaRefusal = modelFamily !== undefined
               && (prevAdm.kind === "held" ? prevAdm.reason === "family"
-                : options.recoveryHeaders !== undefined && classifyAnthropic429(options.recoveryHeaders) === "family-quota");
+                : modelFamily === "Fable" && options.recoveryHeaders !== undefined && classifyAnthropic429(options.recoveryHeaders) === "family-quota");
             if (detours && outcome.cause === "pool_transient_detour" && candidate.accountId !== homeId) {
               recordRecoveryDetourHome = homeId;
               allowFamilyBind = false;
