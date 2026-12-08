@@ -603,6 +603,70 @@ describe("Codex pool routing account_move_cause attribution", () => {
       poolMove: { from: "anthropic-pa11111", to: "anthropic-pb22222", cause: "pool_usage_limit" },
     });
     expect(field(moved, "account_move_cause")).toBe("pool_usage_limit");
+
+    // A prior sibling release on the old seat (e.g. model-family 7d_oi or idle rebalance) must NOT override
+    // an explicit 529 transient detour or an unusable 403/401 refusal.
+    promptCacheOutcomeLine(anthropicTurn("anthropic-pa11111", 2), {
+      model: "claude-sonnet-4-5", provider: "anthropic-pa11111", anthropicInstance: "anthropic",
+      claudeRequestShape: shape("tools-b"),
+    });
+    recordPoolSeatRelease("anthropic-pa11111", T0 + 2 * MINUTE + 10_000);
+    const explicitDetour = promptCacheOutcomeLine(anthropicTurn("anthropic-pb22222", 3), {
+      model: "claude-sonnet-4-5", provider: "anthropic-pb22222", anthropicInstance: "anthropic",
+      claudeRequestShape: shape("tools-b"),
+      affinity: "detour",
+      affinityReason: "transient",
+      poolMove: { from: "anthropic-pa11111", to: "anthropic-pb22222", cause: "pool_transient_detour" },
+    });
+    expect(field(explicitDetour, "account_move_cause")).toBe("pool_transient_detour");
+
+    promptCacheOutcomeLine(anthropicTurn("anthropic-pa11111", 4), {
+      model: "claude-sonnet-4-5", provider: "anthropic-pa11111", anthropicInstance: "anthropic",
+      claudeRequestShape: shape("tools-c"),
+    });
+    recordPoolSeatRelease("anthropic-pa11111", T0 + 4 * MINUTE + 10_000);
+    const explicitUnusable = promptCacheOutcomeLine(anthropicTurn("anthropic-pb22222", 5), {
+      model: "claude-sonnet-4-5", provider: "anthropic-pb22222", anthropicInstance: "anthropic",
+      claudeRequestShape: shape("tools-c"),
+      affinity: "rebound",
+      affinityReason: "unusable",
+    });
+    expect(field(explicitUnusable, "account_move_cause")).toBe("credential_changed");
+
+    // A bystander seat release on the detour account (>= moveSince) must NOT override /agy or Codex transient detour return-home.
+    promptCacheOutcomeLine(turn({
+      provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel: "gemini-3.8-flash",
+      prompt: 80_000, cached: 0, startMinute: 6, conversationId: "agy-bystander-return",
+    }), {
+      model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o222222",
+      cacheHistoryModel: "gemini-3.8-flash", claudeRequestShape: shape("tools-d"),
+    });
+    recordPoolSeatRelease("o222222", T0 + 6 * MINUTE + 10_000);
+    const agyDetourReturn = promptCacheOutcomeLine(turn({
+      provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel: "gemini-3.8-flash",
+      prompt: 80_000, cached: 0, startMinute: 7, conversationId: "agy-bystander-return",
+    }), {
+      model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o111111",
+      cacheHistoryModel: "gemini-3.8-flash", claudeRequestShape: shape("tools-d"),
+      affinity: "reused", affinityReason: "healthy", returnedFromTransientDetourAccount: "o222222",
+    });
+    expect(field(agyDetourReturn, "account_move_cause")).toBe("pool_transient_detour");
+
+    promptCacheOutcomeLine(turn({
+      provider: "openai-pa11111", requestedModel: "gpt-5.4", servedModel: "gpt-5.4",
+      prompt: 80_000, cached: 0, startMinute: 8, conversationId: "codex-bystander-return",
+    }), {
+      model: "gpt-5.4", provider: "openai-pa11111", cacheHistoryModel: "gpt-5.4", claudeRequestShape: shape("tools-e"),
+    });
+    recordPoolSeatRelease("openai-pa11111", T0 + 8 * MINUTE + 10_000);
+    const codexDetourReturn = promptCacheOutcomeLine(turn({
+      provider: "openai-pb22222", requestedModel: "gpt-5.4", servedModel: "gpt-5.4",
+      prompt: 80_000, cached: 0, startMinute: 9, conversationId: "codex-bystander-return",
+    }), {
+      model: "gpt-5.4", provider: "openai-pb22222", cacheHistoryModel: "gpt-5.4", claudeRequestShape: shape("tools-e"),
+      affinity: "rebound", affinityReason: "transient_hold_expired",
+    });
+    expect(field(codexDetourReturn, "account_move_cause")).toBe("pool_transient_detour");
   });
 
   test("observeCacheBeforeJudge preserves no_observed_cache_read before held cache and reports real break_cause afterward", () => {

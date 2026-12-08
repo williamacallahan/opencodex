@@ -84,7 +84,6 @@ import {
   AnthropicAccountCooldownError,
   ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
   anthropicRoutingFor,
-  formatAnthropicProviderForLog,
 } from "../../oauth/anthropic-routing";
 import {
   isGenericOAuthFailoverEnabled,
@@ -1410,7 +1409,7 @@ export async function prepareAdapterExchange(
           if (!admitted) throw new Error("OAuth selection changed during recovery");
           try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
           invalidateSameTargetRequest();
-          applyAnthropicPoolFailover(previousAccountId, admitted, upstreamResponse.status);
+          applyAnthropicPoolFailover(previousAccountId, admitted, upstreamResponse.status, upstreamResponse.headers);
           transportState.activeAdapter = resolveSelectionAdapter(
             resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
             config.cacheRetention,

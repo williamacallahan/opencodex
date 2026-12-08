@@ -31,7 +31,7 @@ import type { ProviderAdapter, AdapterRequest } from "../../adapters/base";
 import { copyVertexRequestAuthority, hasVertexRequestAuthority, vertexRequestAuthorityIsCurrent } from "../../lib/gcp-adc";
 import { RequestPacingQueueOverloadError, releaseProviderRequestSlot, waitForProviderRequestSlot, type ProviderRequestSlot } from "../../providers/request-pacing";
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig, OcxUsage } from "../../types";
-import type { AnthropicAccountSelectionReason, AnthropicCommitIntent } from "../../oauth/anthropic-routing";
+import type { AnthropicAccountSelection, AnthropicAccountSelectionReason, AnthropicCommitIntent } from "../../oauth/anthropic-routing";
 import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "../../oauth/anthropic-model-routes";
 import {
   anthropicRoutingFor,
@@ -116,6 +116,9 @@ import {
   recordAdapterReasoning,
   recordAdapterTierMetadata,
   noteProviderAttemptSend,
+  applyAnthropicRecoveryAttribution,
+  classifyAnthropicRecoveryOutcome,
+  noteAnthropicSelectionAffinity,
   recordKeyAttemptFailure,
   recordKeyAttemptUsage,
   rebindCacheDiagnosticBody,
@@ -240,6 +243,7 @@ export async function prepareResponsesTransport(
   let anthropicPoolAccountId: string | null = null;
   let anthropicPoolFailovers = 0;
   let anthropicRouteDecision: AnthropicRouteDecision | null = null;
+  let settledAnthropicSelection: AnthropicAccountSelection | undefined;
   // Generic OAuth rotation (#2568) for providers with no pool of their own. Bound to the account
   // the request actually used, so a concurrent rotation cannot cool an innocent replacement.
   let genericFailoverAccountId: string | null = null;
@@ -269,10 +273,10 @@ export async function prepareResponsesTransport(
   // and only the caller knows its candidate replaces an account that failed rather than places a session.
   const commitResolvedOAuthSelection = async (
     candidate: OAuthAccessSnapshot,
-    options: { proactive?: boolean; anthropicReason?: AnthropicAccountSelectionReason; intent?: AnthropicCommitIntent } = {},
+    options: { proactive?: boolean; anthropicReason?: AnthropicAccountSelectionReason; anthropicSelection?: AnthropicAccountSelection; intent?: AnthropicCommitIntent } = {},
   ): Promise<OAuthAccessSnapshot | null> => {
     const { proactive = false } = options;
-    let { anthropicReason } = options;
+    let { anthropicReason, anthropicSelection } = options;
     const callerIntent = options.intent ?? "place";
     let intent = callerIntent;
     const maxSelectionAttempts = 3;
@@ -330,6 +334,7 @@ export async function prepareResponsesTransport(
         )) return null;
         oauthSelection = committed;
         servingOAuthSnapshot = candidate;
+        settledAnthropicSelection = anthropicSelection ?? (bound && retainsAffinity ? bound : undefined);
         bindGenericSessionAccount(config, route.providerName, genericSessionKey, candidate.accountId, route.modelId);
         if (anthropicInstance) replayOAuthCredentialSnapshot = { accountId: candidate.accountId, generation: candidate.generation };
         forgetGenericFailoverRoster(route.providerName);
@@ -348,7 +353,7 @@ export async function prepareResponsesTransport(
         ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId) : null;
       const revisedAnthropicId = revisedAnthropic?.accountId;
       if (anthropicInstance !== undefined && !revisedAnthropicId) return null;
-      if (revisedAnthropic) anthropicReason = revisedAnthropic.reason;
+      if (revisedAnthropic) { anthropicReason = revisedAnthropic.reason; anthropicSelection = revisedAnthropic; }
       // Each re-resolve decides afresh: a detour that became an ordinary placement commits as the caller asked.
       if (revisedAnthropic) intent = revisedAnthropic.detour ? "serve" : callerIntent;
       const genericAccountId = genericAffinityMode && !selectionChanged
@@ -536,46 +541,38 @@ export async function prepareResponsesTransport(
     previousAccountId: string | null,
     admitted: OAuthAccessSnapshot,
     statusCode?: number,
+    headers?: Pick<Headers, "get">,
   ): void => {
+    const previousProvider = logCtx.poolMove?.from
+      ?? logCtx.returnedFromTransientDetourAccount
+      ?? (logCtx.provider || (previousAccountId ? formatAnthropicProviderForLog(anthropicInstance!, previousAccountId, config) : undefined));
     anthropicPoolAccountId = admitted.accountId;
     anthropicPoolFailovers += 1;
     route.provider = { ...route.provider, apiKey: admitted.accessToken };
     logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
     logCtx.anthropicInstance = anthropicInstance;
-    const adm = previousAccountId ? anthropicRouting!.anthropicAdmissionFor(previousAccountId, Date.now(), route.modelId) : null;
-    const quotaCause = statusCode === 401 || statusCode === 403 || (adm !== null && !adm.recoverable)
-      || (adm?.kind === "held" && (adm.reason === "family" || adm.hold?.quota === true));
-    const cause: "pool_usage_limit" | "pool_transient_detour" = quotaCause ? "pool_usage_limit" : "pool_transient_detour";
-    if (cause === "pool_transient_detour") {
-      logCtx.affinity = "detour";
-      logCtx.affinityReason = "transient";
-    } else {
-      logCtx.affinity = "rebound";
-      logCtx.affinityReason = quotaCause ? "quota_refusal" : "transient";
-    }
-    if (!previousAccountId || previousAccountId === admitted.accountId) {
+    if (!previousAccountId) {
       delete logCtx.poolMove;
       return;
     }
-    if (anthropicSessionKey && cause === "pool_transient_detour") {
+    const adm = anthropicRouting!.anthropicAdmissionFor(previousAccountId, Date.now(), route.modelId);
+    const outcome = classifyAnthropicRecoveryOutcome(adm, statusCode, headers);
+    applyAnthropicRecoveryAttribution(logCtx, anthropicInstance!, previousProvider, admitted.accountId, outcome);
+    if (outcome.cause === "pool_transient_detour" && previousAccountId !== admitted.accountId && anthropicSessionKey) {
       const boundHome = anthropicRouting!.resolveAnthropicAccountForSession(
         anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true },
       );
       const homeId = boundHome.reason === "affinity" && boundHome.accountId
         ? boundHome.accountId
         : previousAccountId;
-      anthropicRouting!.recordAnthropicDetourOrigin(anthropicSessionKey, homeId, admitted.accountId, cause, route.modelId);
+      anthropicRouting!.recordAnthropicDetourOrigin(anthropicSessionKey, homeId, admitted.accountId, outcome.cause, route.modelId);
     }
-    logCtx.poolMove = {
-      from: formatAnthropicProviderForLog(anthropicInstance!, previousAccountId, config),
-      to: logCtx.provider,
-      cause,
-    };
   };
   const applyFailoverSnapshot = async (
     snapshot: OAuthAccessSnapshot,
     retryParsed: OcxParsedRequest = parsed,
     insideDispatch = false,
+    commitOptions?: { anthropicSelection?: AnthropicAccountSelection; intent?: AnthropicCommitIntent },
   ): Promise<OAuthAccessSnapshot | null> => {
     requireAnthropicAdmission();
     if (snapshot.provider !== route.providerName) return null;
@@ -586,7 +583,14 @@ export async function prepareResponsesTransport(
     if (speculative && (options.accountLoad?.cancelled || signal.aborted)) { speculative.release(); return null; }
     if (kiroLoadEnabled && options.accountLoad?.lease?.accountId !== snapshot.accountId && !speculative) return null;
     let committed: OAuthAccessSnapshot | null;
-    try { committed = await commitResolvedOAuthSelection(snapshot, { intent: "serve" }); }
+    try {
+      committed = await commitResolvedOAuthSelection(snapshot, {
+        intent: commitOptions?.intent ?? "serve",
+        ...(commitOptions?.anthropicSelection
+          ? { anthropicSelection: commitOptions.anthropicSelection, anthropicReason: commitOptions.anthropicSelection.reason }
+          : {}),
+      });
+    }
     catch (error) { speculative?.release(); throw error; }
     if (!committed) { speculative?.release(); return null; }
     if (speculative && (options.accountLoad?.cancelled || signal.aborted)) { speculative.release(); return null; }
@@ -875,10 +879,11 @@ export async function prepareResponsesTransport(
         oauthSelection = captureOAuthAccountSelection(route.providerName);
         candidate = oauthSelection ? await getValidAccessSnapshotForAccount(route.providerName, oauthSelection.accountId, { requireUsableAccount: true }) : undefined;
       }
+      let refreshedAnthropicSelection: (AnthropicAccountSelection & { accountId: string }) | undefined;
       if (anthropicInstance !== undefined) {
         oauthSelection = captureOAuthAccountSelection(route.providerName);
-        const accountId = await anthropicRouting!.resolveAnthropicDispatchAccountId(config, anthropicSessionKey, anthropicRouteDecision, route.modelId);
-        candidate = await anthropicRouting!.getAnthropicPoolAccessSnapshot(accountId);
+        refreshedAnthropicSelection = await anthropicRouting!.resolveAnthropicDispatchSelection(config, anthropicSessionKey, anthropicRouteDecision, route.modelId);
+        candidate = await anthropicRouting!.getAnthropicPoolAccessSnapshot(refreshedAnthropicSelection.accountId);
       }
       if (genericAffinityMode
         && (!candidate || !genericSessionAccountEligible(config, route.providerName, candidate.accountId, route.modelId, Date.now(), true))) {
@@ -886,9 +891,37 @@ export async function prepareResponsesTransport(
           ?? captureOAuthAccountSelection(route.providerName)?.accountId;
         candidate = accountId ? await getValidAccessSnapshotForAccount(route.providerName, accountId, { requireUsableAccount: true }) : undefined;
       }
-      if (!candidate || !await applyFailoverSnapshot(candidate, requestParsed, true)) {
+      const committed = candidate
+        ? await applyFailoverSnapshot(
+          candidate,
+          requestParsed,
+          true,
+          refreshedAnthropicSelection
+            ? {
+              anthropicSelection: refreshedAnthropicSelection,
+              intent: anthropicPoolFailovers > 0 || refreshedAnthropicSelection.detour ? "serve" : "place",
+            }
+            : undefined,
+        )
+        : null;
+      if (!committed) {
         if (anthropicInstance !== undefined) await anthropicRouting!.resolveAnthropicDispatchAccountId(config, anthropicSessionKey, anthropicRouteDecision, route.modelId);
         throw new Error("OAuth account selection changed before dispatch");
+      }
+      if (anthropicInstance !== undefined) {
+        if (anthropicPoolFailovers > 0) {
+          const nextLabel = formatAnthropicProviderForLog(anthropicInstance, committed.accountId, config);
+          if (logCtx.poolMove) {
+            if (logCtx.poolMove.from === nextLabel) delete logCtx.poolMove;
+            else logCtx.poolMove = { ...logCtx.poolMove, to: nextLabel };
+          }
+          if (logCtx.returnedFromTransientDetourAccount === nextLabel) {
+            delete logCtx.returnedFromTransientDetourAccount;
+          }
+        } else {
+          const finalSelection = settledAnthropicSelection ?? refreshedAnthropicSelection;
+          if (finalSelection) noteAnthropicSelectionAffinity(logCtx, anthropicInstance, committed.accountId, finalSelection, Boolean(anthropicSessionKey));
+        }
       }
     } else {
       let current = resolveCurrentProviderApiKeyTransport(config, route.providerName, route.provider);
@@ -1207,23 +1240,13 @@ export async function prepareResponsesTransport(
           }
           return markProxyError(formatErrorResponse(401, "authentication_error", anthropicRouteDecision ? "No eligible Anthropic OAuth account for this model route" : "No eligible Anthropic OAuth account available"));
         }
-        const admitted = await commitResolvedOAuthSelection(await anthropicRouting!.getAnthropicPoolAccessSnapshot(selection.accountId), { proactive: true, anthropicReason: selection.reason, intent: selection.detour ? "serve" : "place" });
+        const admitted = await commitResolvedOAuthSelection(await anthropicRouting!.getAnthropicPoolAccessSnapshot(selection.accountId), { proactive: true, anthropicReason: selection.reason, anthropicSelection: selection, intent: selection.detour ? "serve" : "place" });
         if (!admitted) return markProxyError(formatErrorResponse(409, "conflict_error", "OAuth account selection changed; retry the request"));
         anthropicPoolAccountId = admitted.accountId;
         if (anthropicRouteDecision) console.info(`[${anthropicInstance}-pool] route:#${anthropicRouteDecision.position} ${selection.reason}`);
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
         logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
-        if (selection.detour) {
-          logCtx.affinity = "detour";
-          logCtx.affinityReason = "transient";
-        }
-        if (selection.poolMove && selection.poolMove.fromAccountId !== admitted.accountId) {
-          logCtx.poolMove = {
-            from: formatAnthropicProviderForLog(anthropicInstance!, selection.poolMove.fromAccountId, config),
-            to: logCtx.provider,
-            cause: selection.poolMove.cause,
-          };
-        }
+        if (settledAnthropicSelection) noteAnthropicSelectionAffinity(logCtx, anthropicInstance!, admitted.accountId, settledAnthropicSelection, Boolean(anthropicSessionKey));
       } else {
         // Prefer the account with known headroom BEFORE the first attempt. Rotation alone
         // only reacts to a 429, so a turn could open on an account a previous probe already

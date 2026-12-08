@@ -451,7 +451,9 @@ function applyNativeOAuthLogIdentity(
 ): void {
   logCtx.provider = formatAnthropicProviderForLog(providerName, oauthBinding.snapshot.accountId, config);
   if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
+  else delete logCtx.affinity;
   if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
+  else delete logCtx.affinityReason;
   if (oauthBinding.poolMove) {
     logCtx.poolMove = {
       from: formatAnthropicProviderForLog(providerName, oauthBinding.poolMove.fromAccountId, config),
@@ -1118,7 +1120,13 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       try {
         oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget,
           sessionKey, model: route.modelId, candidateAccountId: nextAccountId,
-          previousAccountId: sendingBinding.snapshot.accountId, expectedRecoverySelection: sendingBinding.selection,
+          previousAccountId: sendingBinding.snapshot.accountId,
+          previousPoolMoveFromAccountId: sendingBinding.poolMove?.fromAccountId ?? sendingBinding.snapshot.accountId,
+          previousPoolMove: sendingBinding.poolMove,
+          previousAffinityMove: sendingBinding.affinityMove,
+          previousAffinityReason: sendingBinding.affinityReason,
+          recoveryStatus: response.status, recoveryHeaders: response.headers,
+          expectedRecoverySelection: sendingBinding.selection,
           expectedRecoveryRouteDecision: sendingBinding.routeDecision, expectedAffinityResetGeneration: sendingBinding.affinityResetGeneration,
           readOnlyAffinity,
         });
@@ -1132,6 +1140,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
           && sendingBinding.affinityResetGeneration !== anthropicRoutingFor(sendingBinding.instance).affinityResetGeneration()) {
           oauthBinding = sendingBinding;
           activeProvider = refusedProvider;
+          applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
           logCtx.provider = refusedLogProvider;
           const fallback = new Response(null, { status: response.status, headers: response.headers });
           carryAnthropicRefusalCredential(response, fallback);

@@ -13,6 +13,7 @@ import { anthropicRoutingFor, formatAnthropicAccountOrdinal } from "./anthropic-
 import { anthropicSessionMovesFor } from "./anthropic-session-moves";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
+import { registerProviderResponseProvenance } from "../providers/request-pacing";
 import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIsCurrent,
   type AnthropicPhysicalSendOwnership } from "./anthropic-send-ownership";
 
@@ -22,6 +23,8 @@ const retryStatesByInstance = new Map<AnthropicInstanceId, WeakMap<object, Retry
 const strikeCountedRequests = new WeakMap<object, Set<string>>();
 const moveCountedRequests = new WeakMap<object, Set<string>>();
 const verdicts = new WeakMap<Response, Promise<boolean>>();
+registerProviderResponseProvenance(responseCredentials);
+registerProviderResponseProvenance(verdicts);
 /**
  * Anthropic's code for a 403 refusing subscription OAuth for the account's organization, recorded on
  * 2026-12-05 with `permission_error` and "OAuth authentication is currently not allowed for this

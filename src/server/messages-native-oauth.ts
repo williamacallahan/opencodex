@@ -19,8 +19,10 @@
  * No token, account id or body content is logged or returned in an error message.
  */
 import type { OAuthAccessSnapshot } from "../oauth";
-import { anthropicRoutingFor, type AnthropicPoolMove } from "../oauth/anthropic-routing";
+import { anthropicRoutingFor, type AnthropicAccountSelection, type AnthropicPoolMove } from "../oauth/anthropic-routing";
 import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "../oauth/anthropic-model-routes";
+import type { CodexAffinityMove, CodexAffinityReason } from "../codex/routing";
+import { classifyAnthropicRecoveryOutcome, describeAnthropicSelectionAffinity } from "./request-log";
 import { configuredAnthropicInstance, type AnthropicInstanceId } from "../providers/anthropic-instance";
 import { resolveAnthropicMessagesUrl } from "../adapters/anthropic";
 import { routedProviderConfig } from "../router";
@@ -60,8 +62,8 @@ export interface NativeOAuthBinding {
   readonly config: OcxConfig;
   readonly manualSelectionGeneration: number;
   readonly affinityResetGeneration: number;
-  readonly affinityMove?: "reused" | "detour" | "new_bind" | "unbound";
-  readonly affinityReason?: "healthy" | "transient" | "no_conversation";
+  readonly affinityMove?: CodexAffinityMove;
+  readonly affinityReason?: CodexAffinityReason;
   readonly poolMove?: AnthropicPoolMove;
 }
 
@@ -119,6 +121,12 @@ export interface NativeOAuthBindingOptions {
   candidateAccountId?: string;
   /** The account that served the original attempt, not a vote to change Active. */
   previousAccountId?: string;
+  previousPoolMoveFromAccountId?: string;
+  previousPoolMove?: AnthropicPoolMove;
+  previousAffinityMove?: NativeOAuthBinding["affinityMove"];
+  previousAffinityReason?: NativeOAuthBinding["affinityReason"];
+  recoveryStatus?: number;
+  recoveryHeaders?: Headers;
   /** Selection captured before asynchronous refusal classification or throttle wait. */
   expectedRecoverySelection?: Selection | null;
   expectedRecoveryRouteDecision?: AnthropicRouteDecision | null;
@@ -165,17 +173,17 @@ export async function resolveNativeOAuthBindingForInstance(
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
     const readOnlyOpt = options.readOnlyAffinity ? { readOnly: true } : undefined;
-    const proposed = routing.resolveAnthropicAccountForSession(
-      sessionKey, config, Date.now(), routeDecision, model,
-      recoveryAccountId !== undefined ? { readOnly: true } : readOnlyOpt,
-    );
-    const accountId = recoveryAccountId ?? (
-      proposed.accountId && routing.anthropicAdmissionFor(proposed.accountId, Date.now(), model).kind === "ok"
-        ? proposed.accountId
-        : await routing.resolveAnthropicDispatchAccountId(config, sessionKey, routeDecision, model, { readOnly: true })
-    );
+    const dispatchSelection = recoveryAccountId
+      ? undefined
+      : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, readOnlyOpt);
     assertOwner();
     if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
+    const proposed: AnthropicAccountSelection = dispatchSelection
+      ?? routing.resolveAnthropicAccountForSession(
+        sessionKey, config, Date.now(), routeDecision, model,
+        { readOnly: true },
+      );
+    const accountId = recoveryAccountId ?? dispatchSelection!.accountId;
     if (!selection) continue;
     if (!routing.isAnthropicAccountAdmitted(accountId, { model, decision: routeDecision })) {
       throw new NativeOAuthSelectionChangedError();
@@ -217,34 +225,43 @@ export async function resolveNativeOAuthBindingForInstance(
       const row = getAccountCredentialWithStatus(instance, candidate.accountId);
       if (row && !row.paused && !row.needsReauth && row.credential.access === candidate.accessToken && credentialGeneration(row.credential) === candidate.generation) {
         const requiresAffinity = retainsAffinity || (retriesSameAccount && selection.accountId !== accountId);
-        const affinityMove: NativeOAuthBinding["affinityMove"] = !sessionKey
-          ? "unbound"
-          : retainsAffinity ? "reused"
-          : detours ? "detour"
-          : "new_bind";
-        const affinityReason: NativeOAuthBinding["affinityReason"] = !sessionKey
-          ? "no_conversation"
-          : detours ? "transient"
-          : "healthy";
-        let poolMove = proposed.poolMove && proposed.poolMove.fromAccountId !== candidate.accountId
+        let { affinity: affinityMove, affinityReason } = describeAnthropicSelectionAffinity(proposed, candidate.accountId, Boolean(sessionKey));
+        if (!sessionKey) {
+          affinityMove = "unbound";
+          affinityReason = "no_conversation";
+        } else if (detours && affinityMove !== "detour") {
+          affinityMove = "detour";
+          affinityReason = "transient";
+        }
+        let poolMove: AnthropicPoolMove | undefined = proposed.poolMove && proposed.poolMove.fromAccountId !== candidate.accountId
           ? proposed.poolMove
           : undefined;
         let recordRecoveryDetourHome: string | undefined;
         let allowFamilyBind = proposed.familyAffinityBind === true;
-        if (recoveryAccountId !== undefined && options.previousAccountId && candidate.accountId !== options.previousAccountId) {
+        if (retriesSameAccount) {
+          if (options.previousAffinityMove) affinityMove = options.previousAffinityMove;
+          if (options.previousAffinityReason) affinityReason = options.previousAffinityReason;
+          if (options.previousPoolMove) poolMove = options.previousPoolMove;
+        } else if (recoveryAccountId !== undefined && options.previousAccountId && candidate.accountId !== options.previousAccountId) {
           const prevAdm = routing.anthropicAdmissionFor(options.previousAccountId, Date.now(), model);
-          const quotaCause = !prevAdm.recoverable
-            || (prevAdm.kind === "held" && (prevAdm.reason === "family" || prevAdm.hold?.quota === true));
-          const cause: AnthropicPoolMove["cause"] = quotaCause ? "pool_usage_limit" : "pool_transient_detour";
-          poolMove = { fromAccountId: options.previousAccountId, cause };
-          const homeId = proposed.reason === "affinity" && proposed.accountId
-            ? proposed.accountId
-            : (proposed.poolMove?.fromAccountId ?? options.previousAccountId);
-          if (detours && cause === "pool_transient_detour" && candidate.accountId !== homeId) {
-            recordRecoveryDetourHome = homeId;
+          const outcome = classifyAnthropicRecoveryOutcome(prevAdm, options.recoveryStatus, options.recoveryHeaders);
+          affinityMove = outcome.affinity;
+          affinityReason = outcome.affinityReason;
+          if (outcome.cause === "unusable") {
+            poolMove = undefined;
             allowFamilyBind = false;
-          } else if (cause === "pool_usage_limit" && candidate.accountId === homeId) {
-            allowFamilyBind = false;
+          } else {
+            const fromAccountId = options.previousPoolMoveFromAccountId ?? options.previousAccountId;
+            poolMove = fromAccountId !== candidate.accountId ? { fromAccountId, cause: outcome.cause } : undefined;
+            const homeId = proposed.reason === "affinity" && proposed.accountId
+              ? proposed.accountId
+              : (proposed.poolMove?.fromAccountId ?? options.previousAccountId);
+            if (detours && outcome.cause === "pool_transient_detour" && candidate.accountId !== homeId) {
+              recordRecoveryDetourHome = homeId;
+              allowFamilyBind = false;
+            } else if (outcome.cause === "pool_usage_limit" && candidate.accountId === homeId) {
+              allowFamilyBind = false;
+            }
           }
         }
         const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };

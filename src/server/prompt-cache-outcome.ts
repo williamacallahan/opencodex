@@ -178,14 +178,17 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const transientDetourMove = (logCtx?.affinity === "detour" && logCtx.affinityReason === "transient")
     || (logCtx?.affinity === "rebound" && logCtx.affinityReason === "transient_hold_expired")
     || logCtx?.returnedFromTransientDetourAccount === moveFrom;
+  const servingAccount = accountLabel ?? input.provider;
   // A pool decision counts only when the resolve that made it moved this conversation off the same seat onto the serving one.
-  const moveTarget = accountLabel ?? logCtx?.provider;
-  const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === moveTarget
+  const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === servingAccount
     ? logCtx.poolMove.cause : undefined;
   const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "credential_changed" | undefined = moveFrom === undefined ? undefined
-    : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince
-      ? "pool_usage_limit"
-      : poolMove ?? (transientDetourMove ? "pool_transient_detour" : "credential_changed");
+    : logCtx?.affinityReason === "unusable"
+      ? "credential_changed"
+      : poolMove
+        ?? (transientDetourMove ? "pool_transient_detour"
+          : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince ? "pool_usage_limit"
+          : "credential_changed");
   const estimated = estimate !== undefined && ledgerReuse.reuse_expectation === "unknown" && !LEDGER_OWNED_UNKNOWN.has(ledgerReuse.reuse_reason);
   const reuse = estimated
     ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,

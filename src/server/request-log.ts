@@ -6,8 +6,14 @@ import { normalizeRecordedClient, type UsageClient } from "../usage/client";
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
 import { KEY_ACCOUNT_LOG_LABEL_RE, codexPoolAccountLogLabel } from "../codex/account-label";
 import { MAIN_CODEX_ACCOUNT_ID } from "../codex/account-id";
-import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log-account-rotation";
-export { sealRequestAttemptIdentity };
+import {
+  applyAnthropicRecoveryAttribution, attemptAccountChanged, classifyAnthropicRecoveryOutcome,
+  describeAnthropicSelectionAffinity, noteAnthropicSelectionAffinity, sealRequestAttemptIdentity,
+} from "./request-log-account-rotation";
+export {
+  applyAnthropicRecoveryAttribution, classifyAnthropicRecoveryOutcome,
+  describeAnthropicSelectionAffinity, noteAnthropicSelectionAffinity, sealRequestAttemptIdentity,
+};
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
 import { attemptLocalRefusalOf, type CodexLocalRefusalCode } from "../codex/local-refusal";
 import {

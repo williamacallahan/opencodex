@@ -46,7 +46,6 @@ import { bindRouteReasoningReplayScope } from "./core-replay";
 import {
   ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
   anthropicRoutingFor,
-  formatAnthropicProviderForLog,
 } from "../../oauth/anthropic-routing";
 import {
   hasEligibleGenericOAuthFailoverTarget,
@@ -467,7 +466,7 @@ export function createAdapterContinuations(
             if (!admitted) throw new Error("OAuth selection changed during recovery");
             try { void response.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
             invalidateSameTargetRequest();
-            applyAnthropicPoolFailover(previousAccountId, admitted, response.status);
+            applyAnthropicPoolFailover(previousAccountId, admitted, response.status, response.headers);
             transportState.activeAdapter = resolveSelectionAdapter(
               resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
               config.cacheRetention,

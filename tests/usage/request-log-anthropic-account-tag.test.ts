@@ -4,12 +4,14 @@
  * attempt and on the row. `accountLogLabel` and the per-account summaries stay exactly as before.
  * Every credential is synthetic and any real network call fails the case.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promptCacheOutcomeLine, providerReportsNativeCache } from "../../src/server/prompt-cache-outcome";
 import { saveConfig } from "../../src/config";
-import { clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, formatAnthropicProviderForLog } from "../../src/oauth/anthropic-routing";
+import { clearPoolSeatReleases } from "../../src/lib/pool-seat-release";
+import { anthropicRoutingFor, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, formatAnthropicProviderForLog } from "../../src/oauth/anthropic-routing";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../src/oauth/store";
 import { clearUpstreamHostHealth } from "../../src/codex/upstream-host-health";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
@@ -251,6 +253,441 @@ describe("persisted account tags", () => {
     for (const surface of ["all", "codex"] as const) {
       expect(summarizeUsage(tagged, "all", 2_000, surface)).toEqual(summarizeUsage(tagged.map(strip), "all", 2_000, surface));
     }
+  });
+});
+
+describe("Anthropic account-move prompt_cache.outcome attribution", () => {
+  const CACHEABLE_MESSAGE = {
+    ...MESSAGE,
+    usage: { input_tokens: 2_048, cache_creation_input_tokens: 1_500, cache_read_input_tokens: 500, output_tokens: 8 },
+  };
+  const outcomeLinesFor = async (run: () => Promise<void>): Promise<string[]> => {
+    const captured: string[] = [];
+    const spy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      const text = args.map(String).join(" ");
+      if (text.includes("event=prompt_cache.outcome")) captured.push(text);
+    });
+    try { await run(); } finally { spy.mockRestore(); }
+    return captured;
+  };
+
+  for (const [path, native] of [["native Messages", true], ["translated Responses", false]] as const) {
+    test(`${path}: transient detour and return home report pool_transient_detour rather than credential_changed`, async () => {
+      clearPoolSeatReleases();
+      const ids = await seed(2);
+      const sessionId = `anthropic-detour-${native ? "native" : "translated"}-${crypto.randomUUID()}`;
+      let phase: "warm" | "overload" | "recovered" = "warm";
+      const config = poolConfig(sendCount => {
+        if (phase === "overload" && sendCount === 2) {
+          return native
+            ? new Response(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }), {
+              status: 529, headers: { "content-type": "application/json" },
+            })
+            : new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "Rate limit" } }), {
+              status: 429, headers: { "content-type": "application/json", "retry-after": "2", "anthropic-ratelimit-unified-status": "allowed" },
+            });
+        }
+        return Response.json(CACHEABLE_MESSAGE);
+      }, native);
+      const runTurn = async () => {
+        await Bun.sleep(3);
+        if (native) {
+          const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+            method: "POST", headers: { "content-type": "application/json", "x-session-id": sessionId },
+            body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 64, stream: false,
+              messages: [{ role: "user", content: "fixture question" }] }),
+          }), config, { model: "", provider: "" }, { requestId: `attr-n-${crypto.randomUUID()}`, start: Date.now() });
+          expect(response.status).toBe(200);
+          await response.text();
+          return undefined;
+        }
+        const logCtx: RequestLogContext = { model: "", provider: "" };
+        const start = Date.now();
+        const response = await handleResponses(new Request("http://localhost/v1/responses", {
+          method: "POST", headers: { "content-type": "application/json", session_id: sessionId },
+          body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "Answer briefly", stream: false }),
+        }), config, logCtx);
+        expect(response.status).toBe(200);
+        await response.text();
+        // Translated Responses sets logCtx.poolMove / returnedFromTransientDetourAccount; feed logCtx into outcome evaluation.
+        const finishedAt = Date.now();
+        return promptCacheOutcomeLine({
+          provider: logCtx.provider,
+          requestedModel: "anthropic/claude-sonnet-4-5",
+          servedModel: "claude-sonnet-4-5",
+          nativeCacheWire: providerReportsNativeCache(logCtx.provider, "anthropic", logCtx.nativeCacheProvider, logCtx.sentProvider),
+          usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+          usageStatus: "reported",
+          wireParsed: true,
+          succeeded: true,
+          startedAt: start,
+          finishedAt,
+          conversationId: sessionId,
+        }, { ...logCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+      };
+
+      const translatedLines: string[] = [];
+      const nativeLines = await outcomeLinesFor(async () => {
+        const line1 = await runTurn(); // Turn 1 on seat A
+        if (line1) translatedLines.push(line1);
+        phase = "overload";
+        const line2 = await runTurn(); // Turn 2 hits upstream 529 / transient 429 on seat A -> inline detour to seat B (200)
+        if (line2) translatedLines.push(line2);
+        if (!native) {
+          const { clearAllAnthropicRatePauses } = await import("../../src/oauth/anthropic-rate-limit-policy");
+          clearAllAnthropicRatePauses();
+        }
+        phase = "recovered";
+        const line3 = await runTurn(); // Turn 3 returns home to seat A
+        if (line3) translatedLines.push(line3);
+      });
+
+      const lines = native ? nativeLines : translatedLines;
+      expect(lines).toHaveLength(3);
+      expect(lines[1]).toContain(`provider_id=${formatAnthropicProviderForLog("anthropic", ids[1])}`);
+      expect(lines[1]).toContain("reuse_expectation=moved");
+      expect(lines[1]).toContain("account_move_cause=pool_transient_detour");
+      expect(lines[2]).toContain(`provider_id=${formatAnthropicProviderForLog("anthropic", ids[0])}`);
+      expect(lines[2]).toContain("reuse_expectation=moved");
+      expect(lines[2]).toContain("account_move_cause=pool_transient_detour");
+    });
+
+    test(`${path}: shared-quota 429 attributes pool_usage_limit while 403 refusal stays credential_changed`, async () => {
+      clearPoolSeatReleases();
+      const ids = await seed(2);
+      const sessionQuota = `anthropic-quota-${native ? "native" : "translated"}-${crypto.randomUUID()}`;
+      let mode: "ok" | "429" | "403" = "ok";
+      const config = poolConfig(sendCount => {
+        if (mode === "429" && sendCount === 2) return limited();
+        if (mode === "403" && sendCount === 4) {
+          return Response.json({
+            type: "error",
+            error: { type: "permission_error", code: "oauth_not_allowed_for_organization", message: "OAuth authentication is currently not allowed for this organization." },
+          }, { status: 403 });
+        }
+        return Response.json(CACHEABLE_MESSAGE);
+      }, native);
+      const runWithSession = async (session: string) => {
+        await Bun.sleep(3);
+        if (native) {
+          const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+            method: "POST", headers: { "content-type": "application/json", "x-session-id": session },
+            body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 64, stream: false,
+              messages: [{ role: "user", content: "fixture question" }] }),
+          }), config, { model: "", provider: "" }, { requestId: `quota-n-${crypto.randomUUID()}`, start: Date.now() });
+          expect(response.status).toBe(200);
+          await response.text();
+          return undefined;
+        }
+        const logCtx: RequestLogContext = { model: "", provider: "" };
+        const start = Date.now();
+        const response = await handleResponses(new Request("http://localhost/v1/responses", {
+          method: "POST", headers: { "content-type": "application/json", session_id: session },
+          body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "Answer briefly", stream: false }),
+        }), config, logCtx);
+        expect(response.status).toBe(200);
+        await response.text();
+        return promptCacheOutcomeLine({
+          provider: logCtx.provider,
+          requestedModel: "anthropic/claude-sonnet-4-5",
+          servedModel: "claude-sonnet-4-5",
+          nativeCacheWire: providerReportsNativeCache(logCtx.provider, "anthropic", logCtx.nativeCacheProvider, logCtx.sentProvider),
+          usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+          usageStatus: "reported",
+          wireParsed: true,
+          succeeded: true,
+          startedAt: start,
+          finishedAt: Date.now(),
+          conversationId: session,
+        }, { ...logCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+      };
+
+      const translatedLines: string[] = [];
+      const nativeLines = await outcomeLinesFor(async () => {
+        const line1 = await runWithSession(sessionQuota); // Turn 1 on seat A
+        if (line1) translatedLines.push(line1);
+        mode = "429";
+        const line2 = await runWithSession(sessionQuota); // Turn 2 429 on seat A -> seat B
+        if (line2) translatedLines.push(line2);
+        anthropicRoutingFor("anthropic").clearAnthropicAccountCooldown(ids[0]!);
+        mode = "403";
+        const line3 = await runWithSession(sessionQuota); // Turn 3 bound on seat B -> 403 -> moves to seat A
+        if (line3) translatedLines.push(line3);
+      });
+
+      const lines = native ? nativeLines : translatedLines;
+      expect(lines).toHaveLength(3);
+      expect(lines[1]).toContain("account_move_cause=pool_usage_limit");
+      expect(lines[2]).toContain("account_move_cause=credential_changed");
+    });
+  }
+
+  test("translated Responses with pool disabled: reactive 429 failover still attributes pool_usage_limit", async () => {
+    clearPoolSeatReleases();
+    const ids = await seed(2);
+    const session = `anthropic-reactive-pool-off-${crypto.randomUUID()}`;
+    const config = poolConfig(sendCount => sendCount === 2 ? limited() : Response.json(CACHEABLE_MESSAGE), false, false);
+    const runTurn = async () => {
+      await Bun.sleep(3);
+      const logCtx: RequestLogContext = { model: "", provider: "" };
+      const start = Date.now();
+      const response = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json", session_id: session },
+        body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "Answer briefly", stream: false }),
+      }), config, logCtx);
+      expect(response.status).toBe(200);
+      await response.text();
+      return promptCacheOutcomeLine({
+        provider: logCtx.provider,
+        requestedModel: "anthropic/claude-sonnet-4-5",
+        servedModel: "claude-sonnet-4-5",
+        nativeCacheWire: providerReportsNativeCache(logCtx.provider, "anthropic", logCtx.nativeCacheProvider, logCtx.sentProvider),
+        usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+        usageStatus: "reported",
+        wireParsed: true,
+        succeeded: true,
+        startedAt: start,
+        finishedAt: Date.now(),
+        conversationId: session,
+      }, { ...logCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+    };
+
+    const line1 = await runTurn();
+    const line2 = await runTurn();
+    expect(line1).toContain("provider_id=anthropic");
+    expect(line2).toContain(`provider_id=${formatAnthropicProviderForLog("anthropic", ids[1])}`);
+    expect(line2).toContain("reuse_expectation=moved");
+    expect(line2).toContain("account_move_cause=pool_usage_limit");
+  });
+
+  test("native Messages: upstream 429 family-quota (7d_oi) attributes pool_usage_limit end-to-end", async () => {
+    clearPoolSeatReleases();
+    await seed(2);
+    const session = `anthropic-family-quota-${crypto.randomUUID()}`;
+    const config = poolConfig(sendCount => sendCount === 2
+      ? Response.json({ type: "error", error: { type: "rate_limit_error", message: "family exhausted" } }, {
+        status: 429, headers: { "anthropic-ratelimit-unified-7d_oi-status": "rejected", "retry-after": "30" },
+      })
+      : Response.json(CACHEABLE_MESSAGE), true);
+    const send = async () => {
+      await Bun.sleep(3);
+      const res = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "content-type": "application/json", "x-session-id": session },
+        body: JSON.stringify({ model: "anthropic/claude-fable-5-2", max_tokens: 64, stream: false,
+          messages: [{ role: "user", content: "fixture question" }] }),
+      }), config, { model: "", provider: "" }, { requestId: `fam-${crypto.randomUUID()}`, start: Date.now() });
+      expect(res.status).toBe(200);
+      await res.text();
+    };
+    const lines = await outcomeLinesFor(async () => { await send(); await send(); });
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain("account_move_cause=pool_usage_limit");
+  });
+
+  test("classifyAnthropicRecoveryOutcome handles family-quota, synthesized retry-after, and retriesSameAccount provenance", async () => {
+    const ids = await seed(2);
+    const routing = anthropicRoutingFor("anthropic");
+    const { classifyAnthropicRecoveryOutcome, applyAnthropicRecoveryAttribution } = await import("../../src/server/request-log");
+    const { resolveNativeOAuthBindingForInstance } = await import("../../src/server/messages-native-oauth");
+    const { captureOAuthAccountSelection } = await import("../../src/oauth/store");
+
+    const okAdm = routing.anthropicAdmissionFor(ids[0]!, Date.now(), "claude-sonnet-4-5");
+    expect(classifyAnthropicRecoveryOutcome(okAdm, 429, new Headers({ "anthropic-ratelimit-unified-7d_oi-status": "rejected" })).cause).toBe("pool_usage_limit");
+    expect(classifyAnthropicRecoveryOutcome(okAdm, 429, new Headers({ "retry-after": "2" })).cause).toBe("pool_transient_detour");
+
+    const logTarget: { affinity?: "reused" | "detour" | "new_bind" | "unbound" | "rebound"; affinityReason?: "healthy" | "transient" | "no_conversation" | "quota_headroom" | "quota_refusal" | "unusable"; returnedFromTransientDetourAccount?: string; poolMove?: { from: string; to: string; cause: "pool_usage_limit" | "pool_transient_detour" } } = {
+      returnedFromTransientDetourAccount: formatAnthropicProviderForLog("anthropic", ids[1]!),
+    };
+    applyAnthropicRecoveryAttribution(
+      logTarget, "anthropic", logTarget.returnedFromTransientDetourAccount, ids[1]!,
+      { cause: "pool_usage_limit", affinity: "rebound", affinityReason: "quota_refusal" },
+    );
+    expect(logTarget.returnedFromTransientDetourAccount).toBeUndefined();
+    expect(logTarget.poolMove).toBeUndefined();
+
+    applyAnthropicRecoveryAttribution(
+      logTarget, "anthropic", formatAnthropicProviderForLog("anthropic", ids[1]!), ids[0]!,
+      { cause: "pool_usage_limit", affinity: "rebound", affinityReason: "quota_refusal" },
+    );
+    expect(logTarget.poolMove).toEqual({
+      from: formatAnthropicProviderForLog("anthropic", ids[1]!),
+      to: formatAnthropicProviderForLog("anthropic", ids[0]!),
+      cause: "pool_usage_limit",
+    });
+
+    const config = poolConfig(() => Response.json(CACHEABLE_MESSAGE), true);
+    const preserved = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+      sessionKey: `same-retry-${crypto.randomUUID()}`,
+      model: "claude-sonnet-4-5",
+      candidateAccountId: ids[0]!,
+      previousAccountId: ids[0]!,
+      previousAffinityMove: "reused",
+      previousAffinityReason: "healthy",
+      previousPoolMove: { fromAccountId: ids[1]!, cause: "pool_transient_detour" },
+      expectedRecoverySelection: captureOAuthAccountSelection("anthropic"),
+      expectedRecoveryRouteDecision: null,
+    });
+    expect(preserved.sameAccountRetry).toBe(true);
+    expect(preserved.affinityMove).toBe("reused");
+    expect(preserved.poolMove).toEqual({ fromAccountId: ids[1]!, cause: "pool_transient_detour" });
+  });
+
+  test("translated Responses refreshDispatchAdapter re-commits non-detour move with intent=place", async () => {
+    clearPoolSeatReleases();
+    const ids = await seed(2);
+    const session = `anthropic-refresh-place-${crypto.randomUUID()}`;
+    let holdFirst!: () => void;
+    const firstEntered = new Promise<void>(resolve => { holdFirst = resolve; });
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const config = poolConfig(() => Response.json(CACHEABLE_MESSAGE), false);
+    config.providers.anthropic!.requestPacing = { enabled: true, maxConcurrentRequests: 1 };
+    const origFetch = config.providers.anthropic!.fetch!;
+    let call = 0;
+    config.providers.anthropic!.fetch = (async (input, init) => {
+      call++;
+      if (call === 2) {
+        holdFirst();
+        await gate;
+        return limited();
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    saveConfig(config);
+
+    // Warm session onto seat A first.
+    const r1 = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: session },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 1", stream: false }),
+    }), config, { model: "", provider: "" });
+    expect(r1.status).toBe(200);
+    await r1.text();
+
+    // Concurrent request triggers 429 on seat A while session queued request waits on dispatchGate -> refreshDispatchAdapter commits B as "place".
+    const reqA = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: `other-${crypto.randomUUID()}` },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "other", stream: false }),
+    }), config, { model: "", provider: "" });
+    await firstEntered;
+
+    const queuedLogCtx: RequestLogContext = { model: "", provider: "" };
+    const reqQueued = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: session },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 2", stream: false }),
+    }), config, queuedLogCtx);
+    await Bun.sleep(20);
+    releaseFirst();
+
+    const [resA, resQueued] = await Promise.all([reqA, reqQueued]);
+    expect(resA.status).toBe(200);
+    expect(resQueued.status).toBe(200);
+    await resA.text();
+    await resQueued.text();
+    expect(queuedLogCtx.provider).toBe(formatAnthropicProviderForLog("anthropic", ids[1]!));
+    // Verify affinity moved cleanly onto seat B ("place") even if seat A is uncooled afterwards.
+    anthropicRoutingFor("anthropic").clearAnthropicAccountCooldown(ids[0]!);
+    expect(anthropicRoutingFor("anthropic").resolveAnthropicAccountForSession(session, config, Date.now(), null, "claude-sonnet-4-5")).toMatchObject({
+      accountId: ids[1]!,
+      reason: "affinity",
+    });
+  });
+
+  test("post-failover refreshDispatchAdapter preserves recovery poolMove and affinityReason instead of clobbering with healthy", async () => {
+    clearPoolSeatReleases();
+    const ids = await seed(3);
+    const session = `anthropic-post-failover-refresh-${crypto.randomUUID()}`;
+    let holdReq2Send1!: () => void;
+    const req2Send1Entered = new Promise<void>(resolve => { holdReq2Send1 = resolve; });
+    let releaseReq2Send1!: () => void;
+    const req2Send1Gate = new Promise<void>(resolve => { releaseReq2Send1 = resolve; });
+    let holdBlocker!: () => void;
+    const blockerEntered = new Promise<void>(resolve => { holdBlocker = resolve; });
+    let releaseBlocker!: () => void;
+    const blockerGate = new Promise<void>(resolve => { releaseBlocker = resolve; });
+
+    const config = poolConfig(() => Response.json(CACHEABLE_MESSAGE), false);
+    config.providers.anthropic!.requestPacing = { enabled: true, maxConcurrentRequests: 1 };
+    const origFetch = config.providers.anthropic!.fetch!;
+    let call = 0;
+    config.providers.anthropic!.fetch = (async (input, init) => {
+      call++;
+      if (call === 2) {
+        holdReq2Send1();
+        await req2Send1Gate;
+        return limited(); // req2 fails 429 on seat A -> rotates A -> B (anthropicPoolFailovers = 1)
+      }
+      if (call === 3) {
+        holdBlocker();
+        await blockerGate;
+        return limited(); // blocker fails 429 on seat B -> cools B so req2 wakes into refreshDispatchAdapter (B -> C)
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    saveConfig(config);
+
+    // Warm session onto seat A.
+    const r1LogCtx: RequestLogContext = { model: "", provider: "" };
+    const r1Start = Date.now();
+    const r1 = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: session },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 1", stream: false }),
+    }), config, r1LogCtx);
+    expect(r1.status).toBe(200);
+    await r1.text();
+    promptCacheOutcomeLine({
+      provider: r1LogCtx.provider,
+      requestedModel: "anthropic/claude-sonnet-4-5",
+      servedModel: "claude-sonnet-4-5",
+      nativeCacheWire: true,
+      usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+      usageStatus: "reported", wireParsed: true, succeeded: true,
+      startedAt: r1Start, finishedAt: Date.now(), conversationId: session,
+    }, { ...r1LogCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+
+    const req2LogCtx: RequestLogContext = { model: "", provider: "" };
+    const req2Start = Date.now();
+    const req2 = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: session },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "turn 2", stream: false }),
+    }), config, req2LogCtx);
+    await req2Send1Entered;
+
+    // Queue blocker behind req2's send 1 so blocker acquires the single slot next while req2 rotates A -> B and queues on rebuildAndRefetch.
+    const blocker = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", session_id: `blocker-${crypto.randomUUID()}` },
+      body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "blocker", stream: false }),
+    }), config, { model: "", provider: "" });
+    await Bun.sleep(15);
+    releaseReq2Send1();
+
+    await blockerEntered;
+    await Bun.sleep(15);
+    releaseBlocker();
+
+    const [res2, resBlocker] = await Promise.all([req2, blocker]);
+    expect(res2.status).toBe(200);
+    expect(resBlocker.status).toBe(200);
+    await res2.text();
+    await resBlocker.text();
+
+    const pA = formatAnthropicProviderForLog("anthropic", ids[0]!);
+    const pC = formatAnthropicProviderForLog("anthropic", ids[2]!);
+    expect(req2LogCtx.provider).toBe(pC);
+    expect(req2LogCtx.affinity).toBe("rebound");
+    expect(req2LogCtx.affinityReason).toBe("quota_refusal");
+    expect(req2LogCtx.poolMove).toEqual({ from: pA, to: pC, cause: "pool_usage_limit" });
+
+    const outcome = promptCacheOutcomeLine({
+      provider: req2LogCtx.provider,
+      requestedModel: "anthropic/claude-sonnet-4-5",
+      servedModel: "claude-sonnet-4-5",
+      nativeCacheWire: true,
+      usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+      usageStatus: "reported", wireParsed: true, succeeded: true,
+      startedAt: req2Start, finishedAt: Date.now(), conversationId: session,
+    }, { ...req2LogCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+    expect(outcome).toContain("account_move_cause=pool_usage_limit");
+    expect(outcome).toContain("reuse_expectation=moved");
   });
 });
 

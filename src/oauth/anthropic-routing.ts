@@ -373,7 +373,7 @@ type RoutingFacadeSymbol =
   | "getAnthropicPoolAccessToken"
   | "getAnthropicPoolAccessSnapshot"
   | "canRefreshAnthropicPoolAccount";
-export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number; moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, resetGeneration: number, now?: number): boolean; confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now?: number, model?: string): void; recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, now?: number): void; releaseUnconfirmedAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string): boolean; isAnthropicAccountAdmitted(accountId: string, query: AnthropicAdmissionQuery): boolean; anthropicAdmissionFor(accountId: string, now: number, model?: string): AnthropicAdmission } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
+export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number; resolveAnthropicDispatchSelection(config: OcxConfig, sessionKey?: string | null, decision?: AnthropicRouteDecision | null, model?: string, options?: { readOnly?: boolean }): Promise<AnthropicAccountSelection & { accountId: string }>; moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, resetGeneration: number, now?: number): boolean; confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now?: number, model?: string): void; recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, now?: number): void; releaseUnconfirmedAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string): boolean; isAnthropicAccountAdmitted(accountId: string, query: AnthropicAdmissionQuery): boolean; anthropicAdmissionFor(accountId: string, now: number, model?: string): AnthropicAdmission } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
 type RoutingHandlers = { onPause(): void; onPolicy: Parameters<typeof subscribeOAuthAccountRoutingPolicyChanges>[0]; onSelection: Parameters<typeof subscribeAccountSelections>[0]; reconcile(context: GenerationContext, config?: OcxConfig): number };
 const instances = new Map<AnthropicInstanceId, AnthropicRouting>();
 const handlers = new Map<AnthropicInstanceId, RoutingHandlers>();
@@ -1221,6 +1221,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         if (stillUsable) {
           const quotaOrIdle = leavesIdle || !bindingSurvivesForOtherModels || !modelCanUseBinding || anthropicFamilyRejected(affined.accountId, model, now);
           resolvedPoolMove = { fromAccountId: affined.accountId, cause: quotaOrIdle ? "pool_usage_limit" : "pool_transient_detour" };
+          if (quotaOrIdle && !options?.readOnly) {
+            recordPoolSeatRelease(formatPoolSeatProviderId(instance, affined.accountId), now);
+          }
         }
       }
     }
@@ -1280,29 +1283,28 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   }
 
   /** Shared local refusal policy for Responses and native Messages after asynchronous waits. */
-  async function resolveAnthropicDispatchAccountId(
+  async function resolveAnthropicDispatchSelection(
     config: OcxConfig,
     sessionKey: string | null = null,
     decision: AnthropicRouteDecision | null = null,
     model?: string,
     options?: { readOnly?: boolean },
-  ): Promise<string> {
+  ): Promise<AnthropicAccountSelection & { accountId: string }> {
     const now = Date.now();
     const selection = resolveAnthropicAccountForSession(sessionKey, config, now, decision, model, options);
-    if (selection.reason === "all-cooled") {
-      throw anthropicPoolCooldownError(now, decision, model);
-    }
+    if (selection.reason === "all-cooled") throw anthropicPoolCooldownError(now, decision, model);
     if (selection.reason === "paused" || !selection.accountId || anthropicAdmissionFor(selection.accountId, now, model).kind !== "ok") {
       const { OAuthAccountPausedError, OAuthLoginRequiredError } = await import("./index");
       const active = getAccountSet(PROVIDER)?.activeAccountId;
-      // Pool-off fresh admission resolves the active credential first. Preserve that
-      // paused-active refusal when no usable survivor could take over from it.
       if (selection.reason === "paused" || (!isAnthropicAccountPoolEnabled(config) && active
         && getAccountCredentialWithStatus(PROVIDER, active)?.paused)) throw new OAuthAccountPausedError();
       throw new OAuthLoginRequiredError(PROVIDER);
     }
-    return selection.accountId;
+    return selection as AnthropicAccountSelection & { accountId: string };
   }
+  const resolveAnthropicDispatchAccountId = async (
+    config: OcxConfig, sessionKey: string | null = null, decision: AnthropicRouteDecision | null = null, model?: string, options?: { readOnly?: boolean },
+  ): Promise<string> => (await resolveAnthropicDispatchSelection(config, sessionKey, decision, model, options)).accountId;
 
   function bindAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now(), set?: ReturnType<typeof getAccountSet>): void {
     const key = affinityKey(sessionKey);
@@ -1748,7 +1750,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     anthropicSessionAffinitySizeForTests, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
     forgetAnthropicFailoverQuorum, getAnthropicPoolRetryAfterSeconds, anthropicPoolCooldownError,
     anthropicPoolUsageLimitAfterRefusal, anthropicRetryHasAlternate, pickAlternateAnthropicAccount,
-    resolveAnthropicAccountForSession, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity, bindAnthropicFamilyAffinity, moveAnthropicSessionAffinity,
+    resolveAnthropicAccountForSession, resolveAnthropicDispatchSelection, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity, bindAnthropicFamilyAffinity, moveAnthropicSessionAffinity,
     confirmAnthropicSessionAffinity, recordAnthropicDetourOrigin, releaseUnconfirmedAnthropicSessionAffinity,
     clearAnthropicSessionAffinityForAccount, rotateAnthropicAccountOn429, rotateAnthropicAccountOnRefusal,
     recordAnthropicAccount429, recordAnthropicAccountRefusal, promoteAnthropicActiveAccount,
@@ -1959,13 +1961,13 @@ export function promoteAnthropicActiveAccount(
 export function commitAnthropicSelectionRouting(
   accountId: string, expectedSelection: OAuthAccountSelection, committed: OAuthAccountSelection, options: AnthropicSelectionRoutingOptions,
 ): boolean { return anthropicRoutingFor("anthropic").commitAnthropicSelectionRouting(accountId, expectedSelection, committed, options); }
-export function resetAnthropicRoutingForManualSelection(accountId: string): void { return anthropicRoutingFor("anthropic").resetAnthropicRoutingForManualSelection(accountId); }
-export function flushAnthropicManualSelectionReset(): Promise<boolean> { return anthropicRoutingFor("anthropic").flushAnthropicManualSelectionReset(); }
-export function resetAnthropicSessionAffinityConfirmed(): Promise<boolean> { return anthropicRoutingFor("anthropic").resetAnthropicSessionAffinityConfirmed(); }
-export function flushAnthropicAccountPause(): Promise<boolean> { return anthropicRoutingFor("anthropic").flushAnthropicAccountPause(); }
-export function getAnthropicPoolAccessToken(accountId: string): Promise<string> { return anthropicRoutingFor("anthropic").getAnthropicPoolAccessToken(accountId); }
-export function getAnthropicPoolAccessSnapshot(accountId: string): Promise<OAuthAccessSnapshot> { return anthropicRoutingFor("anthropic").getAnthropicPoolAccessSnapshot(accountId); }
-export function canRefreshAnthropicPoolAccount(accountId: string): boolean { return anthropicRoutingFor("anthropic").canRefreshAnthropicPoolAccount(accountId); }
+export const resetAnthropicRoutingForManualSelection = (accountId: string): void => anthropicRoutingFor("anthropic").resetAnthropicRoutingForManualSelection(accountId);
+export const flushAnthropicManualSelectionReset = (): Promise<boolean> => anthropicRoutingFor("anthropic").flushAnthropicManualSelectionReset();
+export const resetAnthropicSessionAffinityConfirmed = (): Promise<boolean> => anthropicRoutingFor("anthropic").resetAnthropicSessionAffinityConfirmed();
+export const flushAnthropicAccountPause = (): Promise<boolean> => anthropicRoutingFor("anthropic").flushAnthropicAccountPause();
+export const getAnthropicPoolAccessToken = (accountId: string): Promise<string> => anthropicRoutingFor("anthropic").getAnthropicPoolAccessToken(accountId);
+export const getAnthropicPoolAccessSnapshot = (accountId: string): Promise<OAuthAccessSnapshot> => anthropicRoutingFor("anthropic").getAnthropicPoolAccessSnapshot(accountId);
+export const canRefreshAnthropicPoolAccount = (accountId: string): boolean => anthropicRoutingFor("anthropic").canRefreshAnthropicPoolAccount(accountId);
 
 export async function getAnthropicSidecarAccessTokenForInstance(instance: AnthropicInstanceId, model: string, config: OcxConfig): Promise<string> {
   if (configuredAnthropicInstance(config, instance) !== instance) {
