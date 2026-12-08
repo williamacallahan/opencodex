@@ -160,11 +160,7 @@ describe("native prompt cache observation paths", () => {
     expect(unexpectedNetwork).toBe(0);
   });
 
-<<<<<<< HEAD
-  async function send(raw = JSON.stringify(requestBody()), path = "/strict/v1/messages", extraHeaders?: Record<string, string>) {
-=======
   async function send(raw = JSON.stringify(requestBody()), path = "/strict/v1/messages", extraHeaders: Record<string, string> = {}) {
->>>>>>> origin/main
     const context: RequestLogContext = { model: "", provider: "" };
     const request = new Request(`http://localhost${path}`, { method: "POST", body: raw,
       headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", ...extraHeaders }, signal: AbortSignal.timeout(5000) });
@@ -174,11 +170,7 @@ describe("native prompt cache observation paths", () => {
     expect(response.status).toBe(200);
     return { context, bytes, line: lines.at(-1)! };
   }
-<<<<<<< HEAD
-  async function warm(raw = JSON.stringify(requestBody(true)), path = "/strict/v1/messages", read = 0, extraHeaders?: Record<string, string>) {
-=======
   async function warm(raw = JSON.stringify(requestBody(true)), path = "/strict/v1/messages", read = 0, extraHeaders: Record<string, string> = {}) {
->>>>>>> origin/main
     respond = () => streamingReply(read, 2048 - read);
     // The public result is intentionally unknown while the worker is unfinished.
     // Poll only this local fixture's observable outcome, under a fixed request/deadline cap.
