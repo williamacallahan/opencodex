@@ -192,3 +192,55 @@ test("readOnly resolution follows warm parent affinity without touching or mutat
   expect(resolveAnthropicAccountForSession(detourSession, config)).toMatchObject({ accountId: b!, reason: "affinity" });
   expect(routing.releaseUnconfirmedAnthropicSessionAffinity(detourSession, a!)).toBe(false);
 });
+
+test("model-family exhaustion pins that family to the replacement while keeping other models on the bound account", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 0 });
+  bindAnthropicSessionAffinity(SESSION, a!);
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 20,
+    customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10, weeklyPercent: 10 });
+
+  // Fable detours/moves to b with pool_usage_limit provenance while Sonnet stays pinned on a.
+  const fablePick = resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-fable-5-2");
+  expect(fablePick).toMatchObject({
+    accountId: b!,
+    detour: true,
+    familyAffinityBind: true,
+    poolMove: { fromAccountId: a!, cause: "pool_usage_limit" },
+  });
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "serve" })).not.toBeNull();
+
+  expect(resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-sonnet-4-5"))
+    .toMatchObject({ accountId: a!, reason: "affinity" });
+  expect(resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-fable-5-2"))
+    .toMatchObject({ accountId: b!, reason: "affinity" });
+
+  // Account-wide 5-hour exhaustion moves and rebinds the whole session (not a family detour).
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 100, weeklyPercent: 20 });
+  const wholeMove = resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-sonnet-4-5");
+  expect(wholeMove.accountId).toBe(b!);
+  expect(wholeMove.detour).toBeUndefined();
+  expect(wholeMove.poolMove).toEqual({ fromAccountId: a!, cause: "pool_usage_limit" });
+  expect(await commitFor(b!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 0, weeklyPercent: 0 });
+  expect(resolveAnthropicAccountForSession(SESSION, config, Date.now(), null, "claude-sonnet-4-5"))
+    .toMatchObject({ accountId: b!, reason: "affinity" });
+});
+
+test("idle over-threshold move attaches pool_usage_limit provenance even past the cache lifetime", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true, autoSwitchThreshold: 80, quotaWindow: "five-hour" });
+  const now = Date.now();
+  // Seed Turn-1 placement so startup manualPreference is consumed as in a real multi-turn pool.
+  expect(await promoteAnthropicActiveAccount(a!, captureOAuthAccountSelection("anthropic"), { config, sessionKey: "seed-turn-1", model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 90 });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10 });
+  bindAnthropicSessionAffinity(SESSION, a!, now - 90 * MINUTE);
+  const pick = resolveAnthropicAccountForSession(SESSION, config, now, null, "claude-sonnet-4-5");
+  expect(pick.accountId).toBe(b!);
+  expect(pick.detour).toBeUndefined();
+  expect(pick.poolMove).toEqual({ fromAccountId: a!, cause: "pool_usage_limit" });
+});

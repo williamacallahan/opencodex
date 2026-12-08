@@ -587,4 +587,43 @@ describe("Codex pool routing account_move_cause attribution", () => {
     }), { ...context(shape("a"), otherLabel) });
     expect(field(resMoved, "account_move_cause")).toBe("pool_usage_limit");
   });
+
+  test("Anthropic poolMove without accountLogLabel attributes pool_usage_limit across provider tags", () => {
+    const anthropicTurn = (provider: string, startMinute: number) => turn({
+      provider, requestedModel: "claude-sonnet-4-5", servedModel: "claude-sonnet-4-5",
+      prompt: 80_000, cached: 0, startMinute, conversationId: "anthropic-pool-move",
+    });
+    promptCacheOutcomeLine(anthropicTurn("anthropic-pa11111", 0), {
+      model: "claude-sonnet-4-5", provider: "anthropic-pa11111", anthropicInstance: "anthropic",
+      claudeRequestShape: shape("tools-a"),
+    });
+    const moved = promptCacheOutcomeLine(anthropicTurn("anthropic-pb22222", 1), {
+      model: "claude-sonnet-4-5", provider: "anthropic-pb22222", anthropicInstance: "anthropic",
+      claudeRequestShape: shape("tools-a"),
+      poolMove: { from: "anthropic-pa11111", to: "anthropic-pb22222", cause: "pool_usage_limit" },
+    });
+    expect(field(moved, "account_move_cause")).toBe("pool_usage_limit");
+  });
+
+  test("observeCacheBeforeJudge preserves no_observed_cache_read before held cache and reports real break_cause afterward", () => {
+    resetPromptCacheBreaks();
+    const agyTurn = (prompt: number, cached: number, startMinute: number) => turn({
+      provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel: "gemini-4-hydrogen",
+      prompt, cached, conversationId: "agy-shaped", startMinute,
+    });
+    const ctx = (tools: string) => ({
+      model: "streamGenerateContent", provider: "google-antigravity", accountLogLabel: "o123456",
+      cacheHistoryModel: "gemini-4-hydrogen", claudeRequestShape: shape(tools), observeCacheBeforeJudge: true as const,
+    });
+
+    expect(outcome(promptCacheOutcomeLine(agyTurn(200_000, 0, 0), ctx("tools-1")))).toBe("fill/no_observed_predecessor");
+    const coldBeforeHold = promptCacheOutcomeLine(agyTurn(201_000, 0, 1), ctx("tools-1"));
+    expect(outcome(coldBeforeHold)).toBe("unknown/no_observed_cache_read");
+    expect(coldBeforeHold).not.toContain("lost_cached_tokens=");
+
+    expect(outcome(promptCacheOutcomeLine(agyTurn(202_000, 200_000, 2), ctx("tools-1")))).toBe("reuse/token_continuity");
+    const missAfterHold = promptCacheOutcomeLine(agyTurn(203_000, 0, 3), ctx("tools-2"));
+    expect(outcome(missAfterHold)).toBe("reuse/token_continuity");
+    expect(field(missAfterHold, "break_cause")).toBe("tools_changed");
+  });
 });

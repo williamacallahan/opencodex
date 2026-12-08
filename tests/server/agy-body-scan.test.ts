@@ -3,7 +3,7 @@
  * Fixture ids are made up for these cases.
  */
 import { describe, expect, test } from "bun:test";
-import { REQUEST_TYPE_SEARCH_BYTES, scanAgyBody } from "../../src/server/agy-passthrough";
+import { REQUEST_TYPE_SEARCH_BYTES, extractAgyOpeningShape, scanAgyBody } from "../../src/server/agy-passthrough";
 
 const enc = (text: string) => new TextEncoder().encode(text);
 const generate = "/v1internal:streamGenerateContent";
@@ -393,5 +393,56 @@ describe("monitoring requestType", () => {
     expect(scan(body(inside))).toEqual({ project: "p", monitoring: true });
     expect(scan(body(inside + 1))).toEqual({ project: "p" });
     expect(scan(body(32 << 20))).toEqual({ project: "p" });
+  });
+});
+
+describe("extractAgyOpeningShape", () => {
+  test("digests systemInstruction, tools, contents[0], and messageCount without leaking prompt text", () => {
+    const secret = "zz-agy-secret-prompt-content";
+    const base = {
+      project: "example-project",
+      request: {
+        systemInstruction: { parts: [{ text: `system ${secret}` }] },
+        tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+        contents: [
+          { role: "user", parts: [{ text: `first ${secret}` }] },
+          { role: "model", parts: [{ text: `reply ${secret}` }] },
+        ],
+      },
+    };
+    const s1 = extractAgyOpeningShape(enc(JSON.stringify(base)), root);
+    const s2 = extractAgyOpeningShape(enc(JSON.stringify({
+      ...base,
+      request: { ...base.request, contents: [...base.request.contents, { role: "user", parts: [{ text: "follow-up" }] }] },
+    })), root);
+    const toolsChanged = extractAgyOpeningShape(enc(JSON.stringify({
+      ...base,
+      request: { ...base.request, tools: [{ functionDeclarations: [{ name: "write" }] }] },
+    })), root);
+    const sysChanged = extractAgyOpeningShape(enc(JSON.stringify({
+      ...base,
+      request: { ...base.request, systemInstruction: null },
+    })), root);
+
+    expect(s1).toBeDefined();
+    expect(JSON.stringify(s1)).not.toContain(secret);
+    expect(JSON.stringify(s1)).not.toContain(root);
+    expect(s1?.agentId).toMatch(/^[0-9a-f]{16}$/);
+    expect(s1?.system).toMatch(/^[0-9a-f]{16}$/);
+    expect(s1?.tools).toMatch(/^[0-9a-f]{16}$/);
+    expect(s1?.firstMessage).toMatch(/^[0-9a-f]{16}$/);
+    expect(s1?.messageCount).toBe(2);
+
+    // Growing conversation keeps system, tools, and firstMessage identical while incrementing messageCount.
+    expect(s2?.system).toBe(s1?.system);
+    expect(s2?.tools).toBe(s1?.tools);
+    expect(s2?.firstMessage).toBe(s1?.firstMessage);
+    expect(s2?.messageCount).toBe(3);
+
+    expect(toolsChanged?.tools).not.toBe(s1?.tools);
+    expect(sysChanged?.system).toBe("absent");
+    expect(extractAgyOpeningShape(enc('{"request":{"contents":[]}}'))?.messageCount).toBe(0);
+    expect(extractAgyOpeningShape(enc('{"model":"m"}'))).toBeUndefined();
+    expect(extractAgyOpeningShape(enc('{"request":{"contents":[{ broken'))).toBeUndefined();
   });
 });

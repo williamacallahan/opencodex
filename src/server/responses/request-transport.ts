@@ -1173,6 +1173,17 @@ export async function prepareResponsesTransport(
         if (anthropicRouteDecision) console.info(`[${anthropicInstance}-pool] route:#${anthropicRouteDecision.position} ${selection.reason}`);
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
         logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
+        if (selection.detour) {
+          logCtx.affinity = "detour";
+          logCtx.affinityReason = "transient";
+        }
+        if (selection.poolMove && selection.poolMove.fromAccountId !== admitted.accountId) {
+          logCtx.poolMove = {
+            from: formatAnthropicProviderForLog(anthropicInstance!, selection.poolMove.fromAccountId, config),
+            to: logCtx.provider,
+            cause: selection.poolMove.cause,
+          };
+        }
       } else {
         // Prefer the account with known headroom BEFORE the first attempt. Rotation alone
         // only reacts to a 429, so a turn could open on an account a previous probe already

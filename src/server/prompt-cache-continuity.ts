@@ -77,6 +77,7 @@ export interface ContinuityTurn {
   startedAt: number;
   finishedAt: number;
   shape?: ClaudeRequestShape;
+  observeCacheBeforeJudge?: boolean;
 }
 
 export type ContinuityEstimate = Pick<ReuseClassification, "reuse_expectation" | "reuse_reason" | "expected_cached_tokens">
@@ -182,7 +183,7 @@ export class PromptCacheContinuity {
     // alone does not show the provider holds this prompt. Report a loss only after a held turn
     // proved the provider serves this history's cache; a served model that never returns a cached
     // read would otherwise report its whole prompt as lost on every turn (infra#1581, 2026-12-01).
-    if (turn.shape === undefined && !previous.hasHeldCache) {
+    if ((turn.shape === undefined || turn.observeCacheBeforeJudge === true) && !previous.hasHeldCache) {
       return { reuse_expectation: "unknown", reuse_reason: "no_observed_cache_read" };
     }
     return { reuse_expectation: "reuse", reuse_reason: "token_continuity", expected_cached_tokens: warm, break_cause: breakCause(previous, turn) };

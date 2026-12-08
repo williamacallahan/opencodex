@@ -19,7 +19,7 @@
  * No token, account id or body content is logged or returned in an error message.
  */
 import type { OAuthAccessSnapshot } from "../oauth";
-import { anthropicRoutingFor } from "../oauth/anthropic-routing";
+import { anthropicRoutingFor, type AnthropicPoolMove } from "../oauth/anthropic-routing";
 import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "../oauth/anthropic-model-routes";
 import { configuredAnthropicInstance, type AnthropicInstanceId } from "../providers/anthropic-instance";
 import { resolveAnthropicMessagesUrl } from "../adapters/anthropic";
@@ -62,6 +62,7 @@ export interface NativeOAuthBinding {
   readonly affinityResetGeneration: number;
   readonly affinityMove?: "reused" | "detour" | "new_bind" | "unbound";
   readonly affinityReason?: "healthy" | "transient" | "no_conversation";
+  readonly poolMove?: AnthropicPoolMove;
 }
 
 /** The selection moved or became ineligible while resolving. Maps to a 409 retry. */
@@ -219,8 +220,16 @@ export async function resolveNativeOAuthBindingForInstance(
           ? "no_conversation"
           : detours ? "transient"
           : "healthy";
-        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
-        if (nativeOAuthBindingIsCurrent(binding)) return binding;
+        const poolMove = proposed.poolMove && proposed.poolMove.fromAccountId !== candidate.accountId
+          ? proposed.poolMove
+          : undefined;
+        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
+        if (nativeOAuthBindingIsCurrent(binding)) {
+          if (skipStoreCommit && !options.readOnlyAffinity && proposed.familyAffinityBind && sessionKey && model) {
+            routing.bindAnthropicFamilyAffinity(sessionKey, model, candidate.accountId, Date.now());
+          }
+          return binding;
+        }
       }
       if (retriesSameAccount) throw new NativeOAuthSelectionChangedError();
     }

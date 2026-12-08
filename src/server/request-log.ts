@@ -211,6 +211,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   accountLogLabel?: string;
   /** Hash-only prefix shape of a Claude Code Messages request (src/server/claude-request-shape.ts). */
   claudeRequestShape?: ClaudeRequestShape;
+  /** True when the route's caching is optional and uncached turns before the first cache read should not count as breaks. */
+  observeCacheBeforeJudge?: true;
   /**
    * The model a prompt-cache history is kept per, for a lane whose `model` is not one. The Antigravity
    * pass-through logs the RPC method as `model`, so it starts this at null (no history is judged) and

@@ -443,6 +443,26 @@ export function handleNativeMessages(options: HandleNativeMessagesOptions): Prom
   return runNativeMessagesAttempt(execution, attemptHandle);
 }
 
+function applyNativeOAuthLogIdentity(
+  logCtx: RequestLogContext,
+  providerName: string,
+  oauthBinding: NativeOAuthBinding,
+  config: OcxConfig,
+): void {
+  logCtx.provider = formatAnthropicProviderForLog(providerName, oauthBinding.snapshot.accountId, config);
+  if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
+  if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
+  if (oauthBinding.poolMove) {
+    logCtx.poolMove = {
+      from: formatAnthropicProviderForLog(providerName, oauthBinding.poolMove.fromAccountId, config),
+      to: logCtx.provider,
+      cause: oauthBinding.poolMove.cause,
+    };
+  } else {
+    delete logCtx.poolMove;
+  }
+}
+
 /** The client retry delay a quota hold advertises, and the delay the routing owner proves the refused account stays excluded past. */
 const QUOTA_RETRY_HINT_DELAY_MS = 1_000;
 
@@ -641,9 +661,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   let activeProvider: OcxProviderConfig = oauthBinding ? oauthProvider(oauthBinding) : route.provider;
   stampApiKeyAccountLabel(logCtx, route.providerName, activeProvider);
   if (oauthBinding) {
-    logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
-    if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
-    if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
+    applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
   }
   const spendTracker = sendBudget ? undefined : attachRequestSpendTracker(req, logCtx);
   const physicalBudget = sendBudget ?? createInferenceSendBudget(req, logCtx);
@@ -801,9 +819,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
                   throw new NativeOAuthSelectionChangedError();
                 }
                 rebuildFor(oauthProvider(oauthBinding));
-                logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
-                if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
-                if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
+                applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
               }
             } else {
               for (let attempt = 0; !providerApiKeySelectionIsCurrent(config, route.providerName, activeProvider); attempt++) {
@@ -1108,9 +1124,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         });
         oauthFailovers++;
         rebuildFor(oauthProvider(oauthBinding));
-        logCtx.provider = formatAnthropicProviderForLog(route.providerName, oauthBinding.snapshot.accountId, config);
-        if (oauthBinding.affinityMove) logCtx.affinity = oauthBinding.affinityMove;
-        if (oauthBinding.affinityReason) logCtx.affinityReason = oauthBinding.affinityReason;
+        applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
         response = await send(recovery);
       } catch (error) {
         const cause = error instanceof UpstreamRetryEvidenceError ? error.cause : error;

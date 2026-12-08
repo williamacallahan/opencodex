@@ -12,6 +12,16 @@ export const ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS = 30 * 60_000;
 import { anthropicModelFamily } from "./anthropic-model-family";
 export { anthropicModelFamily, type AnthropicModelFamily } from "./anthropic-model-family";
 
+export function anthropicAccountPercents(quota: ProviderQuota | null): number[] {
+  return [
+    quota?.fiveHourPercent,
+    quota?.weeklyPercent,
+    ...(quota?.customWindows ?? [])
+      .filter(window => window.scope !== "model")
+      .map(window => window.percent),
+  ].filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+}
+
 export function anthropicModelPercents(quota: ProviderQuota | null, model?: string): number[] {
   const family = anthropicModelFamily(model);
   return [quota?.fiveHourPercent, quota?.weeklyPercent, ...(!model ? [quota?.monthlyPercent] : []),
@@ -38,6 +48,10 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
   }
   function anthropicModelExhausted(accountId: string, model?: string): boolean {
     return anthropicModelPercents(getCachedProviderAccountQuota(instance, accountId), model).some(percent => percent >= 100);
+  }
+
+  function anthropicAccountQuotaExhausted(accountId: string): boolean {
+    return anthropicAccountPercents(getCachedProviderAccountQuota(instance, accountId)).some(percent => percent >= 100);
   }
   function ownedObservation(id: string, family: string): FamilyObservation | undefined {
     const key = keyFor(id, family);
@@ -128,7 +142,7 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     const entry = family && ownedObservation(id, family);
     return entry ? { revalidating: entry.busy, ...(entry.resetAt !== undefined ? { resetAt: entry.resetAt } : {}) } : undefined;
   }
-  return Object.freeze({ instance, anthropicModelExhausted, anthropicFamilyQuotaGeneration,
+  return Object.freeze({ instance, anthropicModelExhausted, anthropicAccountQuotaExhausted, anthropicFamilyQuotaGeneration,
     captureAnthropicFamilyQuotaGeneration,
     observeAnthropicFamilyQuota, anthropicFamilyRejected, claimAnthropicFamilyRevalidation,
     clearAnthropicRequestedFamilyQuota, clearAnthropicFamilyQuota, anthropicFamilyRetryAt, anthropicFamilyHoldState,
@@ -152,6 +166,10 @@ export function clearAllAnthropicFamilyQuota(): void {
 }
 export function anthropicModelExhausted(accountId: string, model?: string): boolean {
   return anthropicModelQuotaFor("anthropic").anthropicModelExhausted(accountId, model);
+}
+
+export function anthropicAccountQuotaExhausted(accountId: string): boolean {
+  return anthropicModelQuotaFor("anthropic").anthropicAccountQuotaExhausted(accountId);
 }
 export function anthropicFamilyQuotaGeneration(id: string): number {
   return anthropicModelQuotaFor("anthropic").anthropicFamilyQuotaGeneration(id);

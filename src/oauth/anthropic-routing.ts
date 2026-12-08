@@ -1,4 +1,4 @@
-import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, formatPoolSeatProviderId, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
+import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelFamily, formatPoolSeatProviderId, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
 /**
  * Opt-in Anthropic OAuth account pool (#294).
  *
@@ -47,7 +47,8 @@ import { configuredAnthropicInstance, isAnthropicInstanceId, type AnthropicInsta
 import { resolveAnthropicAccountPoolConfig } from "./anthropic-pool-config";
 import { anthropicPoolKey } from "./pool-kernel";
 import type { GenerationContext } from "../lib/state-store-sweeper";
-import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS } from "./anthropic-session-affinity-store";
+import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS, type AnthropicPoolMove } from "./anthropic-session-affinity-store";
+export type { AnthropicPoolMove } from "./anthropic-session-affinity-store";
 import { anthropicSessionMovesFor } from "./anthropic-session-moves";
 import { anthropicAdmission, anthropicBindingSurvives, anthropicCooled, anthropicPausedOrHeld, anthropicPlacementCandidates, anthropicRecoverable, anthropicSteeredUntil, type AnthropicAccountHold, type AnthropicAdmission, type AnthropicAdmissionProbes, type AnthropicAdmissionQuery, type AnthropicCandidateAudience } from "./anthropic-admission";
 
@@ -301,6 +302,10 @@ export interface AnthropicAccountSelection {
   routePosition?: number;
   /** The session's live binding stays on another account: this pick serves a detour and must be committed as "serve". */
   detour?: true;
+  /** True when a model-family limit detoured a multi-model session so the replacement pins that family only. */
+  familyAffinityBind?: true;
+  /** Present when this selection moves or detours a bound session off another account, or returns it home from one. */
+  poolMove?: AnthropicPoolMove;
 }
 
 /** "serve" is a recovery or detour answered by an account other than the session's binding, which must stay put; default "place". */
@@ -353,6 +358,7 @@ type RoutingFacadeSymbol =
   | "resolveAnthropicAccountForSession"
   | "resolveAnthropicDispatchAccountId"
   | "bindAnthropicSessionAffinity"
+  | "bindAnthropicFamilyAffinity"
   | "clearAnthropicSessionAffinityForAccount"
   | "rotateAnthropicAccountOn429"
   | "rotateAnthropicAccountOnRefusal"
@@ -374,7 +380,7 @@ const handlers = new Map<AnthropicInstanceId, RoutingHandlers>();
 function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting {
   const PROVIDER = instance;
   const poolKey = anthropicPoolKey(instance);
-  const { anthropicFamilyRejected, anthropicFamilyRetryAt, anthropicFamilyHoldState, anthropicModelExhausted, clearAnthropicFamilyQuota } = anthropicModelQuotaFor(instance);
+  const { anthropicFamilyRejected, anthropicFamilyRetryAt, anthropicFamilyHoldState, anthropicModelExhausted, anthropicAccountQuotaExhausted, clearAnthropicFamilyQuota } = anthropicModelQuotaFor(instance);
   const { anthropicRatePauseUntil, anthropicSteerUntil, clearAnthropicRatePauses, pauseAnthropicRateAdmission } =anthropicRatePolicyFor(instance);
   const { anthropicCooldownGeneration, clearAnthropicCooldownGenerations, noteAnthropicCooldownMutation } = anthropicCooldownRecoveryFor(instance);
   // Request-owned config authorizes selection/commit. Namespace-only credential and roster
@@ -1159,34 +1165,64 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
 
     const key = affinityKey(sessionKey);
-    let detour = false;
+    const family = model ? anthropicModelFamily(model) : undefined;
+    let detour = false, familyAffinityBind = false, resolvedPoolMove: AnthropicPoolMove | undefined;
+    const finishResolvedMove = (pickedAccountId: string, pickedReason: AnthropicAccountSelectionReason): AnthropicAccountSelection => {
+      const move = resolvedPoolMove?.fromAccountId !== pickedAccountId ? resolvedPoolMove : undefined;
+      if (detour && !familyAffinityBind && key && move && !options?.readOnly) {
+        sessionAffinity.recordDetourOrigin(key, move.fromAccountId, pickedAccountId, move.cause);
+      }
+      return {
+        accountId: pickedAccountId, reason: pickedReason, routePosition: decision?.position,
+        ...(detour ? { detour } : {}), ...(familyAffinityBind ? { familyAffinityBind } : {}), ...(move ? { poolMove: move } : {}),
+      };
+    };
     if (key) {
-      const affined = sessionAffinity.get(key, set, now);
+      const baseAffined = sessionAffinity.get(key, set, now);
+      const validFamilyAffined = family ? sessionAffinity.getFamily(key, family, set, now, options?.readOnly) : undefined;
+      const usingFamilyAffinity = validFamilyAffined !== undefined;
+      const affined = validFamilyAffined ?? baseAffined;
       if (affined && now - affined.lastUsedAt <= AFFINITY_IDLE_TTL_MS) {
         const stillUsable = anthropicBindingSurvives(anthropicAdmissionFor(affined.accountId, now, model, set));
-        // Past the cache lifetime a move is free, so the session leaves an account that is past its
-        // switch threshold for one that is not, instead of rewriting a live cache when its account runs out.
-        // An operator's pick still waiting for its first session is not spent on this one, and the better
-        // account must be a measured one: placement ranks an unmeasured account last and would hand back
-        // this account or another over its threshold.
         const leavesIdle = !manualPreference && now - affined.lastUsedAt > PROMPT_CACHE_MAX_LIFETIME_MS
           && !isActiveUnderFillFirstThreshold(config, affined.accountId, model)
           && eligible.some(id => id !== affined.accountId && hasKnownUsage(config, id, model)
             && isActiveUnderFillFirstThreshold(config, id, model) && (!model || !anthropicModelExhausted(id, model)));
-        const bindingKept = !leavesIdle && stillUsable && (!model || !anthropicModelExhausted(affined.accountId, model));
+        const bindingSurvivesForOtherModels = !leavesIdle && stillUsable
+          && !(model ? anthropicAccountQuotaExhausted(affined.accountId) : anthropicModelExhausted(affined.accountId));
+        const modelCanUseBinding = bindingSurvivesForOtherModels && (!model || !anthropicModelExhausted(affined.accountId, model));
         // A chat refused twice here is sent to the sibling proposed for it while its binding stays until that sibling serves it.
-        const moveTo = bindingKept && sessionKey ? sessionMoves.proposedTarget(sessionKey, affined.accountId, now, affinityResetGeneration) : undefined;
+        const moveTo = modelCanUseBinding && sessionKey ? sessionMoves.proposedTarget(sessionKey, affined.accountId, now, affinityResetGeneration) : undefined;
         if (moveTo && eligible.includes(moveTo) && !(model && anthropicModelExhausted(moveTo, model))) {
-          return { accountId: moveTo, reason: "only-eligible", routePosition: decision?.position, detour: true };
+          if (!options?.readOnly) sessionAffinity.recordDetourOrigin(key, affined.accountId, moveTo, "pool_transient_detour");
+          return { accountId: moveTo, reason: "only-eligible", routePosition: decision?.position, detour: true,
+            poolMove: { fromAccountId: affined.accountId, cause: "pool_transient_detour" } };
         }
-        if (bindingKept && admittedCandidates(set, now, model, decision, "own", { widen: true }).includes(affined.accountId)) {
-          if (!options?.readOnly) sessionAffinity.set(key, { ...affined, lastUsedAt: now }, set);
-          return { accountId: affined.accountId, reason: "affinity", routePosition: decision?.position };
+        if (modelCanUseBinding && admittedCandidates(set, now, model, decision, "own", { widen: true }).includes(affined.accountId)) {
+          if (!options?.readOnly) {
+            if (usingFamilyAffinity && family) sessionAffinity.setFamily(key, family, affined.accountId, now);
+            else sessionAffinity.set(key, { ...affined, lastUsedAt: now }, set);
+          }
+          const returnMove = !usingFamilyAffinity ? sessionAffinity.detourReturnMove(key, affined.accountId) : undefined;
+          return { accountId: affined.accountId, reason: "affinity", routePosition: decision?.position, ...(returnMove ? { poolMove: returnMove } : {}) };
         }
-        // A model route may exclude a healthy binding only for this request. Keep it for
-        // another model; remove bindings only when the account itself became unusable.
-        if (!stillUsable && !options?.readOnly) sessionAffinity.delete(key);
-        detour = bindingKept;
+        if (usingFamilyAffinity) {
+          if (!options?.readOnly && family && (!stillUsable || !modelCanUseBinding || leavesIdle)) sessionAffinity.deleteFamily(key, family);
+          detour = baseAffined !== undefined
+            && anthropicBindingSurvives(anthropicAdmissionFor(baseAffined.accountId, now, model, set))
+            && !anthropicAccountQuotaExhausted(baseAffined.accountId);
+          familyAffinityBind = family !== undefined && detour;
+        } else {
+          // A model route or model-family quota window may exclude a healthy binding only for this request.
+          if (!stillUsable && !options?.readOnly) sessionAffinity.delete(key);
+          detour = bindingSurvivesForOtherModels;
+          familyAffinityBind = bindingSurvivesForOtherModels && family !== undefined
+            && (!modelCanUseBinding || anthropicFamilyRejected(affined.accountId, model, now));
+        }
+        if (stillUsable) {
+          const quotaOrIdle = leavesIdle || !bindingSurvivesForOtherModels || !modelCanUseBinding || anthropicFamilyRejected(affined.accountId, model, now);
+          resolvedPoolMove = { fromAccountId: affined.accountId, cause: quotaOrIdle ? "pool_usage_limit" : "pool_transient_detour" };
+        }
       }
     }
 
@@ -1199,7 +1235,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
 
     const strategyPick = pickUnboundStrategyAccount(config, decision, model, set, eligible);
     if (strategyPick) {
-      return { accountId: strategyPick.accountId, reason: strategyPick.reason, routePosition: decision?.position, ...(detour ? { detour } : {}) };
+      return finishResolvedMove(strategyPick.accountId, strategyPick.reason);
     }
 
     const threshold = anthropicAccountAutoSwitchThreshold(config, set.activeAccountId);
@@ -1241,7 +1277,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       return { accountId: null, reason: anyCooled ? "all-cooled" : "none", routePosition: decision?.position };
     }
 
-    return { accountId, reason, routePosition: decision?.position, ...(detour ? { detour } : {}) };
+    return finishResolvedMove(accountId, reason);
   }
 
   /** Shared local refusal policy for Responses and native Messages after asynchronous waits. */
@@ -1278,14 +1314,24 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const key = affinityKey(sessionKey);
     if (!key || !normalizeAffinityComponent(accountId)) return;
     unconfirmedNewBinds.delete(key);
+    sessionAffinity.clearFamilyForKey(key);
+    sessionAffinity.confirmDetourHome(key, accountId);
     sessionAffinity.set(key, { accountId, lastUsedAt: now }, set);
+  }
+
+  function bindAnthropicFamilyAffinity(sessionKey: string | null | undefined, model: string, accountId: string, now = Date.now()): void {
+    const key = affinityKey(sessionKey), family = anthropicModelFamily(model), set = getAccountSet(PROVIDER);
+    if (!key || !family || !normalizeAffinityComponent(accountId) || !set?.accounts.some(r => r.id === accountId && !r.paused && !r.needsReauth)) return;
+    sessionAffinity.setFamily(key, family, accountId, now);
   }
 
   /** Confirm a fresh Turn-1 binding on its first 2xx; if a detour served Turn 1, rebind to it. */
   function confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now()): void {
     const key = affinityKey(sessionKey);
-    const pending = key ? unconfirmedNewBinds.get(key) : undefined;
-    if (!key || !pending) return;
+    if (!key) return;
+    sessionAffinity.confirmDetourHome(key, accountId);
+    const pending = unconfirmedNewBinds.get(key);
+    if (!pending) return;
     unconfirmedNewBinds.delete(key);
     if (now - pending.at <= UNCONFIRMED_BIND_TTL_MS && pending.accountId !== accountId) bindAnthropicSessionAffinity(sessionKey, accountId, now);
   }
@@ -1523,13 +1569,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       }
       const key = affinityKey(options.sessionKey);
       const bound = key ? sessionAffinity.get(key, set, now) : undefined;
-      // A turn served elsewhere neither extends the bound account's cache lifetime nor, once its pause lapsed
-      // while the alternate's credential was awaited, becomes a rebinding (#7813). A binding that cannot serve
-      // this request (cooled, unusable, model-exhausted) is not kept; shared-quota refusals clear theirs earlier.
-      const keepsBinding = options.intent === "serve" && bound !== undefined && bound.accountId !== accountId
-        && anthropicBindingSurvives(anthropicAdmissionFor(bound.accountId, now, options.model, set))
-        && !(options.model && anthropicModelExhausted(bound.accountId, options.model));
-      if (!keepsBinding) {
+      const family = options.model !== undefined ? anthropicModelFamily(options.model) : undefined;
+      const boundAccountExhausted = options.model !== undefined && bound !== undefined && anthropicAccountQuotaExhausted(bound.accountId);
+      const boundSurvives = bound !== undefined && anthropicBindingSurvives(anthropicAdmissionFor(bound.accountId, now, options.model, set));
+      const boundFamilyExhausted = bound !== undefined && bound.accountId !== accountId && family !== undefined
+        && !boundAccountExhausted && boundSurvives
+        && (anthropicModelExhausted(bound.accountId, options.model) || anthropicFamilyRejected(bound.accountId, options.model, now));
+      if (key && boundFamilyExhausted) {
+        sessionAffinity.setFamily(key, family, accountId, now);
+      } else if (!(options.intent === "serve" && bound !== undefined && bound.accountId !== accountId && boundSurvives && !boundAccountExhausted)) {
         bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
         if (options.intent === "place" && key && (!bound || bound.accountId !== accountId)) {
           for (const [k, row] of unconfirmedNewBinds) { if (now - row.at > UNCONFIRMED_BIND_TTL_MS) unconfirmedNewBinds.delete(k); else break; }
@@ -1703,7 +1751,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     anthropicSessionAffinitySizeForTests, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
     forgetAnthropicFailoverQuorum, getAnthropicPoolRetryAfterSeconds, anthropicPoolCooldownError,
     anthropicPoolUsageLimitAfterRefusal, anthropicRetryHasAlternate, pickAlternateAnthropicAccount,
-    resolveAnthropicAccountForSession, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity, moveAnthropicSessionAffinity,
+    resolveAnthropicAccountForSession, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity, bindAnthropicFamilyAffinity, moveAnthropicSessionAffinity,
     confirmAnthropicSessionAffinity, releaseUnconfirmedAnthropicSessionAffinity,
     clearAnthropicSessionAffinityForAccount, rotateAnthropicAccountOn429, rotateAnthropicAccountOnRefusal,
     recordAnthropicAccount429, recordAnthropicAccountRefusal, promoteAnthropicActiveAccount,
@@ -1876,6 +1924,10 @@ export function bindAnthropicSessionAffinity(
   return anthropicRoutingFor("anthropic").bindAnthropicSessionAffinity(sessionKey, accountId, now);
 }
 
+export function bindAnthropicFamilyAffinity(sessionKey: string | null | undefined, model: string, accountId: string, now = Date.now()): void {
+  return anthropicRoutingFor("anthropic").bindAnthropicFamilyAffinity(sessionKey, model, accountId, now);
+}
+
 export function clearAnthropicSessionAffinityForAccount(accountId: string): void {
   return anthropicRoutingFor("anthropic").clearAnthropicSessionAffinityForAccount(accountId);
 }
@@ -1894,85 +1946,33 @@ export function rotateAnthropicAccountOn429(
 }
 
 export function rotateAnthropicAccountOnRefusal(
-  config: OcxConfig,
-  failedAccountId: string,
-  status: 429 | 403,
-  retryAfterHeader: string | null | undefined,
-  sessionKey?: string | null,
-  now = Date.now(),
-  rateLimitHeaders?: AnthropicRateLimitHeaders | null,
-  decision: AnthropicRouteDecision | null = null,
-  model?: string,
-  excludedAccountIds?: ReadonlySet<string>,
+  config: OcxConfig, failedAccountId: string, status: 429 | 403, retryAfterHeader: string | null | undefined,
+  sessionKey?: string | null, now = Date.now(), rateLimitHeaders?: AnthropicRateLimitHeaders | null,
+  decision: AnthropicRouteDecision | null = null, model?: string, excludedAccountIds?: ReadonlySet<string>,
 ): string | null {
   return anthropicRoutingFor("anthropic").rotateAnthropicAccountOnRefusal(config, failedAccountId, status, retryAfterHeader, sessionKey, now, rateLimitHeaders, decision, model, excludedAccountIds);
 }
-
 export function recordAnthropicAccount429(
-  config: OcxConfig,
-  failedAccountId: string,
-  retryAfterHeader: string | null | undefined,
-  now = Date.now(),
-  rateLimitHeaders?: AnthropicRateLimitHeaders | null,
-): boolean {
-  return anthropicRoutingFor("anthropic").recordAnthropicAccount429(config, failedAccountId, retryAfterHeader, now, rateLimitHeaders);
-}
-
+  config: OcxConfig, failedAccountId: string, retryAfterHeader: string | null | undefined,
+  now = Date.now(), rateLimitHeaders?: AnthropicRateLimitHeaders | null,
+): boolean { return anthropicRoutingFor("anthropic").recordAnthropicAccount429(config, failedAccountId, retryAfterHeader, now, rateLimitHeaders); }
 export function recordAnthropicAccountRefusal(
-  config: OcxConfig,
-  failedAccountId: string,
-  status: 429 | 403,
-  retryAfterHeader: string | null | undefined,
-  now = Date.now(),
-  rateLimitHeaders?: AnthropicRateLimitHeaders | null,
-): boolean {
-  return anthropicRoutingFor("anthropic").recordAnthropicAccountRefusal(config, failedAccountId, status, retryAfterHeader, now, rateLimitHeaders);
-}
-
+  config: OcxConfig, failedAccountId: string, status: 429 | 403, retryAfterHeader: string | null | undefined,
+  now = Date.now(), rateLimitHeaders?: AnthropicRateLimitHeaders | null,
+): boolean { return anthropicRoutingFor("anthropic").recordAnthropicAccountRefusal(config, failedAccountId, status, retryAfterHeader, now, rateLimitHeaders); }
 export function promoteAnthropicActiveAccount(
-  accountId: string,
-  expectedSelection: OAuthAccountSelection | null,
-  options: AnthropicSelectionRoutingOptions,
-): Promise<OAuthAccountSelection | null> {
-  return anthropicRoutingFor("anthropic").promoteAnthropicActiveAccount(accountId, expectedSelection, options);
-}
-
+  accountId: string, expectedSelection: OAuthAccountSelection | null, options: AnthropicSelectionRoutingOptions,
+): Promise<OAuthAccountSelection | null> { return anthropicRoutingFor("anthropic").promoteAnthropicActiveAccount(accountId, expectedSelection, options); }
 export function commitAnthropicSelectionRouting(
-  accountId: string,
-  expectedSelection: OAuthAccountSelection,
-  committed: OAuthAccountSelection,
-  options: AnthropicSelectionRoutingOptions,
-): boolean {
-  return anthropicRoutingFor("anthropic").commitAnthropicSelectionRouting(accountId, expectedSelection, committed, options);
-}
-
-export function resetAnthropicRoutingForManualSelection(accountId: string): void {
-  return anthropicRoutingFor("anthropic").resetAnthropicRoutingForManualSelection(accountId);
-}
-
-export function flushAnthropicManualSelectionReset(): Promise<boolean> {
-  return anthropicRoutingFor("anthropic").flushAnthropicManualSelectionReset();
-}
-
-export function resetAnthropicSessionAffinityConfirmed(): Promise<boolean> {
-  return anthropicRoutingFor("anthropic").resetAnthropicSessionAffinityConfirmed();
-}
-
-export function flushAnthropicAccountPause(): Promise<boolean> {
-  return anthropicRoutingFor("anthropic").flushAnthropicAccountPause();
-}
-
-export function getAnthropicPoolAccessToken(accountId: string): Promise<string> {
-  return anthropicRoutingFor("anthropic").getAnthropicPoolAccessToken(accountId);
-}
-
-export function getAnthropicPoolAccessSnapshot(accountId: string): Promise<OAuthAccessSnapshot> {
-  return anthropicRoutingFor("anthropic").getAnthropicPoolAccessSnapshot(accountId);
-}
-
-export function canRefreshAnthropicPoolAccount(accountId: string): boolean {
-  return anthropicRoutingFor("anthropic").canRefreshAnthropicPoolAccount(accountId);
-}
+  accountId: string, expectedSelection: OAuthAccountSelection, committed: OAuthAccountSelection, options: AnthropicSelectionRoutingOptions,
+): boolean { return anthropicRoutingFor("anthropic").commitAnthropicSelectionRouting(accountId, expectedSelection, committed, options); }
+export function resetAnthropicRoutingForManualSelection(accountId: string): void { return anthropicRoutingFor("anthropic").resetAnthropicRoutingForManualSelection(accountId); }
+export function flushAnthropicManualSelectionReset(): Promise<boolean> { return anthropicRoutingFor("anthropic").flushAnthropicManualSelectionReset(); }
+export function resetAnthropicSessionAffinityConfirmed(): Promise<boolean> { return anthropicRoutingFor("anthropic").resetAnthropicSessionAffinityConfirmed(); }
+export function flushAnthropicAccountPause(): Promise<boolean> { return anthropicRoutingFor("anthropic").flushAnthropicAccountPause(); }
+export function getAnthropicPoolAccessToken(accountId: string): Promise<string> { return anthropicRoutingFor("anthropic").getAnthropicPoolAccessToken(accountId); }
+export function getAnthropicPoolAccessSnapshot(accountId: string): Promise<OAuthAccessSnapshot> { return anthropicRoutingFor("anthropic").getAnthropicPoolAccessSnapshot(accountId); }
+export function canRefreshAnthropicPoolAccount(accountId: string): boolean { return anthropicRoutingFor("anthropic").canRefreshAnthropicPoolAccount(accountId); }
 
 export async function getAnthropicSidecarAccessTokenForInstance(instance: AnthropicInstanceId, model: string, config: OcxConfig): Promise<string> {
   if (configuredAnthropicInstance(config, instance) !== instance) {

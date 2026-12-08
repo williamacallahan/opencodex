@@ -52,6 +52,7 @@ import { rotateGenericOAuthAccountOn429 } from "../oauth/generic-account-failove
 import { extractProjectId } from "../oauth/google-antigravity";
 import { parseRetryAfterMs } from "../combos";
 import { oauthAccountLogLabel } from "../codex/account-label";
+import type { ClaudeRequestShape } from "./claude-request-shape";
 import { nativeHarnessOnly } from "../lib/native-harness";
 import { recordPoolSeatRelease } from "../lib/pool-seat-release";
 import { readBoundedResponseBody } from "../lib/bounded-body";
@@ -603,6 +604,105 @@ export function scanAgyBody(
   };
 }
 
+const AGY_REQUEST_KEYS = wantKeys("request");
+const AGY_SHAPE_KEYS = wantKeys("systemInstruction", "tools", "contents");
+const MAX_AGY_MESSAGE_COUNT = 100_000;
+
+function agyDigest16(bytes: Uint8Array): string {
+  return new Bun.CryptoHasher("sha256").update(bytes).digest("hex").slice(0, 16);
+}
+
+/**
+ * Extract hash-only prompt opening shape (`tools`, `systemInstruction`, `contents[0]`, message count)
+ * from a Cloud Code generate body without parsing or copying prompt text into memory.
+ */
+export function extractAgyOpeningShape(plainInput: Uint8Array, agentId?: string): ClaudeRequestShape | undefined {
+  const plain = Buffer.isBuffer(plainInput)
+    ? plainInput
+    : Buffer.from(plainInput.buffer, plainInput.byteOffset, plainInput.byteLength);
+  let system = "absent";
+  let tools = "absent";
+  let firstMessage = "absent";
+  let messageCount = -1;
+  let requestFound = false;
+
+  const inspectContents = (start: number): number => {
+    if (plain[start] !== 0x5B) return skipVal(plain, start);
+    let pos = skipWs(plain, start + 1);
+    let count = 0;
+    if (plain[pos] === 0x5D) {
+      messageCount = 0;
+      return pos + 1;
+    }
+    while (pos < plain.length) {
+      const elemEnd = skipVal(plain, pos);
+      if (elemEnd < 0) return -1;
+      if (count === 0) firstMessage = agyDigest16(plain.subarray(pos, elemEnd));
+      count += 1;
+      pos = skipWs(plain, elemEnd);
+      if (plain[pos] === 0x2C) {
+        pos = skipWs(plain, pos + 1);
+        continue;
+      }
+      if (plain[pos] === 0x5D) {
+        messageCount = Math.min(count, MAX_AGY_MESSAGE_COUNT);
+        return pos + 1;
+      }
+      return -1;
+    }
+    return -1;
+  };
+
+  const inspectRequest = (requestStart: number): number => {
+    if (plain[requestStart] !== 0x7B) return skipVal(plain, requestStart);
+    let seenSystem = false;
+    let seenTools = false;
+    let seenContents = false;
+    return walkMembers(plain, requestStart, AGY_SHAPE_KEYS, (index, valueStart) => {
+      if (index === 0 && !seenSystem) {
+        seenSystem = true;
+        const end = skipVal(plain, valueStart);
+        if (end < 0) return -1;
+        if (plain[valueStart] !== 0x6E) system = agyDigest16(plain.subarray(valueStart, end));
+        return seenTools && seenContents ? -1 : end;
+      }
+      if (index === 1 && !seenTools) {
+        seenTools = true;
+        const end = skipVal(plain, valueStart);
+        if (end < 0) return -1;
+        if (plain[valueStart] !== 0x6E) tools = agyDigest16(plain.subarray(valueStart, end));
+        return seenSystem && seenContents ? -1 : end;
+      }
+      if (index === 2 && !seenContents) {
+        seenContents = true;
+        const end = inspectContents(valueStart);
+        if (end < 0) return -1;
+        return seenSystem && seenTools ? -1 : end;
+      }
+      return skipVal(plain, valueStart);
+    });
+  };
+
+  walkMembers(plain, skipWs(plain, 0), AGY_REQUEST_KEYS, (index, valueStart) => {
+    if (index === 0 && !requestFound) {
+      requestFound = true;
+      inspectRequest(valueStart);
+      return -1;
+    }
+    return skipVal(plain, valueStart);
+  });
+
+  if (!requestFound || messageCount < 0) return undefined;
+  return {
+    agentId: agentId ? agyDigest16(Buffer.from(agentId, "utf8")) : "absent",
+    parentAgentId: "absent",
+    system,
+    tools,
+    messageCount,
+    firstMessage,
+  };
+}
+
 /** Decode a copy for reading only; null when the coding is one this lane does not read. */
 export async function decodeBoundedPayload(bytes: Uint8Array, contentEncoding: string | null, maxOutputLength = MAX_AGY_REQUEST_BYTES): Promise<Uint8Array | null> {
   const coding = contentEncoding?.trim().toLowerCase();
@@ -628,17 +728,19 @@ async function agyBodyView(
   bytes: Uint8Array,
   contentEncoding: string | null,
   method: string,
-): Promise<ReturnType<typeof scanAgyBody> | null> {
+): Promise<(ReturnType<typeof scanAgyBody> & { openingShape?: ClaudeRequestShape }) | null> {
   const plain = await decodeBoundedPayload(bytes, contentEncoding);
   if (plain === null) return null;
   if (plain.byteLength === 0) return {};
-  const wantModel = GENERATE_METHOD.test(method) || method === "/v1internal:countTokens";
+  const isGenerate = GENERATE_METHOD.test(method);
+  const wantModel = isGenerate || method === "/v1internal:countTokens";
   const scanned = scanAgyBody(plain, method, wantModel ? { extractModel: true } : undefined);
   if (scanned.duplicateModel) return { ...scanned };
   // The shape diagnostic walks the body again, so it runs only for a generate call that names no session and
   // is not a monitoring call, whose shape is known.
-  if (GENERATE_METHOD.test(method) && scanned.session === undefined && !scanned.monitoring) logUnlabelledGenerateShape(plain, AGY_JSON_SCANNERS);
-  return scanned;
+  if (isGenerate && scanned.session === undefined && !scanned.monitoring) logUnlabelledGenerateShape(plain, AGY_JSON_SCANNERS);
+  const openingShape = isGenerate && !scanned.monitoring ? extractAgyOpeningShape(plain, scanned.agent) : undefined;
+  return openingShape ? { ...scanned, openingShape } : scanned;
 }
 
 /** The fixed workload operation of a call that names no session, or undefined to keep the hub's own label. */
@@ -1029,6 +1131,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       provider: ANTIGRAVITY_OAUTH_STORE_KEY,
       cacheHistoryModel: null,
       accountLogLabel: oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY),
+      ...(body.openingShape ? { claudeRequestShape: body.openingShape, observeCacheBeforeJudge: true as const } : {}),
       ...(agyDecision.detour ? { affinity: "detour" as const, affinityReason: "transient" as const } : {}),
       ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
       metricsProtocol,

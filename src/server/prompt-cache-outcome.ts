@@ -163,6 +163,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
       promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
       startedAt: input.startedAt ?? finishedAt, finishedAt,
       ...(shape ? { shape } : {}),
+      ...(logCtx?.observeCacheBeforeJudge ? { observeCacheBeforeJudge: true } : {}),
     })
     : undefined;
   // Why this turn's conversation moved onto another account, when it did. The verdict can read
@@ -178,7 +179,8 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     || (logCtx?.affinity === "rebound" && logCtx.affinityReason === "transient_hold_expired")
     || logCtx?.returnedFromTransientDetourAccount === moveFrom;
   // A pool decision counts only when the resolve that made it moved this conversation off the same seat onto the serving one.
-  const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === accountLabel
+  const moveTarget = accountLabel ?? logCtx?.provider;
+  const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === moveTarget
     ? logCtx.poolMove.cause : undefined;
   const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "credential_changed" | undefined = moveFrom === undefined ? undefined
     : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince
