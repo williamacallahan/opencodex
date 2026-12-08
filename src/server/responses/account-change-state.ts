@@ -184,7 +184,9 @@ export function scrubUnportableConversationStateInPlace(body: unknown, verifiedT
     const cm = record.client_metadata as Record<string, unknown>;
     const token = cm["x-codex-turn-state"];
     if ("x-codex-turn-state" in cm && !(typeof token === "string" && verifiedTurnStateHandles?.has(token))) {
-      delete cm["x-codex-turn-state"];
+      const nextCm = { ...cm };
+      delete nextCm["x-codex-turn-state"];
+      record.client_metadata = nextCm;
       changed = true;
     }
   }

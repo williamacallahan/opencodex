@@ -110,7 +110,7 @@ export function concreteComboRequestBody(
       const val = src[key];
       const copied = (key === "input" || key === "messages") && Array.isArray(val)
         ? [...val]
-        : key === "reasoning" && val && typeof val === "object" && !Array.isArray(val)
+        : (key === "reasoning" || key === "client_metadata") && val && typeof val === "object" && !Array.isArray(val)
           ? { ...(val as Record<string, unknown>) }
           : val;
       if (key === "__proto__") {

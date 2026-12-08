@@ -43,6 +43,9 @@ let boundConfig: Pick<OcxConfig, "upstreamRequestCompression"> | null = null;
 
 export function bindUpstreamRequestCompressionConfig(config: Pick<OcxConfig, "upstreamRequestCompression"> | null): void {
   boundConfig = config;
+  if (!config || resolveUpstreamRequestCompression(config.upstreamRequestCompression) === "off") {
+    clearCompressedMemo();
+  }
 }
 
 export function currentUpstreamRequestCompression(): UpstreamRequestCompression {
@@ -73,12 +76,37 @@ const COMPRESSED_MEMO_MAX_ENTRIES = 4;
 const COMPRESSED_MEMO_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
 const COMPRESSED_MEMO_TTL_MS = 10_000;
 const compressedMemo: Array<{ mode: Exclude<UpstreamRequestCompression, "off">; body: string; encoded: CodedBytes; expiresAt: number }> = [];
+let compressedMemoTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearCompressedMemo(): void {
+  compressedMemo.length = 0;
+  if (compressedMemoTimer) {
+    clearTimeout(compressedMemoTimer);
+    compressedMemoTimer = undefined;
+  }
+}
+
+function scheduleCompressedMemoSweep(now: number): void {
+  if (compressedMemoTimer) {
+    clearTimeout(compressedMemoTimer);
+    compressedMemoTimer = undefined;
+  }
+  if (compressedMemo.length === 0) return;
+  const delayMs = Math.max(1, compressedMemo[0]!.expiresAt - now);
+  compressedMemoTimer = setTimeout(() => {
+    compressedMemoTimer = undefined;
+    const sweepNow = Date.now();
+    while (compressedMemo.length > 0 && compressedMemo[0]!.expiresAt <= sweepNow) compressedMemo.shift();
+    scheduleCompressedMemoSweep(sweepNow);
+  }, delayMs);
+  compressedMemoTimer.unref?.();
+}
 
 /** Test seam: replace the codec (failure injection) and the size ceiling; null restores defaults. */
 export function setUpstreamRequestCompressionForTests(next: { compressor?: Compressor | null; maxBodyBytes?: number | null }): void {
   if (next.compressor !== undefined) compressor = next.compressor ?? defaultCompressor;
   if (next.maxBodyBytes !== undefined) maxBodyBytes = next.maxBodyBytes ?? MAX_COMPRESSIBLE_BODY_BYTES;
-  compressedMemo.length = 0;
+  clearCompressedMemo();
 }
 
 export interface CompressedUpstreamBody {
@@ -117,6 +145,7 @@ export function compressUpstreamRequestBody(
     if (size <= COMPRESSED_MEMO_MAX_ENTRY_BYTES) {
       if (compressedMemo.length >= COMPRESSED_MEMO_MAX_ENTRIES) compressedMemo.shift();
       compressedMemo.push({ mode, body, encoded: Buffer.from(encoded), expiresAt: now + COMPRESSED_MEMO_TTL_MS });
+      scheduleCompressedMemoSweep(now);
     }
     return { body: encoded, encoding: mode };
   } catch {

@@ -36,6 +36,8 @@ describe("warm /v1/models ETag, 304, gzip, and variant normalization", () => {
     expect(vary).toContain("authorization");
     expect(vary).toContain("x-api-key");
     expect(vary).toContain("x-opencodex-api-key");
+    expect(vary).toContain("anthropic-version");
+    expect(vary).toContain("user-agent");
     expect(vary).toContain("accept-encoding");
     const identityJson = await res1.text();
     expect(JSON.parse(identityJson)).toEqual(payload);

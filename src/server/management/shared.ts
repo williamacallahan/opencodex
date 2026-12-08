@@ -393,19 +393,25 @@ function mergeVaryHeader(existing: string | undefined, tokens: readonly string[]
   return out.join(", ");
 }
 
+function warmModelsVaryTokens(variantKey: string | null): readonly string[] {
+  if (variantKey === "api-models") {
+    return ["Cookie", "x-opencodex-admin-token", "Authorization", "Accept-Encoding"];
+  }
+  return ["Authorization", "x-api-key", "x-opencodex-api-key", "anthropic-version", "User-Agent", "Accept-Encoding"];
+}
+
 function materializeWarmModelsResponse(
   entry: WarmModelsCacheEntry,
   headers: Record<string, string>,
   req?: Request,
+  variantKey: string | null = null,
 ): Response {
   const existingVaryKey = Object.keys(headers).find(k => k.toLowerCase() === "vary");
   const mergedHeaders: Record<string, string> = {
     ...headers,
     ETag: entry.etag,
     "Cache-Control": "private, no-cache",
-    Vary: mergeVaryHeader(existingVaryKey ? headers[existingVaryKey] : undefined, [
-      "Authorization", "x-api-key", "x-opencodex-api-key", "Accept-Encoding",
-    ]),
+    Vary: mergeVaryHeader(existingVaryKey ? headers[existingVaryKey] : undefined, warmModelsVaryTokens(variantKey)),
   };
   if (existingVaryKey && existingVaryKey !== "Vary") delete mergedHeaders[existingVaryKey];
   if (req && matchesIfNoneMatch(req.headers.get("if-none-match"), entry.etag)) {
@@ -462,7 +468,7 @@ export function cachedWarmModelsResponse(
   req?: Request,
 ): Response | null {
   const cached = variantKey ? getWarmModelsEntry(config, variantKey) : null;
-  return cached ? materializeWarmModelsResponse(cached, headers, req) : null;
+  return cached ? materializeWarmModelsResponse(cached, headers, req, variantKey) : null;
 }
 
 export function warmModelsResponse(
@@ -486,7 +492,7 @@ export function warmModelsResponse(
       }
     }
   }
-  return materializeWarmModelsResponse(entry, headers, req);
+  return materializeWarmModelsResponse(entry, headers, req, variantKey);
 }
 
 export async function fetchAllModels(

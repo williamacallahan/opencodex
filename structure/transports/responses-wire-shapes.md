@@ -384,15 +384,16 @@ destination receives unchanged whenever a caller sends one itself.
 Native passthrough SSE has TWO shapes, selected per request in
 `src/server/responses/core.ts`; both apply the client-only [hosted-image projection](../data-planes/images.md#hosted-responses-image-display) after continuation-cache observers: `src/lib/errors.ts` selects the first nonblank string in the canonical upstream message precedence (error, last_error, response error, incomplete details, then a flat error event). Malformed or blank fields cannot hide a later valid diagnostic; retained text is not rewritten.
 
-- **Default outside Windows: tee + background inspection.** `upstreamResponse.body.tee()` sends
+- **Default on legacy runtimes and macOS auto: tee + background inspection.** `upstreamResponse.body.tee()` sends
   branch[0] through a terminal-aware client relay while branch[1] is
   drained eagerly by `consumeForInspection`/`consumeForResponseLogMetadata`
   for terminal-outcome recording, quota, the passthrough continuation cache,
-  and request logs. This remains the default shape on bundled Bun 1.3.14.
+  and request logs. This remains the default shape on bundled Bun 1.3.14 and macOS `auto`.
 - **Terminal-aware eager bounded relay** (`src/server/relay-eager.ts`). Windows
   uses this single-reader shape for rewrite traffic and for no-rewrite traffic
-  selected by `selectEagerPath` in `src/lib/bun-stream-caps.ts`; the latter keeps
-  `legacy-tee` and known-bad-runtime `auto` on tee as documented. When selected,
+  selected by `selectEagerPath` in `src/lib/bun-stream-caps.ts`; Linux on Bun
+  >= 1.4.0 uses it under `auto` and `eager` for no-client-rewrite traffic as well,
+  while keeping `legacy-tee` and known-bad-runtime `auto` on tee as documented. When selected,
   `response.completed` closes the client stream even if upstream keeps HTTP/SSE
   alive. Darwin uses it for no-client-rewrite traffic only (neither image-gen
   aliases nor item-id repair) and is explicit-only: `auto` stays tee even after

@@ -303,6 +303,25 @@ export function relaySseWithBlockRewrite(
   let cancelled = false;
   let pendingLineFeed = false;
   let pendingLineFeedVisible = false;
+  let decoderHasPendingUtf8 = false;
+  const endsWithIncompleteUtf8 = (bytes: Uint8Array): boolean => {
+    const len = bytes.length;
+    if (len === 0) return false;
+    const last = bytes[len - 1]!;
+    if (last < 0x80) return false;
+    let cont = 0;
+    let idx = len - 1;
+    while (idx >= 0 && cont < 3 && (bytes[idx]! & 0xc0) === 0x80) {
+      cont += 1;
+      idx -= 1;
+    }
+    if (idx < 0) return false;
+    const lead = bytes[idx]!;
+    if (lead >= 0xc2 && lead <= 0xdf) return cont < 1;
+    if (lead >= 0xe0 && lead <= 0xef) return cont < 2;
+    if (lead >= 0xf0 && lead <= 0xf4) return cont < 3;
+    return false;
+  };
   const disposeRewrite = (): void => {
     if (disposed) return;
     disposed = true;
@@ -433,6 +452,7 @@ export function relaySseWithBlockRewrite(
           // after its disposal (#893 review).
           if (cancelled) return;
           if (done) {
+            decoderHasPendingUtf8 = false;
             appendFragment(controller, decoder.decode());
             emitProcessedBlocks(controller, true);
             if (cancelled) return;
@@ -443,10 +463,13 @@ export function relaySseWithBlockRewrite(
             return;
           }
           const wasClean = buffer.isEmpty() && !pendingLineFeed;
+          const priorDecoderPending = decoderHasPendingUtf8;
+          const chunkEndsIncompleteUtf8 = endsWithIncompleteUtf8(value);
+          decoderHasPendingUtf8 = chunkEndsIncompleteUtf8;
           frameHooks?.input(value, buffer.isEmpty(), !buffer.isEmpty() && buffer.endsWithLineFeed(), pendingLineFeed);
           const decoded = decoder.decode(value, { stream: true });
           const continuation = appendFragment(controller, decoded);
-          const rawCandidate = wasClean && continuation === 0 && !decoded.includes("\uFFFD") && Buffer.byteLength(decoded, "utf8") === value.byteLength ? value : undefined;
+          const rawCandidate = wasClean && !priorDecoderPending && !chunkEndsIncompleteUtf8 && continuation === 0 && !decoded.includes("\uFFFD") && Buffer.byteLength(decoded, "utf8") === value.byteLength ? value : undefined;
           const emitted = continuation + emitProcessedBlocks(controller, false, rawCandidate);
           if (cancelled || emitted > 0) return;
         }

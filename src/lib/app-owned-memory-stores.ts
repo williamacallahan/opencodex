@@ -43,6 +43,10 @@ import {
   usageAggregateRetainedStats,
 } from "../server/management/usage-aggregate-cache";
 import {
+  decodedArchiveTotalsRetainedStats,
+  evictOldestDecodedArchiveTotals,
+} from "../usage/archive-catalog-pass";
+import {
   cursorBlobRetainedStoreSnapshot,
   evictOldestCursorBlobForBudget,
 } from "../adapters/cursor/native-exec";
@@ -66,17 +70,18 @@ function ringSnapshot(metrics: { entries: number; bytes: number; oldestAt: numbe
   };
 }
 
-/** Legacy parsed tail and streaming aggregate share one stable public store id. */
+/** Legacy parsed tail, streaming aggregate, and decoded catalog totals share one stable public store id. */
 function usageSnapshotRetainedStoreSnapshot(): RetainedStoreSnapshot {
   const legacy = retainedUsageSnapshotStats();
   const aggregate = usageAggregateRetainedStats();
-  const oldest = [legacy.oldestAt, aggregate.oldestAt]
+  const archiveTotals = decodedArchiveTotalsRetainedStats();
+  const oldest = [legacy.oldestAt, aggregate.oldestAt, archiveTotals.oldestAt]
     .filter((value): value is number => value !== null)
     .sort((a, b) => a - b)[0] ?? null;
   return {
-    count: legacy.count + aggregate.count,
-    bytes: legacy.bytes + aggregate.bytes,
-    evictableBytes: legacy.bytes + aggregate.evictableBytes,
+    count: legacy.count + aggregate.count + archiveTotals.count,
+    bytes: legacy.bytes + aggregate.bytes + archiveTotals.bytes,
+    evictableBytes: legacy.bytes + aggregate.evictableBytes + archiveTotals.bytes,
     pinnedBytes: aggregate.pinnedBytes,
     oldestAt: oldest,
   };
@@ -85,12 +90,14 @@ function usageSnapshotRetainedStoreSnapshot(): RetainedStoreSnapshot {
 function evictOldestUsageSnapshot(): number {
   const legacy = retainedUsageSnapshotStats();
   const aggregate = usageAggregateRetainedStats();
-  if (legacy.bytes > 0
-    && (aggregate.evictableBytes === 0
-      || (legacy.oldestAt ?? Number.POSITIVE_INFINITY) <= (aggregate.oldestAt ?? Number.POSITIVE_INFINITY))) {
-    return discardRetainedUsageSnapshot();
-  }
-  return discardRetainedUsageAggregate();
+  const archiveTotals = decodedArchiveTotalsRetainedStats();
+  const candidates: Array<{ oldestAt: number; evict: () => number }> = [];
+  if (legacy.bytes > 0) candidates.push({ oldestAt: legacy.oldestAt ?? Number.POSITIVE_INFINITY, evict: discardRetainedUsageSnapshot });
+  if (aggregate.evictableBytes > 0) candidates.push({ oldestAt: aggregate.oldestAt ?? Number.POSITIVE_INFINITY, evict: discardRetainedUsageAggregate });
+  if (archiveTotals.bytes > 0) candidates.push({ oldestAt: archiveTotals.oldestAt ?? Number.POSITIVE_INFINITY, evict: evictOldestDecodedArchiveTotals });
+  if (candidates.length === 0) return 0;
+  candidates.sort((a, b) => a.oldestAt - b.oldestAt);
+  return candidates[0]!.evict();
 }
 
 function providerDebugSnapshot(): RetainedStoreSnapshot {

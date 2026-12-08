@@ -1389,6 +1389,14 @@ const RUNTIME_PROVIDER_FIELDS = Object.freeze(Object.entries(PROVIDER_CONFIG_FIE
   .filter(([, policy]) => policy === "runtime")
   .map(([field]) => field as RuntimeProviderField));
 
+/** Dashboard-only decorations safeConfigDTO attaches to provider DTOs (never runtime secrets or hooks). */
+export const PROVIDER_DASHBOARD_DECORATION_FIELDS = [
+  "hasApiKey",
+  "hasHeaders",
+  "xaiResponsesOptInState",
+  "initialModelSelection",
+] as const;
+
 export const PROVIDER_EDITOR_DERIVED_FIELDS = [
   ...RUNTIME_PROVIDER_FIELDS,
   ...FORBIDDEN_PROVIDER_RUNTIME_FIELDS,

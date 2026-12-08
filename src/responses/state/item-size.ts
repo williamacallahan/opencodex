@@ -20,6 +20,10 @@ export function measureResidentItemsBytes(items: readonly unknown[]): number | n
   for (let i = 0; i < items.length; i += 1) {
     if (i > 0) total += 1; // ","
     const item = items[i];
+    if (item === undefined || typeof item === "function" || typeof item === "symbol") {
+      total += 4; // JSON.stringify serializes undefined/function/symbol array elements as "null"
+      continue;
+    }
     if (item && typeof item === "object") {
       const cached = itemSerializedBytesCache.get(item);
       if (cached !== undefined) {

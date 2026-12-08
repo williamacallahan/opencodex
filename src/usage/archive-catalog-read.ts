@@ -93,10 +93,20 @@ function drop(home: string): void {
   try { known?.catalog.close(); } catch { /* already unusable */ }
 }
 
+const viewCloseListeners = new Set<() => void>();
+
+/** Register a cleanup hook invoked whenever retained archive catalog views close. */
+export function onArchiveCatalogViewsClose(listener: () => void): void {
+  viewCloseListeners.add(listener);
+}
+
 /** Close every retained connection and forget the views; the process-shutdown hook and tests call it. */
 export function closeArchiveCatalogViews(): void {
   for (const home of [...retained.keys()]) drop(home);
   spellings.clear();
+  for (const listener of viewCloseListeners) {
+    try { listener(); } catch { /* teardown must not throw */ }
+  }
 }
 
 /** Marker, store directory and catalog file are still the files the view was read from. */

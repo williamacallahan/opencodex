@@ -124,30 +124,71 @@ interface CatalogSlot {
   write(next: string): void;
 }
 
-/** Every developer/system text slot, walked the same way the replacement writes. */
+/** Every developer/system text slot, walked copy-on-write so shared input items are never mutated in place. */
 function catalogSlots(body: Record<string, unknown>): CatalogSlot[] {
   const slots: CatalogSlot[] = [];
   if (typeof body.instructions === "string") {
     slots.push({ text: body.instructions, write: next => { body.instructions = next; } });
   }
   if (!Array.isArray(body.input)) return slots;
-  for (const item of body.input) {
+  let inputArray = body.input as unknown[];
+  let inputCloned = false;
+  const ensureInputCloned = (): unknown[] => {
+    if (!inputCloned) {
+      inputArray = [...inputArray];
+      body.input = inputArray;
+      inputCloned = true;
+    }
+    return inputArray;
+  };
+  for (let itemIndex = 0; itemIndex < inputArray.length; itemIndex += 1) {
+    const item = inputArray[itemIndex];
     if (!item || typeof item !== "object") continue;
     const it = item as Record<string, unknown>;
     // Restrict message item type: must be undefined or "message", so role-like tool objects are untouched
     if (it.type !== undefined && it.type !== "message") continue;
     // Only developer and system content is inspected/transformed
     if (it.role !== "developer" && it.role !== "system") continue;
+    let itemCloned = false;
+    let currentItem = it;
+    const ensureItemCloned = (): Record<string, unknown> => {
+      if (!itemCloned) {
+        currentItem = { ...currentItem };
+        ensureInputCloned()[itemIndex] = currentItem;
+        itemCloned = true;
+      }
+      return currentItem;
+    };
     const content = it.content;
     if (typeof content === "string") {
-      slots.push({ text: content, write: next => { it.content = next; } });
+      slots.push({ text: content, write: next => { ensureItemCloned().content = next; } });
     } else if (Array.isArray(content)) {
-      for (const part of content) {
+      let contentArray = content as unknown[];
+      let contentCloned = false;
+      const ensureContentCloned = (): unknown[] => {
+        if (!contentCloned) {
+          contentArray = [...contentArray];
+          ensureItemCloned().content = contentArray;
+          contentCloned = true;
+        }
+        return contentArray;
+      };
+      for (let partIndex = 0; partIndex < contentArray.length; partIndex += 1) {
+        const part = contentArray[partIndex];
         if (!part || typeof part !== "object") continue;
         const p = part as Record<string, unknown>;
         // Restrict text parts to known text / input_text
         if (p.type !== "text" && p.type !== "input_text") continue;
-        if (typeof p.text === "string") slots.push({ text: p.text, write: next => { p.text = next; } });
+        if (typeof p.text === "string") {
+          slots.push({
+            text: p.text,
+            write: next => {
+              const parts = ensureContentCloned();
+              const cur = parts[partIndex] as Record<string, unknown>;
+              parts[partIndex] = { ...cur, text: next };
+            },
+          });
+        }
       }
     }
   }

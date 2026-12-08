@@ -56,14 +56,36 @@ export function redactHostedImageDisplayPaths(body: unknown, platform: NodeJS.Pl
     // No file read or existence check: history may outlive artifact retention.
     return "![Generated image](<" + artifactHttpUrl(name) + ">)";
   });
-  for (const item of body.input) {
+  let input = body.input as unknown[];
+  let inputCloned = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const item = input[i];
     if (!object(item) || item.role !== "assistant"
       || (item.type !== undefined && item.type !== "message")) continue;
-    if (typeof item.content === "string") item.content = redact(item.content);
-    else if (Array.isArray(item.content)) {
-      for (const part of item.content) {
+    if (typeof item.content === "string") {
+      const next = redact(item.content);
+      if (next !== item.content) {
+        if (!inputCloned) { input = [...input]; body.input = input; inputCloned = true; }
+        input[i] = { ...item, content: next };
+      }
+    } else if (Array.isArray(item.content)) {
+      let parts = item.content as unknown[];
+      let partsCloned = false;
+      for (let j = 0; j < parts.length; j += 1) {
+        const part = parts[j];
         if (object(part) && ["output_text", "input_text", "text"].includes(part.type)
-          && typeof part.text === "string") part.text = redact(part.text);
+          && typeof part.text === "string") {
+          const next = redact(part.text);
+          if (next !== part.text) {
+            if (!inputCloned) { input = [...input]; body.input = input; inputCloned = true; }
+            if (!partsCloned) {
+              parts = [...parts];
+              input[i] = { ...item, content: parts };
+              partsCloned = true;
+            }
+            parts[j] = { ...part, text: next };
+          }
+        }
       }
     }
   }

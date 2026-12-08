@@ -104,11 +104,11 @@ describe("passthrough relayWithAbort (RC2, passthrough path)", () => {
     );
     expect(sseBranch).toContain("new Response(clientBody");
     expect(sseBranch).toContain("markNativePassthroughSseResponse");
-    // #314/phase 100 two-platform contract: the delivery owner delegates to the
-    // selector, whose darwin branch admits only explicit config-eager decisions.
+    // #314/phase 100 platform contract: the delivery owner delegates to the
+    // selector, admitting win32, linux (Bun >= 1.4.0), and explicit config-eager darwin.
     expect(sseBranch).toContain("const eagerPath = selectEagerPath(");
     expect(sseBranch).toContain("config.streamMode ?? \"auto\",");
-    expect(selector).toContain('platform !== "win32" && platform !== "darwin"');
+    expect(selector).toContain('platform !== "win32" && platform !== "linux" && platform !== "darwin"');
     expect(selector).toContain('decision.reason === "config-eager"');
     expect(sseBranch).toContain("relaySseEagerBounded(passthroughSseBody, turnAc,");
     expect(sseBranch).not.toContain("relaySseWithHeartbeat(");

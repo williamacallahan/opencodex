@@ -369,13 +369,10 @@ export class AgySessionAffinityStore {
     }
     const payload = `${JSON.stringify({ version: 1, entries: snapshotEntries })}\n`;
     const targetPath = agyAffinityPath(home);
-    if (!this.write && this.lastWrittenPayload === payload && existsSync(targetPath)) {
-      this.dirty = false;
-      await this.writeChain;
-      return;
-    }
     this.dirty = false;
     const write = this.writeChain.then(async () => {
+      if (this.loadedHome !== home) return;
+      if (!this.write && this.lastWrittenPayload === payload && existsSync(targetPath)) return;
       await trackBackgroundWork(
         "agy-session-affinity-flush",
         withConfigDirHardeningSettled(home, () =>

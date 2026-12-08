@@ -1,14 +1,15 @@
 /**
  * Reads of catalog totals for a bound home: each request verifies the objects it needs, one at a time, through
  * a verified descriptor and an asynchronous read, folding or projecting each. Immutable attached totals objects
- * up to 4 MiB are kept in a 16 MiB source-byte LRU keyed by segment id and revision so repeat queries skip
- * disk reads and JSON parses while still verifying both raw and totals descriptors on every hit. A rows read
- * keeps only the span and hour offsets of an attached object, which cannot change once attached.
+ * up to 4 MiB are kept in a bounded LRU (capped at 4 MiB source JSON / ~20 MiB estimated heap, registered under
+ * app-owned memory and cleared on view close) keyed by store, segment identity, revision, and raw segment size
+ * so repeat queries skip disk reads and JSON parses while still verifying both descriptors on every hit. A rows
+ * read keeps only the span and hour offsets of an attached object, which cannot change once attached.
  */
 import { read } from "node:fs";
 import { foldArchiveTotals, type ArchiveFilter, type ArchiveFoldReply, type ArchiveTotalsAnswer } from "./archive-answer";
 import { archiveObjectVerifies, failureOf } from "./archive-catalog-entries";
-import { withVerifiedArchiveObject } from "./archive-catalog-read";
+import { onArchiveCatalogViewsClose, withVerifiedArchiveObject } from "./archive-catalog-read";
 import { CATALOG_TOTALS_MAX_BYTES } from "./archive-catalog-totals";
 import {
   archiveFileRevision, loadTotals, segmentMayOverlapNow, segmentOverlaps, segmentState, yieldToEventLoop,
@@ -30,10 +31,36 @@ const keepProjection = (key: string, built: ArchiveSegmentBuilt | undefined): vo
   projections.set(key, built);
 };
 
-/** Bounded LRU of decoded attached totals objects, capped by 16 MiB of source JSON bytes. */
-const MAX_DECODED_TOTALS_BYTES = 16 * 1024 * 1024;
-const decodedTotalsCache = new Map<string, { totals: ArchiveTotalsFile; bytes: number }>();
+/** Bounded LRU of decoded attached totals objects, capped at 4 MiB source JSON (~20 MiB estimated heap). */
+const MAX_DECODED_TOTALS_BYTES = 4 * 1024 * 1024;
+const DECODED_TOTALS_HEAP_MULTIPLIER = 5;
+const decodedTotalsCache = new Map<string, { totals: ArchiveTotalsFile; bytes: number; cachedAt: number }>();
 let decodedTotalsBytes = 0;
+
+export function clearDecodedArchiveTotalsCache(): void {
+  decodedTotalsCache.clear();
+  decodedTotalsBytes = 0;
+}
+
+export function decodedArchiveTotalsRetainedStats(): { count: number; bytes: number; oldestAt: number | null } {
+  const oldest = decodedTotalsCache.values().next().value;
+  return {
+    count: decodedTotalsCache.size,
+    bytes: decodedTotalsBytes * DECODED_TOTALS_HEAP_MULTIPLIER,
+    oldestAt: oldest ? oldest.cachedAt : null,
+  };
+}
+
+export function evictOldestDecodedArchiveTotals(): number {
+  const oldestKey = decodedTotalsCache.keys().next().value;
+  if (oldestKey === undefined) return 0;
+  const oldest = decodedTotalsCache.get(oldestKey)!;
+  decodedTotalsCache.delete(oldestKey);
+  decodedTotalsBytes -= oldest.bytes;
+  return oldest.bytes * DECODED_TOTALS_HEAP_MULTIPLIER;
+}
+
+onArchiveCatalogViewsClose(clearDecodedArchiveTotalsCache);
 
 const getCachedDecodedTotals = (key: string): ArchiveTotalsFile | undefined => {
   const hit = decodedTotalsCache.get(key);
@@ -56,7 +83,7 @@ const keepDecodedTotals = (key: string, totals: ArchiveTotalsFile, bytes: number
     decodedTotalsCache.delete(oldestKey);
     decodedTotalsBytes -= oldest.bytes;
   }
-  decodedTotalsCache.set(key, { totals, bytes });
+  decodedTotalsCache.set(key, { totals, bytes, cachedAt: Date.now() });
   decodedTotalsBytes += bytes;
 };
 
@@ -81,7 +108,7 @@ async function decodeTotals(entry: ArchiveSegmentEntry): Promise<ArchiveFoldRepl
   const failed: ArchiveFoldReply = { failure: { reason: "segment-changed" } };
   try {
     if (!await archiveObjectVerifies(entry, raw)) return failed;
-    const cacheKey = `${record!.segmentId}:${record!.revision}`;
+    const cacheKey = `${binding.storeId}:${record!.segmentId}:${record!.identity.ino}:${record!.identity.birthNs}:${record!.revision}:${raw.bytes}`;
     const cached = getCachedDecodedTotals(cacheKey);
     if (cached) {
       if (!await archiveObjectVerifies(entry, record!)) {

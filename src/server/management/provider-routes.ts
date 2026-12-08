@@ -1122,9 +1122,9 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         clearKeyCooldowns(name);
         forgetApiKeyRotationCursor(name);
         clearModelCache(name);
+        clearAccountQuotaCache(name);
       }
       if (finalDiff.codexAffected) {
-        clearAccountQuotaCache();
         (deps.clearThreadAccountMap ?? clearThreadAccountMap)();
       }
     }

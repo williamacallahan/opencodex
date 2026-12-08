@@ -103,6 +103,22 @@ describe("Wave 2A transport, copy-on-write, provider diff, item sizing, and affi
     );
     const rewrittenText = await new Response(rewritten).text();
     expect(rewrittenText).toBe("event: response.output_text.delta\ndata: {\"delta\":\"world\"}\n\n");
+
+    // Split multi-byte UTF-8 across chunk boundaries must never corrupt or duplicate carried lead bytes.
+    const fullUtf8 = new TextEncoder().encode("data: a\n\n\u00a2data: b\n\n\u00a2");
+    const split1 = fullUtf8.slice(0, 10); // ends on lead byte 0xC2 after "data: a\n\n"
+    const split2 = fullUtf8.slice(10, 20); // starts with 0xA2, ends on lead byte 0xC2 after "data: b\n\n"
+    const split3 = fullUtf8.slice(20); // final 0xA2
+    const splitStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(split1);
+        controller.enqueue(split2);
+        controller.enqueue(split3);
+        controller.close();
+      },
+    });
+    const splitRelayed = relaySseWithPayloadRewrite(splitStream, p => p, createTestTranslatorBudget());
+    expect(await new Response(splitRelayed).text()).toBe("data: a\n\n\u00a2data: b\n\n\u00a2");
   });
 
   test("compressUpstreamRequestBody compresses zstd via fast path, memoizes retries, and resets memo in tests", () => {
@@ -170,7 +186,7 @@ describe("Wave 2A transport, copy-on-write, provider diff, item sizing, and affi
 
   test("measureResidentItemsBytes matches exact UTF-8 JSON byte length across Unicode and reused objects", () => {
     const shared = { type: "message", role: "user", text: "Hello 世界 🚀 \"quoted\"" };
-    const items = [shared, 42, null, "plain", shared];
+    const items = [shared, 42, null, undefined, "plain", shared];
     const expected = Buffer.byteLength(JSON.stringify(items), "utf8");
     expect(measureResidentItemsBytes(items)).toBe(expected);
     // Second measurement exercises WeakMap cache hits on `shared`.
