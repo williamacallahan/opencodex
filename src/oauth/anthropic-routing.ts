@@ -17,7 +17,11 @@ import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelFam
  * backoff. Classified entitlement/billing 403s use a ten-minute default cooldown.
  * Token refresh failures retain the existing store needsReauth policy.
  */
-import { ANTHROPIC_RETRY_HINT_MARGIN_MS, clearAllAnthropicRatePauses, anthropicRatePolicyFor, classifyAnthropic429, anthropicRetryAfterMs } from "./anthropic-rate-limit-policy";
+import {
+  ANTHROPIC_RETRY_HINT_MARGIN_MS, clearAllAnthropicRatePauses, anthropicRatePolicyFor, classifyAnthropic429,
+  anthropicRetryAfterMs, delayUntil, parseRateLimitReset, rejectedQuotaWindowsIn, rejectedWindowsResetAt,
+  type AnthropicQuotaWindow,
+} from "./anthropic-rate-limit-policy";
 import { REFRESH_SKEW_MS } from "./refresh-policy";
 import { captureOAuthAccountSelection, commitOAuthAccountSelection, credentialGeneration, getAccountSet, getAccountCredential, getAccountCredentialWithStatus } from "./store";
 import type { OAuthAccessSnapshot } from "./index";
@@ -113,7 +117,7 @@ export class AnthropicAccountCooldownError extends Error {
  * `retry-after` would report a drained five-hour window as request-rate throttling.
  */
 type AnthropicCooldownSource = "retry-after" | "reset-derived" | "default";
-export type AnthropicQuotaWindow = "five-hour" | "weekly";
+export type { AnthropicQuotaWindow } from "./anthropic-rate-limit-policy";
 
 interface AccountHealth {
   cooldownUntil: number;
@@ -140,12 +144,6 @@ function normalizeAffinityComponent(value: string | null | undefined): string {
   return normalized && retainedUtf8Bytes(normalized) <= MAX_AFFINITY_COMPONENT_BYTES ? normalized : "";
 }
 
-function delayUntil(timestamp: number, now: number): number | undefined {
-  const delay = timestamp - now;
-  return Number.isFinite(new Date(timestamp).getTime()) && Number.isFinite(delay) && delay > 0
-    ? delay : undefined;
-}
-
 function parseRetryAfterMs(value: string | null | undefined, now: number): number | undefined {
   const text = value?.trim();
   if (!text) return undefined;
@@ -155,65 +153,6 @@ function parseRetryAfterMs(value: string | null | undefined, now: number): numbe
     return delayUntil(now + Math.max(Math.ceil(seconds * 1000), 1), now);
   }
   return delayUntil(Date.parse(text), now);
-}
-
-/** Windows whose unified status a refusal reported as rejected, independent of any reset header. */
-function rejectedQuotaWindowsIn(headers: AnthropicRateLimitHeaders | null | undefined): AnthropicQuotaWindow[] {
-  if (!headers) return [];
-  return ([["5h", "five-hour"], ["7d", "weekly"]] as const)
-    .filter(([window]) => headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() === "rejected")
-    .map(([, quotaWindow]) => quotaWindow);
-}
-
-function parseRateLimitReset(
-  headers: AnthropicRateLimitHeaders | null | undefined,
-  now: number,
-): { delayMs: number; rejectedQuotaWindows: AnthropicQuotaWindow[] } | undefined {
-  if (!headers) return undefined;
-  let latest: number | undefined;
-  const rejectedQuotaWindows: AnthropicQuotaWindow[] = [];
-  for (const [window, quotaWindow] of [["5h", "five-hour"], ["7d", "weekly"]] as const) {
-    if (headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() !== "rejected") continue;
-    rejectedQuotaWindows.push(quotaWindow);
-    const resetSeconds = Number(headers.get(`anthropic-ratelimit-unified-${window}-reset`)?.trim());
-    if (!Number.isFinite(resetSeconds) || resetSeconds <= 0) continue;
-    const resetAt = resetSeconds * 1000;
-    if (delayUntil(resetAt, now) === undefined) continue;
-    if (latest === undefined || resetAt > latest) latest = resetAt;
-  }
-  if (latest === undefined && !rejectedQuotaWindows.length
-    && headers.get("anthropic-ratelimit-unified-status")?.trim() === "rejected") {
-    const resetAt = Number(headers.get("anthropic-ratelimit-unified-reset")?.trim()) * 1000;
-    if (delayUntil(resetAt, now) !== undefined) latest = resetAt;
-  }
-  if (latest === undefined) return undefined;
-  return { delayMs: latest - now, rejectedQuotaWindows };
-}
-
-/**
- * When every window a refusal reported as rejected reopens, per upstream's reset headers; undefined
- * unless each rejected window carries a usable reset. Unlike `parseRateLimitReset`, which picks the
- * best available admission deadline, this is reported to the client as the usage-limit reset, so a
- * weekly window with no reset cannot hide behind a five-hour one that has one.
- */
-function rejectedWindowsResetAt(headers: AnthropicRateLimitHeaders | null | undefined, now: number): number | undefined {
-  if (!headers) return undefined;
-  const usableReset = (header: string): number | undefined => {
-    const resetAt = Number(headers.get(header)?.trim()) * 1000;
-    return Number.isFinite(resetAt) && delayUntil(resetAt, now) !== undefined ? resetAt : undefined;
-  };
-  const rejected = rejectedQuotaWindowsIn(headers);
-  if (!rejected.length) {
-    return headers.get("anthropic-ratelimit-unified-status")?.trim() === "rejected"
-      ? usableReset("anthropic-ratelimit-unified-reset") : undefined;
-  }
-  let latest = 0;
-  for (const window of rejected) {
-    const resetAt = usableReset(`anthropic-ratelimit-unified-${window === "five-hour" ? "5h" : "7d"}-reset`);
-    if (resetAt === undefined) return undefined;
-    latest = Math.max(latest, resetAt);
-  }
-  return latest;
 }
 
 interface ScoredAccount {
@@ -427,11 +366,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   function anthropicAccountAutoSwitchThreshold(config: OcxConfig, accountId: string): number {
     return effectiveAnthropicAccountThresholdForInstance(instance, config, getAccountSet(PROVIDER)?.accounts.find(row => row.id === accountId));
   }
-
-  /** Accept upstream deadlines within the runtime's date range, without a policy ceiling. */
-
-  /** Only rejected windows constrain recovery; all must reopen, so take the latest reset. */
-
 
   /**
    * The windows a fresh usage read must show open before it may lift this cooldown, or null when
@@ -964,9 +898,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return best.accountId;
   }
 
-  /** A fallback route uses ordinary ordering only after it widens beyond its declared accounts. */
-
-
   /** Next eligible Anthropic account in stable order after `afterId` (wrapping). */
   function pickNextFillFirstAnthropicAccount(
     config: OcxConfig,
@@ -1162,22 +1093,23 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       return { accountId: set.activeAccountId, reason: "pool-disabled" };
     }
 
-    // A manual choice is a one-dispatch preference, not a lower-priority quota hint.
-    // Consume it only after admission commits, so a failed token lookup cannot spend it.
-    if (manualPreference && !sessionAffinity.get(affinityKey(sessionKey), set, now, options?.readOnly)) {
-      if (manualPreference.storeAccountId !== set.activeAccountId || manualPreference.revision !== set.selectionRevision) {
-        manualPreference = null;
-      } else {
-        const chosen = manualPreference.accountId;
-        if (!anthropicModelExhausted(chosen, model) && eligible.includes(chosen)) {
-          return { accountId: chosen, reason: "manual", routePosition: decision?.position };
-        }
-      }
+    if (manualPreference && (manualPreference.storeAccountId !== set.activeAccountId || manualPreference.revision !== set.selectionRevision)) {
+      manualPreference = null;
     }
-
     const key = affinityKey(sessionKey);
     const family = model ? anthropicModelFamily(model) : undefined;
     const canMutateFamily = !options?.readOnly || options?.allowFamilyAffinityBind === true;
+    const baseAffined = key ? sessionAffinity.get(key, set, now, options?.readOnly) : undefined;
+    const validFamilyAffined = key && family ? sessionAffinity.getFamily(key, family, set, now, !canMutateFamily) : undefined;
+    // A manual choice is a one-dispatch preference, not a lower-priority quota hint.
+    // Consume it only after admission commits, so a failed token lookup cannot spend it.
+    if (manualPreference && !baseAffined && !validFamilyAffined) {
+      const chosen = manualPreference.accountId;
+      if (!anthropicModelExhausted(chosen, model) && eligible.includes(chosen)) {
+        return { accountId: chosen, reason: "manual", routePosition: decision?.position };
+      }
+    }
+
     let detour = false, familyDetourRetires = false, usingFamilyAffinity = false, baseAffinedId: string | undefined, affinedId: string | undefined, resolvedPoolMove: AnthropicPoolMove | undefined, unusableBinding = false;
     const finishResolvedMove = (pickedAccountId: string, pickedReason: AnthropicAccountSelectionReason): AnthropicAccountSelection => {
       const returningHome = usingFamilyAffinity && familyDetourRetires && pickedAccountId === baseAffinedId;
@@ -1192,9 +1124,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         ...(move ? { poolMove: move } : unusableBinding && pickedAccountId !== affinedId ? { unusable: true as const } : {}) };
     };
     if (key) {
-      const baseAffined = sessionAffinity.get(key, set, now, options?.readOnly);
       baseAffinedId = baseAffined?.accountId;
-      const validFamilyAffined = family ? sessionAffinity.getFamily(key, family, set, now, !canMutateFamily) : undefined;
       usingFamilyAffinity = validFamilyAffined !== undefined;
       const affined = validFamilyAffined ?? baseAffined;
       affinedId = affined?.accountId;
@@ -1226,8 +1156,10 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         if (usingFamilyAffinity) {
           familyDetourRetires = !stillUsable || !modelCanUseBinding || leavesIdle || anthropicFamilyRejected(affined.accountId, model, now);
           if (canMutateFamily && family && familyDetourRetires) sessionAffinity.deleteFamily(key, family);
-          detour = baseAffined !== undefined && anthropicBindingSurvives(anthropicAdmissionFor(baseAffined.accountId, now, model, set))
-            && !anthropicAccountQuotaExhausted(baseAffined.accountId);
+          detour = baseAffined !== undefined
+            ? anthropicBindingSurvives(anthropicAdmissionFor(baseAffined.accountId, now, model, set))
+              && !anthropicAccountQuotaExhausted(baseAffined.accountId)
+            : bindingSurvivesForOtherModels;
         } else {
           if (!stillUsable && !options?.readOnly) sessionAffinity.delete(key);
           detour = bindingSurvivesForOtherModels;
@@ -1324,9 +1256,12 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const key = affinityKey(sessionKey);
     if (!key || !normalizeAffinityComponent(accountId)) return;
     unconfirmedNewBinds.delete(key);
-    if (sessionAffinity.get(key, set, now)?.accountId !== accountId) {
+    const previous = sessionAffinity.get(key, set, now);
+    if (previous !== undefined && previous.accountId !== accountId) {
       sessionAffinity.clearFamilyForKey(key);
       sessionAffinity.clearDetourForKey(key);
+    } else {
+      sessionAffinity.clearFamilyForKey(key, accountId);
     }
     sessionAffinity.set(key, { accountId, lastUsedAt: now }, set);
   }

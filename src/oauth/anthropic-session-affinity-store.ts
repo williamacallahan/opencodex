@@ -235,9 +235,11 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     }
   }
   deleteFamily(key: string, family: string): void { this.familyRows.delete(`${key}\0${family}`); }
-  clearFamilyForKey(key: string): void {
+  clearFamilyForKey(key: string, accountId?: string): void {
     const prefix = `${key}\0`;
-    for (const famKey of this.familyRows.keys()) if (famKey.startsWith(prefix)) this.familyRows.delete(famKey);
+    for (const [famKey, entry] of this.familyRows) {
+      if (famKey.startsWith(prefix) && (accountId === undefined || entry.accountId === accountId)) this.familyRows.delete(famKey);
+    }
   }
   clearDetourForKey(key: string): void {
     const prefix = `${key}\0`;
@@ -305,6 +307,8 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (previous && previous.accountId !== value.accountId) {
       this.clearFamilyForKey(key);
       this.clearDetourForKey(key);
+    } else {
+      this.clearFamilyForKey(key, value.accountId);
     }
     const sizeBefore = scope.rows.size;
     this.knownKeys.add(key);

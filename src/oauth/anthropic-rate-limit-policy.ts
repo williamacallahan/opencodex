@@ -3,6 +3,7 @@ import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import type { GenerationContext } from "../lib/state-store-sweeper";
 import { credentialGeneration, getAccountCredential } from "./store";
 export type AnthropicRateLimitKind = "shared-quota" | "family-quota" | "transient-rate" | "request-scoped-unknown";
+export type AnthropicQuotaWindow = "five-hour" | "weekly";
 export type RateLimitHeaders = Pick<Headers, "get">;
 export const ANTHROPIC_SHORT_RETRY_MS = 100;
 export const ANTHROPIC_MAX_INLINE_THROTTLE_MS = 1_000;
@@ -10,6 +11,12 @@ export const ANTHROPIC_MAX_INLINE_THROTTLE_MS = 1_000;
 export const ANTHROPIC_RETRY_HINT_MARGIN_MS = 10_000;
 /** How long a refusal counts toward the same account's repeat escalation and a session's twice-refused move (anthropic-session-moves.ts). */
 export const ANTHROPIC_DETOUR_GRACE_MS = 5 * 60_000;
+
+export function delayUntil(timestamp: number, now: number): number | undefined {
+  const delay = timestamp - now;
+  return Number.isFinite(new Date(timestamp).getTime()) && Number.isFinite(delay) && delay > 0
+    ? delay : undefined;
+}
 
 export function anthropicRetryAfterMs(value: string | null | undefined, now: number): number | undefined {
   const text = value?.trim();
@@ -27,6 +34,65 @@ export function classifyAnthropic429(headers: RateLimitHeaders, now = Date.now()
   if (anthropicRetryAfterMs(headers.get("retry-after"), now) !== undefined
     || headers.get("anthropic-ratelimit-unified-status")?.trim() === "allowed") return "transient-rate";
   return "request-scoped-unknown";
+}
+
+/** Windows whose unified status a refusal reported as rejected, independent of any reset header. */
+export function rejectedQuotaWindowsIn(headers: RateLimitHeaders | null | undefined): AnthropicQuotaWindow[] {
+  if (!headers) return [];
+  return ([["5h", "five-hour"], ["7d", "weekly"]] as const)
+    .filter(([window]) => headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() === "rejected")
+    .map(([, quotaWindow]) => quotaWindow);
+}
+
+export function parseRateLimitReset(
+  headers: RateLimitHeaders | null | undefined,
+  now: number,
+): { delayMs: number; rejectedQuotaWindows: AnthropicQuotaWindow[] } | undefined {
+  if (!headers) return undefined;
+  let latest: number | undefined;
+  const rejectedQuotaWindows: AnthropicQuotaWindow[] = [];
+  for (const [window, quotaWindow] of [["5h", "five-hour"], ["7d", "weekly"]] as const) {
+    if (headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() !== "rejected") continue;
+    rejectedQuotaWindows.push(quotaWindow);
+    const resetSeconds = Number(headers.get(`anthropic-ratelimit-unified-${window}-reset`)?.trim());
+    if (!Number.isFinite(resetSeconds) || resetSeconds <= 0) continue;
+    const resetAt = resetSeconds * 1000;
+    if (delayUntil(resetAt, now) === undefined) continue;
+    if (latest === undefined || resetAt > latest) latest = resetAt;
+  }
+  if (latest === undefined && !rejectedQuotaWindows.length
+    && headers.get("anthropic-ratelimit-unified-status")?.trim() === "rejected") {
+    const resetAt = Number(headers.get("anthropic-ratelimit-unified-reset")?.trim()) * 1000;
+    if (delayUntil(resetAt, now) !== undefined) latest = resetAt;
+  }
+  if (latest === undefined) return undefined;
+  return { delayMs: latest - now, rejectedQuotaWindows };
+}
+
+/**
+ * When every window a refusal reported as rejected reopens, per upstream's reset headers; undefined
+ * unless each rejected window carries a usable reset. Unlike `parseRateLimitReset`, which picks the
+ * best available admission deadline, this is reported to the client as the usage-limit reset, so a
+ * weekly window with no reset cannot hide behind a five-hour one that has one.
+ */
+export function rejectedWindowsResetAt(headers: RateLimitHeaders | null | undefined, now: number): number | undefined {
+  if (!headers) return undefined;
+  const usableReset = (header: string): number | undefined => {
+    const resetAt = Number(headers.get(header)?.trim()) * 1000;
+    return Number.isFinite(resetAt) && delayUntil(resetAt, now) !== undefined ? resetAt : undefined;
+  };
+  const rejected = rejectedQuotaWindowsIn(headers);
+  if (!rejected.length) {
+    return headers.get("anthropic-ratelimit-unified-status")?.trim() === "rejected"
+      ? usableReset("anthropic-ratelimit-unified-reset") : undefined;
+  }
+  let latest = 0;
+  for (const window of rejected) {
+    const resetAt = usableReset(`anthropic-ratelimit-unified-${window === "five-hour" ? "5h" : "7d"}-reset`);
+    if (resetAt === undefined) return undefined;
+    latest = Math.max(latest, resetAt);
+  }
+  return latest;
 }
 
 type Deadline = { until: number; generation: string };

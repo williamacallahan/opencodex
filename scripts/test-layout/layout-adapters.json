@@ -40,6 +40,7 @@
   "anthropic-revoked-token-boundaries.test.ts": "adapters/anthropic",
   "anthropic-session-binding.test.ts": "adapters/anthropic",
   "anthropic-session-moves.test.ts": "adapters/anthropic",
+  "anthropic-subagent-family-affinity.test.ts": "adapters/anthropic",
   "anthropic-combo-steering.test.ts": "adapters/anthropic",
   "anthropic-steering.test.ts": "adapters/anthropic"
 }

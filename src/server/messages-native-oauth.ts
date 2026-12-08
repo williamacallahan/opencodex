@@ -20,6 +20,8 @@
  */
 import type { OAuthAccessSnapshot } from "../oauth";
 import { anthropicRoutingFor, type AnthropicAccountSelection, type AnthropicPoolMove } from "../oauth/anthropic-routing";
+import { anthropicModelFamily } from "../oauth/anthropic-model-family";
+import { classifyAnthropic429 } from "../oauth/anthropic-rate-limit-policy";
 import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "../oauth/anthropic-model-routes";
 import type { CodexAffinityMove, CodexAffinityReason } from "../codex/routing";
 import { classifyAnthropicRecoveryOutcome, describeAnthropicSelectionAffinity } from "./request-log";
@@ -271,20 +273,22 @@ export async function resolveNativeOAuthBindingForInstance(
             const homeId = proposed.reason === "affinity" && proposed.accountId
               ? proposed.accountId
               : (proposed.poolMove?.fromAccountId ?? options.previousAccountId);
+            const isFamilyQuotaRefusal = model !== undefined && anthropicModelFamily(model) !== undefined
+              && (prevAdm.kind === "held" ? prevAdm.reason === "family"
+                : options.recoveryHeaders !== undefined && classifyAnthropic429(options.recoveryHeaders) === "family-quota");
             if (detours && outcome.cause === "pool_transient_detour" && candidate.accountId !== homeId) {
               recordRecoveryDetourHome = homeId;
               allowFamilyBind = false;
             } else if (outcome.cause === "pool_usage_limit" && candidate.accountId === homeId) {
               allowFamilyBind = false;
-            } else if (
-              outcome.cause === "pool_usage_limit"
-              && options.readOnlyAffinity
-              && options.recordDetour
-              && candidate.accountId !== homeId
-              && !(allowFamilyBind && model && options.allowFamilyAffinityBind)
-            ) {
-              recordRecoveryDetourHome = homeId;
-              allowFamilyBind = false;
+            } else if (outcome.cause === "pool_usage_limit" && candidate.accountId !== homeId) {
+              if (!allowFamilyBind && isFamilyQuotaRefusal && options.allowFamilyAffinityBind) {
+                allowFamilyBind = true;
+              }
+              if (options.readOnlyAffinity && options.recordDetour && !(allowFamilyBind && model && options.allowFamilyAffinityBind)) {
+                recordRecoveryDetourHome = homeId;
+                allowFamilyBind = false;
+              }
             }
           }
         }
