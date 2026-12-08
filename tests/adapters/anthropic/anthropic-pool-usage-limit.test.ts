@@ -11,15 +11,15 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  AnthropicAccountCooldownError, anthropicPoolCooldownError, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum,
+  AnthropicAccountCooldownError, anthropicPoolCooldownError, anthropicRoutingFor, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum,
   getAnthropicAccountHealthSnapshot, recordAnthropicAccount429, recordAnthropicAccountRefusal,
 } from "../../../src/oauth/anthropic-routing";
 import { claimAnthropicFamilyRevalidation, clearAllAnthropicFamilyQuota, observeAnthropicFamilyQuota } from "../../../src/oauth/anthropic-model-quota";
 import { clearPoolSeatReleases, poolSeatReleaseAt } from "../../../src/lib/pool-seat-release";
 import { formatAnthropicProviderForLog } from "../../../src/oauth/anthropic-routing";
 import { clearGenericFailoverHealth } from "../../../src/oauth/generic-account-failover";
-import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
-import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests } from "../../../src/providers/quota";
+import { captureOAuthAccountSelection, getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
+import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
 import { clearResponseStateForTests } from "../../../src/responses/state";
 import { handleResponses } from "../../../src/server/responses";
 import { anthropicPoolCooldownResponse } from "../../../src/server/responses/core-errors";
@@ -349,7 +349,39 @@ test("a spent family window releases its seat once, under the id a 429 release u
     // A repeat reading of the same spent window is not a new release.
     observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 100, rejected: true }], now + 9_000);
     expect(poolSeatReleaseAt(seat, now + 9_000)).toBe(now + 1_000);
+
+    // Exhausted non-rejected 100% shared/model quota windows also release the seat once until capacity returns.
+    clearPoolSeatReleases();
+    observeAnthropicFamilyQuota(id!, [{ label: "5h", scope: "five-hour", percent: 100 }], now + 10_000, true);
+    expect(poolSeatReleaseAt(seat, now + 10_000)).toBe(now + 10_000);
+    observeAnthropicFamilyQuota(id!, [{ label: "5h", scope: "five-hour", percent: 100 }], now + 15_000, true);
+    expect(poolSeatReleaseAt(seat, now + 15_000)).toBe(now + 10_000);
   } finally {
     warn.mockRestore();
   }
+});
+
+test("idle fill-first threshold rebalance emits poolMove pool_usage_limit and releases the seat without a 429", async () => {
+  const ids = await seed(2);
+  const routing = anthropicRoutingFor("anthropic");
+  const config = {
+    port: 0,
+    defaultProvider: "anthropic",
+    anthropicAccountPool: { enabled: true, strategy: "fill-first", quotaWindow: "five-hour", autoSwitchThreshold: 70 },
+    providers: { anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth" } },
+  } as OcxConfig;
+  const now = Date.now();
+  setCachedProviderAccountQuotaForTests("anthropic", ids[0]!, { fiveHourPercent: 20, updatedAt: now });
+  setCachedProviderAccountQuotaForTests("anthropic", ids[1]!, { fiveHourPercent: 10, updatedAt: now });
+  await routing.promoteAnthropicActiveAccount(ids[0]!, captureOAuthAccountSelection("anthropic"), { config, intent: "place" });
+  routing.bindAnthropicSessionAffinity("session-threshold-move", ids[0]!, now - 61 * MINUTE);
+
+  // Past 1h cache horizon with seat A over threshold and seat B under threshold, resolver moves to B as pool_usage_limit.
+  setCachedProviderAccountQuotaForTests("anthropic", ids[0]!, { fiveHourPercent: 85, updatedAt: now });
+  const moved = routing.resolveAnthropicAccountForSession("session-threshold-move", config, now, null, "claude-sonnet-4-5");
+  expect(moved).toMatchObject({
+    accountId: ids[1],
+    poolMove: { fromAccountId: ids[0], cause: "pool_usage_limit" },
+  });
+  expect(poolSeatReleaseAt(formatAnthropicProviderForLog("anthropic", ids[0]!), now)).toBe(now);
 });

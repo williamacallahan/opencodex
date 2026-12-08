@@ -273,4 +273,28 @@ describe("agy generation usage", () => {
     expect(answer.row.model).toBe("loadCodeAssist");
     expect(answer.line).toBeUndefined();
   });
+
+  test("preserves prompt, output, cached, and thought counts across partial or zeroed trailing streamGenerateContent chunks", async () => {
+    const chunk1 = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash",
+      usageMetadata: { promptTokenCount: 24_000, cachedContentTokenCount: 20_480, candidatesTokenCount: 15, thoughtsTokenCount: 300 } } })}\n\n`;
+    const chunk2 = `data: ${JSON.stringify({ response: {
+      usageMetadata: { candidatesTokenCount: 48 } } })}\n\n`;
+    const chunk3 = `data: ${JSON.stringify({ response: {
+      usageMetadata: { promptTokenCount: 0, cachedContentTokenCount: 0, candidatesTokenCount: 48 } } })}\n\n`;
+    reply = () => new Response(chunk1 + chunk2 + chunk3, { headers: { "content-type": "text/event-stream" } });
+    const turn1 = await send("streamGenerateContent", '{"sessionId":"777001"}');
+    expect(turn1.row.usage).toMatchObject({ inputTokens: 24_000, outputTokens: 48, cachedInputTokens: 20_480, reasoningOutputTokens: 300 });
+    expect(turn1.line).toContain("prompt_tokens=24000 cached_tokens=20480");
+
+    // Turn 2 reads the warm prefix cached on Turn 1 without losing continuity to a zeroed prompt_tokens.
+    clearRequestLogsForTests();
+    info.mockClear();
+    await Bun.sleep(3);
+    const nextChunk = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash",
+      usageMetadata: { promptTokenCount: 24_500, cachedContentTokenCount: 23_936, candidatesTokenCount: 20 } } })}\n\n`;
+    reply = () => new Response(nextChunk, { headers: { "content-type": "text/event-stream" } });
+    const turn2 = await send("streamGenerateContent", '{"sessionId":"777001"}');
+    expect(turn2.line).toContain("reuse_expectation=reuse reuse_reason=token_continuity");
+    expect(turn2.line).toContain("expected_cached_tokens=23936");
+  });
 });

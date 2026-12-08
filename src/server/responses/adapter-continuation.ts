@@ -18,7 +18,7 @@ import {
   sealRequestAttemptIdentity,
   recordAttemptCredentialSource,
 } from "../request-log";
-import { noteAttemptRecoveryWithheld, notePendingUpstreamResponseHeaders } from "../request-log";
+import { noteAttemptRecoveryWithheld, noteAnthropicRecoveryAffinity, notePendingUpstreamResponseHeaders } from "../request-log";
 import { withProviderRequestSlot } from "../../providers/request-pacing";
 import { providerFetch, fetchWithHeaderTimeout, safeHostLabel } from "./fetch-helpers";
 import { isLocalUpstream } from "../../lib/local-upstream";
@@ -467,6 +467,7 @@ export function createAdapterContinuations(
             transportState.anthropicPoolFailovers += 1;
             route.provider = { ...route.provider, apiKey: admitted.accessToken };
             invalidateSameTargetRequest();
+            noteAnthropicRecoveryAffinity(logCtx, anthropicInstance, logCtx.provider, admitted.accountId, response.status, response.headers);
             logCtx.provider = formatAnthropicProviderForLog(anthropicInstance, admitted.accountId, config);
             logCtx.anthropicInstance = anthropicInstance;
             transportState.activeAdapter = resolveSelectionAdapter(

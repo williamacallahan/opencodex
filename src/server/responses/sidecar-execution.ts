@@ -55,7 +55,7 @@ import { bindRouteReasoningReplayScope, adapterNeedsForcedContinuation, adapterN
 import { namespacedToolName, toolChoiceToolPredicate } from "../../types";
 import { providerFetch } from "./fetch-helpers";
 import type { AttemptRecoveryKind } from "../../usage/log";
-import { notePendingUpstreamResponseHeaders, recordAdapterReasoning, recordAdapterTier } from "../request-log";
+import { noteAnthropicRecoveryAffinity, notePendingUpstreamResponseHeaders, recordAdapterReasoning, recordAdapterTier } from "../request-log";
 import { assignNativeLogConversationId, normalizeLogConversationId } from "../request-log-conversation";
 import { attemptAccountChanged } from "../request-log-account-rotation";
 import { rememberResponseState } from "../../responses/state";
@@ -437,6 +437,7 @@ export async function executeResponsesSidecars(
         transportState.anthropicPoolAccountId = admitted.accountId;
         transportState.anthropicPoolFailovers += 1;
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
+        noteAnthropicRecoveryAffinity(logCtx, anthropicInstance, logCtx.provider, admitted.accountId, originalResponse?.status ?? 429, originalResponse?.headers ?? responseHeaders);
         logCtx.provider = formatAnthropicProviderForLog(anthropicInstance, admitted.accountId, config);
         logCtx.anthropicInstance = anthropicInstance;
       } catch {

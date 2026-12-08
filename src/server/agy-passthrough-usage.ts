@@ -49,10 +49,21 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       const raw = metadata as Record<string, unknown>;
       const counters = ["promptTokenCount", "candidatesTokenCount", "cachedContentTokenCount", "thoughtsTokenCount"];
       if (counters.some(key => raw[key] !== undefined && (typeof raw[key] !== "number" || !Number.isFinite(raw[key])))) continue;
-      // Cloud Code's counters are proto3 JSON, which omits cachedContentTokenCount at its default
-      // zero, so an absent counter here is a measured miss on an initial chunk; a trailing chunk
-      // without the field must not clobber an earlier positive cached count (#1550, #1549).
-      latest = usageFromGemini({ cachedContentTokenCount: latest?.cachedInputTokens ?? 0, ...raw } as Record<string, number>);
+      // Cloud Code's counters are proto3 JSON (omitting 0) and trailing streamGenerateContent chunks
+      // may carry partial metadata. Accumulate each monotonic stream counter so partial or zeroed
+      // trailing chunks never overwrite earlier prompt, cached, output, or thought totals (#1550, infra#1911).
+      const nextCounter = (incoming: unknown, previous: number | undefined): number | undefined =>
+        typeof incoming === "number" ? (previous === undefined ? incoming : Math.max(previous, incoming)) : previous;
+      const promptTokenCount = nextCounter(raw.promptTokenCount, latest?.inputTokens);
+      const candidatesTokenCount = nextCounter(raw.candidatesTokenCount, latest?.outputTokens);
+      const cachedContentTokenCount = nextCounter(raw.cachedContentTokenCount, latest?.cachedInputTokens) ?? 0;
+      const thoughtsTokenCount = nextCounter(raw.thoughtsTokenCount, latest?.reasoningOutputTokens);
+      latest = usageFromGemini({
+        ...(promptTokenCount !== undefined ? { promptTokenCount } : {}),
+        ...(candidatesTokenCount !== undefined ? { candidatesTokenCount } : {}),
+        cachedContentTokenCount,
+        ...(thoughtsTokenCount !== undefined ? { thoughtsTokenCount } : {}),
+      });
     }
   }, payload => payload.includes("usageMetadata") || (!servingModel && payload.includes("modelVersion")));
   // Fixed-size output blocks, so a highly compressible body cannot expand into one large buffer.

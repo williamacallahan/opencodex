@@ -34,7 +34,7 @@ import {
   recordAdapterReasoning,
   recordAdapterTier,
   sealRequestAttemptIdentity,
-  recordAttemptCredentialSource, notePendingUpstreamResponseHeaders,
+  recordAttemptCredentialSource, notePendingUpstreamResponseHeaders, noteAnthropicRecoveryAffinity,
 } from "../request-log";
 import { anthropicPoolCooldownResponse, clientCancelledResponse, readDisplaySafeErrorText } from "./core-errors";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
@@ -1406,10 +1406,10 @@ export async function prepareAdapterExchange(
           const admitted = await commitResolvedOAuthSelection(await anthropicRoutingFor(anthropicInstance).getAnthropicPoolAccessSnapshot(nextAccountId), { intent: "serve" });
           if (!admitted) throw new Error("OAuth selection changed during recovery");
           try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
-          transportState.anthropicPoolAccountId = admitted.accountId;
-          transportState.anthropicPoolFailovers += 1;
+          transportState.anthropicPoolAccountId = admitted.accountId; transportState.anthropicPoolFailovers += 1;
           route.provider = { ...route.provider, apiKey: admitted.accessToken };
           invalidateSameTargetRequest();
+          noteAnthropicRecoveryAffinity(logCtx, anthropicInstance, logCtx.provider, admitted.accountId, upstreamResponse.status, upstreamResponse.headers);
           logCtx.provider = formatAnthropicProviderForLog(anthropicInstance, admitted.accountId, config);
           logCtx.anthropicInstance = anthropicInstance;
           transportState.activeAdapter = resolveSelectionAdapter(

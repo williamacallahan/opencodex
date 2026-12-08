@@ -19,8 +19,10 @@
  * No token, account id or body content is logged or returned in an error message.
  */
 import type { OAuthAccessSnapshot } from "../oauth";
-import { anthropicRoutingFor } from "../oauth/anthropic-routing";
+import { anthropicRoutingFor, type AnthropicAccountSelection } from "../oauth/anthropic-routing";
 import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "../oauth/anthropic-model-routes";
+import type { CodexAffinityMove, CodexAffinityReason } from "../codex/routing";
+import { noteAnthropicRecoveryAffinity, noteAnthropicSelectionAffinity, type RequestLogContext } from "./request-log";
 import { configuredAnthropicInstance, type AnthropicInstanceId } from "../providers/anthropic-instance";
 import { resolveAnthropicMessagesUrl } from "../adapters/anthropic";
 import { routedProviderConfig } from "../router";
@@ -60,8 +62,10 @@ export interface NativeOAuthBinding {
   readonly config: OcxConfig;
   readonly manualSelectionGeneration: number;
   readonly affinityResetGeneration: number;
-  readonly affinityMove?: "reused" | "detour" | "new_bind" | "unbound";
-  readonly affinityReason?: "healthy" | "transient" | "no_conversation";
+  readonly affinityMove?: CodexAffinityMove;
+  readonly affinityReason?: CodexAffinityReason;
+  readonly returnedFromTransientDetourAccount?: string;
+  readonly poolMove?: { readonly from: string; readonly to: string; readonly cause: "pool_usage_limit" | "pool_transient_detour" };
 }
 
 /** The selection moved or became ineligible while resolving. Maps to a 409 retry. */
@@ -118,6 +122,9 @@ export interface NativeOAuthBindingOptions {
   candidateAccountId?: string;
   /** The account that served the original attempt, not a vote to change Active. */
   previousAccountId?: string;
+  previousLogProvider?: string;
+  recoveryStatus?: number;
+  recoveryHeaders?: Headers;
   /** Selection captured before asynchronous refusal classification or throttle wait. */
   expectedRecoverySelection?: Selection | null;
   expectedRecoveryRouteDecision?: AnthropicRouteDecision | null;
@@ -164,11 +171,14 @@ export async function resolveNativeOAuthBindingForInstance(
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
     const readOnlyOpt = options.readOnlyAffinity ? { readOnly: true } : undefined;
-    const accountId = recoveryAccountId
-      ?? await routing.resolveAnthropicDispatchAccountId(config, sessionKey, routeDecision, model, readOnlyOpt);
+    const dispatchSelection = recoveryAccountId
+      ? undefined
+      : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, readOnlyOpt);
     assertOwner();
     if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
-    const proposed = routing.resolveAnthropicAccountForSession(sessionKey, config, Date.now(), routeDecision, model, readOnlyOpt);
+    const proposed: AnthropicAccountSelection = dispatchSelection
+      ?? routing.resolveAnthropicAccountForSession(sessionKey, config, Date.now(), routeDecision, model, readOnlyOpt);
+    const accountId = recoveryAccountId ?? dispatchSelection!.accountId;
     if (!selection) continue;
     if (!routing.isAnthropicAccountAdmitted(accountId, { model, decision: routeDecision })) {
       throw new NativeOAuthSelectionChangedError();
@@ -210,22 +220,43 @@ export async function resolveNativeOAuthBindingForInstance(
       const row = getAccountCredentialWithStatus(instance, candidate.accountId);
       if (row && !row.paused && !row.needsReauth && row.credential.access === candidate.accessToken && credentialGeneration(row.credential) === candidate.generation) {
         const requiresAffinity = retainsAffinity || (retriesSameAccount && selection.accountId !== accountId);
-        const affinityMove: NativeOAuthBinding["affinityMove"] = !sessionKey
-          ? "unbound"
-          : retainsAffinity ? "reused"
-          : detours ? "detour"
-          : "new_bind";
-        const affinityReason: NativeOAuthBinding["affinityReason"] = !sessionKey
-          ? "no_conversation"
-          : detours ? "transient"
-          : "healthy";
-        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
+        const attribution: Pick<RequestLogContext, "affinity" | "affinityReason" | "returnedFromTransientDetourAccount" | "poolMove"> = {};
+        if (recoveryAccountId !== undefined && !retriesSameAccount && options.recoveryStatus !== undefined) {
+          noteAnthropicRecoveryAffinity(attribution, instance, options.previousLogProvider, candidate.accountId, options.recoveryStatus, options.recoveryHeaders);
+        } else {
+          noteAnthropicSelectionAffinity(attribution, instance, candidate.accountId, proposed, Boolean(sessionKey));
+        }
+        const binding: NativeOAuthBinding = {
+          instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId,
+          routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration,
+          ...(attribution.affinity ? { affinityMove: attribution.affinity } : {}),
+          ...(attribution.affinityReason ? { affinityReason: attribution.affinityReason } : {}),
+          ...(attribution.returnedFromTransientDetourAccount ? { returnedFromTransientDetourAccount: attribution.returnedFromTransientDetourAccount } : {}),
+          ...(attribution.poolMove ? { poolMove: attribution.poolMove } : {}),
+          ...(requiresAffinity ? { requiresAffinity: true } : {}),
+          ...(retriesSameAccount ? { sameAccountRetry: true } : {}),
+        };
         if (nativeOAuthBindingIsCurrent(binding)) return binding;
       }
       if (retriesSameAccount) throw new NativeOAuthSelectionChangedError();
     }
   }
   throw new NativeOAuthSelectionChangedError();
+}
+
+/** Apply the resolved OAuth binding's pool move and detour attribution to a request log context. */
+export function applyNativeOAuthBindingAttribution(
+  logCtx: Pick<RequestLogContext, "affinity" | "affinityReason" | "returnedFromTransientDetourAccount" | "poolMove">,
+  binding: NativeOAuthBinding,
+): void {
+  if (binding.affinityMove) logCtx.affinity = binding.affinityMove;
+  else delete logCtx.affinity;
+  if (binding.affinityReason) logCtx.affinityReason = binding.affinityReason;
+  else delete logCtx.affinityReason;
+  if (binding.returnedFromTransientDetourAccount) logCtx.returnedFromTransientDetourAccount = binding.returnedFromTransientDetourAccount;
+  else delete logCtx.returnedFromTransientDetourAccount;
+  if (binding.poolMove) logCtx.poolMove = binding.poolMove;
+  else delete logCtx.poolMove;
 }
 
 /**

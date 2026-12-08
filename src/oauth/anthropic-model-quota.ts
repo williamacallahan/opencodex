@@ -26,6 +26,7 @@ interface FamilyObservation { generation: string; seenAt: number; resetAt?: numb
 const keyFor = (id: string, family: string) => `${id}\0${family}`;
 function createAnthropicModelQuota(instance: AnthropicInstanceId) {
   let spentFamilies: Map<string, FamilyObservation> | undefined;
+  let exhaustedWindows: Map<string, string> | undefined;
   let familyGenerations: Map<string, number> | undefined;
   let nextFamilyGeneration = 1;
   let emptyGeneration = 0;
@@ -50,25 +51,52 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
   function observeAnthropicFamilyQuota(id: string, windows: ProviderQuotaWindow[], now: number, authoritative = false): void {
     const credential = getAccountCredential(instance, id);
     if (!credential) return;
-    if (!authoritative && !windows.some(window => window.scope === "model")) return;
-    bump(id);
+    const gen = credentialGeneration(credential);
+    if (exhaustedWindows) {
+      const prefix = `${id}\0`;
+      if (authoritative) for (const key of exhaustedWindows.keys()) if (key.startsWith(prefix)) {
+        const label = key.slice(prefix.length);
+        if (!windows.some(w => w.label === label && ((w.percent !== undefined && w.percent >= 100) || w.rejected))) exhaustedWindows.delete(key);
+      }
+    }
     const observations = spentFamilies ??= new Map();
-    // Read before an authoritative reading replaces the account's rows, so a still-spent window is not announced again.
     const alreadySpent = new Set([...observations.keys()].filter(key => key.startsWith(`${id}\0`)));
     if (authoritative) for (const key of observations.keys()) if (key.startsWith(`${id}\0`)) observations.delete(key);
+    let recordedRelease = false;
     for (const window of windows) {
-      if (window.scope !== "model") continue;
       const key = keyFor(id, window.label);
-      if (!window.rejected) { observations.delete(key); continue; }
-      // Once per spent window: this hold moves a session's requests for that family and has no other record.
-      if (!alreadySpent.has(key)) {
+      const reached100 = window.percent !== undefined && Number.isFinite(window.percent) && window.percent >= 100;
+      if (window.scope !== "model") {
+        if (reached100 || window.rejected) {
+          if (exhaustedWindows?.get(key) !== gen && !recordedRelease) {
+            recordPoolSeatRelease(formatPoolSeatProviderId(instance, id), now);
+            recordedRelease = true;
+          }
+          (exhaustedWindows ??= new Map()).set(key, gen);
+        } else {
+          exhaustedWindows?.delete(key);
+        }
+        continue;
+      }
+      if (!window.rejected && !reached100) { observations.delete(key); exhaustedWindows?.delete(key); continue; }
+      const wasExhausted = exhaustedWindows?.get(key) === gen;
+      if (window.rejected && !alreadySpent.has(key)) {
         console.warn(`[${instance}-pool] ${window.label} usage limit on ${fallbackCodexAccountLogLabel(id)};`
           + ` requests for ${window.label} models go to another account until it resets`);
         // The hold moves conversations off this seat exactly as a 429 does, so a later move names it as its cause.
+        if (!wasExhausted && !recordedRelease) {
+          recordPoolSeatRelease(formatPoolSeatProviderId(instance, id), now);
+          recordedRelease = true;
+        }
+      } else if (!alreadySpent.has(key) && !wasExhausted && !recordedRelease) {
         recordPoolSeatRelease(formatPoolSeatProviderId(instance, id), now);
+        recordedRelease = true;
       }
-      observations.set(key, { generation: credentialGeneration(credential), seenAt: now, resetAt: window.resetAt, busy: false });
+      if (reached100 || window.rejected) (exhaustedWindows ??= new Map()).set(key, gen);
+      if (window.rejected) observations.set(key, { generation: gen, seenAt: now, resetAt: window.resetAt, busy: false });
+      else observations.delete(key);
     }
+    if (authoritative || windows.some(window => window.scope === "model")) bump(id);
   }
   function anthropicFamilyRejected(id: string, model?: string, now = Date.now()): boolean {
     const family = anthropicModelFamily(model);
@@ -95,6 +123,7 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     // A prior zero-generation claim must stay stale even after an identical account is re-added.
     emptyGeneration = nextFamilyGeneration++;
     spentFamilies = undefined;
+    exhaustedWindows = undefined;
     familyGenerations = undefined;
   }
   function reconcileAnthropicFamilyQuota(context: GenerationContext): number {
@@ -104,6 +133,10 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
       const id = key.slice(0, key.indexOf("\0"));
       if (context.oauthAccountKeys.has(`${instance}\0${id}`)) continue;
       spentFamilies!.delete(key); retired.add(id); removed++;
+    }
+    for (const [key] of exhaustedWindows ?? []) {
+      const id = key.slice(0, key.indexOf("\0"));
+      if (!context.oauthAccountKeys.has(`${instance}\0${id}`)) exhaustedWindows!.delete(key);
     }
     for (const id of familyGenerations?.keys() ?? []) {
       if (!context.oauthAccountKeys.has(`${instance}\0${id}`)) retired.add(id);

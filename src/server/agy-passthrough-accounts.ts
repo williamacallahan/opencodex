@@ -88,6 +88,8 @@ const sessionAffinity = new AgySessionAffinityStore();
 /** When each slot last sent an agy request to Google, with the pooled sign-in whose token it sent. */
 const lastServed = new Map<string, { at: number; login: string | undefined }>();
 const agyInFlightByAccountId = new Map<string, number>();
+const detourByDigest = new Map<string, { pinnedAccountId: string; detourAccountId: string }>();
+const MAX_DETOUR_DIGESTS = 4096;
 // A random start spreads callers after a restart instead of sending the first one to account zero.
 let rotationCursor = randomInt(1_000_000);
 
@@ -114,6 +116,8 @@ export type AgyAccountChoice =
 export interface AgyAccountDecisionMeta {
   readonly warmPinned?: boolean;
   readonly detour?: boolean;
+  readonly returnedFromDetourAccountId?: string;
+  readonly poolMove?: { readonly fromAccountId: string; readonly cause: "pool_usage_limit" | "pool_transient_detour" };
 }
 
 export interface AgyAccountRequest {
@@ -127,6 +131,56 @@ export interface AgyAccountRequest {
   readonly model?: string | undefined;
   /** Optional out-of-band callback for warm-pin / transient-detour attribution without altering `AgyAccountChoice`. */
   readonly onDecision?: (meta: AgyAccountDecisionMeta) => void;
+}
+
+function rememberDetour(digest: string, pinnedAccountId: string, detourAccountId: string): void {
+  if (pinnedAccountId === detourAccountId) return;
+  detourByDigest.delete(digest);
+  detourByDigest.set(digest, { pinnedAccountId, detourAccountId });
+  while (detourByDigest.size > MAX_DETOUR_DIGESTS) {
+    const oldest = detourByDigest.keys().next().value;
+    if (oldest === undefined) break;
+    detourByDigest.delete(oldest);
+  }
+}
+
+function consumeDetour(digest: string | undefined, pinnedAccountId: string): string | undefined {
+  if (!digest) return undefined;
+  const row = detourByDigest.get(digest);
+  detourByDigest.delete(digest);
+  return row && row.pinnedAccountId === pinnedAccountId ? row.detourAccountId : undefined;
+}
+
+/** Remember a transport-level transient detour on a warm-pinned session so returning home attributes properly. */
+export function noteAgyDetourForSession(session: string | undefined, pinnedAccountId: string, detourAccountId: string): void {
+  if (!session) return;
+  rememberDetour(agySessionDigest(session), pinnedAccountId, detourAccountId);
+}
+
+/** Move a cold session or caller pin onto the alternate account that succeeded after refresh or pre-header 503 failure. */
+export function rebindAgyFallbackAccount(args: {
+  readonly session: string | undefined;
+  readonly callerKey: string;
+  readonly fromAccountId: string;
+  readonly toAccountId: string;
+  readonly now?: number;
+}): void {
+  const now = args.now ?? Date.now();
+  const set = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY);
+  const roster = set?.accounts ?? [];
+  const accountSet = set ?? (roster.length > 0 ? { activeAccountId: roster[0]!.id, accounts: roster } : null);
+  if (args.session && accountSet) {
+    const digest = agySessionDigest(args.session);
+    const existing = sessionAffinity.get(digest, accountSet, now);
+    if (!existing || existing.accountId === args.fromAccountId) {
+      detourByDigest.delete(digest);
+      sessionAffinity.set(digest, args.toAccountId, accountSet, now);
+    }
+  }
+  const previousCaller = callerAccounts.get(args.callerKey);
+  if (previousCaller?.accountId === args.fromAccountId) {
+    rememberCaller(args.callerKey, args.toAccountId, now, Boolean(previousCaller.steered));
+  }
 }
 
 function rememberCaller(callerKey: string, accountId: string, now: number, steered = false): void {
@@ -378,7 +432,8 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && warmPinned
       && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
       sessionAffinity.set(digest!, pinned.accountId, accountSet, now);
-      request.onDecision?.({ warmPinned: true });
+      const returnedFromDetourAccountId = consumeDetour(digest, pinned.accountId);
+      request.onDecision?.({ warmPinned: true, ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) });
       return { kind: "account", accountId: pinned.accountId };
     }
     // A short transient RPM cooldown (no long hold, not spent) detours one turn without evicting the warm pin.
@@ -386,7 +441,8 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       && eligibleOwners.length > 0 && remainingAgyHoldSeconds(pinned.accountId, now) === undefined && !isSpent(pinned.accountId)) {
       const detourId = leastUsed(eligibleOwners, now, rosterById);
       if (detourId !== undefined) {
-        request.onDecision?.({ detour: true });
+        rememberDetour(digest!, pinned.accountId, detourId);
+        request.onDecision?.({ detour: true, poolMove: { fromAccountId: pinned.accountId, cause: "pool_transient_detour" } });
         return { kind: "account", accountId: detourId };
       }
     }
@@ -399,17 +455,33 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       return { kind: "account", accountId: callerAccount };
     }
     // Cache-expired bound sessions (30m–24h) rebalance only by the 10pp rule and never spend manual active-account picks.
-    if (pinned && eligibleOwnerSet.has(pinned.accountId)) {
-      const accountId = rebalancedAccount(pinned.accountId, eligibleOwners.filter(id => id !== pinned.accountId), now, rosterById);
-      if (accountId !== pinned.accountId) recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+    if (pinned && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
+      const accountId = eligibleOwners.length === 0
+        ? pinned.accountId
+        : rebalancedAccount(pinned.accountId, eligibleOwners.filter(id => id !== pinned.accountId), now, rosterById);
+      const returnedFrom = consumeDetour(digest, pinned.accountId);
+      if (accountId !== pinned.accountId) {
+        recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+        request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
+      } else if (returnedFrom) {
+        request.onDecision?.({ returnedFromDetourAccountId: returnedFrom });
+      }
       sessionAffinity.set(digest!, accountId, accountSet, now);
       return { kind: "account", accountId };
     }
+    const detourFrom = pinned ? consumeDetour(digest, pinned.accountId) : undefined;
+    const evictedPinnedFrom = pinned && usable(pinned.accountId) && ownerIds.has(pinned.accountId)
+      ? (detourFrom ?? pinned.accountId)
+      : undefined;
     const manualId = takeAgyManualSelection(accountSet, eligibleOwners, eligibleSet, isSpent);
     if (manualId !== undefined) {
       if (digest) sessionAffinity.set(digest, manualId, accountSet, now);
       if (digest === undefined || callerEntry?.steered === true || callerAccount === undefined) {
         rememberCaller(request.callerKey, manualId, now, digest === undefined);
+      }
+      if (evictedPinnedFrom && evictedPinnedFrom !== manualId && pinned) {
+        recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+        request.onDecision?.({ poolMove: { fromAccountId: evictedPinnedFrom, cause: "pool_usage_limit" } });
       }
       return { kind: "account", accountId: manualId };
     }
@@ -418,6 +490,10 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (!ownerId) return { kind: "project-account-unavailable" };
     if (digest) sessionAffinity.set(digest, ownerId, accountSet, now);
     if (digest === undefined || callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, ownerId, now);
+    if (evictedPinnedFrom && evictedPinnedFrom !== ownerId && pinned) {
+      recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+      request.onDecision?.({ poolMove: { fromAccountId: evictedPinnedFrom, cause: "pool_usage_limit" } });
+    }
     return { kind: "account", accountId: ownerId };
   }
 
@@ -425,13 +501,22 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && (warmPinned || !request.mayRotate)
       && (request.mayRotate ? eligibleSet.has(pinned.accountId) : usable(pinned.accountId))) {
       sessionAffinity.set(digest, pinned.accountId, accountSet, now);
-      if (warmPinned) request.onDecision?.({ warmPinned: true });
+      const returnedFromDetourAccountId = consumeDetour(digest, pinned.accountId);
+      if (warmPinned || returnedFromDetourAccountId) {
+        request.onDecision?.({ ...(warmPinned ? { warmPinned: true } : {}), ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) });
+      }
       return { kind: "account", accountId: pinned.accountId };
     }
     if (pinned && eligibleSet.has(pinned.accountId)) {
       const sameProject = sameProjectEligible(pinned.accountId, rosterById, eligible);
       const accountId = rebalancedAccount(pinned.accountId, sameProject, now, rosterById);
-      if (accountId !== pinned.accountId) recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+      const returnedFrom = consumeDetour(digest, pinned.accountId);
+      if (accountId !== pinned.accountId) {
+        recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+        request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
+      } else if (returnedFrom) {
+        request.onDecision?.({ returnedFromDetourAccountId: returnedFrom });
+      }
       sessionAffinity.set(digest, accountId, accountSet, now);
       return { kind: "account", accountId };
     }
@@ -442,10 +527,16 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       sessionAffinity.set(digest, callerAccount, accountSet, now);
       return { kind: "account", accountId: callerAccount };
     }
+    const detourFrom = pinned ? consumeDetour(digest, pinned.accountId) : undefined;
+    const evictedPinnedFrom = pinned && usable(pinned.accountId) ? (detourFrom ?? pinned.accountId) : undefined;
     const manualId = takeAgyManualSelection(accountSet, eligible, eligibleSet, isSpent);
     if (manualId !== undefined) {
       sessionAffinity.set(digest, manualId, accountSet, now);
       if (callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, manualId, now);
+      if (evictedPinnedFrom && evictedPinnedFrom !== manualId && pinned) {
+        recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+        request.onDecision?.({ poolMove: { fromAccountId: evictedPinnedFrom, cause: "pool_usage_limit" } });
+      }
       return { kind: "account", accountId: manualId };
     }
     const accountId = leastUsed(eligible, now, rosterById);
@@ -454,6 +545,10 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     }
     sessionAffinity.set(digest, accountId, accountSet, now);
     if (callerEntry?.steered === true || callerAccount === undefined) rememberCaller(request.callerKey, accountId, now);
+    if (evictedPinnedFrom && evictedPinnedFrom !== accountId && pinned) {
+      recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+      request.onDecision?.({ poolMove: { fromAccountId: evictedPinnedFrom, cause: "pool_usage_limit" } });
+    }
     return { kind: "account", accountId };
   }
 
@@ -570,6 +665,7 @@ export function resetAgyAccountState(options?: { readonly preservePersisted?: bo
   callerAccounts.clear();
   lastServed.clear();
   agyInFlightByAccountId.clear();
+  detourByDigest.clear();
   quotaRefusals.clear();
   heldUntil.clear();
   recheckRuns.clear();

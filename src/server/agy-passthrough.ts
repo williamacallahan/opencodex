@@ -37,8 +37,8 @@ import { attributePhysicalAttempt } from "./request-log-failure-attribution";
 import { decodeRequestBody } from "./request-decompress";
 import { noteAttemptProviderErrorType, recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import {
-  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgySent, releaseAgyHold, remainingAgyHoldSeconds,
-  type AgyAccountChoice,
+  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgyDetourForSession, noteAgySent, rebindAgyFallbackAccount, releaseAgyHold, remainingAgyHoldSeconds,
+  type AgyAccountChoice, type AgyAccountDecisionMeta,
 } from "./agy-passthrough-accounts";
 import {
   createSettledPassthroughBody,
@@ -735,7 +735,7 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
   // agy just read this account spent: hold it now, so its caller moves at the next turn instead of meeting a 429.
   // A reading that proves a held account has capacity again is the one thing that releases it early.
   const hold = agySpentHoldSeconds(accountId);
-  if (hold !== undefined) coolAgyAccount(config, accountId, extendAgyHold(accountId, hold));
+  if (hold !== undefined) coolAgyAccount(config, accountId, extendAgyHold(accountId, hold), null, true);
   else if (heldBefore && agyReadingShowsCapacity(accountId, spentBefore)) {
     releaseAgyHold(accountId);
     coolAgyAccount(config, accountId, 0);
@@ -748,12 +748,13 @@ function coolAgyAccount(
   accountId: string,
   retryAfterSeconds: number | null,
   requestedModelId: string | null = null,
+  forceSeatRelease = false,
 ): void {
   const poolRow: OcxProviderConfig = { adapter: "google", authMode: "oauth", baseUrl: REGISTRY_ORIGIN };
   const poolView: OcxConfig = { ...config, providers: { ...config.providers, [ANTIGRAVITY_OAUTH_STORE_KEY]: poolRow } };
   const now = Date.now();
   const longHold = retryAfterSeconds !== null && retryAfterSeconds > 60;
-  if (longHold) recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+  if (longHold || forceSeatRelease) recordPoolSeatRelease(oauthAccountLogLabel(accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
   const retryAfter = retryAfterSeconds === null ? null : String(retryAfterSeconds);
   const scopedModel = longHold ? null : requestedModelId;
   rotateGenericOAuthAccountOn429(poolView, ANTIGRAVITY_OAUTH_STORE_KEY, accountId, retryAfter, now, scopedModel, false);
@@ -772,7 +773,7 @@ async function holdSpentAccountOn429(copy: ReadableStream<Uint8Array>, contentEn
   const refusal = text !== undefined && isQuotaExhaustedBody(text)
     ? { statedSeconds: Number(extractGoogleRetryAfterSeconds(text)) || undefined } : undefined;
   const hold = agySpentHoldSeconds(accountId, Date.now(), refusal);
-  if (hold !== undefined) coolAgyAccount(config, accountId, extendAgyHold(accountId, hold));
+  if (hold !== undefined) coolAgyAccount(config, accountId, extendAgyHold(accountId, hold), null, true);
 }
 
 /**
@@ -979,7 +980,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }
     if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
 
-    let agyDecision: { readonly warmPinned?: boolean; readonly detour?: boolean } = {};
+    let agyDecision: AgyAccountDecisionMeta = {};
     const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
       project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist", session: body.session, model: body.model,
       onDecision: meta => { agyDecision = meta; },
@@ -997,15 +998,23 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     } catch {
       // A client that left during the refresh is a cancellation, not a pool failure.
       if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+      const failedAccountId = activeAccountId;
       const alternateId = parts.recheckRun === undefined
-        ? chooseAlternateAgyOwnerOnRefreshFailure(activeAccountId, project, body.model)
+        ? chooseAlternateAgyOwnerOnRefreshFailure(failedAccountId, project, body.model)
         : undefined;
       if (!alternateId) return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
       try {
         snapshot = await refreshOwner(alternateId);
         activeAccountId = alternateId;
         quotaLogin = agyLogin(activeAccountId);
-        agyDecision = { detour: true };
+        if (agyDecision.warmPinned || agyDecision.detour) {
+          const boundFrom = agyDecision.warmPinned ? failedAccountId : (agyDecision.poolMove?.fromAccountId ?? failedAccountId);
+          noteAgyDetourForSession(body.session, boundFrom, alternateId);
+          agyDecision = { detour: true, poolMove: { fromAccountId: boundFrom, cause: "pool_transient_detour" } };
+        } else {
+          rebindAgyFallbackAccount({ session: body.session, callerKey: caller, fromAccountId: failedAccountId, toAccountId: alternateId });
+          agyDecision = { detour: true, poolMove: { fromAccountId: failedAccountId, cause: "pool_transient_detour" } };
+        }
       } catch {
         if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
         return abandon(503, "could not refresh the chosen pooled Antigravity account; retry", "refresh-failed");
@@ -1024,12 +1033,28 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     let responseMask = createPassthroughMask(headers, snapshot.accessToken);
 
     const start = Date.now();
+    const accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
     const logCtx: RequestLogContext = {
       model: parts.method.slice("/v1internal:".length),
       provider: ANTIGRAVITY_OAUTH_STORE_KEY,
       cacheHistoryModel: null,
-      accountLogLabel: oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY),
-      ...(agyDecision.detour ? { affinity: "detour" as const, affinityReason: "transient" as const } : {}),
+      accountLogLabel,
+      ...(agyDecision.detour ? { affinity: "detour" as const, affinityReason: "transient" as const }
+        : agyDecision.warmPinned ? { affinity: "reused" as const, affinityReason: "healthy" as const }
+        : agyDecision.poolMove ? { affinity: "rebound" as const, affinityReason: "quota_headroom" as const }
+        : {}),
+      ...(agyDecision.returnedFromDetourAccountId && agyDecision.returnedFromDetourAccountId !== activeAccountId
+        ? { returnedFromTransientDetourAccount: oauthAccountLogLabel(agyDecision.returnedFromDetourAccountId, ANTIGRAVITY_OAUTH_STORE_KEY) }
+        : {}),
+      ...(agyDecision.poolMove && agyDecision.poolMove.fromAccountId !== activeAccountId
+        ? {
+          poolMove: {
+            from: oauthAccountLogLabel(agyDecision.poolMove.fromAccountId, ANTIGRAVITY_OAUTH_STORE_KEY),
+            to: accountLogLabel,
+            cause: agyDecision.poolMove.cause,
+          },
+        }
+        : {}),
       ...(ctx.requestMetrics ? { requestMetricsRecorder: ctx.requestMetrics } : {}),
       metricsProtocol,
       route: metricsProtocol === "agy_rpc" ? "/agy/rpc" : "/agy",
@@ -1170,6 +1195,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           // scopes Gemini implicit prompt caches per credential. Cold or sessionless calls rotate to another
           // healthy same-project seat when one is available.
           if (parts.recheckRun === undefined && !agyDecision.warmPinned) {
+            const previousAccountId = activeAccountId;
+            const previousLabel = logCtx.accountLogLabel;
             const alternateId = chooseAgy503RetryAccount(activeAccountId, project, body.model);
             if (alternateId) {
               try {
@@ -1180,9 +1207,18 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
                 headers.set("authorization", `Bearer ${snapshot.accessToken}`);
     if (wasRelayDecoded) headers.set("content-length", String(sendBytes.byteLength));
                 responseMask = createPassthroughMask(headers, snapshot.accessToken);
+                if (agyDecision.detour) {
+                  const boundFrom = agyDecision.poolMove?.fromAccountId;
+                  if (boundFrom) noteAgyDetourForSession(body.session, boundFrom, alternateId);
+                } else {
+                  rebindAgyFallbackAccount({ session: body.session, callerKey: caller, fromAccountId: previousAccountId, toAccountId: alternateId });
+                }
                 logCtx.accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
                 logCtx.affinity = "detour";
                 logCtx.affinityReason = "transient";
+                if (previousLabel && logCtx.accountLogLabel && previousLabel !== logCtx.accountLogLabel) {
+                  logCtx.poolMove = { from: logCtx.poolMove?.from ?? previousLabel, to: logCtx.accountLogLabel, cause: "pool_transient_detour" };
+                }
               } catch { /* fall back to retrying the current seat */ }
             }
           }

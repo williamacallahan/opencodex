@@ -4,12 +4,14 @@
  * attempt and on the row. `accountLogLabel` and the per-account summaries stay exactly as before.
  * Every credential is synthetic and any real network call fails the case.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promptCacheOutcomeLine, providerReportsNativeCache } from "../../src/server/prompt-cache-outcome";
 import { saveConfig } from "../../src/config";
-import { clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, formatAnthropicProviderForLog } from "../../src/oauth/anthropic-routing";
+import { clearPoolSeatReleases } from "../../src/lib/pool-seat-release";
+import { anthropicRoutingFor, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, formatAnthropicProviderForLog } from "../../src/oauth/anthropic-routing";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../src/oauth/store";
 import { clearUpstreamHostHealth } from "../../src/codex/upstream-host-health";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
@@ -251,6 +253,210 @@ describe("persisted account tags", () => {
     for (const surface of ["all", "codex"] as const) {
       expect(summarizeUsage(tagged, "all", 2_000, surface)).toEqual(summarizeUsage(tagged.map(strip), "all", 2_000, surface));
     }
+  });
+});
+
+describe("Anthropic account-move prompt_cache.outcome attribution", () => {
+  const CACHEABLE_MESSAGE = {
+    ...MESSAGE,
+    usage: { input_tokens: 2_048, cache_creation_input_tokens: 1_500, cache_read_input_tokens: 500, output_tokens: 8 },
+  };
+  const outcomeLinesFor = async (run: () => Promise<void>): Promise<string[]> => {
+    const captured: string[] = [];
+    const spy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      const text = args.map(String).join(" ");
+      if (text.includes("event=prompt_cache.outcome")) captured.push(text);
+    });
+    try { await run(); } finally { spy.mockRestore(); }
+    return captured;
+  };
+
+  for (const [path, native] of [["native Messages", true], ["translated Responses", false]] as const) {
+    test(`${path}: transient detour and return home report pool_transient_detour rather than credential_changed`, async () => {
+      clearPoolSeatReleases();
+      const ids = await seed(2);
+      const sessionId = `anthropic-detour-${native ? "native" : "translated"}-${crypto.randomUUID()}`;
+      let phase: "warm" | "overload" | "recovered" = "warm";
+      const config = poolConfig(() => {
+        if (native && phase === "overload" && sent.length === 2) {
+          return new Response(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }), {
+            status: 529, headers: { "content-type": "application/json" },
+          });
+        }
+        return Response.json(CACHEABLE_MESSAGE);
+      }, native);
+      const runTurn = async () => {
+        await Bun.sleep(3);
+        if (native) {
+          const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+            method: "POST", headers: { "content-type": "application/json", "x-session-id": sessionId },
+            body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 64, stream: false,
+              messages: [{ role: "user", content: "fixture question" }] }),
+          }), config, { model: "", provider: "" }, { requestId: `attr-n-${crypto.randomUUID()}`, start: Date.now() });
+          expect(response.status).toBe(200);
+          await response.text();
+          return undefined;
+        }
+        const logCtx: RequestLogContext = { model: "", provider: "" };
+        const start = Date.now();
+        const response = await handleResponses(new Request("http://localhost/v1/responses", {
+          method: "POST", headers: { "content-type": "application/json", session_id: sessionId },
+          body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "Answer briefly", stream: false }),
+        }), config, logCtx);
+        expect(response.status).toBe(200);
+        await response.text();
+        // Translated Responses sets logCtx.poolMove / returnedFromTransientDetourAccount; feed logCtx into outcome evaluation.
+        const finishedAt = Date.now();
+        return promptCacheOutcomeLine({
+          provider: logCtx.provider,
+          requestedModel: "anthropic/claude-sonnet-4-5",
+          servedModel: "claude-sonnet-4-5",
+          nativeCacheWire: providerReportsNativeCache(logCtx.provider, "anthropic", logCtx.nativeCacheProvider, logCtx.sentProvider),
+          usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+          usageStatus: "reported",
+          wireParsed: true,
+          succeeded: true,
+          startedAt: start,
+          finishedAt,
+          conversationId: sessionId,
+        }, { ...logCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+      };
+
+      const translatedLines: string[] = [];
+      const nativeLines = await outcomeLinesFor(async () => {
+        const line1 = await runTurn(); // Turn 1 on seat A
+        if (line1) translatedLines.push(line1);
+        phase = "overload";
+        if (!native) {
+          const { anthropicRatePolicyFor, clearAllAnthropicRatePauses } = await import("../../src/oauth/anthropic-rate-limit-policy");
+          anthropicRatePolicyFor("anthropic").pauseAnthropicRateAdmission(ids[0]!, Date.now() + 60_000);
+          const line2 = await runTurn(); // Turn 2 proactive detour to seat B
+          if (line2) translatedLines.push(line2);
+          clearAllAnthropicRatePauses();
+        } else {
+          await runTurn(); // Turn 2 hits 529 on seat A -> inline detour to seat B (200)
+        }
+        phase = "recovered";
+        const line3 = await runTurn(); // Turn 3 returns home to seat A
+        if (line3) translatedLines.push(line3);
+      });
+
+      const lines = native ? nativeLines : translatedLines;
+      expect(lines).toHaveLength(3);
+      expect(lines[1]).toContain(`provider_id=${formatAnthropicProviderForLog("anthropic", ids[1])}`);
+      expect(lines[1]).toContain("reuse_expectation=moved");
+      expect(lines[1]).toContain("account_move_cause=pool_transient_detour");
+      expect(lines[2]).toContain(`provider_id=${formatAnthropicProviderForLog("anthropic", ids[0])}`);
+      expect(lines[2]).toContain("reuse_expectation=moved");
+      expect(lines[2]).toContain("account_move_cause=pool_transient_detour");
+    });
+
+    test(`${path}: shared-quota 429 attributes pool_usage_limit while 403 refusal stays credential_changed`, async () => {
+      clearPoolSeatReleases();
+      const ids = await seed(2);
+      const sessionQuota = `anthropic-quota-${native ? "native" : "translated"}-${crypto.randomUUID()}`;
+      let mode: "ok" | "429" | "403" = "ok";
+      const config = poolConfig(sendCount => {
+        if (mode === "429" && sendCount === 2) return limited();
+        if (mode === "403" && sendCount === 4) {
+          return Response.json({
+            type: "error",
+            error: { type: "permission_error", code: "oauth_not_allowed_for_organization", message: "OAuth authentication is currently not allowed for this organization." },
+          }, { status: 403 });
+        }
+        return Response.json(CACHEABLE_MESSAGE);
+      }, native);
+      const runWithSession = async (session: string) => {
+        await Bun.sleep(3);
+        if (native) {
+          const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+            method: "POST", headers: { "content-type": "application/json", "x-session-id": session },
+            body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", max_tokens: 64, stream: false,
+              messages: [{ role: "user", content: "fixture question" }] }),
+          }), config, { model: "", provider: "" }, { requestId: `quota-n-${crypto.randomUUID()}`, start: Date.now() });
+          expect(response.status).toBe(200);
+          await response.text();
+          return undefined;
+        }
+        const logCtx: RequestLogContext = { model: "", provider: "" };
+        const start = Date.now();
+        const response = await handleResponses(new Request("http://localhost/v1/responses", {
+          method: "POST", headers: { "content-type": "application/json", session_id: session },
+          body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "Answer briefly", stream: false }),
+        }), config, logCtx);
+        expect(response.status).toBe(200);
+        await response.text();
+        return promptCacheOutcomeLine({
+          provider: logCtx.provider,
+          requestedModel: "anthropic/claude-sonnet-4-5",
+          servedModel: "claude-sonnet-4-5",
+          nativeCacheWire: providerReportsNativeCache(logCtx.provider, "anthropic", logCtx.nativeCacheProvider, logCtx.sentProvider),
+          usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+          usageStatus: "reported",
+          wireParsed: true,
+          succeeded: true,
+          startedAt: start,
+          finishedAt: Date.now(),
+          conversationId: session,
+        }, { ...logCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+      };
+
+      const translatedLines: string[] = [];
+      const nativeLines = await outcomeLinesFor(async () => {
+        const line1 = await runWithSession(sessionQuota); // Turn 1 on seat A
+        if (line1) translatedLines.push(line1);
+        mode = "429";
+        const line2 = await runWithSession(sessionQuota); // Turn 2 429 on seat A -> seat B
+        if (line2) translatedLines.push(line2);
+        anthropicRoutingFor("anthropic").clearAnthropicAccountCooldown(ids[0]!);
+        mode = "403";
+        const line3 = await runWithSession(sessionQuota); // Turn 3 bound on seat B -> 403 -> moves to seat A
+        if (line3) translatedLines.push(line3);
+      });
+
+      const lines = native ? nativeLines : translatedLines;
+      expect(lines).toHaveLength(3);
+      expect(lines[1]).toContain("account_move_cause=pool_usage_limit");
+      expect(lines[2]).toContain("account_move_cause=credential_changed");
+    });
+  }
+
+  test("translated Responses with pool disabled: reactive 429 failover still attributes pool_usage_limit", async () => {
+    clearPoolSeatReleases();
+    const ids = await seed(2);
+    const session = `anthropic-reactive-pool-off-${crypto.randomUUID()}`;
+    const config = poolConfig(sendCount => sendCount === 2 ? limited() : Response.json(CACHEABLE_MESSAGE), false, false);
+    const runTurn = async () => {
+      await Bun.sleep(3);
+      const logCtx: RequestLogContext = { model: "", provider: "" };
+      const start = Date.now();
+      const response = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json", session_id: session },
+        body: JSON.stringify({ model: "anthropic/claude-sonnet-4-5", input: "Answer briefly", stream: false }),
+      }), config, logCtx);
+      expect(response.status).toBe(200);
+      await response.text();
+      return promptCacheOutcomeLine({
+        provider: logCtx.provider,
+        requestedModel: "anthropic/claude-sonnet-4-5",
+        servedModel: "claude-sonnet-4-5",
+        nativeCacheWire: providerReportsNativeCache(logCtx.provider, "anthropic", logCtx.nativeCacheProvider, logCtx.sentProvider),
+        usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+        usageStatus: "reported",
+        wireParsed: true,
+        succeeded: true,
+        startedAt: start,
+        finishedAt: Date.now(),
+        conversationId: session,
+      }, { ...logCtx, cacheHistoryModel: "claude-sonnet-4-5" });
+    };
+
+    const line1 = await runTurn();
+    const line2 = await runTurn();
+    expect(line1).toContain("provider_id=anthropic");
+    expect(line2).toContain(`provider_id=${formatAnthropicProviderForLog("anthropic", ids[1])}`);
+    expect(line2).toContain("reuse_expectation=moved");
+    expect(line2).toContain("account_move_cause=pool_usage_limit");
   });
 });
 

@@ -1,4 +1,9 @@
 import { ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
+import type { CodexAffinityMove, CodexAffinityReason } from "../codex/routing";
+import { formatPoolSeatProviderId } from "../oauth/anthropic-model-quota";
+import { classifyAnthropic429 } from "../oauth/anthropic-rate-limit-policy";
+import type { AnthropicAccountSelection } from "../oauth/anthropic-routing";
+import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { anthropicAccountTag } from "../providers/label";
 import { isCodexUsageAccountLogLabel, type PersistedUsageAttempt } from "../usage/log";
 
@@ -56,4 +61,102 @@ export function sealRequestAttemptIdentity(
   if (attempt.accountLogLabel === undefined && isCodexUsageAccountLogLabel(accountLogLabel)) {
     attempt.accountLogLabel = accountLogLabel;
   }
+}
+
+export interface AnthropicAttributionTarget {
+  affinity?: CodexAffinityMove;
+  affinityReason?: CodexAffinityReason;
+  returnedFromTransientDetourAccount?: string;
+  poolMove?: { from: string; to: string; cause: "pool_usage_limit" | "pool_transient_detour" };
+}
+
+/** Stamp pool move and detour return provenance for an Anthropic account selection. */
+export function noteAnthropicSelectionAffinity(
+  target: AnthropicAttributionTarget,
+  instance: AnthropicInstanceId,
+  accountId: string,
+  selection: AnthropicAccountSelection,
+  hasConversation: boolean,
+): void {
+  const to = formatPoolSeatProviderId(instance, accountId);
+  delete target.returnedFromTransientDetourAccount;
+  delete target.poolMove;
+  if (!hasConversation) {
+    target.affinity = "unbound";
+    target.affinityReason = "no_conversation";
+    return;
+  }
+  if (selection.detour) {
+    target.affinity = "detour";
+    target.affinityReason = "transient";
+    if (selection.poolMove && selection.poolMove.fromAccountId !== accountId) {
+      target.poolMove = {
+        from: formatPoolSeatProviderId(instance, selection.poolMove.fromAccountId),
+        to,
+        cause: selection.poolMove.cause,
+      };
+    }
+    return;
+  }
+  if (selection.poolMove && selection.poolMove.fromAccountId !== accountId) {
+    target.affinity = "rebound";
+    target.affinityReason = selection.reason === "lowest-usage" || selection.reason === "fill-first" || selection.reason === "round-robin"
+      ? "quota_headroom"
+      : "quota_refusal";
+    target.poolMove = {
+      from: formatPoolSeatProviderId(instance, selection.poolMove.fromAccountId),
+      to,
+      cause: selection.poolMove.cause,
+    };
+    return;
+  }
+  if (selection.reason === "affinity") {
+    target.affinity = "reused";
+    target.affinityReason = "healthy";
+    if (selection.returnedFromDetourAccountId && selection.returnedFromDetourAccountId !== accountId) {
+      target.returnedFromTransientDetourAccount = formatPoolSeatProviderId(instance, selection.returnedFromDetourAccountId);
+    }
+    return;
+  }
+  target.affinity = "new_bind";
+  target.affinityReason = "healthy";
+}
+
+/** Stamp pool move provenance when an Anthropic send rotates inline after an upstream refusal. */
+export function noteAnthropicRecoveryAffinity(
+  target: AnthropicAttributionTarget,
+  instance: AnthropicInstanceId,
+  previousProvider: string | undefined,
+  nextAccountId: string,
+  responseStatus: number,
+  headers?: Pick<Headers, "get">,
+): void {
+  const to = formatPoolSeatProviderId(instance, nextAccountId);
+  const from = target.poolMove?.from ?? previousProvider;
+  delete target.returnedFromTransientDetourAccount;
+  delete target.poolMove;
+  if (responseStatus === 529) {
+    target.affinity = "detour";
+    target.affinityReason = "transient";
+    if (from && from !== to) {
+      target.poolMove = { from, to, cause: "pool_transient_detour" };
+    }
+    return;
+  }
+  if (responseStatus === 429) {
+    const cause = headers && classifyAnthropic429(headers) !== "shared-quota" ? "pool_transient_detour" : "pool_usage_limit";
+    if (cause === "pool_transient_detour") {
+      target.affinity = "detour";
+      target.affinityReason = "transient";
+    } else {
+      target.affinity = "rebound";
+      target.affinityReason = "quota_refusal";
+    }
+    if (from && from !== to) {
+      target.poolMove = { from, to, cause };
+    }
+    return;
+  }
+  target.affinity = "rebound";
+  target.affinityReason = "unusable";
 }
