@@ -82,10 +82,17 @@ export function describeAnthropicSelectionAffinity(
   hasConversation: boolean,
 ): { readonly affinity: CodexAffinityMove; readonly affinityReason: CodexAffinityReason } {
   if (!hasConversation) return { affinity: "unbound", affinityReason: "no_conversation" };
-  if (selection.detour) return { affinity: "detour", affinityReason: "transient" };
+  const quotaHeadroom = selection.reason === "lowest-usage" || selection.reason === "fill-first" || selection.reason === "round-robin";
+  if (selection.unusable) return { affinity: selection.detour ? "detour" : "rebound", affinityReason: "unusable" };
+  if (selection.detour) {
+    if (selection.poolMove?.cause === "pool_usage_limit") {
+      return { affinity: "detour", affinityReason: quotaHeadroom ? "quota_headroom" : "quota_refusal" };
+    }
+    return { affinity: "detour", affinityReason: "transient" };
+  }
   if (selection.reason === "affinity") return { affinity: "reused", affinityReason: "healthy" };
   if (selection.poolMove && selection.poolMove.fromAccountId !== accountId) {
-    const quotaHeadroom = selection.reason === "lowest-usage" || selection.reason === "fill-first" || selection.reason === "round-robin";
+    if (selection.poolMove.cause === "pool_transient_detour") return { affinity: "rebound", affinityReason: "transient" };
     return { affinity: "rebound", affinityReason: quotaHeadroom ? "quota_headroom" : "quota_refusal" };
   }
   return { affinity: "new_bind", affinityReason: "healthy" };

@@ -131,9 +131,9 @@ export interface NativeOAuthBindingOptions {
   expectedRecoverySelection?: Selection | null;
   expectedRecoveryRouteDecision?: AnthropicRouteDecision | null;
   expectedAffinityResetGeneration?: number;
-  /** Read parent session affinity without touching, binding, or mutating store/RR state (count_tokens, subagents). */
+  /** Read parent session affinity without touching, binding, or mutating base/store/RR state (count_tokens, subagents). */
   readOnlyAffinity?: boolean;
-  /** Allow binding a missing/retired per-family override even while `readOnlyAffinity` keeps parent base affinity read-only (real subagents, never count_tokens). */
+  /** Allow binding/retiring per-family overrides even while `readOnlyAffinity` keeps parent base affinity read-only (real subagents, never count_tokens). */
   allowFamilyAffinityBind?: boolean;
 }
 
@@ -174,10 +174,12 @@ export async function resolveNativeOAuthBindingForInstance(
       || JSON.stringify(options.expectedRecoveryRouteDecision) === JSON.stringify(routeDecision);
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
-    const readOnlyOpt = options.readOnlyAffinity ? { readOnly: true } : undefined;
+    const routingOpts = options.readOnlyAffinity
+      ? { readOnly: true, ...(options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : {}) }
+      : undefined;
     const dispatchSelection = recoveryAccountId
       ? undefined
-      : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, readOnlyOpt);
+      : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, routingOpts);
     assertOwner();
     if (!routeIsCurrent(instance, config, model, routeDecision)) continue;
     const proposed: AnthropicAccountSelection = dispatchSelection
@@ -233,7 +235,9 @@ export async function resolveNativeOAuthBindingForInstance(
           affinityReason = "no_conversation";
         } else if (detours && affinityMove !== "detour") {
           affinityMove = "detour";
-          affinityReason = "transient";
+          if (affinityReason !== "quota_headroom" && affinityReason !== "quota_refusal" && affinityReason !== "unusable") {
+            affinityReason = "transient";
+          }
         }
         let poolMove: AnthropicPoolMove | undefined = proposed.poolMove && proposed.poolMove.fromAccountId !== candidate.accountId
           ? proposed.poolMove

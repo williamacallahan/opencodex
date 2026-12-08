@@ -11,7 +11,8 @@ import { join } from "node:path";
 import { promptCacheOutcomeLine, providerReportsNativeCache } from "../../src/server/prompt-cache-outcome";
 import { saveConfig } from "../../src/config";
 import { clearPoolSeatReleases } from "../../src/lib/pool-seat-release";
-import { anthropicRoutingFor, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, formatAnthropicProviderForLog } from "../../src/oauth/anthropic-routing";
+import { anthropicRoutingFor, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, formatAnthropicProviderForLog, recordAnthropicAccount429 } from "../../src/oauth/anthropic-routing";
+import { clearAccountQuotaCache, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../src/oauth/store";
 import { clearUpstreamHostHealth } from "../../src/codex/upstream-host-health";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
@@ -59,6 +60,7 @@ afterEach(() => {
     expect(unexpectedFetches).toBe(0);
   } finally {
     clearAnthropicAccountPoolState();
+    clearAccountQuotaCache();
     clearUpstreamHostHealth();
     forgetAnthropicFailoverQuorum();
     clearResponseStateForTests();
@@ -688,6 +690,89 @@ describe("Anthropic account-move prompt_cache.outcome attribution", () => {
     }, { ...req2LogCtx, cacheHistoryModel: "claude-sonnet-4-5" });
     expect(outcome).toContain("account_move_cause=pool_usage_limit");
     expect(outcome).toContain("reuse_expectation=moved");
+  });
+
+  test("native Messages: subagents retire 429-cooled Fable family seat to pool_usage_limit and pin sibling without touching base affinity", async () => {
+    clearPoolSeatReleases();
+    const ids = await seed(3);
+    const [a, b, c] = [ids[0]!, ids[1]!, ids[2]!];
+    const pA = formatAnthropicProviderForLog("anthropic", a);
+    const session = `claude-fable-subagent-${crypto.randomUUID()}`;
+    const config = poolConfig(() => Response.json(MESSAGE), true);
+    config.anthropicAccountPool = { enabled: true, autoSwitchThreshold: 80, strategy: "fill-first", stickyLimit: 1 };
+    config.providers.anthropic!.models = ["claude-sonnet-4-5", "claude-fable-5-2"];
+    saveConfig(config);
+    setCachedProviderAccountQuotaForTests("anthropic", a, {
+      fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+    });
+    setCachedProviderAccountQuotaForTests("anthropic", b, { fiveHourPercent: 25, weeklyPercent: 25 });
+    setCachedProviderAccountQuotaForTests("anthropic", c, { fiveHourPercent: 10, weeklyPercent: 10 });
+
+    const callTurn = async (modelId: string, agentId?: string) => {
+      const logCtx: RequestLogContext = { model: "", provider: "" };
+      const start = Date.now();
+      const res = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "claude-cli/2.1.0",
+          "x-claude-code-session-id": session,
+          ...(agentId ? { "x-claude-code-agent-id": agentId } : {}),
+        },
+        body: JSON.stringify({ model: modelId, max_tokens: 64, stream: false, messages: [{ role: "user", content: "turn" }] }),
+      }), config, logCtx, { requestId: crypto.randomUUID(), start });
+      expect(res.status).toBe(200);
+      await res.text();
+      return { logCtx, start, end: Date.now() };
+    };
+
+    // Main loop establishes Sonnet affinity on `a` and Fable family affinity on `firstFable`.
+    const mainSonnet = await callTurn("claude-sonnet-4-5");
+    expect(mainSonnet.logCtx.provider).toBe(pA);
+    const mainFable = await callTurn("claude-fable-5-2");
+    const firstFable = ids.find(id => formatAnthropicProviderForLog("anthropic", id) === mainFable.logCtx.provider)!;
+    const secondFable = ids.find(id => id !== a && id !== firstFable)!;
+    const [pFirstFable, pSecondFable] = [
+      formatAnthropicProviderForLog("anthropic", firstFable),
+      formatAnthropicProviderForLog("anthropic", secondFable),
+    ];
+    expect(firstFable).not.toBe(a);
+
+    // Seat `firstFable` hits a 429 usage limit before subagent-1 runs.
+    expect(recordAnthropicAccount429(config, firstFable, "120", Date.now(), new Headers({ "anthropic-ratelimit-unified-5h-status": "rejected" }))).toBe(true);
+
+    // Subagent-1 detours to `secondFable` and pins `secondFable` in familyRows, carrying pool_usage_limit.
+    const sub1 = await callTurn("claude-fable-5-2", "sub-agent-1");
+    expect(sub1.logCtx.provider).toBe(pSecondFable);
+    expect(sub1.logCtx.affinity).toBe("detour");
+    expect(sub1.logCtx.affinityReason).toBe("quota_headroom");
+    expect(sub1.logCtx.poolMove?.cause).toBe("pool_usage_limit");
+    expect(sub1.logCtx.poolMove?.to).toBe(pSecondFable);
+
+    // Even when prompt_cache.outcome compares against a predecessor on `firstFable`, cause must be pool_usage_limit (never pool_transient_detour).
+    promptCacheOutcomeLine({
+      provider: pFirstFable, requestedModel: "claude-fable-5-2", servedModel: "claude-fable-5-2", nativeCacheWire: true,
+      usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+      usageStatus: "reported", wireParsed: true, succeeded: true, startedAt: sub1.start - 500, finishedAt: sub1.start - 200,
+      conversationId: session,
+    }, { ...mainFable.logCtx, claudeRequestShape: sub1.logCtx.claudeRequestShape, provider: pFirstFable, cacheHistoryModel: "claude-fable-5-2" });
+    const sub1Outcome = promptCacheOutcomeLine({
+      provider: sub1.logCtx.provider, requestedModel: "claude-fable-5-2", servedModel: "claude-fable-5-2", nativeCacheWire: true,
+      usage: { inputTokens: 2_048, cacheCreationInputTokens: 1_500, cacheReadInputTokens: 500, outputTokens: 8 },
+      usageStatus: "reported", wireParsed: true, succeeded: true, startedAt: sub1.start, finishedAt: sub1.end,
+      conversationId: session,
+    }, { ...sub1.logCtx, cacheHistoryModel: "claude-fable-5-2" });
+    expect(sub1Outcome).toContain("account_move_cause=pool_usage_limit");
+    expect(sub1Outcome).not.toContain("pool_transient_detour");
+
+    // Sibling subagent-2 hits `secondFable` directly as reused, while main Sonnet remains bound on `a`.
+    const sub2 = await callTurn("claude-fable-5-2", "sub-agent-2");
+    expect(sub2.logCtx.provider).toBe(pSecondFable);
+    expect(sub2.logCtx.affinity).toBe("reused");
+    expect(sub2.logCtx.poolMove).toBeUndefined();
+    const mainSonnetAfter = await callTurn("claude-sonnet-4-5");
+    expect(mainSonnetAfter.logCtx.provider).toBe(pA);
+    expect(mainSonnetAfter.logCtx.affinity).toBe("reused");
   });
 });
 

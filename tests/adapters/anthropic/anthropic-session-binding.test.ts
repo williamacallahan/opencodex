@@ -7,7 +7,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
-import { captureOAuthAccountSelection, getAccountSet, saveCredential, setActiveAccount, upsertCredentialByEmailSlot, upsertCredentialByIdentity } from "../../../src/oauth/store";
+import { captureOAuthAccountSelection, getAccountCredential, getAccountSet, saveAccountCredential, saveCredential, setActiveAccount, upsertCredentialByEmailSlot, upsertCredentialByIdentity } from "../../../src/oauth/store";
 import {
   anthropicRoutingFor, bindAnthropicSessionAffinity, clearAnthropicAccountPoolState, promoteAnthropicActiveAccount,
   recordAnthropicAccount429, resolveAnthropicAccountForSession, type AnthropicCommitIntent,
@@ -383,6 +383,64 @@ test("resolveNativeOAuthBindingForInstance records detour origin and poolMove ac
   expect(rrDetour.poolMove).toEqual({ fromAccountId: a!, cause: "pool_transient_detour" });
   expect(resolveAnthropicAccountForSession(SESSION, rrConfig, Date.now(), null, "claude-sonnet-4-5", { readOnly: true }))
     .toMatchObject({ accountId: a!, reason: "affinity", poolMove: { fromAccountId: c!, cause: "pool_transient_detour" } });
+});
+
+test("429 quota cooldown on familyRows preserves pool_usage_limit, lets subagents retire/pin familyRows, and flags unusable seats", async () => {
+  const [a, b, c] = await seed(3);
+  const config = poolConfig({ enabled: true, strategy: "fill-first", autoSwitchThreshold: 80, stickyLimit: 1 });
+  const now = Date.now();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  setCachedProviderAccountQuotaForTests("anthropic", c!, { fiveHourPercent: 15, weeklyPercent: 15 });
+
+  // Main session owns `a` and Fable family binding sits on `b`.
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "serve" })).not.toBeNull();
+  expect(resolveAnthropicAccountForSession(SESSION, config, now, null, "claude-fable-5-2", { readOnly: true }))
+    .toMatchObject({ accountId: b!, reason: "affinity" });
+
+  // Usage-limit 429 cools `b`, and even if `familyRows` still points at `b` (`stillUsable === false`),
+  // count_tokens readOnly must NOT drop `pool_usage_limit` or downgrade to `transient`.
+  expect(recordAnthropicAccount429(config, b!, "120", now, new Headers({ "anthropic-ratelimit-unified-5h-status": "rejected" }))).toBe(true);
+  anthropicRoutingFor("anthropic").bindAnthropicFamilyAffinity(SESSION, "claude-fable-5-2", b!, now);
+  const countTokensPick = resolveAnthropicAccountForSession(SESSION, config, now + 1, null, "claude-fable-5-2", { readOnly: true });
+  expect(countTokensPick).toMatchObject({
+    accountId: c!, detour: true, familyAffinityBind: true,
+    poolMove: { fromAccountId: b!, cause: "pool_usage_limit" },
+  });
+  const { describeAnthropicSelectionAffinity } = await import("../../../src/server/request-log-account-rotation");
+  expect(describeAnthropicSelectionAffinity(countTokensPick, c!, true)).toEqual({
+    affinity: "detour", affinityReason: "quota_headroom",
+  });
+
+  // Subagent (`readOnly: true, allowFamilyAffinityBind: true`) retires exhausted `b` and pins `c` without moving base affinity `a`.
+  const { resolveNativeOAuthBindingForInstance } = await import("../../../src/server/messages-native-oauth");
+  const subBinding = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-fable-5-2", readOnlyAffinity: true, allowFamilyAffinityBind: true,
+  });
+  expect(subBinding.snapshot.accountId).toBe(c!);
+  expect(subBinding.affinityMove).toBe("detour");
+  expect(subBinding.affinityReason).toBe("quota_headroom");
+  expect(subBinding.poolMove).toEqual({ fromAccountId: b!, cause: "pool_usage_limit" });
+
+  // Next Fable turn reuses pinned `c` directly while Sonnet stays on untouched parent seat `a`.
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 2, null, "claude-fable-5-2", { readOnly: true }))
+    .toMatchObject({ accountId: c!, reason: "affinity" });
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 2, null, "claude-sonnet-4-5", { readOnly: true }))
+    .toMatchObject({ accountId: a!, reason: "affinity" });
+
+  // An expired unrefreshable local-cli family seat (`reason: "credential"`) sets `unusable: true` and never masquerades as transient.
+  await setActiveAccount("anthropic", a!);
+  const credC = getAccountCredential("anthropic", c!)!;
+  expect(await saveAccountCredential("anthropic", c!, { ...credC, source: "local-cli", expires: 0 })).toBe(true);
+  const unusablePick = resolveAnthropicAccountForSession(SESSION, config, now + 3, null, "claude-fable-5-2", { readOnly: true });
+  expect(unusablePick).toMatchObject({ accountId: a!, unusable: true });
+  expect(unusablePick.poolMove).toBeUndefined();
+  expect(describeAnthropicSelectionAffinity(unusablePick, unusablePick.accountId!, true)).toEqual({
+    affinity: "rebound", affinityReason: "unusable",
+  });
 });
 
 test("subagent family detour binds missing family affinity without moving base affinity, while count_tokens stays read-only", async () => {
