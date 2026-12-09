@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect } from "bun:test";
 import { appendFileSync } from "node:fs";
+import { join } from "node:path";
 import { format } from "node:util";
 import allowlistData from "../fixtures/operator-log-allowlist.json";
 import { type ConsoleLevel } from "./captured-console";
-import { judgeOperatorLine, operatorLogFamilyOf } from "./operator-log-families";
+import { judgeOperatorLine, operatorLogFamilyOf, productCallerFamily } from "./operator-log-families";
 
 /**
  * The suite-level default for the operator logs a test provokes without capturing them itself.
@@ -52,14 +53,36 @@ function record(level: ConsoleLevel, family: string | undefined, line: string, f
   } catch { /* recording is a maintenance aid; a failed append never changes a test */ }
 }
 
+const repoRoot = join(import.meta.dir, "..", "..").replaceAll("\\", "/");
+const THIS_FILE = "suite-operator-log-default.ts";
+
+/** The repository-relative path of the code that called `console`, or undefined outside the repository. */
+function callerPath(): string | undefined {
+  const frames = (new Error().stack ?? "").split("\n").slice(1);
+  for (const frame of frames) {
+    const normalized = frame.replaceAll("\\", "/");
+    if (normalized.includes(THIS_FILE)) continue;
+    const at = normalized.indexOf(`${repoRoot}/`);
+    if (at === -1) continue;
+    const rest = normalized.slice(at + repoRoot.length + 1);
+    const end = rest.search(/:\d+:\d+\)?$/);
+    return end === -1 ? undefined : rest.slice(0, end);
+  }
+  return undefined;
+}
+
 function wrap(level: ConsoleLevel): void {
   const original = console[level].bind(console);
   console[level] = (...args: unknown[]): void => {
-    const first = format(...args).split("\n", 1)[0] ?? "";
     const file = runningTestFile();
-    record(level, operatorLogFamilyOf(first), first, file);
+    // A nested `bun test` fixture (its own temp file) talks to its parent through stdout; it is
+    // not a repository test, so its console is left alone.
+    if (file === undefined) { original(...args); return; }
+    const first = format(...args).split("\n", 1)[0] ?? "";
+    const caller = callerPath();
+    record(level, operatorLogFamilyOf(first) ?? productCallerFamily(caller), first, file);
     if (recordPath) return;
-    const verdict = judgeOperatorLine(first, { inCase, file, allowlist });
+    const verdict = judgeOperatorLine(first, { inCase, file, allowlist }, caller);
     if (verdict.kind === "print") {
       original(...args);
       if (verdict.refusal) refused.push(`${level}: ${verdict.refusal}`);

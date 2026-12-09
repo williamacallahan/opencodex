@@ -101,7 +101,7 @@ describe("a refused first connection stays retryable (#8577)", () => {
 
   test("the lost answer and the lockout it causes are each logged once", async () => {
     const lines: string[] = [];
-    const info = spyOn(console, "info").mockImplementation((line: unknown) => { lines.push(String(line)); });
+    const info = spyOn(console, "warn").mockImplementation((line: unknown) => { lines.push(String(line)); });
     try {
       const run = await twoRefreshes(async () => { throw Object.assign(new TypeError("ECONNRESET"), { code: "ECONNRESET", path: TOKEN_URL, errno: 0 }); });
       await refreshAnthropicAccountWithLock("anthropic", run.id, OAUTH_PROVIDERS.anthropic!, run.credential).catch(() => undefined);

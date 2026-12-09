@@ -1056,9 +1056,12 @@ describe("recoverable connected key rotation", () => {
     process.env.OPENCODEX_CLAUDE_DESKTOP_CONFIG_DIR = join(home, "desktop");
     try {
       const errors: string[] = [];
+      const printed: string[] = [];
       const spy = spyOn(console, "error").mockImplementation(value => errors.push(String(value)));
+      const out = spyOn(console, "log").mockImplementation(value => printed.push(String(value)));
       try { expect(await handleConnectCommand(["status", "--json"], { lifecycleLockDeps: { lockPath: join(home, "lifecycle.sqlite") } })).toBe(0); }
-      finally { spy.mockRestore(); }
+      finally { spy.mockRestore(); out.mockRestore(); }
+      expect(JSON.parse(printed.join("\n")).state).toBe("connected");
       expect(existsSync(join(home, "service-api-token.prev"))).toBe(false);
       expect(readFileSync(join(home, "service-api-token"), "utf8").trim()).toBe(token);
       expect(errors.join(" ")).not.toContain(token);
@@ -1285,7 +1288,7 @@ function runDesktopLifecycleScenario(mode: string) {
       const d = desktopValue(), state = stateApi.readClientConnectionState();
       const token = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, "utf8").trim() : null;
       const r = store.readDesktopDisconnectReceipt();
-      console.log(JSON.stringify({ fixtureResult: {
+      process.stdout.write(JSON.stringify({ fixtureResult: {
         result, error, second, commits, aborts, desktopBeforeCommit, guardSeen, writesAfterGuard, cliRotation, codexSawPrepared, codexOutsideL,
         stateKind: state.kind, pending: state.kind === "connected" && !!state.value.pendingOperation,
         persistedOutcome: state.kind === "connected" && Object.hasOwn(state.value, "rotationOutcome"),
@@ -1299,7 +1302,7 @@ function runDesktopLifecycleScenario(mode: string) {
         catalogPrior: fs.existsSync(DEFAULT_CATALOG_PATH) && fs.readFileSync(DEFAULT_CATALOG_PATH, "utf8") === prior,
         receiptPhase: r.kind === "valid" ? r.value.phase : r.kind,
         statusInside, statusOutside, credentialZeroed: credential.every(byte => byte === 0),
-      }}));
+      }}) + "\\n");
     })();
   `;
   // spyOn is a test-runner API; execute this synthetic scenario as a real test,
@@ -1319,7 +1322,7 @@ function runDesktopLifecycleScenario(mode: string) {
       try {
         ${resolvedScript}
       } catch {
-        console.log(JSON.stringify({ fixtureFailure: fixtureFailurePhase }));
+        process.stdout.write(JSON.stringify({ fixtureFailure: fixtureFailurePhase }) + "\\n");
         throw new Error("client_fixture_" + fixtureFailurePhase);
       }
     }, { timeout: ${INTERNAL_DEADLINE_MS} });

@@ -111,4 +111,4 @@ for (const method of ["GET", "POST"] as const) {
   await attempt({}, [fake], "denied", "https://[fdfe:dcba:9876::1]/v1/models");
 }
 
-console.log("MIHOMO_RESULT=" + JSON.stringify({ ipv6Pinned, proxyBound, denied }));
+process.stdout.write("MIHOMO_RESULT=" + JSON.stringify({ ipv6Pinned, proxyBound, denied }) + "\n");

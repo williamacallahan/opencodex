@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import allowlist from "../fixtures/operator-log-allowlist.json";
-import { judgeOperatorLine, operatorLogFamilyOf } from "../helpers/operator-log-families";
+import { judgeOperatorLine, operatorLogFamilyOf, productCallerFamily } from "../helpers/operator-log-families";
 import { repoPath } from "../helpers/repo-root";
 
 describe("operator-log families", () => {
@@ -40,6 +40,14 @@ describe("operator-log default verdicts", () => {
   test("a line no family names prints and fails the case", () => {
     const verdict = judgeOperatorLine("inj:5", inCase("tests/a.test.ts"));
     expect(verdict.kind === "print" && verdict.refusal).toContain("no operator-log family names this line");
+  });
+
+  test("a tagless line is named by the product file that printed it, never by a test file", () => {
+    expect(productCallerFamily("src/cli/claude.ts")).toBe("source:src/cli/claude.ts");
+    expect(productCallerFamily("tests/helpers/anything.ts")).toBeUndefined();
+    expect(judgeOperatorLine("Claude Code settings updated.", inCase("tests/b.test.ts"), "src/cli/claude.ts")).toMatchObject({ kind: "print" });
+    expect(judgeOperatorLine("Claude Code settings updated.", { ...inCase("tests/a.test.ts"), allowlist: { "tests/a.test.ts": ["source:src/cli/claude.ts"] } }, "src/cli/claude.ts")).toEqual({ kind: "quiet" });
+    expect(judgeOperatorLine("{", inCase("tests/a.test.ts"), "tests/a.test.ts")).toMatchObject({ kind: "print", refusal: expect.stringContaining("no operator-log family") });
   });
 
   test("a line outside any case cannot fail one: a known family is quiet and anything else prints", () => {

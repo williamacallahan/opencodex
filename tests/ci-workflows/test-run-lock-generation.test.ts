@@ -23,6 +23,8 @@ async function makeFixture() {
   fs.writeFileSync(join(root, "private-fixture"), randomUUID());
   const children: { child: ReturnType<typeof Bun.spawn>; output: Promise<string[]>; startedAt: string }[] = [];
   const crashes = new Set<number>();
+  // Child start and exit records, attached to the assertion that fails so a stuck lock race names its children.
+  const records: string[] = [];
   const put = (role: string, suffix: string) => {
     const file = join(root, `${role}.${suffix}`);
     if (!fs.existsSync(file)) fs.writeFileSync(file, "true", { flag: "wx" });
@@ -42,7 +44,7 @@ async function makeFixture() {
     });
     const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
     children.push({ child, output, startedAt });
-    console.info(JSON.stringify({ lockChildStart: { pid: child.pid, parentPid: process.pid, startedAt, role } }));
+    records.push(JSON.stringify({ lockChildStart: { pid: child.pid, parentPid: process.pid, startedAt, role } }));
     return child;
   };
   const owner = () => JSON.parse(fs.readFileSync(join(path, "owner.json"), "utf8"));
@@ -53,9 +55,9 @@ async function makeFixture() {
       const exitCode = await child.exited;
       clearTimeout(timeout);
       const [stdout, stderr] = await output;
-      console.info(JSON.stringify({ lockChildTerminal: { pid: child.pid, startedAt, exitCode, stdout, stderr } }));
-      if (crashes.has(child.pid)) expect(exitCode).not.toBe(0);
-      else expect(exitCode).toBe(0);
+      records.push(JSON.stringify({ lockChildTerminal: { pid: child.pid, startedAt, exitCode, stdout, stderr } }));
+      if (crashes.has(child.pid)) expect(exitCode, records.join("\n")).not.toBe(0);
+      else expect(exitCode, records.join("\n")).toBe(0);
     }
     // Inspect the exact private root separately from removal. No shared lock path
     // or redirect is accepted, and cleanup never uses force.
@@ -192,11 +194,9 @@ test("busy owner release is bounded and preserves the current generation", async
       // current generation owner survived the failed release.
       expect(f.owner().token).toBe(owner.owner!.token);
       expect(elapsed).toBeGreaterThanOrEqual(TEST_RUN_LOCK_RELEASE_WAIT_MS - 100);
-      if (elapsed >= TEST_RUN_LOCK_RELEASE_WAIT_MS + 3_000) {
-        console.info(JSON.stringify({ releaseStageMs: stageMs, elapsedMs: elapsed,
-          bun: Bun.version, platform: process.platform, arch: process.arch }));
-      }
-      expect(elapsed).toBeLessThan(TEST_RUN_LOCK_RELEASE_WAIT_MS + 3_000);
+      // An overrun names the measured stages, the runtime, and the host so a slow runner is told apart from a regression.
+      expect(elapsed, JSON.stringify({ releaseStageMs: stageMs, elapsedMs: elapsed,
+        bun: Bun.version, platform: process.platform, arch: process.arch })).toBeLessThan(TEST_RUN_LOCK_RELEASE_WAIT_MS + 3_000);
     } finally {
       openSpy.mockRestore();
     }

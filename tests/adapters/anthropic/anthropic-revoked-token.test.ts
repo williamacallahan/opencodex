@@ -52,7 +52,7 @@ for (const instance of instances) {
   }
   test(instance + ": a revoked token logs the account's reauth transition once", async () => {
     const lines: string[] = [];
-    const info = spyOn(console, "info").mockImplementation((line: unknown) => { lines.push(String(line)); });
+    const info = spyOn(console, "warn").mockImplementation((line: unknown) => { lines.push(String(line)); });
     try {
       const { response } = await bound(instance);
       await rotate(instance, response);

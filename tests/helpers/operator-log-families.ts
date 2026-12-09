@@ -34,6 +34,17 @@ export function operatorLogFamilyOf(firstLine: string): string | undefined {
   return tag ? tag[1] : undefined;
 }
 
+/**
+ * The family of a line whose own words name none, when product code printed it: the source file that
+ * called `console`. A CLI command's user-facing output ("Claude Code settings updated.") has no
+ * subsystem tag, but it can only come from `src/` or `scripts/`; a line a test file or helper prints
+ * itself (a JSON dump, a debugging `console.log`) has no such caller and stays unnamed.
+ */
+export function productCallerFamily(callerPath: string | undefined): string | undefined {
+  if (callerPath === undefined) return undefined;
+  return callerPath.startsWith("src/") || callerPath.startsWith("scripts/") ? `source:${callerPath}` : undefined;
+}
+
 export interface RunningCase {
   /** True between a case's `beforeEach` and `afterEach`; a line printed outside one cannot fail anything. */
   inCase: boolean;
@@ -51,9 +62,9 @@ export type OperatorLineVerdict =
 const DELIBERATE_RECORD = /^\[test-phase\] /;
 
 /** Decide whether a console line stays out of the run output (`quiet`) or prints, and whether it fails the case. */
-export function judgeOperatorLine(firstLine: string, running: RunningCase): OperatorLineVerdict {
+export function judgeOperatorLine(firstLine: string, running: RunningCase, callerPath?: string): OperatorLineVerdict {
   if (DELIBERATE_RECORD.test(firstLine)) return { kind: "print", refusal: undefined };
-  const family = operatorLogFamilyOf(firstLine);
+  const family = operatorLogFamilyOf(firstLine) ?? productCallerFamily(callerPath);
   if (family === undefined) {
     return { kind: "print", refusal: running.inCase ? `no operator-log family names this line: ${firstLine}` : undefined };
   }

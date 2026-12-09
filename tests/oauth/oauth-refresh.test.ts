@@ -548,7 +548,7 @@ describe("oauth refresh hardening", () => {
     const forged = "x\n[opencodex] level=warn OAuth refresh rejected; account needs reauth provider=anthropic account=account-…zzzz";
     const error = new AnthropicTokenError("server", 500, forged);
     await expect(refreshAnthropicAccountWithLock("anthropic", id, { ...OAUTH_PROVIDERS.anthropic!, refresh: async () => { throw error; } }, getAccountCredential("anthropic", id)!)).rejects.toBe(error);
-    const warnings = logs.lines("info").filter(line => line.includes("level=warn"));
+    const warnings = logs.lines("warn").filter(line => line.includes("level=warn"));
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("OAuth refresh failed");
     expect(warnings[0]).not.toContain("\n");
@@ -561,10 +561,10 @@ describe("oauth refresh hardening", () => {
     const credential = getAccountCredential("anthropic", id)!;
     await expect(refreshAnthropicAccountWithLock("anthropic", id, { ...OAUTH_PROVIDERS.anthropic!, refresh: async () => { throw new AnthropicTokenError("bad grant", 400, "invalid_grant"); } }, credential)).rejects.toBeInstanceOf(OAuthLoginRequiredError);
     expect(getAccountSet("anthropic")!.accounts[0]!.needsReauth).toBe(true);
-    expect(logs.lines("info").filter(line => line.includes("level=warn"))).toEqual([
+    expect(logs.lines("warn").filter(line => line.includes("level=warn"))).toEqual([
       expect.stringContaining("OAuth refresh rejected; account needs reauth provider=anthropic account=account-…"),
     ]);
-    expect(logs.lines("info").join("\n")).toContain("cause=refresh_rejected httpStatus=400 oauthError=invalid_grant");
+    expect(logs.lines("warn").join("\n")).toContain("cause=refresh_rejected httpStatus=400 oauthError=invalid_grant");
   });
 
   /**
@@ -723,7 +723,9 @@ describe("oauth refresh hardening", () => {
         cwd: repoRoot(), env, stdout: "pipe", stderr: "pipe",
       });
       const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-      expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+      // The refused attempts in these scenarios provoke these two warnings; anything else on stderr is a defect.
+      const unexpected = stderr.split("\n").filter(line => line !== "" && !/^\[opencodex\] level=warn OAuth refresh (?:failed|refused; account needs reauth) provider=anthropic /.test(line));
+      expect({ exitCode, unexpected }).toEqual({ exitCode: 0, unexpected: [] });
     };
 
     test("structured token-host DNS from a proxy-free startup", () => runChild(undefined, `
