@@ -7,6 +7,7 @@
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeMessage, encodeString } from "../../src/adapters/devin/cloud-direct/wire";
 import { clearComboSelectionState } from "../../src/combos";
@@ -34,7 +35,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const originalFetch = globalThis.fetch;
-const TEST_DIR = join(import.meta.dir, ".tmp-server-search-test");
+const TEST_DIR = join(tmpdir(), "ocx-server-search-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
 

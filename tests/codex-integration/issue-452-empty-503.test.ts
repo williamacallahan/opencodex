@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, clearAccountQuota, updateAccountQuota } from "../../src/codex/auth-api";
@@ -23,7 +24,7 @@ const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const previousOcxDebug = process.env.OCX_DEBUG;
 const originalGlobalFetch = globalThis.fetch;
-const TEST_DIR = join(import.meta.dir, ".tmp-issue-452-empty-503");
+const TEST_DIR = join(tmpdir(), "ocx-issue-452-empty-503");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 
 function redirectCanonicalCodexTo(baseUrl: string): void {
