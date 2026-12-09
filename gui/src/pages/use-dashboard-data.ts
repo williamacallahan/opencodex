@@ -1,6 +1,7 @@
 import { classifyDataSurface } from "../data-surface";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useKeyedClientResource } from "../client-resource";
+import { useAdoptSnapshot } from "../hooks/useAdoptSnapshot";
 import { replaceHash } from "../hash-routing";
 import { useI18n } from "../i18n/shared";
 import { openDesktopUpdatePage } from "../lib/desktop-shell";
@@ -379,8 +380,6 @@ const [maBusy, setMaBusy] = useState(false);
     { enabled: overviewReady && !error },
   );
 
-  /* oxlint-disable react/react-compiler -- mirror client-resource snapshots into mutable dashboard UI state that handlers also update */
-  /* eslint-disable react-hooks/set-state-in-effect -- mirror client-resource snapshots into mutable dashboard UI state that handlers also update */
   useEffect(() => {
     if (startupHealthPoll.data !== undefined) {
       const probe = startupHealthPoll.data;
@@ -399,24 +398,30 @@ const [maBusy, setMaBusy] = useState(false);
     }
   }, [startupHealthPoll.data, apiBase]);
 
-  useEffect(() => {
-    const data = overviewPoll.data;
-    if (!data) return;
+  // Each poll below is adopted into its mutable UI state during render (handlers also write that
+  // state optimistically); the storage writes stay in effects keyed on the same snapshot.
+  useAdoptSnapshot(overviewPoll.data, apiBase, data => {
     if (data.health) {
       setHealth(data.health);
       setProviders(data.providers);
-      writeSessionListCache(`${OVERVIEW_CACHE_PREFIX}${apiBase}`, {
-        health: data.health,
-        providers: data.providers,
-      });
     }
     setError(data.error);
+  });
+  useEffect(() => {
+    const data = overviewPoll.data;
+    if (!data?.health) return;
+    writeSessionListCache(`${OVERVIEW_CACHE_PREFIX}${apiBase}`, {
+      health: data.health,
+      providers: data.providers,
+    });
   }, [overviewPoll.data, apiBase]);
 
+  useAdoptSnapshot(maModePoll.data, apiBase, data => {
+    setMaMode(data.maMode);
+    setMaAdvisoryState({ advisory: data.advisory ?? null, apiBase });
+  });
   useEffect(() => {
     if (maModePoll.data === undefined) return;
-    setMaMode(maModePoll.data.maMode);
-    setMaAdvisoryState({ advisory: maModePoll.data.advisory ?? null, apiBase });
     writeSessionListCache(`${MA_MODE_CACHE_PREFIX}${apiBase}`, maModePoll.data.maMode);
   }, [maModePoll.data, apiBase]);
 
@@ -424,9 +429,7 @@ const [maBusy, setMaBusy] = useState(false);
   // save (which writes the same cache key) all count as resolved for MA UI.
   const maModeResolved = maModePoll.data !== undefined || cachedMaMode !== null;
 
-  useEffect(() => {
-    const data = multiAgentPoll.data;
-    if (!data) return;
+  useAdoptSnapshot(multiAgentPoll.data, undefined, data => {
     if (data.injection) {
       setMultiAgentGuidanceEnabled(data.injection.multiAgentGuidanceEnabled);
       setSyncCodexSubagentDefaults(data.injection.syncCodexSubagentDefaults);
@@ -439,13 +442,15 @@ const [maBusy, setMaBusy] = useState(false);
       setEffortCap(data.effortCaps.effortCap);
       setSubagentEffortCap(data.effortCaps.subagentEffortCap);
     }
-  }, [multiAgentPoll.data]);
+  });
 
+  useAdoptSnapshot(sidecarPoll.data, apiBase, data => {
+    setSidecar(data.sidecar);
+    if (data.shadowCall !== undefined) setShadowCall(data.shadowCall);
+  });
   useEffect(() => {
     const data = sidecarPoll.data;
     if (!data) return;
-    setSidecar(data.sidecar);
-    if (data.shadowCall !== undefined) setShadowCall(data.shadowCall);
     const prev = readSessionListCache<CachedControls>(controlsCacheKey(apiBase)) ?? {};
     writeSessionListCache(controlsCacheKey(apiBase), {
       ...prev,
@@ -484,23 +489,15 @@ const [maBusy, setMaBusy] = useState(false);
     writeSessionListCache(controlsCacheKey(apiBase), { ...prev, settings });
   }, [settings, apiBase]);
 
+  useAdoptSnapshot(usagePoll.data, apiBase, setUsage30d);
   useEffect(() => {
-    if (usagePoll.data !== undefined) {
-      setUsage30d(usagePoll.data);
-      writeSessionListCache(`${USAGE_CACHE_PREFIX}${apiBase}`, usagePoll.data);
-    }
+    if (usagePoll.data !== undefined) writeSessionListCache(`${USAGE_CACHE_PREFIX}${apiBase}`, usagePoll.data);
   }, [usagePoll.data, apiBase]);
 
-  useEffect(() => {
-    if (diagnosticsPoll.data) setProjectConfigWarnings(diagnosticsPoll.data);
-  }, [diagnosticsPoll.data]);
+  useAdoptSnapshot(diagnosticsPoll.data, undefined, setProjectConfigWarnings);
 
-  useEffect(() => {
-    if (modelsPoll.data) setModels(modelsPoll.data);
-    setModelsLoading(modelsPoll.loading);
-  }, [modelsPoll.data, modelsPoll.loading]);
-  /* eslint-enable react-hooks/set-state-in-effect */
-  /* oxlint-enable react/react-compiler */
+  useAdoptSnapshot(modelsPoll.data, undefined, data => { if (data) setModels(data); });
+  useAdoptSnapshot(modelsPoll.loading, undefined, setModelsLoading);
 
   useEffect(() => () => {
     settingsRequestEpochRef.current += 1;
@@ -547,15 +544,14 @@ const [maBusy, setMaBusy] = useState(false);
     },
   );
 
-  /* oxlint-disable react/react-compiler -- mirror update poll snapshot into mutable dashboard UI state */
-  useEffect(() => {
-    const data = updatePoll.data;
-    if (!data) return;
+  useAdoptSnapshot(updatePoll.data, undefined, data => {
     if ("job" in data && data.job) setUpdateJob(data.job);
     setReconnecting(data.reconnecting);
-    if ("reload" in data && data.reload) window.location.reload();
+  });
+  useEffect(() => {
+    const data = updatePoll.data;
+    if (data && "reload" in data && data.reload) window.location.reload();
   }, [updatePoll.data]);
-  /* oxlint-enable react/react-compiler */
 
   const grouped = useMemo(() => groupDashboardModels(models), [models]);
   const filteredGroups = useMemo(() => {

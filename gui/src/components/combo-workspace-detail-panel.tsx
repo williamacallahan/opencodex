@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useState } from "react";
 import {
   type ComboItem,
   type ProviderQuotaStates,
@@ -121,16 +121,18 @@ export function DetailPanel({
     onDirtyChange(!draftEquals(next, baseline));
   }, [draft, baseline, onDirtyChange]);
 
+  // A new baseline payload (save, reload, switching combos) discards the local draft. The
+  // reset happens during render, keyed on the payload; only the parent notification is an effect.
+  const [syncedKey, setSyncedKey] = useState(baselineSyncKey);
+  if (syncedKey !== baselineSyncKey) {
+    setSyncedKey(baselineSyncKey);
+    setDraft(baseline);
+    setMsg(null);
+    setTab("config");
+  }
+  const reportClean = useEffectEvent(() => onDirtyChange(false));
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDraft(baseline);
-      setMsg(null);
-      setTab("config");
-      onDirtyChange(false);
-    }, 0);
-    return () => window.clearTimeout(timer);
-    // oxlint-disable-next-line react/react-compiler -- existing exhaustive-deps exception is intentional
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional: key captures baseline payload
+    reportClean();
   }, [baselineSyncKey]);
 
   const copyModel = async () => {
