@@ -168,7 +168,6 @@ export async function handleResponsesInner(
     if (error instanceof InvalidRetainedCompactionSummary) return formatErrorResponse(502, "invalid_compaction_summary", error.message);
     throw error;
   } finally {
-    if (!responseConfirmedOk) releaseUnconfirmedAffinity();
     releasePendingSend();
     if (admissionState.pendingHostAdmissionLease) {
       releaseUpstreamHostAdmission(admissionState.pendingHostAdmissionLease);
@@ -177,5 +176,7 @@ export async function handleResponsesInner(
       || (admissionState.authCtx.kind === "pool" && admissionState.authCtx.poolReserve))) {
       releaseCodexAuthContextProbeLease(admissionState.authCtx);
     }
+    // After the lease owners: an affinity release that throws must not strand a pending send or host lease.
+    if (!responseConfirmedOk) releaseUnconfirmedAffinity();
   }
 }
