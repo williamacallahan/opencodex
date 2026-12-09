@@ -1,7 +1,9 @@
 import ErrorBoundary from "../components/ErrorBoundary";
 import { useT } from "../i18n/shared";
-import Combos from "./Combos";
-import CompatibilityMatrix from "./CompatibilityMatrix";
+import { CombosView } from "./Combos";
+import { CompatibilityMatrixView } from "./CompatibilityMatrix";
+import type { CombosPage } from "./use-combos-page";
+import type { CompatibilityMatrixState } from "./use-compatibility-matrix";
 import { modelsPanelDomId, modelsTabDomId, type ModelsTab } from "./models-tab";
 import RoutingProfiles from "./RoutingProfiles";
 
@@ -11,14 +13,14 @@ import RoutingProfiles from "./RoutingProfiles";
  * not exist until the tab had been visited once.
  */
 export default function ModelsSecondaryPanels({
-  tab, mounted, apiBase, onComboCount, onRoutingCount, onCompatibilityCount,
+  tab, mounted, apiBase, combos, matrix, onRoutingCount,
 }: {
   tab: ModelsTab;
   mounted: ReadonlySet<ModelsTab>;
   apiBase: string;
-  onComboCount: (count: number | null) => void;
+  combos: CombosPage;
+  matrix: CompatibilityMatrixState;
   onRoutingCount: (count: number | null) => void;
-  onCompatibilityCount: (count: number | null) => void;
 }) {
   const t = useT();
   return (
@@ -38,7 +40,7 @@ export default function ModelsSecondaryPanels({
         detailsLabel={t("errorBoundary.details")}
         reloadLabel={t("errorBoundary.reload")}
       >
-        <Combos apiBase={apiBase} active={tab === "combos"} onCountChange={onComboCount} />
+        <CombosView apiBase={apiBase} active={tab === "combos"} page={combos} />
       </ErrorBoundary>
     )}
   </div>
@@ -78,7 +80,7 @@ export default function ModelsSecondaryPanels({
         detailsLabel={t("errorBoundary.details")}
         reloadLabel={t("errorBoundary.reload")}
       >
-        <CompatibilityMatrix apiBase={apiBase} active={tab === "compatibility"} onCountChange={onCompatibilityCount} />
+        <CompatibilityMatrixView matrix={matrix} />
       </ErrorBoundary>
     )}
   </div>

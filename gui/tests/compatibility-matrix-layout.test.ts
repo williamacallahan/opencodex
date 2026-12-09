@@ -15,7 +15,7 @@ test("Compatibility Lab is mounted as the Models Compatibility tab", async () =>
   const src = await readSources();
   expect(src).toContain('"models/compatibility"');
   expect(src).toContain('modelsPanelDomId("compatibility")');
-  expect(src).toContain('<CompatibilityMatrix apiBase={apiBase} active={tab === "compatibility"} onCountChange={onCompatibilityCount} />');
+  expect(src).toContain('<CompatibilityMatrixView matrix={matrix} />');
   expect(src).toContain('@import "./styles-compatibility-matrix.css"');
   expect(src).toContain("lab-matrix");
   expect(src).toContain("lab-verdict-badge");

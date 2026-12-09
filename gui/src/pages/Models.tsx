@@ -27,7 +27,7 @@ import { useShadowCallSettings } from "./use-shadow-call-settings";
 export default function Models({ apiBase, restartEpoch = 0, connected = false, catalogSyncedAt, reportRestart }: { apiBase: string; restartEpoch?: number; connected?: boolean; catalogSyncedAt?: string; reportRestart: (message: string, tone: NoticeTone) => void }) {
   const t = useT();
   const appServer = useModelsAppServerState(apiBase, restartEpoch, reportRestart);
-  const tabs = useModelsTabs();
+  const tabs = useModelsTabs(apiBase);
   const { tab, catalogActive } = tabs;
   const cacheKey = `ocx.models.catalog.v1:${apiBase}`;
   const feedback = useModelsFeedback();
@@ -101,8 +101,8 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
         visibilityApi={visibilityApi} list={list} dialogs={dialogs} displayNameEdit={displayNameEdit}
       />
       <ModelsSecondaryPanels
-        tab={tab} mounted={tabs.mounted} apiBase={apiBase} onComboCount={tabs.setComboCount}
-        onRoutingCount={tabs.setRoutingCount} onCompatibilityCount={tabs.setCompatibilityCount}
+        tab={tab} mounted={tabs.mounted} apiBase={apiBase} combos={tabs.combos} matrix={tabs.matrix}
+        onRoutingCount={tabs.setRoutingCount}
       />
       <ModelsRowDialogs
         apiBase={apiBase} displayNameEdit={displayNameEdit} dialogs={dialogs} load={load} publishFeedback={publishFeedback}

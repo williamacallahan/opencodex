@@ -82,15 +82,17 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
 
   const [copied, setCopied] = useState<string | null>(null);
   const [tray, setTray] = useState<TrayStatusData | null>(() => cached?.tray ?? null);
-  const [trayLoading, setTrayLoading] = useState(() => !cached?.data);
   const [trayBusy, setTrayBusy] = useState(false);
   const [trayError, setTrayError] = useState(false);
   const [installBusy, setInstallBusy] = useState<StartupInstallAction | null>(null);
   const [installResult, setInstallResult] = useState<{ kind: "success" | "error"; action: StartupInstallAction; repair?: boolean; detail?: string; forLocalRouting?: boolean } | null>(null);
   const [codexRuntimeWarning, setCodexRuntimeWarning] = useState<string | null>(() => cached?.warning ?? null);
   const [codexRuntimeFix, setCodexRuntimeFix] = useState<string | null>(() => cached?.fix ?? null);
-  /** True while settings (runtime notice) are still in flight — reserves notice slot height. */
-  const [runtimeNoticePending, setRuntimeNoticePending] = useState(() => !cached?.data);
+  /** The fetch generation whose settings and tray requests are still in flight; 0 before the first fetch. */
+  const [secondaryOwner, setSecondaryOwner] = useState<number | null>(() => cached?.data ? null : 0);
+  // Reserves the tray and runtime-notice slot height while those requests are in flight.
+  const trayLoading = secondaryOwner !== null;
+  const runtimeNoticePending = secondaryOwner !== null;
   const paintedRef = useRef(Boolean(cached?.data));
   const secondaryGenerationRef = useRef(0);
 
@@ -102,10 +104,8 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
     const secondaryGeneration = ++secondaryGenerationRef.current;
     const keepSecondary = paintedRef.current;
     // Keep prior notice/tray visible on revalidation; only reserve empty slots on first paint.
-    if (!keepSecondary) {
-      setTrayLoading(true);
-      setRuntimeNoticePending(true);
-    }
+    if (!keepSecondary) setSecondaryOwner(secondaryGeneration);
+    let secondaryStarted = false;
     try {
       // Kick settings off immediately so it overlaps the health round-trip.
       const settingsPromise = fetch(`${apiBase}/api/settings`, { signal })
@@ -164,6 +164,7 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
 
       // Health drives the main page, so publish it before the lower-priority settings/tray
       // requests finish. Their result updates the existing reserved slots independently.
+      secondaryStarted = true;
       void Promise.all([settingsPromise, trayPromise]).then(([settings, trayResult]) => {
         if (signal.aborted || secondaryGeneration !== secondaryGenerationRef.current) return;
         const nextTray = next.platform === "win32" ? trayResult.tray : null;
@@ -174,8 +175,7 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
           setTray(null);
           setTrayError(false);
         }
-        setTrayLoading(false);
-        setRuntimeNoticePending(false);
+        setSecondaryOwner(current => current === secondaryGeneration ? null : current);
 
         if (settings) {
           const notice = deriveCodexRuntimeNotice(settings.codexRuntime, t, next.platform);
@@ -208,9 +208,10 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
         setCodexRuntimeWarning(null);
         setCodexRuntimeFix(null);
       }
-      setRuntimeNoticePending(false);
-      setTrayLoading(false);
       throw error;
+    } finally {
+      // Once started, the deferred settings/tray settle owns the release.
+      if (!secondaryStarted && !signal.aborted) setSecondaryOwner(current => current === secondaryGeneration ? null : current);
     }
   }, [apiBase, cacheKey, t]);
 

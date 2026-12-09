@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
+import { useModelsSecondaryPages } from "./use-models-secondary-pages";
 import { readModelsTab, selectModelsTab, type ModelsTab } from "./models-tab";
 
-export function useModelsTabs() {
+export function useModelsTabs(apiBase: string) {
   /*
    * Tab state. The hash is the source of truth, so refresh, bookmark, and
    * Back/Forward keep the choice — same contract as `#logs` / `#logs/debug`.
@@ -37,12 +38,13 @@ export function useModelsTabs() {
 
   const catalogActive = tab === "catalog";
 
-  /** Counts reported up by the panels that own the underlying lists. */
-  const [comboCount, setComboCount] = useState<number | null>(null);
+  // Combos and Compatibility data are lifted here so their badges derive from it.
+  const secondary = useModelsSecondaryPages(apiBase, tab, mounted);
+  /** The routing panel still reports its count up from its own load path. */
   const [routingCount, setRoutingCount] = useState<number | null>(null);
-  const [compatibilityCount, setCompatibilityCount] = useState<number | null>(null);
   return {
-    tab, mounted, selectTab, catalogActive,
-    comboCount, setComboCount, routingCount, setRoutingCount, compatibilityCount, setCompatibilityCount,
+    tab, mounted, selectTab, catalogActive, routingCount, setRoutingCount,
+    combos: secondary.combos, matrix: secondary.matrix,
+    comboCount: secondary.comboCount, compatibilityCount: secondary.compatibilityCount,
   };
 }

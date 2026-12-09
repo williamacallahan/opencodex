@@ -26,7 +26,10 @@ export function useModelPickerOrder({ apiBase, cacheKey, catalogActive, t, publi
     return isPickerOrderSettings(value) ? value : undefined;
   }, [pickerCacheKey]);
   const [pickerDraft, setPickerDraft] = useState<ModelPickerOrderMode | null>(null);
-  const [pickerBusy, setPickerBusy] = useState(false);
+  // The save flight owns its busy state, so a settled flight clears only its own claim.
+  const [pickerSaving, setPickerSaving] = useState<BoundedFetch | null>(null);
+  const [pickerEditorBusy, setPickerEditorBusy] = useState(false);
+  const pickerBusy = pickerSaving !== null || pickerEditorBusy;
   const pickerFlight = useRef<BoundedFetch | null>(null);
   const pickerGeneration = useRef(0);
   const pickerResource = useDataSurface<PickerOrderSettings>(
@@ -57,7 +60,8 @@ export function useModelPickerOrder({ apiBase, cacheKey, catalogActive, t, publi
   if (pickerScope.apiBase !== apiBase || pickerScope.catalogActive !== catalogActive) {
     setPickerScope({ apiBase, catalogActive });
     setPickerDraft(null);
-    setPickerBusy(false);
+    setPickerSaving(null);
+    setPickerEditorBusy(false);
   }
   useLayoutEffect(() => {
     pickerGeneration.current++;
@@ -88,7 +92,7 @@ export function useModelPickerOrder({ apiBase, cacheKey, catalogActive, t, publi
     const available = pickerSettings.pickerAvailable;
     const bounded = createBoundedFetch(15_000);
     pickerFlight.current = bounded;
-    setPickerBusy(true);
+    setPickerSaving(bounded);
     const owns = () => pickerGeneration.current === owner && pickerFlight.current === bounded;
     const current = () => owns() && !bounded.signal.aborted;
     try {
@@ -121,12 +125,13 @@ export function useModelPickerOrder({ apiBase, cacheKey, catalogActive, t, publi
       }
     } finally {
       bounded.clear();
-      if (owns()) { pickerFlight.current = null; setPickerBusy(false); }
+      if (owns()) pickerFlight.current = null;
+      setPickerSaving(claim => claim === bounded ? null : claim);
     }
   };
 
   return {
-    pickerResource, pickerSettings, pickerMode, pickerBusy, setPickerBusy, setPickerDraft,
+    pickerResource, pickerSettings, pickerMode, pickerBusy, setPickerBusy: setPickerEditorBusy, setPickerDraft,
     refreshPicker, acceptPickerOrder, savePickerOrder,
   };
 }

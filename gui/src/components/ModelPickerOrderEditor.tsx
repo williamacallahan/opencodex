@@ -29,7 +29,8 @@ export default function ModelPickerOrderEditor({ apiBase, active, identities, on
   const t = useT();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [draft, setDraft] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [flight, setFlight] = useState<BoundedFetch | null>(null);
+  const busy = flight !== null;
   const [blocked, setBlocked] = useState<TKey | null>(null);
   const [error, setError] = useState(false);
   const [announcement, setAnnouncement] = useState("");
@@ -52,7 +53,7 @@ export default function ModelPickerOrderEditor({ apiBase, active, identities, on
   // Reconcile before committing children, like the existing display-name dialog.
   if (activation.apiBase !== apiBase || activation.active !== active || activation.onBusyChange !== onBusyChange) {
     setActivation({ apiBase, active, onBusyChange });
-    setSnapshot(null); setDraft([]); setBlocked(null); setError(false); setBusy(false);
+    setSnapshot(null); setDraft([]); setBlocked(null); setError(false); setFlight(null);
   }
   const [dragContext, setDragContext] = useState({ disabled, snapshot, identitySignature });
   if (dragContext.disabled !== disabled || dragContext.snapshot !== snapshot || dragContext.identitySignature !== identitySignature) {
@@ -75,7 +76,7 @@ export default function ModelPickerOrderEditor({ apiBase, active, identities, on
   const run = async (save: boolean) => {
     if (!active || lifetime.current.flight || (save && (disabled || !dirty))) return;
     const owner = lifetime.current.generation, bounded = createBoundedFetch(15_000);
-    lifetime.current.flight = bounded; setBusy(true); onBusyChange(true); setError(false); clearDrag();
+    lifetime.current.flight = bounded; setFlight(bounded); onBusyChange(true); setError(false); clearDrag();
     const owns = () => lifetime.current.generation === owner && lifetime.current.flight === bounded;
     const current = () => owns() && !bounded.signal.aborted
       && latestIdentitySignature.current === identitySignature;
@@ -116,7 +117,8 @@ export default function ModelPickerOrderEditor({ apiBase, active, identities, on
       // Current-identity timeouts surface an error; stale identities retain the draft silently.
     } finally {
       bounded.clear();
-      if (owns()) { lifetime.current.flight = null; setBusy(false); onBusyChange(false); }
+      if (owns()) { lifetime.current.flight = null; onBusyChange(false); }
+      setFlight(claim => claim === bounded ? null : claim);
     }
   };
   const enter = useEffectEvent(async () => {

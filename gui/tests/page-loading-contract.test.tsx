@@ -36,7 +36,7 @@ const usesField = (source: string, field: string): boolean =>
 const MIGRATED = [
   { name: "Grok", file: "../src/pages/Grok.tsx" },
   { name: "Subagents", file: "../src/pages/Subagents.tsx" },
-  { name: "Combos", file: "../src/pages/Combos.tsx" },
+  { name: "Combos", file: "../src/pages/Combos.tsx", dataFile: "../src/pages/use-combos-page.ts" },
   { name: "Usage", file: "../src/pages/Usage.tsx", resourceFile: "../src/components/v2-usage/use-usage-report.ts" },
   { name: "Startup", file: "../src/pages/Startup.tsx" },
   { name: "Logs", file: "../src/pages/Logs.tsx" },

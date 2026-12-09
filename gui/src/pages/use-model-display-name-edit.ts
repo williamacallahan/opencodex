@@ -13,7 +13,8 @@ export function useModelDisplayNameEdit({ apiBase, t, load, publishFeedback, set
   setModels: Dispatch<SetStateAction<ModelRow[]>>;
 }) {
   const [displayNameModel, setDisplayNameModel] = useState<ModelRow | null>(null);
-  const [displayNameSaving, setDisplayNameSaving] = useState(false);
+  const [displayNameFlight, setDisplayNameFlight] = useState<BoundedFetch | null>(null);
+  const displayNameSaving = displayNameFlight !== null;
   const [displayNameRequestError, setDisplayNameRequestError] = useState<string | null>(null);
   const [displayNameRecovery, setDisplayNameRecovery] = useState<{
     value: string | null | undefined;
@@ -59,7 +60,7 @@ export function useModelDisplayNameEdit({ apiBase, t, load, publishFeedback, set
     const bounded = createBoundedFetch(60_000);
     displayNameRequestRef.current = bounded;
     displayNameSavingRef.current = true;
-    setDisplayNameSaving(true);
+    setDisplayNameFlight(bounded);
     setDisplayNameRequestError(null);
     // A failed convergence retry cannot invalidate an earlier persistence receipt
     // for the same value. Editing the draft clears recovery and starts a new intent.
@@ -144,8 +145,8 @@ export function useModelDisplayNameEdit({ apiBase, t, load, publishFeedback, set
       if (displayNameRequestRef.current === bounded) {
         displayNameRequestRef.current = null;
         displayNameSavingRef.current = false;
-        setDisplayNameSaving(false);
       }
+      setDisplayNameFlight(claim => claim === bounded ? null : claim);
     }
   }, [apiBase, displayNameModel, displayNameRecovery, finishDisplayNameEdit, load, publishFeedback, setModels, t]);
 

@@ -1,58 +1,39 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import ComboWorkspace from "../components/ComboWorkspace";
 import { comboVisionSidecarTargets } from "../combo-capabilities";
 import { type ComboItem, comboModelId, toPutBody } from "../combo-workspace-data";
-import { buildCombosPage, responseError, responseSucceeded, type CachedCombosPage, type ConfigDto } from "./combos-page-data";
+import { responseError, responseSucceeded } from "./combos-page-data";
+import { useCombosPage, type CombosPage } from "./use-combos-page";
 import { useComboProviderQuotas } from "./use-combo-provider-quotas";
-import { readSessionListCacheEntry, writeSessionListCacheEntry } from "../session-list-cache";
 import { Notice } from "../ui";
 import { useT } from "../i18n/shared";
-import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton } from "../components/data-surface";
 import { replaceHash } from "../hash-routing";
 import { jevAutoCreateDecisionProvider } from "../app-routing";
 import type { ComboAddIntent } from "../components/combo-workspace-types";
 
-function seedCombos(cacheKey: string): CachedCombosPage | null {
-  return readSessionListCacheEntry<CachedCombosPage>(cacheKey)?.data ?? null;
+export default function Combos({ apiBase, active = true }: { apiBase: string; active?: boolean }) {
+  const page = useCombosPage(apiBase, active);
+  return <CombosView apiBase={apiBase} active={active} page={page} />;
 }
 
-function seedCombosCachedAt(cacheKey: string): number | null {
-  return readSessionListCacheEntry<CachedCombosPage>(cacheKey)?.cachedAt ?? null;
-}
-
-export default function Combos({
+export function CombosView({
   apiBase,
-  active = true,
-  onCountChange,
+  active,
+  page,
 }: {
   apiBase: string;
   /**
    * False while this panel is mounted but hidden behind another Models tab. It gates
-   * the NETWORK only — the rendered tree stays put so unsaved editor drafts survive a
-   * tab hop. Defaults true so the standalone page keeps its existing behaviour.
+   * the NETWORK only; the rendered tree stays put so unsaved editor drafts survive a
+   * tab hop.
    */
-  active?: boolean;
-  /** Reports the combo count up to the tab strip. */
-  onCountChange?: (count: number) => void;
+  active: boolean;
+  page: CombosPage;
 }) {
   const t = useT();
-  const cacheKey = `ocx.combos.workspace.v2:${apiBase}`;
-  const cached = useMemo(() => seedCombos(cacheKey), [cacheKey]);
-
-  /*
-   * The last coherent payload, kept so a hidden panel can keep rendering.
-   *
-   * While `active` is false the resource is disabled and reports `data: undefined` with
-   * no skeleton and no error. Falling back to empty arrays there swaps the whole
-   * ComboWorkspace for a first-run empty state and takes every unsaved draft with it —
-   * proven in a browser: type into a combo, switch tabs, come back, field blank.
-   *
-   * State rather than a ref: this repo avoids render-time ref reads under React
-   * Compiler, and a ref would not re-render when the retained payload changes. Written
-   * on the load success path, never during render and never from an effect.
-   */
-  const [retainedData, setRetainedData] = useState<CachedCombosPage | null>(cached ?? null);
+  const { resource, data } = page;
+  const { state } = resource;
   const [status, setStatus] = useState("");
   const [statusOk, setStatusOk] = useState(false);
   const [addIntent, setAddIntent] = useState<ComboAddIntent | null>(() => (
@@ -86,48 +67,6 @@ export default function Combos({
     return () => window.clearTimeout(timer);
   }, [status, statusOk]);
 
-  const loadCombos = useCallback(async (signal?: AbortSignal): Promise<CachedCombosPage> => {
-    // Keep all three requests parallel: this workspace is only coherent once every input arrives.
-    const [combosRes, configRes, modelsRes] = await Promise.all([
-      // Signals were missing entirely, so resource cleanup could not cancel these.
-      fetch(`${apiBase}/api/combos`, { signal }),
-      fetch(`${apiBase}/api/config`, { signal }),
-      fetch(`${apiBase}/api/models`, { signal }),
-    ]);
-    if (!combosRes.ok || !configRes.ok || !modelsRes.ok) {
-      throw new Error("combo workspace load failed");
-    }
-    const combosJson = await combosRes.json();
-    const configJson = await configRes.json() as ConfigDto;
-    const modelsRaw = await modelsRes.json() as unknown;
-    const next = buildCombosPage(combosJson, configJson, modelsRaw);
-    writeSessionListCacheEntry(cacheKey, next);
-    // Retain the coherent payload here — one place, on the success path, never during
-    // render. See the `retainedData` note below.
-    setRetainedData(next);
-    return next;
-  }, [apiBase, cacheKey]);
-
-  const resource = useDataSurface<CachedCombosPage>(
-    cacheKey,
-    [apiBase],
-    loadCombos,
-    /*
-     * Gate the network, never the tree. A hidden panel must not fetch, but the rendered
-     * workspace has to stay mounted so an unsaved editor draft survives a tab hop.
-     * Disabling reports `data: undefined`, so `retainedData` below keeps the last good
-     * payload and the subtree never unmounts.
-     */
-    {
-      isEmpty: () => false,
-      initialData: cached ?? undefined,
-      initialDataCachedAt: seedCombosCachedAt(cacheKey),
-      staleAfterMs: 60_000,
-      enabled: active,
-    },
-  );
-  const { state } = resource;
-
   /*
    * Vision Sidecar enabled state for the enrollment warning. Deliberately
    * separate from the workspace payload: a failure here must never block or
@@ -152,17 +91,8 @@ export default function Combos({
 
   const providerQuotas = useComboProviderQuotas(apiBase, active);
 
-  const data = state.data ?? retainedData ?? undefined;
   const combos = data?.combos ?? [];
 
-  /*
-   * Report the count up to the tab strip from an effect keyed on the list length, not
-   * during render, so a parent re-render cannot refire it.
-   */
-  useEffect(() => {
-    if (!data) return;
-    onCountChange?.(combos.length);
-  }, [combos.length, data, onCountChange]);
   const providers = data?.providers ?? [];
   const models = data?.models ?? [];
   const capabilityModels = data?.capabilityModels ?? models;
