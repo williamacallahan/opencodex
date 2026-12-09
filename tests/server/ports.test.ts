@@ -229,8 +229,9 @@ describe("port selection", () => {
   });
 
   test("isPortAvailable is false for non-EADDRINUSE listen errors (fail closed)", async () => {
-    // 192.0.2.1 is TEST-NET-1 — typically EADDRNOTAVAIL / not assignable on desktop stacks.
-    expect(await isPortAvailable(54321, "192.0.2.1")).toBe(false);
+    // A .invalid name never resolves (RFC 6761), so listen fails with a lookup error on every host.
+    // TEST-NET-1 addresses cannot stand in: a host with net.ipv4.ip_nonlocal_bind=1 binds them.
+    expect(await isPortAvailable(54321, "no-such-host.invalid")).toBe(false);
   });
 });
 

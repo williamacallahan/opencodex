@@ -8,6 +8,9 @@ const base: LivenessIo = {
   configFn: () => ({ port: 10100, hostname: "127.0.0.1" }),
   attempts: 3, sleepFn: async () => {},
   loopbackAvailabilityFn: () => "available",
+  // No bind proof: a host that binds any address (net.ipv4.ip_nonlocal_bind=1) must not turn an
+  // uncertain probe of a non-loopback address into "absent".
+  bindProofFn: async () => false,
 };
 
 for (const [hostname, bound, families] of [
