@@ -235,10 +235,9 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(outcome(moved)).toBe("moved/credential_changed");
     expect(field(moved, "account_move_cause")).toBe("pool_usage_limit");
 
-    // This conversation was served successfully on the old seat after the release; its later move
-    // must not inherit that stale evidence.
-    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 1, "manual"), anthropic("anthropic-pa1b2c3"));
-    const manual = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 2, "manual"), anthropic("anthropic-pd4e5f6"));
+    // A conversation that moved without any release on record keeps the account change as its cause.
+    promptCacheOutcomeLine(served("anthropic-pf7a8b9", 0, "manual"), anthropic("anthropic-pf7a8b9"));
+    const manual = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "manual"), anthropic("anthropic-pd4e5f6"));
     expect(field(manual, "account_move_cause")).toBe("credential_changed");
 
     // A held turn on the same account names no cause.

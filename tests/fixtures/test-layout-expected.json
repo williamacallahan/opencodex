@@ -1755,6 +1755,7 @@
   "messages-turn-string-sizes.test.ts": "claude-integration",
   "responses-spill-async-posix.test.ts": "responses",
   "agy-passthrough-resilience.test.ts": "server",
+  "agy-passthrough-abort-attribution.test.ts": "server",
   "oauth-store-cache.test.ts": "oauth",
   "claude-messages-preparsed-budget.test.ts": "claude-integration",
   "responses-outbound-body-inspection.test.ts": "responses",

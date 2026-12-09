@@ -238,6 +238,8 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(refusal.reason).toBe("upstream-unreachable");
       expect(refusal.stage).toBe("post-admission");
       expect(res.headers.get("x-opencodex-request-id")).toBe(String(refusal.request));
+      // A refused connect cannot prove Google never saw the request, and nothing aborted it.
+      expect(getRequestLogEntries()).toContainEqual(expect.objectContaining({ status: 503, failureCause: "transport-ambiguous" }));
     } finally {
       warnSpy.mockRestore();
     }
@@ -425,6 +427,17 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     });
     await expect(errBody.getReader().read()).rejects.toThrow("boom");
     expect(settleCalls).toEqual([502]);
+
+    // A reply Google finished settles complete, which keeps its usage, even after a shutdown aborted the turn.
+    settleCalls = [];
+    const finishedBody = createSettledPassthroughBody({
+      source: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([7])); controller.close(); } }),
+      settle: status => { settleCalls.push(status); },
+      abort: () => {},
+      abortStatus: () => 503,
+    });
+    expect(new Uint8Array(await new Response(finishedBody).arrayBuffer())).toEqual(new Uint8Array([7]));
+    expect(settleCalls).toEqual(["complete"]);
   });
 
   test("downstream cancellation completes without waiting for a response observer", async () => {

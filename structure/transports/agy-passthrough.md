@@ -283,7 +283,8 @@ answers decode asynchronously via promisified `node:zlib` helpers. Caught transp
 `message`, `reusedSocket`, and `elapsedMs`, omitting clean client-aborted streams); non-cancelled pre-header
 send failures return HTTP 503 while client-cancelled ones return HTTP 499. Once a response has
 started, a forced hub drain is recorded as a shutdown, not a Google failure or a caller cancellation;
-it does not rewrite headers already sent. Cooled-down project
+it does not rewrite headers already sent. A reply Google already finished stays complete, with its
+usage, even when the drain's abort lands before the relay reads its end. Cooled-down project
 owners rotate onto another healthy owner of the same project in `src/server/agy-passthrough-accounts.ts`.
 Every address the destination policy validated for the host reaches the dial through `pinnedDialOptions`
 (`src/lib/pinned-dial.ts`, shared with devin, vibe and `src/lib/pinned-http.ts`): `lookup` answers with all of them and

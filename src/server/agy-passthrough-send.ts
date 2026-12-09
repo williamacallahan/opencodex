@@ -224,7 +224,8 @@ export function createSettledPassthroughBody(options: SettledPassthroughBodyOpti
         const { done, value } = await reader.read();
         if (cancelled) return;
         if (done) {
-          settle(abortStatus() ?? "complete");
+          // A reply Google finished is genuine even when a shutdown or cancel raced its last read.
+          settle("complete");
           controller.close();
           return;
         }
