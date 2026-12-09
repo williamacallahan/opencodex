@@ -2,7 +2,9 @@
  * Worker-thread entry for storage cleanup policy runs.
  * Keeps archive scan / FS cleanup / SQLite reconcile off the proxy event loop.
  */
+import { format } from "node:util";
 import { runStorageCleanupPolicy, type PolicyRunReason } from "./policy";
+import { STORAGE_WORKER_LOG_LEVELS } from "./worker-log";
 
 interface RunMessage {
   type: "run";
@@ -31,6 +33,11 @@ declare const self: Worker;
 self.onmessage = (event: MessageEvent<unknown>) => {
   if (!isRunMessage(event.data)) return;
   const { requestId, reason, force, codexHome, busyTimeoutMs, blockMs, workerLoadGate, env } = event.data;
+  // A Worker's console writes straight to the process stdout, past any console the main thread
+  // wraps; hand each line to the main thread so its operator log (and a test's capture) owns it.
+  for (const level of STORAGE_WORKER_LOG_LEVELS) {
+    console[level] = (...args: unknown[]) => self.postMessage({ type: "log", requestId, level, text: format(...args) });
+  }
   try {
     if (env?.CODEX_HOME) process.env.CODEX_HOME = env.CODEX_HOME;
     if (env?.OPENCODEX_HOME) process.env.OPENCODEX_HOME = env.OPENCODEX_HOME;

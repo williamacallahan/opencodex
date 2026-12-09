@@ -145,7 +145,7 @@ export async function runLinkEnrollment(command: "probe" | "add", args: string[]
   };
   let rl: ReturnType<typeof createInterface> | undefined;
   const askYes = async (promptText: string): Promise<boolean> => {
-    rl ??= createInterface({ input: deps.stdinImpl ?? process.stdin, output: process.stderr });
+    rl ??= createInterface({ input: deps.stdinImpl ?? process.stdin, output: deps.promptOutput ?? process.stderr });
     return (await rl.question(promptText, { signal: controller.signal })).trim() === "yes";
   };
   const work = async () => {

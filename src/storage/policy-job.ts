@@ -28,6 +28,7 @@ import {
   tryReserveStorageWorker,
   withStorageWorkerSpawnGate,
 } from "./worker-lifecycle";
+import { replayStorageWorkerLog } from "./worker-log";
 
 export type PolicyJobStatus = "idle" | "running";
 
@@ -349,6 +350,7 @@ function runInWorker(opts: RequestPolicyRunOptions & { blockMs?: number; workerL
       if (!data || typeof data !== "object") return;
       const msg = data as Record<string, unknown>;
       if (msg.requestId !== requestId) return;
+      if (replayStorageWorkerLog(msg)) return;
       if (msg.type === "done" && msg.result && typeof msg.result === "object") {
         finish(() => resolve(msg.result as PolicyRunResult));
         return;

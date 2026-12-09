@@ -11,7 +11,7 @@
  * what a lease is for: two runtimes in one process share a pid, so only a separate process proves
  * that a live incumbent keeps its socket and that a killed one is replaced.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
@@ -382,12 +382,16 @@ describe.skipIf(!unixSupported)("hub with a non-loopback public listener (#8184)
     const socket = localControlSocketPath(publicPort);
     expect(localControlSocketPathFits(socket)).toBe(false);
     saveConfig(hubConfig(await findAvailablePort(0, "127.0.0.1")));
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
     const server = startServer(publicPort);
     try {
       expect(existsSync(socket)).toBe(false);
       expect(existsSync(localControlLeasePath(publicPort))).toBe(false);
       expect(usableLocalControlSocket(publicPort)).toBeNull();
+      // The operator is told why `ocx link status` falls back to the TCP listener.
+      expect(warn.mock.calls.map(call => String(call[0]))).toEqual(["[local-control] socket path is too long; ocx link status will use the TCP listener"]);
     } finally {
+      warn.mockRestore();
       await server.stop(true);
     }
   }, SERVER_BUDGET_MS);

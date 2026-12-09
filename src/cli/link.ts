@@ -78,6 +78,8 @@ export interface LinkIssuePayload {
 export interface LinkCliDeps extends RuntimeApiDeps, LocalControlDeps, LinkCaptureDeps, Omit<LinkCleanupDeps, "readStore"> {
   /** Test seam can shorten, never extend, the whole enrollment deadline. */
   enrollmentTimeoutMs?: number;
+  /** Where the interactive confirmation question is written; tests capture it instead of stderr. */
+  promptOutput?: NodeJS.WritableStream;
   choosePort?: () => Promise<number>;
   readConfig?: () => LinkStatusConfig;
   readClientLinkIdentity?: (linkId: string) => ClientLinkIdentity | null;

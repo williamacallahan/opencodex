@@ -137,9 +137,9 @@ function loginBoolean(args: string[], flag: string): boolean | undefined {
   if (option.value !== "on" && option.value !== "off") throw new CliUsageError(`${flag} must be on or off`, USAGE);
   return option.value === "on";
 }
-function writeLoginInstructions(lines: readonly string[]): void {
+function writeLoginInstructions(lines: readonly string[], deps: RuntimeApiDeps): void {
   const block = lines.filter(line => line !== "").flatMap(line => line.split("\n")).map(terminalSafeText).join("\n");
-  if (block) writeStdoutFully(`${block}\n`);
+  if (block) (deps.writeStdout ?? writeStdoutFully)(`${block}\n`);
 }
 
 /**
@@ -279,7 +279,7 @@ async function login(argv: string[], deps: RuntimeApiDeps): Promise<number | voi
         start.instructions ?? "",
         start.browserLaunch === "failed" ? BROWSER_LAUNCH_FAILED_HINT : "",
         start.flowId ? `Flow: ${start.flowId}` : "",
-      ]);
+      ], deps);
     }
     if (code && !start.flowId) throw new Error("Code submission requires a returned flow id");
     if (code && start.flowId) {
@@ -334,7 +334,7 @@ async function login(argv: string[], deps: RuntimeApiDeps): Promise<number | voi
       start.url ? `Open this URL to sign in:\n${start.url}` : "",
       start.instructions ?? "",
       start.deviceCode ? `Device code: ${start.deviceCode}` : "",
-    ]);
+    ], deps);
   }
   if (code) {
     const submitted = await runtimeRequest("/api/oauth/login/code", {

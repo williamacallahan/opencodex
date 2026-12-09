@@ -97,6 +97,8 @@ export interface AccountDeps {
   loadConfigImpl?: () => OcxConfig;
   stdinImpl?: AccountStdin;
   stdinTimeoutMs?: number;
+  /** Where login instructions are written synchronously; tests capture them here instead of fd 1. */
+  writeStdout?: (text: string) => void;
   /** Internal test seam for the account-import POST; production is capped at ten minutes. */
   importTimeoutMs?: number;
   /** Test/platform injection for the official Codex login in a restricted staging home. */

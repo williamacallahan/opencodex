@@ -25,6 +25,8 @@ export interface RuntimeApiDeps {
   /** Test injection for commands that read a secret from stdin instead of argv. */
   stdinImpl?: CliStdin;
   stdinTimeoutMs?: number;
+  /** Where a command writes text that must reach stdout synchronously; tests capture it here instead of fd 1. */
+  writeStdout?: (text: string) => void;
   /** Cancellation for bounded secret-byte reads; line readers retain their contract. */
   stdinSignal?: AbortSignal;
   /** Optional proxy liveness probe injection for commands that check or fall back around live runtime state. */

@@ -2,7 +2,7 @@
  * One Worker-spawning case per file so `bun test --isolate` reclaims the realm
  * between storage Worker uses on Windows (Bun 1.3.14 join race).
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import {
   fetch,
   installPolicyApiHarness,
@@ -27,6 +27,8 @@ afterEach(async () => {
 
 test("POST run starts job promptly; skipped/success land on GET", async () => {
   seedArchived(harness.isolatedCodexHome.path);
+  // The cleanup runs in a Worker; its operator line reaches this thread's console through the job.
+  const log = spyOn(console, "log").mockImplementation(() => {});
   const server = startServer(0);
   try {
     const skipped = await fetch(new URL("/api/storage/cleanup-policy/run", server.url), {
@@ -66,8 +68,10 @@ test("POST run starts job promptly; skipped/success land on GET", async () => {
     expect(ranDone.job.lastOutcome?.removed).toBe(1);
     expect(ranDone.job.lastOutcome?.freedBytes).toBe(100);
     expect(ranDone.lastRun?.removed).toBe(1);
+    expect(log.mock.calls.map(call => String(call[0]))).toContain("[storage-policy] ok mode=quarantine removed=1 freedBytes=100");
     expect(JSON.stringify(ranDone)).not.toContain(harness.isolatedCodexHome.path.replaceAll("\\", "\\\\"));
   } finally {
+    log.mockRestore();
     await stopPolicyServer(server);
     await resetStorageCleanupPolicyJobForTestsAsync();
   }

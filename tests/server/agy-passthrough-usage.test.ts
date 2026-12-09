@@ -103,7 +103,6 @@ describe("agy generation usage", () => {
     expect(answer.headers["x-fixture"]).toBe("kept");
     expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
     expect(answer.line).toContain("telemetry=reported cache_eligible=true prompt_tokens=4096 cached_tokens=2048");
-    process.stdout.write(`${answer.line}\n`);
   });
 
   test("judges cache reuse only when the response names its serving model", async () => {

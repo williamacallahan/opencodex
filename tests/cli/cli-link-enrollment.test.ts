@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { runLinkCommand, type LinkCliDeps } from "../../src/cli/link";
 
 const fingerprint = "SHA256:abcdefghijklmnop";
@@ -147,7 +147,10 @@ describe("CLI Remote Link enrollment", () => {
     const hTty = harness([bareProbe, bareConfirm, { linkId }]);
     try {
       hTty.deps.stdinImpl = Object.assign(Readable.from(["yes\n"]), { isTTY: true });
+      const question = new PassThrough();
+      hTty.deps.promptOutput = question;
       expect(await runLinkCommand(["add", "bare-a", "--json"], hTty.deps)).toBe(0);
+      expect(question.read()?.toString()).toBe(`Confirm bare-a ED25519 ${fingerprint} — plant lightweight ocx-child (~0.9 MB) and connect? (type yes): `);
       expect(JSON.parse(String(hTty.calls[2]?.init?.body))).toEqual({ alias: "bare-a", fingerprint, plant: true });
     } finally { hTty.restore(); }
   });

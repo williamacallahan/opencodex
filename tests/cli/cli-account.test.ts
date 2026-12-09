@@ -420,7 +420,9 @@ test("the login URL reaches piped stdout before the polling window (#1007)", asy
 async function run(args: string[], deps: AccountDeps = defaultDeps()): Promise<CommandResult> {
   logs.length = 0;
   errors.length = 0;
-  const code = await cmdAccount(args, deps);
+  // Login instructions go straight to fd 1 in production so a piped parent reads the URL while
+  // the command polls; here they join the captured stdout instead of the runner's output.
+  const code = await cmdAccount(args, { writeStdout: text => { logs.push(text.trimEnd()); }, ...deps });
   const stdout = logs.join("\n");
   const stderr = errors.join("\n");
   return { code, stdout, stderr, output: [stdout, stderr].filter(Boolean).join("\n") };
@@ -2216,6 +2218,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     try {
       const result = await run(["login", "openai"]);
       expect(result.code).toBe(1);
+      expect(result.stdout).toContain("Open this URL to sign in:\nhttps://auth.example/authorize\nFlow: flow-mock");
       expect(result.stdout).toContain("Logged in.");
       expect(result.stderr).toContain("ocx sync");
       expect(result.output).not.toContain("private-login-detail");
