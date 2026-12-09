@@ -293,11 +293,6 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
           pairs.push({ path, raw });
         }
       }
-      for (const pair of pairs) {
-        if (pathSegments(pair.path)[0] === "telemetry") {
-          throw new CliUsageError("telemetry cannot be modified via ocx config; use `ocx telemetry enable` or `ocx telemetry disable`", USAGE);
-        }
-      }
       const formatSetOutput = (values: unknown[], committed: boolean): void => {
         if (pairs.length === 1) {
           const singlePath = pairs[0]!.path;
@@ -409,24 +404,15 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
       if (!yes) throw new CliUsageError("import requires --yes", USAGE);
       rejectArgs(args, USAGE);
       await withConfigDirHardeningSettled(getConfigDir(), () => {
-        const current = readCliConfigForMutation();
+        // Refuses to replace a config.json that cannot be read, so its bytes survive for repair.
+        readCliConfigForMutation();
         const rawInput = loadInput(path);
-        if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) && Object.hasOwn(rawInput, "telemetry")) {
-          delete (rawInput as Record<string, unknown>).telemetry;
-          console.warn("Note: ignored telemetry block during config import; use `ocx telemetry` to manage telemetry consent.");
-        }
         const imported = validate(rawInput);
         withConfigMutationLockSync(() => {
           const client = readClientConnectionState();
           if (client.kind === "connected" && (imported.runtimeRole !== "client"
             || JSON.stringify(imported.client) !== JSON.stringify(client.value))) {
             throw new Error("config import refused: disconnect the active client before replacing its connection");
-          }
-          const persistedTelemetry = readConfigDiagnostics({ passive: true }).config.telemetry ?? current.telemetry;
-          if (persistedTelemetry !== undefined) {
-            imported.telemetry = structuredClone(persistedTelemetry);
-          } else {
-            delete imported.telemetry;
           }
           saveConfig(imported);
         });

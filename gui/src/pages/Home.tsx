@@ -9,15 +9,13 @@ import { cn } from "@/lib/utils";
 import { recentFailures, type HomeLogRow } from "./home-failures";
 import { startupChecklistStep } from "../startup-health-ui";
 import { useStartupChecklist } from "../hooks/useStartupChecklist";
-import { TelemetryProfileCard } from "../components/telemetry-profile-card";
 import { PromptCacheBreakNotice } from "../components/prompt-cache-break-notice";
 import { readManagementHealth } from "../lib/proxy-health";
 
 /*
  * Design system v2 landing page. It answers the two questions people open the dashboard
  * with — "is everything working?" and "what do I do next?" — and nothing else: settings
- * live in their own tier. Every figure comes from an endpoint another page already reads; the one
- * exception is the opt-in public profile card, which reads /api/telemetry/profile.
+ * live in their own tier. Every figure comes from an endpoint another page already reads.
  */
 
 interface HomeProps {
@@ -120,8 +118,6 @@ export default function Home({ apiBase, targetKey, navigate, onReloadCodex, relo
         <Stat label={t("shellV2.tileRequests")} value={number.format(requests7d)} />
         <Stat label={t("shellV2.tileTokens")} value={compact.format(tokens7d)} breakdown={<TokenBreakdown source={usage.data?.summary ?? {}} locale={locale} variant="stack" />} />
       </section>
-
-      <TelemetryProfileCard apiBase={apiBase} />
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
         <section className="flex flex-col gap-4 rounded-card bg-surface p-5">

@@ -566,3 +566,22 @@ test("a malformed Aside profile sync policy warns once without echoing it and ke
     }
   } finally { warn.mockRestore(); }
 });
+
+// Installs that ran the retired upstream telemetry feature still hold its top-level consent block.
+test("a legacy telemetry block loads without warnings, fallback, or a rejected write", () => {
+  const telemetry = { decision: "declined", decidedAt: "2026-11-10T00:00:00.000Z", noticeShownAt: "2026-11-09T00:00:00.000Z" };
+  writeFileSync(getConfigPath(), JSON.stringify({ ...candidate(undefined), telemetry }));
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const diagnostics = readConfigDiagnostics();
+    expect(diagnostics.source).not.toBe("fallback");
+    expect(diagnostics.error).toBeNull();
+    expect(diagnostics.warnings ?? []).toEqual([]);
+    const loaded = loadConfig();
+    expect(loaded.providers.xai.note).toBe("keep me");
+    expect(warn).not.toHaveBeenCalled();
+    expect(validateConfigCandidate(loaded).ok).toBe(true);
+    saveConfig(loaded);
+    expect(readConfigDiagnostics().source).not.toBe("fallback");
+  } finally { warn.mockRestore(); }
+});
