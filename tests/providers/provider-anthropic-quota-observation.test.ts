@@ -5,8 +5,10 @@
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
+import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
+import { ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS, anthropicFamilyRejected } from "../../src/oauth/anthropic-model-quota";
 import { anthropicRoutingFor, clearAnthropicAccountPoolState } from "../../src/oauth/anthropic-routing";
-import { clearAccountQuotaCache, getCachedProviderAccountQuota, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
+import { clearAccountQuotaCache, getCachedProviderAccountQuota, recordAnthropicAccountQuotaFromHeaders, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
 import { handleOauthAccountRoutes } from "../../src/server/management/oauth-account-routes";
 import type { OcxConfig } from "../../src/types";
 import { createTempHome, type TempHome } from "../helpers/temp-home";
@@ -167,4 +169,55 @@ test("malformed, future-dated and unmatched entries change nothing", async () =>
   expect(getCachedProviderAccountQuota("anthropic", "spent-seat")).toBeNull();
   expect((await relay([], "openai")).status).toBe(400);
   expect((await relay("not-a-list")).status).toBe(400);
+});
+
+test("a relayed Fable hold persists past the 30-minute passive ceiling until its known reset", async () => {
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  const fableResetAt = now + 4 * HOUR;
+  const reading = {
+    email: SPENT,
+    observedAt: now - ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS - 15 * 60_000,
+    weeklyPercent: 50,
+    weeklyResetAt: now + 20 * HOUR,
+    fablePercent: 100,
+    fableResetAt,
+  };
+  expect((await relay([reading])).statuses).toEqual(["recorded"]);
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", now)).toBe(true);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual(["other-seat"]);
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", fableResetAt)).toBe(false);
+  expect(routing.getEligibleAnthropicAccounts(fableResetAt, "claude-fable-5-2")).toEqual(["spent-seat", "other-seat"]);
+});
+
+test("a newer headerless 2xx clears Fable and fences older relayed exhausted readings as stale", async () => {
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  const fableResetAt = now + 6 * HOUR;
+  const reading = (observedAt: number, fablePercent: number) => ({
+    email: SPENT, observedAt, weeklyPercent: 50, weeklyResetAt: now + 20 * HOUR, fablePercent, fableResetAt,
+  });
+
+  expect((await relay([reading(now - 60_000, 100)])).statuses).toEqual(["recorded"]);
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", now)).toBe(true);
+
+  // Owned 2xx without 7d_oi headers clears the spent Fable hold + cached 100% customWindow and fences older relays.
+  recordAnthropicAccountQuotaFromHeaders("spent-seat", new Headers(), captureConfigGeneration(), 200, "claude-fable-5-2");
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", Date.now())).toBe(false);
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.customWindows?.some(w => w.label === "Fable")).toBeFalsy();
+  expect(routing.getEligibleAnthropicAccounts(Date.now(), "claude-fable-5-2")).toEqual(["spent-seat", "other-seat"]);
+
+  // Delayed relayed exhausted readings cannot re-hold the seat even when shared bars advance;
+  // completely superseded delays return "stale", while a newer observation after 2xx holds again.
+  expect((await relay([reading(now - 20_000, 100)])).statuses).toEqual(["recorded"]);
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", Date.now())).toBe(false);
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.customWindows?.some(w => w.label === "Fable")).toBeFalsy();
+  expect((await relay([reading(now - 30_000, 100)])).statuses).toEqual(["stale"]);
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", Date.now())).toBe(false);
+  await Bun.sleep(10);
+  const afterClearNow = Date.now() - 1;
+  expect((await relay([
+    { email: SPENT, observedAt: afterClearNow, weeklyPercent: 55, weeklyResetAt: now + 20 * HOUR, fablePercent: 100, fableResetAt: afterClearNow + 4 * HOUR },
+  ])).statuses).toEqual(["recorded"]);
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", Date.now())).toBe(true);
 });

@@ -320,19 +320,23 @@ test("native Messages: pre-parent subagent detour + parent initial bind preserve
   expect(parentSonnet.provider).toBe(pA);
   expect(parentSonnet.affinity).toBe("new_bind");
 
-  // 3. Even after fableSeat rises above threshold while otherSeat is lower, sibling subagent and parent stay on fableSeat,
-  //    while parent Sonnet stays on A.
+  // 3. Even after fableSeat rises above threshold while otherSeat is lower, sibling subagent stays on fableSeat
+  //    and parent Sonnet stays on A until the parent itself hits Fable on A and moves the whole session once.
   setCachedProviderAccountQuotaForTests("anthropic", fableSeat, { fiveHourPercent: 90, weeklyPercent: 90 });
   setCachedProviderAccountQuotaForTests("anthropic", otherSeat, { fiveHourPercent: 5, weeklyPercent: 5 });
   const sub2Fable = await sendMsg("claude-fable-5-2", "sub-2");
   expect(sub2Fable.provider).toBe(pFable);
   expect(sub2Fable.affinity).toBe("reused");
-  const parentFable = await sendMsg("claude-fable-5-2");
-  expect(parentFable.provider).toBe(pFable);
-  expect(parentFable.affinity).toBe("reused");
   const parentSonnetAgain = await sendMsg("claude-sonnet-4-5");
   expect(parentSonnetAgain.provider).toBe(pA);
   expect(parentSonnetAgain.affinity).toBe("reused");
+  const pOther = formatAnthropicProviderForLog("anthropic", otherSeat);
+  const parentFable = await sendMsg("claude-fable-5-2");
+  expect(parentFable.provider).toBe(pOther);
+  expect(parentFable.poolMove).toEqual({ from: pA, to: pOther, cause: "pool_usage_limit" });
+  const parentSonnetAfterMove = await sendMsg("claude-sonnet-4-5");
+  expect(parentSonnetAfterMove.provider).toBe(pOther);
+  expect(parentSonnetAfterMove.affinity).toBe("reused");
 
   // 4. Pre-parent 5h detour origin also survives parent's first base bind.
   const detourSession = `pre-parent-5h-${crypto.randomUUID()}`;
@@ -437,18 +441,22 @@ test("non-Fable 7d_oi refusal records detour instead of family bind, and retired
     readOnly: true,
   }).reason).not.toBe("affinity");
 
-  // Healthy validFamilyAffined wins over manualPreference; retired validFamilyAffined yields to manualPreference.
+  // Healthy subagent validFamilyAffined wins over manualPreference; retired validFamilyAffined yields to manualPreference.
   const manualSession = `manual-vs-family-${crypto.randomUUID()}`;
   bindAnthropicFamilyAffinity(manualSession, "claude-fable-5-2", b!, now);
   await setActiveAccount("anthropic", c!);
   resetAnthropicRoutingForManualSelection(c!);
-  expect(resolveAnthropicAccountForSession(manualSession, config, now + 2, null, "claude-fable-5-2")).toMatchObject({
+  expect(resolveAnthropicAccountForSession(manualSession, config, now + 2, null, "claude-fable-5-2", {
+    readOnly: true, allowFamilyAffinityBind: true,
+  })).toMatchObject({
     accountId: b!, reason: "affinity",
   });
   setCachedProviderAccountQuotaForTests("anthropic", b!, {
     fiveHourPercent: 10, weeklyPercent: 10, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
   });
-  expect(resolveAnthropicAccountForSession(manualSession, config, now + 3, null, "claude-fable-5-2")).toMatchObject({
+  expect(resolveAnthropicAccountForSession(manualSession, config, now + 3, null, "claude-fable-5-2", {
+    readOnly: true, allowFamilyAffinityBind: true,
+  })).toMatchObject({
     accountId: c!, reason: "manual",
   });
 });

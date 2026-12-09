@@ -31,7 +31,7 @@ const SHARED_WINDOWS = [
   { window: "weekly", percent: "weeklyPercent", resetAt: "weeklyResetAt", spanMs: 7 * 24 * HOUR_MS },
 ] as const satisfies readonly { window: AnthropicQuotaWindow; percent: keyof ProviderQuota; resetAt: keyof ProviderQuota; spanMs: number }[];
 
-type FableWindow = ProviderQuotaWindow & { passiveObservedAt: number };
+type FableWindow = ProviderQuotaWindow & { observedAt: number };
 type ParsedObservation = { email: string; quota: ProviderQuota; open: Set<AnthropicQuotaWindow>; fable?: FableWindow };
 
 function parseObservation(raw: unknown, now: number): ParsedObservation | null {
@@ -60,7 +60,7 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
     if (typeof fablePercent !== "number" || !Number.isFinite(fablePercent) || fablePercent < 0 || fablePercent > 100
       || typeof fableResetAt !== "number" || !(fableResetAt > observedAt && fableResetAt <= observedAt + 7 * 24 * HOUR_MS)) return null;
     // A spent window holds the seat for Fable as a 429's `7d_oi` rejection does; an open one lifts that hold.
-    fable = { label: "Fable", scope: "model", percent: fablePercent, passiveObservedAt: observedAt,
+    fable = { label: "Fable", scope: "model", percent: fablePercent, observedAt,
       resetAt: fableResetAt, ...(fablePercent >= 100 ? { rejected: true as const } : {}) };
   }
   return quota.weeklyPercent === undefined && quota.fiveHourPercent === undefined ? null : { email, quota, open, ...(fable ? { fable } : {}) };
@@ -86,7 +86,7 @@ export function recordAnthropicQuotaObservations(
     const shared = recordAnthropicAccountQuotaObservation(instance, accountId, parsed.quota, writerGeneration);
     // The family window has its own clock: an account serving other models keeps advancing the shared row.
     const family = parsed.fable !== undefined && recordAnthropicFamilyQuotaObservation(instance, accountId, parsed.fable, writerGeneration);
-    if (family) anthropicModelQuotaFor(instance).observeAnthropicFamilyQuota(accountId, [parsed.fable!], parsed.fable!.passiveObservedAt);
+    if (family) anthropicModelQuotaFor(instance).observeAnthropicFamilyQuota(accountId, [parsed.fable!], parsed.fable!.observedAt);
     if (shared) anthropicRoutingFor(instance).clearAnthropicAccountCooldownForReading(accountId, parsed.quota.updatedAt, parsed.open);
     return shared || family ? "recorded" : "stale";
   });

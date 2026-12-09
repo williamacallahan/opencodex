@@ -726,10 +726,10 @@ describe("Anthropic account-move prompt_cache.outcome attribution", () => {
       return { logCtx, start, end: Date.now() };
     };
 
-    // Main loop establishes Sonnet affinity on `a` and Fable family affinity on `firstFable`.
+    // Main loop establishes Sonnet affinity on `a`; subagent-0 establishes Fable family affinity on `firstFable`.
     const mainSonnet = await callTurn("claude-sonnet-4-5");
     expect(mainSonnet.logCtx.provider).toBe(pA);
-    const mainFable = await callTurn("claude-fable-5-2");
+    const mainFable = await callTurn("claude-fable-5-2", "sub-agent-0");
     const firstFable = ids.find(id => formatAnthropicProviderForLog("anthropic", id) === mainFable.logCtx.provider)!;
     const secondFable = ids.find(id => id !== a && id !== firstFable)!;
     const [pFirstFable, pSecondFable] = [

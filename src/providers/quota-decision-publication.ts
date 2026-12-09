@@ -30,7 +30,7 @@ export function providerDecisionWindows(quota: ProviderQuota): DecisionQuotaWind
   for (const row of Array.isArray(quota.customWindows) ? quota.customWindows : []) {
     const window = typeof row?.label === "string" ? row.label.trim().toLowerCase() : "";
     if (row?.scope === "model" && (window === "fable" || window === "opus" || window === "sonnet")) {
-      windows.push({ window, percent: row.percent, observedAt: row.passiveObservedAt ?? quota.updatedAt, ...(row.resetAt !== undefined ? { resetAt: row.resetAt } : {}) });
+      windows.push({ window, percent: row.percent, observedAt: row.observedAt ?? row.passiveObservedAt ?? quota.updatedAt, ...(row.resetAt !== undefined ? { resetAt: row.resetAt } : {}) });
     }
   }
   return windows;

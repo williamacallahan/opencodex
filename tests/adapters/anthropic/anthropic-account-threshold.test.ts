@@ -250,7 +250,7 @@ test("refresh, pause, replacement and fresh-process reads retain threshold; dele
   expect(account).toMatchObject({ autoSwitchThresholdOverride: 0, paused: true, credential: { access: "synthetic-rotated" } });
   await replaceProviderAccountSet("anthropic", getAccountSet("anthropic"));
   if (process.platform !== "win32") expect(statSync(join(home, "auth.json")).mode & 0o777).toBe(0o600);
-  const child = Bun.spawnSync([process.execPath, "-e", `import { getAccountSet } from './src/oauth/store.ts'; console.log(getAccountSet('anthropic').accounts.find(a => a.id === ${JSON.stringify(a)}).autoSwitchThresholdOverride);`], { cwd: process.cwd(), env: process.env });
+  const child = Bun.spawnSync([process.execPath, "-e", `import { getAccountSet } from './src/oauth/store.ts'; console.log(String(getAccountSet('anthropic').accounts.find(a => a.id === ${JSON.stringify(a)}).autoSwitchThresholdOverride));`], { cwd: process.cwd(), env: process.env });
   expect(child.exitCode).toBe(0); expect(child.stdout.toString().trim()).toBe("0");
   await removeAccount("anthropic", a);
   expect(await setAnthropicAccountThreshold(a, 60)).toBe(false);

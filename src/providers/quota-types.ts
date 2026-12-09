@@ -60,6 +60,8 @@ export interface ProviderQuotaWindow {
   weeklyAllowancePercent?: number;
   /** Passive family readings have their own freshness clock, independent of active probes. */
   passiveObservedAt?: number;
+  /** External/relayed observation timestamp for windows retained until resetAt. */
+  observedAt?: number;
   /** Upstream refusal evidence, distinct from a measured utilization counter. */
   rejected?: true;
 }

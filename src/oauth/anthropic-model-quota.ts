@@ -32,11 +32,12 @@ export function anthropicModelPercents(quota: ProviderQuota | null, model?: stri
 export function formatPoolSeatProviderId(providerName: string, accountId: string): string {
   return `${providerName}-${fallbackCodexAccountLogLabel(accountId)}`;
 }
-interface FamilyObservation { generation: string; seenAt: number; resetAt?: number; busy: boolean; }
+interface FamilyObservation { generation: string; seenAt: number; resetAt?: number; busy: boolean; persistent?: true; }
 const keyFor = (id: string, family: string) => `${id}\0${family}`;
 function createAnthropicModelQuota(instance: AnthropicInstanceId) {
   let spentFamilies: Map<string, FamilyObservation> | undefined;
   let exhaustedWindows: Map<string, string> | undefined;
+  let familyClearedAt: Map<string, { generation: string; clearedAt: number }> | undefined;
   let familyGenerations: Map<string, number> | undefined;
   let nextFamilyGeneration = 1;
   let emptyGeneration = 0;
@@ -61,6 +62,24 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     const credential = getAccountCredential(instance, id);
     if (!credential || credentialGeneration(credential) !== entry.generation) { spentFamilies!.delete(key); bump(id); return undefined; }
     return entry;
+  }
+  function ownedClearedAt(id: string, family: string, gen?: string): number | undefined {
+    const key = keyFor(id, family);
+    const entry = familyClearedAt?.get(key);
+    if (!entry) return undefined;
+    const currentGen = gen ?? (() => {
+      const credential = getAccountCredential(instance, id);
+      return credential ? credentialGeneration(credential) : undefined;
+    })();
+    if (!currentGen || currentGen !== entry.generation) { familyClearedAt!.delete(key); return undefined; }
+    return entry.clearedAt;
+  }
+  function isAnthropicFamilyObservationNewer(id: string, family: string, observedAt: number): boolean {
+    const clearedAt = ownedClearedAt(id, family);
+    if (clearedAt !== undefined && observedAt <= clearedAt) return false;
+    const entry = ownedObservation(id, family);
+    if (entry && observedAt <= entry.seenAt) return false;
+    return true;
   }
   function observeAnthropicFamilyQuota(id: string, windows: ProviderQuotaWindow[], now: number, authoritative = false): void {
     const credential = getAccountCredential(instance, id);
@@ -91,6 +110,11 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     for (const window of windows) {
       if (window.scope !== "model") continue;
       const key = keyFor(id, window.label);
+      const persistentWindow = window.observedAt !== undefined && window.passiveObservedAt === undefined;
+      if (!authoritative && persistentWindow) {
+        const clearedAt = ownedClearedAt(id, window.label, gen);
+        if (clearedAt !== undefined && now <= clearedAt) continue;
+      }
       const reached100 = window.percent !== undefined && Number.isFinite(window.percent) && window.percent >= 100;
       if (!window.rejected && !reached100) {
         observations.delete(key);
@@ -111,8 +135,11 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
         recordedRelease = true;
       }
       (exhaustedWindows ??= new Map()).set(key, gen);
-      if (window.rejected) observations.set(key, { generation: gen, seenAt: now, resetAt: window.resetAt, busy: false });
-      else observations.delete(key);
+      if (window.rejected) {
+        familyClearedAt?.delete(key);
+        const persistent = persistentWindow && window.resetAt !== undefined;
+        observations.set(key, { generation: gen, seenAt: now, resetAt: window.resetAt, busy: false, ...(persistent ? { persistent: true as const } : {}) });
+      } else observations.delete(key);
     }
   }
   function anthropicFamilyRejected(id: string, model?: string, now = Date.now()): boolean {
@@ -120,7 +147,7 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     const entry = family && ownedObservation(id, family);
     if (!entry) return false;
     if (entry.resetAt !== undefined && entry.resetAt <= now) return entry.busy;
-    return entry.busy || now - entry.seenAt < ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS;
+    return entry.busy || entry.persistent === true || now - entry.seenAt < ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS;
   }
   /** Only stale passive family exclusions require a request-driven single-flight physical send. */
   function claimAnthropicFamilyRevalidation(id: string, model?: string, now = Date.now()): (() => void) | null {
@@ -132,15 +159,21 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     return () => { if (spentFamilies?.get(keyFor(id, family!)) === entry) entry.busy = false; };
   }
   /** An owned successful send proves admission for its requested family even without headers. */
-  function clearAnthropicRequestedFamilyQuota(id: string, model?: string): void {
+  function clearAnthropicRequestedFamilyQuota(id: string, model?: string, now = Date.now()): void {
     const family = anthropicModelFamily(model);
-    if (family && spentFamilies?.delete(keyFor(id, family))) bump(id);
+    if (!family) return;
+    const credential = getAccountCredential(instance, id);
+    if (credential) {
+      (familyClearedAt ??= new Map()).set(keyFor(id, family), { generation: credentialGeneration(credential), clearedAt: now });
+    }
+    if (spentFamilies?.delete(keyFor(id, family))) bump(id);
   }
   function clearAnthropicFamilyQuota(): void {
     // A prior zero-generation claim must stay stale even after an identical account is re-added.
     emptyGeneration = nextFamilyGeneration++;
     spentFamilies = undefined;
     exhaustedWindows = undefined;
+    familyClearedAt = undefined;
     familyGenerations = undefined;
   }
   function reconcileAnthropicFamilyQuota(context: GenerationContext): number {
@@ -155,6 +188,10 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
       const id = key.slice(0, key.indexOf("\0"));
       if (!context.oauthAccountKeys.has(`${instance}\0${id}`)) exhaustedWindows!.delete(key);
     }
+    for (const [key] of familyClearedAt ?? []) {
+      const id = key.slice(0, key.indexOf("\0"));
+      if (!context.oauthAccountKeys.has(`${instance}\0${id}`)) familyClearedAt!.delete(key);
+    }
     for (const id of familyGenerations?.keys() ?? []) {
       if (!context.oauthAccountKeys.has(`${instance}\0${id}`)) retired.add(id);
     }
@@ -165,7 +202,9 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     const family = anthropicModelFamily(model);
     const entry = family && ownedObservation(id, family);
     if (!entry || !anthropicFamilyRejected(id, model, now)) return undefined;
-    return entry.busy ? now + 1000 : Math.min(entry.resetAt ?? Infinity, entry.seenAt + ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS);
+    return entry.busy ? now + 1000
+      : entry.persistent ? entry.resetAt
+      : Math.min(entry.resetAt ?? Infinity, entry.seenAt + ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS);
   }
   /**
    * The requested family's exclusion as a usage-limit fact: whether a revalidation send is in flight
@@ -179,7 +218,7 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     return entry ? { revalidating: entry.busy, ...(entry.resetAt !== undefined ? { resetAt: entry.resetAt } : {}) } : undefined;
   }
   return Object.freeze({ instance, anthropicModelExhausted, anthropicAccountQuotaExhausted, anthropicFamilyQuotaGeneration,
-    captureAnthropicFamilyQuotaGeneration,
+    captureAnthropicFamilyQuotaGeneration, isAnthropicFamilyObservationNewer,
     observeAnthropicFamilyQuota, anthropicFamilyRejected, claimAnthropicFamilyRevalidation,
     clearAnthropicRequestedFamilyQuota, clearAnthropicFamilyQuota, anthropicFamilyRetryAt, anthropicFamilyHoldState,
     reconcileAnthropicFamilyQuota });
@@ -219,8 +258,8 @@ export function anthropicFamilyRejected(id: string, model?: string, now = Date.n
 export function claimAnthropicFamilyRevalidation(id: string, model?: string, now = Date.now()): (() => void) | null {
   return anthropicModelQuotaFor("anthropic").claimAnthropicFamilyRevalidation(id, model, now);
 }
-export function clearAnthropicRequestedFamilyQuota(id: string, model?: string): void {
-  anthropicModelQuotaFor("anthropic").clearAnthropicRequestedFamilyQuota(id, model);
+export function clearAnthropicRequestedFamilyQuota(id: string, model?: string, now?: number): void {
+  anthropicModelQuotaFor("anthropic").clearAnthropicRequestedFamilyQuota(id, model, now);
 }
 export function clearAnthropicFamilyQuota(): void { anthropicModelQuotaFor("anthropic").clearAnthropicFamilyQuota(); }
 export function anthropicFamilyRetryAt(id: string, model?: string, now = Date.now()): number | undefined {

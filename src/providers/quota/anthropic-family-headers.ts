@@ -15,10 +15,10 @@ export function parseAnthropicFamilyHeaders(headers: Headers, now: number, statu
 }
 export function mergeAnthropicFamilyWindows(previous: ProviderQuotaWindow[] = [], observed: ProviderQuotaWindow[] = []): ProviderQuotaWindow[] {
   const same = (a: ProviderQuotaWindow, b: ProviderQuotaWindow) => a.label === b.label && a.scope === b.scope;
-  // Headers carry no allowance; the share is a seat policy the last usage probe already read.
-  // A probe window (no passiveObservedAt) is itself that reading, so a missing share stays missing.
+  // Headers/relays carry no allowance; the share is a seat policy the last usage probe already read.
+  // A probe window (no passiveObservedAt or observedAt) is itself that reading, so a missing share stays missing.
   return [...previous.filter(window => !observed.some(update => same(update, window))), ...observed.map(update => {
-    const allowance = update.weeklyAllowancePercent === undefined && update.passiveObservedAt !== undefined
+    const allowance = update.weeklyAllowancePercent === undefined && (update.passiveObservedAt !== undefined || update.observedAt !== undefined)
       ? previous.find(window => same(window, update))?.weeklyAllowancePercent : undefined;
     return allowance === undefined ? update : { ...update, weeklyAllowancePercent: allowance };
   })];
