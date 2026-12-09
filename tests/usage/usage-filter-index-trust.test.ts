@@ -89,6 +89,15 @@ const ops = {
     try { let rows = 0; for (let page = read.nextPage(); page.length > 0; page = read.nextPage()) rows += page.length; return { rows }; }
     finally { read.close(); }
   },
+  // A passive read declines on any error, and on Windows its first page can meet the publishing process's WAL
+  // recovery, so where a published row is expected a decline is retried briefly instead of failing the probe.
+  passivePublished: async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      const result = await ops.passive();
+      if (!result.declined || attempt >= 4) return result;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  },
 };
 for await (const line of console) {
   const op = line.trim();
@@ -251,7 +260,7 @@ describe("filtered usage index generation trust", () => {
       expect(await restarted.send("passive")).toEqual({ declined: true });
       expect(await restarted.send("keyB")).toMatchObject({ requests: 1 });
       expect(await restarted.send("picker")).toMatchObject({ "key-a": 0, "key-b": 1 });
-      expect(await restarted.send("passive")).toEqual({ rows: 1 });
+      expect(await restarted.send("passivePublished")).toEqual({ rows: 1 });
     } finally {
       expect(await restarted.exit()).toBe(0);
     }
@@ -384,7 +393,7 @@ describe("filtered usage index generation trust", () => {
     const observer = startProcess();
     try {
       expect((await writer.send("keyB")).requests).toBe(0);
-      expect(await observer.send("passive")).toEqual({ rows: 0 });
+      expect(await observer.send("passivePublished")).toEqual({ rows: 0 });
       const publications = trackReplacements();
       appendFileSync(ledgerPath(), grown);
       await writer.send("observe");
@@ -393,7 +402,7 @@ describe("filtered usage index generation trust", () => {
       expect(await observer.send("passive")).toEqual({ declined: true });
       appendFileSync(ledgerPath(), row("tail", "anthropic", "key-f"));
       expect((await writer.send("indexB")).offsets).toEqual([0]);
-      expect(await observer.send("passive")).toEqual({ rows: 1 });
+      expect(await observer.send("passivePublished")).toEqual({ rows: 1 });
       await expectSharedReplacement(writer, observer, publications);
     } finally {
       await writer.exit();

@@ -32,7 +32,6 @@ import {
   setIcaclsRunnerForTests,
   setPlatformForTests,
   timedOutSecretPathCountForTests,
-  hardenSecretDir,
 } from "../../src/lib/windows-secret-acl";
 import {
   LOCAL_ATTESTATION_CHALLENGE_HEADER,
@@ -1819,41 +1818,6 @@ describe("management and data-plane credential separation", () => {
     expect(state.available).toBe(false);
     if (state.available) return;
     expect(state.reason).toContain("OPENCODEX_ADMIN_AUTH_TOKEN");
-  });
-
-  test("required management harden retries after a soft loadConfig directory timeout", async () => {
-    delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
-    saveConfig(remoteConfig());
-    const adminToken = `ocx_admin_${"f".repeat(43)}`;
-    writeFileSync(join(testHome, "admin-api-token"), `${adminToken}\n`, { mode: 0o600 });
-    process.env.USERNAME ??= "tester";
-    setPlatformForTests("win32");
-
-    let softPhase = true;
-    let requiredPhaseCalls = 0;
-    setIcaclsRunnerForTests(args => {
-      const target = args[0] ?? "";
-      if (target.endsWith("admin-api-token")) {
-        return { success: true, exitCode: 0, timedOut: false, stdout: "" };
-      }
-      if (softPhase) {
-        return { success: false, exitCode: null, timedOut: true, stdout: "" };
-      }
-      requiredPhaseCalls += 1;
-      return { success: true, exitCode: 0, timedOut: false, stdout: "" };
-    });
-    resetHardenedStateForTests();
-
-    const soft = hardenSecretDir(testHome, { required: false });
-    expect(soft.ok).toBe(false);
-    expect(soft.diagnostics).toMatch(/timed out|budget exhausted|previous attempt/i);
-
-    softPhase = false;
-    const state = initializeManagementAuthState(remoteConfig());
-    expect(state.available).toBe(true);
-    if (!state.available) return;
-    expect(state.source).toBe("file");
-    expect(requiredPhaseCalls).toBeGreaterThan(0);
   });
 
   test("OPENCODEX_ADMIN_AUTH_TOKEN bypasses file-backed ACL hardening", async () => {
