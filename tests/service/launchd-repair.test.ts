@@ -67,7 +67,7 @@ import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-con
 const previousOpenCodexHome = process.env.OPENCODEX_HOME;
 const logs = captureConsoleEachTest(["log", "warn"]);
 const ALREADY_LOADED = /^ℹ️ {2}service is already loaded from the current plist; nothing to do\.$/;
-const TOKEN_STORED = /^🔐 Data-plane token taken from OPENCODEX_API_AUTH_TOKEN and stored at \S+\/\.opencodex\/service-api-token \(owner-only\)\.$/;
+const TOKEN_STORED = /^🔐 Data-plane token taken from OPENCODEX_API_AUTH_TOKEN and stored at \S+[\\/]\.opencodex[\\/]service-api-token \(owner-only\)\.$/;
 const UNVERIFIED_AFTER_LAUNCHCTL = /^⚠️ {2}launchctl accepted the (bootstrap|restart) but the job state could not be verified — /;
 const RESTARTED = /^ℹ️ {2}service restarted \(launchctl kickstart -k gui\/\d+\/com\.opencodex\.proxy\)\.$/;
 beforeEach(() => {

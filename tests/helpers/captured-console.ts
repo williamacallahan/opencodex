@@ -41,7 +41,17 @@ export function captureConsoleEachTest(levels: readonly ConsoleLevel[]): Pick<Ca
   return { lines: level => current?.lines(level) ?? [] };
 }
 
+/**
+ * The always-on stall monitor warns whenever the serving thread is held for 1 s or more. Whether a case does
+ * that depends on the runner's load (a 50 MiB relay on Linux, real-server startup on Windows CI), so no case can
+ * assert its absence; tests of the monitor itself assert the line directly.
+ */
+const EVENT_LOOP_STALL = /^\[opencodex\] level=warn event=event_loop\.stall stall_ms=\d+ /;
+/** The test harness's own Windows temp-removal holder report (scripts/test-temp-lock.ts), not product output. */
+const TEST_TEMP_EBUSY = /^\[test-temp\] first EBUSY on /;
+
 /** The lines no allowed pattern accounts for: assert it is empty so an unexpected warning still fails the test. */
 export function unexpectedLines(lines: readonly string[], allowed: readonly RegExp[]): string[] {
-  return lines.filter(line => !allowed.some(pattern => pattern.test(line)));
+  return lines.filter(line => !EVENT_LOOP_STALL.test(line) && !TEST_TEMP_EBUSY.test(line)
+    && !allowed.some(pattern => pattern.test(line)));
 }
