@@ -764,6 +764,38 @@
   margin-top: 16px;
 }
 
+/* Add combo: the card is bound to the viewport, the fields scroll between a fixed header and
+   a fixed action row, so Targets and Create are reachable at any window height. The default
+   .modal-card scrolls as a whole and nests a second scroller inside it; both hide their bars
+   on overlay-scrollbar platforms, which left the lower fields looking cut off. */
+.modal-card.cwi-add-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  max-height: calc(100vh - 16vh);
+  max-height: calc(100dvh - 16vh);
+}
+.cwi-add-card > * { flex: none; }
+.cwi-add-card > .cwi-modal-form {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  padding-right: 6px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.cwi-add-card > .cwi-modal-actions {
+  margin-top: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+@media (max-width: 760px) {
+  .modal-card.cwi-add-card {
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
+  }
+}
+
 @media (max-width: 939px) {
   .combos-workspace-root {
     grid-template-columns: 1fr;
