@@ -95,8 +95,16 @@ export function useAppRouteState() {
      * registered. Without it that change is observed by nobody and the page
      * renders against a hash it no longer matches.
      */
-    // eslint-disable-next-line react-hooks/set-state-in-effect, react/react-compiler -- reconciles a hash changed before the listener existed; the equality check bounds it to one render
-    if (action.page !== page) setPageState(action.page);
+    if (action.page === page) return;
+    // Applied from a microtask rather than the effect body, so the correction is a separate
+    // update instead of a cascading render; the cleanup drops it if `page` moved first.
+    let superseded = false;
+    queueMicrotask(() => {
+      if (!superseded) setPageState(action.page);
+    });
+    return () => {
+      superseded = true;
+    };
   }, [page]);
 
   return {

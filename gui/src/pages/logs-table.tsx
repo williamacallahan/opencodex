@@ -165,7 +165,6 @@ export function LogsTable({ filteredLogs, columns, locale, localeTag, serverTime
   const columnCount = 5 + LOGS_OPTIONAL_COLUMNS.filter(column => columns[column.key]).length;
 
   // TanStack Virtual returns unstable function identities; React Compiler skips this call.
-  // eslint-disable-next-line react-hooks/incompatible-library -- known useVirtualizer limitation
   const rowVirtualizer = useVirtualizer({
     count: filteredLogs.length,
     getScrollElement: () => scrollContainerRef.current,

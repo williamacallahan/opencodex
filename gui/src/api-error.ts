@@ -18,6 +18,11 @@ export async function apiErrorMessage(
   return fallback;
 }
 
+/** The diagnostic for a failed management API request; logged or thrown, never rendered. */
+export function apiResponseError(path: string, status: number): Error {
+  return new Error(`${path} responded ${status}`);
+}
+
 /** A parsed local-management error body that means "the dashboard target moved". */
 export function isTargetChangedError(data: unknown): boolean {
   return typeof data === "object" && data !== null && (data as { error?: unknown }).error === "target_changed";

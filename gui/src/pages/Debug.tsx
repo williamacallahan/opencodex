@@ -73,7 +73,6 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
   );
   const claudeEntries = claudePoll.data ?? [];
 
-  // eslint-disable-next-line react-hooks/incompatible-library -- known useVirtualizer limitation
   const lineVirtualizer = useVirtualizer({
     count: entries.length,
     getScrollElement: () => scrollContainerRef.current,
@@ -130,26 +129,31 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
     }
   }, [logsPath, streamEnabled]);
 
-  useEffect(() => {
-    if (!active) return;
-    const identity = `${apiBase}:${stream}:${streamEnabled}`;
+  // Effect events read the latest committed fetchLogs/entries, so the effect below re-arms only on
+  // the stream identity and an unrelated entries update never restarts the initial load.
+  const planStreamLoad = useEffectEvent((identity: string): "skip" | "load" | "switch" => {
     const changed = streamIdentityRef.current !== identity;
     streamIdentityRef.current = identity;
-    if (!changed && entries.length > 0) return;
+    if (!changed && entries.length > 0) return "skip";
     afterRef.current = 0;
+    return changed ? "switch" : "load";
+  });
+  const loadInitialLogs = useEffectEvent((signal: AbortSignal) => fetchLogs(true, signal));
+
+  useEffect(() => {
+    if (!active) return;
+    const plan = planStreamLoad(`${apiBase}:${stream}:${streamEnabled}`);
+    if (plan === "skip") return;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => {
-      if (changed) setEntries([]);
-      void fetchLogs(true, controller.signal);
+      if (plan === "switch") setEntries([]);
+      void loadInitialLogs(controller.signal);
     }, 0);
     return () => {
       window.clearTimeout(timeout);
       logGenerationRef.current += 1;
       controller.abort();
     };
-    // Intentionally omit fetchLogs/entries — identity gate prevents switch storms.
-    // oxlint-disable-next-line react/react-compiler -- existing exhaustive-deps exception is intentional
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- stream identity only
   }, [active, apiBase, stream, streamEnabled]);
 
   const pollInFlightRef = useRef(false);

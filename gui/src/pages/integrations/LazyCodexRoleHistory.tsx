@@ -59,7 +59,6 @@ export default function LazyCodexRoleHistory({ history, unavailable, busy, resto
       let batch: string | undefined;
       const roles = [...earliestBefore(group)];
       let count = 0;
-      // react-doctor-disable-next-line react-doctor/async-await-in-loop -- sequential on purpose: every PUT rewrites the shared omo.jsonc mirror
       for (const [role, setting] of roles) {
         // A role that had no model pin keeps its current one: a save can set a pin, not remove it.
         const saved = await restore(role, setting.model ?? undefined, setting.effort, batch, group[0]!.batch);

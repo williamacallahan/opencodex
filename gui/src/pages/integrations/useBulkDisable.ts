@@ -1,3 +1,4 @@
+import { runSerially } from "../../run-serially";
 import { useEffect, useRef, useState } from "react";
 import type { TFn } from "../../i18n/shared";
 import { describeRefusal } from "./refusal-copy";
@@ -120,6 +121,15 @@ export function useBulkDisable({ apiBase, t, appliedClients, rows, refresh }: {
     if (bulkPending || state.actions.length === 0) return;
     setBulkPending(true);
     setBulkResult(null);
+    try {
+      await applyDisableAll(state);
+    } finally {
+      setBulkPending(false);
+    }
+  };
+
+  /** The serial disable run and its outcome; `disableAll` owns the pending flag around it. */
+  const applyDisableAll = async (state: BulkDisableState) => {
     const failed = [...state.failures];
     const staleActions: BulkDisableAction[] = [];
     /*
@@ -136,13 +146,12 @@ export function useBulkDisable({ apiBase, t, appliedClients, rows, refresh }: {
      * Six loopback requests are cheap; a lost ownership record is not.
      */
     // Bulk disable remains file-clients-only; Grok must keep its consequence gate.
-    for (const item of state.actions) {
+    await runSerially(state.actions, async item => {
       if (item.plan && !item.plan.canApply) {
         failed.push(`${item.clientId}: ${t("integrations.plan.refused")}`);
-        continue;
+        return;
       }
       try {
-        // react-doctor-disable-next-line react-doctor/async-await-in-loop -- serial on purpose; see the block comment above
         await toggleIntegration(apiBase, item.clientId, {
           enabled: false,
           ...(item.plan ? { binding: bindingFor(item.plan) } : {}),
@@ -150,7 +159,7 @@ export function useBulkDisable({ apiBase, t, appliedClients, rows, refresh }: {
       } catch (error) {
         if (item.plan && error instanceof IntegrationApiError && error.stalePlan) {
           staleActions.push({ ...item, plan: error.stalePlan });
-          continue;
+          return;
         }
         // Report which clients survived rather than a single opaque failure:
         // a partial result the user cannot see is worse than none.
@@ -159,10 +168,9 @@ export function useBulkDisable({ apiBase, t, appliedClients, rows, refresh }: {
         // manual recovery.
         failed.push(`${item.clientId}: ${describeRefusal(t, error)}`);
       }
-    }
+    });
     if (staleActions.length > 0) {
       refresh();
-      setBulkPending(false);
       setBulkPlans({ actions: staleActions, loading: false, failure: null, recovery: null, stale: true, failures: failed });
       setBulkResult(failed.length === 0
         ? null
@@ -187,7 +195,6 @@ export function useBulkDisable({ apiBase, t, appliedClients, rows, refresh }: {
     }
     if (unsettled && failed.length === 0) failed.push(t("integrations.error.stale"));
     refresh();
-    setBulkPending(false);
     setBulkPlans(null);
     setBulkResult(failed.length === 0
       ? { tone: "ok", text: t("integrations.bulk.success") }

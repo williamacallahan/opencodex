@@ -2,6 +2,7 @@ import { useT } from "../i18n/shared";
 import { Select } from "../ui";
 import {
   ACCOUNT_PRIORITY_PRESETS,
+  accountPriorityHintId,
   accountPriorityLabel,
   DEFAULT_ACCOUNT_PRIORITY,
   isAccountPriorityPreset,
@@ -33,8 +34,7 @@ export default function AccountPriorityControl({
   const t = useT();
   const current = normalizeAccountPriority(value);
   const hint = t("accountPool.priorityHint");
-  // eslint-disable-next-line local-i18n/no-hardcoded-ui-strings -- element id suffix, not UI text
-  const hintId = `${selectId}-hint`;
+  const hintId = accountPriorityHintId(selectId);
   const presets = ACCOUNT_PRIORITY_PRESETS.map(preset => ({
     value: String(preset),
     label: accountPriorityLabel(t, preset),
