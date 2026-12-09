@@ -46,10 +46,10 @@ let store: IntegrationStateStore;
     const build = Bun.spawnSync({
       cmd: ["bun", "run", "build:gui"],
       cwd: repoRoot(),
-      stdout: "inherit",
-      stderr: "inherit",
+      stdout: "pipe",
+      stderr: "pipe",
     });
-    if (build.exitCode !== 0) throw new Error("gui build failed for the wire-level CSRF suite");
+    if (build.exitCode !== 0) throw new Error(`gui build failed for the wire-level CSRF suite\n${build.stdout}${build.stderr}`);
   }
 }
 
