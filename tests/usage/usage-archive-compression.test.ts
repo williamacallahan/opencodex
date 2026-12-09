@@ -31,7 +31,7 @@ import { appendUsageEntry, resetUsageReadCacheForTests } from "../../src/usage/l
 import { resetUsageRevisionObservationsForTests } from "../../src/usage/revision-observation";
 import { ManagementRequest } from "../helpers/management-auth";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { MAX_BYTES, TrimHome, rowsFrom, testWorker, trimDescribe } from "../helpers/trim-home";
+import { MAX_BYTES, TrimHome, rowsFrom, testWorker, trimDescribe, trimTest } from "../helpers/trim-home";
 import {
   ARCHIVE_FIRST_ROW_AT, archiveRows, bruteForce, jsonl, writeArchiveTotals, writeSegment,
 } from "../helpers/usage-archive-rows";
@@ -232,7 +232,8 @@ test("archive HTTP totals and rows routes read mixed .jsonl and .jsonl.gz archiv
   expect(missOutOfWindow.body.coverage.missingSegments ?? []).toEqual([]);
 });
 
-test("compressArchiveSegmentFile performs lossless migration, updates or builds .hourly.json, and recovers safely from crashes", async () => {
+// The compression cutover fsyncs its directory, which Windows refuses; the archive host is POSIX-only (archive-host.ts).
+trimTest("compressArchiveSegmentFile performs lossless migration, updates or builds .hourly.json, and recovers safely from crashes", async () => {
   const rows = archiveRows(18, 4 * 60_000, 0);
   const payload = jsonl(rows);
   const segA = writeSegment(archiveDir(), "401", payload, "2026-11-01T08-30-00.000Z");
@@ -410,7 +411,7 @@ test("sample JSONL usage rows achieve >3x gzip compression ratio losslessly", ()
   expect(gunzipSync(gz).toString("utf8")).toBe(sample);
 });
 
-test("abort/shouldContinue before cutover stops totals write and unlink, and stop awaits settleArchiveCompression", async () => {
+trimTest("abort/shouldContinue before cutover stops totals write and unlink, and stop awaits settleArchiveCompression", async () => {
   const fixture = new TrimHome();
   fixture.setup();
   try {
@@ -458,7 +459,7 @@ test("abort/shouldContinue before cutover stops totals write and unlink, and sto
   }
 });
 
-test("unusableTotals mismatch recorded for .jsonl does not poison .jsonl.gz with identical .hourly.json revision", async () => {
+trimTest("unusableTotals mismatch recorded for .jsonl does not poison .jsonl.gz with identical .hourly.json revision", async () => {
   const fixture = new TrimHome();
   fixture.setup();
   try {
