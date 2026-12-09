@@ -222,7 +222,8 @@ native("configured exclusions must be canonical directories held throughout insp
   expect((await inspectCodexCliInstall({ ...f.deps, env: { ...f.deps.env, ...managerRoots } })).managed).toBe(false);
   const inspectionDeps = { ...f.deps, env: { ...f.deps.env, NVM_HOME: other } };
   const report = await inspectCodexCliInstall(inspectionDeps);
-  expect(report.managed).toBe(true);
+  expect(report.managed, report.managed ? undefined :
+    `Single exclusion inspection refused: ${report.reason}; ${JSON.stringify(windowsCodexCliPlanRefusalForTests(report))}`).toBe(true);
   let attempts = 0, blocked = 0;
   setWindowsInstallationFilesReadForTests(path => {
     if (!path.endsWith("package.json")) return;
