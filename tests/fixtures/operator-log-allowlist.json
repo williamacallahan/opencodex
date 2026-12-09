@@ -1,2286 +1,641 @@
 {
-  "tests/adapters/anthropic/anthropic-429-policy.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-429-responses-reset.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-account-pause.test.ts": [
-    "anthropic-pool",
-    "opencodex/Provider model"
-  ],
-  "tests/adapters/anthropic/anthropic-account-pool.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-account-threshold.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-active-limit-routing.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-affinity-restart.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-affinity-store.test.ts": [
-    "anthropic-affinity"
-  ],
-  "tests/adapters/anthropic/anthropic-billing-ownership.test.ts": [
-    "key-failover"
-  ],
-  "tests/adapters/anthropic/anthropic-combo-account-cooldown.test.ts": [
-    "anthropic-pool",
-    "combo"
-  ],
-  "tests/adapters/anthropic/anthropic-cooldown-recovery-worker.test.ts": [
-    "anthropic-pool",
-    "anthropic2-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-cooldown-recovery.test.ts": [
-    "anthropic-pool",
-    "opencodex/warn/OAuth refresh"
-  ],
-  "tests/adapters/anthropic/anthropic-error-body.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/adapters/anthropic/anthropic-image-retry-e2e.test.ts": [
-    "key-failover",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/adapters/anthropic/anthropic-instance-isolation.test.ts": [
-    "anthropic-pool",
-    "anthropic2-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-instance-pool-parity.test.ts": [
-    "anthropic-pool",
-    "anthropic2-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-model-weekly-admission.test.ts": [
-    "anthropic-pool",
-    "web-search-loop"
-  ],
-  "tests/adapters/anthropic/anthropic-pool-usage-limit.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-progress-updates.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/adapters/anthropic/anthropic-quota-cooldown-recovery.test.ts": [
-    "anthropic-pool",
-    "anthropic2-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-revoked-token-boundaries.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/adapters/anthropic/anthropic-revoked-token-continuation.test.ts": [
-    "opencodex/warn/Anthropic request"
-  ],
-  "tests/adapters/anthropic/anthropic-revoked-token-sidecars.test.ts": [
-    "opencodex/warn/Anthropic request"
-  ],
-  "tests/adapters/anthropic/anthropic-revoked-token.test.ts": [
-    "opencodex/warn/Anthropic request"
-  ],
-  "tests/adapters/anthropic/anthropic-session-binding.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-session-moves.test.ts": [
-    "anthropic-pool",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/adapters/anthropic/anthropic-sidecar-account-failover.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-steering.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/adapters/anthropic/anthropic-subagent-family-affinity.test.ts": [
-    "anthropic-pool",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/adapters/google/antigravity-routing-carry.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/adapters/google/gcp-credential-boundary.test.ts": [
-    "key-failover"
-  ],
-  "tests/adapters/google/gcp-sa-marker.test.ts": [
-    "source:src/cli/provider.ts"
-  ],
-  "tests/adapters/google/gemini-web-search.test.ts": [
-    "web-search",
-    "web-search-loop"
-  ],
-  "tests/adapters/google/google-hardening.test.ts": [
-    "ocx:frame-drop"
-  ],
-  "tests/adapters/google/google-models-listing.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/adapters/google/vertex-catalog.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/adapters/openai/openai-chat-hardening.test.ts": [
-    "ocx:openai-chat:invalid-tool-calls"
-  ],
-  "tests/adapters/openai/openai-chat-image-normalization.test.ts": [
-    "test-phase"
-  ],
-  "tests/adapters/openai/openai-chat-invalid-tool-call-diagnostics.test.ts": [
-    "ocx:openai-chat:invalid-tool-calls"
-  ],
-  "tests/adapters/openai/openai-chat-model-suffix.test.ts": [
-    "config.json"
-  ],
-  "tests/adapters/openai/openai-chat-native-policy.test.ts": [
-    "key-failover"
-  ],
-  "tests/adapters/openai/openai-empty-assistant-history.test.ts": [
-    "opencodex/Replayed plaintext"
-  ],
-  "tests/adapters/openai/openai-provider-option-startup.test.ts": [
-    "openai-provider-migration"
-  ],
-  "tests/adapters/terminal-continuation-owner-rotation.test.ts": [
-    "key-failover"
-  ],
-  "tests/adapters/translator-budget-lifetime.test.ts": [
-    "responses"
-  ],
-  "tests/advisor/advisor-adaptive.test.ts": [
-    "advisor"
-  ],
-  "tests/advisor/advisor-caller-policy-compact.test.ts": [
-    "advisor",
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/advisor/advisor-caller-policy-host-key.test.ts": [
-    "advisor",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/advisor/advisor-caller-policy-http.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/advisor/advisor-caller-policy-ingress.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/advisor/advisor-caller-policy-jev.test.ts": [
-    "advisor",
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/advisor/advisor-caller-policy-replay.test.ts": [
-    "advisor",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/advisor/advisor-caller-policy-routing.test.ts": [
-    "advisor",
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/advisor/advisor-caller-policy-self-fetch.test.ts": [
-    "advisor",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/advisor/advisor-caller-policy-sidecar-authority.test.ts": [
-    "vision"
-  ],
-  "tests/advisor/advisor-caller-policy-vision.test.ts": [
-    "advisor",
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/advisor/advisor-plan.test.ts": [
-    "advisor"
-  ],
-  "tests/advisor/advisor-scope-transport.test.ts": [
-    "advisor",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/advisor/advisor-web-search.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/ci-workflows/cold-spawn-warmup.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/ci-workflows/package-tree-integrity.test.ts": [
-    "source:src/lib/package-tree-integrity.ts"
-  ],
-  "tests/ci-workflows/test-runner.test.ts": [
-    "cold-spawn-warmup",
-    "test"
-  ],
-  "tests/ci-workflows/test-sandbox-cleanup.test.ts": [
-    "opencodex/ACL hardening"
-  ],
-  "tests/claude-integration/claude-529-mapping.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/claude-integration/claude-auth-mode.test.ts": [
-    "source:src/cli/claude.ts"
-  ],
-  "tests/claude-integration/claude-cli-picker-surface.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/claude-cli.test.ts": [
-    "source:src/cli/claude.ts"
-  ],
-  "tests/claude-integration/claude-client-refusal-status.test.ts": [
-    "openai-provider-migration",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/claude-code-thought-signature-scope.test.ts": [
-    "opencodex/a"
-  ],
-  "tests/claude-integration/claude-config-root-late-admission.test.ts": [
-    "opencodex/ACL hardening"
-  ],
-  "tests/claude-integration/claude-config-root-stale-updates.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/claude-integration/claude-config-root-writer-barrier.test.ts": [
-    "opencodex/ACL hardening",
-    "opencodex/Provider model",
-    "source:src/cli/ensure-desired-integrations.ts"
-  ],
-  "tests/claude-integration/claude-context-accounting.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/claude-integration/claude-desktop-cli.test.ts": [
-    "opencodex/Provider model",
-    "source:src/cli/claude-desktop.ts"
-  ],
-  "tests/claude-integration/claude-desktop-discovery.test.ts": [
-    "opencodex/Claude Desktop",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/slug alias"
-  ],
-  "tests/claude-integration/claude-desktop-first-party-guards.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/claude-integration/claude-desktop-first-party.test.ts": [
-    "claude-intercept",
-    "notice:config-location"
-  ],
-  "tests/claude-integration/claude-desktop-model-visibility.test.ts": [
-    "notice:config-location",
-    "opencodex/Claude Desktop"
-  ],
-  "tests/claude-integration/claude-desktop-picker-routes.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/claude-integration/claude-estimate-projection.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/claude-first-party-agent-sync.test.ts": [
-    "source:src/config/salvage.ts"
-  ],
-  "tests/claude-integration/claude-first-party-union.test.ts": [
-    "claude-intercept"
-  ],
-  "tests/claude-integration/claude-gateway-output-cap.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/claude-installation-helper.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/claude-intercept-acl-barrier.test.ts": [
-    "claude-intercept",
-    "notice:config-location",
-    "opencodex/ACL hardening"
-  ],
-  "tests/claude-integration/claude-intercept-on-demand.test.ts": [
-    "banner:claude-intercept",
-    "source:src/server/index/claude-intercept-lifecycle.ts"
-  ],
-  "tests/claude-integration/claude-management-api.test.ts": [
-    "opencodex/Provider model",
-    "source:src/config/salvage.ts"
-  ],
-  "tests/claude-integration/claude-messages-thread.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/claude-native-affinity.test.ts": [
-    "codex",
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/claude-native-fast-1m-ingress.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/claude-native-reasoning-provenance.test.ts": [
-    "combo"
-  ],
-  "tests/claude-integration/claude-outbound.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/claude-picker-relay-intent.test.ts": [
-    "source:src/claude/intercept/runtime.ts"
-  ],
-  "tests/claude-integration/claude-picker-runtime.test.ts": [
-    "notice:config-location",
-    "source:src/claude/intercept/runtime.ts"
-  ],
-  "tests/claude-integration/claude-picker-startup.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/claude-integration/claude-picker-windows.test.ts": [
-    "claude-picker",
-    "notice:config-location",
-    "source:src/claude/intercept/runtime.ts"
-  ],
-  "tests/claude-integration/claude-prompt-too-long.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/claude-request-shape-log.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/claude-subagent-cache-key.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/claude-subagent-direct-lane.test.ts": [
-    "opencodex/google-antigravity",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/claude-subagent-wire-key.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/claude-translated-advisor-tool.test.ts": [
-    "anthropic",
-    "combo",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/claude-translated-server-tools.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/claude-translated-tool-restrictions.test.ts": [
-    "combo"
-  ],
-  "tests/claude-integration/messages-disabled-model.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/messages-error-normalization.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/claude-integration/messages-lane-errors.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/messages-native-clean-eof.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/messages-native-decline-trace.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/claude-integration/messages-native-empty-inline.test.ts": [
-    "anthropic"
-  ],
-  "tests/claude-integration/messages-native-opaque-state.test.ts": [
-    "anthropic",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/claude-integration/messages-request-id-endpoint.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/cli/claude-config-first-party.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/cli/cli-capabilities.test.ts": [
-    "source:src/cli/capabilities-command.ts"
-  ],
-  "tests/cli/cli-codex-cli-update-boundary.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/cli/cli-companion.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/cli/cli-connect-readiness.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/cli/cli-effort.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/cli/cli-fallback.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/cli/cli-models-prompt-length-pricing.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/cli/cli-models-reasoning.test.ts": [
-    "source:src/cli/models.ts",
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/cli/cli-models-runtime-dispatch.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/cli/cli-models.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/cli/cli-native-profile.test.ts": [
-    "source:src/cli/account-api.ts",
-    "source:src/cli/account-main.ts"
-  ],
-  "tests/cli/cli-ready-subprocess.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/cli/cli-route-policy-write.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/cli/cli-status-json.test.ts": [
-    "cold-spawn-warmup",
-    "status-version-skew"
-  ],
-  "tests/cli/cli-sync-expect-link.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/cli/cli-transport-honesty.test.ts": [
-    "source:src/cli/account-api.ts"
-  ],
-  "tests/cli/cli-update-badge.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/cli/hub-gated-local-clients.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/cli/ocx-launcher-runtime.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/cli/restore-completes-shared-teardown.test.ts": [
-    "source:src/cli/dispatch.ts"
-  ],
-  "tests/clients/client-connect.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/clients/client-link-relay.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/clients/client-machine-listener.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/clients/client-runtime-restart.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/clients/client-runtime.test.ts": [
-    "client"
-  ],
-  "tests/clients/desktop-3p.test.ts": [
-    "opencodex/Claude Desktop"
-  ],
-  "tests/clients/desktop-chatgpt-config.test.ts": [
-    "source:src/cli/chatgpt-command.ts",
-    "source:src/cli/internal-command.ts"
-  ],
-  "tests/clients/desktop-supervised-restart.test.ts": [
-    "source:src/server/management/system-restart.ts"
-  ],
-  "tests/clients/link-child-ops-scheduler.test.ts": [
-    "link"
-  ],
-  "tests/clients/link-readiness.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/clients/link-tunnel-history.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/clients/omo-responses-loop.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/clients/remote-workspace-server.test.ts": [
-    "banner:hub-management-ingress",
-    "source:src/server/index.ts"
-  ],
-  "tests/codex-integration/active-registry-admission.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/codex-integration/active-turn-disconnect.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/codex-integration/catalog-auto-refresh-scheduler.test.ts": [
-    "catalog-auto-refresh",
-    "config.json"
-  ],
-  "tests/codex-integration/catalog-auto-review-override.test.ts": [
-    "opencodex/auto_review_model for"
-  ],
-  "tests/codex-integration/catalog-custom-ordering.test.ts": [
-    "opencodex/Provider model",
-    "opencodex/slug alias"
-  ],
-  "tests/codex-integration/catalog-full-picker-order.test.ts": [
-    "opencodex/catalog sync"
-  ],
-  "tests/codex-integration/catalog-oauth-observation.test.ts": [
-    "config.json",
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh",
-    "opencodex/Provider model"
-  ],
-  "tests/codex-integration/catalog-omit-disabled-native.test.ts": [
-    "notice:config-location",
-    "openai-provider-migration"
-  ],
-  "tests/codex-integration/catalog-opencode-go-static.test.ts": [
-    "config.json"
-  ],
-  "tests/codex-integration/catalog-remote-pull.test.ts": [
-    "cold-spawn-warmup",
-    "notice:config-location"
-  ],
-  "tests/codex-integration/catalog-retain-models.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/codex-integration/catalog-vision-sidecar-disabled.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/codex-integration/codex-account-store.test.ts": [
-    "codex",
-    "codex-auth",
-    "notice:config-location"
-  ],
-  "tests/codex-integration/codex-account-threshold-api.test.ts": [
-    "codex",
-    "codex-auth"
-  ],
-  "tests/codex-integration/codex-affinity-debug.test.ts": [
-    "ocx:codex:affinity"
-  ],
-  "tests/codex-integration/codex-affinity-lease-gap.test.ts": [
-    "source:src/codex/routing/thread-affinity-store.ts"
-  ],
-  "tests/codex-integration/codex-affinity-store.test.ts": [
-    "source:src/codex/routing/thread-affinity-store.ts"
-  ],
-  "tests/codex-integration/codex-auth-cancel-ownership.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/codex-integration/codex-auth-collision.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/codex-integration/codex-auth-context.test.ts": [
-    "codex",
-    "source:src/codex/auth-context.ts"
-  ],
-  "tests/codex-integration/codex-catalog-heal-integration.test.ts": [
-    "notice:config-location",
-    "opencodex/Provider model"
-  ],
-  "tests/codex-integration/codex-catalog-ladders.test.ts": [
-    "opencodex/catalog sync"
-  ],
-  "tests/codex-integration/codex-catalog-write-audit.test.ts": [
-    "notice:config-location",
-    "opencodex/Codex catalog"
-  ],
-  "tests/codex-integration/codex-cli-update-artifacts.test.ts": [
-    "source:src/cli/codex-cli-update.ts"
-  ],
-  "tests/codex-integration/codex-cli-update-recovery.test.ts": [
-    "opencodex/a Codex"
-  ],
-  "tests/codex-integration/codex-convergence-account-selectors.test.ts": [
-    "opencodex/auto_review_model for",
-    "opencodex/catalog sync",
-    "opencodex/combo alias"
-  ],
-  "tests/codex-integration/codex-convergence-contract.test.ts": [
-    "notice:config-location",
-    "opencodex/Codex catalog",
-    "source:src/config/salvage.ts"
-  ],
-  "tests/codex-integration/codex-desired-state.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/codex-integration/codex-envkey-admission-substitution.test.ts": [
-    "ocx:codex:affinity",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/codex-integration/codex-gather-authority.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/codex-integration/codex-history-lock.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/codex-integration/codex-history-worker.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/codex-integration/codex-installation-invalid-account.test.ts": [
-    "codex-auth",
-    "live",
-    "search"
-  ],
-  "tests/codex-integration/codex-installation-live-content.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/codex-integration/codex-installation-live-http.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/codex-integration/codex-installation-live-ws.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/codex-integration/codex-launcher-endpoint.test.ts": [
-    "source:src/cli/codex-launcher.ts"
-  ],
-  "tests/codex-integration/codex-launcher-security.test.ts": [
-    "source:src/cli/codex-launcher.ts"
-  ],
-  "tests/codex-integration/codex-launcher.test.ts": [
-    "source:src/cli/codex-launcher.ts"
-  ],
-  "tests/codex-integration/codex-linked-account-pause.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/codex-integration/codex-main-account-refresh.test.ts": [
-    "codex"
-  ],
-  "tests/codex-integration/codex-models-cache-invalidate.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/codex-integration/codex-native-availability-nux.test.ts": [
-    "opencodex/Removed unsupported"
-  ],
-  "tests/codex-integration/codex-pending-validation-admin-refresh.test.ts": [
-    "codex"
-  ],
-  "tests/codex-integration/codex-plan.test.ts": [
-    "codex-auth",
-    "notice:config-location"
-  ],
-  "tests/codex-integration/codex-pool-refresh-backoff.test.ts": [
-    "codex-auth"
-  ],
-  "tests/codex-integration/codex-pool-reserve.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/codex-integration/codex-quota-auto-refresh-generation.test.ts": [
-    "codex-quota-auto-refresh"
-  ],
-  "tests/codex-integration/codex-quota-auto-refresh-main-admission.test.ts": [
-    "codex"
-  ],
-  "tests/codex-integration/codex-quota-auto-refresh.test.ts": [
-    "codex-quota-auto-refresh"
-  ],
-  "tests/codex-integration/codex-quota-persistence.test.ts": [
-    "codex-quota"
-  ],
-  "tests/codex-integration/codex-request-owned-affinity.test.ts": [
-    "codex"
-  ],
-  "tests/codex-integration/codex-reset-credit-operation-ledger.test.ts": [
-    "opencodex/Reset-credit manual",
-    "opencodex/Reset-credit operation"
-  ],
-  "tests/codex-integration/codex-retained-root-serialization.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/codex-integration/codex-runtime.test.ts": [
-    "opencodex/Failed to",
-    "opencodex/Removed unsupported"
-  ],
-  "tests/codex-integration/codex-shim-path-readiness.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/codex-integration/codex-sidecar-credit-policy.test.ts": [
-    "upstream-retry",
-    "web-search",
-    "web-search-loop",
-    "web-search-runturn"
-  ],
-  "tests/codex-integration/codex-spark-visibility.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/codex-integration/codex-sync-api.test.ts": [
-    "sync-race"
-  ],
-  "tests/codex-integration/codex-write-lock.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/codex-integration/combo-cooldown-reprobe.test.ts": [
-    "combo",
-    "config.json"
-  ],
-  "tests/codex-integration/combo-description-catalog.test.ts": [
-    "opencodex/Combo"
-  ],
-  "tests/codex-integration/combo-disabled-provider-catalog.test.ts": [
-    "opencodex/Combo"
-  ],
-  "tests/codex-integration/combos.test.ts": [
-    "combo",
-    "opencodex/combo default"
-  ],
-  "tests/codex-integration/doctor.test.ts": [
-    "config.json",
-    "notice:config-location"
-  ],
-  "tests/codex-integration/gather-routed-models-single-flight.test.ts": [
-    "opencodex/Combo",
-    "opencodex/Provider model"
-  ],
-  "tests/codex-integration/issue-452-empty-503.test.ts": [
-    "banner:claude-intercept",
-    "banner:unauthenticated-loopback",
-    "local-control",
-    "ocx:openai-chat:request",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "source:src/server/index.ts",
-    "upstream-retry"
-  ],
-  "tests/codex-integration/issue-914-transport-attribution.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/codex-integration/low-quota-protection.test.ts": [
-    "codex-low-quota"
-  ],
-  "tests/codex-integration/main-account-credit-renewal.test.ts": [
-    "codex"
-  ],
-  "tests/codex-integration/main-account-hard-lock-auth.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/codex-integration/main-account-hard-lock-fallback-off.test.ts": [
-    "combo",
-    "config.json"
-  ],
-  "tests/codex-integration/main-account-hard-lock-fallback-routing.test.ts": [
-    "config.json"
-  ],
-  "tests/codex-integration/main-account-hard-lock-inbound-wires.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/codex-integration/main-account-hard-lock-profile-dispatch.test.ts": [
-    "codex"
-  ],
-  "tests/codex-integration/main-account-hard-lock-recovery.test.ts": [
-    "codex"
-  ],
-  "tests/codex-integration/main-account-policy-binding-wait.test.ts": [
-    "source:src/codex/auth-context.ts"
-  ],
-  "tests/codex-integration/main-quota-provenance.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/codex-integration/model-display-names-management-api.test.ts": [
-    "opencodex/replacing conflicting"
-  ],
-  "tests/codex-integration/model-pinned-effort.test.ts": [
-    "combo"
-  ],
-  "tests/codex-integration/model-visibility-management-api.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/codex-integration/multi-agent-compat.test.ts": [
-    "opencodex/multi-agent guidance"
-  ],
-  "tests/codex-integration/multi-agent-keep-native-v1.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/codex-integration/native-alias-maintainer-regressions.test.ts": [
-    "opencodex/native combo"
-  ],
-  "tests/codex-integration/native-claude-desktop-toggle.test.ts": [
-    "claude-desktop",
-    "notice:config-location"
-  ],
-  "tests/codex-integration/native-codex-toggle.test.ts": [
-    "source:src/codex/sync.ts"
-  ],
-  "tests/codex-integration/native-profile-drain-server.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/codex-integration/native-profile-manager.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/codex-integration/native-profile-startup-release.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/codex-integration/native-profile-startup.test.ts": [
-    "native-startup"
-  ],
-  "tests/codex-integration/orca-import.test.ts": [
-    "codex",
-    "codex-auth"
-  ],
-  "tests/codex-integration/reserve-dispatch.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/codex-integration/token-guardian.test.ts": [
-    "codex",
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/codex-integration/ultrafast-live-catalog.test.ts": [
-    "opencodex/slug alias"
-  ],
-  "tests/codex-integration/websocket-capacity-activity.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/config/config-account-auto-pause-revisions.test.ts": [
-    "account-auto-pause"
-  ],
-  "tests/config/config-account-thresholds.test.ts": [
-    "config.json"
-  ],
-  "tests/config/config-load-degrade.test.ts": [
-    "config.json",
-    "source:src/config/load-degrade.ts"
-  ],
-  "tests/config/config-ownership-concurrent-record.test.ts": [
-    "opencodex/The config"
-  ],
-  "tests/config/config-user-edits.test.ts": [
-    "config.json",
-    "key-failover",
-    "source:src/config/load-degrade.ts",
-    "source:src/config/salvage.ts"
-  ],
-  "tests/config/settings-main-account-hard-lock.test.ts": [
-    "source:src/config/load-degrade.ts"
-  ],
-  "tests/config/settings-memory-models.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/config/settings-stream-mode.test.ts": [
-    "config.json"
-  ],
-  "tests/gui/gui-pair-http.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/images/artifacts-prune.test.ts": [
-    "images"
-  ],
-  "tests/images/loop-reasoning-replay.test.ts": [
-    "images"
-  ],
-  "tests/images/loop-terminal-refusal.test.ts": [
-    "images"
-  ],
-  "tests/images/loop.test.ts": [
-    "images"
-  ],
-  "tests/images/z-fulfill.test.ts": [
-    "images"
-  ],
-  "tests/images/z-handler-activation.test.ts": [
-    "images"
-  ],
-  "tests/lab/lab-activation.test.ts": [
-    "lab"
-  ],
-  "tests/lab/lab-automation-coderabbit-regressions.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/lab/lab-fabric-producer-deadline.test.ts": [
-    "lab"
-  ],
-  "tests/lab/lab-fabric-task.test.ts": [
-    "lab"
-  ],
-  "tests/lib/optional-shutdown-hooks.test.ts": [
-    "shutdown"
-  ],
-  "tests/lib/socks5-fetch.test.ts": [
-    "opencodex/Local DNS",
-    "opencodex/Provider outbound"
-  ],
-  "tests/lib/spend-seed-overflow.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/lib/stall-subprocess-exit.test.ts": [
-    "opencodex/ACL hardening"
-  ],
-  "tests/lib/workflow-budget.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/oauth/adapter-event-oauth-failover.test.ts": [
-    "config.json",
-    "opencodex/cursor"
-  ],
-  "tests/oauth/anthropic2-discovery-ownership.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/oauth/generic-oauth-combo-account-cooldown.test.ts": [
-    "combo"
-  ],
-  "tests/oauth/oauth-account-auto-pause-revision.test.ts": [
-    "account-auto-pause"
-  ],
-  "tests/oauth/oauth-account-auto-pause.test.ts": [
-    "account-auto-pause",
-    "key-failover"
-  ],
-  "tests/oauth/oauth-anthropic-identity.test.ts": [
-    "opencodex/warn/OAuth refresh"
-  ],
-  "tests/oauth/oauth-anthropic-instance-health.test.ts": [
-    "anthropic-pool",
-    "anthropic2-pool"
-  ],
-  "tests/oauth/oauth-anthropic-instance-refresh.test.ts": [
-    "opencodex/warn/OAuth refresh"
-  ],
-  "tests/oauth/oauth-anthropic-instance-registration.test.ts": [
-    "source:src/config/salvage.ts"
-  ],
-  "tests/oauth/oauth-kiro-refresh-attention.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/oauth/oauth-login-cli-live-update.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/oauth/oauth-manual-code.test.ts": [
-    "banner:claude-intercept",
-    "banner:hub-management-ingress",
-    "source:src/server/index.ts"
-  ],
-  "tests/oauth/oauth-reauth-bind.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh",
-    "quota-disk"
-  ],
-  "tests/oauth/oauth-refresh-connection-refused.test.ts": [
-    "opencodex/warn/OAuth refresh"
-  ],
-  "tests/oauth/oauth-refresh-lock-multiprocess.test.ts": [
-    "cold-spawn-warmup",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/oauth/oauth-refresh-stale-capacity.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh",
-    "opencodex/warn/OAuth refresh"
-  ],
-  "tests/oauth/oauth-status-privacy.test.ts": [
-    "oauth",
-    "opencodex/error/OAuth account"
-  ],
-  "tests/oauth/oauth-store-multi.test.ts": [
-    "oauth"
-  ],
-  "tests/providers/aistupidlevel-provider.test.ts": [
-    "opencodex/Provider model",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/providers/alibaba-region-startup.test.ts": [
-    "alibaba-region-migration"
-  ],
-  "tests/providers/api-key-auto-pause-distribution.test.ts": [
-    "account-auto-pause",
-    "key-failover",
-    "notice:config-location"
-  ],
-  "tests/providers/api-key-selection-cooldown.test.ts": [
-    "key-failover"
-  ],
-  "tests/providers/azure-vendor-metadata.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/cheapaimodel-provider.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/claude-cli-client-http.test.ts": [
-    "opencodex/claude-cli"
-  ],
-  "tests/providers/command-code-plan-denial.test.ts": [
-    "images",
-    "web-search",
-    "web-search-loop"
-  ],
-  "tests/providers/commandcode-provider.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/cursor/cursor-effort-rows.test.ts": [
-    "openai-provider-migration"
-  ],
-  "tests/providers/cursor/cursor-roster-account-scope.test.ts": [
-    "opencodex/Cursor model",
-    "opencodex/Provider model"
-  ],
-  "tests/providers/devin-provider-merge-migration.test.ts": [
-    "devin-provider-merge"
-  ],
-  "tests/providers/dsh-account.test.ts": [
-    "config.json",
-    "opencodex/OAuth refresh",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "source:src/config/salvage.ts"
-  ],
-  "tests/providers/exa-web-search.test.ts": [
-    "web-search",
-    "web-search-loop"
-  ],
-  "tests/providers/explicit-key-pause-oauth-boundary.test.ts": [
-    "account-auto-pause"
-  ],
-  "tests/providers/forward-admission-separation.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/providers/github-copilot/github-copilot-account-origin.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh",
-    "web-search-loop"
-  ],
-  "tests/providers/github-copilot/github-copilot-catalog-hints.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/github-copilot/github-copilot-wire-defaults.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/kiro/kiro-auth-context-continuation.test.ts": [
-    "config.json"
-  ],
-  "tests/providers/kiro/kiro-leased-responses.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/providers/minimax-combo-image-input.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/mistral-recovery.test.ts": [
-    "key-failover"
-  ],
-  "tests/providers/model-rename-migration.test.ts": [
-    "model-rename-migration"
-  ],
-  "tests/providers/opencode-cli.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/opencode-go-gemini-wire.test.ts": [
-    "config.json"
-  ],
-  "tests/providers/opencode-go-model-protocols.test.ts": [
-    "config.json"
-  ],
-  "tests/providers/opencode-go-session-header.test.ts": [
-    "combo"
-  ],
-  "tests/providers/openrouter-provider-routing.test.ts": [
-    "key-failover"
-  ],
-  "tests/providers/orcarouter-provider.test.ts": [
-    "opencodex/OAuth refresh"
-  ],
-  "tests/providers/provider-account-quota-persistence.test.ts": [
-    "quota-disk"
-  ],
-  "tests/providers/provider-anthropic-quota-observation.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/providers/provider-completion-test-authority.test.ts": [
-    "opencodex/Provider outbound"
-  ],
-  "tests/providers/provider-completion-test.test.ts": [
-    "config.json"
-  ],
-  "tests/providers/provider-config-batch-management.test.ts": [
-    "key-failover"
-  ],
-  "tests/providers/provider-connection-test.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/providers/provider-cost-overlay-config.test.ts": [
-    "config.json",
-    "notice:config-location"
-  ],
-  "tests/providers/provider-egress-outbound.test.ts": [
-    "opencodex/Local DNS",
-    "opencodex/Provider outbound"
-  ],
-  "tests/providers/provider-live-models.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/provider-model-discovery-contract.test.ts": [
-    "config.json"
-  ],
-  "tests/providers/provider-outbound.test.ts": [
-    "opencodex/Local DNS",
-    "opencodex/Provider outbound"
-  ],
-  "tests/providers/provider-quota-codex-lb.test.ts": [
-    "opencodex/quota probe"
-  ],
-  "tests/providers/provider-quota.test.ts": [
-    "combo",
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh",
-    "opencodex/quota probe",
-    "opencodex/warn/OAuth refresh"
-  ],
-  "tests/providers/provider-registry-parity.test.ts": [
-    "config.json"
-  ],
-  "tests/providers/qoder-discovery-timeout.test.ts": [
-    "opencodex/Provider model",
-    "opencodex/Qoder model"
-  ],
-  "tests/providers/qoder-live-models.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/registry-transport-alias.test.ts": [
-    "config.json"
-  ],
-  "tests/providers/tokenlab-provider.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/providers/upstream-transient-retry.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/providers/workbuddy-provider.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh",
-    "opencodex/Provider model"
-  ],
-  "tests/providers/xai/xai-web-search.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/providers/zcode-client.test.ts": [
-    "source:src/cli/integrations.ts",
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/responses/agent-assertion-routes.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/chat-completions-deferred-tools.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/chat-completions-pool-mode.test.ts": [
-    "codex",
-    "codex-auth",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/chat-incomplete-length-reason.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/chat-json-sse-fallback.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/chat-legacy-functions-combo.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/responses/chat-media-translation.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/chat-native-developer-role.test.ts": [
-    "openai-provider-migration",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/chat-native-mistral-content.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/chat-request-id-endpoint.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/chat-responses-control-integration.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/codex-eager-tool-catalog.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/codex-lb-client-refusal-scoring.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/combo-replay-refusal-attribution.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/responses/compact-transient-alternate.test.ts": [
-    "opencodex/dropped continuation",
-    "upstream-retry"
-  ],
-  "tests/responses/droid-reasoning-defaults.test.ts": [
-    "combo"
-  ],
-  "tests/responses/empty-completion-core.test.ts": [
-    "combo",
-    "responses",
-    "upstream-retry"
-  ],
-  "tests/responses/explicit-empty-tool-catalog.test.ts": [
-    "combo"
-  ],
-  "tests/responses/graceful-max-output-tokens.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/jev-initial-effort-wire.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/model-custom-tool-capability.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/native-compaction-gateway-credentials.test.ts": [
-    "opencodex/dropped continuation"
-  ],
-  "tests/responses/native-compaction-gateway-policy.test.ts": [
-    "opencodex/Replayed plaintext"
-  ],
-  "tests/responses/native-compaction-gateway.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/protocol-antigravity-direct-messages.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/protocol-chat-ir-parity.test.ts": [
-    "parser"
-  ],
-  "tests/responses/protocol-ingress-guard.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/reasoning-archive-http.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/reasoning-archive-ws.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/reasoning-effort-summary-default.test.ts": [
-    "opencodex/combo default"
-  ],
-  "tests/responses/reasoning-retention-routing.test.ts": [
-    "combo"
-  ],
-  "tests/responses/refreshed-upstream-deadlines.test.ts": [
-    "key-failover"
-  ],
-  "tests/responses/responses-account-auto-pause-wire-owner.test.ts": [
-    "account-auto-pause"
-  ],
-  "tests/responses/responses-account-auto-pause.test.ts": [
-    "account-auto-pause",
-    "config.json"
-  ],
-  "tests/responses/responses-account-change-scrub.test.ts": [
-    "opencodex/dropped continuation"
-  ],
-  "tests/responses/responses-account-label.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-alternate-main-cancellation.test.ts": [
-    "codex",
-    "opencodex/dropped continuation",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/responses-anthropic-fast-downgrade.test.ts": [
-    "key-failover",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-anthropic-thinking-signature-recovery.test.ts": [
-    "combo",
-    "images",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-auto-pause-replay-owner.test.ts": [
-    "account-auto-pause",
-    "config.json"
-  ],
-  "tests/responses/responses-canonical-nonstream.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-cold-opaque-recovery.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-combo-bridge-usage.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-combo-exhausted-error.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/responses-combo-fallback-off.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-combo-operation-refusal-scope.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-combo-prelude-client-error.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-combo-replay-principal.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-combo-run-turn-classified-failure.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-compact-handoff-admission.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-compaction-http-isolation.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-compaction-override.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-compaction-recovery.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-compaction-routing.test.ts": [
-    "combo",
-    "opencodex/rewrote",
-    "source:src/router.ts",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-console-go-upload-retry.test.ts": [
-    "config.json"
-  ],
-  "tests/responses/responses-first-send-reservation.test.ts": [
-    "combo",
-    "responses",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-forward-client-headers-live.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/responses-grok-devin-preflight.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/responses-hosted-send-hop.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-hosted-send-producer.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-hosted-send-reservation.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-hosted-send-round-parity.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/responses/responses-hosted-send-unsent-hop.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-main-quota-observation.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-memory-models.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "source:src/server/responses/memory-models.ts"
-  ],
-  "tests/responses/responses-mimo-envelope.test.ts": [
-    "parser"
-  ],
-  "tests/responses/responses-mistral-selected-key-spend.test.ts": [
-    "combo",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-native-key-cooldown.test.ts": [
-    "key-failover"
-  ],
-  "tests/responses/responses-native-main-refresh.test.ts": [
-    "codex",
-    "codex-auth",
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/responses-native-ultra-effort-wire.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/responses-oauth-refresh-capacity.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/responses/responses-opaque-blob-recovery.test.ts": [
-    "combo",
-    "opencodex/dropped continuation",
-    "opencodex/replaced ciphertext",
-    "opencodex/rewrote",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-parser.test.ts": [
-    "parser"
-  ],
-  "tests/responses/responses-pool-401-refresh.test.ts": [
-    "codex",
-    "codex-auth",
-    "codex-quota",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-pool-overload-failover.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-preview-main-read-fence.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-reasoning-effort-downgrade.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-required-chat-tool.test.ts": [
-    "combo"
-  ],
-  "tests/responses/responses-reset-replay.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-reset-selection-http.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/responses-run-turn-web-search.test.ts": [
-    "images",
-    "videos"
-  ],
-  "tests/responses/responses-send-budget-counts.test.ts": [
-    "combo",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-shadow-intercept.test.ts": [
-    "combo",
-    "source:src/server/responses/shadow-target-availability.ts"
-  ],
-  "tests/responses/responses-sidecar-context-overflow.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/responses-sidecar-usage.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/responses-snapshot-repair-server.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/responses-spend-anchor.test.ts": [
-    "combo",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-spend-contract-c.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/responses-spend-ledger-wiring.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/responses-state-snapshot-stubs.test.ts": [
-    "responses"
-  ],
-  "tests/responses/responses-state-write-amplification.test.ts": [
-    "app-owned-memory"
-  ],
-  "tests/responses/responses-translated-replay-principal.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/responses-websocket-workflow-ceiling.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/responses/responses-workflow-send-ceiling.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/shadow-intercept-target-lifecycle.test.ts": [
-    "source:src/server/responses/shadow-target-availability.ts"
-  ],
-  "tests/responses/sse-null-data-frame.test.ts": [
-    "web-search-parse"
-  ],
-  "tests/responses/ws-ambiguous-resend.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/responses/ws-capacity-tool-ownership.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/ws-native-continuation-send-budget.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/ws-native-injection.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/ws-native-result-continuations.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/ws-native-steering.test.ts": [
-    "app-owned-memory",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/responses/ws-replay-refusal-attribution.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/responses/ws-steering-completion.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/ws-steering-stability.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/responses/ws-upstream.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/routing/always-on-429-failover.test.ts": [
-    "anthropic-pool",
-    "combo"
-  ],
-  "tests/routing/anthropic-quorum-cache.test.ts": [
-    "anthropic-pool"
-  ],
-  "tests/routing/combo-management-api.test.ts": [
-    "combo",
-    "config.json",
-    "opencodex/combo alias"
-  ],
-  "tests/routing/fastwire-observability.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/routing/fastwire-response-authority.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/routing/router-blocked-cross-provider.test.ts": [
-    "config.json"
-  ],
-  "tests/routing/router-template-baseurl.test.ts": [
-    "config.json"
-  ],
-  "tests/routing/router.test.ts": [
-    "config.json",
-    "source:src/router.ts"
-  ],
-  "tests/routing/routing-capability-model-matching.test.ts": [
-    "config.json"
-  ],
-  "tests/routing/routing-policy-dispatch-scope.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/routing/routing-policy-fallback.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/routing/routing-policy-surface-parity.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/routing/routing-profile-management-editor.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/routing/subagent-fallback-handle-responses.test.ts": [
-    "codex",
-    "codex-auth",
-    "upstream-retry"
-  ],
-  "tests/routing/subagent-model-fallback.test.ts": [
-    "config.json"
-  ],
-  "tests/routing/subagent-roster-migration.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/routing/subagent-roster-retention.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/server/account-pool-management-api.test.ts": [
-    "notice:config-location",
-    "source:src/config/salvage.ts"
-  ],
-  "tests/server/admitted-http-turn.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/agent-task-recovery-combo.test.ts": [
-    "combo"
-  ],
-  "tests/server/agent-task-recovery.test.ts": [
-    "opencodex/rewrote"
-  ],
-  "tests/server/agy-passthrough-abort-attribution.test.ts": [
-    "opencodex/info/agy.unlabelled_generate_shape",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/agy-passthrough-usage.test.ts": [
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/anthropic2-management.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/server/api-catalog-route.test.ts": [
-    "local-control",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/api-debug.test.ts": [
-    "ocx:cursor:dial",
-    "opencodex/gpt-5",
-    "opencodex/inj"
-  ],
-  "tests/server/api-key-model-scope.test.ts": [
-    "config.json",
-    "opencodex/combo alias"
-  ],
-  "tests/server/api-keys-routes.test.ts": [
-    "banner:claude-intercept",
-    "config.json"
-  ],
-  "tests/server/api-usage.test.ts": [
-    "usage"
-  ],
-  "tests/server/aside-profiles-routes.test.ts": [
-    "config.json"
-  ],
-  "tests/server/audio-dictation.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/cancel-body-on-abort.test.ts": [
-    "combo",
-    "upstream-retry"
-  ],
-  "tests/server/claude-intercept-integration.test.ts": [
-    "banner:claude-intercept",
-    "openai-provider-migration",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/combo-metered-consent.test.ts": [
-    "combo",
-    "config.json",
-    "notice:config-location"
-  ],
-  "tests/server/config.test.ts": [
-    "config.json",
-    "notice:config-location",
-    "opencodex/Config mutation"
-  ],
-  "tests/server/context-history-ownership.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/devin-passthrough.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/distributed-key-401.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/fetch-header-timeout.test.ts": [
-    "opencodex/provider"
-  ],
-  "tests/server/hub-usage.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/server/inference-client-encoder-delivery.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/inference-final-log.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/inference-send-budget.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/server/link-listener-lifecycle.test.ts": [
-    "notice:hub-link-listener"
-  ],
-  "tests/server/link-management-routes.test.ts": [
-    "link",
-    "usage"
-  ],
-  "tests/server/local-control-socket.test.ts": [
-    "banner:claude-intercept",
-    "banner:hub-management-ingress",
-    "local-control",
-    "source:src/server/index.ts"
-  ],
-  "tests/server/management-provider-compat-carry.test.ts": [
-    "opencodex/Provider model",
-    "opencodex/Replayed plaintext"
-  ],
-  "tests/server/management-provider-verbosity.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/server/management-sidecar-anthropic-instance.test.ts": [
-    "source:src/config/removed-opencode-free-backup.ts"
-  ],
-  "tests/server/model-costs-prompt-length-pricing.test.ts": [
-    "config.json"
-  ],
-  "tests/server/prefer-model-alias-ids.test.ts": [
-    "openai-provider-migration"
-  ],
-  "tests/server/protocol-trace-suppression.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/proxy-env-macos.test.ts": [
-    "opencodex/proxy"
-  ],
-  "tests/server/proxy-env.test.ts": [
-    "opencodex/proxy"
-  ],
-  "tests/server/replay-refusal-parity.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/server/reserve-claude-policy.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/response-model-identity.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/server/restart-replacement-not-ready.test.ts": [
-    "source:src/server/restart-replacement.ts"
-  ],
-  "tests/server/runtime-metrics-allowlist.test.ts": [
-    "agy-passthrough"
-  ],
-  "tests/server/security-hardening.test.ts": [
-    "agy-passthrough",
-    "opencodex/info/agy.unlabelled_generate_shape",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "source:src/lib/crash-guard.ts"
-  ],
-  "tests/server/server-403-permission-e2e.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-anthropic-billing-boundaries.test.ts": [
-    "key-failover"
-  ],
-  "tests/server/server-antigravity-model-roster-routing.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/server/server-auth-scoped-quota.test.ts": [
-    "codex",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/server/server-background-lifecycle.test.ts": [
-    "banner:claude-intercept",
-    "codex-low-quota",
-    "openai-provider-migration",
-    "storage-policy"
-  ],
-  "tests/server/server-cli-key-probe-admission.test.ts": [
-    "responses"
-  ],
-  "tests/server/server-combo-cooldown-fallback.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-combo-cooldown-recording.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-combo-luna-local-refusal.test.ts": [
-    "codex-auth",
-    "combo",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/server-combo-luna-owner-release.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/server-combo-luna-porting.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-combo-luna-relay-cooldown.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-combo-luna-reserve-ported-turn.test.ts": [
-    "combo",
-    "upstream-retry"
-  ],
-  "tests/server/server-combo-opaque-error-failover.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-combo-plan-model-refusal.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-combo-reasoning-replay-eligibility.test.ts": [
-    "combo",
-    "opencodex/Replayed plaintext",
-    "upstream-retry"
-  ],
-  "tests/server/server-combo-required-tool-contract.test.ts": [
-    "combo",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-combo-stream-required-tool.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-combo-stream-send-contract.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-combo-tool-loop-continuation.test.ts": [
-    "combo",
-    "upstream-retry"
-  ],
-  "tests/server/server-combo-zero-output-failover.test.ts": [
-    "combo",
-    "opencodex/a"
-  ],
-  "tests/server/server-dashboard-trusted-proxy.test.ts": [
-    "openai-provider-migration"
-  ],
-  "tests/server/server-generic-oauth-affinity.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh"
-  ],
-  "tests/server/server-jev-combo-e2e.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-jev-session-pin.test.ts": [
-    "combo"
-  ],
-  "tests/server/server-kiro-completion-e2e.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/server-kiro-device-login.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/server/server-kiro-oauth-401-replay.test.ts": [
-    "opencodex/OAuth credentials",
-    "opencodex/OAuth refresh",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-kiro-structured-output-e2e.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-kiro-usage-log-e2e.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-live-cancel.test.ts": [
-    "codex",
-    "live",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-live-existing-call.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/server-live-realtime-fixtures.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/server-live.test.ts": [
-    "test-phase"
-  ],
-  "tests/server/server-management-auth-harden-retry.test.ts": [
-    "opencodex/ACL hardening"
-  ],
-  "tests/server/server-native-catalog-priority.test.ts": [
-    "openai-provider-migration"
-  ],
-  "tests/server/server-native-final-log.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-opencode-go-goal-streaming.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-rate-limit-retry-e2e.test.ts": [
-    "key-failover",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-request-body-read-log.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/server-request-body-size.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "responses"
-  ],
-  "tests/server/server-search.test.ts": [
-    "local-control",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-stop-config-hardening.test.ts": [
-    "opencodex/ACL hardening"
-  ],
-  "tests/server/server-terminal-refusal-wiring.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-xai-chat-reasoning-streaming.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/server-xai-header-parity.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-xai-oauth-401-replay.test.ts": [
-    "key-failover",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/server-xai-responses-streaming.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/session-lane-recall-harness.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "responses",
-    "session-lane-harness"
-  ],
-  "tests/server/spend-instrumentation-log.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/stream-aborted-marker.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/server/subagent-model-force-api.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/server/system-env.test.ts": [
-    "source:src/server/system-env.ts"
-  ],
-  "tests/server/system-restart-admission.test.ts": [
-    "source:src/server/lifecycle.ts",
-    "source:src/server/management/system-restart.ts"
-  ],
-  "tests/server/system-restart.test.ts": [
-    "source:src/server/management/system-restart.ts"
-  ],
-  "tests/server/terminal-guard-server.test.ts": [
-    "key-failover"
-  ],
-  "tests/server/turn-state-handles.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/server/v2-agent-message-failfast.test.ts": [
-    "combo",
-    "opencodex/replaced ciphertext",
-    "opencodex/rewrote"
-  ],
-  "tests/server/vibe-passthrough.test.ts": [
-    "openai-provider-migration",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/service/connected-stop-capability-auth.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/service/init-backup-cleanup.test.ts": [
-    "source:src/cli/init.ts"
-  ],
-  "tests/service/launchd-port-fallback.test.ts": [
-    "source:src/service/launchd.ts"
-  ],
-  "tests/service/service-status-json.test.ts": [
-    "source:src/config/salvage.ts"
-  ],
-  "tests/service/service-tier-capability.test.ts": [
-    "config.json"
-  ],
-  "tests/service/service.test.ts": [
-    "notice:config-location",
-    "source:src/service/guards.ts",
-    "source:src/service/windows-ops.ts"
-  ],
-  "tests/service/shutdown-drain.test.ts": [
-    "cursor",
-    "shutdown",
-    "source:src/server/lifecycle.ts"
-  ],
-  "tests/storage/storage-policy-config-race.test.ts": [
-    "storage-policy"
-  ],
-  "tests/storage/storage-policy.test.ts": [
-    "storage-policy"
-  ],
-  "tests/storage/storage-restore-job-errors.test.ts": [
-    "storage"
-  ],
-  "tests/update/update-restart-lease.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/usage/cache-diagnostic.test.ts": [
-    "ocx:codex:affinity"
-  ],
-  "tests/usage/compact-alternate-attempt-status.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "upstream-retry"
-  ],
-  "tests/usage/key-attribution.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/usage/provider-failure-detail.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/usage/quota-401-recovery-runtime.test.ts": [
-    "codex",
-    "codex-auth"
-  ],
-  "tests/usage/quota-pool.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/usage/quota-reset-observation.test.ts": [
-    "cold-spawn-warmup"
-  ],
-  "tests/usage/request-attribution.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/usage/request-history-inline-ceiling.test.ts": [
-    "request-history"
-  ],
-  "tests/usage/request-history-rebuild-worker.test.ts": [
-    "request-history"
-  ],
-  "tests/usage/request-log-error-detail.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/usage/request-log-generation-window.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/usage/request-log-identity-bounds.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/usage/request-log-jev.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/usage/request-log-nonstream.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/usage/request-log-protocol-trace.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/usage/request-log-served-model.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/usage/upstream-failure-header-clearing.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/usage/usage-aggregate-cache.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "usage"
-  ],
-  "tests/usage/usage-archive-route.test.ts": [
-    "usage-archive"
-  ],
-  "tests/usage/usage-archive-rows.test.ts": [
-    "usage-archive"
-  ],
-  "tests/usage/usage-archive-totals-bounds.test.ts": [
-    "usage-archive"
-  ],
-  "tests/usage/usage-catalog-totals-http.test.ts": [
-    "usage-archive"
-  ],
-  "tests/usage/usage-client-attribution.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/usage/usage-failure-persistence.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/usage/usage-ledger-append.test.ts": [
-    "source:src/codex/routing/thread-affinity-store.ts"
-  ],
-  "tests/usage/usage-ledger-publication-caches.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "usage"
-  ],
-  "tests/usage/usage-ledger-scheduler.test.ts": [
-    "usage-archive",
-    "usage-ledger",
-    "usage-retention"
-  ],
-  "tests/usage/usage-ledger-startup-worker.test.ts": [
-    "usage-ledger"
-  ],
-  "tests/usage/usage-ledger-startup.test.ts": [
-    "openai-provider-migration",
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "usage-ledger",
-    "usage-retention"
-  ],
-  "tests/usage/usage-ledger-trim-engine.test.ts": [
-    "usage-ledger"
-  ],
-  "tests/usage/usage-log.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure"
-  ],
-  "tests/usage/user-cost-overlay-coderabbit-regressions.test.ts": [
-    "source:src/config/salvage.ts"
-  ],
-  "tests/vision/mistral-vision-sidecar.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "source:src/config/removed-opencode-free-backup.ts"
-  ],
-  "tests/vision/sidecar-abort.test.ts": [
-    "vision",
-    "web-search",
-    "web-search-loop"
-  ],
-  "tests/vision/sidecar-settings-web-search-off.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/vision/sidecar-settings-web-search-stream.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/vision/vision-anthropic-instance-sidecar.test.ts": [
-    "vision"
-  ],
-  "tests/vision/vision-anthropic.test.ts": [
-    "vision"
-  ],
-  "tests/vision/vision-backend-union.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/vision/vision-cache.test.ts": [
-    "vision"
-  ],
-  "tests/vision/vision-reasoning-contract.test.ts": [
-    "source:src/cli/runtime-api.ts"
-  ],
-  "tests/vision/vision-routed.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/vision/vision-sidecar-e2e.test.ts": [
-    "opencodex/info/prompt_cache.outcome"
-  ],
-  "tests/web-search/web-search-anthropic-instance.test.ts": [
-    "web-search"
-  ],
-  "tests/web-search/web-search-anthropic.test.ts": [
-    "upstream-retry",
-    "web-search",
-    "web-search-loop",
-    "web-search-runturn"
-  ],
-  "tests/web-search/web-search-backend-union.test.ts": [
-    "opencodex/Provider model"
-  ],
-  "tests/web-search/web-search-eof.test.ts": [
-    "web-search-parse"
-  ],
-  "tests/web-search/web-search-forced-declaration.test.ts": [
-    "web-search-loop",
-    "web-search-runturn"
-  ],
-  "tests/web-search/web-search-loop-error-usage.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/web-search/web-search-loop-iteration-usage.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/web-search/web-search-pacing-deadline.test.ts": [
-    "upstream-retry"
-  ],
-  "tests/web-search/web-search-passthrough-bridge.test.ts": [
-    "web-search"
-  ],
-  "tests/web-search/web-search-recovery-kind.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/web-search/web-search-retry-heartbeat.test.ts": [
-    "test-phase"
-  ],
-  "tests/web-search/web-search-rotation-usage-attribution.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "web-search-loop"
-  ],
-  "tests/web-search/web-search-run-turn-loop.test.ts": [
-    "web-search-runturn"
-  ],
-  "tests/web-search/web-search-sidecar-429.test.ts": [
-    "upstream-retry",
-    "web-search"
-  ],
-  "tests/web-search/web-search-sidecar-replay.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/web-search/web-search-terminal-refusal.test.ts": [
-    "web-search-loop"
-  ],
-  "tests/web-search/web-search-timeout-contract.test.ts": [
-    "opencodex/info/prompt_cache.outcome",
-    "opencodex/warn/upstream failure",
-    "web-search-loop"
-  ],
-  "tests/windows/windows-cli-config-root-startup.test.ts": [
-    "opencodex/ACL hardening"
-  ],
-  "tests/windows/windows-config-read-acl-memo.test.ts": [
-    "notice:config-location"
-  ],
-  "tests/windows/windows-config-root-integration-writers.test.ts": [
-    "opencodex/ACL hardening"
-  ],
-  "tests/windows/windows-secret-acl-removal-flight.test.ts": [
-    "opencodex/ACL hardening"
-  ],
-  "tests/windows/windows-secret-acl.test.ts": [
-    "opencodex/ACL hardening"
-  ]
+  "tests/adapters/anthropic/anthropic-429-policy.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-429-responses-reset.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-account-pause.test.ts": ["anthropic-pool", "opencodex/Provider model"],
+  "tests/adapters/anthropic/anthropic-account-pool.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-account-threshold.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-active-limit-routing.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-affinity-restart.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-affinity-store.test.ts": ["anthropic-affinity"],
+  "tests/adapters/anthropic/anthropic-billing-ownership.test.ts": ["key-failover"],
+  "tests/adapters/anthropic/anthropic-combo-account-cooldown.test.ts": ["anthropic-pool", "combo"],
+  "tests/adapters/anthropic/anthropic-cooldown-recovery-worker.test.ts": ["anthropic-pool", "anthropic2-pool"],
+  "tests/adapters/anthropic/anthropic-cooldown-recovery.test.ts": ["anthropic-pool", "opencodex/warn/OAuth refresh"],
+  "tests/adapters/anthropic/anthropic-error-body.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/adapters/anthropic/anthropic-image-retry-e2e.test.ts": ["key-failover", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/adapters/anthropic/anthropic-instance-isolation.test.ts": ["anthropic-pool", "anthropic2-pool"],
+  "tests/adapters/anthropic/anthropic-instance-pool-parity.test.ts": ["anthropic-pool", "anthropic2-pool"],
+  "tests/adapters/anthropic/anthropic-model-weekly-admission.test.ts": ["anthropic-pool", "web-search-loop"],
+  "tests/adapters/anthropic/anthropic-pool-usage-limit.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-progress-updates.test.ts": ["web-search-loop"],
+  "tests/adapters/anthropic/anthropic-quota-cooldown-recovery.test.ts": ["anthropic-pool", "anthropic2-pool"],
+  "tests/adapters/anthropic/anthropic-revoked-token-boundaries.test.ts": ["web-search-loop"],
+  "tests/adapters/anthropic/anthropic-revoked-token-continuation.test.ts": ["opencodex/warn/Anthropic request"],
+  "tests/adapters/anthropic/anthropic-revoked-token-sidecars.test.ts": ["opencodex/warn/Anthropic request"],
+  "tests/adapters/anthropic/anthropic-revoked-token.test.ts": ["opencodex/warn/Anthropic request"],
+  "tests/adapters/anthropic/anthropic-session-binding.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-session-moves.test.ts": ["anthropic-pool", "opencodex/info/prompt_cache.outcome"],
+  "tests/adapters/anthropic/anthropic-sidecar-account-failover.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-steering.test.ts": ["anthropic-pool"],
+  "tests/adapters/anthropic/anthropic-subagent-family-affinity.test.ts": ["anthropic-pool", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/adapters/google/antigravity-routing-carry.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh"],
+  "tests/adapters/google/gcp-credential-boundary.test.ts": ["key-failover"],
+  "tests/adapters/google/gcp-sa-marker.test.ts": ["source:src/cli/provider.ts"],
+  "tests/adapters/google/gemini-web-search.test.ts": ["web-search", "web-search-loop"],
+  "tests/adapters/google/google-hardening.test.ts": ["ocx:frame-drop"],
+  "tests/adapters/google/google-models-listing.test.ts": ["opencodex/Provider model"],
+  "tests/adapters/google/vertex-catalog.test.ts": ["opencodex/Provider model"],
+  "tests/adapters/openai/openai-chat-hardening.test.ts": ["ocx:openai-chat:invalid-tool-calls"],
+  "tests/adapters/openai/openai-chat-image-normalization.test.ts": ["test-phase"],
+  "tests/adapters/openai/openai-chat-invalid-tool-call-diagnostics.test.ts": ["ocx:openai-chat:invalid-tool-calls"],
+  "tests/adapters/openai/openai-chat-model-suffix.test.ts": ["config.json"],
+  "tests/adapters/openai/openai-chat-native-policy.test.ts": ["key-failover"],
+  "tests/adapters/openai/openai-empty-assistant-history.test.ts": ["opencodex/Replayed plaintext"],
+  "tests/adapters/openai/openai-provider-option-startup.test.ts": ["openai-provider-migration"],
+  "tests/adapters/terminal-continuation-owner-rotation.test.ts": ["key-failover"],
+  "tests/adapters/translator-budget-lifetime.test.ts": ["responses"],
+  "tests/advisor/advisor-adaptive.test.ts": ["advisor"],
+  "tests/advisor/advisor-caller-policy-compact.test.ts": ["advisor", "combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/advisor/advisor-caller-policy-host-key.test.ts": ["advisor", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/advisor/advisor-caller-policy-http.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/advisor/advisor-caller-policy-ingress.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/advisor/advisor-caller-policy-jev.test.ts": ["advisor", "combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/advisor/advisor-caller-policy-replay.test.ts": ["advisor", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/advisor/advisor-caller-policy-routing.test.ts": ["advisor", "combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/advisor/advisor-caller-policy-self-fetch.test.ts": ["advisor", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/advisor/advisor-caller-policy-sidecar-authority.test.ts": ["vision"],
+  "tests/advisor/advisor-caller-policy-vision.test.ts": ["advisor", "combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/advisor/advisor-plan.test.ts": ["advisor"],
+  "tests/advisor/advisor-scope-transport.test.ts": ["advisor", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/advisor/advisor-web-search.test.ts": ["web-search-loop"],
+  "tests/ci-workflows/cold-spawn-warmup.test.ts": ["cold-spawn-warmup"],
+  "tests/ci-workflows/package-tree-integrity.test.ts": ["source:src/lib/package-tree-integrity.ts"],
+  "tests/ci-workflows/release-desktop-scripts.test.ts": ["source:desktop/scripts/updater-manifest.ts"],
+  "tests/ci-workflows/test-runner.test.ts": ["cold-spawn-warmup", "test"],
+  "tests/ci-workflows/test-sandbox-cleanup.test.ts": ["opencodex/ACL hardening"],
+  "tests/claude-integration/claude-529-mapping.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/claude-integration/claude-auth-mode.test.ts": ["source:src/cli/claude.ts"],
+  "tests/claude-integration/claude-cli-picker-surface.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/claude-cli.test.ts": ["source:src/cli/claude.ts"],
+  "tests/claude-integration/claude-client-refusal-status.test.ts": ["openai-provider-migration", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-code-thought-signature-scope.test.ts": ["opencodex/a"],
+  "tests/claude-integration/claude-config-root-late-admission.test.ts": ["opencodex/ACL hardening"],
+  "tests/claude-integration/claude-config-root-stale-updates.test.ts": ["opencodex/Provider model"],
+  "tests/claude-integration/claude-config-root-writer-barrier.test.ts": ["opencodex/ACL hardening", "opencodex/Provider model", "source:src/cli/ensure-desired-integrations.ts"],
+  "tests/claude-integration/claude-context-accounting.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/claude-integration/claude-desktop-cli.test.ts": ["opencodex/Provider model", "source:src/cli/claude-desktop.ts"],
+  "tests/claude-integration/claude-desktop-discovery.test.ts": ["opencodex/Claude Desktop", "opencodex/info/prompt_cache.outcome", "opencodex/slug alias"],
+  "tests/claude-integration/claude-desktop-first-party-guards.test.ts": ["opencodex/Provider model"],
+  "tests/claude-integration/claude-desktop-first-party.test.ts": ["claude-intercept", "notice:config-location"],
+  "tests/claude-integration/claude-desktop-model-visibility.test.ts": ["notice:config-location", "opencodex/Claude Desktop"],
+  "tests/claude-integration/claude-desktop-picker-routes.test.ts": ["notice:config-location"],
+  "tests/claude-integration/claude-estimate-projection.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-first-party-agent-sync.test.ts": ["source:src/config/salvage.ts"],
+  "tests/claude-integration/claude-first-party-union.test.ts": ["claude-intercept"],
+  "tests/claude-integration/claude-gateway-output-cap.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-installation-helper.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/claude-intercept-acl-barrier.test.ts": ["claude-intercept", "notice:config-location", "opencodex/ACL hardening"],
+  "tests/claude-integration/claude-intercept-on-demand.test.ts": ["banner:claude-intercept", "source:src/server/index/claude-intercept-lifecycle.ts"],
+  "tests/claude-integration/claude-management-api.test.ts": ["opencodex/Provider model", "source:src/config/salvage.ts"],
+  "tests/claude-integration/claude-messages-thread.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-native-affinity.test.ts": ["codex", "combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-native-fast-1m-ingress.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-native-reasoning-provenance.test.ts": ["combo"],
+  "tests/claude-integration/claude-outbound.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-picker-relay-intent.test.ts": ["source:src/claude/intercept/runtime.ts"],
+  "tests/claude-integration/claude-picker-runtime.test.ts": ["notice:config-location", "source:src/claude/intercept/runtime.ts"],
+  "tests/claude-integration/claude-picker-startup.test.ts": ["notice:config-location"],
+  "tests/claude-integration/claude-picker-windows.test.ts": ["claude-picker", "notice:config-location", "source:src/claude/intercept/runtime.ts"],
+  "tests/claude-integration/claude-prompt-too-long.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-request-shape-log.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/claude-subagent-cache-key.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/claude-subagent-direct-lane.test.ts": ["opencodex/google-antigravity", "opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/claude-subagent-wire-key.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/claude-translated-advisor-tool.test.ts": ["anthropic", "combo", "opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/claude-translated-server-tools.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/claude-translated-tool-restrictions.test.ts": ["combo"],
+  "tests/claude-integration/messages-disabled-model.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/messages-error-normalization.test.ts": ["upstream-retry"],
+  "tests/claude-integration/messages-lane-errors.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/messages-native-clean-eof.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/messages-native-decline-trace.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/claude-integration/messages-native-empty-inline.test.ts": ["anthropic"],
+  "tests/claude-integration/messages-native-opaque-state.test.ts": ["anthropic", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/messages-request-id-endpoint.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/cli/claude-config-first-party.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/cli/cli-capabilities.test.ts": ["source:src/cli/capabilities-command.ts"],
+  "tests/cli/cli-codex-cli-update-boundary.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/cli/cli-companion.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/cli/cli-connect-readiness.test.ts": ["cold-spawn-warmup"],
+  "tests/cli/cli-effort.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/cli/cli-fallback.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/cli/cli-models-prompt-length-pricing.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/cli/cli-models-reasoning.test.ts": ["source:src/cli/models.ts", "source:src/cli/runtime-api.ts"],
+  "tests/cli/cli-models-runtime-dispatch.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/cli/cli-models.test.ts": ["cold-spawn-warmup"],
+  "tests/cli/cli-native-profile.test.ts": ["source:src/cli/account-api.ts", "source:src/cli/account-main.ts"],
+  "tests/cli/cli-ready-subprocess.test.ts": ["cold-spawn-warmup"],
+  "tests/cli/cli-route-policy-write.test.ts": ["cold-spawn-warmup"],
+  "tests/cli/cli-status-json.test.ts": ["cold-spawn-warmup", "status-version-skew"],
+  "tests/cli/cli-sync-expect-link.test.ts": ["notice:config-location"],
+  "tests/cli/cli-transport-honesty.test.ts": ["source:src/cli/account-api.ts"],
+  "tests/cli/cli-update-badge.test.ts": ["cold-spawn-warmup"],
+  "tests/cli/hub-gated-local-clients.test.ts": ["notice:config-location"],
+  "tests/cli/ocx-launcher-runtime.test.ts": ["cold-spawn-warmup"],
+  "tests/cli/restore-completes-shared-teardown.test.ts": ["source:src/cli/dispatch.ts"],
+  "tests/clients/client-connect.test.ts": ["cold-spawn-warmup"],
+  "tests/clients/client-link-relay.test.ts": ["notice:config-location"],
+  "tests/clients/client-machine-listener.test.ts": ["notice:config-location"],
+  "tests/clients/client-runtime-restart.test.ts": ["notice:config-location"],
+  "tests/clients/client-runtime.test.ts": ["client"],
+  "tests/clients/desktop-3p.test.ts": ["opencodex/Claude Desktop"],
+  "tests/clients/desktop-chatgpt-config.test.ts": ["source:src/cli/chatgpt-command.ts", "source:src/cli/internal-command.ts"],
+  "tests/clients/desktop-supervised-restart.test.ts": ["source:src/server/management/system-restart.ts"],
+  "tests/clients/link-child-ops-scheduler.test.ts": ["link"],
+  "tests/clients/link-readiness.test.ts": ["notice:config-location"],
+  "tests/clients/link-tunnel-history.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/clients/omo-responses-loop.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/clients/remote-workspace-server.test.ts": ["banner:hub-management-ingress", "source:src/server/index.ts"],
+  "tests/codex-integration/active-registry-admission.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/codex-integration/active-turn-disconnect.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/codex-integration/catalog-auto-refresh-scheduler.test.ts": ["catalog-auto-refresh", "config.json"],
+  "tests/codex-integration/catalog-auto-review-override.test.ts": ["opencodex/auto_review_model for"],
+  "tests/codex-integration/catalog-custom-ordering.test.ts": ["opencodex/Provider model", "opencodex/slug alias"],
+  "tests/codex-integration/catalog-full-picker-order.test.ts": ["opencodex/catalog sync"],
+  "tests/codex-integration/catalog-oauth-observation.test.ts": ["config.json", "opencodex/OAuth credentials", "opencodex/OAuth refresh", "opencodex/Provider model"],
+  "tests/codex-integration/catalog-omit-disabled-native.test.ts": ["notice:config-location", "openai-provider-migration"],
+  "tests/codex-integration/catalog-opencode-go-static.test.ts": ["config.json"],
+  "tests/codex-integration/catalog-remote-pull.test.ts": ["cold-spawn-warmup", "notice:config-location"],
+  "tests/codex-integration/catalog-retain-models.test.ts": ["opencodex/Provider model"],
+  "tests/codex-integration/catalog-vision-sidecar-disabled.test.ts": ["opencodex/Provider model"],
+  "tests/codex-integration/codex-account-store.test.ts": ["codex", "codex-auth", "notice:config-location"],
+  "tests/codex-integration/codex-account-threshold-api.test.ts": ["codex", "codex-auth"],
+  "tests/codex-integration/codex-affinity-debug.test.ts": ["ocx:codex:affinity"],
+  "tests/codex-integration/codex-affinity-lease-gap.test.ts": ["source:src/codex/routing/thread-affinity-store.ts"],
+  "tests/codex-integration/codex-affinity-store.test.ts": ["source:src/codex/routing/thread-affinity-store.ts"],
+  "tests/codex-integration/codex-auth-cancel-ownership.test.ts": ["notice:config-location"],
+  "tests/codex-integration/codex-auth-collision.test.ts": ["notice:config-location"],
+  "tests/codex-integration/codex-auth-context.test.ts": ["codex", "source:src/codex/auth-context.ts"],
+  "tests/codex-integration/codex-catalog-heal-integration.test.ts": ["notice:config-location", "opencodex/Provider model"],
+  "tests/codex-integration/codex-catalog-ladders.test.ts": ["opencodex/catalog sync"],
+  "tests/codex-integration/codex-catalog-write-audit.test.ts": ["notice:config-location", "opencodex/Codex catalog"],
+  "tests/codex-integration/codex-cli-update-artifacts.test.ts": ["source:src/cli/codex-cli-update.ts"],
+  "tests/codex-integration/codex-cli-update-recovery.test.ts": ["opencodex/a Codex"],
+  "tests/codex-integration/codex-convergence-account-selectors.test.ts": ["opencodex/auto_review_model for", "opencodex/catalog sync", "opencodex/combo alias"],
+  "tests/codex-integration/codex-convergence-contract.test.ts": ["notice:config-location", "opencodex/Codex catalog", "source:src/config/salvage.ts"],
+  "tests/codex-integration/codex-desired-state.test.ts": ["notice:config-location"],
+  "tests/codex-integration/codex-envkey-admission-substitution.test.ts": ["ocx:codex:affinity", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/codex-integration/codex-gather-authority.test.ts": ["opencodex/Provider model"],
+  "tests/codex-integration/codex-history-lock.test.ts": ["cold-spawn-warmup"],
+  "tests/codex-integration/codex-history-worker.test.ts": ["cold-spawn-warmup"],
+  "tests/codex-integration/codex-installation-invalid-account.test.ts": ["codex-auth", "live", "search"],
+  "tests/codex-integration/codex-installation-live-content.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/codex-integration/codex-installation-live-http.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/codex-integration/codex-installation-live-ws.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/codex-integration/codex-launcher-endpoint.test.ts": ["source:src/cli/codex-launcher.ts"],
+  "tests/codex-integration/codex-launcher-security.test.ts": ["source:src/cli/codex-launcher.ts"],
+  "tests/codex-integration/codex-launcher.test.ts": ["source:src/cli/codex-launcher.ts"],
+  "tests/codex-integration/codex-linked-account-pause.test.ts": ["notice:config-location"],
+  "tests/codex-integration/codex-main-account-refresh.test.ts": ["codex"],
+  "tests/codex-integration/codex-models-cache-invalidate.test.ts": ["notice:config-location"],
+  "tests/codex-integration/codex-native-availability-nux.test.ts": ["opencodex/Removed unsupported"],
+  "tests/codex-integration/codex-pending-validation-admin-refresh.test.ts": ["codex"],
+  "tests/codex-integration/codex-plan.test.ts": ["codex-auth", "notice:config-location"],
+  "tests/codex-integration/codex-pool-refresh-backoff.test.ts": ["codex-auth"],
+  "tests/codex-integration/codex-pool-reserve.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/codex-integration/codex-quota-auto-refresh-generation.test.ts": ["codex-quota-auto-refresh"],
+  "tests/codex-integration/codex-quota-auto-refresh-main-admission.test.ts": ["codex"],
+  "tests/codex-integration/codex-quota-auto-refresh.test.ts": ["codex-quota-auto-refresh"],
+  "tests/codex-integration/codex-quota-persistence.test.ts": ["codex-quota"],
+  "tests/codex-integration/codex-request-owned-affinity.test.ts": ["codex"],
+  "tests/codex-integration/codex-reset-credit-operation-ledger.test.ts": ["opencodex/Reset-credit manual", "opencodex/Reset-credit operation"],
+  "tests/codex-integration/codex-retained-root-serialization.test.ts": ["cold-spawn-warmup"],
+  "tests/codex-integration/codex-runtime.test.ts": ["opencodex/Failed to", "opencodex/Removed unsupported"],
+  "tests/codex-integration/codex-shim-path-readiness.test.ts": ["cold-spawn-warmup"],
+  "tests/codex-integration/codex-sidecar-credit-policy.test.ts": ["upstream-retry", "web-search", "web-search-loop", "web-search-runturn"],
+  "tests/codex-integration/codex-spark-visibility.test.ts": ["notice:config-location"],
+  "tests/codex-integration/codex-sync-api.test.ts": ["sync-race"],
+  "tests/codex-integration/codex-write-lock.test.ts": ["cold-spawn-warmup"],
+  "tests/codex-integration/combo-cooldown-reprobe.test.ts": ["combo", "config.json"],
+  "tests/codex-integration/combo-description-catalog.test.ts": ["opencodex/Combo"],
+  "tests/codex-integration/combo-disabled-provider-catalog.test.ts": ["opencodex/Combo"],
+  "tests/codex-integration/combos.test.ts": ["combo", "opencodex/combo default"],
+  "tests/codex-integration/doctor.test.ts": ["config.json", "notice:config-location"],
+  "tests/codex-integration/gather-routed-models-single-flight.test.ts": ["opencodex/Combo", "opencodex/Provider model"],
+  "tests/codex-integration/issue-452-empty-503.test.ts": ["banner:claude-intercept", "banner:unauthenticated-loopback", "local-control", "ocx:openai-chat:request", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "source:src/server/index.ts", "upstream-retry"],
+  "tests/codex-integration/issue-914-transport-attribution.test.ts": ["upstream-retry"],
+  "tests/codex-integration/low-quota-protection.test.ts": ["codex-low-quota"],
+  "tests/codex-integration/main-account-credit-renewal.test.ts": ["codex"],
+  "tests/codex-integration/main-account-hard-lock-auth.test.ts": ["cold-spawn-warmup"],
+  "tests/codex-integration/main-account-hard-lock-fallback-off.test.ts": ["combo", "config.json"],
+  "tests/codex-integration/main-account-hard-lock-fallback-routing.test.ts": ["config.json"],
+  "tests/codex-integration/main-account-hard-lock-inbound-wires.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/codex-integration/main-account-hard-lock-profile-dispatch.test.ts": ["codex"],
+  "tests/codex-integration/main-account-hard-lock-recovery.test.ts": ["codex"],
+  "tests/codex-integration/main-account-policy-binding-wait.test.ts": ["source:src/codex/auth-context.ts"],
+  "tests/codex-integration/main-quota-provenance.test.ts": ["cold-spawn-warmup"],
+  "tests/codex-integration/model-display-names-management-api.test.ts": ["opencodex/replacing conflicting"],
+  "tests/codex-integration/model-pinned-effort.test.ts": ["combo"],
+  "tests/codex-integration/model-visibility-management-api.test.ts": ["opencodex/Provider model"],
+  "tests/codex-integration/multi-agent-compat.test.ts": ["opencodex/multi-agent guidance"],
+  "tests/codex-integration/multi-agent-keep-native-v1.test.ts": ["notice:config-location"],
+  "tests/codex-integration/native-alias-maintainer-regressions.test.ts": ["opencodex/native combo"],
+  "tests/codex-integration/native-claude-desktop-toggle.test.ts": ["claude-desktop", "notice:config-location"],
+  "tests/codex-integration/native-codex-toggle.test.ts": ["source:src/codex/sync.ts"],
+  "tests/codex-integration/native-profile-drain-server.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/codex-integration/native-profile-manager.test.ts": ["cold-spawn-warmup"],
+  "tests/codex-integration/native-profile-startup-release.test.ts": ["notice:config-location"],
+  "tests/codex-integration/native-profile-startup.test.ts": ["native-startup"],
+  "tests/codex-integration/orca-import.test.ts": ["codex", "codex-auth"],
+  "tests/codex-integration/reserve-dispatch.test.ts": ["upstream-retry"],
+  "tests/codex-integration/token-guardian.test.ts": ["codex", "opencodex/OAuth credentials", "opencodex/OAuth refresh"],
+  "tests/codex-integration/ultrafast-live-catalog.test.ts": ["opencodex/slug alias"],
+  "tests/codex-integration/websocket-capacity-activity.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/config/config-account-auto-pause-revisions.test.ts": ["account-auto-pause"],
+  "tests/config/config-account-thresholds.test.ts": ["config.json"],
+  "tests/config/config-load-degrade.test.ts": ["config.json", "source:src/config/load-degrade.ts"],
+  "tests/config/config-ownership-concurrent-record.test.ts": ["opencodex/The config"],
+  "tests/config/config-user-edits.test.ts": ["config.json", "key-failover", "source:src/config/load-degrade.ts", "source:src/config/salvage.ts"],
+  "tests/config/settings-main-account-hard-lock.test.ts": ["source:src/config/load-degrade.ts"],
+  "tests/config/settings-memory-models.test.ts": ["notice:config-location"],
+  "tests/config/settings-stream-mode.test.ts": ["config.json"],
+  "tests/gui/gui-pair-http.test.ts": ["cold-spawn-warmup"],
+  "tests/images/artifacts-prune.test.ts": ["images"],
+  "tests/images/loop-reasoning-replay.test.ts": ["images"],
+  "tests/images/loop-terminal-refusal.test.ts": ["images"],
+  "tests/images/loop.test.ts": ["images"],
+  "tests/images/z-fulfill.test.ts": ["images"],
+  "tests/images/z-handler-activation.test.ts": ["images"],
+  "tests/lab/lab-activation.test.ts": ["lab"],
+  "tests/lab/lab-automation-coderabbit-regressions.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/lab/lab-fabric-producer-deadline.test.ts": ["lab"],
+  "tests/lab/lab-fabric-task.test.ts": ["lab"],
+  "tests/lib/optional-shutdown-hooks.test.ts": ["shutdown"],
+  "tests/lib/socks5-fetch.test.ts": ["opencodex/Local DNS", "opencodex/Provider outbound"],
+  "tests/lib/spend-seed-overflow.test.ts": ["upstream-retry"],
+  "tests/lib/stall-subprocess-exit.test.ts": ["opencodex/ACL hardening"],
+  "tests/lib/workflow-budget.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/oauth/adapter-event-oauth-failover.test.ts": ["config.json", "opencodex/cursor"],
+  "tests/oauth/anthropic2-discovery-ownership.test.ts": ["opencodex/Provider model"],
+  "tests/oauth/generic-oauth-combo-account-cooldown.test.ts": ["combo"],
+  "tests/oauth/oauth-account-auto-pause-revision.test.ts": ["account-auto-pause"],
+  "tests/oauth/oauth-account-auto-pause.test.ts": ["account-auto-pause", "key-failover"],
+  "tests/oauth/oauth-anthropic-identity.test.ts": ["opencodex/warn/OAuth refresh"],
+  "tests/oauth/oauth-anthropic-instance-health.test.ts": ["anthropic-pool", "anthropic2-pool"],
+  "tests/oauth/oauth-anthropic-instance-refresh.test.ts": ["opencodex/warn/OAuth refresh"],
+  "tests/oauth/oauth-anthropic-instance-registration.test.ts": ["source:src/config/salvage.ts"],
+  "tests/oauth/oauth-kiro-refresh-attention.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh"],
+  "tests/oauth/oauth-login-cli-live-update.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/oauth/oauth-manual-code.test.ts": ["banner:claude-intercept", "banner:hub-management-ingress", "source:src/server/index.ts"],
+  "tests/oauth/oauth-reauth-bind.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh", "quota-disk"],
+  "tests/oauth/oauth-refresh-connection-refused.test.ts": ["opencodex/warn/OAuth refresh"],
+  "tests/oauth/oauth-refresh-lock-multiprocess.test.ts": ["cold-spawn-warmup", "opencodex/OAuth refresh"],
+  "tests/oauth/oauth-refresh-stale-capacity.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh", "opencodex/warn/OAuth refresh"],
+  "tests/oauth/oauth-status-privacy.test.ts": ["oauth", "opencodex/error/OAuth account"],
+  "tests/oauth/oauth-store-multi.test.ts": ["oauth"],
+  "tests/providers/aistupidlevel-provider.test.ts": ["opencodex/Provider model", "opencodex/info/prompt_cache.outcome"],
+  "tests/providers/alibaba-region-startup.test.ts": ["alibaba-region-migration"],
+  "tests/providers/api-key-auto-pause-distribution.test.ts": ["account-auto-pause", "key-failover", "notice:config-location"],
+  "tests/providers/api-key-selection-cooldown.test.ts": ["key-failover"],
+  "tests/providers/azure-vendor-metadata.test.ts": ["opencodex/Provider model"],
+  "tests/providers/cheapaimodel-provider.test.ts": ["opencodex/Provider model"],
+  "tests/providers/claude-cli-client-http.test.ts": ["opencodex/claude-cli"],
+  "tests/providers/command-code-plan-denial.test.ts": ["images", "web-search", "web-search-loop"],
+  "tests/providers/commandcode-provider.test.ts": ["opencodex/Provider model"],
+  "tests/providers/cursor/cursor-effort-rows.test.ts": ["openai-provider-migration"],
+  "tests/providers/cursor/cursor-roster-account-scope.test.ts": ["opencodex/Cursor model", "opencodex/Provider model"],
+  "tests/providers/devin-provider-merge-migration.test.ts": ["devin-provider-merge"],
+  "tests/providers/dsh-account.test.ts": ["config.json", "opencodex/OAuth refresh", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "source:src/config/salvage.ts"],
+  "tests/providers/exa-web-search.test.ts": ["web-search", "web-search-loop"],
+  "tests/providers/explicit-key-pause-oauth-boundary.test.ts": ["account-auto-pause"],
+  "tests/providers/forward-admission-separation.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/providers/github-copilot/github-copilot-account-origin.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh", "web-search-loop"],
+  "tests/providers/github-copilot/github-copilot-catalog-hints.test.ts": ["opencodex/Provider model"],
+  "tests/providers/github-copilot/github-copilot-wire-defaults.test.ts": ["opencodex/Provider model"],
+  "tests/providers/kiro/kiro-auth-context-continuation.test.ts": ["config.json"],
+  "tests/providers/kiro/kiro-leased-responses.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh"],
+  "tests/providers/minimax-combo-image-input.test.ts": ["opencodex/Provider model"],
+  "tests/providers/mistral-recovery.test.ts": ["key-failover"],
+  "tests/providers/model-rename-migration.test.ts": ["model-rename-migration"],
+  "tests/providers/opencode-cli.test.ts": ["opencodex/Provider model"],
+  "tests/providers/opencode-go-gemini-wire.test.ts": ["config.json"],
+  "tests/providers/opencode-go-model-protocols.test.ts": ["config.json"],
+  "tests/providers/opencode-go-session-header.test.ts": ["combo"],
+  "tests/providers/openrouter-provider-routing.test.ts": ["key-failover"],
+  "tests/providers/orcarouter-provider.test.ts": ["opencodex/OAuth refresh"],
+  "tests/providers/provider-account-quota-persistence.test.ts": ["quota-disk"],
+  "tests/providers/provider-anthropic-quota-observation.test.ts": ["anthropic-pool"],
+  "tests/providers/provider-completion-test-authority.test.ts": ["opencodex/Provider outbound"],
+  "tests/providers/provider-completion-test.test.ts": ["config.json"],
+  "tests/providers/provider-config-batch-management.test.ts": ["key-failover"],
+  "tests/providers/provider-connection-test.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh"],
+  "tests/providers/provider-cost-overlay-config.test.ts": ["config.json", "notice:config-location"],
+  "tests/providers/provider-egress-outbound.test.ts": ["opencodex/Local DNS", "opencodex/Provider outbound"],
+  "tests/providers/provider-live-models.test.ts": ["opencodex/Provider model"],
+  "tests/providers/provider-model-discovery-contract.test.ts": ["config.json"],
+  "tests/providers/provider-outbound.test.ts": ["opencodex/Local DNS", "opencodex/Provider outbound"],
+  "tests/providers/provider-quota-codex-lb.test.ts": ["opencodex/quota probe"],
+  "tests/providers/provider-quota.test.ts": ["combo", "opencodex/OAuth credentials", "opencodex/OAuth refresh", "opencodex/quota probe", "opencodex/warn/OAuth refresh"],
+  "tests/providers/provider-registry-parity.test.ts": ["config.json"],
+  "tests/providers/qoder-discovery-timeout.test.ts": ["opencodex/Provider model", "opencodex/Qoder model"],
+  "tests/providers/qoder-live-models.test.ts": ["opencodex/Provider model"],
+  "tests/providers/registry-transport-alias.test.ts": ["config.json"],
+  "tests/providers/tokenlab-provider.test.ts": ["opencodex/Provider model"],
+  "tests/providers/upstream-transient-retry.test.ts": ["upstream-retry"],
+  "tests/providers/workbuddy-provider.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh", "opencodex/Provider model"],
+  "tests/providers/xai/xai-web-search.test.ts": ["web-search-loop"],
+  "tests/providers/zcode-client.test.ts": ["source:src/cli/integrations.ts", "source:src/cli/runtime-api.ts"],
+  "tests/responses/agent-assertion-routes.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/chat-completions-deferred-tools.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/chat-completions-pool-mode.test.ts": ["codex", "codex-auth", "opencodex/info/prompt_cache.outcome"],
+  "tests/responses/chat-incomplete-length-reason.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/chat-json-sse-fallback.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/chat-legacy-functions-combo.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/responses/chat-media-translation.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/chat-native-developer-role.test.ts": ["openai-provider-migration", "opencodex/info/prompt_cache.outcome"],
+  "tests/responses/chat-native-mistral-content.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/chat-request-id-endpoint.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/chat-responses-control-integration.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/codex-eager-tool-catalog.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/codex-lb-client-refusal-scoring.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/combo-replay-refusal-attribution.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/responses/compact-transient-alternate.test.ts": ["opencodex/dropped continuation", "upstream-retry"],
+  "tests/responses/droid-reasoning-defaults.test.ts": ["combo"],
+  "tests/responses/empty-completion-core.test.ts": ["combo", "responses", "upstream-retry"],
+  "tests/responses/explicit-empty-tool-catalog.test.ts": ["combo"],
+  "tests/responses/graceful-max-output-tokens.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/jev-initial-effort-wire.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/model-custom-tool-capability.test.ts": ["upstream-retry"],
+  "tests/responses/native-compaction-gateway-credentials.test.ts": ["opencodex/dropped continuation"],
+  "tests/responses/native-compaction-gateway-policy.test.ts": ["opencodex/Replayed plaintext"],
+  "tests/responses/native-compaction-gateway.test.ts": ["upstream-retry"],
+  "tests/responses/protocol-antigravity-direct-messages.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/protocol-chat-ir-parity.test.ts": ["parser"],
+  "tests/responses/protocol-ingress-guard.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/reasoning-archive-http.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/reasoning-archive-ws.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/reasoning-effort-summary-default.test.ts": ["opencodex/combo default"],
+  "tests/responses/reasoning-retention-routing.test.ts": ["combo"],
+  "tests/responses/refreshed-upstream-deadlines.test.ts": ["key-failover"],
+  "tests/responses/responses-account-auto-pause-wire-owner.test.ts": ["account-auto-pause"],
+  "tests/responses/responses-account-auto-pause.test.ts": ["account-auto-pause", "config.json"],
+  "tests/responses/responses-account-change-scrub.test.ts": ["opencodex/dropped continuation"],
+  "tests/responses/responses-account-label.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/responses/responses-alternate-main-cancellation.test.ts": ["codex", "opencodex/dropped continuation", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/responses-anthropic-fast-downgrade.test.ts": ["key-failover", "upstream-retry"],
+  "tests/responses/responses-anthropic-thinking-signature-recovery.test.ts": ["combo", "images", "upstream-retry"],
+  "tests/responses/responses-auto-pause-replay-owner.test.ts": ["account-auto-pause", "config.json"],
+  "tests/responses/responses-canonical-nonstream.test.ts": ["upstream-retry"],
+  "tests/responses/responses-cold-opaque-recovery.test.ts": ["upstream-retry"],
+  "tests/responses/responses-combo-bridge-usage.test.ts": ["combo"],
+  "tests/responses/responses-combo-exhausted-error.test.ts": ["combo", "opencodex/info/prompt_cache.outcome"],
+  "tests/responses/responses-combo-fallback-off.test.ts": ["combo"],
+  "tests/responses/responses-combo-operation-refusal-scope.test.ts": ["combo"],
+  "tests/responses/responses-combo-prelude-client-error.test.ts": ["combo"],
+  "tests/responses/responses-combo-replay-principal.test.ts": ["combo"],
+  "tests/responses/responses-combo-run-turn-classified-failure.test.ts": ["combo"],
+  "tests/responses/responses-compact-handoff-admission.test.ts": ["upstream-retry"],
+  "tests/responses/responses-compaction-http-isolation.test.ts": ["upstream-retry"],
+  "tests/responses/responses-compaction-override.test.ts": ["combo"],
+  "tests/responses/responses-compaction-recovery.test.ts": ["upstream-retry"],
+  "tests/responses/responses-compaction-routing.test.ts": ["combo", "opencodex/rewrote", "source:src/router.ts", "upstream-retry"],
+  "tests/responses/responses-console-go-upload-retry.test.ts": ["config.json"],
+  "tests/responses/responses-first-send-reservation.test.ts": ["combo", "responses", "upstream-retry"],
+  "tests/responses/responses-forward-client-headers-live.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/responses-grok-devin-preflight.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/responses-hosted-send-hop.test.ts": ["combo"],
+  "tests/responses/responses-hosted-send-producer.test.ts": ["combo"],
+  "tests/responses/responses-hosted-send-reservation.test.ts": ["combo"],
+  "tests/responses/responses-hosted-send-round-parity.test.ts": ["web-search-loop"],
+  "tests/responses/responses-hosted-send-unsent-hop.test.ts": ["combo"],
+  "tests/responses/responses-main-quota-observation.test.ts": ["upstream-retry"],
+  "tests/responses/responses-memory-models.test.ts": ["opencodex/info/prompt_cache.outcome", "source:src/server/responses/memory-models.ts"],
+  "tests/responses/responses-mimo-envelope.test.ts": ["parser"],
+  "tests/responses/responses-mistral-selected-key-spend.test.ts": ["combo", "upstream-retry"],
+  "tests/responses/responses-native-key-cooldown.test.ts": ["key-failover"],
+  "tests/responses/responses-native-main-refresh.test.ts": ["codex", "codex-auth", "combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/responses-native-ultra-effort-wire.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/responses-oauth-refresh-capacity.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh"],
+  "tests/responses/responses-opaque-blob-recovery.test.ts": ["combo", "opencodex/dropped continuation", "opencodex/replaced ciphertext", "opencodex/rewrote", "upstream-retry"],
+  "tests/responses/responses-parser.test.ts": ["parser"],
+  "tests/responses/responses-pool-401-refresh.test.ts": ["codex", "codex-auth", "codex-quota", "upstream-retry"],
+  "tests/responses/responses-pool-overload-failover.test.ts": ["upstream-retry"],
+  "tests/responses/responses-preview-main-read-fence.test.ts": ["combo"],
+  "tests/responses/responses-reasoning-effort-downgrade.test.ts": ["combo"],
+  "tests/responses/responses-required-chat-tool.test.ts": ["combo"],
+  "tests/responses/responses-reset-replay.test.ts": ["upstream-retry"],
+  "tests/responses/responses-reset-selection-http.test.ts": ["upstream-retry"],
+  "tests/responses/responses-run-turn-web-search.test.ts": ["images", "videos"],
+  "tests/responses/responses-send-budget-counts.test.ts": ["combo", "upstream-retry"],
+  "tests/responses/responses-shadow-intercept.test.ts": ["combo", "source:src/server/responses/shadow-target-availability.ts"],
+  "tests/responses/responses-sidecar-context-overflow.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/responses-sidecar-usage.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/responses-snapshot-repair-server.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/responses-spend-anchor.test.ts": ["combo", "upstream-retry"],
+  "tests/responses/responses-spend-contract-c.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/responses-spend-ledger-wiring.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/responses-state-snapshot-stubs.test.ts": ["responses"],
+  "tests/responses/responses-state-write-amplification.test.ts": ["app-owned-memory"],
+  "tests/responses/responses-translated-replay-principal.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/responses-websocket-workflow-ceiling.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/responses/responses-workflow-send-ceiling.test.ts": ["upstream-retry"],
+  "tests/responses/shadow-intercept-target-lifecycle.test.ts": ["source:src/server/responses/shadow-target-availability.ts"],
+  "tests/responses/sse-null-data-frame.test.ts": ["web-search-parse"],
+  "tests/responses/ws-ambiguous-resend.test.ts": ["upstream-retry"],
+  "tests/responses/ws-capacity-tool-ownership.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/ws-native-continuation-send-budget.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/ws-native-injection.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/ws-native-result-continuations.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/ws-native-steering.test.ts": ["app-owned-memory", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/responses/ws-replay-refusal-attribution.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/responses/ws-steering-completion.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/ws-steering-stability.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/ws-upstream.test.ts": ["upstream-retry"],
+  "tests/routing/always-on-429-failover.test.ts": ["anthropic-pool", "combo"],
+  "tests/routing/anthropic-quorum-cache.test.ts": ["anthropic-pool"],
+  "tests/routing/combo-management-api.test.ts": ["combo", "config.json", "opencodex/combo alias"],
+  "tests/routing/fastwire-observability.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/routing/fastwire-response-authority.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/routing/router-blocked-cross-provider.test.ts": ["config.json"],
+  "tests/routing/router-template-baseurl.test.ts": ["config.json"],
+  "tests/routing/router.test.ts": ["config.json", "source:src/router.ts"],
+  "tests/routing/routing-capability-model-matching.test.ts": ["config.json"],
+  "tests/routing/routing-policy-dispatch-scope.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/routing/routing-policy-fallback.test.ts": ["upstream-retry"],
+  "tests/routing/routing-policy-surface-parity.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/routing/routing-profile-management-editor.test.ts": ["opencodex/Provider model"],
+  "tests/routing/subagent-fallback-handle-responses.test.ts": ["codex", "codex-auth", "upstream-retry"],
+  "tests/routing/subagent-model-fallback.test.ts": ["config.json"],
+  "tests/routing/subagent-roster-migration.test.ts": ["notice:config-location"],
+  "tests/routing/subagent-roster-retention.test.ts": ["notice:config-location"],
+  "tests/server/account-pool-management-api.test.ts": ["notice:config-location", "source:src/config/salvage.ts"],
+  "tests/server/admitted-http-turn.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/agent-task-recovery-combo.test.ts": ["combo"],
+  "tests/server/agent-task-recovery.test.ts": ["opencodex/rewrote"],
+  "tests/server/agy-passthrough-abort-attribution.test.ts": ["opencodex/info/agy.unlabelled_generate_shape", "opencodex/info/prompt_cache.outcome"],
+  "tests/server/agy-passthrough-usage.test.ts": ["opencodex/warn/upstream failure"],
+  "tests/server/anthropic2-management.test.ts": ["notice:config-location"],
+  "tests/server/api-catalog-route.test.ts": ["local-control", "opencodex/info/prompt_cache.outcome"],
+  "tests/server/api-debug.test.ts": ["ocx:cursor:dial", "opencodex/gpt-5", "opencodex/inj"],
+  "tests/server/api-key-model-scope.test.ts": ["config.json", "opencodex/combo alias"],
+  "tests/server/api-keys-routes.test.ts": ["banner:claude-intercept", "config.json"],
+  "tests/server/api-usage.test.ts": ["usage"],
+  "tests/server/aside-profiles-routes.test.ts": ["config.json"],
+  "tests/server/audio-dictation.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/cancel-body-on-abort.test.ts": ["combo", "upstream-retry"],
+  "tests/server/claude-intercept-integration.test.ts": ["banner:claude-intercept", "openai-provider-migration", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/combo-metered-consent.test.ts": ["combo", "config.json", "notice:config-location"],
+  "tests/server/config.test.ts": ["config.json", "notice:config-location", "opencodex/Config mutation"],
+  "tests/server/context-history-ownership.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/devin-passthrough.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/distributed-key-401.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/fetch-header-timeout.test.ts": ["opencodex/provider"],
+  "tests/server/hub-usage.test.ts": ["notice:config-location"],
+  "tests/server/inference-client-encoder-delivery.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/inference-final-log.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/inference-send-budget.test.ts": ["upstream-retry"],
+  "tests/server/link-listener-lifecycle.test.ts": ["notice:hub-link-listener"],
+  "tests/server/link-management-routes.test.ts": ["link", "usage"],
+  "tests/server/local-control-socket.test.ts": ["banner:claude-intercept", "banner:hub-management-ingress", "local-control", "source:src/server/index.ts"],
+  "tests/server/management-provider-compat-carry.test.ts": ["opencodex/Provider model", "opencodex/Replayed plaintext"],
+  "tests/server/management-provider-verbosity.test.ts": ["opencodex/Provider model"],
+  "tests/server/management-sidecar-anthropic-instance.test.ts": ["source:src/config/removed-opencode-free-backup.ts"],
+  "tests/server/model-costs-prompt-length-pricing.test.ts": ["config.json"],
+  "tests/server/prefer-model-alias-ids.test.ts": ["openai-provider-migration"],
+  "tests/server/protocol-trace-suppression.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/proxy-env-macos.test.ts": ["opencodex/proxy"],
+  "tests/server/proxy-env.test.ts": ["opencodex/proxy"],
+  "tests/server/replay-refusal-parity.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/server/reserve-claude-policy.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/response-model-identity.test.ts": ["upstream-retry"],
+  "tests/server/restart-replacement-not-ready.test.ts": ["source:src/server/restart-replacement.ts"],
+  "tests/server/runtime-metrics-allowlist.test.ts": ["agy-passthrough"],
+  "tests/server/security-hardening.test.ts": ["agy-passthrough", "opencodex/info/agy.unlabelled_generate_shape", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "source:src/lib/crash-guard.ts"],
+  "tests/server/server-403-permission-e2e.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-anthropic-billing-boundaries.test.ts": ["key-failover"],
+  "tests/server/server-antigravity-model-roster-routing.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh"],
+  "tests/server/server-auth-scoped-quota.test.ts": ["codex", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/server/server-background-lifecycle.test.ts": ["banner:claude-intercept", "codex-low-quota", "openai-provider-migration", "storage-policy"],
+  "tests/server/server-cli-key-probe-admission.test.ts": ["responses"],
+  "tests/server/server-combo-cooldown-fallback.test.ts": ["combo"],
+  "tests/server/server-combo-cooldown-recording.test.ts": ["combo"],
+  "tests/server/server-combo-luna-local-refusal.test.ts": ["codex-auth", "combo", "opencodex/info/prompt_cache.outcome"],
+  "tests/server/server-combo-luna-owner-release.test.ts": ["combo", "opencodex/info/prompt_cache.outcome"],
+  "tests/server/server-combo-luna-porting.test.ts": ["combo"],
+  "tests/server/server-combo-luna-relay-cooldown.test.ts": ["combo"],
+  "tests/server/server-combo-luna-reserve-ported-turn.test.ts": ["combo", "upstream-retry"],
+  "tests/server/server-combo-opaque-error-failover.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-combo-plan-model-refusal.test.ts": ["combo"],
+  "tests/server/server-combo-reasoning-replay-eligibility.test.ts": ["combo", "opencodex/Replayed plaintext", "upstream-retry"],
+  "tests/server/server-combo-required-tool-contract.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-combo-stream-required-tool.test.ts": ["combo"],
+  "tests/server/server-combo-stream-send-contract.test.ts": ["combo"],
+  "tests/server/server-combo-tool-loop-continuation.test.ts": ["combo", "upstream-retry"],
+  "tests/server/server-combo-zero-output-failover.test.ts": ["combo", "opencodex/a"],
+  "tests/server/server-dashboard-trusted-proxy.test.ts": ["openai-provider-migration"],
+  "tests/server/server-generic-oauth-affinity.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh"],
+  "tests/server/server-images.test.ts": ["codex"],
+  "tests/server/server-jev-combo-e2e.test.ts": ["combo"],
+  "tests/server/server-jev-session-pin.test.ts": ["combo"],
+  "tests/server/server-kiro-completion-e2e.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/server-kiro-device-login.test.ts": ["notice:config-location"],
+  "tests/server/server-kiro-oauth-401-replay.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-kiro-structured-output-e2e.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-kiro-usage-log-e2e.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-live-cancel.test.ts": ["codex", "live", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-live-existing-call.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/server-live-realtime-fixtures.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/server-live.test.ts": ["test-phase"],
+  "tests/server/server-management-auth-harden-retry.test.ts": ["opencodex/ACL hardening"],
+  "tests/server/server-native-catalog-priority.test.ts": ["openai-provider-migration"],
+  "tests/server/server-native-final-log.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-opencode-go-goal-streaming.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-rate-limit-retry-e2e.test.ts": ["key-failover", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-request-body-read-log.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/server-request-body-size.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "responses"],
+  "tests/server/server-search.test.ts": ["local-control", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-stop-config-hardening.test.ts": ["opencodex/ACL hardening"],
+  "tests/server/server-terminal-refusal-wiring.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-xai-chat-reasoning-streaming.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/server-xai-header-parity.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-xai-oauth-401-replay.test.ts": ["key-failover", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/server-xai-responses-streaming.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/session-lane-recall-harness.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "responses", "session-lane-harness"],
+  "tests/server/spend-instrumentation-log.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/stream-aborted-marker.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/server/subagent-model-force-api.test.ts": ["notice:config-location"],
+  "tests/server/system-env.test.ts": ["source:src/server/system-env.ts"],
+  "tests/server/system-restart-admission.test.ts": ["source:src/server/lifecycle.ts", "source:src/server/management/system-restart.ts"],
+  "tests/server/system-restart.test.ts": ["source:src/server/management/system-restart.ts"],
+  "tests/server/terminal-guard-server.test.ts": ["key-failover"],
+  "tests/server/turn-state-handles.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/server/v2-agent-message-failfast.test.ts": ["combo", "opencodex/replaced ciphertext", "opencodex/rewrote"],
+  "tests/server/vibe-passthrough.test.ts": ["openai-provider-migration", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/service/connected-stop-capability-auth.test.ts": ["notice:config-location"],
+  "tests/service/init-backup-cleanup.test.ts": ["source:src/cli/init.ts"],
+  "tests/service/launchd-port-fallback.test.ts": ["source:src/service/launchd.ts"],
+  "tests/service/service-status-json.test.ts": ["source:src/config/salvage.ts"],
+  "tests/service/service-tier-capability.test.ts": ["config.json"],
+  "tests/service/service.test.ts": ["notice:config-location", "source:src/service/guards.ts", "source:src/service/windows-ops.ts"],
+  "tests/service/shutdown-drain.test.ts": ["cursor", "shutdown", "source:src/server/lifecycle.ts"],
+  "tests/storage/storage-policy-config-race.test.ts": ["storage-policy"],
+  "tests/storage/storage-policy.test.ts": ["storage-policy"],
+  "tests/storage/storage-restore-job-errors.test.ts": ["storage"],
+  "tests/update/update-restart-lease.test.ts": ["notice:config-location"],
+  "tests/usage/cache-diagnostic.test.ts": ["ocx:codex:affinity"],
+  "tests/usage/compact-alternate-attempt-status.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
+  "tests/usage/key-attribution.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/usage/provider-failure-detail.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/usage/quota-401-recovery-runtime.test.ts": ["codex", "codex-auth"],
+  "tests/usage/quota-pool.test.ts": ["cold-spawn-warmup"],
+  "tests/usage/quota-reset-observation.test.ts": ["cold-spawn-warmup"],
+  "tests/usage/request-attribution.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/usage/request-history-inline-ceiling.test.ts": ["request-history"],
+  "tests/usage/request-history-rebuild-worker.test.ts": ["request-history"],
+  "tests/usage/request-log-error-detail.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/usage/request-log-generation-window.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/usage/request-log-identity-bounds.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/usage/request-log-jev.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/usage/request-log-nonstream.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/usage/request-log-protocol-trace.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/usage/request-log-served-model.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/usage/upstream-failure-header-clearing.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/usage/usage-aggregate-cache.test.ts": ["opencodex/info/prompt_cache.outcome", "usage"],
+  "tests/usage/usage-archive-route.test.ts": ["usage-archive"],
+  "tests/usage/usage-archive-rows.test.ts": ["usage-archive"],
+  "tests/usage/usage-archive-totals-bounds.test.ts": ["usage-archive"],
+  "tests/usage/usage-catalog-totals-http.test.ts": ["usage-archive"],
+  "tests/usage/usage-client-attribution.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/usage/usage-failure-persistence.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/usage/usage-ledger-append.test.ts": ["source:src/codex/routing/thread-affinity-store.ts"],
+  "tests/usage/usage-ledger-publication-caches.test.ts": ["opencodex/info/prompt_cache.outcome", "usage"],
+  "tests/usage/usage-ledger-scheduler.test.ts": ["usage-archive", "usage-ledger", "usage-retention"],
+  "tests/usage/usage-ledger-startup-worker.test.ts": ["usage-ledger"],
+  "tests/usage/usage-ledger-startup.test.ts": ["openai-provider-migration", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "usage-ledger", "usage-retention"],
+  "tests/usage/usage-ledger-trim-engine.test.ts": ["usage-ledger"],
+  "tests/usage/usage-log.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/usage/user-cost-overlay-coderabbit-regressions.test.ts": ["source:src/config/salvage.ts"],
+  "tests/vision/mistral-vision-sidecar.test.ts": ["opencodex/info/prompt_cache.outcome", "source:src/config/removed-opencode-free-backup.ts"],
+  "tests/vision/sidecar-abort.test.ts": ["vision", "web-search", "web-search-loop"],
+  "tests/vision/sidecar-settings-web-search-off.test.ts": ["opencodex/Provider model"],
+  "tests/vision/sidecar-settings-web-search-stream.test.ts": ["opencodex/Provider model"],
+  "tests/vision/vision-anthropic-instance-sidecar.test.ts": ["vision"],
+  "tests/vision/vision-anthropic.test.ts": ["vision"],
+  "tests/vision/vision-backend-union.test.ts": ["opencodex/Provider model"],
+  "tests/vision/vision-cache.test.ts": ["vision"],
+  "tests/vision/vision-reasoning-contract.test.ts": ["source:src/cli/runtime-api.ts"],
+  "tests/vision/vision-routed.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/vision/vision-sidecar-e2e.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/web-search/web-search-anthropic-instance.test.ts": ["web-search"],
+  "tests/web-search/web-search-anthropic.test.ts": ["upstream-retry", "web-search", "web-search-loop", "web-search-runturn"],
+  "tests/web-search/web-search-backend-union.test.ts": ["opencodex/Provider model"],
+  "tests/web-search/web-search-eof.test.ts": ["web-search-parse"],
+  "tests/web-search/web-search-forced-declaration.test.ts": ["web-search-loop", "web-search-runturn"],
+  "tests/web-search/web-search-loop-error-usage.test.ts": ["web-search-loop"],
+  "tests/web-search/web-search-loop-iteration-usage.test.ts": ["web-search-loop"],
+  "tests/web-search/web-search-pacing-deadline.test.ts": ["upstream-retry"],
+  "tests/web-search/web-search-passthrough-bridge.test.ts": ["web-search"],
+  "tests/web-search/web-search-recovery-kind.test.ts": ["web-search-loop"],
+  "tests/web-search/web-search-retry-heartbeat.test.ts": ["test-phase"],
+  "tests/web-search/web-search-rotation-usage-attribution.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "web-search-loop"],
+  "tests/web-search/web-search-run-turn-loop.test.ts": ["web-search-runturn"],
+  "tests/web-search/web-search-sidecar-429.test.ts": ["upstream-retry", "web-search"],
+  "tests/web-search/web-search-sidecar-replay.test.ts": ["web-search-loop"],
+  "tests/web-search/web-search-terminal-refusal.test.ts": ["web-search-loop"],
+  "tests/web-search/web-search-timeout-contract.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "web-search-loop"],
+  "tests/windows/windows-cli-config-root-startup.test.ts": ["opencodex/ACL hardening"],
+  "tests/windows/windows-config-read-acl-memo.test.ts": ["notice:config-location"],
+  "tests/windows/windows-config-root-integration-writers.test.ts": ["opencodex/ACL hardening"],
+  "tests/windows/windows-secret-acl-removal-flight.test.ts": ["opencodex/ACL hardening"],
+  "tests/windows/windows-secret-acl.test.ts": ["opencodex/ACL hardening"]
 }

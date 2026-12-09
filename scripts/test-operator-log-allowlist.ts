@@ -60,6 +60,8 @@ for (const [file, lines] of [...unnamed].sort(([a], [b]) => a.localeCompare(b)))
 console.log(`${Object.keys(next).length} files, ${added} new file-family pairs, ${unnamed.size} files print lines no family names`);
 
 if (flags.includes("--write")) {
-  writeFileSync(fixturePath, `${JSON.stringify(next, null, 2)}\n`);
+  // One entry per line keeps the fixture under the repository's line-count ratchet.
+  const body = Object.entries(next).map(([file, families]) => `  ${JSON.stringify(file)}: ${JSON.stringify(families)}`).join(",\n");
+  writeFileSync(fixturePath, `{\n${body}\n}\n`);
   console.log(`wrote ${fixturePath}`);
 }

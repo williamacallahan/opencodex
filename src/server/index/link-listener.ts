@@ -137,6 +137,7 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
         idleTimeout: 255,
         // Same as the public listener: Bun's development mode prints a relayed stream the proxy errors on purpose.
         development: false,
+        reusePort: false,
         maxRequestBodySize: startContext.maxRequestBodySize,
         fetch: (req: Request, server: Server<unknown>) => sessions.dispatch(req, server as Server<T>, startContext!.dispatch),
       } as Parameters<typeof Bun.serve>[0]);

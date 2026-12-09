@@ -326,7 +326,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
     ...(requestMetrics ? { requestMetrics: { snapshot: () => requestMetrics.snapshot() } } : {}),
   };
   const serveOptions = {
-      development: false, idleTimeout: 255, // development mode prints a stack trace for every response stream the proxy errors on purpose
+      development: false, reusePort: false, idleTimeout: 255, // dev mode prints a trace per deliberately errored stream; without development Bun reuses ports unless told not to
       // Bun rejects an oversized body before `fetch` runs, so the listener has to be raised
       // with the admission limit or the opt-in would do nothing. Fixed at bind time: a live
       // `maxInboundBodyBytes` edit needs a restart, which the config doc states.
