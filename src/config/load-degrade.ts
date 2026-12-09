@@ -56,7 +56,7 @@ import {
   spendSchema,
   chatgptDesktopConfigIssue,
 } from "./schema/leaf-validators";
-import { hasWarnedInheritedFastWireConflict, markWarnedInheritedFastWireConflict } from "./warn-memo";
+import { hasWarnedConfigFallback, hasWarnedInheritedFastWireConflict, markWarnedConfigFallback, markWarnedInheritedFastWireConflict } from "./warn-memo";
 
 /**
  * Repair `path`'s permissions where this process may. Returns false when the repair was attempted
@@ -444,7 +444,15 @@ export function sanitizeModelCostsForLoad(parsed: unknown, warn: (message: strin
  * that names its position. The management boundary rejects the same shape before it is written
  * (providerManagementConfigError).
  */
-export function sanitizeProviderModelsForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
+export function sanitizeProviderModelsForLoad(parsed: unknown, warnEach: (message: string) => void = console.warn): void {
+  // Every config read re-sanitizes the same file, so each distinct warning prints once until the
+  // config changes (the memo is cleared per config generation).
+  const warn = (message: string): void => {
+    const key = `provider-models:${message}`;
+    if (hasWarnedConfigFallback(key)) return;
+    markWarnedConfigFallback(key);
+    warnEach(message);
+  };
   if (!parsed || typeof parsed !== "object") return;
   const providers = (parsed as Record<string, unknown>).providers;
   if (!providers || typeof providers !== "object" || Array.isArray(providers)) return;

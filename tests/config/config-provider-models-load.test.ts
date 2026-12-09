@@ -48,6 +48,9 @@ test("load keeps the model id strings of a hand-written list and drops object en
     expect.stringContaining('providers."handmade".models[3] is string, not a model id string'),
     expect.stringContaining('providers."handmade".models[4] is null, not a model id string'),
   ]);
+  // Every request re-reads the config; the same warning must not repeat.
+  loadConfig();
+  expect(warn).toHaveBeenCalledTimes(4);
 });
 
 test("load ignores a models value that is not a list and keeps the provider", () => {
