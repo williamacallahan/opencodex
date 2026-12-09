@@ -72,9 +72,20 @@ export function AnthropicResetGrantModal({
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog || dialog.open) return;
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else dialog.setAttribute("open", "");
+    // Duck-typed like action-dialogs.ts: an `instanceof HTMLElement` check needs a realm that
+    // exposes the global, and without it the opener would silently never get focus back.
+    const active = document.activeElement as { focus?: unknown } | null;
+    const opener = typeof active?.focus === "function" ? (active as HTMLElement) : null;
+    if (dialog && !dialog.open) {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+    }
+    return () => {
+      if (dialog?.open && typeof dialog.close === "function") dialog.close();
+      queueMicrotask(() => {
+        if (opener?.isConnected) opener.focus();
+      });
+    };
   }, []);
 
   const handleCancel = useCallback((event: SyntheticEvent) => {

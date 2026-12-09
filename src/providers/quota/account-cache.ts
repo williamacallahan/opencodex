@@ -126,7 +126,7 @@ export function normalizeAnthropicQuota(quota: ProviderQuota | null | undefined,
     }
   }
   if (quota.resetGrant !== undefined) {
-    const normalizedGrant = normalizeProviderQuotaResetGrant(quota.resetGrant);
+    const normalizedGrant = normalizeProviderQuotaResetGrant(quota.resetGrant, now);
     const validGrant = normalizedGrant && isProviderQuotaResetGrantCurrent(normalizedGrant, now) ? normalizedGrant : undefined;
     if (validGrant !== quota.resetGrant) {
       if (result === quota) result = { ...quota };
@@ -489,15 +489,16 @@ export function recordAnthropicAccountResetGrantObservation(
   accountId: string,
   resetGrant: ProviderQuotaResetGrant,
   writerGeneration: number,
+  now = Date.now(),
 ): boolean {
-  const normalized = normalizeProviderQuotaResetGrant(resetGrant);
-  if (!normalized || !accountId) return false;
+  const normalized = normalizeProviderQuotaResetGrant(resetGrant, now);
+  if (!normalized || !isProviderQuotaResetGrantCurrent(normalized, now) || !accountId) return false;
   const key = accountCacheKey(instance, accountId);
   if (!mayCommitAccountQuotaKey(key, writerGeneration)) return false;
   hydrateAccountQuotaCache();
   const candidate = accountQuotaCache.get(key);
   const previous = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
-  const stored = normalizeAnthropicQuota(previous?.quota, normalized.observedAt);
+  const stored = normalizeAnthropicQuota(previous?.quota, now);
   if (stored?.resetGrant && stored.resetGrant.observedAt >= normalized.observedAt) return false;
   mergeAnthropicObservedQuota(instance, accountId, key, {
     updatedAt: Math.max(stored?.updatedAt ?? 0, normalized.observedAt),

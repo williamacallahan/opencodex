@@ -88,6 +88,9 @@ export function createIsolatedTestEnvironment(
       // real-home write guard can still know which path to protect.
       // (devlog 260730_codex_rs_upstream_v2_live_handoff/070.)
       OCX_REAL_HOME: baseEnv.OCX_REAL_HOME ?? homedir(),
+      // Captured before TEMP/TMP/TMPDIR move into the sandbox, so machine-wide test resource
+      // locks still resolve one host directory from every sandboxed worker.
+      OCX_REAL_TMPDIR: baseEnv.OCX_REAL_TMPDIR ?? hostTemp,
       // Same hand-off for the guard's Claude entry: the child gets a sandboxed
       // CLAUDE_CONFIG_DIR below, so the developer's own value only survives here.
       OCX_REAL_CLAUDE_CONFIG_DIR: baseEnv.OCX_REAL_CLAUDE_CONFIG_DIR
@@ -139,10 +142,13 @@ export function createIsolatedTestEnvironment(
   };
 }
 
-export function resolveSharedTranspilerCacheDir(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function resolveSharedTranspilerCacheDir(
+  env: NodeJS.ProcessEnv = process.env,
+  preResolvedLockPath?: string,
+): string | undefined {
   if (env.BUN_RUNTIME_TRANSPILER_CACHE_PATH !== undefined) return undefined;
   try {
-    const lockPath = resolveWrappedTestRunLockPath({ env }) ?? resolveDefaultTestRunLockPath({ env });
+    const lockPath = preResolvedLockPath ?? resolveWrappedTestRunLockPath({ env }) ?? resolveDefaultTestRunLockPath({ env });
     const cacheDir = join(dirname(lockPath), "bun-transpiler-cache.noindex", Bun.version);
     mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     return cacheDir;
@@ -845,7 +851,7 @@ if (import.meta.main) {
       const childInherited = lock.lockPath && lock.owner
         ? { lockPath: lock.lockPath, ownerToken: lock.owner.token }
         : existingInherited;
-      const sharedCache = resolveSharedTranspilerCacheDir(process.env);
+      const sharedCache = resolveSharedTranspilerCacheDir(process.env, resolvedLockPath);
       const laneEnv = sharedCache ? { BUN_RUNTIME_TRANSPILER_CACHE_PATH: sharedCache } : {};
       let exitCode = 0;
       let captured = "";

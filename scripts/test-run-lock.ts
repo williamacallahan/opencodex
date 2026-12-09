@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { availableParallelism, cpus, hostname, tmpdir } from "node:os";
-import { basename, dirname, join, posix, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import type { UserIdentity } from "../src/codex/convergence-types";
 import {
@@ -963,8 +963,11 @@ function touchWaiterTicket(ticket: WaiterTicket | null): void {
   } catch { /* best-effort freshness heartbeat */ }
 }
 
+/**
+ * A contender without a ticket has not queued yet, so every live waiter is earlier than it:
+ * yielding to all of them keeps a fresh arrival from barging past the queue when a slot frees.
+ */
 function shouldYieldToEarlierWaiter(waitersDir: string, ownTicket: WaiterTicket | null): boolean {
-  if (!ownTicket) return false;
   let files: string[];
   try {
     files = readdirSync(waitersDir).sort();
@@ -973,7 +976,7 @@ function shouldYieldToEarlierWaiter(waitersDir: string, ownTicket: WaiterTicket 
   }
   const now = Date.now();
   for (const name of files) {
-    if (name >= ownTicket.key) return false;
+    if (ownTicket && name >= ownTicket.key) return false;
     const match = /^(\d+)-0*(\d+)-/.exec(name);
     if (!match) continue;
     const pid = Number(match[2]);
@@ -1235,7 +1238,13 @@ export async function withExclusiveTestResourceLock<T>(
   options: { env?: NodeJS.ProcessEnv; maxWaitMs?: number } = {},
 ): Promise<T> {
   const baseEnv = options.env ?? process.env;
-  const runtimeDir = dirname(resolveDefaultTestRunLockPath({ env: baseEnv }));
+  // Sandboxed workers each get a private TMPDIR, so resolving from it would give every worker its
+  // own lock. Use the run lock's directory, or the host temp directory the sandbox recorded.
+  const explicitLockPath = baseEnv[TEST_RUN_LOCK_PATH_ENV]?.trim();
+  const hostTempDir = baseEnv.OCX_REAL_TMPDIR?.trim();
+  const runtimeDir = explicitLockPath && isAbsolute(explicitLockPath)
+    ? dirname(explicitLockPath)
+    : dirname(resolveDefaultTestRunLockPath({ env: baseEnv, ...(hostTempDir ? { tempDir: hostTempDir } : {}) }));
   const discriminator = machineDiscriminator(hostname());
   const slug = resourceName.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "resource";
   const lockPath = join(runtimeDir, `opencodex-test-resource-${slug}-${discriminator}.lock`);

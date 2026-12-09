@@ -148,9 +148,14 @@ function QuotaSummaryModal({
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog || dialog.open) return;
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else dialog.setAttribute("open", "");
+    if (!dialog) return;
+    if (!dialog.open) {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+    }
+    return () => {
+      if (dialog.open && typeof dialog.close === "function") dialog.close();
+    };
   }, []);
 
   const handleCancel = (event: SyntheticEvent) => {
@@ -468,6 +473,9 @@ export function QuotaSummaryChips({
   const [edges, setEdges] = useState<ScrollEdges>(NO_OVERFLOW);
   const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
   const selectedRow = selectedProvider ? rows.find(row => row.provider === selectedProvider) ?? null : null;
+  // A poll that drops the open row unmounts the modal and its chip; forget the selection so the
+  // modal does not pop back open when a later poll restores the row.
+  if (selectedProvider !== null && !selectedRow) setSelectedProvider(null);
 
   const openModal = useCallback((row: QuotaSummaryRow, trigger: HTMLAnchorElement | null) => {
     modalTriggerRef.current = trigger;

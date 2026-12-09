@@ -29,12 +29,13 @@ function parseItem(raw: unknown): ProviderQuotaResetGrantItem | null {
   };
 }
 
-/** Validate and normalize a persisted or incoming reset-grant snapshot; returns undefined when unusable. */
-export function normalizeProviderQuotaResetGrant(raw: unknown): ProviderQuotaResetGrant | undefined {
+/** Validate and normalize a persisted or incoming reset-grant snapshot; returns undefined when unusable or future-dated. */
+export function normalizeProviderQuotaResetGrant(raw: unknown, now?: number): ProviderQuotaResetGrant | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const row = raw as Record<string, unknown>;
   const observedAt = row.observedAt;
   if (typeof observedAt !== "number" || !Number.isFinite(observedAt) || observedAt <= 0) return undefined;
+  if (now !== undefined && observedAt > now) return undefined;
 
   const eligible = typeof row.eligible === "boolean" ? row.eligible : undefined;
   const ineligibleReason = sanitizeText(row.ineligibleReason);
@@ -72,6 +73,7 @@ export function normalizeProviderQuotaResetGrant(raw: unknown): ProviderQuotaRes
 }
 
 export function isProviderQuotaResetGrantCurrent(grant: ProviderQuotaResetGrant, now: number): boolean {
+  if (grant.observedAt > now) return false;
   if (grant.validUntil !== undefined && grant.validUntil <= now) return false;
   return now - grant.observedAt < PASSIVE_OBSERVATION_MAX_AGE_MS;
 }
@@ -103,7 +105,6 @@ function parseRawGrantObject(
     : [];
 
   const eligibleRaw = target.eligible ?? target.is_eligible ?? target.isEligible ?? candidate.eligible;
-  const eligible = typeof eligibleRaw === "boolean" ? eligibleRaw : undefined;
   const ineligibleReason = sanitizeText(
     target.ineligibleReason ?? target.ineligible_reason ?? target.reason ?? candidate.ineligible_reason,
   );
@@ -114,11 +115,15 @@ function parseRawGrantObject(
   const totalCount = nonNegativeInt(
     target.totalCount ?? target.total_count ?? target.total ?? candidate.totalCount ?? candidate.total_count ?? candidate.total,
   );
-  const derivedRemaining = explicitRemaining !== undefined
-    ? explicitRemaining
-    : items.length > 0
-      ? items.filter(item => item.status !== "used" && item.status !== "redeemed" && item.status !== "expired").length
-      : undefined;
+  // Claude Code's own `unusedLimitResetStatusCache` carries only `holdsUnusedReset`: one reset
+  // held or none. It answers availability only when the payload names no explicit status.
+  const cacheHolds = typeof eligibleRaw !== "boolean" && explicitRemaining === undefined
+    && typeof target.holdsUnusedReset === "boolean" ? target.holdsUnusedReset : undefined;
+  const eligible = typeof eligibleRaw === "boolean" ? eligibleRaw : cacheHolds;
+  const usableItems = items.filter(item => item.status !== "used" && item.status !== "redeemed" && item.status !== "expired");
+  const derivedRemaining = explicitRemaining
+    ?? (cacheHolds === undefined ? undefined : cacheHolds ? 1 : 0)
+    ?? (items.length > 0 ? usableItems.length : undefined);
   const validUntil = normalizeResetAt(
     target.validUntil ?? target.valid_until ?? target.expiresAt ?? target.expires_at
       ?? candidate.validUntil ?? candidate.valid_until ?? candidate.expiresAt ?? candidate.expires_at,
