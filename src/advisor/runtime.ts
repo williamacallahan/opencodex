@@ -129,7 +129,7 @@ export function createAdvisorRuntimePlan(deps: AdvisorRuntimeDeps): AdvisorRunti
       : ` error=${sanitizeLogMetadataString(outcome.error ?? "unknown", 160) ?? "unknown"}`;
     // One structured line per consultation: model ids, timing, and a bounded status. No prompt,
     // no tool output, no capability.
-    console.warn(
+    (outcome.ok || outcome.cancelled ? console.info : console.warn)(
       `[advisor] consultation ${status} trigger=${trigger} worker=${deps.workerModelId}`
       + ` advisor=${advisorModel} durationMs=${outcome.durationMs}${usage}${errorNote}`,
     );

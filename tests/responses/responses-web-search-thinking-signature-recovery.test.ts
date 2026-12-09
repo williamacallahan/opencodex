@@ -24,8 +24,8 @@ const REDACTED = "synthetic-search-redacted-thinking";
 const REJECTION = "Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the thinking block and retry.";
 let home = "";
 let release: (() => void) | undefined;
-// The search loop reports its end state and its forced-answer recovery on the warn level.
-const logs = captureConsoleEachTest(["warn"]);
+// The search loop reports its end state on the info level and its forced-answer recovery on the warn level.
+const logs = captureConsoleEachTest(["info", "warn"]);
 const EMPTY_FORCED_ANSWER = "[web-search-loop] empty forced answer — retrying once with tool calls disabled";
 const UNUSABLE_FORCED_ANSWER = /^\[web-search-loop\] unusable forced answer \{"model":"claude-(opus|sonnet)-[\d-]+","recoveryAttempt":\d+,"searchCalls":\d+,"malformed":false,"stopReason":"end_turn","eventTypes":\["done"\]\}$/;
 const FORCED_ANSWER_RETRIED = (): boolean => logs.lines("warn").includes(EMPTY_FORCED_ANSWER) && logs.lines("warn").some(line => UNUSABLE_FORCED_ANSWER.test(line));
@@ -49,9 +49,11 @@ afterEach(() => {
     else process.env.OPENCODEX_HOME = originalHome;
     removeTreeWithRetry(home);
   }
-  expect(unexpectedLines(logs.lines("warn"), [
+  expect(unexpectedLines(logs.lines("info"), [
     /^\[web-search-loop\] done — \d+ searche?s?( \(\d+ failed\))?, \d+ iterations?, \d+ms$/,
     /^\[web-search-loop\] cancelled — \d+ real searches, \d+ placeholders, \d+ms$/,
+  ])).toEqual([]);
+  expect(unexpectedLines(logs.lines("warn"), [
     UNUSABLE_FORCED_ANSWER,
     new RegExp(`^${EMPTY_FORCED_ANSWER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
   ])).toEqual([]);

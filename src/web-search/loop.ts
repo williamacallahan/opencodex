@@ -1243,7 +1243,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
             }
             if (executedSearchCount > 0) {
               const failedCount = failedQueries.size;
-              console.warn(
+              console.info(
                 `[web-search-loop] done — ${executedSearchCount} search${executedSearchCount > 1 ? "es" : ""}`
                 + (failedCount > 0 ? ` (${failedCount} failed)` : "")
                 + `, ${i + 1} iteration${i > 0 ? "s" : ""}, ${Date.now() - loopT0}ms`,
@@ -1343,7 +1343,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
     guardEmptyToolCatalogStream(produce(), deps.clientToolCatalogRestriction, translatorBudget), parsed._responseModelId ?? parsed.modelId, toolNsMap, freeform, toolSearch, () => {
       const elapsed = Date.now() - loopT0;
       if (executedSearchCount > 0 || searchesExecuted > 0) {
-        console.warn(`[web-search-loop] cancelled — ${executedSearchCount} real searches, ${searchesExecuted - executedSearchCount} placeholders, ${elapsed}ms`);
+        console.info(`[web-search-loop] cancelled — ${executedSearchCount} real searches, ${searchesExecuted - executedSearchCount} placeholders, ${elapsed}ms`);
       }
       internalAbort.abort("client closed responses stream");
     }, undefined,

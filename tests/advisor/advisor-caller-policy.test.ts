@@ -24,7 +24,7 @@ let release: (() => void) | undefined;
 // Refused and failed consultations are the point of these cases; each prints its combo hops, its
 // upstream failure warnings, and one advisor line, and every request ends with its cache line.
 const logs = captureConsoleEachTest(["info", "warn"]);
-const advisorLines = (): string[] => logs.lines("warn").filter(line => line.startsWith("[advisor] consultation "));
+const advisorLines = (): string[] => [...logs.lines("info"), ...logs.lines("warn")].filter(line => line.startsWith("[advisor] consultation "));
 beforeEach(() => {
   release = acquireOwnedSpendHome();
   clearComboSelectionState();
@@ -37,9 +37,12 @@ afterEach(() => {
   clearComboSelectionState();
   clearComboTargetCooldowns();
   resetSubagentModelFallbackStateForTests();
-  expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=(combo|primary) /])).toEqual([]);
+  expect(unexpectedLines(logs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=(combo|primary) /,
+    /^\[advisor\] consultation ok trigger=preflight worker=m advisor=(combo\/(inner|outer)|primary\/m) durationMs=\d+ usage=in=\d+ out=\d+$/,
+  ])).toEqual([]);
   expect(unexpectedLines(logs.lines("warn"), [
-    /^\[advisor\] consultation (ok|failed) trigger=preflight worker=m advisor=(combo\/(inner|outer)|primary\/m) durationMs=\d+( usage=in=\d+ out=\d+| error=advisor HTTP (404|503))$/,
+    /^\[advisor\] consultation failed trigger=preflight worker=m advisor=(combo\/(inner|outer)|primary\/m) durationMs=\d+ error=advisor HTTP (404|503)$/,
     /^\[combo\] combo \d+: target \d+ \(expert\) failed with 404 after \d+ms: model_unavailable$/,
     /^\[opencodex\] level=warn upstream failure request=(policy-consult-\d+|forged-paid-policy) caller=unknown route=unknown attempt=\d+ provider=(combo|primary|expert) model=\S+ status=(404|503) /,
   ])).toEqual([]);

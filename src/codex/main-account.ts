@@ -197,7 +197,9 @@ async function refreshNativeMainGrant(
  * HTTP status and its structured `error` code and nothing else -- never a token, never a body.
  */
 function noteNativeMainRefresh(outcome: string, status?: number, code?: string): void {
-  console.warn(
+  // A refresh that worked is routine; every other verdict is something an operator may need to act on.
+  const log = outcome === "ok" || outcome === "codex-ok" ? console.info : console.warn;
+  log(
     `[codex] native main refresh: ${outcome}`
       + (status === undefined ? "" : ` status=${status}`)
       + ` code=${code && /^[A-Za-z0-9._-]{1,64}$/.test(code) ? code : "none"}`,

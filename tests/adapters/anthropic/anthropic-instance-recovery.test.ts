@@ -10,10 +10,10 @@ afterEach(() => {
   expect(consoleLogs.lines("log")).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("info"), [
     /^\[anthropic\d*-pool\] route:#\d+ active$/,
+    /^\[web-search-loop\] cancelled — \d+ real searches, \d+ placeholders, \d+ms$/,
   ])).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("warn"), [
     /^\[anthropic\d*-pool\] /,
-    /^\[web-search-loop\] cancelled — \d+ real searches, \d+ placeholders, \d+ms$/,
     /^\[combo\] combo \S+: target \d+ \(anthropic\d*\) failed with \d+ after \d+ms: rate_limited$/,
   ])).toEqual([]);
   expect(consoleLogs.lines("error")).toEqual([]);

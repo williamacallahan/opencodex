@@ -27,14 +27,15 @@ import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-con
 
 const originalFetch = globalThis.fetch;
 let releaseSpendHome: (() => void) | undefined;
-// The advisor and the web-search loop report each consultation or loop on the warn level.
-const logs = captureConsoleEachTest(["warn"]);
-const consultations = (trigger: string): string[] => logs.lines("warn").filter(line => line.startsWith(`[advisor] consultation ok trigger=${trigger} `));
+// The advisor and the web-search loop report each successful consultation or loop on the info level.
+const logs = captureConsoleEachTest(["info", "warn"]);
+const consultations = (trigger: string): string[] => logs.lines("info").filter(line => line.startsWith(`[advisor] consultation ok trigger=${trigger} `));
 afterEach(() => {
   releaseSpendHome?.();
   releaseSpendHome = undefined;
   globalThis.fetch = originalFetch;
-  expect(unexpectedLines(logs.lines("warn"), [
+  expect(logs.lines("warn")).toEqual([]);
+  expect(unexpectedLines(logs.lines("info"), [
     /^\[advisor\] consultation ok trigger=(manual|preflight|repair_failure) worker=deepseek-v4 advisor=expert\/gpt-6-astra durationMs=\d+ usage=in=\d+ out=\d+$/,
     /^\[web-search-loop\] (done — \d+ searche?s?, \d+ iterations?|cancelled — \d+ real searches, \d+ placeholders), \d+ms$/,
   ])).toEqual([]);

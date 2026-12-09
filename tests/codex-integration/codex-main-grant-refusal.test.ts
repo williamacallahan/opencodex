@@ -31,7 +31,9 @@ let home: string;
 let previousCodexHome: string | undefined;
 let previousOcxHome: string | undefined;
 let warnings: string[];
+let infos: string[];
 let warnSpy: ReturnType<typeof spyOn>;
+let infoSpy: ReturnType<typeof spyOn>;
 const cfg = { providers: {}, codexAccounts: [], activeCodexAccountId: MAIN_CODEX_ACCOUNT_ID } as unknown as OcxConfig;
 
 function writeCredential(grant = "fixture-grant-a", target = home): string {
@@ -80,12 +82,15 @@ beforeEach(() => {
   clearAccountQuota();
   resetMainCodexAccountIdentityTrackingForTests();
   warnings = [];
+  infos = [];
   warnSpy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => warnings.push(args.map(String).join(" ")));
+  infoSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => infos.push(args.map(String).join(" ")));
   globalThis.fetch = (async () => { throw new Error("unexpected mocked endpoint"); }) as typeof fetch;
 });
 
 afterEach(() => {
   warnSpy.mockRestore();
+  infoSpy.mockRestore();
   globalThis.fetch = originalFetch;
   clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
   clearMainAccountInfoCache();
@@ -400,8 +405,8 @@ describe("native refresh success diagnostics require a valid credential", () => 
     expect({
       bytes: readFileSync(join(home, "auth.json"), "utf8"), epoch: codexCredentialMutationEpoch(),
       refused: isMainAccountRefreshGrantRejected(), genericReauth: isAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID),
-      okLogs: warnings.filter(line => line.startsWith("[codex] native main refresh: ok")),
-      leakedBody: warnings.some(line => line.includes(canary)),
+      okLogs: [...warnings, ...infos].filter(line => line.startsWith("[codex] native main refresh: ok")),
+      leakedBody: [...warnings, ...infos].some(line => line.includes(canary)),
     }).toEqual({ bytes: before, epoch, refused: false, genericReauth: false, okLogs: [], leakedBody: false });
   });
 
@@ -418,9 +423,10 @@ describe("native refresh success diagnostics require a valid credential", () => 
     expect(JSON.parse(readFileSync(join(home, "auth.json"), "utf8")).tokens)
       .toMatchObject({ access_token: "fixture-validated-access", refresh_token: "fixture-validated-refresh" });
     expect(isMainAccountRefreshGrantRejected()).toBe(false);
-    expect(warnings.filter(line => line.startsWith("[codex] native main refresh: ok")))
+    expect(warnings.filter(line => line.startsWith("[codex] native main refresh: ok"))).toEqual([]);
+    expect(infos.filter(line => line.startsWith("[codex] native main refresh: ok")))
       .toEqual(["[codex] native main refresh: ok status=200 code=none"]);
-    expect(warnings.join("\n")).not.toMatch(/private-success-body-canary|fixture-validated-access|fixture-validated-refresh/);
+    expect([...warnings, ...infos].join("\n")).not.toMatch(/private-success-body-canary|fixture-validated-access|fixture-validated-refresh/);
   });
 });
 

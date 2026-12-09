@@ -20,9 +20,8 @@ import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-con
 const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
 afterEach(() => {
   expect(consoleLogs.lines("log")).toEqual([]);
-  expect(consoleLogs.lines("info")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [/^\[web-search-loop\] (done|cancelled) — /])).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("warn"), [
-    /^\[web-search-loop\] (done|cancelled) — /,
     /^\[web-search-loop\] unusable forced answer \{/,
     /^\[web-search-loop\] empty forced answer — retrying once with tool calls disabled$/,
     /^\[web-search\] sidecar (HTTP \d+|connect_error) for query "/,

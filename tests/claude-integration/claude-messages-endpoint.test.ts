@@ -47,11 +47,13 @@ import {
 const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
 installEndpointHooks();
 afterEach(() => {
-  expect(unexpectedLines(consoleLogs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome /])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+    /^\[web-search-loop\] (done|cancelled) /,
+  ])).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("warn"), [
     /^\[opencodex\] level=warn upstream failure request=ocx-\S+ caller=\S+ route=\/v1\/messages /,
     /^\[openai-provider-migration\] Preserved rollback snapshot at /,
-    /^\[web-search-loop\] (done|cancelled) /,
     /^native-main admission is fenced \(reason: manual-recovery\)/,
   ])).toEqual([]);
   expect(consoleLogs.lines("log")).toEqual([]);

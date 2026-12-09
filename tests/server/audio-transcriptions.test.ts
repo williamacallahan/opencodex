@@ -28,10 +28,11 @@ afterEach(() => {
   expect(consoleLogs.lines("log")).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("info"), [
     /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+    /^\[codex\] native main refresh: codex-ok code=none$/,
   ])).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("warn"), [
     /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=(\/v1\/audio\/transcriptions|\/v1\/images\/generations) attempt=\d+ /,
-    /^\[codex\] native main refresh: codex-(ok|unavailable) code=none$/,
+    /^\[codex\] native main refresh: codex-unavailable code=none$/,
   ])).toEqual([]);
   expect(consoleLogs.lines("error")).toEqual([]);
 });
