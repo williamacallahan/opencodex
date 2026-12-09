@@ -132,7 +132,6 @@ export function useMainDeviceReauth(apiBase: string, onCompleted: () => void, ta
     cancellationRequestedFlowRef.current = flowId;
     try {
       // Error JSON identifies an expired flow; status is checked before applying its DTO.
-      // react-doctor-disable-next-line react-doctor/no-fetch-response-used-without-status-check
       const res = await targetFetch(capture, `${capture.apiBase}/api/codex-auth/main/reauth-device?flowId=${encodeURIComponent(flowId)}`, { method: "DELETE" });
       const dto = await res.json().catch(() => ({})) as FlowDto;
       if (unmountedRef.current || flowRef.current !== flowId) return;
@@ -207,7 +206,6 @@ export function useMainDeviceReauth(apiBase: string, onCompleted: () => void, ta
     try {
       // Empty body by contract: the route rejects any request keys with 400.
       // Error JSON supplies the normalized failure code; !res.ok never starts a flow.
-      // react-doctor-disable-next-line react-doctor/no-fetch-response-used-without-status-check
       const res = await targetFetch(capture, `${capture.apiBase}/api/codex-auth/main/reauth-device`, { method: "POST", signal: ctrl.signal });
       const dto = await res.json().catch(() => ({})) as FlowDto;
       if (!res.ok) {
@@ -247,7 +245,6 @@ export function useMainDeviceReauth(apiBase: string, onCompleted: () => void, ta
       if (flowRef.current !== flowId) return;
       try {
         // Non-2xx JSON is consumed for its failure code, never as a successful status.
-        // react-doctor-disable-next-line react-doctor/no-fetch-response-used-without-status-check
         const res = await targetFetch(
           capture,
           `${capture.apiBase}/api/codex-auth/main/reauth-device?flowId=${encodeURIComponent(flowId)}`,

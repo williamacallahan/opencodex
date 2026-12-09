@@ -242,7 +242,6 @@ export function fmtK(n: number): string {
   if (n % 1000 !== 0) return n.toLocaleString();
   // Past a million "1050k" stops reading as a size. Trailing zeros are dropped so
   // 1,000,000 renders as "1M" rather than "1.00M".
-  // eslint-disable-next-line local-i18n/no-hardcoded-ui-strings -- unit suffix, not prose
   if (n >= 1_000_000) return Number((n / 1_000_000).toFixed(2)) + "M";
   return `${n / 1000}k`;
 }

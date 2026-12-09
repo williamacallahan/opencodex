@@ -85,7 +85,6 @@ export default function LazyCodexRoleAutoAssign({
       // One batch, so the role history restores the whole Apply all at once: the first recorded write
       // starts it and the server names it, and every later write joins it.
       let batch: string | undefined;
-      // react-doctor-disable-next-line react-doctor/async-await-in-loop -- sequential on purpose: every PUT rewrites the shared omo.jsonc mirror
       for (const proposal of applicable) {
         const saved = await applyOne(proposal, batch);
         if (!saved) continue;
