@@ -1,4 +1,5 @@
 import { formatClientRetryAfter } from "../lib/client-retry-after";
+import { debugProviderDiagnostic } from "../lib/debug";
 import { requestOwnedAffinityKey, honestAffinityDecision, callerOwnedFallbackAffinityDecision, captureRequestOwnedAffinityBindings, type RequestOwnedBindingSnapshot } from "./request-owned-affinity";
 import { requestOwnedMainPinState, mainCreditsHoldResetAt, callerMatchesObservedMain } from "./request-owned-main-pin";
 export { requestOwnedMainPinState } from "./request-owned-main-pin";
@@ -1485,7 +1486,7 @@ async function resolveCodexAuthContextUnannotated(
     if (selected === MAIN_CODEX_ACCOUNT_ID && requestScopedMainCredential) {
       releaseTransientProbeGrant();
       const context = await resolveKeyedCallerMain();
-      console.info("[codex] Pool selected caller-owned main credential.");
+      debugProviderDiagnostic("codex", "pool-selected-caller-main", {});
       return context;
     }
     if (!selected) {

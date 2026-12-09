@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,10 +15,8 @@ let root: string;
 let oldCodex: string | undefined;
 let oldOcx: string | undefined;
 let cfg: OcxConfig;
-let info: ReturnType<typeof spyOn>;
 const inbound = () => new Headers({ authorization: "Bearer fake-caller-bearer", "chatgpt-account-id": "fake-main-account" });
 beforeEach(() => {
-  info = spyOn(console, "info").mockImplementation(() => {});
   root = mkdtempSync(join(tmpdir(), "ocx-caller-fallback-policy-"));
   oldCodex = process.env.CODEX_HOME;
   oldOcx = process.env.OPENCODEX_HOME;
@@ -36,7 +34,6 @@ beforeEach(() => {
     expiresAt: Date.now() + 3600_000, chatgptAccountId: "fake-pool-account" });
 });
 afterEach(() => {
-  info.mockRestore();
   clearThreadAccountMap();
   clearCodexUpstreamHealth();
   clearAccountQuota();
@@ -53,7 +50,6 @@ test("manual pool preference still permits caller fallback when its account is e
   });
   expect(context).toMatchObject({ kind: "main", accountId: null });
   expect(cfg.activeCodexAccountPinned).toBe("pool-a");
-  expect(info).toHaveBeenCalledWith("[codex] Pool selected caller-owned main credential.");
 });
 
 test("manual pool preference still permits caller fallback during quota cooldown", async () => {
@@ -61,7 +57,6 @@ test("manual pool preference still permits caller fallback during quota cooldown
   const context = await resolveCodexAuthContext(inbound(), cfg, "pool", { requestScopedMainCredential: true });
   expect(context).toMatchObject({ kind: "main", accountId: null });
   expect(cfg.activeCodexAccountId).toBe("pool-a");
-  expect(info).toHaveBeenCalledWith("[codex] Pool selected caller-owned main credential.");
 });
 
 test("an exact pool binding refuses cooldown instead of using caller main", async () => {
@@ -69,7 +64,6 @@ test("an exact pool binding refuses cooldown instead of using caller main", asyn
   await expect(resolveCodexAuthContext(inbound(), cfg, "pool", {
     requestScopedMainCredential: true, accountId: "pool-a",
   })).rejects.toBeInstanceOf(CodexAccountCooldownError);
-  expect(info).not.toHaveBeenCalled();
 });
 
 test("observed paused main cannot bypass a pool preference via exhaustion fallback", async () => {
@@ -79,5 +73,4 @@ test("observed paused main cannot bypass a pool preference via exhaustion fallba
   await expect(resolveCodexAuthContext(inbound(), cfg, "pool", {
     requestScopedMainCredential: true, excludeAccountId: "pool-a",
   })).rejects.toBeInstanceOf(CodexPoolAuthenticationError);
-  expect(info).not.toHaveBeenCalled();
 });

@@ -1,4 +1,5 @@
 import { isLegacyResponseExpansion } from "../../responses/state/body-policy";
+import { debugProviderDiagnosticLazy } from "../../lib/debug";
 import { comboTurnStateOwner, withComboTurnStateOwner, TURN_STATE_HEADER } from "../turn-state-handles";
 import { unavailableCodexTurnOwnerResponse } from "./codex-auth-error";
 import { comboLogLabel, comboTargetLogLabel } from "../../combos/resolve";
@@ -1022,9 +1023,10 @@ export async function executeComboResponses(
       ...(decision.pinned ? { pinned: true } : {}),
       ...(decision.pinReason ? { pinReason: decision.pinReason } : {}),
     }) : undefined;
-    console.debug("[combo] JEV decision", {
+    const pickedTarget = pick.target;
+    debugProviderDiagnosticLazy("combo", "jev-decision", () => ({
       backend: decision.backend,
-      target: comboTargetLogLabel(config, comboId, pick.target),
+      target: comboTargetLogLabel(config, comboId, pickedTarget),
       effort: decision.effort,
       gate: decision.gate,
       latencyMs: decision.latencyMs,
@@ -1034,7 +1036,7 @@ export async function executeComboResponses(
         ? { chosenProbability: decision.chosenProbability }
         : {}),
       ...(decision.usage ? { usage: decision.usage } : {}),
-    });
+    }));
     // A completed decision belongs to the parent log even if no model can be dispatched.
     if (selectionUnavailable) {
       return comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, target =>
