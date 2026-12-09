@@ -259,6 +259,10 @@ export default function ProviderAuthPanel({
   const grokCoupons = useGrokResetCoupons({ apiBase, accountIds: grokAccountIds, enabled: grokCouponsEnabled });
   const [couponAccount, setCouponAccount] = useState<OAuthAccountRow | null>(null);
   const [anthropicResetAccountId, setAnthropicResetAccountId] = useState<string | null>(null);
+  const anthropicResetTarget = anthropicResetAccountId ? accounts.find(account => account.id === anthropicResetAccountId) : undefined;
+  // A poll that drops the open grant unmounts its modal; forget the selection so the modal does not
+  // pop back open when a later poll restores a grant.
+  if (anthropicResetAccountId !== null && !anthropicResetTarget?.quota?.resetGrant) setAnthropicResetAccountId(null);
   const isAnthropicPool = isAnthropicInstanceId(item.name) && anthropicInstanceRowShapeMatches(item.name, item);
   const refreshQuota = async () => {
     if (!onRefreshQuota || refreshingQuota) return;
@@ -698,16 +702,13 @@ export default function ProviderAuthPanel({
                 onClose={() => setCouponAccount(null)}
               />
             )}
-            {(() => {
-              const target = anthropicResetAccountId ? accounts.find(account => account.id === anthropicResetAccountId) : undefined;
-              return target?.quota?.resetGrant ? (
-                <AnthropicResetGrantModal
-                  accountLabel={oauthAccountDisplayLabel(accounts, target, t)}
-                  grant={target.quota.resetGrant}
-                  onClose={() => setAnthropicResetAccountId(null)}
-                />
-              ) : null;
-            })()}
+            {anthropicResetTarget?.quota?.resetGrant && (
+              <AnthropicResetGrantModal
+                accountLabel={oauthAccountDisplayLabel(accounts, anthropicResetTarget, t)}
+                grant={anthropicResetTarget.quota.resetGrant}
+                onClose={() => setAnthropicResetAccountId(null)}
+              />
+            )}
             {accountLoadState === "ready" && loggedIn && accounts.length === 0 && (
               <div className="pwi-auth-state pwi-auth-state--empty">{t("pws.noAccounts")}</div>
             )}

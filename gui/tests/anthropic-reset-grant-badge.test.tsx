@@ -177,3 +177,43 @@ test("dismissing the reset modal by Close, Escape, or backdrop closes the dialog
     }
   }
 });
+
+test("a reset modal whose grant drops out of a poll closes and stays closed when a grant returns", async () => {
+  const previous = (["fetch", "localStorage", "sessionStorage"] as const).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  Object.defineProperties(globalThis, {
+    fetch: { configurable: true, value: async () => Response.json({}) },
+    localStorage: { configurable: true, value: testWindow.localStorage },
+    sessionStorage: { configurable: true, value: testWindow.sessionStorage },
+  });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(container);
+  const withGrant = accountsWithGrant(Date.now());
+  const withoutGrant = withGrant.map(account => ({ ...account, quota: { updatedAt: account.quota.updatedAt, weeklyPercent: account.quota.weeklyPercent } }));
+  const render = (accounts: typeof withGrant | typeof withoutGrant) => act(async () => {
+    root.render(
+      <LanguageProvider>
+        <ProviderAuthPanel item={item} apiBase="" accounts={accounts} authHandlers={handlers} />
+      </LanguageProvider>,
+    );
+  });
+  try {
+    await render(withGrant);
+    await act(async () => { click(container.querySelector("button[data-anthropic-reset-badge]")!); });
+    expect(container.querySelector("dialog.modal-overlay")).not.toBeNull();
+
+    await render(withoutGrant);
+    expect(container.querySelector("dialog.modal-overlay")).toBeNull();
+
+    await render(withGrant);
+    expect(container.querySelector("dialog.modal-overlay")).toBeNull();
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});

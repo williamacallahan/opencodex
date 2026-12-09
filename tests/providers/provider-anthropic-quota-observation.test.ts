@@ -415,3 +415,19 @@ test("a relayed Claude Code reset cache reads holdsUnusedReset as one reset or n
   expect(getCachedProviderAccountQuota("anthropic", "other-seat")?.resetGrant).toMatchObject({ eligible: false, remainingCount: 0 });
   expect(JSON.stringify(held)).not.toContain("acct-test");
 });
+
+test("a relayed reading older than a stored reset grant keeps that grant", async () => {
+  const now = Date.now();
+  const weeklyResetAt = now + 20 * HOUR;
+  const grantObservedAt = now - 60_000;
+  setCachedProviderAccountQuotaForTests("anthropic", "spent-seat", {
+    weeklyPercent: 40, weeklyResetAt, updatedAt: now - 10 * 60_000,
+    resetGrant: { eligible: true, remainingCount: 1, observedAt: grantObservedAt, source: "intercept" },
+  });
+
+  expect((await relay([{ email: SPENT, observedAt: now - 5 * 60_000, weeklyPercent: 50, weeklyResetAt }])).statuses).toEqual(["recorded"]);
+
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")).toMatchObject({
+    weeklyPercent: 50, resetGrant: { remainingCount: 1, observedAt: grantObservedAt },
+  });
+});

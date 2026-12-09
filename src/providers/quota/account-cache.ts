@@ -412,13 +412,16 @@ function mergeAnthropicObservedQuota(instance: AnthropicInstanceId, accountId: s
   const credential = getAccountCredential(instance, accountId);
   const generation = credential && credentialGeneration(credential);
   const previous = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
-  const previousNormalized = normalizeAnthropicQuota(previous?.quota, observed.updatedAt);
+  // Normalize against the wall clock, never the reading's date: a reset grant observed after an
+  // older relayed reading is current, and judging it as of that reading would drop it as future-dated.
+  const now = Date.now();
+  const previousNormalized = normalizeAnthropicQuota(previous?.quota, now);
   const resetGrant = pickNewerResetGrant(previousNormalized?.resetGrant, observed.resetGrant);
   const nextQuota = normalizeAnthropicQuota({
     ...previousNormalized, ...observed,
     ...(resetGrant ? { resetGrant } : {}),
     ...(observed.customWindows ? { customWindows: mergeAnthropicFamilyWindows(previous?.quota?.customWindows, observed.customWindows) } : {}),
-  }, observed.updatedAt);
+  }, now);
   accountQuotaCache.set(key, {
     ...previous,
     ...(generation ? { anthropicCredentialGeneration: generation, isCurrent: undefined } : {}),
