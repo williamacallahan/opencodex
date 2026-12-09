@@ -82,6 +82,9 @@ function borrow(path: string): BorrowedReader {
   const oneShot = before.ino === 0n || (process.platform === "win32" && !activeScans.has(path) && !hasSpendLedgerOwnerForHome(dirname(dirname(path))));
   const db = new Database(path, { readonly: true });
   try {
+    // A read that meets another process's WAL recovery (SQLITE_BUSY_RECOVERY, seen on Windows when the
+    // last writer connection closes) must wait it out like the writer does, not fail the page at once.
+    db.exec("PRAGMA busy_timeout = 250");
     const after = statSync(path, { bigint: true });
     if (after.dev !== before.dev || after.ino !== before.ino) {
       throw new Error("usage filter index file was replaced while it was being opened");
