@@ -102,10 +102,12 @@ as 100% used. Priority tiers, pins, affinity and credits policy are not reflecte
 
 ## Capacity left
 
-`src/quota-pool/headroom.ts` adds three optional fields, each omitted when unknown. An account's
-`remainingPercent` is 100 minus its fullest current window that gates every model it serves (no
-`scopeModel`; for Antigravity, not a Claude-family window, because its headline is the Gemini pool),
-and 0 when such a window is exhausted. `familyRemainingPercent` gives each model scope
+`src/quota-pool/headroom.ts` adds three optional fields, each omitted when unknown and on accounts
+automatic routing never picks (paused, reauth, and plan-excluded or duplicate Codex seats). An
+account's `remainingPercent` is 100 minus its fullest current window that gates every model it serves
+(no `scopeModel`; for Antigravity, not a Claude-family window, because its headline is the Gemini
+pool; for a Codex seat, not its Luna Reserve window, which serves only `gpt-6-luna` on its own
+clock), and 0 when such a window is exhausted. `familyRemainingPercent` gives each model scope
 (`family:fable`) the smaller of that scope's own capacity left and `remainingPercent`: a scope is a
 sub-limit of its account, so an account whose shared week is spent serves none of it, however much
 of the scope's allowance it shows. `pooled.familyRemainingPercent` is the mean of that value over

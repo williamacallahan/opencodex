@@ -28,6 +28,8 @@ export function reportHeadroom(pool: QuotaPool | undefined, provider: string): R
     const label = account.displayLabel ?? account.label;
     if (!label || (account.state !== "available" && account.state !== "exhausted")) return [];
     const fable = account.familyRemainingPercent?.[FABLE_SCOPE];
+    // No reading, or not routable (the pool attaches capacity to routable accounts only).
+    if (account.remainingPercent === undefined && fable === undefined) return [];
     return [{
       label,
       ...(account.remainingPercent !== undefined ? { remainingPercent: account.remainingPercent } : {}),

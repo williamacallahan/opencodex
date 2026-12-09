@@ -871,8 +871,12 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const forceRefresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
     const snapshot = await fetchProviderQuotaReports(config, forceRefresh, { staleWhileRevalidate: !forceRefresh });
     // Per-account capacity for the header detail, from the pool's held readings (a passive read).
-    const pool = await readQuotaPool(config);
-    const heldPool = pool.ok ? pool.pool : undefined;
+    const pool = await readQuotaPool(config).catch((error: unknown) => {
+      // The header's account detail is optional; the quota read every page depends on must still answer.
+      console.warn(`[provider-quotas] quota pool read failed; reports go out without account capacity: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    });
+    const heldPool = pool?.ok ? pool.pool : undefined;
     const now = Date.now();
     const muse = config.providers["meta-muse"];
     return jsonResponse({

@@ -564,6 +564,26 @@ describe("capacity left per account", () => {
     expect(accountHeadroom("google-antigravity", windows).remainingPercent).toBe(25);
   });
 
+  test("a spent Luna Reserve window leaves a Codex seat's ordinary capacity counted", () => {
+    const windows = codexQuotaWindows({
+      weeklyPercent: 20, weeklyResetAt: NOW + 48 * HOUR, updatedAt: NOW - 60_000,
+      customWindows: [{ label: "Luna Reserve", percent: 100, resetAt: NOW + 96 * HOUR }],
+    } as StoredAccountQuota, "measured", NOW);
+    expect(accountHeadroom("openai", windows).remainingPercent).toBe(80);
+  });
+
+  test("an account without capacity figures stays out of the report", () => {
+    const pool: QuotaPool = {
+      schema: "ocx.quota-pool/1", producer: { version: "0", role: "hub", homeId: "home_x" }, generatedAt: new Date(NOW).toISOString(),
+      // A seat routing never picks (a duplicate of the main login) carries windows but no capacity figures.
+      providers: [{ provider: "openai", pooled: { windows: [] }, accounts: [
+        { provider: "openai", accountRef: "acct_dup", label: "pdup000", state: "available", windows: claude(10, 0) },
+        { provider: "openai", accountRef: "acct_ok", label: "pok0000", state: "available", windows: claude(30, 0), remainingPercent: 70 },
+      ] }],
+    };
+    expect(reportHeadroom(pool, "openai")).toEqual({ accounts: [{ label: "pok0000", remainingPercent: 70 }] });
+  });
+
   test("the pooled scope averages routable accounts only, and the report lists them by display name", () => {
     const account = (label: string, state: QuotaPoolAccount["state"], week: number, fable: number): QuotaPoolAccount => {
       const windows = claude(week, fable);

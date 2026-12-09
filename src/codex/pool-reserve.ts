@@ -14,7 +14,9 @@ import { canTryUnknownCodexReserve, releaseStaleReserveBackoff } from "./routing
 import { CODEX_QUOTA_PROBE_INTERVAL_MS, CODEX_RESERVE_EVIDENCE_TTL_MS, isReserveRefusalHeld } from "./routing/cooldown-math";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers-destination";
 
-const LABEL = "Luna Reserve";
+/** The Codex seat window that serves only `gpt-6-luna`, on its own clock. */
+export const POOL_RESERVE_LABEL = "Luna Reserve";
+const LABEL = POOL_RESERVE_LABEL;
 export const POOL_RESERVE_UNAVAILABLE_MESSAGE = "No Codex pool account can serve Luna Reserve right now; nothing was sent.";
 /** The one model whose ChatGPT pool seats can hold a separate Reserve window. */
 export const modelHasPoolReserve = (modelId: unknown): boolean => modelId === "gpt-6-luna";

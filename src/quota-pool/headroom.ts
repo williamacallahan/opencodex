@@ -12,6 +12,8 @@
  * drops a window whose reset has passed), so a reading taken after a usage-limit reset wins.
  */
 import { isAntigravityClaudeWindow } from "../providers/antigravity-window-family";
+import { POOL_RESERVE_LABEL } from "../codex/pool-reserve";
+import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers-destination";
 import type { QuotaPoolAccount, QuotaPoolWindow } from "./contract";
 
 const ANTIGRAVITY_PROVIDER = "google-antigravity";
@@ -21,9 +23,15 @@ function left(window: QuotaPoolWindow): number | undefined {
   return window.usedPercent === undefined ? undefined : Math.max(0, Math.min(100, 100 - window.usedPercent));
 }
 
-/** Antigravity's headline is its Gemini pool; its Claude windows describe another model family. */
+/**
+ * Antigravity's headline is its Gemini pool; its Claude windows describe another model family. A Codex
+ * seat's Luna Reserve window serves only `gpt-6-luna` on its own clock, so a spent Reserve leaves the
+ * seat's ordinary capacity untouched.
+ */
 function gates(provider: string, window: QuotaPoolWindow): boolean {
-  return window.scopeModel === undefined && !(provider === ANTIGRAVITY_PROVIDER && isAntigravityClaudeWindow(window));
+  if (window.scopeModel !== undefined) return false;
+  if (provider === ANTIGRAVITY_PROVIDER) return !isAntigravityClaudeWindow(window);
+  return !(provider === OPENAI_CODEX_PROVIDER_ID && window.label === POOL_RESERVE_LABEL);
 }
 
 export function accountHeadroom(provider: string, windows: readonly QuotaPoolWindow[]):
