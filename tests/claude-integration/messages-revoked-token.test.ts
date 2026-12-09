@@ -28,8 +28,8 @@ let releaseSpend: (() => void) | undefined;
 const restorations: Array<() => void> = [];
 // Each revoked-token request logs its outcome, the upstream failure, and the reauth notice the test is about.
 guardOperatorLogs({
-  info: [PROMPT_CACHE_OUTCOME_LINE, ACCOUNT_NEEDS_REAUTH_LINE],
-  warn: [UPSTREAM_FAILURE_LINE],
+  info: [PROMPT_CACHE_OUTCOME_LINE],
+  warn: [UPSTREAM_FAILURE_LINE, ACCOUNT_NEEDS_REAUTH_LINE],
   error: [],
 });
 

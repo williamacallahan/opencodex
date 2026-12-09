@@ -80,7 +80,7 @@ let release: (() => void) | undefined;
 let previousCliPath: string | undefined;
 
 // Each replayed 401 refreshes the Devin credential, which logs its refresh and rotation at info level.
-guardOperatorLogs({ info: [OAUTH_EVENT_LINE], warn: [], error: [] });
+guardOperatorLogs({ info: [OAUTH_EVENT_LINE], warn: [OAUTH_EVENT_LINE], error: [] });
 
 beforeEach(() => {
   home = createTempHome("ocx-devin-401-replay-");

@@ -37,11 +37,15 @@ function isForbiddenFieldKey(key: string): boolean {
   return false;
 }
 
+/** The console method an event prints through: the `level=` its own text names, otherwise info. */
+function consoleLevelOf(event: string): "info" | "warn" | "error" {
+  const named = /^level=(warn|error) /.exec(event);
+  return named ? (named[1] as "warn" | "error") : "info";
+}
+
 export function logOAuthEvent(
   event: string,
   fields: { provider?: string; accountId?: string; [key: string]: unknown },
-  /** The console method; an event whose text says `level=error` or `level=warn` must pass the same level here. */
-  level: "info" | "warn" | "error" = "info",
 ): void {
   const parts = [`[opencodex] ${event}`];
   if (fields.provider) parts.push(`provider=${fields.provider}`);
@@ -52,5 +56,5 @@ export function logOAuthEvent(
     if (value === undefined) continue;
     parts.push(`${key}=${String(value)}`);
   }
-  console[level](redactSecretString(parts.join(" ")));
+  console[consoleLevelOf(event)](redactSecretString(parts.join(" ")));
 }

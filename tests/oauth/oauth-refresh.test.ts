@@ -44,7 +44,7 @@ let tmp: string;
 // Every refresh attempt logs its outcome at info level; the failure paths the tests provoke add warnings.
 const logs = guardOperatorLogs({
   info: [OAUTH_EVENT_LINE],
-  warn: [ANTHROPIC_REFRESH_INTENT_CLEANUP_LINE, XAI_STALE_CREDENTIAL_LINE],
+  warn: [OAUTH_EVENT_LINE, ANTHROPIC_REFRESH_INTENT_CLEANUP_LINE, XAI_STALE_CREDENTIAL_LINE],
   error: [],
 });
 

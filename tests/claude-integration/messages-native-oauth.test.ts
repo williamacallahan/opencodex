@@ -59,8 +59,8 @@ let releaseSpendHome: (() => void) | undefined;
 
 // Every line the suite provokes is a known operator log; an unlisted warning fails its test.
 const logs = guardOperatorLogs({
-  info: [PROMPT_CACHE_OUTCOME_LINE, ACCOUNT_NEEDS_REAUTH_LINE],
-  warn: [UPSTREAM_FAILURE_LINE, ANTHROPIC_POOL_LINE, ACCOUNT_AUTO_PAUSE_LINE, ANTHROPIC_BETA_DROPPED_LINE, QUOTA_DISK_PERSIST_ENOENT_LINE],
+  info: [PROMPT_CACHE_OUTCOME_LINE],
+  warn: [UPSTREAM_FAILURE_LINE, ACCOUNT_NEEDS_REAUTH_LINE, ANTHROPIC_POOL_LINE, ACCOUNT_AUTO_PAUSE_LINE, ANTHROPIC_BETA_DROPPED_LINE, QUOTA_DISK_PERSIST_ENOENT_LINE],
 });
 
 beforeEach(() => {
