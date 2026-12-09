@@ -1,4 +1,5 @@
 import { useRef, type ChangeEvent } from "react";
+import { jsonFileText } from "../json-file-text";
 import { useI18n } from "../i18n/shared";
 import ClaudeDesktopVisibility from "./ClaudeDesktopVisibility";
 import {
@@ -43,8 +44,7 @@ export default function ClaudeDesktopModelList({
   const removable = removableUnavailableRoutes(models, profile);
 
   const exportProfile = () => {
-    // eslint-disable-next-line local-i18n/no-hardcoded-ui-strings -- file content newline, not UI text
-    const url = URL.createObjectURL(new Blob([`${JSON.stringify(profile, null, 2)}\n`], { type: "application/json" }));
+    const url = URL.createObjectURL(new Blob([jsonFileText(profile)], { type: "application/json" }));
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = "claude-desktop-profile.json";

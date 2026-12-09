@@ -1,3 +1,4 @@
+import { apiResponseError } from "../../api-error";
 import { readJsonIfOk } from "../../fetch-json";
 import { parseAsideProfileStatus, parseAsideProfileOutcomes, type AsideProfileOutcome } from "./aside-profile-contract";
 
@@ -721,8 +722,7 @@ export async function loadApiKeyCount(apiBase: string, signal?: AbortSignal): Pr
   const response = await fetch(`${apiBase}/api/keys`, { signal });
   // These two strings are diagnostics for the failure path, never rendered:
   // the row shows the localized `integrations.detail.keyUnavailable` instead.
-  // eslint-disable-next-line local-i18n/no-hardcoded-ui-strings -- rejection reason, not UI text
-  if (!response.ok) throw new Error(`/api/keys responded ${response.status}`);
+  if (!response.ok) throw apiResponseError("/api/keys", response.status);
   const body = await readJsonIfOk<{ keys?: unknown }>(response);
   if (!body || !Array.isArray(body.keys)) throw new Error("/api/keys returned an unexpected body");
   return body.keys.length;

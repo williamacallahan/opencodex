@@ -8,6 +8,11 @@ import type { TFn } from "./i18n/shared";
  * rather than how important it is. Only identifiers use the internal name.
  */
 
+/** DOM id of the hint paragraph that describes the order select with the given id. */
+export function accountPriorityHintId(selectId: string): string {
+  return `${selectId}-hint`;
+}
+
 export const ACCOUNT_PRIORITY_PRESETS: readonly number[] = [2, 1, 0, -1, -2] as const;
 
 export const DEFAULT_ACCOUNT_PRIORITY = 0;
