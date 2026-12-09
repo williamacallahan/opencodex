@@ -13,6 +13,7 @@ import { guardTerminalEventStream } from "./terminal-guard";
 import { guardEmptyCompletionEventStream } from "./empty-completion-guard";
 import { bridgeToResponsesSSE, buildResponseJSON, formatErrorResponse } from "../../bridge";
 import type { OcxProviderContinuationState, AdapterEvent } from "../../types";
+import { recordObservedServedModel } from "../../usage/log";
 import { rememberResponseState } from "../../responses/state";
 import { trackStreamLifetime } from "../lifecycle";
 import { awaitThoughtSignatureDurability } from "../../responses/thought-signature-replay";
@@ -62,6 +63,12 @@ export async function deliverAdapterResponse(
   continuationState: Pick<AdapterContinuations, "terminalGuardEnabled" | "fetchTerminalGuardContinuation" | "fetchGuardedEmptyCompletionRetry" | "isContinuationBodyStall">,
 ): Promise<Response> {
   const { logCtx, options, config } = requestContext;
+  // An adapter reports the model that actually answered when the provider substituted one (Anthropic's
+  // server-side refusal fallback); the bridge echoes the requested selector, so record it here.
+  const observeAdapterEvent = (event: AdapterEvent) => {
+    options.onCompactionRecoveryAdapterEvent?.(event);
+    if ((event.type === "done" || event.type === "incomplete") && event.servedModel) recordObservedServedModel(logCtx, event.servedModel);
+  };
   const {
     parsed,
     route,
@@ -119,7 +126,7 @@ export async function deliverAdapterResponse(
                 guarded => transportState.activeAdapter.parseResponse!(guarded, translatorBudget, logCtx.activeTierMetadata));
             })();
         for await (const event of retryEvents) {
-          options.onCompactionRecoveryAdapterEvent?.(event);
+          observeAdapterEvent(event);
           yield bindTerminalMask(event, replacementMask);
         }
       } catch (error) {
@@ -154,7 +161,7 @@ export async function deliverAdapterResponse(
           bodyInactivityMs,
           response => transportState.activeAdapter.parseStream(response, translatorBudget, logCtx.activeTierMetadata, { completedToolBlocks: outputItemIds !== undefined }),
         )) {
-          options.onCompactionRecoveryAdapterEvent?.(event);
+          observeAdapterEvent(event);
           yield event;
         }
       } catch (error) {
@@ -320,7 +327,7 @@ export async function deliverAdapterResponse(
           response => transportState.activeAdapter.parseResponse!(response, translatorBudget, logCtx.activeTierMetadata),
         ));
       }
-      for (const event of initialEvents) options.onCompactionRecoveryAdapterEvent?.(event);
+      for (const event of initialEvents) observeAdapterEvent(event);
       const recoveredEvents: AdapterEvent[] = [];
       for await (const event of recoverThinkingSignature((async function* () { yield* initialEvents; })())) {
         recoveredEvents.push(event);

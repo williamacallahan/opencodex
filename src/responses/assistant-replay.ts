@@ -28,6 +28,9 @@ export function assistantReplayContent(events: readonly AdapterEvent[]): OcxAssi
     else if (event.type === "redacted_thinking") {
       flush();
       content.push({ type: "thinking", thinking: "", redacted: [event.data] });
+    } else if (event.type === "anthropic_fallback") {
+      flush();
+      content.push({ type: "thinking", thinking: "", fallback: event.block });
     } else flush();
   }
   flush();

@@ -229,6 +229,9 @@ function buildResponseJSONWithBudget(
   let batchSignatureBytes = 0;
   let batchRedacted: string[] = [];
   let batchRedactedBytes = 0;
+  // A server-side refusal fallback's boundary block gets its own carrier item, in output order.
+  let batchFallback: Record<string, unknown> | undefined;
+  let batchFallbackBytes = 0;
   // Kiro reasoning blob, held until after the trailing flushes so it lands AFTER the assistant
   // message (see the streaming path). Retained because it outlives releaseTranslatedEvent.
   let batchKiroRedacted: string | undefined;
@@ -284,15 +287,18 @@ function buildResponseJSONWithBudget(
   };
   const flushSummaryReasoning = () => {
     const summaryText = joinChunks(currentSummaryReasoning);
-    if (!summaryText && !batchSignature && batchRedacted.length === 0) return;
+    if (!summaryText && !batchSignature && batchRedacted.length === 0 && !batchFallback) return;
     const envelope: ReasoningEnvelope = {};
     if (batchSignature) envelope.sig = batchSignature;
     if (batchSignatureAfter) envelope.aft = batchSignatureAfter;
     if (batchRedacted.length > 0) envelope.red = batchRedacted;
+    if (batchFallback) envelope.fbk = batchFallback;
     const hidden = options?.hideThinkingSummary === true;
     if (hidden && summaryText && (envelope.sig || envelope.red)) envelope.txt = summaryText;
-    const encrypted = envelope.sig || envelope.red || envelope.txt ? encodeReasoningEnvelope(envelope, budget) : undefined;
-    const sourceBytes = currentSummaryReasoning.bytes + batchSignatureBytes + batchRedactedBytes;
+    const encrypted = envelope.sig || envelope.red || envelope.txt || envelope.fbk ? encodeReasoningEnvelope(envelope, budget) : undefined;
+    const sourceBytes = currentSummaryReasoning.bytes + batchSignatureBytes + batchRedactedBytes + batchFallbackBytes;
+    batchFallback = undefined;
+    batchFallbackBytes = 0;
     batchSignature = undefined;
     batchSignatureAfter = undefined;
     batchSignatureBytes = 0;
@@ -479,6 +485,20 @@ function buildResponseJSONWithBudget(
           batchRedactedBytes += dataBytes;
         }
         batchRedacted.push(e.data);
+        flushSummaryReasoning();
+        break;
+      case "anthropic_fallback":
+        flushText("commentary");
+        flushSummaryReasoning();
+        flushRawReasoning();
+        flushToolCall();
+        {
+          const blockBytes = bytesOf(JSON.stringify(e.block));
+          budget?.chargeRetained(blockBytes, { kind: "reasoning" });
+          if (batchFallbackBytes > 0) budget?.releaseRetained(batchFallbackBytes, { kind: "reasoning" });
+          batchFallbackBytes = blockBytes;
+        }
+        batchFallback = e.block;
         flushSummaryReasoning();
         break;
       case "kiro_redacted_reasoning":

@@ -19,10 +19,11 @@ import type { OcxFallbackConfig, OcxFallbackKind, OcxFallbackSwitches } from "..
 import { FALLBACK_DEVICE_ID, FALLBACK_SELECTOR } from "../config/schema/fallback-policy";
 
 export type FallbackScope = "device" | "route" | "provider" | "global" | "default";
-export type FallbackSite = "combo" | "subagent" | "hard-lock" | "routing-profile";
+/** `upstream-refusal`: Anthropic's server-side refusal fallback, which the provider performs itself. */
+export type FallbackSite = "combo" | "subagent" | "hard-lock" | "routing-profile" | "upstream-refusal";
 export type FallbackTrigger =
   | "rate_limited" | "quota_exhausted" | "auth_refused" | "upstream_5xx" | "upstream_error"
-  | "cooldown" | "unavailable" | "hard_lock";
+  | "cooldown" | "unavailable" | "hard_lock" | "refusal";
 
 export interface FallbackTarget { provider: string; model: string }
 

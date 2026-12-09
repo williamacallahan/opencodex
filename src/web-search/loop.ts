@@ -284,6 +284,10 @@ function extractIterationThinking(events: AdapterEvent[]): OcxThinkingContent[] 
       flushVisible();
       flushRaw();
       parts.push({ type: "thinking", thinking: "", redacted: [e.data] });
+    } else if (e.type === "anthropic_fallback") {
+      flushVisible();
+      flushRaw();
+      parts.push({ type: "thinking", thinking: "", fallback: e.block });
     }
   }
   flushVisible();

@@ -317,6 +317,7 @@ export function createAdvisorGuard(plan: AdvisorPlan): NonNullable<OcxParsedRequ
           } else if (
             event.type === "thinking_signature"
             || event.type === "redacted_thinking"
+            || event.type === "anthropic_fallback"
           ) {
             if (!hasRealToolCall) { retention.retain(event); legEvents.push(event); }
           }

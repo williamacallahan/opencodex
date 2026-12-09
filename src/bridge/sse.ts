@@ -410,16 +410,21 @@ export function bridgeToResponsesSSE(
       let pendingSignatureAfterOutput = false;
       let pendingSignatureBytes = 0;
       let pendingRedacted: string[] = [];
+      // A server-side refusal fallback's boundary block gets its own carrier item, in output order.
+      let pendingFallback: Record<string, unknown> | undefined;
+      let pendingFallbackBytes = 0;
       let hiddenThinking = emptyChunks();
       const takeReasoningEnvelope = (hiddenText?: string, after?: string): string | undefined => {
-        if (!pendingSignature && pendingRedacted.length === 0) return undefined;
+        if (!pendingSignature && pendingRedacted.length === 0 && !pendingFallback) return undefined;
         const envelope: ReasoningEnvelope = {};
         if (pendingSignature) envelope.sig = pendingSignature;
         if (after ?? pendingSignatureAfter) envelope.aft = after ?? pendingSignatureAfter;
         if (pendingRedacted.length > 0) envelope.red = pendingRedacted;
+        if (pendingFallback) envelope.fbk = pendingFallback;
         if (hiddenText) envelope.txt = hiddenText;
         const previousBytes = pendingSignatureBytes
           + pendingRedacted.reduce((sum, value) => sum + bytesOf(value), 0)
+          + pendingFallbackBytes
           + (hiddenText ? hiddenThinking.bytes : 0);
         const encoded = encodeReasoningEnvelope(envelope, budget);
         const reservation = budget?.reserveTransient(bytesOf(encoded), { kind: "reasoning" });
@@ -428,6 +433,8 @@ export function bridgeToResponsesSSE(
         pendingSignatureAfterOutput = false;
         pendingSignatureBytes = 0;
         pendingRedacted = [];
+        pendingFallback = undefined;
+        pendingFallbackBytes = 0;
         reservation?.commitRetained();
         budget?.releaseRetained(previousBytes, { kind: "reasoning" });
         return encoded;
@@ -1148,6 +1155,20 @@ export function bridgeToResponsesSSE(
               pendingRedacted.push(event.data);
               // A redacted block is complete at content_block_start. Emit it here,
               // not with a later thinking block or after a tool call at turn end.
+              flushHiddenReasoningEnvelope();
+              break;
+            }
+            case "anthropic_fallback": {
+              // The boundary closes whatever the declining model left open and is sealed at once
+              // in a carrier of its own, so replay finds it between the outputs it separated.
+              if (currentMsg) closeCurrentMessage("commentary");
+              if (currentReasoning) closeCurrentReasoning();
+              if (currentRawReasoning) closeCurrentRawReasoning();
+              flushHiddenRawReasoning();
+              if (currentToolCall && !options?.hideThinkingSummary) closeCurrentToolCall();
+              flushHiddenReasoningEnvelope();
+              pendingFallbackBytes = replaceRetainedString(pendingFallbackBytes, JSON.stringify(event.block), "reasoning");
+              pendingFallback = event.block;
               flushHiddenReasoningEnvelope();
               break;
             }

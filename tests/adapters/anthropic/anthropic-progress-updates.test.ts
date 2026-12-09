@@ -16,6 +16,8 @@ const update = { type: "thinking", thinking: "Confirmed. This is a one-time uplo
 const empty = { type: "thinking", thinking: "", signature: "SyntheticReasoningSignature123456==" };
 const redacted = { type: "redacted_thinking", data: "synthetic-opaque" };
 const tool = { type: "tool_use", id: "toolu_lookup", name: "lookup", input: { q: "x" } };
+/** Native Opus 5.5 drops a replayed thinking block whose history changed instead of failing. */
+const bound = { block_binding: { prefix_mismatch_behavior: "drop_block" } };
 
 for (const authMode of ["key", "oauth"] as const) {
   for (const summary of ["concise", "detailed"] as const) {
@@ -24,8 +26,9 @@ for (const authMode of ["key", "oauth"] as const) {
         const adapter = createAnthropicAdapter({ ...provider, authMode });
         const request = await adapter.buildRequest(parseRequest({ model, input: "question", reasoning: { effort, summary } }));
         const body = JSON.parse(request.body as string);
-        expect(body.thinking).toEqual({ type: "adaptive", display: "summarized" });
-        expect(body.output_config?.effort).toBe(effort === "high" ? "high" : undefined);
+        expect(body.thinking).toEqual({ type: "adaptive", display: "summarized", ...bound });
+        // Opus 5.5 has no thinking off switch, so "none" asks for the least it accepts.
+        expect(body.output_config?.effort).toBe(effort === "high" ? "high" : effort === "none" ? "low" : undefined);
         const beta = new Headers(request.headers).get("anthropic-beta") ?? "";
         expect(beta).not.toContain("thinking-display-updates-2026-08-18");
         if (authMode === "oauth") expect(beta).toContain("oauth-2025-04-20");
@@ -36,7 +39,7 @@ for (const authMode of ["key", "oauth"] as const) {
     test(`${authMode}: absent summary opt-in preserves updates for ${JSON.stringify(reasoning)}`, async () => {
       const adapter = createAnthropicAdapter({ ...provider, authMode });
       const request = await adapter.buildRequest(parseRequest({ model, input: "question", reasoning }));
-      expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: "updates" });
+      expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: "updates", ...bound });
       expect(new Headers(request.headers).get("anthropic-beta")).toContain("thinking-display-updates-2026-08-18");
     });
   }
@@ -48,7 +51,7 @@ for (const authMode of ["key", "oauth"] as const) {
       parsed.options.hideThinkingSummary = true;
       const request = await adapter.buildRequest(parsed);
       const updates = summary === undefined || summary === "none" || summary === "auto";
-      expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: updates ? "updates" : "summarized" });
+      expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: updates ? "updates" : "summarized", ...bound });
       expect((new Headers(request.headers).get("anthropic-beta") ?? "").includes("thinking-display-updates-2026-08-18")).toBe(updates);
       const events = await adapter.parseResponse!(new Response(JSON.stringify({ content: [update], stop_reason: "end_turn" })));
       expect(events.some(event => event.type === "text_delta")).toBe(updates);
@@ -119,7 +122,7 @@ for (const streaming of [false, true]) {
   test(`${streaming ? "SSE" : "JSON"}: documented updates surface commentary and replay original signed blocks`, async () => {
     const blocks = [empty, redacted, update, tool, { ...empty, signature: "OtherSyntheticReasoningSignature123456==" }, { ...update, thinking: "Next update.", signature: "OtherSyntheticProgressSignature123456==" }, { ...tool, id: "toolu_second" }];
     const { adapter, request, events } = await eventsFor(blocks, streaming);
-    expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: "updates" });
+    expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: "updates", ...bound });
     expect(new Headers(request.headers).get("anthropic-beta")).toContain("thinking-display-updates-2026-08-18");
     const outputs: Record<string, unknown>[][] = [];
     for (const hideThinkingSummary of [false, true]) {
@@ -169,7 +172,7 @@ test("OAuth betas survive, hidden summaries still allow updates, and old models 
     const parsed = parseRequest({ model, input: "question", reasoning: { effort } });
     parsed.options.hideThinkingSummary = true;
     const request = await adapter.buildRequest(parsed);
-    expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: "updates" });
+    expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: "updates", ...bound });
     const beta = new Headers(request.headers).get("anthropic-beta")!;
     expect(beta).toContain("oauth-2025-04-20");
     expect(beta).toContain("thinking-display-updates-2026-08-18");

@@ -298,6 +298,7 @@ export async function* guardTerminalEventStream(options: GuardedEventStreamOptio
           || event.type === "thinking_delta"
           || event.type === "thinking_signature"
           || event.type === "redacted_thinking"
+          || event.type === "anthropic_fallback"
         ) {
           const content = event.type === "text_delta"
             ? event.text
@@ -305,7 +306,9 @@ export async function* guardTerminalEventStream(options: GuardedEventStreamOptio
               ? event.thinking
               : event.type === "thinking_signature"
                 ? event.signature
-                : event.data;
+                : event.type === "redacted_thinking"
+                  ? event.data
+                  : JSON.stringify(event.block);
           if (
             seen.length >= MAX_RETAINED_EVENTS
             || content.length > MAX_RETAINED_CONTENT_CHARS - retainedContentChars

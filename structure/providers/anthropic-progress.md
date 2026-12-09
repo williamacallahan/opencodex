@@ -49,3 +49,32 @@ The hosted tool loops in `src/web-search/loop.ts`, `src/web-search/run-turn-loop
 commentary path retains these events for the next iteration.
 Intercepted search and image iterations emit their validated signed progress before fulfilling
 the hosted calls, retaining the same blocks for replay and avoiding duplicate live updates. Unfinished calls never become executable search/media/advisor continuations; search history rejects an explicitly incomplete tool end.
+
+## Refusal fallback, thinking binding and the effort floor
+
+Native Opus 5.5 on `api.anthropic.com` (first party as `credentialDomainFor` defines it: HTTPS, default port, no
+userinfo) also sends `thinking.block_binding: {prefix_mismatch_behavior: "drop_block"}` with
+`thinking-binding-controls-2026-08-01`, because this lane rebuilds history from Codex's replay plus per-request
+additions (Advisor preflight, named tool narrowing) and a changed prefix must drop the bound block, not fail the turn.
+On an API key (not a subscription token, where the field is undocumented and cannot be probed outside the Claude Code
+harness) it sends `fallbacks: "default"` with `server-side-fallback-2026-07-01` when `request-prepare.ts` admitted the
+request: a Responses client, not a combo or routing-profile candidate (their selectors need the refusal), and a
+fallback policy that allows the model hop ([Fallback Policy](../fallback-policy.md)). Opus 5.5 and later and
+every Fable reject both thinking off switches, so a Codex effort of `none` sends `output_config.effort: "low"`.
+
+A fallback reply carries a `fallback` content block at the model boundary. `src/adapters/anthropic.ts` emits it as
+`anthropic_fallback`; `src/adapters/anthropic-progress.ts` flushes the block before it and promotes no later block,
+and a reply whose `message_start` (or JSON `model`) names another model promotes none. The terminal event's
+`servedModel` reaches the request log through `src/server/responses/adapter-delivery.ts`; pricing stays on the routed
+model. Both bridges seal the block at once in a reasoning item of its own whose `ocxr1` envelope holds only `fbk`
+(rebuilt on decode from the documented `from`, `to` and `trigger` fields, bounded), so it keeps its output position
+with or without later thinking. `src/responses/parser.ts` restores it as an unsigned marker thinking part, and
+`src/responses/assistant-replay.ts`, the web-search and image loops, the terminal guard and the Advisor slot keep the
+event for their rebuilt continuations. On replay the adapter drops every thinking and redacted block before the
+marker, back through the turn (consecutive assistant messages, which Codex splits by phase, and tool_result-only user
+messages of a tool loop), and puts the block back only where that request opts into fallback. `src/adapters/anthropic-replay.ts` still invalidates its lossless
+capture on the unknown block, so a fallback turn replays through this path.
+`tests/adapters/anthropic/anthropic-refusal-fallback.test.ts` covers the opt-in matrix, mid-output, text-only and
+sticky replies, replay through both bridges with and without hidden summaries, rebuilt continuations, the tool-loop
+drop, envelope sanitizing, and named-choice narrowing of hosted tools; the route-level opt-in is in
+`tests/responses/responses-anthropic-refusal-fallback.test.ts`.

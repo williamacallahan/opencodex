@@ -53,6 +53,15 @@ owns capture, capability authentication and child propagation.
 | Routing profiles, `src/server/responses/policy-fallback.ts` | before the next ranked candidate runs | the failure's status and `Retry-After` | — |
 | Subagent model fallback, `src/codex/subagent-model-fallback.ts` | `applySubagentModelFallback`, before the spawn's model is rewritten; the caller in `src/server/responses/request-prepare.ts` returns the refusal | — | `unavailable`, 503 |
 | Main-account hard-lock fallback, `src/server/responses/main-hard-lock-routing.ts` | before the body is rewritten; `FallbackRefusedError` carries the refusal to `request-prepare.ts` | — | `hard_lock`, 429 |
+| Anthropic server-side refusal fallback (`upstream-refusal`), `src/server/responses/request-prepare.ts` | before the request is built: an allowed model hop on a Responses request that is not a combo attempt or routing-profile candidate sets `_serverRefusalFallback`, without which `src/adapters/anthropic.ts` leaves out `fallbacks: "default"` | — | — |
+
+The `upstream-refusal` site differs from the others: Anthropic, not this proxy, makes the hop, after
+its classifier declines the request, and picks the model. So the site only decides the opt-in with
+`fallbackHopAllowed` (route = the client's selector, provider = the route's) and records no event; a
+turn the fallback model served is visible as the request log's `servedModel`. A refusal sends the
+request without the opt-in, so the decline reaches the client as before. Only Responses requests are
+admitted: their history carries the boundary block in the reasoning envelope, while a Claude client
+keeps its own history and runs its own refusal fallback.
 
 A refused hop never contacts its refused destination. Hard-lock pre-admission refuses before
 rewriting the body; its first combo dispatch or profile selection can refuse after that rewrite.
@@ -132,7 +141,7 @@ the one scoped write.
 Coverage: `tests/routing/fallback-policy.test.ts` (precedence matrix, degrade, device identity, contract,
 privacy), `tests/responses/responses-combo-fallback-off.test.ts`, `tests/routing/routing-policy-fallback-off.test.ts`,
 `tests/routing/subagent-model-fallback-off.test.ts`, `tests/codex-integration/main-account-hard-lock-fallback-off.test.ts`,
-`tests/server/fallback-routes.test.ts`, `tests/clients/client-home-unreachable.test.ts`, `tests/cli/cli-fallback.test.ts`
+`tests/server/fallback-routes.test.ts`, `tests/responses/responses-anthropic-refusal-fallback.test.ts`, `tests/clients/client-home-unreachable.test.ts`, `tests/cli/cli-fallback.test.ts`
 and `gui/tests/fallback-panel.test.tsx`.
 
 Combo target cooldowns persist across restarts: `src/combos/cooldown-store.ts` backs the map in `src/combos/failover.ts` with `<config dir>/combo-cooldowns.json`, storing absolute expiry epochs (expired or corrupt rows dropped on load, loaded rows get fresh revisions). Writes are debounced, re-read the file under the config mutation lock and overlay only keys this process set, keeping the later expiry except when upgrading a pooling relay's old seat-length deadline. On startup, a relay row with more than five minutes remaining is shortened in memory and on disk; a peer's clear or newer in-policy deadline survives the write. Native target deadlines are unchanged. Normal expiry checks, sweeps and the probe lift are memory-only drops, and only `clearComboTargetCooldowns` writes deletes (clearing all is a global reset). A combo-wide clear records its exact null-delimited prefix, removing matching rows from the fresh locked read even when a peer added them after this process loaded. Explicit key and prefix clears exclude old disk rows before dirty values are overlaid, so clearing then re-cooling the same target keeps the new cooldown rather than resurrecting the old hold. Pending clears survive failed writes and are forgotten only after a successful flush. A busy lock retries with bounded backoff and shutdown flushes with bounded attempts. Coverage: `tests/routing/combo-cooldown-persistence.test.ts`.

@@ -231,7 +231,7 @@ export function parseRequest(
     return holder;
   };
   const preservePendingReplay = () => {
-    const replay = pendingReasoning.filter(entry => entry.envelopeSigned || entry.part.redacted?.length);
+    const replay = pendingReasoning.filter(entry => entry.envelopeSigned || entry.part.redacted?.length || entry.part.fallback);
     if (replay.length > 0) {
       ensureAssistantPlaceholder(messages, data.model, now).content.push(...replay.map(entry => entry.part));
     }
@@ -435,6 +435,13 @@ export function parseRequest(
           continue;
         }
 
+        // A refusal-fallback boundary's own carrier: keep it in output order for the Anthropic
+        // adapter, which drops the declining model's thinking before it.
+        if (envelope?.fbk) {
+          pendingReasoning.push({ part: { type: "thinking", thinking: "", fallback: envelope.fbk }, envelopeSigned: false });
+          continue;
+        }
+
         // Late turn signatures follow the closed output on the wire. Bind only to the
         // immediately preceding item named by the carrier, never the following turn.
         if (envelope?.aft) {
@@ -469,7 +476,7 @@ export function parseRequest(
           const envelopeSigned = typeof envelope?.sig === "string";
           const previous = pendingReasoning[pendingReasoning.length - 1];
 
-          if (!envelopeSigned && !part.redacted && previous && !previous.envelopeSigned && !previous.part.redacted) {
+          if (!envelopeSigned && !part.redacted && previous && !previous.envelopeSigned && !previous.part.redacted && !previous.part.fallback) {
             previous.part = {
               ...part,
               thinking: `${previous.part.thinking}\n${part.thinking}`,
