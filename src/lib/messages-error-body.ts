@@ -129,7 +129,7 @@ const FIXED_MESSAGES: ReadonlyMap<ProxyErrorPresentation, string> = new Map([
   ["cooldown_pinned", "The selected Codex account is cooling down. This request is pinned to that selector and will not switch accounts; choose another account-qualified model or retry later."],
   ["hard_lock", "Codex main account is blocked by the main-account quota policy. Choose another account, wait for quota to reset, or disable codexMainAccountHardLock in Settings."],
   ["recovery", "The selected Codex account is held after repeated upstream failures and the pool's recovery budget for this window is spent, so nothing was sent upstream. Retry later. This clears on its own as the account recovers; no cooldown to lift and no account to switch."],
-  ["usage", "The configured account usage limit was reached. Wait for its reset or adjust the usage limits before retrying."],
+  ["usage", "Every account that can serve this model has reached its usage limit. Wait for a reset or choose another model."],
   ["model_availability", "The requested model is unavailable for the selected account. Choose a supported model or retry when it becomes available."],
   ["oauth_login", "The configured provider needs sign-in. Run ocx login for that provider, then retry."],
   ["discovery", "Antigravity login could not discover a Cloud Code Assist project for this account. Ensure the account has Antigravity/Cloud Code Assist access and try again."],
@@ -169,8 +169,8 @@ export async function normalizeMessagesProxyRefusal(req: Request, response: Resp
   if (message === undefined) throw new Error("Unknown local Messages presentation");
   const original = await response.clone().json() as Rec;
   const error = original.error as Rec;
-  // A combo refusal keeps the earliest recovery the Responses body names; the header is already clamped seconds.
-  const presented = kind === "combo" ? appendClientRetryIn(message, response.headers.get("retry-after")) : message;
+  // A combo or pool usage refusal keeps its earliest recovery; the header is already clamped seconds.
+  const presented = kind === "combo" || kind === "usage" ? appendClientRetryIn(message, response.headers.get("retry-after")) : message;
   const next = { ...error, message: messagesOverflowPresentation(error.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : presented };
   if (kind === "scope") delete (next as Rec).model;
   const headers = new Headers(response.headers); headers.delete("content-length");
