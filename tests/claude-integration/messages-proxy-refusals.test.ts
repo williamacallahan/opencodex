@@ -31,7 +31,6 @@ for (const kind of ["kiro-continuation", "config", "workflow-unbound", "pool-ref
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     if (code !== 0) throw new Error(`${kind} exited ${code}: ${stderr}`);
     const result = JSON.parse(stdout.split("REFUSAL_RESULT ").at(-1)!);
-    console.info(`REFUSAL_STATUS ${kind} ${result.status} ${result.code}`);
     expect(result.text.length).toBeGreaterThan(0);
     expect([result.status, result.code]).toEqual(expected[kind]!);
     if (red) {

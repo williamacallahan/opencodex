@@ -160,7 +160,6 @@ export function registerMessagesOverflowRows(lanes: readonly Row["lane"][]) {
           safeToRemove = true;
           expect(result.rows).toHaveLength(selected.length);
           for (const [index, row] of result.rows.entries()) { expect(key(row)).toBe(key(selected[index]!)); assertRow(selected[index]!, row); }
-          console.info(`MESSAGES_OVERFLOW_ROWS ${lane} ${offset} ${selected.length} ${Math.round(performance.now() - started)}ms`);
         } catch (error) { failure = { error }; }
         finally { finishOverflowScratch(scratch, safeToRemove, failure); }
       }, 30000);

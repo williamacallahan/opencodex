@@ -42,7 +42,6 @@ describe("relocation equivalence", () => {
       loadCatalogSnapshot: () => new Map(),
       loadEvidenceSnapshot: () => ({ projectionAvailable: true, projectionIncompatible: false, bySubject: new Map() }),
     } as never);
-    console.log(JSON.stringify(rows.map(r => ({ m: r.model, hasCompat: r.compatibility !== undefined }))));
     expect(rows).toHaveLength(2);
     for (const r of rows) expect(r.compatibility).toBeDefined();
   });

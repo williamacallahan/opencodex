@@ -37,12 +37,14 @@ export function operatorLogFamilyOf(firstLine: string): string | undefined {
 /**
  * The family of a line whose own words name none, when product code printed it: the source file that
  * called `console`. A CLI command's user-facing output ("Claude Code settings updated.") has no
- * subsystem tag, but it can only come from `src/` or `scripts/`; a line a test file or helper prints
+ * subsystem tag, but it can only come from `src/`, `scripts/`, or `desktop/`; a line a test file or helper prints
  * itself (a JSON dump, a debugging `console.log`) has no such caller and stays unnamed.
  */
+const PRODUCT_ROOTS = ["src/", "scripts/", "desktop/"] as const;
+
 export function productCallerFamily(callerPath: string | undefined): string | undefined {
   if (callerPath === undefined) return undefined;
-  return callerPath.startsWith("src/") || callerPath.startsWith("scripts/") ? `source:${callerPath}` : undefined;
+  return PRODUCT_ROOTS.some(root => callerPath.startsWith(root)) ? `source:${callerPath}` : undefined;
 }
 
 export interface RunningCase {

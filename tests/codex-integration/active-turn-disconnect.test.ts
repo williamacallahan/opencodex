@@ -157,7 +157,6 @@ async function disconnectedTurn(protocol: Protocol, phase: Phase) {
         client.destroy();
       }
       await until(() => getActiveTurnCount() === before.turns && sessionLaneMetrics().active === before.lanes, `${protocol}/${phase} released`);
-      console.log(JSON.stringify({ protocol, phase, before, after: { turns: getActiveTurnCount(), lanes: sessionLaneMetrics().active }, upstreamRequests, clientSignalAborted: capturedSignal?.aborted }));
       expect(getActiveTurnCount()).toBe(before.turns);
       expect(sessionLaneMetrics().active).toBe(before.lanes);
       if (protocol !== "responses-ws") expect(workflowBudgetSnapshot(root)?.active ?? 0).toBe(0);
@@ -166,7 +165,8 @@ async function disconnectedTurn(protocol: Protocol, phase: Phase) {
         expect(upstreamRequests).toBe(0);
       }
     } catch (error) {
-      console.log(JSON.stringify({ protocol, phase, before, after: { turns: getActiveTurnCount(), lanes: sessionLaneMetrics().active }, upstreamRequests, clientSignalAborted: capturedSignal?.aborted }));
+      // The counters at the moment of failure travel with the error instead of printing on every passing case.
+      if (error instanceof Error) error.message += `\n${JSON.stringify({ protocol, phase, before, after: { turns: getActiveTurnCount(), lanes: sessionLaneMetrics().active }, upstreamRequests, clientSignalAborted: capturedSignal?.aborted })}`;
       throw error;
     }
   } finally {

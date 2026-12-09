@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -118,7 +118,11 @@ test("overflow child preserves a pipe failure and its cleanup failures", async (
 test("overflow cleanup retains unverified scratch and preserves a primary failure", () => {
   const primary = new Error("primary fixture failure");
   let removed = false;
-  expect(() => finishOverflowScratch("fixture-scratch", false, { error: primary }, () => { removed = true; })).toThrow("primary fixture failure");
+  const errors: string[] = [];
+  const spy = spyOn(console, "error").mockImplementation((line: unknown) => { errors.push(String(line)); });
+  try { expect(() => finishOverflowScratch("fixture-scratch", false, { error: primary }, () => { removed = true; })).toThrow("primary fixture failure"); }
+  finally { spy.mockRestore(); }
+  expect(errors).toEqual(["Overflow child cleanup was not confirmed; retained scratch: fixture-scratch"]);
   expect(removed).toBe(false);
 });
 

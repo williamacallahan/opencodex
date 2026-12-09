@@ -256,7 +256,7 @@ describe("ocx disconnect restarts the client runtime it left behind", () => {
         observe: async () => live(restarted ? "standalone" : "client", restarted ? 9999 : 4321),
         capture: () => generation,
         connectionState: () => ({ kind: "disconnected" }),
-        restart: async () => { console.log("restart progress"); restarted = true; return { ok: true }; },
+        restart: async () => { restarted = true; return { ok: true }; },
         json: true,
         error: () => {},
       });

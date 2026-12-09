@@ -661,7 +661,6 @@ posixTest("stat seam refuses foreign ownership for either path without requiring
   }
 });
 const rootTest = process.platform !== "win32" && process.geteuid?.() === 0 ? test : test.skip;
-if (process.platform === "win32" || process.geteuid?.() !== 0) console.log("SKIP real foreign-owner fixture: effective uid is not root; injected-owner cases still run.");
 rootTest("root-only real foreign-owner directory and record are refused", () => {
   for (const foreign of ["directory", "record"]) {
     const fixture = safetyFixture();
@@ -735,7 +734,6 @@ posixTest("macOS ACL seam rejects entries and failed checks before JSON interpre
   expect(checked).toEqual([fixture.directory, fixture.recordPath]);
 });
 const macTest = process.platform === "darwin" ? test : test.skip;
-if (process.platform !== "darwin") console.log("SKIP real macOS extended ACL fixture: chmod +a is only available on macOS.");
 macTest("macOS real extended ACLs on a 0700 directory or 0600 record are refused", () => {
   for (const aclTarget of ["directory", "record"]) {
     const fixture = safetyFixture();
