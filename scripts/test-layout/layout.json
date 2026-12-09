@@ -528,6 +528,7 @@
     "config-removed-opencode-free.test.ts": "config",
     "config-commandcode-claude-pin.test.ts": "config", "config-opencode-zen-upgrade.test.ts": "config", "config-opencode-go-upgrade.test.ts": "config",
     "config-load-degrade.test.ts": "config",
+    "config-provider-models-load.test.ts": "config",
     "protocol-settings.test.ts": "config",
     "config-mutation-lock.test.ts": "config",
     "config-non-object-backup.test.ts": "config",

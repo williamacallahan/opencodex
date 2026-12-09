@@ -474,6 +474,13 @@ function capabilityRecord(value: unknown): value is Record<string, unknown> {
     && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 }
 
+/** `providers.<name>.models` is a list of model id strings; an `{ id }` object is not a model id. */
+export function providerModelsConfigError(value: unknown): string | null {
+  if (value === undefined) return null;
+  return Array.isArray(value) && value.every(item => typeof item === "string" && item.trim().length > 0)
+    ? null : "models must be an array of non-empty model id strings";
+}
+
 /** Provider-wide fallback; the same modality vocabulary as exact model declarations. */
 export function providerInputModalitiesConfigError(value: unknown): string | null {
   if (value === undefined) return null;

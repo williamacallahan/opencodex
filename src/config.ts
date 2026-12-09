@@ -175,6 +175,7 @@ import {
   sanitizeRetryOn429ForLoad,
   sanitizeAnthropicSidecarInstanceForLoad,
   sanitizeModelCostsForLoad,
+  sanitizeProviderModelsForLoad,
   sanitizeCapabilityDeclarationsForLoad,
   warnInheritedFastWireConflicts,
   warnDegradedTopLevelOptIns,
@@ -232,6 +233,7 @@ function loadConfigUnobserved(): OcxConfig {
     sanitizeRetryOn429ForLoad(parsed);
     sanitizeAnthropicSidecarInstanceForLoad(parsed);
     sanitizeModelCostsForLoad(parsed);
+    sanitizeProviderModelsForLoad(parsed);
     sanitizeCapabilityDeclarationsForLoad(parsed);
     const result = configSchema.safeParse(parsed);
     if (result.success) {

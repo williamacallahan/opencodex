@@ -33,6 +33,7 @@ import {
   sanitizeRetryOn429ForLoad,
   sanitizeCapabilityDeclarationsForLoad,
   sanitizeModelCostsForLoad,
+  sanitizeProviderModelsForLoad,
   sanitizeAutoReviewForLoad,
   degradedListenerWarnings,
   degradedReasoningRetentionWarning,
@@ -858,6 +859,7 @@ function configDiagnosticsFromText(raw: string, file?: { path: string; bytes: Ui
     sanitizeAutoReviewForLoad(parsed, warn);
     sanitizeRetryOn429ForLoad(parsed, warn);
     sanitizeModelCostsForLoad(parsed, warn);
+    sanitizeProviderModelsForLoad(parsed, warn);
     sanitizeCapabilityDeclarationsForLoad(parsed, warn);
     const result = configSchema.safeParse(parsed);
     if (result.success) {

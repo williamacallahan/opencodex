@@ -807,7 +807,7 @@
   "config-removed-opencode-free.test.ts": "config",
   "atomic-write-exclusive.test.ts": "config",
   "config-removed-opencode-free-preserve-failure.test.ts": "config",
-  "config-commandcode-claude-pin.test.ts": "config", "config-opencode-zen-upgrade.test.ts": "config", "config-opencode-go-upgrade.test.ts": "config", "config-load-degrade.test.ts": "config",
+  "config-commandcode-claude-pin.test.ts": "config", "config-opencode-zen-upgrade.test.ts": "config", "config-opencode-go-upgrade.test.ts": "config", "config-load-degrade.test.ts": "config", "config-provider-models-load.test.ts": "config",
   "protocol-settings.test.ts": "config", "config-mutation-lock.test.ts": "config",
   "config-non-object-backup.test.ts": "config", "config-ownership-uninstall.test.ts": "config", "config-ownership-concurrent-record.test.ts": "config", "config-ownership-removal.test.ts": "config", "config-ownership-witness-race.test.ts": "config",
   "config-rebase-provenance-writers.test.ts": "config", "config-save-boundary.test.ts": "config",

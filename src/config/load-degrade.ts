@@ -20,6 +20,7 @@ import {
   providerInputModalitiesConfigError,
   sanitizeModelCapabilitiesForLoad,
   modelDisplayNamesConfigError,
+  providerModelsConfigError,
 } from "./provider-validation";
 import { UPSTREAM_HOST_CIRCUIT_MAX_THRESHOLD } from "../codex/upstream-host-health";
 import { hardenSecretPath } from "../lib/windows-secret-acl";
@@ -433,6 +434,37 @@ export function sanitizeModelCostsForLoad(parsed: unknown, warn: (message: strin
       delete p.modelCosts;
       warn(`⚠️  config.json providers.${safeProviderName}.modelCosts has no valid rows left — removing the overlay`);
     }
+  }
+}
+
+/**
+ * Load-time degradation for a hand-written `providers.<name>.models` list. Model ids are
+ * strings; an `{ "id": ... }` entry made the dashboard Providers page throw while rendering it
+ * and made the Grok config sync fail on `modelId.trim`, so the entry is dropped with a warning
+ * that names its position. The management boundary rejects the same shape before it is written
+ * (providerManagementConfigError).
+ */
+export function sanitizeProviderModelsForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
+  if (!parsed || typeof parsed !== "object") return;
+  const providers = (parsed as Record<string, unknown>).providers;
+  if (!providers || typeof providers !== "object" || Array.isArray(providers)) return;
+  for (const [name, provider] of Object.entries(providers as Record<string, unknown>)) {
+    if (!provider || typeof provider !== "object" || Array.isArray(provider)) continue;
+    const p = provider as Record<string, unknown>;
+    if (providerModelsConfigError(p.models) === null) continue;
+    const safeProviderName = JSON.stringify(redactSecretString(name));
+    if (!Array.isArray(p.models)) {
+      const shape = typeof p.models;
+      delete p.models;
+      warn(`⚠️  config.json providers.${safeProviderName}.models (${shape}) must be an array of model id strings — ignoring it`);
+      continue;
+    }
+    const kept: string[] = [];
+    p.models.forEach((entry: unknown, index: number) => {
+      if (typeof entry === "string" && entry.trim().length > 0) { kept.push(entry); return; }
+      warn(`⚠️  config.json providers.${safeProviderName}.models[${index}] is ${entry === null ? "null" : typeof entry}, not a model id string — ignoring the entry; write the id as a plain string`);
+    });
+    p.models = kept;
   }
 }
 
