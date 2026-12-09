@@ -10,13 +10,13 @@ const INVALID_BYTES = '{"anthropic":{"accounts":[{"credential":{"refresh":"fixtu
 const credential = { access: "fixture-access", refresh: "fixture-refresh", expires: 2_000_000_000_000 };
 
 let home: TempHome;
-let info: ReturnType<typeof spyOn>;
-beforeEach(() => { home = createTempHome("ocx-auth-unreadable-"); info = spyOn(console, "info").mockImplementation(() => {}); });
-afterEach(() => { info.mockRestore(); home.remove(); });
+let errorLog: ReturnType<typeof spyOn>;
+beforeEach(() => { home = createTempHome("ocx-auth-unreadable-"); errorLog = spyOn(console, "error").mockImplementation(() => {}); });
+afterEach(() => { errorLog.mockRestore(); home.remove(); });
 
 const authPath = () => join(home.configDir, "auth.json");
 const quarantined = () => readdirSync(home.configDir).filter(name => name.startsWith("auth.json.invalid-"));
-const logged = () => info.mock.calls.map(call => String(call[0]));
+const logged = () => errorLog.mock.calls.map(call => String(call[0]));
 const unreadableLines = () => logged().filter(line => line.includes("OAuth account store unreadable"));
 /** Loads on separate milliseconds, the resolution of a quarantine file's name. */
 async function loadRepeatedly(times: number): Promise<void> {

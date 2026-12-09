@@ -183,9 +183,8 @@ function get(base: string, path: string, credential?: string, init: RequestInit 
 
 // The relay fixtures start real listeners over an empty or unreadable account store; each notice they print is listed.
 guardOperatorLogs({
-  info: [OAUTH_STORE_UNREADABLE_LINE],
   warn: [CODEX_POOL_REFRESH_TRANSIENT_LINE, LOCAL_CONTROL_SOCKET_PATH_LINE, APP_OWNED_MEMORY_OVER_BUDGET_LINE, CODEX_CATALOG_NOTICE_LINE],
-  error: [],
+  error: [OAUTH_STORE_UNREADABLE_LINE],
 });
 
 beforeEach(async () => {

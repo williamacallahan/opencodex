@@ -414,7 +414,7 @@ function reportUnreadableAuthStore(path: string, raw: string | undefined): void 
   if (quarantinedUnreadableAuthStore !== identity && backupInvalidConfig(path) !== null) quarantinedUnreadableAuthStore = identity;
   if (reportedUnreadableAuthStore === identity) return;
   reportedUnreadableAuthStore = identity;
-  logOAuthEvent("level=error OAuth account store unreadable; serving an empty pool", { reason });
+  logOAuthEvent("level=error OAuth account store unreadable; serving an empty pool", { reason }, "error");
 }
 
 type AuthStoreSignature = Pick<AuthStoreCacheEntry, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;
