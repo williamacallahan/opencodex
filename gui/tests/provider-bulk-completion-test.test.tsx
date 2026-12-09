@@ -291,3 +291,24 @@ test("the single and all-model probes share one in-flight guard, so neither can 
   expect(button("Test model")!.disabled).toBe(false);
   expect(host.querySelector("[role=alert]")).toBeNull();
 });
+
+test("focus returns to the Test all models button after Cancel and after Escape", async () => {
+  await render();
+  await act(async () => { button("Test all models")!.click(); });
+  expect(host.querySelector<HTMLButtonElement>(".pws-completion-bulk-actions button")!.disabled).toBe(true);
+  await act(async () => { dismissActionDialog(document); });
+  expect(document.activeElement).toBe(button("Test all models"));
+
+  await act(async () => { button("Test all models")!.click(); });
+  await act(async () => { document.querySelector("dialog.modal-overlay")!.dispatchEvent(new win.Event("cancel", { cancelable: true })); });
+  expect(actionDialogOpen(document)).toBe(false);
+  expect(requests).toHaveLength(0);
+  expect(document.activeElement).toBe(button("Test all models"));
+});
+
+test("focus returns to Disable failed models after the second consent is declined", async () => {
+  await render(); await runAll();
+  await act(async () => { button("Disable failed models (1)")!.click(); });
+  await act(async () => { dismissActionDialog(document); });
+  expect(document.activeElement).toBe(button("Disable failed models (1)"));
+});
