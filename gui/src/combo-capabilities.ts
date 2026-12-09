@@ -68,7 +68,7 @@ export function comboImageBlockedTargets(
   targets: ComboTarget[],
   models: ModelOption[],
 ): Array<{ provider: string; model: string }> {
-  return targets
-    .filter((target) => imageMemberKind(target, models) === "blocked")
-    .map((target) => ({ provider: target.provider.trim(), model: target.model.trim() }));
+  return targets.flatMap((target) => imageMemberKind(target, models) === "blocked"
+    ? [{ provider: target.provider.trim(), model: target.model.trim() }]
+    : []);
 }

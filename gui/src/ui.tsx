@@ -1,10 +1,11 @@
 /* Shared UI primitives built on the design-system classes in styles.css. */
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { IconCheck, IconAlert } from "./icons";
 import { IconChevron } from "./icons";
 import { computeSelectMenuStyle } from "./select-position";
 import { cn } from "./lib/utils";
+import { SelectFormProxy, SelectListbox } from "./select-listbox";
 
 /**
  * `label` is the accessible name. It is NOT rendered by default, which is correct
@@ -340,36 +341,20 @@ export function Select({
   // and silently drop the second update, so the dropdown is not rendered (and the
   // option buttons are disabled) whenever `disabled` is true.
   const dropdown = open && !disabled ? (
-    <div
-      ref={menuRef}
-      id={listboxId}
+    <SelectListbox
+      menuRef={menuRef}
+      listboxId={listboxId}
       className={`select-dropdown${portal ? " select-dropdown-portal" : ""}${!portal && align === "right" ? " select-dropdown-right" : ""}${!portal && placement === "right" ? " select-dropdown-beside" : ""}`}
-      role="listbox"
-      aria-label={label}
+      label={label}
       style={portal ? { ...menuStyle, zIndex: 60, ...dropdownStyle } : dropdownStyle}
-    >
-      {options.map((o, index) => (
-        <button
-          key={o.value}
-          id={optionId(index)}
-          type="button"
-          role="option"
-          tabIndex={-1}
-          disabled={disabled || o.disabled}
-          aria-disabled={o.disabled || undefined}
-          aria-selected={o.value === value}
-          data-value={o.value}
-          className={cn(
-            "select-option",
-            o.value === value && "active",
-            index === activeIndex && "select-option-active",
-            o.disabled && "cursor-default opacity-45",
-          )}
-          onMouseEnter={() => { if (!o.disabled) setHighlightIndex(index); }}
-          onClick={() => selectIndex(index)}
-        >{o.label}</button>
-      ))}
-    </div>
+      options={options}
+      value={value}
+      activeIndex={activeIndex}
+      disabled={disabled}
+      optionId={optionId}
+      onHighlight={setHighlightIndex}
+      onPick={selectIndex}
+    />
   ) : null;
 
   return (
@@ -412,21 +397,7 @@ export function Select({
         <IconChevron style={{ flexShrink: 0, width: 12, height: 12, color: "var(--muted)", transform: open ? "rotate(90deg)" : "none", transition: "transform .12s" }} />
       </button>
       {(required || name !== undefined) && (
-        // Keeps native constraint validation (`required` blocks submit) and form submission
-        // (`name`) for a button-based control. Invisible and out of the tab order; when the
-        // browser focuses it to report "please select", focus moves on to the trigger.
-        <input
-          className="select-form-proxy"
-          tabIndex={-1}
-          aria-hidden="true"
-          name={name}
-          required={required}
-          disabled={disabled}
-          value={value}
-          onChange={() => {}}
-          onFocus={() => triggerRef.current?.focus()}
-          style={{ position: "absolute", left: 0, bottom: 0, width: "100%", height: 1, opacity: 0, pointerEvents: "none", border: 0, padding: 0, margin: 0 }}
-        />
+        <SelectFormProxy name={name} required={required} disabled={disabled} value={value} onFocus={() => triggerRef.current?.focus()} />
       )}
       {portal ? (dropdown && createPortal(dropdown, document.body)) : dropdown}
     </div>
@@ -437,10 +408,10 @@ export function Select({
 function SelectPopup({ open, onOpenChange, trigger, label, children, initialFocusRef, width = 354, maxHeight = 520, className, onKeyDown }: {
   open: boolean; onOpenChange: (open: boolean) => void; trigger: ReactNode; label: string; children: ReactNode;
   initialFocusRef?: React.RefObject<HTMLElement | null>; width?: number; maxHeight?: number; className?: string;
-  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLElement>) => void;
 }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const popupRef = useRef<HTMLDivElement>(null);
+  const popupRef = useRef<HTMLDialogElement>(null);
   const [inDialog, setInDialog] = useState(false);
   const [position, setPosition] = useState<CSSProperties>({});
   const id = useId();
@@ -456,17 +427,18 @@ function SelectPopup({ open, onOpenChange, trigger, label, children, initialFocu
     window.addEventListener("scroll", update, true);
     return () => { window.removeEventListener("resize", update); window.removeEventListener("scroll", update, true); };
   }, [open, width, maxHeight, initialFocusRef]);
+  const closeOutside = useEffectEvent(() => onOpenChange(false));
   useEffect(() => {
     if (!open) return;
     const outside = (event: Event) => {
       const target = event.target as Node;
-      if (!triggerRef.current?.contains(target) && !popupRef.current?.contains(target)) onOpenChange(false);
+      if (!triggerRef.current?.contains(target) && !popupRef.current?.contains(target)) closeOutside();
     };
     document.addEventListener("mousedown", outside);
     document.addEventListener("focusin", outside);
     return () => { document.removeEventListener("mousedown", outside); document.removeEventListener("focusin", outside); };
-  }, [open, onOpenChange]);
-  const popup = open ? <div ref={popupRef} id={id} role="dialog" aria-label={label}
+  }, [open]);
+  const popup = open ? <dialog ref={popupRef} open id={id} aria-label={label}
     className={cn("select-dropdown select-dropdown-portal", className)}
     style={inDialog ? { position: "absolute", top: "calc(100% + 4px)", left: 0, width: `min(${width}px, calc(100vw - 16px))`, maxHeight } : { ...position, width: `min(${width}px, calc(100vw - 16px))`, zIndex: "var(--z-popover)" }}
     onKeyDown={event => {
@@ -474,7 +446,7 @@ function SelectPopup({ open, onOpenChange, trigger, label, children, initialFocu
       onKeyDown?.(event);
     }}>
     {children}
-  </div> : null;
+  </dialog> : null;
   return <div className="custom-select" style={{ position: "relative", display: "inline-block" }}>
     <button ref={triggerRef} type="button" className="select-trigger" aria-haspopup="dialog" aria-expanded={open}
       aria-controls={open ? id : undefined} onClick={() => { setInDialog(Boolean(triggerRef.current?.closest("dialog"))); onOpenChange(!open); }}>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import type { TFn } from "../i18n/shared";
 import { computeSelectMenuStyle } from "../select-position";
 import { VISION_TIMEOUT_MS_MAX, VISION_TIMEOUT_MS_MIN } from "./dashboard-shared";
@@ -21,7 +21,7 @@ export function VisionAdvancedPopover({ t, open, triggerRef, onClose, maxValue, 
   commitMaxDescriptions: (raw?: string) => void;
   commitTimeout: (raw?: string) => void;
 }) {
-  const panelRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDialogElement>(null);
   const firstInputRef = useRef<HTMLInputElement>(null);
   const [style, setStyle] = useState<CSSProperties | undefined>();
 
@@ -50,6 +50,9 @@ export function VisionAdvancedPopover({ t, open, triggerRef, onClose, maxValue, 
     };
   }, [open, reposition, maxInvalid, timeoutInvalid]);
 
+  // Dismissal reads the latest handler without re-registering the document listeners.
+  const dismiss = useEffectEvent(() => onClose());
+
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -61,24 +64,24 @@ export function VisionAdvancedPopover({ t, open, triggerRef, onClose, maxValue, 
         activeElement.blur();
       }
 
-      onClose();
+      dismiss();
     };
     document.addEventListener("mousedown", onPointerDown);
     return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [open, onClose, triggerRef]);
+  }, [open, triggerRef]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        dismiss();
         triggerRef.current?.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose, triggerRef]);
+  }, [open, triggerRef]);
   useEffect(() => {
     if (!open) return;
     firstInputRef.current?.focus();
@@ -87,7 +90,7 @@ export function VisionAdvancedPopover({ t, open, triggerRef, onClose, maxValue, 
   if (!open) return null;
 
   return (
-    <div ref={panelRef} id="dash-vision-advanced-popover" className="dash-vision-advanced-popover" role="dialog" aria-modal="false"
+    <dialog ref={panelRef} open id="dash-vision-advanced-popover" className="dash-vision-advanced-popover"
       aria-label={t("dash.visionAdvancedPopover") as string}
       style={{ ...style, zIndex: 60 }}>
       <div className="dash-vision-advanced-popover-title">{t("dash.visionAdvancedPopover")}</div>
@@ -170,6 +173,6 @@ export function VisionAdvancedPopover({ t, open, triggerRef, onClose, maxValue, 
           </span>
         )}
       </label>
-    </div>
+    </dialog>
   );
 }

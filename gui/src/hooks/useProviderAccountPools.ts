@@ -1125,7 +1125,7 @@ export function useProviderAccountPools(deps: {
   };
 
   const oauthCardProviders = useMemo(
-    () => config ? Object.entries(config.providers).filter(([, p]) => p.authMode === "oauth").map(([n]) => n) : [],
+    () => config ? Object.entries(config.providers).flatMap(([n, p]) => (p.authMode === "oauth" ? [n] : [])) : [],
     [config],
   );
   useEffect(() => {
@@ -1143,7 +1143,7 @@ export function useProviderAccountPools(deps: {
   }, [apiBase, fetchAccountSets, oauthCardProviders, serverIdentity]);
 
   const keyCardProviders = useMemo(
-    () => config ? Object.entries(config.providers).filter(([, p]) => p.hasApiKey && p.authMode !== "oauth" && p.authMode !== "forward").map(([n]) => n) : [],
+    () => config ? Object.entries(config.providers).flatMap(([n, p]) => (p.hasApiKey && p.authMode !== "oauth" && p.authMode !== "forward" ? [n] : [])) : [],
     [config],
   );
   useEffect(() => {

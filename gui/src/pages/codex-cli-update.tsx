@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef } from "react";
 import { useT, type TFn, type TKey } from "../i18n/shared";
 import { SESSION_CHANGED_EVENT } from "../api";
 import { isConnectedRuntime, standaloneApiTargets } from "../api-targets";
@@ -8,6 +8,7 @@ import {
   applyCodexCliUpdate, canApply, codexCliApplyCommand, codexCliStatusCommand, CodexCliUpdateError, newCodexCliRequestId, fetchCodexCliUpdateJob, fetchCodexCliUpdatePlan, isTerminalJob,
   type CodexCliUpdateJobView, type CodexCliUpdatePlanView,
 } from "../codex-cli-update-api";
+import { codexCliUpdateReducer, INITIAL_CODEX_CLI_UPDATE_STATE } from "./codex-cli-update-state";
 
 /*
  * Codex CLI update (#2811): a read-only Check, then one explicitly confirmed Apply of exactly the
@@ -56,20 +57,9 @@ function sessionLabel(plan: CodexCliUpdatePlanView, t: TFn): string {
   }
 }
 
-type ApplyFailure = { code: string; retryable: boolean };
-type PollFailure = "job_not_found" | "job_state_unavailable";
-
 function CodexCliUpdatePanel({ apiBase }: { apiBase: string }) {
   const t = useT();
-  const [checking, setChecking] = useState(false);
-  const [plan, setPlan] = useState<CodexCliUpdatePlanView | null>(null);
-  const [planError, setPlanError] = useState<string | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [job, setJob] = useState<CodexCliUpdateJobView | null>(null);
-  const [applyFailure, setApplyFailure] = useState<ApplyFailure | null>(null);
-  const [pollFailure, setPollFailure] = useState<PollFailure | null>(null);
-  const [pairing, setPairing] = useState(false);
+  const [{ checking, plan, planError, confirmed, applying, job, applyFailure, pollFailure, pairing }, dispatch] = useReducer(codexCliUpdateReducer, INITIAL_CODEX_CLI_UPDATE_STATE);
   // One generation per Check: a response from an older Check, apply or poll is dropped.
   const generation = useRef(0);
   const controllers = useRef(new Set<AbortController>());
@@ -88,7 +78,7 @@ function CodexCliUpdatePanel({ apiBase }: { apiBase: string }) {
 
   useEffect(() => {
     // A changed session (pairing, sign-out) withdraws the operator's confirmation.
-    const onSession = () => setConfirmed(false);
+    const onSession = () => dispatch({ type: "confirmationSet", confirmed: false });
     const gen = generation;
     window.addEventListener(SESSION_CHANGED_EVENT, onSession);
     return () => { window.removeEventListener(SESSION_CHANGED_EVENT, onSession); gen.current++; abortAll(); };
@@ -104,12 +94,12 @@ function CodexCliUpdatePanel({ apiBase }: { apiBase: string }) {
       try {
         current = await fetchCodexCliUpdateJob(apiBase, current.jobId, controller.signal);
         failures = 0;
-        if (generation.current === gen) setJob(current);
+        if (generation.current === gen) dispatch({ type: "jobPolled", job: current });
       } catch (error) {
         if (generation.current !== gen || controller.signal.aborted) return;
         const code = error instanceof CodexCliUpdateError ? error.code : "job_state_unavailable";
-        if (code === "job_not_found") { setPollFailure("job_not_found"); return; }
-        if (++failures >= POLL_READ_FAILURES) { setPollFailure("job_state_unavailable"); return; }
+        if (code === "job_not_found") { dispatch({ type: "pollFailed", failure: "job_not_found" }); return; }
+        if (++failures >= POLL_READ_FAILURES) { dispatch({ type: "pollFailed", failure: "job_state_unavailable" }); return; }
       } finally {
         controllers.current.delete(controller);
       }
@@ -119,20 +109,19 @@ function CodexCliUpdatePanel({ apiBase }: { apiBase: string }) {
   const check = useCallback(async () => {
     const gen = ++generation.current;
     abortAll();
-    setChecking(true); setPlan(null); setPlanError(null); setConfirmed(false); setJob(null);
-    setApplyFailure(null); setPollFailure(null); setPairing(false); setApplying(false);
+    dispatch({ type: "checkStarted" });
     requestId.current = null;
     const controller = track();
     try {
       const next = await fetchCodexCliUpdatePlan(apiBase, controller.signal);
-      if (generation.current === gen) setPlan(next);
+      if (generation.current === gen) dispatch({ type: "planLoaded", plan: next });
     } catch (error) {
       if (generation.current === gen && !controller.signal.aborted) {
-        setPlanError(error instanceof CodexCliUpdateError ? error.code : "plan_unavailable");
+        dispatch({ type: "planFailed", code: error instanceof CodexCliUpdateError ? error.code : "plan_unavailable" });
       }
     } finally {
       controllers.current.delete(controller);
-      if (generation.current === gen) setChecking(false);
+      if (generation.current === gen) dispatch({ type: "checkFinished" });
     }
   }, [apiBase, abortAll, track]);
 
@@ -140,23 +129,20 @@ function CodexCliUpdatePanel({ apiBase }: { apiBase: string }) {
     if (!plan || !canApply(plan, confirmed) || applying || job) return;
     const gen = generation.current;
     requestId.current ??= newCodexCliRequestId();
-    if (!requestId.current) { setApplyFailure({ code: "request_id_unavailable", retryable: false }); return; }
-    setApplying(true); setApplyFailure(null);
+    if (!requestId.current) { dispatch({ type: "applyRefused", failure: { code: "request_id_unavailable", retryable: false } }); return; }
+    dispatch({ type: "applyStarted" });
     const controller = track();
     try {
       const admitted = await applyCodexCliUpdate(apiBase, { requestId: requestId.current, planId: plan.planId! }, controller.signal);
       if (generation.current !== gen) return;
-      setJob(admitted);
-      setApplying(false);
+      dispatch({ type: "jobAdmitted", job: admitted });
       await poll(admitted, gen);
     } catch (error) {
       if (generation.current !== gen || controller.signal.aborted) return;
       const failure = error instanceof CodexCliUpdateError
         ? { code: error.code, retryable: error.retryable }
         : { code: "network", retryable: true };
-      setApplyFailure(failure);
-      if (failure.code === "local_dashboard_confirmation_required") setPairing(true);
-      setApplying(false);
+      dispatch({ type: "applyFailed", failure, pairing: failure.code === "local_dashboard_confirmation_required" });
     } finally {
       controllers.current.delete(controller);
     }
@@ -207,7 +193,7 @@ function CodexCliUpdatePanel({ apiBase }: { apiBase: string }) {
           <legend>{t("codexCliUpdate.apply")}</legend>
           <p className="m-0">{t("codexCliUpdate.ready")}</p>
           <label className="row">
-            <input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />
+            <input type="checkbox" checked={confirmed} onChange={event => dispatch({ type: "confirmationSet", confirmed: event.target.checked })} />
             {t("codexCliUpdate.confirm")}
           </label>
           <div className="row" style={{ gap: "var(--space-2)" }}>
@@ -233,7 +219,7 @@ function CodexCliUpdatePanel({ apiBase }: { apiBase: string }) {
         <div className="acc-desktop__card">
           <ConnectPairingForm local target={standaloneApiTargets(apiBase).machine}
             onConnected={() => undefined}
-            onCommitted={() => { setPairing(false); setApplyFailure(null); setConfirmed(false); }} />
+            onCommitted={() => dispatch({ type: "pairingCommitted" })} />
         </div>
       )}
       {job && (

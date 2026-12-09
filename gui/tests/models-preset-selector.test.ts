@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { en } from "../src/i18n/en";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
 /**
  * #2465: the provider header gains a Preset / All segmented control. Custom is a STATE that
@@ -7,7 +8,7 @@ import { en } from "../src/i18n/en";
  * the current mode must never be ambiguous.
  */
 test("the preset selector reuses the existing segmented control, not a new visual language", async () => {
-  const src = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const src = await readModelsPageSource();
   // Same classes the v1/default/v2 selector already uses, so the header keeps one control
   // vocabulary instead of gaining a second look.
   expect(src).toContain('aria-label={t("models.presetLabel")}');
@@ -17,14 +18,14 @@ test("the preset selector reuses the existing segmented control, not a new visua
 });
 
 test("only providers with a shipped preset get the control", async () => {
-  const src = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const src = await readModelsPageSource();
   // A provider with nothing to curate would otherwise show a dead switch.
-  expect(src).toContain("const preset = presets[provider];");
-  expect(src).toContain("if (!preset) return null;");
+  expect(src).toContain("const preset = presetApi.presets[provider];");
+  expect(src).toContain("{preset && <ModelPresetControl");
 });
 
 test("switching away from a custom selection confirms first", async () => {
-  const src = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const src = await readModelsPageSource();
   expect(src).toContain("models.presetConfirmReplace");
   expect(src).toMatch(/mode === "preset" && preset\.mode === "custom"/);
 });

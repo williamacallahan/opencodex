@@ -31,7 +31,9 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
   const [stream, setStream] = useState<LogStream>("provider");
   const [entries, setEntries] = useState<import("./debug-shared").DebugLogEntry[]>([]);
   const [follow, setFollow] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  // Overlapping reads share the indicator, so it follows the count of reads still in flight.
+  const [inFlightReads, setInFlightReads] = useState(0);
+  const refreshing = inFlightReads > 0;
   const afterRef = useRef(0);
   const mutationGenerationRef = useRef(0);
   const logGenerationRef = useRef(0);
@@ -110,7 +112,7 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
       }
       return;
     }
-    setRefreshing(true);
+    setInFlightReads(count => count + 1);
     try {
       const params = new URLSearchParams({ limit: "500" });
       if (!initial && afterRef.current > 0) params.set("after", String(afterRef.current));
@@ -124,7 +126,7 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
     } catch {
       /* ignore abort / network */
     } finally {
-      if (generation === logGenerationRef.current) setRefreshing(false);
+      setInFlightReads(count => count - 1);
     }
   }, [logsPath, streamEnabled]);
 

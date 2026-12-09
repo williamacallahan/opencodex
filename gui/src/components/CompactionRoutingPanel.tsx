@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { useT, type TKey } from "../i18n/shared";
 import { IconAlert } from "../icons";
 import { Select } from "../ui";
@@ -102,6 +102,48 @@ function endpointLabel(name: string, hosts: ReadonlyMap<string, string>): string
   return host ? `${name} (${host})` : name;
 }
 
+type Draft = { model: string; effort: string; triggers: string; scope: string; sources: string[] };
+type DraftAction =
+  | { type: "accepted"; value: Setting }
+  | { type: "model"; value: string }
+  | { type: "effort"; value: string }
+  | { type: "triggers"; value: string }
+  | { type: "scope"; value: string }
+  | { type: "sourceToggled"; selector: string };
+
+const EMPTY_DRAFT: Draft = { model: "", effort: "", triggers: "manual", scope: "all", sources: [] };
+
+function draftReducer(draft: Draft, action: DraftAction): Draft {
+  switch (action.type) {
+    case "accepted":
+      return {
+        model: action.value?.model ?? "",
+        effort: action.value?.reasoningEffort ?? "",
+        triggers: triggersToChoice(action.value?.triggers),
+        scope: action.value?.sourceModels ? "selected" : "all",
+        sources: action.value?.sourceModels ?? [],
+      };
+    case "model":
+      // Clearing the model returns the dependent choices to their defaults.
+      return action.value
+        ? { ...draft, model: action.value }
+        : { ...draft, model: "", effort: "", triggers: "manual", scope: "all", sources: [] };
+    case "effort":
+      return { ...draft, effort: action.value };
+    case "triggers":
+      return { ...draft, triggers: action.value };
+    case "scope":
+      return { ...draft, scope: action.value };
+    case "sourceToggled":
+      return {
+        ...draft,
+        sources: draft.sources.includes(action.selector)
+          ? draft.sources.filter(entry => entry !== action.selector)
+          : [...draft.sources, action.selector],
+      };
+  }
+}
+
 export default function CompactionRoutingPanel(props: { apiBase: string; models: ModelInfo[]; providers?: Array<{ name: string; baseUrl: string }> }) {
   return <CompactionRoutingControls key={props.apiBase} {...props} />;
 }
@@ -109,11 +151,8 @@ export default function CompactionRoutingPanel(props: { apiBase: string; models:
 function CompactionRoutingControls({ apiBase, models, providers: providerList = [] }: { apiBase: string; models: ModelInfo[]; providers?: Array<{ name: string; baseUrl: string }> }) {
   const t = useT();
   const [saved, setSaved] = useState<Setting | undefined>(undefined);
-  const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("");
-  const [triggers, setTriggers] = useState("manual");
-  const [scope, setScope] = useState("all");
-  const [sources, setSources] = useState<string[]>([]);
+  const [draft, dispatchDraft] = useReducer(draftReducer, EMPTY_DRAFT);
+  const { model, effort, triggers, scope, sources } = draft;
   const [sourceQuery, setSourceQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -124,17 +163,11 @@ function CompactionRoutingControls({ apiBase, models, providers: providerList = 
 
   const accept = useCallback((value: Setting) => {
     setSaved(value);
-    setModel(value?.model ?? "");
-    setEffort(value?.reasoningEffort ?? "");
-    setTriggers(triggersToChoice(value?.triggers));
-    setScope(value?.sourceModels ? "selected" : "all");
-    setSources(value?.sourceModels ?? []);
+    dispatchDraft({ type: "accepted", value });
   }, []);
 
   const toggleSource = (selector: string) => {
-    setSources(current => current.includes(selector)
-      ? current.filter(entry => entry !== selector)
-      : [...current, selector]);
+    dispatchDraft({ type: "sourceToggled", selector });
     setFeedback(null);
   };
 
@@ -200,8 +233,9 @@ function CompactionRoutingControls({ apiBase, models, providers: providerList = 
     } catch {
       if (active.current && pending.current === request) setFeedback("failed");
     } finally {
+      // Unconditional so a superseded request (an API base change) cannot leave the controls disabled.
+      setBusy(false);
       request.clear();
-      if (active.current && pending.current === request) setBusy(false);
       if (pending.current === request) pending.current = null;
     }
   };
@@ -248,7 +282,11 @@ function CompactionRoutingControls({ apiBase, models, providers: providerList = 
   // an ordinary provider named "combo" — worse than the alias gap this fixes.
   const isCombo = comboTargets !== undefined || model.startsWith(comboModelId(""));
   const namespace = model.slice(0, Math.max(model.indexOf("/"), 0));
-  const endpointHosts = new Map(providerList.map(entry => [entry.name, hostOf(entry.baseUrl)] as const).filter(([, host]) => host));
+  const endpointHosts = new Map<string, string>();
+  for (const entry of providerList) {
+    const host = hostOf(entry.baseUrl);
+    if (host) endpointHosts.set(entry.name, host);
+  }
   const provider = isCombo ? "" : endpointLabel(namespace || model, endpointHosts);
   const providers = comboTargets?.map(name => endpointLabel(name, endpointHosts)).join(", ") || t("compactionRouting.comboProvidersUnknown");
   const routesAutomatic = triggers !== "manual";
@@ -283,28 +321,28 @@ function CompactionRoutingControls({ apiBase, models, providers: providerList = 
             <label className="field-label" htmlFor="compaction-routing-model">{t("compactionRouting.model")}</label>
             <Select id="compaction-routing-model" value={model} options={options} disabled={disabled}
               label={t("compactionRouting.model")}
-              onChange={value => { setModel(value); if (!value) { setEffort(""); setTriggers("manual"); setScope("all"); setSources([]); } setFeedback(null); }} />
+              onChange={value => { dispatchDraft({ type: "model", value }); setFeedback(null); }} />
           </div>
           <div className="compaction-field">
             <label className="field-label" htmlFor="compaction-routing-triggers">{t("compactionRouting.triggers")}</label>
             <Select id="compaction-routing-triggers" value={triggers} disabled={disabled || !model} align="right"
               label={t("compactionRouting.triggers")}
               options={TRIGGER_CHOICES.map(value => ({ value, label: t(TRIGGER_LABELS[value]!) }))}
-              onChange={value => { setTriggers(value); setFeedback(null); }} />
+              onChange={value => { dispatchDraft({ type: "triggers", value }); setFeedback(null); }} />
           </div>
           <div className="compaction-field">
             <label className="field-label" htmlFor="compaction-routing-sources">{t("compactionRouting.sources")}</label>
             <Select id="compaction-routing-sources" value={scope} disabled={disabled || !model} align="right"
               label={t("compactionRouting.sources")}
               options={SCOPE_CHOICES.map(value => ({ value, label: t(SCOPE_LABELS[value]!) }))}
-              onChange={value => { setScope(value); setFeedback(null); }} />
+              onChange={value => { dispatchDraft({ type: "scope", value }); setFeedback(null); }} />
           </div>
           <div className="compaction-field">
             <label className="field-label" htmlFor="compaction-routing-effort">{t("compactionRouting.effort")}</label>
             <Select id="compaction-routing-effort" value={effort} disabled={disabled || !model} align="right"
               label={t("compactionRouting.effort")}
               options={[{ value: "", label: t("compactionRouting.currentEffort") }, ...EFFORTS.map(value => ({ value, label: t(`models.reasoningEffort.${value}` as TKey) }))]}
-              onChange={value => { setEffort(value); setFeedback(null); }} />
+              onChange={value => { dispatchDraft({ type: "effort", value }); setFeedback(null); }} />
           </div>
           <button type="button" className="btn btn-primary btn-sm" disabled={disabled || !dirty || scopeEmpty} onClick={() => { void save(); }}>
             {busy ? t("common.saving") : t("common.save")}

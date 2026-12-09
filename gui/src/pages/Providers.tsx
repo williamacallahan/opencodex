@@ -1,236 +1,42 @@
 import { useTargetOAuthState } from "./use-target-oauth-state";
-import { readUsageResponseJson, usageSummary30dResourceKey } from "../usage-summary-resource";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import ProviderWorkspaceShell, { type AddProviderIntent } from "../components/provider-workspace/ProviderWorkspaceShell";
-import ProviderDetails from "../components/provider-workspace/ProviderDetails";
+import ProviderWorkspaceShell from "../components/provider-workspace/ProviderWorkspaceShell";
+import { ProviderDetailSlot } from "./providers-detail-slot";
 import type { ProviderAuthHandlers } from "../components/provider-workspace/types";
-import { matchingWorkspacePreset, type CatalogPreset } from "../components/provider-catalog/provider-presets";
-import { isAccountProvider, type WorkspaceProvider } from "../provider-workspace/catalog";
-import { ensureOpenAiProvider, openAiAccountProviderState, OpenAiEnableError } from "../provider-payload";
+import { type WorkspaceProvider } from "../provider-workspace/catalog";
 import { oauthTosRisk } from "../oauth-tos-risk";
-import { ToastNotice, type NoticeTone } from "../ui";
+import { ToastNotice } from "../ui";
 import { IconPlus } from "../icons";
 import { useT } from "../i18n/shared";
-import { useProviderAccountPools, type AccountSelectionTarget } from "../hooks/useProviderAccountPools";
+import { useProviderAccountPools } from "../hooks/useProviderAccountPools";
 import { useCodexAccountPool } from "../hooks/useCodexAccountPool";
 import { CodexCreditsVisibilityContext } from "../hooks/useCodexCreditsVisibility";
 import { useJsonConfigEditor } from "../hooks/useJsonConfigEditor";
 import { createProviderDraftStore, providerDraftTargetLabel } from "../provider-workspace/target-drafts";
 import { useLegacyTargetPreflightNotice } from "./use-legacy-target-preflight-notice";
-import { useKeyedClientResource } from "../client-resource";
 import { readSessionListCache } from "../session-list-cache";
 import type { ProvidersConfig } from "./providers-shared";
 import { useProvidersOAuth } from "./use-providers-oauth";
 import { useProvidersCrud } from "./use-providers-crud";
+import { useTargetProvidersConfig } from "./use-target-providers-config";
+import { useProviderCatalogWarmup } from "./use-provider-catalog-warmup";
+import { useKiroDeviceFinalSettlement, useProvidersBootstrap } from "./use-providers-lifecycle";
+import { useProviderRosterSync } from "./use-provider-roster-sync";
+import { useOauthStatusWithCodex } from "./use-oauth-status-with-codex";
+import { ProvidersBootState } from "./providers-boot-state";
+import { useCodexCreditsVisibilityValue } from "./use-codex-credits-visibility-value";
+import { useProvidersModalActions } from "./use-providers-modal-actions";
+import { useProvidersDialogState } from "./use-providers-dialog-state";
+import { useProviderAccountLogin } from "./use-provider-account-login";
+import { useProviderQuotaRefreshers } from "./use-provider-quota-refreshers";
+import { useProviderStatusNotice } from "./use-provider-status-notice";
 import { useProvidersFetch } from "./use-providers-fetch";
+import { useQuotaRefreshCoordinator } from "./use-quota-refresh-coordinator";
 import { ProvidersPageModals } from "./providers-page-modals";
-import { buildAccountLoginStatus, buildAddModalAccountRows } from "./providers-page-utils";
-import type { CodexAccountMutationCompletion } from "../codex-account-mutation";
+import { buildAccountLoginStatus, buildAddModalAccountRows, buildModelsNoticeProps, buildShellJsonEditor } from "./providers-page-utils";
 import { useProviderModelsNotice } from "./use-provider-models-notice";
-import { navigateHash } from "../hash-routing";
-import { jevAutoCreateHash } from "../app-routing";
-import { canCreateJevAutoFrom } from "../jev-decision-service";
 import { useProviderSettingsDeepLink } from "./providers-deep-link";
-import { subscribeKiroDeviceFinal } from "../kiro-device-login-finalizer";
 import type { BrowserLaunch } from "../oauth-browser-launch";
-import { anthropicInstanceRowShapeMatches } from "../../../src/providers/anthropic-instance-id";
-
-/** The page's real refresh tickets: only the captured report epoch and account read can settle them. */
-// oxlint-disable-next-line react/only-export-components -- keep the page-owned coordinator and its direct race tests in the authorized owner.
-export function useQuotaRefreshCoordinator(apiBase: string) {
-  const [quotaRefresh, setQuotaRefresh] = useState({ epoch: 0, force: false });
-  const epochRef = useRef(0);
-  const mountedRef = useRef(true);
-  const ticketsRef = useRef(new Map<number, {
-    resolve: (ok: boolean) => void;
-    accounts?: boolean;
-    report?: boolean;
-  }>());
-  const cancelTickets = useCallback(() => {
-    for (const ticket of ticketsRef.current.values()) ticket.resolve(false);
-    ticketsRef.current.clear();
-  }, []);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; cancelTickets(); };
-  }, [apiBase, cancelTickets]);
-  const invalidateProviderQuotas = useCallback((force = false) => {
-    cancelTickets();
-    const epoch = ++epochRef.current;
-    if (mountedRef.current) setQuotaRefresh({ epoch, force });
-    return epoch;
-  }, [cancelTickets]);
-  const finish = useCallback((epoch: number, part: "accounts" | "report", ok: boolean) => {
-    const ticket = ticketsRef.current.get(epoch);
-    if (!ticket || !mountedRef.current) return;
-    ticket[part] = ok;
-    if (ticket.accounts !== undefined && ticket.report !== undefined) {
-      ticketsRef.current.delete(epoch);
-      ticket.resolve(ticket.accounts && ticket.report);
-    }
-  }, []);
-  const settleQuotaRefresh = useCallback((ok: boolean, epoch: number) => finish(epoch, "report", ok), [finish]);
-  const beginQuotaRefresh = useCallback((readAccounts?: () => Promise<boolean>): Promise<boolean> => {
-    if (!mountedRef.current) return Promise.resolve(false);
-    const epoch = invalidateProviderQuotas(true);
-    const settled = new Promise<boolean>(resolve => {
-      ticketsRef.current.set(epoch, { resolve, accounts: readAccounts ? undefined : true });
-    });
-    if (readAccounts) {
-      void Promise.resolve().then(readAccounts).then(
-        ok => finish(epoch, "accounts", ok),
-        () => finish(epoch, "accounts", false),
-      );
-    }
-    return settled;
-  }, [finish, invalidateProviderQuotas]);
-  return { quotaRefresh, invalidateProviderQuotas, settleQuotaRefresh, beginQuotaRefresh };
-}
-
-/** One authenticated SSE connection, with bounded reconnect backoff and scheduler recovery. */
-function useAccountSelectionEvents(
-  apiBase: string,
-  targetKey: string,
-  enabled: boolean,
-  refresh: (target?: AccountSelectionTarget) => Promise<boolean>,
-): { recover: () => void; isHealthy: () => boolean } {
-  const refreshRef = useRef(refresh);
-  useLayoutEffect(() => { refreshRef.current = refresh; });
-  const recoverRef = useRef<() => void>(() => {});
-  const isHealthyRef = useRef<() => boolean>(() => false);
-  useEffect(() => {
-    if (!enabled) {
-      isHealthyRef.current = () => false;
-      return;
-    }
-    let stopped = false;
-    let retryTimer: ReturnType<typeof window.setTimeout> | null = null;
-    let retryDelay = 250;
-    type Connection = { controller: AbortController; reader?: ReadableStreamDefaultReader<Uint8Array>; lastActivity: number; openedAt?: number };
-    let connection: Connection | null = null;
-    const clearRetry = () => {
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-      retryTimer = null;
-    };
-    const close = (current: Connection) => {
-      current.controller.abort();
-      void current.reader?.cancel().catch(() => {});
-    };
-    const connect = () => {
-      if (stopped || connection) return;
-      clearRetry();
-      const current: Connection = { controller: new AbortController(), lastActivity: Date.now() };
-      connection = current;
-      void (async () => {
-        try {
-          // Native EventSource cannot send the session/relay headers installed by api.ts.
-          const response = await fetch(`${apiBase}/api/accounts/events`, {
-            signal: current.controller.signal, credentials: "same-origin", headers: { Accept: "text/event-stream" },
-          });
-          if (!response.ok || !response.headers.get("content-type")?.includes("text/event-stream") || !response.body) {
-            throw new Error("Account selection stream unavailable");
-          }
-          if (stopped || current.controller.signal.aborted) { await response.body.cancel(); return; }
-          const reader = response.body.getReader();
-          current.reader = reader;
-          current.openedAt = Date.now();
-          current.lastActivity = current.openedAt;
-          const decoder = new TextDecoder();
-          const revisions = new Map<string, number>();
-          const pending = new Map<string, AccountSelectionTarget>();
-          let refreshAll = false;
-          let queued = false;
-          const flush = () => {
-            if (queued) return;
-            queued = true;
-            void Promise.resolve().then(async () => {
-              queued = false;
-              if (stopped || current.controller.signal.aborted) return;
-              const targets = refreshAll ? [undefined] : [...pending.values()];
-              refreshAll = false;
-              pending.clear();
-              await Promise.all(targets.map(target => refreshRef.current(target)));
-            }).catch(() => { /* The recovery tick retries failed invalidation reads. */ });
-          };
-          let buffer = "";
-          let event = "";
-          let data: string[] = [];
-          let frameSize = 0;
-          const dispatch = () => {
-            let value: { provider?: unknown; kind?: unknown; revision?: unknown };
-            try { value = JSON.parse(data.join("\n")) as typeof value; } catch { return; }
-            if (!value || typeof value !== "object" || typeof value.revision !== "number" || !Number.isSafeInteger(value.revision) || value.revision < 0) return;
-            if (event === "ready") {
-              revisions.clear();
-              refreshAll = true;
-              flush();
-            } else if (event === "account-selection" && typeof value.provider === "string" && value.provider
-              && (value.kind === "oauth" || value.kind === "api-key")) {
-              const key = `${value.kind}:${value.provider}`;
-              if (value.revision <= (revisions.get(key) ?? -1)) return;
-              revisions.set(key, value.revision);
-              pending.set(key, { provider: value.provider, kind: value.kind });
-              flush();
-            }
-          };
-          while (!stopped && !current.controller.signal.aborted) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            current.lastActivity = Date.now();
-            buffer += decoder.decode(chunk.value, { stream: true });
-            let end: number;
-            while ((end = buffer.indexOf("\n")) !== -1) {
-              const line = buffer.slice(0, end).replace(/\r$/, "");
-              buffer = buffer.slice(end + 1);
-              frameSize += line.length;
-              if (frameSize > 16_384) throw new Error("Account selection event too large");
-              if (!line) { dispatch(); event = ""; data = []; frameSize = 0; }
-              else if (line.startsWith("event:")) event = line.slice(6).replace(/^ /, "");
-              else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-            }
-            if (buffer.length + frameSize > 16_384) throw new Error("Account selection event too large");
-          }
-        } catch {
-          // api.ts owns authentication. Transport failures follow the same retry path as EOF.
-        } finally {
-          close(current);
-          if (connection === current) {
-            connection = null;
-            if (!stopped) {
-              // Only a stable connection resets backoff; repeated ready-then-EOF cannot spin.
-              if (current.openedAt !== undefined && Date.now() - current.openedAt >= 10_000) retryDelay = 250;
-              const delay = retryDelay;
-              retryDelay = Math.min(retryDelay * 2, 5_000);
-              retryTimer = window.setTimeout(() => { retryTimer = null; connect(); }, delay);
-            }
-          }
-        }
-      })();
-    };
-    const isHealthy = () => connection !== null
-      && connection.openedAt !== undefined
-      && !connection.controller.signal.aborted
-      && Date.now() - connection.lastActivity <= 60_000;
-    const recover = () => {
-      // Also retire a hung handshake or a silent connection that lost its heartbeat.
-      if (connection && Date.now() - connection.lastActivity > 60_000) { close(connection); connection = null; }
-      connect();
-    };
-    isHealthyRef.current = isHealthy;
-    recoverRef.current = recover;
-    connect();
-    return () => {
-      stopped = true;
-      isHealthyRef.current = () => false;
-      recoverRef.current = () => {};
-      clearRetry();
-      if (connection) close(connection);
-    };
-  }, [apiBase, targetKey, enabled]);
-  const recover = useCallback(() => recoverRef.current(), []);
-  const isHealthy = useCallback(() => isHealthyRef.current(), []);
-  return useMemo(() => ({ recover, isHealthy }), [recover, isHealthy]);
-}
 
 export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase: string; targetKey?: string; targetLabel?: string }) {
   const t = useT();
@@ -239,105 +45,35 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
   const target = useMemo(() => ({ apiBase, targetKey: draftTargetKey }), [apiBase, draftTargetKey]);
   const configCacheKey = `ocx.providers.config.v1:${encodeURIComponent(draftTargetKey)}`;
   const seededConfig = useMemo(() => readSessionListCache<ProvidersConfig>(configCacheKey), [configCacheKey]);
-  // Config belongs to the target that answered it. A late response from the previous
-  // target is ignored, and the first paint after a switch never renders the old server's
-  // providers under the new server's save callbacks.
-  const [configSnapshot, setConfigSnapshot] = useState<{ target: object; config: ProvidersConfig | null }>(
-    () => ({ target, config: seededConfig }),
-  );
-  const config = configSnapshot.target === target ? configSnapshot.config : seededConfig;
-  const currentTargetRef = useRef(target);
-  useLayoutEffect(() => { currentTargetRef.current = target; }, [target]);
-  const setConfig = useCallback<React.Dispatch<React.SetStateAction<ProvidersConfig | null>>>((next) => {
-    if (currentTargetRef.current !== target) return;
-    setConfigSnapshot(current => {
-      const base = current.target === target ? current.config : seededConfig;
-      return { target, config: typeof next === "function" ? next(base) : next };
-    });
-  }, [seededConfig, target]);
+  const { config, setConfig } = useTargetProvidersConfig(target, seededConfig);
   /** In-memory only; a target switch parks its drafts here for the return trip. */
   const draftStore = useMemo(() => createProviderDraftStore(), []);
-  const [adding, setAdding] = useState(false);
-  const [status, setStatus] = useState("");
-  const [statusOk, setStatusOk] = useState(false);
-  const [statusTone, setStatusTone] = useState<NoticeTone>("err");
-  /** Bumped on every notify so repeated identical success toasts restart the dismiss timer. */
-  const [statusRevision, setStatusRevision] = useState(0);
+  const { status, statusTone, setStatus, notify, clearStatus, notifyCodexCompletion } = useProviderStatusNotice();
   const { oauthProviders, setOauthProviders, oauthStatus, setOauthStatus } = useTargetOAuthState(apiBase, draftTargetKey);
   const [busy, setBusy] = useState<string | null>(null);
   const [loginInfo, setLoginInfo] = useState<{ provider: string; url?: string; instructions?: string; deviceCode?: string; browserLaunch?: BrowserLaunch } | null>(null);
   const [workspaceSelected, setWorkspaceSelected] = useState<string | null>(null);
-  const [addIntent, setAddIntent] = useState<AddProviderIntent | null>(null);
-  const [removeConfirmName, setRemoveConfirmName] = useState<string | null>(null);
-  // A destructive confirmation belongs to the target that opened it. Close it when the
-  // logical target changes so the next confirm cannot delete a same-named provider on
-  // the new server.
-  const [removeConfirmIdentity, setRemoveConfirmIdentity] = useState(draftTargetKey);
-  if (removeConfirmIdentity !== draftTargetKey) {
-    setRemoveConfirmIdentity(draftTargetKey);
-    setRemoveConfirmName(null);
-  }
-  /** ChatGPT/Codex login from Add Provider → Accounts (uses /api/codex-auth, not /api/oauth). */
-  const [codexLoginOpen, setCodexLoginOpen] = useState(false);
   const [modelsRefreshToken, setModelsRefreshToken] = useState(0);
-  // `accountId` rides along so acknowledging the warning continues the SAME operation.
-  // Without it, a reauth that reached the modal would resume as a plain login and target
-  // the active account instead of the one the user clicked.
-  const [oauthTosPending, setOauthTosPending] = useState<
-    { provider: string; addAccount: boolean; accountId?: string } | null
-  >(null);
+  const dialogs = useProvidersDialogState(draftTargetKey);
+  const { adding, setAdding, addIntent, setAddIntent, removeConfirmName, setRemoveConfirmName, codexLoginOpen, setCodexLoginOpen, oauthTosPending, setOauthTosPending } = dialogs;
   /** Bumped after OAuth login so ProviderDetails switches to the Accounts tab. */
   const [accountsFocus, setAccountsFocus] = useState<{ token: number; provider: string | null }>({
     token: 0,
     provider: null,
   });
   const aliveRef = useRef(true);
-  // Which apiBase this instance has already bootstrapped. StrictMode double-invokes the mount
-  // effect and its deferred load is deliberately uncancellable, so the guard lives here.
-  const bootstrapKeyRef = useRef<string | null>(null);
   const removeBusyRef = useRef(false);
-
-  const notify = useCallback((msg: string, ok: boolean = true, tone?: NoticeTone) => {
-    setStatus(msg);
-    setStatusOk(ok);
-    setStatusTone(tone ?? (ok ? "ok" : "err"));
-    setStatusRevision(revision => revision + 1);
-  }, []);
-
-  const clearStatus = useCallback(() => {
-    setStatus("");
-    setStatusOk(false);
-    setStatusTone("err");
-  }, []);
 
   useLegacyTargetPreflightNotice(draftTargetKey, () => notify(t("prov.legacyTargetPreflight"), false, "warn"));
 
-  const notifyCodexCompletion = useCallback((completion: CodexAccountMutationCompletion) => {
-    if (completion.validationPending || completion.catalogRefreshPending) {
-      setStatus(t(completion.validationPending ? "pws.healthLabel.validationPending" : "codexAuth.catalogRefreshPending"));
-      setStatusOk(false);
-      setStatusTone("warn");
-      setStatusRevision(revision => revision + 1);
-      return;
-    }
-    notify(t("codexAuth.accountAdded"), true);
-  }, [notify, t]);
-
   useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
-
-  // Success toasts are transient; errors stay until the next notify or dismiss.
-  useEffect(() => {
-    if (!status || !statusOk) return;
-    const timer = window.setTimeout(clearStatus, 4500);
-    return () => window.clearTimeout(timer);
-  }, [status, statusOk, statusRevision, clearStatus]);
 
   const revealProviderAccounts = useCallback((provider: string) => {
     setAdding(false);
     setAddIntent(null);
     setWorkspaceSelected(provider);
     setAccountsFocus(previous => ({ token: previous.token + 1, provider }));
-  }, []);
+  }, [setAdding, setAddIntent]);
   // Providers hash sync is owned by App (passive replaceHash / deliberate navigateHash).
   // The one query it keeps here, `#providers?provider=<name>`, opens that provider's settings;
   // with `&tab=accounts` (the header quota strip) it opens the provider's Accounts tab instead.
@@ -348,29 +84,7 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
     revealProviderAccounts,
   );
 
-  // Warm the Add Provider catalog cache while the page is open so opening the
-  // modal does not wait on a cold /api/provider-presets round-trip (~same key as
-  // AddProviderModal). Prefetch usage too so the catalog does not paint alpha then
-  // re-rank when the slow usage probe (~5s cold) finally returns.
-  const presetResource = useKeyedClientResource(
-    `add-provider-presets:${draftTargetKey}`,
-    [apiBase, draftTargetKey],
-    async (signal) => {
-      const res = await fetch(`${apiBase}/api/provider-presets`, { signal });
-      if (!res.ok) throw new Error(String(res.status));
-      const data = await res.json() as { providers?: CatalogPreset[] };
-      return Array.isArray(data.providers) && data.providers.length > 0 ? data.providers : null;
-    },
-  );
-  useKeyedClientResource(
-    usageSummary30dResourceKey(apiBase, "all", draftTargetKey),
-    [apiBase],
-    async (signal) => {
-      const res = await fetch(`${apiBase}/api/usage?range=30d`, { signal });
-      return await readUsageResponseJson<{ providers?: Array<{ provider: string; requests: number }> }>(res);
-    },
-    { deadlineMs: 60_000 }, // shared usage-summary key: all four subscribers raise the deadline together
-  );
+  const presetResource = useProviderCatalogWarmup(apiBase, draftTargetKey);
   /*
    * Quota revalidation is driven by an explicit revision, not by anything derived from
    * `accountSets`.
@@ -417,26 +131,7 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
   // accounts/active pair this page used to poll on its own 30s timer.
   const codexActiveNeedsReauth = codexPool.activeNeedsReauth;
 
-  // Derive openai login status from the shared Codex controller (no duplicate /accounts).
-  const oauthStatusWithCodex = useMemo(() => {
-    const accounts = codexPool.accounts;
-    if (accounts.length === 0 && codexPool.loadState === "loading") return oauthStatus;
-    const main = accounts.find(a => a.isMain) ?? accounts[0];
-    const mainIsReal = !!main && !!main.email && main.email !== "Codex App login";
-    const poolLoggedIn = accounts.some(a => !a.isMain && (a.hasCredential || a.email));
-    const codexLoggedIn = mainIsReal || poolLoggedIn;
-    const codexEmail = mainIsReal
-      ? main?.email
-      : (accounts.find(a => !a.isMain && a.email)?.email ?? undefined);
-    return {
-      ...oauthStatus,
-      openai: {
-        loggedIn: codexLoggedIn,
-        ...(codexEmail ? { email: codexEmail } : {}),
-        ...(codexActiveNeedsReauth ? { needsReauth: true } : {}),
-      },
-    };
-  }, [oauthStatus, codexPool.accounts, codexPool.loadState, codexActiveNeedsReauth]);
+  const oauthStatusWithCodex = useOauthStatusWithCodex(oauthStatus, codexPool);
 
   const pools = useProviderAccountPools({
     apiBase, targetKey: draftTargetKey, t: t as unknown as Parameters<typeof useProviderAccountPools>[0]["t"],
@@ -445,68 +140,13 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
     fetchConfig, fetchOauth, fetchProviderQuotas, codexActiveNeedsReauth, invalidateOauthStatusReads, setOauthStatus,
   });
   const {
-    accountSets, setAccountSets, accountLoadStates, switchingAccounts, pausingAccounts, keyPools, fetchAccountSets, fetchKeyPools, beginAccountLogout,
-    refreshAccountRosters, oauthCardProviders, keyCardProviders,
+    accountSets, setAccountSets, keyPools, fetchAccountSets, fetchKeyPools, beginAccountLogout,
     switchAccount, pauseAccount, setAccountPoolThreshold, setAccountThreshold, switchApiKey, pauseApiKey, removeApiKey, addApiKeyValue, editCredentialAlias,
     removeAccount, activeAccountNeedsReauth,
   } = pools;
-  const failedRosterRefresh = useRef<{ targetKey: string } | null>(null);
-  const refreshSelection = useCallback(async (target?: AccountSelectionTarget) => {
-    if (target && !(target.kind === "oauth" ? oauthCardProviders : keyCardProviders).includes(target.provider)) return true;
-    const refreshed = await refreshAccountRosters(target, undefined, true);
-    if (!refreshed) failedRosterRefresh.current = { targetKey: draftTargetKey };
-    return refreshed;
-  }, [refreshAccountRosters, oauthCardProviders, keyCardProviders, draftTargetKey]);
-  const selectionStream = useAccountSelectionEvents(apiBase, draftTargetKey, config !== null, refreshSelection);
-  useLayoutEffect(() => { selectionStreamRef.current = selectionStream; }, [selectionStream]);
-  const refreshCodexPool = codexPool.load;
-  const previousWorkspaceSelectedRef = useRef<string | null>(null);
-  useEffect(() => {
-    const previous = previousWorkspaceSelectedRef.current;
-    previousWorkspaceSelectedRef.current = workspaceSelected;
-    if (workspaceSelected === "openai" && ((previous !== null && previous !== "openai") || skippedCodexPollRef.current)) {
-      skippedCodexPollRef.current = false;
-      void refreshCodexPool();
-      return;
-    }
-    if (workspaceSelected === "openai") skippedCodexPollRef.current = false;
-  }, [refreshCodexPool, workspaceSelected]);
-  const selectedProvider = workspaceSelected ? config?.providers[workspaceSelected] : undefined;
-  const selectedAccount = workspaceSelected ? accountSets[workspaceSelected]?.accounts.find(row => row.active) : undefined;
-  const unmeasuredAccount = selectedAccount?.quotaMode === "probe" && selectedAccount.quota === undefined
-    && !selectedAccount.quotaPending && !selectedAccount.quotaUnavailable && !selectedAccount.paused
-    && !selectedAccount.needsReauth ? selectedAccount.id : undefined;
-  const unmeasuredProvider = workspaceSelected && selectedProvider?.authMode === "oauth" && unmeasuredAccount
-    && anthropicInstanceRowShapeMatches(workspaceSelected, selectedProvider) ? workspaceSelected : undefined;
-  // An unmeasured account has no quota reading until its roster is read again; reading it is the
-  // load this resource owns, re-run whenever the row or the loader changes, as the effect it replaced did.
-  useKeyedClientResource(
-    `provider-unmeasured-account:${apiBase}:${unmeasuredProvider ?? ""}:${unmeasuredAccount ?? ""}`,
-    [fetchAccountSets, selectedProvider, unmeasuredAccount, unmeasuredProvider],
-    async () => {
-      if (unmeasuredProvider) await fetchAccountSets([unmeasuredProvider]);
-      return true;
-    },
-    { enabled: unmeasuredProvider !== undefined },
-  );
-  const rosterKey = JSON.stringify([draftTargetKey, apiBase, oauthCardProviders.toSorted(), keyCardProviders.toSorted()]);
-  const rosterRecoveryKeyRef = useRef<string | null>(null);
-  useKeyedClientResource(`provider-rosters:${rosterKey}`, [rosterKey], async signal => {
-    // Existing bootstrap effects own the first enriched reads. This resource is recovery only.
-    if (rosterRecoveryKeyRef.current !== rosterKey) { rosterRecoveryKeyRef.current = rosterKey; return true; }
-    const failed = failedRosterRefresh.current;
-    const healthy = selectionStream.isHealthy();
-    if (!healthy || failed?.targetKey === draftTargetKey) {
-      if (!healthy) selectionStream.recover();
-      const refreshed = await refreshAccountRosters(undefined, signal, true);
-      if (refreshed && failedRosterRefresh.current === failed) failedRosterRefresh.current = null;
-      return refreshed;
-    }
-    // Selection events do not announce changes to usage observed on inference responses.
-    const passive = oauthCardProviders.filter(provider => accountSets[provider]?.accounts.some(account => account.quotaMode === "passive"));
-    const refreshed = await Promise.all(passive.map(provider => refreshAccountRosters({ provider, kind: "oauth" }, signal, true)));
-    return refreshed.every(Boolean);
-  }, { enabled: config !== null, pollMs: 30_000 });
+  useProviderRosterSync({
+    apiBase, draftTargetKey, config, workspaceSelected, pools, codexPool, selectionStreamRef, skippedCodexPollRef,
+  });
   const jsonEditor = useJsonConfigEditor({
     apiBase, targetKey: draftTargetKey, config,
     notify,
@@ -519,63 +159,13 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
     },
     t: t as unknown as Parameters<typeof useJsonConfigEditor>[0]["t"],
   });
-  const {
-    draft, setDraft, jsonEditorOpen, jsonSaving, jsonLeaveOpen,
-    saveConfig, openJsonEditor, discardJsonEditor, requestCloseJsonEditor, restoreJsonEditor,
-    jsonIsDirty, jsonConflict, jsonConflicts, useSavedJsonValues, keepJsonDraft, setJsonLeaveOpen,
-  } = jsonEditor;
+  const { jsonSaving, jsonLeaveOpen, saveConfig, openJsonEditor, discardJsonEditor, setJsonLeaveOpen } = jsonEditor;
 
-  /**
-   * Force a fresh quota read for one provider and resolve with what actually happened.
-   *
-   * Declared here because it needs `fetchAccountSets` from the account-pool hook above.
-   * Per-account bars come from a different read (`&quota=1` inside `fetchAccountSets`),
-   * so both must fire or the rows beside each account keep their old numbers. That read's
-   * forced enrichment must settle as well as the matching provider-report epoch.
-   */
-  const refreshProviderQuota = useCallback((provider: string): Promise<boolean> => {
-    const configured = config?.providers[provider];
-    const mode = configured?.authMode;
-    const readAccounts = configured && isAccountProvider(provider, configured)
-      ? () => codexPool.load(true, { validatePending: true })
-      : mode === "oauth"
-        ? () => fetchAccountSets([provider], true)
-        : mode === "forward" || mode === "local"
-          ? undefined
-          : () => fetchKeyPools([provider], true);
-    return beginQuotaRefresh(readAccounts);
-  }, [config, codexPool, fetchAccountSets, fetchKeyPools, beginQuotaRefresh]);
+  const { refreshProviderQuota, refreshAllProviderQuotas } = useProviderQuotaRefreshers({
+    config, codexPool, fetchAccountSets, fetchKeyPools, beginQuotaRefresh,
+  });
 
-  /**
-   * Force a fresh read of EVERY provider's quota, for the overview where no provider
-   * is selected.
-   *
-   * Deliberately without `fetchAccountSets`: that is the per-account enrichment read
-   * the account panels use, it costs two upstream requests per OAuth provider, and the
-   * overview renders provider-level bars from `quotaReports` rather than account sets.
-   * `/api/provider-quotas?refresh=1` already fans out across every configured provider
-   * server-side, so this is one request that answers exactly what the overview shows.
-   */
-  const refreshAllProviderQuotas = useCallback((): Promise<boolean> => {
-    return beginQuotaRefresh();
-  }, [beginQuotaRefresh]);
-
-  useEffect(() => {
-    // Deferred by a microtask, not a timer. A timer had to be cancelled in cleanup, so navigating
-    // away within the same tick dropped both requests with nothing to retry them and the page came
-    // back empty on the next visit. A microtask cannot be cancelled, so the requests always go out.
-    // Guarded per identity because StrictMode double-invokes this effect on mount and an
-    // uncancellable microtask would otherwise bootstrap the page twice.
-    // Quotas: the workspace shell owns this page's /api/provider-quotas read, including the
-    // forced ?refresh=1 fan-out — do not double-fetch on mount. The header QuotaSummaryBar
-    // keeps its own separate, passive 60s read of the same endpoint.
-    if (bootstrapKeyRef.current === draftTargetKey) return;
-    bootstrapKeyRef.current = draftTargetKey;
-    void Promise.resolve().then(() => {
-      void fetchConfig();
-      void fetchOauth();
-    });
-  }, [apiBase, draftTargetKey, fetchConfig, fetchOauth]);
+  useProvidersBootstrap({ apiBase, draftTargetKey, fetchConfig, fetchOauth });
 
   const bumpModelsRefresh = () => setModelsRefreshToken(n => n + 1);
 
@@ -585,14 +175,7 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
     fetchConfig, fetchOauth, fetchAccountSets, fetchProviderQuotas, bumpModelsRefresh,
     onLoginSettled: onProviderLoginSettled,
   });
-  const nativeSettledRef = useRef(onNativeLoginSettled);
-  useEffect(() => { nativeSettledRef.current = onNativeLoginSettled; }, [onNativeLoginSettled]);
-  useEffect(() => subscribeKiroDeviceFinal(apiBase, outcome => {
-    void nativeSettledRef.current("kiro", outcome).catch(() => {
-      // The handler owns the outcome notice and catches expected roster errors;
-      // an unexpected callback failure must not become an unhandled rejection.
-    });
-  }), [apiBase]);
+  useKiroDeviceFinalSettlement(apiBase, onNativeLoginSettled);
 
   const { removeProvider, confirmRemoveProvider, setProviderDisabled, setDefaultProvider, updateProvider } = useProvidersCrud({
     apiBase, targetKey: draftTargetKey, t, removeBusyRef, workspaceSelected, setWorkspaceSelected, setRemoveConfirmName,
@@ -619,84 +202,28 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
     void loginOAuth(provider, addAccount, accountId);
   };
 
-  const showCodexCredits = config?.showCodexCredits === true;
-  const codexCreditsVisibility = useMemo(() => ({
-    visible: showCodexCredits,
-    onConfirmed: (visible: boolean) => {
-      if (showCodexCredits === visible) return;
-      setConfig(current => current ? { ...current, showCodexCredits: visible } : current);
-      void refreshConfigResult();
-      void fetchProviderQuotas();
-      void fetchKeyPools(Object.keys(keyPools));
-    },
-  }), [showCodexCredits, setConfig, refreshConfigResult, fetchProviderQuotas, fetchKeyPools, keyPools]);
+  const onAccountLogin = useProviderAccountLogin({
+    apiBase, config, oauthProviders, busy, setBusy, aliveRef, notify, fetchConfig,
+    openCodexLogin: () => setCodexLoginOpen(true), requestLoginOAuth,
+  });
+
+  const modalActions = useProvidersModalActions({
+    config, busy, jsonSaving, oauthTosPending, removeConfirmName, modelsNotice,
+    setAdding, setAddIntent, setWorkspaceSelected, setCodexLoginOpen, setRemoveConfirmName, setOauthTosPending, setJsonLeaveOpen,
+    clearStatus, notifyCodexCompletion, fetchConfig, fetchOauth, fetchProviderQuotas, bumpModelsRefresh,
+    cancelLoginOAuth, loginOAuth, logoutOAuth, confirmRemoveProvider, discardJsonEditor, saveConfig, revealProviderAccounts,
+  });
+
+  const codexCreditsVisibility = useCodexCreditsVisibilityValue({
+    config, setConfig, refreshConfigResult, fetchProviderQuotas, fetchKeyPools, keyPools,
+  });
 
   if (!config) {
-    return (
-      <>
-        <div className="page-head">
-          <h2>{t("nav.providers")}</h2>
-        </div>
-        {status
-          ? <ToastNotice tone={statusTone} onDismiss={clearStatus} dismissLabel={t("common.close")}>{status}</ToastNotice>
-          : (
-            <div className="providers-workspace providers-workspace--boot" aria-busy="true">
-              <div className="providers-workspace-rail providers-workspace-rail--boot" aria-hidden="true" />
-              <div className="providers-workspace-main">
-                <p className="muted"><span className="spin" aria-hidden="true" /> {t("prov.loadingConfig")}</p>
-              </div>
-            </div>
-          )}
-      </>
-    );
+    return <ProvidersBootState status={status} tone={statusTone} onDismiss={clearStatus} />;
   }
 
   const addModalAccountRows = buildAddModalAccountRows(config, oauthProviders, t);
   const accountLoginStatus = buildAccountLoginStatus(config, oauthStatusWithCodex);
-  const isForwardProvider = (name: string) => config.providers[name]?.authMode === "forward";
-
-  const onAccountLogin = async (provider: string, addAccount = false) => {
-    if (provider === "openai") {
-      if (busy === "openai") return;
-      const configured = config.providers.openai;
-      const state = openAiAccountProviderState(configured);
-      if (state === "invalid") {
-        notify(t("codexAuth.openaiMissing"), false);
-        return;
-      }
-      if (state === "absent" || state === "disabled") {
-        setBusy("openai");
-        try {
-          await ensureOpenAiProvider(apiBase, state);
-          await fetchConfig();
-        } catch (error) {
-          if (error instanceof OpenAiEnableError) {
-            notify(t(error.i18nKey), false);
-          } else {
-            notify(error instanceof Error ? error.message : t("prov.saveFailed"), false);
-          }
-          return;
-        } finally {
-          if (aliveRef.current) setBusy(current => current === "openai" ? null : current);
-        }
-      }
-      setCodexLoginOpen(true);
-      return;
-    }
-    if (isForwardProvider(provider)) {
-      setCodexLoginOpen(true);
-      return;
-    }
-    // API-key rows have no OAuth login path (catalog hides the button).
-    if (config.providers[provider]?.authMode === "oauth" || oauthProviders.includes(provider)) {
-      requestLoginOAuth(provider, addAccount);
-    }
-  };
-
-  const onAccountManage = (provider: string) => {
-    revealProviderAccounts(provider);
-  };
-
   const authHandlers: ProviderAuthHandlers = {
     onLogin: requestLoginOAuth,
     onNativeLoginSettled,
@@ -743,19 +270,7 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
         onSelect={setWorkspaceSelected}
         onAddProvider={intent => { setAddIntent(intent ?? null); setAdding(true); }}
         onEditConfig={openJsonEditor}
-        jsonEditor={{
-          open: jsonEditorOpen,
-          draft,
-          isDirty: jsonIsDirty,
-          onDraftChange: setDraft,
-          onSave: () => saveConfig(),
-          onClose: requestCloseJsonEditor,
-          onRestore: restoreJsonEditor,
-          conflict: jsonConflict,
-          conflicts: jsonConflicts,
-          onUseSaved: useSavedJsonValues,
-          onKeepDraft: keepJsonDraft,
-        }}
+        jsonEditor={buildShellJsonEditor(jsonEditor)}
         jsonSaving={jsonSaving}
         modelsRefreshToken={modelsRefreshToken}
         fetchDiscovery
@@ -765,61 +280,35 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
         quotaForceRefresh={quotaRefresh.force}
         onQuotaRefreshSettled={settleQuotaRefresh}
         onRefreshAllQuotas={refreshAllProviderQuotas}
-        detail={(item, data) => {
-          const loginStatus = accountLoginStatus[item.name] ?? oauthStatus[item.name];
-          return (
-          <ProviderDetails
+        detail={(item, data) => (
+          <ProviderDetailSlot
             key={item.name}
             item={item}
-            preset={matchingWorkspacePreset(item, presetResource.data ?? [])}
-            usageTotals={data.usageTotals}
-            modelUsage={data.modelUsage}
-            quotaReport={data.quotaReport}
-            availableModels={data.availableModels}
-            hasLiveModels={data.hasLiveModels}
-            selectedModels={data.selectedModels}
-            modelRows={data.modelRows}
-            modelRevision={data.modelRevision}
-            modelRowsReady={data.modelRowsReady}
-            onOpenModels={() => navigateHash("models")}
-            onOpenConnect={() => navigateHash("integrations")}
-            onCreateJevAuto={canCreateJevAutoFrom(item)
-              ? () => navigateHash(jevAutoCreateHash(item.name))
-              : undefined}
-            modelsLoading={data.modelsLoading}
-            modelsLoadFailed={data.modelsLoadFailed}
-            onRetryModels={data.onRetryModels}
-            oauthEmail={loginStatus?.email}
-            onDeselect={() => setWorkspaceSelected(null)}
+            data={data}
+            presets={presetResource.data ?? []}
+            pools={pools}
+            accountsFocus={accountsFocus}
+            settingsFocus={settingsFocus}
+            accountLoginStatus={accountLoginStatus}
+            oauthStatus={oauthStatus}
             apiBase={apiBase}
-            oauth={loginStatus}
-            accounts={accountSets[item.name]?.accounts ?? []}
-            keys={keyPools[item.name] ?? []}
-            accountLoadState={accountLoadStates[item.name] ?? (item.authMode === "oauth" ? "idle" : "ready")}
-            accountsFocusToken={accountsFocus.token}
-            accountsFocusProvider={accountsFocus.provider}
-            settingsFocusToken={settingsFocus.token}
-            settingsFocusProvider={settingsFocus.provider}
-            settingsFocusField={settingsFocus.field}
-            switchingAccountId={switchingAccounts[item.name]?.accountId ?? null}
-            pausingAccountId={pausingAccounts[item.name]?.accountId ?? null}
-            busyProvider={busy}
-            loginHint={loginInfo}
-            loginCapture={loginCapture(item.name)}
+            busy={busy}
+            loginInfo={loginInfo}
+            loginCapture={loginCapture}
             authHandlers={authHandlers}
-            onRefreshQuota={() => refreshProviderQuota(item.name)}
-            isDefault={item.name === config.defaultProvider}
+            defaultProvider={config.defaultProvider}
+            onDeselect={() => setWorkspaceSelected(null)}
+            onRefreshQuota={refreshProviderQuota}
             onRemoveProvider={removeProvider}
             onSetDisabled={setProviderDisabled}
-            onSetDefault={name => { void setDefaultProvider(name); }}
+            onSetDefault={setDefaultProvider}
             onUpdateProvider={updateProvider}
             targetKey={draftTargetKey}
             targetLabel={draftTargetLabel}
             draftStore={draftStore}
             codexController={codexPool}
           />
-          );
-        }}
+        )}
       />
       </CodexCreditsVisibilityContext.Provider>
       <ProvidersPageModals
@@ -827,25 +316,7 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
         targetKey={draftTargetKey}
         config={config}
         adding={adding}
-        modelsNotice={modelsNotice.notice ? {
-          provider: modelsNotice.notice.context.provider,
-          initialRegistration: modelsNotice.notice.context.initialRegistration,
-          catalogRefreshPending: modelsNotice.notice.context.catalogRefreshPending,
-          loading: modelsNotice.notice.loading,
-          failed: modelsNotice.notice.failed,
-          providerKnown: modelsNotice.notice.context.providers.every(name => !!config.providers[name]),
-          selection: modelsNotice.notice.context.providers.length === 1
-            ? config.providers[modelsNotice.notice.context.provider]?.initialModelSelection
-            : modelsNotice.notice.context.providers.some(name => config.providers[name]?.initialModelSelection?.status === "pending")
-              ? { status: "pending" } : undefined,
-          onClose: modelsNotice.close,
-          onOpenModels: () => { modelsNotice.close(); navigateHash("models"); },
-          onRetry: () => {
-            const current = modelsNotice.notice!.context;
-            modelsNotice.open(current.providers, current.initialRegistration, current.catalogRefreshPending);
-            bumpModelsRefresh();
-          },
-        } : null}
+        modelsNotice={buildModelsNoticeProps(modelsNotice, config, bumpModelsRefresh)}
         addIntent={addIntent}
         busy={busy}
         addModalAccountRows={addModalAccountRows}
@@ -859,52 +330,9 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
         jsonLeaveOpen={jsonLeaveOpen}
         jsonSaving={jsonSaving}
         oauthTosPending={oauthTosPending}
-        onCloseAdd={() => {
-          if (busy) void cancelLoginOAuth(busy);
-          setAdding(false);
-          setAddIntent(null);
-        }}
-        onAdded={(name) => {
-          setAdding(false);
-          setAddIntent(null);
-          clearStatus();
-          setWorkspaceSelected(current => current ?? name);
-          modelsNotice.open(name, !config.providers[name]);
-          fetchConfig();
-          fetchOauth();
-          fetchProviderQuotas(true);
-          bumpModelsRefresh();
-        }}
         onAccountLogin={onAccountLogin}
-        onAccountCancelLogin={(provider) => { void cancelLoginOAuth(provider); }}
-        onAccountLogout={(provider) => { void logoutOAuth(provider); }}
-        onAccountManage={onAccountManage}
         onOpenAdd={fetchOauth}
-        onCloseCodexLogin={() => setCodexLoginOpen(false)}
-        onCodexAdded={(completion) => {
-          setCodexLoginOpen(false);
-          notifyCodexCompletion(completion);
-          if (!completion.validationPending) {
-            setWorkspaceSelected(current => current ?? "openai");
-            modelsNotice.open("openai", !config.providers.openai, completion.catalogRefreshPending);
-          }
-          void fetchConfig();
-          void fetchOauth();
-          void fetchProviderQuotas(true);
-          bumpModelsRefresh();
-        }}
-        onCancelRemove={() => setRemoveConfirmName(null)}
-        onConfirmRemove={() => { void confirmRemoveProvider(removeConfirmName); }}
-        onCancelJsonLeave={() => { if (!jsonSaving) setJsonLeaveOpen(false); }}
-        onDiscardJson={discardJsonEditor}
-        onSaveJson={() => { void saveConfig(); }}
-        onCancelOauthTos={() => setOauthTosPending(null)}
-        onContinueOauthTos={() => {
-          const pending = oauthTosPending;
-          if (!pending) return;
-          setOauthTosPending(null);
-          void loginOAuth(pending.provider, pending.addAccount, pending.accountId);
-        }}
+        {...modalActions}
       />
     </>
   );

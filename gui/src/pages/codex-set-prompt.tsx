@@ -1,24 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { useT } from "../i18n/shared";
 import { useDataSurface } from "../data-surface";
-import { setClientResourceData } from "../client-resource";
 import { DataSurfaceSkeleton, DataSurfaceStatus } from "../components/data-surface";
-import PromptLayerRow from "../components/codex-set/PromptLayerRow";
+import PromptLayerList from "../components/codex-set/PromptLayerList";
+import CustomLayersSection from "../components/codex-set/CustomLayersSection";
+import { usePromptProbe } from "../components/codex-set/usePromptProbe";
+import { useCodexPromptWrites } from "../components/codex-set/useCodexPromptWrites";
+import { useBaseImport } from "../components/codex-set/useBaseImport";
 import PromptLayerDialog from "../components/codex-set/PromptLayerDialog";
 import type { LayerId } from "../components/codex-set/prompt-layer-copy";
 import type { TKey } from "../i18n/en";
-import CustomLayerRow from "../components/codex-set/CustomLayerRow";
 import CustomLayerDialog from "../components/codex-set/CustomLayerDialog";
-import PresetPicker from "../components/codex-set/PresetPicker";
 import BaseVariantDialog, { type BaseSelectionDto, type BaseVariantDto } from "../components/codex-set/BaseVariantDialog";
 import {
-  composeBodies,
-  MAX_COMPOSED_BYTES,
-  MAX_LAYERS,
-  moveLayer,
   newLayerId,
-  undoWindowMs,
-  utf8Length,
   type Draft,
 } from "../components/codex-set/custom-layer-state";
 
@@ -130,73 +125,15 @@ const DRIFT_KEYS: Record<Exclude<PromptSnapshotDto["drift"], null>, TKey> = {
 export default function CodexSetPrompt({ apiBase }: { apiBase: string }) {
   const t = useT();
   const resourceKey = codexPromptResourceKey(apiBase);
-  const [error, setError] = useState("");
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [openLayerId, setOpenLayerId] = useState<string | null>(null);
   // null = closed, "new" = the + flow, otherwise the id being edited.
   const [editing, setEditing] = useState<string | null>(null);
-  const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
-  const [adoptPreview, setAdoptPreview] = useState<{ rawLine: string | null; decodedBody: string | null } | null>(null);
-  /**
-   * A refused adopt has to say WHERE. "The existing value could not be imported"
-   * leaves the user with no way to act; the file path and line number are what let
-   * them move the text by hand.
-   */
-  const [adoptRefusal, setAdoptRefusal] = useState<{ path?: string; line?: number | null; rawLine?: string | null } | null>(null);
-  const [repairBusy, setRepairBusy] = useState(false);
   /**
    * A preset chosen from the picker seeds the ordinary editor. It is a starting
    * point, not a locked artifact, so it travels as a draft rather than being saved
    * directly.
    */
   const [presetSeed, setPresetSeed] = useState<{ title: string; body: string } | null>(null);
-  const [baseImportPreview, setBaseImportPreview] = useState<{
-    rawPath: string | null;
-    resolvedPath: string | null;
-    /** The exact file text a confirm would install, `# {title}\n{body}`. */
-    serialized: string;
-    serializedBytes: number;
-    bodyBytes: number;
-    suggestedTitle: string | null;
-    /** The title the serialized text (and its hash) was built with. */
-    effectiveTitle: string | null;
-    previewSha256: string;
-  } | null>(null);
-  const [baseImportRefusal, setBaseImportRefusal] = useState<string | null>(null);
-  /**
-   * Stale-response guard for the import flow. Every request bumps the counter;
-   * a response that arrives carrying an older number is dropped, so a preview
-   * that resolves after the dialog closed — or after a newer preview — cannot
-   * resurrect itself.
-   */
-  const baseImportSeq = useRef(0);
-  const baseImportConfirmPending = useRef(false);
-  /** Debounce handle for title edits, which re-preview so the hash rebinds. */
-  const baseImportTitleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  /**
-   * Rendered layer text, fetched lazily on first dialog open. It shells out to
-   * `codex debug prompt-input`, so it is not part of the panel load - a user who
-   * never opens a layer never pays for it.
-   */
-  const [layerText, setLayerText] = useState<PromptProbeDto | null>(null);
-
-  /**
-   * The just-deleted layer, kept for a short window so delete is not a one-way
-   * door. Ten seconds is long enough to notice the notice, short enough that
-   * restoring it cannot surprise someone mid-edit.
-   */
-  const [deletedLayer, setDeletedLayer] = useState<{ layer: CustomLayerDto; index: number } | null>(null);
-  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-  }, []);
-
-  /**
-   * Drop the measured text after any write. It describes the configuration that
-   * just changed, so keeping it would show a layer's old body and old byte count
-   * beside a switch that now reads off. Nulling it re-triggers the fetch.
-   */
-  const invalidateLayerText = useCallback(() => { setLayerText(null); }, []);
 
   const load = useCallback(async (signal: AbortSignal): Promise<PromptSnapshotDto> => {
     const res = await fetch(apiBase + "/api/codex-prompt", { signal });
@@ -209,262 +146,13 @@ export default function CodexSetPrompt({ apiBase }: { apiBase: string }) {
   });
   const snapshot = resource.data;
   const state = resource.state;
-
-  /**
-   * `enabled: null` is the restore-default verb: the key line is deleted rather
-   * than rewritten, so the documented default is followed again instead of being
-   * frozen by a literal that happens to match it today.
-   */
-  const onToggle = async (id: string, enabled: boolean | null) => {
-    if (!snapshot) return;
-    setBusyId(id);
-    setError("");
-    try {
-      const res = await fetch(apiBase + "/api/codex-prompt/toggle", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id, enabled, revision: snapshot.revision }),
-      });
-      const body = await res.json() as { ok?: boolean; code?: string; message?: string; snapshot?: PromptSnapshotDto };
-      if (!res.ok || !body.ok || !body.snapshot) {
-        // A stale revision means another tab or a hand edit moved the file. Re-read
-        // rather than retrying blindly: a retry would overwrite whatever moved it.
-        if (body.code === "stale_revision") {
-          resource.refresh();
-          setError(t("codexSet.prompt.staleRevision"));
-          return;
-        }
-        setError(body.message ?? t("codexSet.prompt.writeFailed"));
-        // Never leave a switch showing a state the file does not have.
-        resource.refresh();
-        return;
-      }
-      setClientResourceData(resourceKey, body.snapshot);
-      invalidateLayerText();
-      // The measured text belongs to the configuration that just changed. Keeping
-      // it would show a layer's old body next to a switch that now says off.
-      setLayerText(null);
-    } catch {
-      setError(t("codexSet.prompt.writeFailed"));
-      resource.refresh();
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  /**
-   * One writer for all three base-variant verbs.
-   *
-   * They share a failure contract worth writing once: a stale revision means another
-   * tab or a hand edit moved the file, so re-read rather than retry - a retry would
-   * overwrite whatever moved it.
-   */
-  const writeBase = async (path: string, payload: Record<string, unknown>): Promise<boolean> => {
-    if (!snapshot || busyId !== null) return false;
-    setBusyId("base");
-    setError("");
-    try {
-      const res = await fetch(apiBase + path, {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...payload, revision: snapshot.revision }),
-      });
-      const body = await res.json() as { ok?: boolean; code?: string; message?: string; snapshot?: PromptSnapshotDto };
-      if (!res.ok || !body.ok || !body.snapshot) {
-        if (body.code === "stale_revision") {
-          resource.refresh();
-          setError(t("codexSet.prompt.staleRevision"));
-          return false;
-        }
-        setError(body.message ?? t("codexSet.prompt.writeFailed"));
-        resource.refresh();
-        return false;
-      }
-      setClientResourceData(resourceKey, body.snapshot);
-      // The base prompt is a prompt layer like any other, so the measured text that
-      // described the old one is no longer about this configuration.
-      invalidateLayerText();
-      setLayerText(null);
-      return true;
-    } catch {
-      setError(t("codexSet.prompt.writeFailed"));
-      resource.refresh();
-      return false;
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  /**
-   * Adopt-shaped flow for `model_instructions_file`: the picker refuses to
-   * retarget a key somebody else set, and this is the explicit opt-in — preview
-   * the file body, confirm, and it becomes a managed variant the key is
-   * repointed at.
-   *
-   * `previewSha256` binds the confirmation to the exact SERIALIZED text —
-   * heading line included — the preview displayed, and the route requires it.
-   * A `title` re-previews with that spelling so the hash rebinds to the user's
-   * choice rather than the filename-derived suggestion.
-   */
-  const importBase = async (confirm: boolean, title?: string) => {
-    if (!snapshot || baseImportConfirmPending.current) return;
-    if (confirm) {
-      baseImportConfirmPending.current = true;
-      if (baseImportTitleTimer.current) {
-        clearTimeout(baseImportTitleTimer.current);
-        baseImportTitleTimer.current = null;
-      }
-    }
-    const seq = ++baseImportSeq.current;
-    // A read-only preview must keep the title editable; its sequence drops
-    // stale responses. Only confirmation needs the mutation guard.
-    if (confirm) setBusyId("base-import");
-    setError("");
-    try {
-      const res = await fetch(apiBase + "/api/codex-prompt/base/import", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(confirm
-          ? {
-            confirm: true,
-            revision: snapshot.revision,
-            ...(title !== undefined ? { title } : {}),
-            previewSha256: baseImportPreview?.previewSha256,
-          }
-          : { confirm: false, ...(title !== undefined ? { title } : {}) }),
-      });
-      const body = await res.json() as {
-        ok?: boolean; code?: string; message?: string;
-        snapshot?: PromptSnapshotDto;
-        preview?: {
-          rawPath: string | null; resolvedPath: string | null;
-          serialized: string; serializedBytes: number; bodyBytes: number;
-          suggestedTitle: string | null; effectiveTitle: string | null; previewSha256: string;
-        };
-      };
-      // Only read-only previews expire with their view. A confirm must settle
-      // the shared snapshot even when Close already fetched pre-write state.
-      const responseIsCurrent = confirm || seq === baseImportSeq.current;
-      if (!responseIsCurrent) return;
-      if (!res.ok || !body.ok) {
-        // A refusal can describe a state the snapshot no longer matches — the
-        // file moved, the key was adopted elsewhere, a journal appeared.
-        // Re-read so the panel shows the truth it was refused on.
-        resource.refresh();
-        if (body.code === "stale_revision") {
-          setError(t("codexSet.prompt.staleRevision"));
-          return;
-        }
-        // A refusal lands beside the affordance, not in the page-level error
-        // notice: the user is deciding about THIS file, so the reason belongs
-        // where the file is described.
-        setBaseImportRefusal(body.code === "import_body_changed"
-          ? t("codexSet.base.importChanged")
-          : (body.message ?? t("codexSet.base.importFailed")));
-        if (confirm) setBaseImportPreview(null);
-        return;
-      }
-      if (body.snapshot) {
-        setClientResourceData(resourceKey, body.snapshot);
-        invalidateLayerText();
-        setBaseImportPreview(null);
-        setBaseImportRefusal(null);
-        return;
-      }
-      // Preview only: nothing has been written, and the user still has to confirm.
-      setBaseImportRefusal(null);
-      setBaseImportPreview(body.preview ?? null);
-    } catch {
-      // The response is lost and the outcome is UNCERTAIN — the confirm may
-      // have landed anyway. Reconcile against the file rather than trusting
-      // the stale preview the dialog still holds.
-      const requestIsCurrent = confirm || seq === baseImportSeq.current;
-      if (!requestIsCurrent) return;
-      setError(t("codexSet.prompt.writeFailed"));
-      resource.refresh();
-    } finally {
-      if (confirm) baseImportConfirmPending.current = false;
-      if (confirm || seq === baseImportSeq.current) {
-        setBusyId(current => current === "base-import" ? null : current);
-      }
-    }
-  };
-
-  /** A title edit re-previews (debounced): the hash must bind that spelling. */
-  const importTitleChange = (title: string) => {
-    if (baseImportConfirmPending.current) return;
-    baseImportSeq.current += 1;
-    if (baseImportTitleTimer.current) clearTimeout(baseImportTitleTimer.current);
-    baseImportTitleTimer.current = setTimeout(() => {
-      baseImportTitleTimer.current = null;
-      void importBase(false, title);
-    }, 350);
-  };
-
-  const closeBaseDialog = () => {
-    // Closing expires previews. A confirm keeps its write guard and settles
-    // when it finishes; this refresh can still precede the server-side write.
-    baseImportSeq.current += 1;
-    if (baseImportTitleTimer.current) {
-      clearTimeout(baseImportTitleTimer.current);
-      baseImportTitleTimer.current = null;
-    }
-    setOpenLayerId(null);
-    setBaseImportPreview(null);
-    setBaseImportRefusal(null);
-    // Only release the import's own busy marker — an unrelated write must keep its guard.
-    if (!baseImportConfirmPending.current) {
-      setBusyId(current => current === "base-import" ? null : current);
-    }
-    resource.refresh();
-  };
-
-  /**
-   * Full-replacement write. The route is shaped that way on purpose: order is
-   * composition order, so a reorder needs no separate verb and a delete is just
-   * the remaining list.
-   */
-  const writeCustom = async (layers: CustomLayerDto[], busyKey: string): Promise<boolean> => {
-    if (!snapshot) return false;
-    // Keeping the editor open until the write lands (so a refusal cannot discard a
-    // draft) also means Save stays reachable while a PUT is in flight. Without this
-    // guard two full-replacement writes can leave with the same revision: one lands,
-    // the other comes back stale, and the user sees an error for work that succeeded.
-    if (busyId !== null) return false;
-    setBusyId(busyKey);
-    setError("");
-    const previous = snapshot.custom;
-    try {
-      const res = await fetch(apiBase + "/api/codex-prompt/custom", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ layers, revision: snapshot.revision }),
-      });
-      const body = await res.json() as { ok?: boolean; code?: string; message?: string; snapshot?: PromptSnapshotDto };
-      if (!res.ok || !body.ok || !body.snapshot) {
-        if (body.code === "stale_revision") {
-          resource.refresh();
-          setError(t("codexSet.prompt.staleRevision"));
-          return false;
-        }
-        setError(body.message ?? t("codexSet.prompt.writeFailed"));
-        // Restore the previous list rather than leaving the UI showing an edit
-        // the file never accepted.
-        setClientResourceData(resourceKey, { ...snapshot, custom: previous });
-        resource.refresh();
-        return false;
-      }
-      setClientResourceData(resourceKey, body.snapshot);
-      invalidateLayerText();
-      return true;
-    } catch {
-      setError(t("codexSet.prompt.writeFailed"));
-      resource.refresh();
-      return false;
-    } finally {
-      setBusyId(null);
-    }
-  };
+  const { layerText, setLayerText, invalidateLayerText } = usePromptProbe(apiBase);
+  const { error, setError, busyId, setBusyId, repairBusy, adoptPreview, setAdoptPreview, adoptRefusal, onToggle, writeBase, writeCustom, adopt, repair } = useCodexPromptWrites({
+    apiBase, resourceKey, snapshot, resource, t, invalidateLayerText, setLayerText,
+  });
+  const { baseImportPreview, baseImportRefusal, importBase, importTitleChange, closeBaseDialog } = useBaseImport({
+    apiBase, resourceKey, snapshot, resource, t, setBusyId, setError, invalidateLayerText, setOpenLayerId,
+  });
 
   const saveDraft = async (draft: Draft) => {
     if (!snapshot) return;
@@ -482,84 +170,6 @@ export default function CodexSetPrompt({ apiBase }: { apiBase: string }) {
     if (saved) setEditing(null);
   };
 
-  const adopt = async (confirm: boolean) => {
-    if (!snapshot) return;
-    setBusyId("adopt");
-    setError("");
-    try {
-      const res = await fetch(apiBase + "/api/codex-prompt/adopt", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(confirm ? { confirm: true, revision: snapshot.revision } : { confirm: false }),
-      });
-      const body = await res.json() as {
-        ok?: boolean; code?: string; message?: string;
-        snapshot?: PromptSnapshotDto;
-        preview?: { rawLine: string | null; decodedBody: string | null };
-        path?: string; line?: number | null; rawLine?: string | null;
-      };
-      if (!res.ok || !body.ok) {
-        setError(body.message ?? t("codexSet.custom.adoptRefused"));
-        setAdoptPreview(null);
-        // Only an unsupported FORM has a place to point at; other refusals do not.
-        setAdoptRefusal(body.code === "adopt_unsupported_form"
-          ? { path: body.path, line: body.line, rawLine: body.rawLine }
-          : null);
-        return;
-      }
-      if (body.snapshot) {
-        setClientResourceData(resourceKey, body.snapshot);
-        invalidateLayerText();
-        setAdoptPreview(null);
-        return;
-      }
-      // Preview only: nothing has been written, and the user still has to confirm.
-      setAdoptPreview(body.preview ?? null);
-    } catch {
-      setError(t("codexSet.prompt.writeFailed"));
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  /**
-   * Drift is REPORTED by GET and resolved only here, on an explicit,
-   * revision-checked POST. Every state the route repairs goes through this one
-   * call: journal-present replays the journal as a locked recovery-only
-   * operation — never a layers write, which used to project an empty
-   * developer_instructions whenever the store file was missing — and the panel
-   * surfaces whatever the route says.
-   */
-  const repair = async (confirm: boolean) => {
-    if (!snapshot || snapshot.drift === null) return;
-    setRepairBusy(true);
-    setError("");
-    try {
-      const res = await fetch(apiBase + "/api/codex-prompt/repair", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(confirm ? { confirm: true, revision: snapshot.revision } : { confirm: false }),
-      });
-      const body = await res.json() as { ok?: boolean; code?: string; message?: string; snapshot?: PromptSnapshotDto };
-      if (!res.ok || !body.ok) {
-        if (body.code === "stale_revision") {
-          resource.refresh();
-          invalidateLayerText();
-          setError(t("codexSet.prompt.staleRevision"));
-          return;
-        }
-        setError(body.message ?? t("codexSet.prompt.repairFailed"));
-        return;
-      }
-      if (body.snapshot) setClientResourceData(resourceKey, body.snapshot);
-      else resource.refresh();
-      invalidateLayerText();
-    } catch {
-      setError(t("codexSet.prompt.repairFailed"));
-    } finally {
-      setRepairBusy(false);
-    }
-  };
   // Assembly order, so the list reads the way the prompt is actually built.
   // Every class renders; the row decides what each one gets.
   //
@@ -615,39 +225,6 @@ export default function CodexSetPrompt({ apiBase }: { apiBase: string }) {
    */
   const layerGone = editing !== null && editing !== "new" && snapshot !== undefined && editingIndex < 0;
 
-  useEffect(() => {
-    // Fetch on panel mount, not on first dialog open: size is what a user needs to
-    // DECIDE with, and a prompt-budget page that hides which layer costs 15 KB is
-    // asking them to guess.
-    if (layerText !== null) return;
-    const controller = new AbortController();
-    // Two mechanisms, two jobs. The controller aborts the in-flight request so the server can
-    // cancel the probe child it spawned for us; the flag is what guards `setState` after an
-    // await. `signal.aborted` would read the same at runtime, but the lint rule that catches
-    // post-await state updates does not follow it, and losing that check on this effect is a
-    // worse trade than carrying one extra variable.
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch(apiBase + "/api/codex-prompt/text", { signal: controller.signal });
-        // Status first. A 500 body still parses as JSON, and `{}` deserialized
-        // into this shape reads as a probe that succeeded and found no layers -
-        // so every row would silently lose its byte count and every dialog would
-        // claim the layer sent nothing.
-        if (!res.ok) {
-          if (!cancelled) setLayerText({ ok: false, failure: { kind: "request-failed" } });
-          return;
-        }
-        const body = await res.json() as PromptProbeDto;
-        if (!cancelled) setLayerText(body);
-      } catch {
-        // A failed probe is a missing body, not a broken page. An abort lands here too, and the
-        // flag is what keeps it from writing state into an unmounted panel.
-        if (!cancelled) setLayerText({ ok: false, failure: { kind: "request-failed" } });
-      }
-    })();
-    return () => { cancelled = true; controller.abort(); };
-  }, [layerText, apiBase]);
 
   return (
     <div className="panel codex-set-prompt">
@@ -723,73 +300,16 @@ export default function CodexSetPrompt({ apiBase }: { apiBase: string }) {
         </div>
       )}
 
-      <ul className="codex-set-prompt__rows">
-        {stateRows.map(descriptor => (
-          <PromptLayerRow
-            key={descriptor.id}
-            descriptor={descriptor}
-            toggle={snapshot?.toggles.find(s => s.id === descriptor.id)}
-            bytes={layerText?.layers?.[descriptor.id]?.bytes ?? null}
-            busy={busyId === descriptor.id}
-            writesRefused={snapshot?.readable === false}
-            onToggle={(id, enabled) => { void onToggle(id, enabled); }}
-            onReset={id => { void onToggle(id, null); }}
-            onSelectBase={descriptor.class === "base" && snapshot ? (useDefault => {
-              // Turning it OFF has to pick something concrete. With no variant yet the
-              // switch cannot act, so it opens the picker instead of writing a key that
-              // would name a file the user has not written.
-              if (useDefault) {
-                void writeBase("/api/codex-prompt/base/select", { kind: "default" });
-                return;
-              }
-              const first = snapshot.baseVariants[0];
-              if (!first) { setOpenLayerId(descriptor.id); return; }
-              void writeBase("/api/codex-prompt/base/select", { kind: "variant", id: first.id });
-            }) : undefined}
-            baseSelection={snapshot?.baseSelection}
-            onOpen={setOpenLayerId}
-          />
-        ))}
-      </ul>
-
-      {/*
-        Kept in the list rather than hidden, because a user auditing their prompt
-        needs to know these exist. They are separated because they are a different
-        kind of thing: a notice about a change, not a description of state.
-      */}
-      {transitionRows.length > 0 && (
-        <>
-          <div className="row codex-set-prompt__group">
-            <strong>{t("codexSet.group.transition")}</strong>
-          </div>
-          <p className="muted small">{t("codexSet.group.transitionDesc")}</p>
-          <ul className="codex-set-prompt__rows">
-            {transitionRows.map(descriptor => (
-              <PromptLayerRow
-                key={descriptor.id}
-                descriptor={descriptor}
-                toggle={snapshot?.toggles.find(s => s.id === descriptor.id)}
-                bytes={layerText?.layers?.[descriptor.id]?.bytes ?? null}
-                transitionOnly
-                busy={busyId === descriptor.id}
-                writesRefused={snapshot?.readable === false}
-                onToggle={(id, enabled) => { void onToggle(id, enabled); }}
-                onReset={id => { void onToggle(id, null); }}
-                onOpen={setOpenLayerId}
-              />
-            ))}
-          </ul>
-        </>
-      )}
-
-      {/*
-        Third-party extension layers cannot be enumerated (devlog 001 class E), so
-        the panel says so rather than implying the list above is exhaustive. A count
-        is the honest shape: rows would claim knowledge we do not have.
-      */}
-      {snapshot && !snapshot.extensionLayersEnumerable && (
-        <p className="muted small codex-set-prompt__extensions">{t("codexSet.prompt.extensionsUnknown")}</p>
-      )}
+      <PromptLayerList
+        snapshot={snapshot}
+        stateRows={stateRows}
+        transitionRows={transitionRows}
+        layerText={layerText}
+        busyId={busyId}
+        onToggle={onToggle}
+        writeBase={writeBase}
+        onOpenLayer={setOpenLayerId}
+      />
 
       {openDescriptor && (
         // The base row opens the VARIANT picker, not the read-only dialog: it is the
@@ -831,204 +351,19 @@ export default function CodexSetPrompt({ apiBase }: { apiBase: string }) {
         devlog 000 records this as the deliberate deviation from the literal ask.
       */}
       {snapshot && (
-        <section className="codex-set-custom">
-          <div className="row">
-            <strong>{t("codexSet.custom.heading")}</strong>
-            {snapshot.developerInstructionsState !== "external" ? (
-              <PresetPicker
-                // Same refusal as the built-in switches. Offering an editor over a
-                // file we cannot read only trades a disabled control for a server
-                // rejection after the user has typed.
-                disabled={snapshot.custom.length >= MAX_LAYERS || busyId !== null || !snapshot.readable}
-                onBlank={() => { setPresetSeed(null); setEditing("new"); }}
-                onPreset={(body, title) => { setPresetSeed({ body, title }); setEditing("new"); }}
-              />
-            ) : null}
-          </div>
-
-          {snapshot.custom.length >= MAX_LAYERS && (
-            <p className="muted small">{t("codexSet.custom.limitReached", { max: MAX_LAYERS })}</p>
-          )}
-
-          {/*
-            An externally authored key is not ours to rewrite. Rather than telling
-            the user to go delete their own instructions by hand, the panel offers
-            to import them - previewed first, written only on confirmation.
-          */}
-          {snapshot.developerInstructionsState === "external" && snapshot.modelInstructionsFile === null && (
-            <div className="codex-set-custom__adopt">
-              <p className="muted small">{t("codexSet.custom.notOwned")}</p>
-              {adoptRefusal && (
-                // Path and line, so the user can go find the text and move it by hand.
-                // "Could not be imported" alone leaves them with nothing to act on.
-                <p className="muted small codex-set-custom__adopt-refusal">
-                  {t("codexSet.custom.adoptUnsupported", {
-                    path: adoptRefusal.path ?? "",
-                    line: adoptRefusal.line ?? 0,
-                  })}
-                </p>
-              )}
-              {adoptPreview ? (
-                <>
-                  <pre className="api-code codex-set-custom__adopt-preview">{adoptPreview.decodedBody}</pre>
-                  <div className="modal-actions">
-                    <button type="button" className="btn btn-primary btn-sm" disabled={busyId !== null} onClick={() => { void adopt(true); }}>
-                      {t("codexSet.custom.adoptConfirm")}
-                    </button>
-                    <button type="button" className="btn btn-sm" onClick={() => setAdoptPreview(null)}>
-                      {t("common.cancel")}
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <button type="button" className="btn btn-sm" disabled={busyId !== null} onClick={() => { void adopt(false); }}>
-                  {t("codexSet.custom.adopt")}
-                </button>
-              )}
-            </div>
-          )}
-
-          {/*
-            "Replaced outside opencodex" is only true for the EXTERNAL selection:
-            a managed variant also sets model_instructions_file, but that file is
-            one this panel wrote, and the base row already says so.
-          */}
-          {snapshot.baseSelection.kind === "external" && (
-            <p className="muted small codex-set-custom__replaced">
-              {t("codexSet.custom.baseReplaced", { path: snapshot.baseSelection.path })}
-              {" "}
-              {/* The affordance lives in the base prompt's own dialog; pointing
-                  there beats duplicating the whole preview-confirm flow here. */}
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => setOpenLayerId("base-instructions")}
-              >
-                {t("codexSet.custom.baseReplacedOpen")}
-              </button>
-            </p>
-          )}
-
-          <ul className="codex-set-prompt__rows">
-            {snapshot.custom.map((layer, index) => (
-              <CustomLayerRow
-                key={layer.id}
-                layer={layer}
-                index={index}
-                total={snapshot.custom.length}
-                busy={busyId !== null || !snapshot.readable}
-                onToggle={(id, enabled) => {
-                  void writeCustom(snapshot.custom.map(l => (l.id === id ? { ...l, enabled } : l)), id);
-                }}
-                onEdit={setEditing}
-                onDelete={setConfirmingDelete}
-                onMove={(id, delta) => { void writeCustom(moveLayer(snapshot.custom, id, delta), id); }}
-              />
-            ))}
-          </ul>
-
-          {/*
-            The composed meter and preview: this page is the prompt budget, so the
-            number that actually ships - the joined developer_instructions against
-            its 128 KB cap - belongs on it. Over the cap the next write would be
-            refused, so it renders as an error, not a stat.
-          */}
-          {snapshot.custom.length > 0 && (() => {
-            const composed = composeBodies(snapshot.custom);
-            const composedBytes = utf8Length(composed);
-            return (
-              <>
-                <p className={composedBytes > MAX_COMPOSED_BYTES ? "notice notice-err" : "muted small"}>
-                  {t("codexSet.custom.composedSize", { bytes: composedBytes, max: MAX_COMPOSED_BYTES })}
-                </p>
-                {composed.length > 0 && (
-                  <details className="codex-set-custom__preview">
-                    <summary className="muted small">{t("codexSet.custom.composedPreview")}</summary>
-                    <pre className="api-code codex-set-custom__preview-body">{composed}</pre>
-                  </details>
-                )}
-              </>
-            );
-          })()}
-
-          {deletedLayer && (
-            // Short-lived undo for a delete that has no trash. The layer is
-            // re-inserted at its old index so order-sensitive prompts survive.
-            <div className="notice codex-set-custom__deleted" role="status">
-              <span>{t("codexSet.custom.deletedNamed", { title: deletedLayer.layer.title })}</span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={busyId !== null}
-                onClick={() => {
-                  const { layer, index } = deletedLayer;
-                  const next = [...snapshot.custom];
-                  next.splice(Math.min(index, next.length), 0, layer);
-                  // Suspend expiry while the write is in flight: a click near the
-                  // deadline whose response lands after it must not strand the
-                  // notice — and on failure the window restarts so a retry stays
-                  // possible instead of the layer being silently unrecoverable.
-                  if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-                  undoTimerRef.current = null;
-                  void (async () => {
-                    const done = await writeCustom(next, layer.id);
-                    if (!done) {
-                      undoTimerRef.current = setTimeout(() => setDeletedLayer(null), undoWindowMs());
-                      return;
-                    }
-                    setDeletedLayer(null);
-                  })();
-                }}
-              >
-                {t("common.undo")}
-              </button>
-            </div>
-          )}
-
-          {confirmingDelete && (
-            // Confirm first: a body can be long, and the undo window is short.
-            // The named prompt below is also the accessible name: an alertdialog
-            // without one is announced as an unnamed dialog, which defeats the point
-            // of naming the row in the first place.
-            <div
-              className="notice codex-set-custom__confirm"
-              role="alertdialog"
-              aria-labelledby="codex-set-delete-confirm"
-            >
-              {/*
-                Name the row. A generic "delete this layer?" sitting under a list of
-                long titles leaves the user guessing which one is pending.
-              */}
-              <span id="codex-set-delete-confirm">{t("codexSet.custom.deleteConfirmNamed", {
-                title: snapshot.custom.find(l => l.id === confirmingDelete)?.title ?? "",
-              })}</span>
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={() => {
-                  const id = confirmingDelete;
-                  const index = snapshot.custom.findIndex(l => l.id === id);
-                  const removed = index >= 0 ? snapshot.custom[index]! : null;
-                  setConfirmingDelete(null);
-                  void (async () => {
-                    const done = await writeCustom(snapshot.custom.filter(l => l.id !== id), id);
-                    // The undo offer only stands once the delete actually landed:
-                    // restoring a row that was never removed would just be a write.
-                    if (!done || !removed) return;
-                    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-                    setDeletedLayer({ layer: removed, index });
-                    undoTimerRef.current = setTimeout(() => setDeletedLayer(null), undoWindowMs());
-                  })();
-                }}
-              >
-                {t("common.delete")}
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => setConfirmingDelete(null)}>
-                {t("common.cancel")}
-              </button>
-            </div>
-          )}
-        </section>
+        <CustomLayersSection
+          snapshot={snapshot}
+          busyId={busyId}
+          adoptPreview={adoptPreview}
+          adoptRefusal={adoptRefusal}
+          onAdopt={adopt}
+          onClearAdoptPreview={() => setAdoptPreview(null)}
+          writeCustom={writeCustom}
+          onBlank={() => { setPresetSeed(null); setEditing("new"); }}
+          onPreset={(body, title) => { setPresetSeed({ body, title }); setEditing("new"); }}
+          onEdit={setEditing}
+          onOpenLayer={setOpenLayerId}
+        />
       )}
 
       {editing && snapshot && !layerGone && (

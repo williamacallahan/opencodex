@@ -1,11 +1,8 @@
-import { readUsageResponseJson, usageSummary30dResourceKey, type UsageReadMetadata } from "../usage-summary-resource";
 import { UsageIncompleteNotice } from "./usage-incomplete-notice";
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useReducer, useRef, useState } from "react";
 import { IconX } from "../icons";
 import { useT } from "../i18n/shared";
-import { useKeyedClientResource } from "../client-resource";
 import {
-  buildProviderPostBody,
   codexPresetDescriptionKey,
   isReservedCodexForwardPreset,
   type ProviderPayload,
@@ -17,7 +14,7 @@ import ProviderNoteModal from "./provider-catalog/ProviderNoteModal";
 import type { AccountLoginRow, AccountLoginStatus } from "./provider-catalog/ProviderCatalog";
 import type { CatalogPreset } from "./provider-catalog/provider-presets";
 import type { CatalogLoginHint } from "./provider-catalog/login-hint-visibility";
-import { baseUrlForChoice, matchChoiceId, resolvedBaseUrlForChoice } from "../base-url-choice";
+import { baseUrlForChoice, matchChoiceId } from "../base-url-choice";
 import { AddProviderOAuthPane } from "./add-provider-oauth-pane";
 import { AddProviderFormPane } from "./add-provider-form-pane";
 import { useAddProviderOAuth } from "./use-add-provider-oauth";
@@ -26,7 +23,10 @@ import {
   addProviderModalReducer,
   createInitialAddProviderState,
 } from "./add-provider-modal-reducer";
-import { captureApiTarget, isApiTargetCaptureCurrent, targetFetch, type ApiTargetCapture } from "../api";
+import { captureApiTarget, type ApiTargetCapture } from "../api";
+import { useAddProviderResources } from "./use-add-provider-resources";
+import { useAddProviderOpen } from "./use-add-provider-open";
+import { useAddProviderSubmit } from "./use-add-provider-submit";
 
 export type ProviderConfig = ProviderPayload;
 
@@ -70,9 +70,8 @@ export default function AddProviderModal({
   // capture this modal rendered under is authoritative.
   const suppliedTargetKey = targetKey && targetKey.trim() ? targetKey : undefined;
   const renderedTargetKey = suppliedTargetKey ?? renderCapture.targetKey;
-  const aliveRef = useRef(true);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   // The full-note popup is owned here, not in the catalog: it has to render as a sibling
   // of this overlay, and its open state has to be visible to the Escape handler below.
   const [notePreset, setNotePreset] = useState<Preset | null>(null);
@@ -81,84 +80,38 @@ export default function AddProviderModal({
   // component's.
   const [catalogQuery, setCatalogQuery] = useState("");
 
-  const oauthPoll = useKeyedClientResource(
-    `add-provider-oauth:${suppliedTargetKey ?? apiBase}`,
-    [apiBase, suppliedTargetKey],
-    async (signal) => {
-      const res = await fetch(`${apiBase}/api/oauth/providers`, { signal });
-      if (!res.ok) return [] as string[];
-      const data = await res.json() as { providers?: string[] };
-      return data.providers ?? [];
-    },
-  );
-  const presetsPoll = useKeyedClientResource(
-    `add-provider-presets:${suppliedTargetKey ?? apiBase}`,
-    [apiBase, suppliedTargetKey],
-    async (signal) => {
-      const res = await fetch(`${apiBase}/api/provider-presets`, { signal });
-      if (!res.ok) throw new Error(String(res.status));
-      const data = await res.json() as { providers?: Preset[] };
-      return Array.isArray(data.providers) && data.providers.length > 0 ? data.providers : null;
-    },
-  );
-  const usagePoll = useKeyedClientResource(
-    usageSummary30dResourceKey(apiBase, "all", suppliedTargetKey),
-    [apiBase, suppliedTargetKey],
-    async (signal) => {
-      const res = await fetch(`${apiBase}/api/usage?range=30d`, { signal });
-      return await readUsageResponseJson<UsageReadMetadata & { providers?: Array<{ provider: string; requests: number }> }>(res);
-    },
-    { deadlineMs: 60_000 }, // shared usage-summary key: all four subscribers raise the deadline together
-  );
-
-  const oauthSupported = oauthPoll.data ?? [];
-  const presets = presetsPoll.data ?? fallbackPresets;
-  const presetsLoading = presetsPoll.loading;
-  const usageRank = Object.fromEntries((usagePoll.data?.providers ?? []).map(row => [row.provider, row.requests]));
+  const { oauthSupported, presets, presetsLoading, usageData, usageRank } = useAddProviderResources({
+    apiBase, suppliedTargetKey, fallbackPresets,
+  });
   const {
     preset, form, saving, error, oauthBusy, oauthMsg, oauthMsgTone, oauthUrl, oauthUrlProvider,
     oauthDeviceCode, oauthInstructions, oauthBrowserLaunch,
     manualCode, manualCodeBusy, manualCodeMsg, manualCodeOk, endpointChoice, oauthTosPending,
   } = state;
 
-  useEffect(() => {
-    aliveRef.current = true;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
-    onOpen?.();
-    const dialog = dialogRef.current;
-    if (dialog) {
-      const focusable = dialog.querySelector<HTMLElement>(
-        "input:not([disabled]), button:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
-      );
-      if (focusable) focusable.focus();
-    }
-    return () => {
-      aliveRef.current = false;
-      previousFocusRef.current?.focus();
-    };
-    // oxlint-disable-next-line react/react-compiler -- existing exhaustive-deps exception is intentional
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only open hook
-  }, []);
+  const aliveRef = useAddProviderOpen({ dialogRef, cardRef, onOpen });
 
+  // An effect event so the listener is registered once and still reads the latest overlay state.
+  const handleEscape = useEffectEvent((e: KeyboardEvent) => {
+    // This listener is on `window` and does not read `defaultPrevented`, so a native
+    // <dialog> cancel does not stop it. Every stacked overlay has to be named here or
+    // Escape closes the whole add-provider modal out from under it.
+    // Kept as a `!oauthTosPending` expression on purpose: tests/gui/oauth-tos-warning.test.ts
+    // source-scans this file for that exact substring, because the guard is the only thing
+    // stopping Escape from closing the modal out from under a stacked overlay.
+    const noOverlayOpen = !oauthTosPending && !notePreset;
+    if (e.key !== "Escape" || !noOverlayOpen) return;
+    // Escape unwinds one layer at a time: the note popup, then a live search, then the
+    // dialog. Closing the modal on the keystroke that was meant to clear a query throws
+    // away everything the user typed into the form behind it.
+    if (catalogQuery) { setCatalogQuery(""); return; }
+    onClose();
+  });
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // This listener is on `window` and does not read `defaultPrevented`, so a native
-      // <dialog> cancel does not stop it. Every stacked overlay has to be named here or
-      // Escape closes the whole add-provider modal out from under it.
-      // Kept as a `!oauthTosPending` expression on purpose: tests/gui/oauth-tos-warning.test.ts
-      // source-scans this file for that exact substring, because the guard is the only thing
-      // stopping Escape from closing the modal out from under a stacked overlay.
-      const noOverlayOpen = !oauthTosPending && !notePreset;
-      if (e.key !== "Escape" || !noOverlayOpen) return;
-      // Escape unwinds one layer at a time: the note popup, then a live search, then the
-      // dialog. Closing the modal on the keystroke that was meant to clear a query throws
-      // away everything the user typed into the form behind it.
-      if (catalogQuery) { setCatalogQuery(""); return; }
-      onClose();
-    };
+    const onKey = (e: KeyboardEvent) => handleEscape(e);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, oauthTosPending, notePreset, catalogQuery]);
+  }, []);
 
   const presetDescription = (candidate: Preset): string | undefined => {
     const key = codexPresetDescriptionKey(candidate);
@@ -188,59 +141,7 @@ export default function AddProviderModal({
     });
   };
 
-  const submit = async () => {
-    if (!form) return;
-    if (renderedTargetKey !== renderCapture.targetKey) {
-      dispatch({ type: "set-error", error: t("prov.targetChanged") });
-      return;
-    }
-    const reserved = preset ? isReservedCodexForwardPreset(preset) : false;
-    const resolvedBaseUrl = preset?.baseUrlChoices?.length
-      ? resolvedBaseUrlForChoice(preset.baseUrlChoices, endpointChoice, form.baseUrl)
-      : form.baseUrl.trim();
-    if (!reserved && !form.name.trim()) { dispatch({ type: "set-error", error: t("modal.nameRequired") }); return; }
-    if (!reserved && !resolvedBaseUrl) { dispatch({ type: "set-error", error: t("modal.baseUrlRequired") }); return; }
-    if (!reserved && /\{[^}]*\}/.test(resolvedBaseUrl)) { dispatch({ type: "set-error", error: t("modal.baseUrlPlaceholderError") }); return; }
-    const submitForm = { ...form, baseUrl: resolvedBaseUrl };
-    let postBody: { name: string; provider: ProviderPayload };
-    try {
-      postBody = buildProviderPostBody(preset ?? { id: "custom" }, submitForm);
-    } catch {
-      dispatch({ type: "set-error", error: t("modal.invalidPreset") });
-      return;
-    }
-
-    dispatch({ type: "set-saving", saving: true });
-    dispatch({ type: "set-error", error: "" });
-    try {
-      const res = await targetFetch(renderCapture, `${apiBase}/api/providers`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(postBody),
-      });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({})) as { error?: string };
-        dispatch({
-          type: "set-error",
-          error: d.error === "target_changed"
-            ? t("prov.targetChanged")
-            : (d.error || t("modal.failedStatus", { status: res.status })),
-        });
-        return;
-      }
-      // The POST belongs to the target that opened this modal. A completion after a
-      // switch must not select the provider or show its notice on the new target.
-      if (!isApiTargetCaptureCurrent(renderCapture)) {
-        dispatch({ type: "set-error", error: t("prov.targetChanged") });
-        return;
-      }
-      onAdded(postBody.name);
-    } catch {
-      dispatch({ type: "set-error", error: t("modal.networkError") });
-    } finally {
-      dispatch({ type: "set-saving", saving: false });
-    }
-  };
+  const submit = useAddProviderSubmit({ apiBase, renderCapture, renderedTargetKey, state, dispatch, onAdded });
 
   const {
     cancelLoginOAuth,
@@ -288,14 +189,20 @@ export default function AddProviderModal({
         selection drag that is released outside the card — would wipe every
         field the user already filled in. Close only via the × button,
         Escape, or a successful add. */}
-    <div role="dialog" aria-modal="true" aria-label={t("modal.add")} className="modal-overlay">
-      <div ref={dialogRef} className="modal-card">
+    <dialog
+      ref={dialogRef}
+      aria-label={t("modal.add")}
+      className="modal-overlay"
+      // Escape is decided by the window listener above (stacked overlays, live search).
+      onCancel={event => event.preventDefault()}
+    >
+      <div ref={cardRef} className="modal-card">
         <div className="modal-head">
           <h3>{preset ? t("modal.addNamed", { label: preset.label }) : t("modal.add")}</h3>
           <button type="button" className="btn btn-ghost btn-icon" aria-label={t("common.close")} onClick={onClose}><IconX /></button>
         </div>
 
-        {!preset && <UsageIncompleteNotice data={usagePoll.data} retention={false} />}
+        {!preset && <UsageIncompleteNotice data={usageData} retention={false} />}
         {!preset ? (
           <ProviderCatalog
             presets={presets}
@@ -374,7 +281,7 @@ export default function AddProviderModal({
           )
         )}
       </div>
-    </div>
+    </dialog>
     {oauthTosPending && (
       <OAuthTosWarningModal
         key={oauthTosPending}

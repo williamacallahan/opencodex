@@ -12,12 +12,14 @@ const raw = await Bun.file(new URL("../src/App.tsx", import.meta.url)).text();
 // Comments describe the controls by name; matching prose is not evidence about code.
 const src = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 const css = await Bun.file(new URL("../src/styles.css", import.meta.url)).text();
+const sidebar = await Bun.file(new URL("../src/components/app-sidebar.tsx", import.meta.url)).text();
 const proxyControls = await Bun.file(new URL("../src/components/ui-v2/proxy-controls.tsx", import.meta.url)).text();
 const proxyLever = await Bun.file(new URL("../src/components/ui-v2/proxy-lever.tsx", import.meta.url)).text();
 
 test("the sidebar foot pairs stop with restart-Codex", () => {
   // Design system v2: the sidebar foot renders one ProxyControls card instead of loose orbs.
-  const card = src.slice(src.indexOf("<ProxyControls"), src.indexOf("/>", src.indexOf("<ProxyControls")));
+  expect(sidebar).toContain("<ProxyControls");
+  const card = src.slice(src.indexOf("<AppSidebar"), src.indexOf("/>", src.indexOf("<AppSidebar")));
   expect(card).toContain("handleStop");
   expect(card).toContain("handleCodexRestart");
   // Both actions live on one lever: the middle notch reloads, the bottom stops. The stop keeps its

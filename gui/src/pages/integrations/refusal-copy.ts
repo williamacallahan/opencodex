@@ -92,9 +92,10 @@ export function describeRefusal(
   const refusal = refusalOf(error);
   if (!refusal) {
     if (error instanceof IntegrationApiError && "results" in error.body && error.body.results?.length) {
-      const failures = error.body.results.filter(row => !row.ok).map(row => {
+      const failures = error.body.results.flatMap(row => {
+        if (row.ok) return [];
         const detail = describeAsideProfileOutcome(t, row);
-        return `${t("integrations.aside.profile", { id: String(row.profileId) })}: ${detail}`;
+        return [`${t("integrations.aside.profile", { id: String(row.profileId) })}: ${detail}`];
       });
       return [t("integrations.aside.partial"), ...failures].join("\n");
     }

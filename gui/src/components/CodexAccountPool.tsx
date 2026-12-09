@@ -1,39 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n/shared";
-import { IconPlus } from "../icons";
 import type { NoticeTone } from "../ui";
-import { Panel } from "./v2-accounts/surface";
-import { confirmAction, requestTextValue } from "../action-dialogs";
-import { credentialAliasRejection, CREDENTIAL_ALIAS_MAX_LENGTH } from "../credential-alias";
 import AddCodexAccountModal from "./AddCodexAccountModal";
 import { useCodexAccountPool, type CodexAccountPoolController } from "../hooks/useCodexAccountPool";
 import { useCodexCreditsVisibility } from "../hooks/useCodexCreditsVisibility";
 import { useMainDeviceReauth } from "./use-main-device-reauth";
-import NativeMainProfiles from "./NativeMainProfiles";
 import type { ReactNode } from "react";
 import type { CodexAccountModeState } from "../codex-multi-state";
-import CodexAutoSwitchSetting from "./CodexAutoSwitchSetting";
 import CodexPoolStrategySetting from "./CodexPoolStrategySetting";
-import CodexAuthAdvancedSettings from "./CodexAuthAdvancedSettings";
+import { CodexAccountPoolAdvanced } from "./codex-account-pool-advanced";
 import { useCodexAutoSwitch } from "../hooks/useCodexAutoSwitch";
-import { readJsonIfOk } from "../fetch-json";
-import { CodexAccountPoolCards, CodexAccountPoolReauthBanner } from "./codex-account-pool-cards";
 import { CodexAccountSwitchModal } from "./codex-account-switch-modal";
 import { CodexAccountResetModal } from "./codex-account-reset-modal";
-import { CodexAccountPoolActions, CodexAccountPoolAddButton, CodexAccountPoolLoadStates, CodexAccountPoolMainCard, CodexAccountPoolPageHead } from "./codex-account-pool-main-card";
-import { redeemResetCredit } from "./codex-account-pool-handlers";
+import { CodexAccountPoolSections } from "./codex-account-pool-sections";
+import { useCodexAccountPoolActions } from "./use-codex-account-pool-actions";
+import { useCodexQuotaAutoRefresh } from "./use-codex-quota-auto-refresh";
+import { useCodexResetCreditPopup } from "./use-codex-reset-credit-popup";
+import { useCodexAutoSwitchFeed } from "./use-codex-auto-switch-feed";
 import type { CodexAccountEntry } from "./codex-account-pool-types";
-import { accountNeedsReauth } from "../oauth-health-display";
 import { useCopyFeedback } from "./use-copy-feedback";
 import { DEFAULT_ACCOUNT_POOL_STRATEGY } from "../account-pool-strategy";
 import type { CodexAccountMutationCompletion } from "../codex-account-mutation";
-import { createBoundedFetch, type BoundedFetch } from "../bounded-fetch";
-import { isApiTargetCaptureCurrent, targetFetch } from "../api";
 import { useRenderTargetCapture } from "../use-render-target-capture";
-import CodexQuotaAutoRefreshSetting from "./CodexQuotaAutoRefreshSetting";
-import { CodexCreditSpendSwitch } from "./CodexCreditSpend";
-import { creditSpendSummary } from "../codex-credit-spend";
-import { quotaActivationWindows, readQuotaActivationSettings, type QuotaAutoRefreshSettings } from "../codex-quota-activation";
 
 // Single definition lives with the controller that owns this data (WP3).
 export type { CodexAccountEntry } from "../hooks/useCodexAccountPool";
@@ -49,14 +37,13 @@ const DOCTOR_CMD = "ocx doctor";
  * (the Codex Auth page passes its mode banner); `embedded` (WP090) omits page
  * title chrome while retaining the shared account actions in the Providers workspace.
  */
-export default function CodexAccountPool({ apiBase, targetKey, accountModeState = null, banner = null, embedded = false, onActiveNeedsReauthChange, controller: injectedController, advancedExtras = null, hasMainHardLockSetting = false }: {
+export default function CodexAccountPool({ apiBase, targetKey, accountModeState = null, banner = null, embedded = false, controller: injectedController, advancedExtras = null, hasMainHardLockSetting = false }: {
   apiBase: string;
   /** Logical dashboard target; the pool and its auto-switch belong to it. */
   targetKey?: string;
   accountModeState?: CodexAccountModeState | null;
   banner?: ReactNode;
   embedded?: boolean;
-  onActiveNeedsReauthChange?: (needs: boolean) => void;
   /** Whole boxes rendered inside Advanced settings. Never fold these internally. */
   advancedExtras?: ReactNode;
   /** This surface supplies the protection setting in advancedExtras; manage opens it locally. */
@@ -79,12 +66,11 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
   const [poolStrategy, setPoolStrategy] = useState<
     typeof DEFAULT_ACCOUNT_POOL_STRATEGY | "round-robin" | "fill-first" | "reset-first" | null
   >(null);
-  const { beginServerRead, acceptServerRead, rejectServerRead, hydrateServerValue } = autoSwitch;
   // A hook cannot be called conditionally, so the fallback instance is always created
   // but stays inert (no load, no polling) whenever a shared controller was injected.
   const ownController = useCodexAccountPool(apiBase, !injectedController, targetKey);
   const controller = injectedController ?? ownController;
-  const { accounts, activeId, loadState, refreshFailed, switchingId, pauseUpdatingId, priorityUpdatingId, autoSwitchUpdatingId, pausingExhausted, activePinnedId, load } = controller;
+  const { accounts, loadState, switchingId, priorityUpdatingId, load } = controller;
   // #3898: the native-main device reauth drives the dedicated namespace; a
   // completed flow refreshes the account list so the card leaves reauth state.
   const mainReauth = useMainDeviceReauth(apiBase, () => { void load(); }, targetKey);
@@ -123,61 +109,12 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionFeedbackTone, setActionFeedbackTone] = useState<NoticeTone | null>(null);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [refreshingQuota, setRefreshingQuota] = useState(false);
-  const [quotaBusyScope, setQuotaBusyScope] = useState<string | null>(null);
-  const [quotaState, setQuotaState] = useState<{
-    apiBase: string; revision: number; settings: QuotaAutoRefreshSettings | null; error: boolean;
-  } | null>(null);
-  const quotaAutoRefreshMutationRevisionRef = useRef(0);
-  const quotaScopeRef = useRef<AbortController | null>(null);
-  const quotaMutationRef = useRef<BoundedFetch | null>(null);
-  const [quotaReadRevision, setQuotaReadRevision] = useState(0);
-  const [quotaOrigin, setQuotaOrigin] = useState(apiBase);
-  const [quotaFeedback, setQuotaFeedback] = useState<{ apiBase: string; message: string; failed: boolean } | null>(null);
-  const failedQuotaTarget = useRef<{ apiBase: string; identity: string; enabled: boolean } | null>(null);
-  const quotaCurrent = quotaState?.apiBase === apiBase && quotaState.revision === quotaReadRevision ? quotaState : null;
-  const quotaAutoRefreshSettings = quotaCurrent?.settings ?? null;
-  const quotaLoadError = quotaCurrent?.error ?? false;
-  const quotaAutoRefreshBusy = quotaBusyScope === apiBase;
-  // Adjust the snapshot at the prop boundary, not in an effect: returning to a
-  // previously visited proxy must not revive its old settings before the new GET.
-  if (quotaOrigin !== apiBase) {
-    setQuotaOrigin(apiBase);
-    setQuotaReadRevision(value => value + 1);
-    setQuotaState(null);
-    setQuotaBusyScope(null);
-    setQuotaFeedback(null);
-  }
-  const [resetPopup, setResetPopup] = useState<CodexAccountEntry | null>(null);
-  const [resetConfirm, setResetConfirm] = useState(false);
-  const [redeeming, setRedeeming] = useState(false);
-  const [creditDetails, setCreditDetails] = useState<{ granted_at: string; expires_at: string }[] | null>(null);
-  const [creditDetailsLoading, setCreditDetailsLoading] = useState(false);
-  const doctorCopy = useCopyFeedback<string>();
   // A modal, a reauth, a confirmation or a catalog notice belongs to the target that
   // opened it. A relay keeps the same apiBase across a re-pair, so the logical target is
   // the identity: close them at the prop boundary rather than reviving A's frame under B.
   const targetIdentity = targetKey ?? apiBase;
-  const [frameIdentity, setFrameIdentity] = useState(targetIdentity);
-  if (frameIdentity !== targetIdentity) {
-    setFrameIdentity(targetIdentity);
-    setShowAdd(false);
-    setReauthId(null);
-    setModelsNotice(null);
-    setConfirm(null);
-    setUnpinFor(null);
-    setResetPopup(null);
-    setResetConfirm(false);
-    setCreditDetails(null);
-    setActionFeedback(null);
-    setActionFeedbackTone(null);
-    // The activation settings and their retry belong to the target that read them.
-    setQuotaReadRevision(value => value + 1);
-    setQuotaState(null);
-    setQuotaBusyScope(null);
-    setQuotaFeedback(null);
-  }
-
+  const quota = useCodexQuotaAutoRefresh({ apiBase, targetIdentity, accounts, loadState, load, renderCapture, t });
+  const doctorCopy = useCopyFeedback<string>();
   const showActionFeedback = useCallback((text: string, tone: NoticeTone = "ok") => {
     if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
     setActionFeedback(text);
@@ -193,20 +130,29 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
     if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
   }, []);
 
+  const reset = useCodexResetCreditPopup({ apiBase, t, load, showActionFeedback });
+  const actions = useCodexAccountPoolActions({
+    controller, t, showActionFeedback, accountModeState, activeUnpinFor, setConfirm, setUnpinFor,
+  });
+
+  const [frameIdentity, setFrameIdentity] = useState(targetIdentity);
+  if (frameIdentity !== targetIdentity) {
+    setFrameIdentity(targetIdentity);
+    setShowAdd(false);
+    setReauthId(null);
+    setModelsNotice(null);
+    setConfirm(null);
+    setUnpinFor(null);
+    reset.resetForTarget();
+    setActionFeedback(null);
+    setActionFeedbackTone(null);
+    // The activation settings and their retry belong to the target that read them.
+    quota.resetForTarget();
+  }
+
   const credits = useCodexCreditsVisibility(apiBase, load, showActionFeedback, t, {
-    revision: quotaReadRevision,
-    onRead: (read, signal) => {
-      const mutationRevision = quotaAutoRefreshMutationRevisionRef.current;
-      read.then(payload => {
-        if (signal.aborted || quotaAutoRefreshMutationRevisionRef.current !== mutationRevision) return;
-        setQuotaState({ apiBase, revision: quotaReadRevision, settings: readQuotaActivationSettings(payload), error: false });
-        setQuotaBusyScope(null);
-      }).catch(() => {
-        if (signal.aborted || quotaAutoRefreshMutationRevisionRef.current !== mutationRevision) return;
-        setQuotaState({ apiBase, revision: quotaReadRevision, settings: null, error: true });
-        setQuotaBusyScope(null);
-      });
-    },
+    revision: quota.readRevision,
+    onRead: quota.onRead,
   });
 
   const copyDoctor = useCallback((accountId: string) => {
@@ -215,39 +161,13 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
 
   // The controller owns loading and polling. This surface only feeds the auto-switch
   // threshold observer and leases a pause while an OAuth modal is open.
-  // Depend on the stable subscribe callback, not the controller object: the hook
-  // returns a fresh object every render, which would resubscribe on every render.
-  const { subscribeLoadObserver, readLastThreshold } = controller;
-
-  useEffect(() => subscribeLoadObserver({
-    beginActiveRead: beginServerRead,
-    acceptActiveRead: acceptServerRead,
-    rejectActiveRead: rejectServerRead,
-  }), [subscribeLoadObserver, beginServerRead, acceptServerRead, rejectServerRead]);
-
-  // Seed from a value an earlier load already fetched. Tabs mount and unmount their
-  // panels, so a panel appearing after that load would otherwise show "Loading" until
-  // the next poll. Hydration applies only while uninitialized, so it cannot disturb a
-  // draft or a pending save.
-  useEffect(() => {
-    const cached = readLastThreshold();
-    if (cached !== undefined) hydrateServerValue(cached);
-  }, [readLastThreshold, hydrateServerValue]);
+  useCodexAutoSwitchFeed(controller, autoSwitch);
 
   useEffect(() => {
     if (!showAdd && !mainReauthActive) return;
     const token = controller.pauseRefresh();
     return () => controller.resumeRefresh(token);
   }, [controller, showAdd, mainReauthActive]);
-
-  const activePoolAccount = activeId && activeId !== "__main__"
-    ? accounts.find(a => a.id === activeId)
-    : null;
-  const activePoolNeedsReauth = !activePoolAccount?.paused && accountNeedsReauth(activePoolAccount);
-
-  useEffect(() => {
-    onActiveNeedsReauthChange?.(activePoolNeedsReauth);
-  }, [activePoolNeedsReauth, onActiveNeedsReauthChange]);
 
   const openReauth = useCallback((id: string) => {
     setReauthId(id);
@@ -273,417 +193,34 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
     setModelsNotice(completion.validationPending ? null : { catalogRefreshPending: completion.catalogRefreshPending });
   }, [closeAddModal, controller, showActionFeedback, t]);
 
-  const setActive = async (id: string | null) => {
-    const result = await controller.switchAccount(id);
-    if (!result.ok) {
-      if (result.reason === "busy" || result.reason === "stale") return;
-      showActionFeedback(t("codexAuth.switchFailed"), "err");
-      return;
-    }
-    setConfirm(null);
-    const selectedId = result.activeId;
-    const label = selectedId && selectedId !== "__main__"
-      ? accounts.find(account => account.id === selectedId)?.email ?? t("pws.accountOrdinal", { count: "1" })
-      : t("codexAuth.mainAccount");
-    showActionFeedback(accountModeState === "direct"
-      ? t("codexAuth.poolPreparedToast", { email: label })
-      : t("codexAuth.switched", { email: label }));
-  };
-
-  const unpinAccount = async () => {
-    if (!activeUnpinFor) return;
-    const result = await controller.switchAccount(null, { expectedPinnedAccountId: activeUnpinFor.id });
-    if (!result.ok) {
-      if (result.reason === "busy" || result.reason === "stale") return;
-      // The confirmation described an old pin, or the saved result is uncertain.
-      // A fresh attempt must start from the refreshed card and a new confirmation.
-      setUnpinFor(null);
-      showActionFeedback(t(result.reason === "pin_changed" ? "codexAuth.unpinChanged" : "codexAuth.unpinFailed"), "err");
-      return;
-    }
-    setUnpinFor(null);
-    showActionFeedback(t("codexAuth.unpinned"), "ok");
-  };
-
-  const editAlias = async (account: CodexAccountEntry) => {
-    const entered = await requestTextValue({
-      message: t("prov.aliasPrompt"),
-      initialValue: account.alias ?? "",
-      maxLength: CREDENTIAL_ALIAS_MAX_LENGTH,
-      validate: value => credentialAliasRejection(value, t),
-    });
-    if (entered === null) return;
-    const result = await controller.saveAlias(account.id, entered);
-    // The alias write belongs to the target that started it; a stale or busy refusal is
-    // silent here, the same as the pause, order, threshold and credits actions above.
-    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
-    showActionFeedback(t(result.ok ? "prov.aliasSaved" : "prov.aliasSaveFailed"), result.ok ? "ok" : "err");
-  };
-
-  const togglePaused = async (account: CodexAccountEntry) => {
-    const paused = !account.paused;
-    const result = await controller.setAccountPaused(account.id, paused);
-    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
-    setConfirm(current => current?.id === account.id ? null : current);
-    showActionFeedback(t(result.ok
-      ? paused ? "codexAuth.pauseSucceeded" : "codexAuth.resumeSucceeded"
-      : paused ? "codexAuth.pauseFailed" : "codexAuth.resumeFailed", {
-      email: account.alias ?? account.email,
-    }), result.ok ? "ok" : "err");
-  };
-
-  const toggleAllCreditsAfterLimit = async (enabled: boolean) => {
-    const result = await controller.setAllCreditsAfterLimit(enabled);
-    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
-    showActionFeedback(t(result.ok
-      ? enabled ? "codexAuth.creditsAllOnSucceeded" : "codexAuth.creditsAllOffSucceeded"
-      : "codexAuth.creditsAllUpdateFailed"), result.ok ? "ok" : "err");
-  };
-
-  const changePriority = async (account: CodexAccountEntry, priority: number) => {
-    // Same guard as the pool strategy control (CodexPoolStrategySetting.tsx), and here it is
-    // load-bearing rather than just thrift: `Select` calls onChange for the clicked option
-    // even when it was already selected, and commits the highlighted one on Tab-out. The
-    // route releases the pin on every accepted write — deliberately, since an explicit write
-    // is a newer statement of intent — so without this a mis-click would unpin the account
-    // the operator chose and still report success. Suppressing the no-op belongs here, at
-    // the widget, not at the route, where a same-value write really is a statement.
-    if (priority === account.priority) return;
-    const result = await controller.setAccountPriority(account.id, priority);
-    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
-    showActionFeedback(t(result.ok ? "accountPool.priorityUpdated" : "accountPool.priorityUpdateFailed", {
-      email: account.alias ?? account.email,
-    }), result.ok ? "ok" : "err");
-  };
-
-  const changeAccountAutoSwitchThreshold = async (
-    account: CodexAccountEntry,
-    threshold: number | null,
-  ) => {
-    if (threshold === account.autoSwitchThresholdOverride) return true;
-    const result = await controller.setAccountAutoSwitchThreshold(account.id, threshold);
-    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return false;
-    showActionFeedback(t(result.ok
-      ? "accountPool.autoSwitchUpdated"
-      : "accountPool.autoSwitchUpdateFailed", {
-      email: account.alias ?? account.email,
-    }), result.ok ? "ok" : "err");
-    return result.ok;
-  };
-
-  const toggleCreditsAfterLimit = async (account: CodexAccountEntry, enabled: boolean) => {
-    const result = await controller.setAccountCreditsAfterLimit(account.id, enabled);
-    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
-    showActionFeedback(t(result.ok
-      ? enabled ? "codexAuth.creditsOnSucceeded" : "codexAuth.creditsOffSucceeded"
-      : "codexAuth.creditsUpdateFailed", {
-      email: account.alias ?? account.email,
-    }), result.ok ? "ok" : "err");
-  };
-
-  const remove = async (id: string) => {
-    const label = accounts.find(account => account.id === id)?.email ?? t("pws.accountOrdinal", { count: "1" });
-    if (!(await confirmAction({ message: t("codexAuth.removeConfirm", { id: label }), confirmLabel: t("common.remove"), tone: "danger" }))) return;
-    const result = await controller.removeAccount(id);
-    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
-    if (!result.ok) {
-      showActionFeedback(t("codexAuth.removeFailed"), "err");
-    } else if (result.catalogRefreshPending) {
-      showActionFeedback(t("codexAuth.catalogRefreshPending"), "warn");
-    }
-  };
-
-  const refreshQuotas = async () => {
-    setRefreshingQuota(true);
-    try {
-      const ok = await load(true, { validatePending: true });
-      showActionFeedback(t(ok ? "codexAuth.quotaRefreshed" : "codexAuth.quotaRefreshFailed"), ok ? "ok" : "err");
-    } finally {
-      setRefreshingQuota(false);
-    }
-  };
-
-  const toggleQuotaAutoRefresh = async (enabled: boolean) => {
-    const scope = quotaScopeRef.current;
-    if (quotaMutationRef.current || !scope || scope.signal.aborted || quotaAutoRefreshSettings === null || loadState !== "ready") return;
-    // The write belongs to the target this render read the settings from. A relay keeps
-    // the same apiBase across a re-pair, so only the capture can tell A from B.
-    const capture = { ...renderCapture };
-    const pending = createBoundedFetch(30_000);
-    quotaMutationRef.current = pending;
-    quotaAutoRefreshMutationRevisionRef.current += 1;
-    const current = () => quotaScopeRef.current === scope && !scope.signal.aborted
-      && isApiTargetCaptureCurrent(capture);
-    const windows = quotaActivationWindows(accounts, quotaAutoRefreshSettings);
-    setQuotaBusyScope(apiBase);
-    setQuotaFeedback(null);
-    let failed = false;
-    try {
-      for (const target of windows) {
-        // Missing quota can be transient. ON must not revoke an existing opt-in;
-        // only an explicit OFF action clears flags for unavailable windows.
-        if (enabled && !target.available) continue;
-        const requested = enabled;
-        if (target.enabled === requested) continue;
-        if (!current()) return;
-        if (pending.signal.aborted) { failed = true; break; }
-        try {
-          // Ordered field-patches to shared settings; stop unsent writes on proxy
-          // changes. Parallel dispatch would spend the rest of the batch before
-          // cancellation can take effect (covered by the deferred-write test).
-          // react-doctor-disable-next-line react-doctor/async-await-in-loop -- intentional sequential settings mutations
-          const response = await targetFetch(capture, `${capture.apiBase}/api/settings`, {
-            method: "PUT", headers: { "content-type": "application/json" }, signal: pending.signal,
-            body: JSON.stringify({ codexQuotaAutoRefresh: { id: target.id, window: target.window, enabled: requested } }),
-          });
-          if (!response.ok) throw new Error("save");
-        } catch { failed = true; }
-      }
-      if (!current()) return;
-      // Granular writes can partially commit (including a lost response). Read back
-      // the authoritative map; never claim that a failed batch rolled back.
-      pending.clear();
-      const read = createBoundedFetch(15_000);
-      quotaMutationRef.current = read;
-      try {
-        const response = await targetFetch(capture, `${capture.apiBase}/api/settings`, { signal: read.signal });
-        if (!response.ok) throw new Error("read");
-        const saved = readQuotaActivationSettings(await response.json());
-        if (!current()) return;
-        failed ||= windows.some(target => (!enabled || target.available)
-          && (saved[target.id]?.[target.window] === true) !== enabled);
-        setQuotaState({ apiBase, revision: quotaReadRevision, settings: saved, error: false });
-      } catch {
-        if (!current()) return;
-        failed = true;
-        setQuotaState({ apiBase, revision: quotaReadRevision, settings: null, error: true });
-      } finally { read.clear(); }
-      if (!current()) return;
-      failedQuotaTarget.current = failed ? { apiBase, identity: targetIdentity, enabled } : null;
-      setQuotaFeedback({ apiBase, message: t(failed ? "codexAuth.quotaAutoRefreshPartial" : "codexAuth.quotaAutoRefreshUpdated"), failed });
-    } finally {
-      pending.clear();
-      if (current()) {
-        quotaMutationRef.current = null;
-        setQuotaBusyScope(null);
-      }
-    }
-  };
-
-  useEffect(() => {
-    // The credits hook shares the parsed settings GET above; this scope still
-    // owns teardown for the quota activation writes and their reconciliation.
-    const abort = new AbortController();
-    quotaScopeRef.current = abort;
-    return () => {
-      abort.abort();
-      quotaMutationRef.current?.controller.abort();
-      quotaMutationRef.current?.clear();
-      quotaMutationRef.current = null;
-    };
-  }, [apiBase, quotaReadRevision]);
-
-  const pauseExhausted = async () => {
-    const result = await controller.pauseExhaustedAccounts();
-    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
-    showActionFeedback(result.ok
-      ? result.pausedCount > 0
-        ? t("codexAuth.pauseExhaustedSucceeded", { count: String(result.pausedCount) })
-        : t("codexAuth.pauseExhaustedNone")
-      : t("codexAuth.pauseExhaustedFailed"), result.ok ? "ok" : "err");
-  };
-
-  const openResetPopup = async (account: CodexAccountEntry) => {
-    setResetPopup(account);
-    setResetConfirm(false);
-    setCreditDetails(null);
-    setCreditDetailsLoading(true);
-    try {
-      const resp = await fetch(`${apiBase}/api/codex-auth/reset-credits?accountId=${encodeURIComponent(account.id)}`);
-      const data = await readJsonIfOk<{ credits?: { granted_at: string; expires_at: string }[] }>(resp);
-      if (data) {
-        const sorted = (data.credits ?? []).sort((a, b) =>
-          new Date(a.granted_at).getTime() - new Date(b.granted_at).getTime()
-        );
-        setCreditDetails(sorted);
-      }
-    } catch { /* detail fetch is non-blocking */ }
-    finally { setCreditDetailsLoading(false); }
-  };
-
-  const handleRedeem = async (accountId: string) => {
-    setRedeeming(true);
-    try {
-      const result = await redeemResetCredit(apiBase, accountId, t, load);
-      if (result.close) {
-        setResetPopup(null);
-        setResetConfirm(false);
-      }
-      if (result.toast) {
-        showActionFeedback(result.toast, result.ok ? "ok" : "err");
-      }
-    } finally {
-      setRedeeming(false);
-    }
-  };
-
-  const main = accounts.find(a => a.isMain);
-  const pool = accounts.filter(a => !a.isMain);
-  // The rows the global credit switch covers: the main login once it has a credential, then the pool.
-  const creditRows = [...(main?.hasCredential ? [main] : []), ...pool];
-  const creditSummary = creditSpendSummary(creditRows);
-  const isMainActive = !main?.paused && (!activeId || activeId === "__main__");
-  const switchActionLabel = t(accountModeState === "direct" ? "codexAuth.prepareForPool" : "codexAuth.setAsNext");
-  const pauseBusy = pauseUpdatingId !== null || pausingExhausted;
-  const autoSwitchThreshold = autoSwitch.threshold;
-  const accountAutoSwitchDisabled = !autoSwitch.hydrated || autoSwitchUpdatingId !== null;
-  // The standalone Codex Auth page keeps the doctor-copy affordance; the embedded
-  // Providers workspace account surface does not.
-  const showDoctorCopy = !embedded;
+  const { resetPopup } = reset;
+  const mainEmail = accounts.find(a => a.isMain)?.email;
 
   return (
     <div className={`acc-v2 flex flex-col ${embedded ? "gap-3" : "gap-4"}`}>
-      <CodexAccountPoolPageHead
-        t={t}
+      <CodexAccountPoolSections
+        apiBase={apiBase}
         embedded={embedded}
-        creditsVisible={credits.visible}
-        creditsBusy={credits.busy}
-        onToggleCredits={() => { void credits.toggle(); }}
-        creditSpendControl={loadState === "loading" && accounts.length === 0 ? undefined : (
-          <CodexCreditSpendSwitch
-            summary={creditSummary}
-            busy={controller.creditsAfterLimitUpdatingId !== null}
-            onToggleAll={enabled => { void toggleAllCreditsAfterLimit(enabled); }}
-          />
-        )}
-        refreshingQuota={refreshingQuota}
+        banner={banner}
+        accountModeState={accountModeState}
+        controller={controller}
+        credits={credits}
+        autoSwitch={autoSwitch}
+        actions={actions}
         actionFeedback={actionFeedback}
         actionFeedbackTone={actionFeedbackTone}
-        pausingExhausted={pausingExhausted}
-        pauseBusy={pauseBusy}
-        onRefresh={() => { void refreshQuotas(); }}
-        onPauseExhausted={() => { void pauseExhausted(); }}
+        mainReauth={mainReauth}
+        mainReauthActive={mainReauthActive}
+        doctorCopy={doctorCopy}
+        copyDoctor={copyDoctor}
+        hasMainHardLockSetting={hasMainHardLockSetting}
+        manageMainHardLock={manageMainHardLock}
+        setConfirm={setConfirm}
+        setUnpinFor={setUnpinFor}
+        openResetPopup={reset.open}
+        openReauth={openReauth}
+        onAdd={() => setShowAdd(true)}
       />
-
-      {banner}
-
-      {/*
-        Same order as before the redesign: pause/refresh below the mode banner, the main
-        account, the native main login, then the pool under its own heading with Add.
-      */}
-      {!embedded && (
-        <CodexAccountPoolActions
-          t={t}
-          refreshingQuota={refreshingQuota}
-          pausingExhausted={pausingExhausted}
-          pauseBusy={pauseBusy}
-          onRefresh={() => { void refreshQuotas(); }}
-          onPauseExhausted={() => { void pauseExhausted(); }}
-        />
-      )}
-
-      {/* Skeleton must sit where main/pool cards will be — never above the account-mode
-          banner, or the strip collapses on ready and shoves the whole page up (CLS). */}
-      <CodexAccountPoolLoadStates
-        t={t}
-        loadState={loadState}
-        refreshFailed={refreshFailed}
-        accountsCount={accounts.length}
-        onRetry={() => { void load(); }}
-      />
-
-      {!(loadState === "loading" && accounts.length === 0) && (
-        <>
-          <Panel className="acc-accounts acc-accounts--main">
-            <CodexAccountPoolMainCard
-              t={t}
-              main={main}
-              creditsVisible={credits.visible}
-              loading={loadState === "loading"}
-              isMainActive={isMainActive}
-              accountModeState={accountModeState}
-              threshold={autoSwitchThreshold}
-              switchActionLabel={switchActionLabel}
-              onSwitch={setConfirm}
-              onUnpin={setUnpinFor}
-              onTogglePause={togglePaused}
-              pauseUpdatingId={pauseUpdatingId}
-              pauseBusy={pauseBusy}
-              onPriorityChange={(entry, priority) => { void changePriority(entry, priority); }}
-              priorityUpdatingId={priorityUpdatingId}
-              onAutoSwitchThresholdChange={changeAccountAutoSwitchThreshold}
-              autoSwitchDisabled={accountAutoSwitchDisabled}
-              onToggleCreditsAfterLimit={(entry, enabled) => { void toggleCreditsAfterLimit(entry, enabled); }}
-              creditsAfterLimitUpdatingId={controller.creditsAfterLimitUpdatingId}
-              switchingId={switchingId}
-              pinnedId={activePinnedId}
-              onOpenReset={openResetPopup}
-              onCopyDoctor={showDoctorCopy ? copyDoctor : undefined}
-              doctorCopyOutcomeFor={showDoctorCopy ? doctorCopy.outcomeFor : undefined}
-              onManageMainHardLock={hasMainHardLockSetting ? manageMainHardLock : undefined}
-              mainReauth={mainReauth}
-            />
-          </Panel>
-
-          <div className="acc-native-main">
-            <NativeMainProfiles
-              apiBase={apiBase}
-              disabled={mainReauthActive}
-              onChanged={() => load(false)}
-            />
-          </div>
-
-          <Panel
-            className="acc-accounts"
-            title={t("codexAuth.accountPool")}
-            meta={pool.length > 0 ? String(pool.length) : undefined}
-            actions={<CodexAccountPoolAddButton t={t} onAdd={() => setShowAdd(true)} />}
-          >
-            {activePoolNeedsReauth && activePoolAccount && (
-              <CodexAccountPoolReauthBanner onReauth={() => openReauth(activePoolAccount.id)} />
-            )}
-
-            {pool.length === 0 && (
-              <div className="acc-pool-empty">
-                <p className="acc-pool-empty__title">{t("codexAuth.noPool")}</p>
-                <p className="acc-pool-empty__hint">{t("accountsV2.emptyPoolHint")}</p>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowAdd(true)}>
-                  <IconPlus width={14} /> {t("codexAuth.add")}
-                </button>
-              </div>
-            )}
-
-            <CodexAccountPoolCards
-              pool={pool}
-              creditsVisible={credits.visible}
-              loading={loadState === "loading"}
-              activeId={activeId}
-              accountModeState={accountModeState}
-              switchActionLabel={switchActionLabel}
-              threshold={autoSwitchThreshold}
-              onOpenReset={openResetPopup}
-              onSwitch={setConfirm}
-              onUnpin={setUnpinFor}
-              onTogglePause={togglePaused}
-              pauseUpdatingId={pauseUpdatingId}
-              pauseBusy={pauseBusy}
-              onPriorityChange={(entry, priority) => { void changePriority(entry, priority); }}
-              priorityUpdatingId={priorityUpdatingId}
-              onAutoSwitchThresholdChange={changeAccountAutoSwitchThreshold}
-              autoSwitchDisabled={accountAutoSwitchDisabled}
-              onToggleCreditsAfterLimit={(entry, enabled) => { void toggleCreditsAfterLimit(entry, enabled); }}
-              creditsAfterLimitUpdatingId={controller.creditsAfterLimitUpdatingId}
-              switchingId={switchingId}
-              pinnedId={activePinnedId}
-              onReauth={openReauth}
-              onEditAlias={editAlias}
-              onRemove={remove}
-              onCopyDoctor={showDoctorCopy ? copyDoctor : undefined}
-              doctorCopyOutcomeFor={showDoctorCopy ? doctorCopy.outcomeFor : undefined}
-            />
-          </Panel>
-        </>
-      )}
 
       <CodexPoolStrategySetting
         apiBase={apiBase}
@@ -693,60 +230,32 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
         threshold={autoSwitch.threshold}
       />
 
-      <CodexAuthAdvancedSettings
-        t={t}
+      <CodexAccountPoolAdvanced
         open={advancedOpen}
         onToggle={() => setAdvancedOpen(open => !open)}
+        accounts={accounts}
+        loadState={loadState}
+        quota={quota}
+        autoSwitch={autoSwitch}
+        poolStrategy={poolStrategy}
+        onRetryAutoSwitch={() => {
+          autoSwitch.retry();
+          void load();
+        }}
       >
-        <CodexQuotaAutoRefreshSetting
-          windows={quotaActivationWindows(accounts, quotaAutoRefreshSettings ?? {})}
-          ready={quotaAutoRefreshSettings !== null && loadState === "ready"}
-          busy={quotaAutoRefreshBusy}
-          loadError={quotaLoadError || loadState === "error"}
-          feedback={quotaFeedback?.apiBase === apiBase ? quotaFeedback : null}
-          onToggle={enabled => { void toggleQuotaAutoRefresh(enabled); }}
-          onRetry={() => {
-            if (quotaLoadError || quotaAutoRefreshSettings === null || loadState !== "ready") {
-              setQuotaReadRevision(value => value + 1);
-              void load();
-            } else if (failedQuotaTarget.current?.identity === targetIdentity) {
-              void toggleQuotaAutoRefresh(failedQuotaTarget.current.enabled);
-            }
-          }}
-        />
-        {poolStrategy !== null && (
-          <CodexAutoSwitchSetting
-            threshold={autoSwitch.threshold}
-            draft={autoSwitch.draft}
-            strategy={poolStrategy}
-            hydrated={autoSwitch.hydrated}
-            saving={autoSwitch.saving}
-            loadError={autoSwitch.loadError}
-            feedback={autoSwitch.feedback}
-            onDraftChange={autoSwitch.setDraft}
-            onEditingChange={autoSwitch.setEditing}
-            onCommit={autoSwitch.commit}
-            onCancel={autoSwitch.cancel}
-            onToggle={autoSwitch.toggle}
-            onRetry={() => {
-              autoSwitch.retry();
-              void load();
-            }}
-          />
-        )}
         {advancedExtras}
-      </CodexAuthAdvancedSettings>
+      </CodexAccountPoolAdvanced>
 
       {activeConfirm && (
         <CodexAccountSwitchModal
           confirm={activeConfirm}
-          mainEmail={main?.email}
+          mainEmail={mainEmail}
           accountModeState={accountModeState}
           switchingId={switchingId}
           orderBusy={priorityUpdatingId !== null}
-          threshold={poolStrategy && poolStrategy !== "round-robin" ? autoSwitchThreshold : undefined}
+          threshold={poolStrategy && poolStrategy !== "round-robin" ? autoSwitch.threshold : undefined}
           onCancel={() => setConfirm(null)}
-          onConfirm={() => { void setActive(activeConfirm.id === "__main__" ? "__main__" : activeConfirm.id); }}
+          onConfirm={() => { void actions.setActive(activeConfirm.id === "__main__" ? "__main__" : activeConfirm.id); }}
         />
       )}
 
@@ -754,26 +263,26 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
         <CodexAccountSwitchModal
           unpin
           confirm={activeUnpinFor}
-          mainEmail={main?.email}
+          mainEmail={mainEmail}
           accountModeState={accountModeState}
           switchingId={switchingId}
           orderBusy={priorityUpdatingId !== null}
           onCancel={() => setUnpinFor(null)}
-          onConfirm={() => { void unpinAccount(); }}
+          onConfirm={() => { void actions.unpinAccount(); }}
         />
       )}
 
       {resetPopup && (
         <CodexAccountResetModal
           resetPopup={resetPopup}
-          resetConfirm={resetConfirm}
-          creditDetails={creditDetails}
-          creditDetailsLoading={creditDetailsLoading}
-          redeeming={redeeming}
-          onClose={() => { setResetPopup(null); setResetConfirm(false); setCreditDetails(null); }}
-          onShowConfirm={() => setResetConfirm(true)}
-          onCancelConfirm={() => setResetConfirm(false)}
-          onRedeem={() => { void handleRedeem(resetPopup.id); }}
+          resetConfirm={reset.resetConfirm}
+          creditDetails={reset.creditDetails}
+          creditDetailsLoading={reset.creditDetailsLoading}
+          redeeming={reset.redeeming}
+          onClose={reset.close}
+          onShowConfirm={reset.showConfirm}
+          onCancelConfirm={reset.cancelConfirm}
+          onRedeem={() => { void reset.redeem(resetPopup.id); }}
         />
       )}
 

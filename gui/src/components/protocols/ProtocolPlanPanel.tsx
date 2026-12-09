@@ -219,7 +219,7 @@ export function ProtocolPlanPanel({
     } catch {
       // Aborted by a newer preview or by leaving the page; the newer one owns the state.
     } finally {
-      if (controllerRef.current === controller) setPending(false);
+      setPending(false);
     }
   };
 

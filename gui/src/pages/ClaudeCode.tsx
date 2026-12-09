@@ -1,8 +1,7 @@
-import ClaudeInterceptStart from "../components/ClaudeInterceptStart";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useId, useMemo, useState, type ReactNode } from "react";
 import { useClaudeConnection } from "./use-claude-connection";
-import { Notice, Switch } from "../ui";
-import { useI18n, useT, LOCALES, type TKey } from "../i18n/shared";
+import { Notice } from "../ui";
+import { useI18n, useT, LOCALES } from "../i18n/shared";
 import { readJsonOrThrow } from "../fetch-json";
 import { readSessionListCacheEntry, writeSessionListCacheEntry } from "../session-list-cache";
 import { useDataSurface } from "../data-surface";
@@ -16,10 +15,22 @@ import {
   ClaudeCodeQuickstartSection,
   ClaudeCodeSettingsCard,
 } from "./claude-code-sections";
-import { AUTO_COMPACT_WINDOW_DEFAULT, formatCompactWindow, newClientId, normalizeContextAccounting, type ClaudeCodeState, type MapRow } from "./claude-code-types";
+import { newClientId, normalizeContextAccounting, type ClaudeCodeState, type MapRow } from "./claude-code-types";
 import { SmallFastModelSetting } from "./claude-code-settings";
 import { ClaudeCodeTierDefaults } from "./claude-code-tier-defaults";
-import { interceptReasonKey, normalizeSharedProxy, selectFirstPartyNotice, type FirstPartyNotice } from "./claude-code-first-party";
+import { normalizeSharedProxy } from "./claude-code-first-party";
+import { ClaudeCodeConnectionRow, ClaudeCodeFirstPartySection } from "./claude-code-first-party-section";
+import { ClaudeCodeSaveBar } from "./claude-code-save-bar";
+import {
+  bumpWriteEpoch,
+  liveSource,
+  publishConfirmation,
+  writeEpoch,
+  type LiveFields,
+} from "./claude-code-live";
+import { useClaudeCodeConfirmations } from "./use-claude-code-confirmations";
+import { useAutoCompactOptions } from "./use-auto-compact-options";
+import { useClaudeFirstPartyToggle } from "./use-claude-first-party-toggle";
 import {
   acknowledgeSave,
   applyServerRead,
@@ -51,44 +62,6 @@ function normalizeFirstPartyState(state: ClaudeCodeState): ClaudeCodeState {
     servedContextAccounting: normalizeContextAccounting(state.servedContextAccounting ?? state.contextAccounting),
   };
 }
-
-/*
- * Bumped by every successful write, per session-cache key and shared by every mount. A read
- * remembers the epoch it started in and is dropped if a write landed meanwhile: the 1P switch
- * reads through its own controller, so a GET it began before a Save (even from a page that
- * has since unmounted) could otherwise finish afterwards and put the old values back into the
- * draft, the baseline and the session cache.
- */
-const writeEpochs = new Map<string, number>();
-const writeEpoch = (key: string) => writeEpochs.get(key) ?? 0;
-const bumpWriteEpoch = (key: string) => { writeEpochs.set(key, writeEpoch(key) + 1); };
-
-/*
- * Confirmed writes, per session-cache key. A switch or a Save can be confirmed after the page
- * that started it unmounted, and the refresh after it can fail; publishing every confirmation
- * here lets whichever page is on screen take it. `source` lets the writing page skip its own
- * event, since it already applied the write with its own rules.
- */
-type LiveFields = Partial<Pick<ClaudeCodeState, "enabled" | "cliFirstParty">>;
-type Confirmation = { kind: "live"; fields: LiveFields } | { kind: "saved"; copy: { state: ClaudeCodeState; rows: MapRow[] } };
-const liveSource = Symbol("claude-code-live");
-const confirmationListeners = new Map<string, Set<(event: Confirmation, source: symbol) => void>>();
-function publishConfirmation(key: string, event: Confirmation, source: symbol) {
-  for (const listener of confirmationListeners.get(key) ?? []) listener(event, source);
-}
-
-const firstPartyNoticeKeys: Record<Exclude<FirstPartyNotice, null>, TKey> = {
-  unknown: "claude.firstParty.unknown",
-  foreign: "claude.firstParty.foreign",
-  local: "claude.firstParty.local",
-  residual: "claude.firstParty.residual",
-  disabled: "claude.firstParty.disabled",
-  routingOff: "claude.firstParty.routingOff",
-  stopped: "claude.firstParty.deadProxy",
-  broken: "claude.firstParty.brokenProxy",
-  notApplied: "claude.firstParty.notApplied",
-  shared: "claude.firstParty.shared",
-};
 
 /**
  * One titled block of the single-page layout. The page used to show one of these at a time
@@ -145,8 +118,6 @@ export default function ClaudeCode({ apiBase, active = true }: { apiBase: string
    * serializes rapid clicks so three taps cannot become three PUTs.
    */
   const { pending: connectionPending, change: changeConnection } = useClaudeConnection(apiBase);
-  const [firstPartyPending, setFirstPartyPending] = useState(false);
-  const firstPartyInFlight = useRef(false);
 
   const fetchCode = useCallback(async (signal: AbortSignal): Promise<CachedClaudeCode> => {
     const epoch = writeEpoch(cacheKey);
@@ -224,52 +195,18 @@ export default function ClaudeCode({ apiBase, active = true }: { apiBase: string
     // Live fields are not edits, so every page (this one included) takes them as-is.
     publishConfirmation(cacheKey, { kind: "live", fields }, liveSource);
   };
-  const [pageSource] = useState(() => Symbol("claude-code-page"));
-  useEffect(() => {
-    const listener = (event: Confirmation, source: symbol) => {
-      if (event.kind === "live") {
-        const { fields } = event;
-        setEdit(current => current && {
-          ...current,
-          draft: { ...current.draft, state: { ...current.draft.state, ...fields } },
-          baseline: { ...current.baseline, state: { ...current.baseline.state, ...fields } },
-        });
-      } else if (source !== pageSource) {
-        // Another page's Save: fold it like a server read, so unsaved edits here survive.
-        const { copy } = event;
-        setEdit(current => applyServerRead(current, copy));
-      }
-    };
-    const listeners = confirmationListeners.get(cacheKey) ?? new Set();
-    listeners.add(listener);
-    confirmationListeners.set(cacheKey, listeners);
-    return () => { listeners.delete(listener); };
-  }, [cacheKey, pageSource]);
+  const pageSource = useClaudeCodeConfirmations(cacheKey, setEdit);
 
   const modelOptions = useMemo(
     () => backgroundHelperOptions(state?.available, t("claude.smallFastModelUnsetOption")),
     [state?.available, t],
   );
 
-  // Auto-compact window presets (devlog 020 + user request): dropdown like the model
-  // pickers. "" means "use the runtime default"; a saved off-ladder value is surfaced as
-  // its own option. The default itself is on the ladder so the empty choice and the
-  // explicit one are visibly the same number.
-  const autoCompactOptions = useMemo(() => {
-    const ladder = [
-      100_000, 200_000, 250_000, 300_000, 350_000, 400_000, 500_000, 600_000, 750_000,
-      AUTO_COMPACT_WINDOW_DEFAULT, 900_000, 1_000_000,
-    ].sort((a, b) => a - b);
-    // Compact SI-style units (1M / 350k) — technical number format, not prose.
-    const current = state?.autoCompactWindow ?? null;
-    const values = current !== null && !ladder.includes(current) ? [...ladder, current].sort((a, b) => a - b) : ladder;
-    return [
-      // The label carries the number instead of hardcoding it in nine locale files, which
-      // is how "350k (default)" survived a default change.
-      { value: "", label: t("claude.autoCompactDefault", { value: formatCompactWindow(AUTO_COMPACT_WINDOW_DEFAULT, localeTag) }) },
-      ...values.map(value => ({ value: String(value), label: formatCompactWindow(value, localeTag) })),
-    ];
-  }, [state?.autoCompactWindow, t, localeTag]);
+  const autoCompactOptions = useAutoCompactOptions(state?.autoCompactWindow ?? null, localeTag);
+
+  const firstParty = useClaudeFirstPartyToggle({
+    apiBase, cacheKey, state, setOk, setStatus, applyLive, refresh: codeResource.refresh,
+  });
 
   /**
    * Immediate connection toggle. Waits for the response instead of flipping
@@ -287,49 +224,6 @@ export default function ClaudeCode({ apiBase, active = true }: { apiBase: string
       setOk(false);
       setStatus(error instanceof Error && error.message ? error.message : t("claude.networkError"));
     });
-  };
-
-  const toggleFirstParty = async () => {
-    if (!state || firstPartyInFlight.current) return;
-    firstPartyInFlight.current = true;
-    setFirstPartyPending(true);
-    setStatus("");
-    const requested = !state.cliFirstParty;
-    try {
-      const response = await fetch(`${apiBase}/api/claude-code`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cliFirstParty: requested }),
-      });
-      if (!response.ok) {
-        const payload = await response.json().catch(() => null) as { code?: string; port?: number; bound?: number; configured?: number } | null;
-        const refusalKeys = {
-          intercept_disabled: "claude.firstParty.refusal.interceptDisabled",
-          intercept_unavailable: "claude.firstParty.refusal.interceptUnavailable",
-          foreign_env: "claude.firstParty.refusal.foreignEnv",
-          ca_unavailable: "claude.firstParty.refusal.caUnavailable",
-          unreadable: "claude.firstParty.refusal.unreadable",
-          write_failed: "claude.firstParty.refusal.writeFailed",
-        } as const;
-        const key = payload?.code && payload.code in refusalKeys
-          ? refusalKeys[payload.code as keyof typeof refusalKeys]
-          : "claude.saveFailed";
-        throw new Error(payload?.code && ["disabled", "client_role", "ephemeral_port", "port_in_use", "port_mismatch", "stopped", "failed"].includes(payload.code)
-          ? t(interceptReasonKey(payload.code), { port: payload.port ?? "", bound: payload.bound ?? "", configured: payload.configured ?? "" }) : t(key));
-      }
-      await readJsonOrThrow(response, t("claude.saveFailed"));
-      bumpWriteEpoch(cacheKey);
-      // The PUT is the commit: show it now. The refresh only updates derived diagnostics
-      // (applied state, notices), and its failure must not leave the switch showing the old value.
-      applyLive({ cliFirstParty: requested });
-      codeResource.refresh();
-    } catch (error) {
-      setOk(false);
-      setStatus(error instanceof Error && error.message ? error.message : t("claude.networkError"));
-    } finally {
-      firstPartyInFlight.current = false;
-      setFirstPartyPending(false);
-    }
   };
 
   const save = async () => {
@@ -403,54 +297,17 @@ export default function ClaudeCode({ apiBase, active = true }: { apiBase: string
   }
   if (!state) return null;
 
-  /*
-   * The master switch is the last control on the page. It is the same claudeCode.enabled the
-   * Claude card on the Connect overview toggles (default on), so turning Claude on there
-   * already routes ocx claude through OpenCodex; this row is where you turn it all off. It
-   * commits immediately, so it sits outside every section the Save bar owns.
-   */
-  const connectionRow = (
-    <div className="setting-row claudecode-connection-row">
-      <div className="setting-label">
-        <span className="title" id="claudecode-connection-label">{t("claude.enabledLabel")}</span>
-        <span className="desc">{t("claude.subtitle")}</span>
-      </div>
-      <Switch
-        on={state.enabled}
-        onClick={() => void toggleConnection()}
-        disabled={connectionPending}
-        label={t("claude.toggleAria")}
-      />
-    </div>
-  );
-
   return (
     <div className="claudecode-workspace-shell claudecode-doc">
       {status && <Notice tone={ok ? "ok" : "err"}>{status}</Notice>}
       {loadState.showError && <Notice tone="err">{t("claude.loadFail")}</Notice>}
-      <div className="card claudecode-connection-card">
-        <div className="setting-row">
-          <div className="setting-label">
-            <span className="title" id="claudecode-first-party-label">{t("claude.firstParty.label")}</span>
-            <span className="desc">{t("claude.firstParty.desc")}</span>
-          </div>
-          <Switch
-            on={state.cliFirstParty}
-            onClick={() => void toggleFirstParty()}
-            disabled={firstPartyPending}
-            label={t("claude.firstParty.aria")}
-          />
-        </div>
-      </div>
-      {!state.interceptRunning && <ClaudeInterceptStart apiBase={apiBase} reason={state.interceptReason} port={state.interceptFailurePort} onStarted={() => codeResource.refresh()} />}
-      {state.cliFirstParty && (
-        <Notice tone="warn">{t("claude.firstParty.risk")}</Notice>
-      )}
-      {(() => {
-        const notice = selectFirstPartyNotice(state);
-        const key = notice && firstPartyNoticeKeys[notice];
-        return key ? <Notice tone="warn">{t(key)}</Notice> : null;
-      })()}
+      <ClaudeCodeFirstPartySection
+        apiBase={apiBase}
+        state={state}
+        pending={firstParty.pending}
+        onToggle={() => void firstParty.toggle()}
+        onInterceptStarted={() => codeResource.refresh()}
+      />
 
       <CcwSection title={t("claude.quickstart")}>
         <ClaudeCodeQuickstartSection manualEnv={buildManualEnv(state)} />
@@ -488,21 +345,20 @@ export default function ClaudeCode({ apiBase, active = true }: { apiBase: string
       </CcwSection>
 
       <div className="card claudecode-master-card">
-        {connectionRow}
+        <ClaudeCodeConnectionRow
+          enabled={state.enabled}
+          pending={connectionPending}
+          onToggle={() => void toggleConnection()}
+        />
       </div>
 
-      <div className="ccw-savebar" role="region" aria-label={t("claude.saveBar.label")}>
-        {saveError && <span className="ccw-savebar-error" role="alert">{saveError}</span>}
-        <span className={`ccw-savebar-state${dirty ? " dirty" : ""}`} aria-live="polite" aria-atomic="true">
-          {dirty ? t("claude.saveBar.dirty") : t("claude.saveBar.clean")}
-        </span>
-        <button type="button" className="btn btn-ghost btn-sm" disabled={!dirty || saving} onClick={revert}>
-          {t("claude.saveBar.revert")}
-        </button>
-        <button type="button" className="btn btn-primary btn-sm" disabled={saving} onClick={() => { void save(); }}>
-          {t("common.save")}
-        </button>
-      </div>
+      <ClaudeCodeSaveBar
+        dirty={dirty}
+        saving={saving}
+        saveError={saveError}
+        onRevert={revert}
+        onSave={() => { void save(); }}
+      />
     </div>
   );
 }

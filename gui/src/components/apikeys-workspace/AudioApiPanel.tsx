@@ -50,7 +50,8 @@ export function DictationPanel({ audio }: { audio?: AudioApiInfo }) {
     } catch (failure) {
       if (request.current === controller && !controller.signal.aborted) setError(failure instanceof AudioApiError ? failure.code : "network");
     } finally {
-      if (request.current === controller) { request.current = null; setPending(false); }
+      if (request.current === controller) request.current = null;
+      setPending(request.current !== null);
     }
   };
   return <section className="audio-api-section" aria-labelledby={titleId}>

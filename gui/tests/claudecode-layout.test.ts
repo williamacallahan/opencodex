@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 test("ClaudeCode renders every section on one page without an inner rail", async () => {
   const page = await Bun.file(new URL("../src/pages/ClaudeCode.tsx", import.meta.url)).text();
+  const saveBar = await Bun.file(new URL("../src/pages/claude-code-save-bar.tsx", import.meta.url)).text();
   const app = await Bun.file(new URL("../src/App.tsx", import.meta.url)).text();
   // The Claude nav entry mounts a Code/Desktop tab wrapper; ClaudeCode itself is
   // the Code tab body, laid out as one vertical page.
@@ -12,8 +13,9 @@ test("ClaudeCode renders every section on one page without an inner rail", async
   expect(page).not.toContain("claudecode-workspace-rail");
   expect(page).not.toContain("selectedSection");
   // One Save bar for the page, with its own polite status line.
-  expect(page).toContain('className="ccw-savebar" role="region"');
-  expect(page).toContain('aria-live="polite" aria-atomic="true"');
+  expect(page).toContain("<ClaudeCodeSaveBar");
+  expect(saveBar).toContain('className="ccw-savebar" role="region"');
+  expect(saveBar).toContain('aria-live="polite" aria-atomic="true"');
 
   // Claude lives as a tab inside Connect (Integrations), not as its own App slot.
   expect(app).not.toContain("<Claude ");
@@ -33,16 +35,18 @@ test("ClaudeCode renders every section on one page without an inner rail", async
 test("ClaudeCode sections follow the page order, master switch and Save bar last", async () => {
   const src = await Bun.file(new URL("../src/pages/ClaudeCode.tsx", import.meta.url)).text();
   const render = src.slice(src.indexOf('<div className="claudecode-workspace-shell claudecode-doc">'));
+  const firstParty = await Bun.file(new URL("../src/pages/claude-code-first-party-section.tsx", import.meta.url)).text();
+  expect(firstParty).toContain("claude.firstParty.label");
 
   const order = [
-    "claude.firstParty.label",
+    "<ClaudeCodeFirstPartySection",
     "<ClaudeCodeQuickstartSection",
     "<ClaudeCodeSettingsCard",
     "<SmallFastModelSetting",
     "<ClaudeCodeModelMapSection",
     "<ClaudeCodeAliasesSection",
-    "{connectionRow}",
-    'className="ccw-savebar"',
+    "<ClaudeCodeConnectionRow",
+    "<ClaudeCodeSaveBar",
   ];
   let cursor = -1;
   for (const marker of order) {

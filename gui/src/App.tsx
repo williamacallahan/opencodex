@@ -1,39 +1,40 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { useKeyedClientResource } from "./client-resource";
+import { useModelsTabFromHash } from "./use-models-tab-from-hash";
+import { useThemePreference } from "./use-theme-preference";
+import { useActionFeedback } from "./use-action-feedback";
+import { useSharedSession } from "./use-shared-session";
+import { useApiTargetDiscovery } from "./use-api-target-discovery";
+import { useRemoteWorkspaceAvailability } from "./use-remote-workspace-availability";
+import { useNavDrawer } from "./use-nav-drawer";
+import { useDesktopExternalLinks } from "./use-desktop-external-links";
+import { useProxyStop } from "./use-proxy-stop";
+import { useSessionLogout } from "./use-session-logout";
 import { withAssetDeadline } from "./asset-deadline";
 import Home from "./pages/Home";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { DataSurfaceSkeleton } from "./components/data-surface";
 import QuotaSummaryBar from "./components/quota-summary-bar/QuotaSummaryBar";
-import { SidebarGithubRow } from "./components/sidebar-github-row";
 import { DesktopStarOnboarding } from "./components/desktop-star-onboarding";
-import { IconMenu, IconGlobe, IconPower, IconX, IconRefresh, IconHistory } from "./icons";
-import { switchDashboardEdition } from "./lib/dashboard-edition";
+import { IconMenu, IconPower, IconX, IconRefresh } from "./icons";
 import { groupForPage, visibleGroupPages } from "./nav-groups";
-import { SidebarNav } from "./components/sidebar-nav";
 import { SectionSwitcher } from "./components/SectionSwitcher";
-import { useI18n, useT, LOCALES, localeDisplayName, type Locale, type TKey } from "./i18n/shared";
-import { Notice, Select, ToastNotice, type NoticeTone } from "./ui";
-import { bootstrapApiSession, configureApiTargets, DEVICE_PROOF_CHANGED_EVENT, hasApiSession, hasRememberedDashboardDevice, installApiAuthFetch, logoutApiSession, SESSION_CHANGED_EVENT, SESSION_UNAVAILABLE_EVENT, TARGET_CHANGED_EVENT } from "./api";
-import { apiBaseForPlane, apiTargetIdentity, ClientStateChangedError, discoverApiTargets, isConnectedRuntime, runtimeRoleFromDocument, standaloneApiTargets, type ApiTargets } from "./api-targets";
-import { createTargetDiscovery, sameApiTargets } from "./api-target-lifecycle";
+import { useT, type TKey } from "./i18n/shared";
+import { Notice, ToastNotice } from "./ui";
+import { configureApiTargets, hasApiSession, hasRememberedDashboardDevice, installApiAuthFetch } from "./api";
+import { apiBaseForPlane, apiTargetIdentity, isConnectedRuntime, runtimeRoleFromDocument, standaloneApiTargets } from "./api-targets";
 import { ConnectPairingForm } from "./connect-pairing";
 import { validateRemoteLinkSession } from "./connect-pairing-transport";
 import { type Page } from "./app-routing";
-import { readModelsTab, type ModelsTab } from "./pages/models-tab";
 import { useAppRouteState } from "./use-app-route-state";
-import { requestProxyStop } from "./stop-proxy";
 import { useCodexRestart } from "./use-codex-restart";
-import { confirmAction } from "./action-dialogs";
-import { hostOs, isDesktopShell, isExternalLink, openDesktopCliPage, openDesktopUpdatePage } from "./lib/desktop-shell";
+import { hostOs, isDesktopShell, openDesktopCliPage, openDesktopUpdatePage } from "./lib/desktop-shell";
 import { machineHealthPath, proxyHealthOnline, readManagementHealth } from "./lib/proxy-health";
 import { zoomManagedOn } from "./lib/desktop-zoom";
 import { useSidebarCollapse } from "./use-sidebar-collapse";
 import { useDesktopZoom } from "./use-desktop-zoom";
-import { DesktopZoomControl } from "./components/desktop-zoom-control";
-import { ThemeSwitch, type ThemeMode } from "./components/theme-switch";
-import { ProxyControls } from "./components/ui-v2/proxy-controls";
-import { BrandMark } from "./components/ui-v2/brand-mark";
+import { AppSidebar } from "./components/app-sidebar";
+import { AppBrandButton } from "./components/app-brand-button";
 import { MainTopStrip, SidebarTopStrip } from "./components/app-titlebar";
 import { watchMacTitlebarMetrics, windowChromeHandlers } from "./lib/window-chrome";
 
@@ -52,8 +53,6 @@ const Startup = lazy(() => withAssetDeadline(import("./pages/Startup")));
 const Storage = lazy(() => withAssetDeadline(import("./pages/Storage")));
 const Subagents = lazy(() => withAssetDeadline(import("./pages/Subagents")));
 const Usage = lazy(() => withAssetDeadline(import("./pages/Usage")));
-
-type Theme = ThemeMode;
 
 const PAGE_TKEY: Record<Page, TKey> = {
   home: "shellV2.navHome",
@@ -80,7 +79,6 @@ const API_BASE = import.meta.env.VITE_API_BASE || "";
 const INITIAL_TARGETS = standaloneApiTargets(API_BASE);
 configureApiTargets(INITIAL_TARGETS);
 installApiAuthFetch();
-const THEME_KEY = "ocx-theme";
 
 
 export interface RemoteWorkspaceRouteProps {
@@ -96,11 +94,6 @@ export function RemoteWorkspaceRoute({ available, apiBase, hubOrigin, onOpenRemo
     return <section className="panel"><h2>{t("nav.remoteWorkspace")}</h2><Notice tone="warn">{t("link.workspaceUnavailable")} <button type="button" className="link-btn" onClick={onOpenRemoteLink}>{t("nav.remote")}</button></Notice></section>;
   }
   return <RemoteWorkspace apiBase={apiBase} hubOrigin={hubOrigin} />;
-}
-
-function readStoredTheme(): Theme {
-  const t = localStorage.getItem(THEME_KEY);
-  return t === "light" || t === "dark" ? t : "system";
 }
 
 /*
@@ -126,113 +119,19 @@ function focusAfterSwitcher(): void {
 
 export default function App() {
   const { page, navigateToPage } = useAppRouteState();
-  /*
-   * App needs the Models tab for one reason only: the full-bleed combos modifier lives
-   * on `.main-inner`, which is App's element. Models owns every other tab concern.
-   */
-  const [modelsTab, setModelsTab] = useState<ModelsTab>(readModelsTab);
-  useEffect(() => {
-    const syncModelsTab = () => setModelsTab(readModelsTab());
-    window.addEventListener("hashchange", syncModelsTab);
-    window.addEventListener("popstate", syncModelsTab);
-    return () => {
-      window.removeEventListener("hashchange", syncModelsTab);
-      window.removeEventListener("popstate", syncModelsTab);
-    };
-  }, []);
-  const [theme, setTheme] = useState<Theme>(readStoredTheme);
-  const { locale, setLocale } = useI18n();
+  const modelsTab = useModelsTabFromHash();
+  const { theme, setTheme } = useThemePreference();
   const t = useT();
-  const [targets, setTargets] = useState<ApiTargets>(INITIAL_TARGETS);
-  // Standalone starts settled: there is nothing to discover, so nothing to wait for.
-  // Gating the page on discovery made a plain install show remote-hub loading copy before
-  // its own dashboard, for a feature the operator never enabled.
-  const [targetsSettled, setTargetsSettled] = useState(() => !isConnectedRuntime());
-  const [targetError, setTargetError] = useState<"unavailable" | "client-state-changed" | null>(null);
-  const [sharedSessionReady, setSharedSessionReady] = useState(() => hasApiSession("shared"));
-  const [sharedSessionEpoch, setSharedSessionEpoch] = useState(0);
   const [hubPairingOpen, setHubPairingOpen] = useState(false);
-  const [remoteWorkspaceAvailableState, setRemoteWorkspaceAvailable] = useState(false);
-  const [sessionLoggingOut, setSessionLoggingOut] = useState(false);
-  /*
-   * Results from the two sidebar orbs used to be `alert()`, which the app's webview draws
-   * nowhere, so a refused stop and a completed one looked identical: nothing happened.
-   * The toast is portaled, so reporting from the shell costs the page no layout.
-   */
-  const [actionFeedback, setActionFeedback] = useState<{ tone: NoticeTone; text: string } | null>(null);
-  /** Bumped on every report so a repeated identical message restarts the dismiss timer. */
-  const [feedbackRevision, setFeedbackRevision] = useState(0);
-  const report = useCallback((text: string, tone: NoticeTone) => {
-    setActionFeedback({ tone, text });
-    setFeedbackRevision(revision => revision + 1);
-  }, []);
+  const { actionFeedback, setActionFeedback, report } = useActionFeedback();
+  const { sharedSessionReady, setSharedSessionReady, sharedSessionEpoch, setSharedSessionEpoch } = useSharedSession();
+  const { targets, targetsSettled, targetError } = useApiTargetDiscovery(API_BASE, INITIAL_TARGETS, setSharedSessionReady);
 
-  useEffect(() => {
-    const unavailable = (event: Event) => {
-      if ((event as CustomEvent<{ plane?: string }>).detail?.plane === "shared" && !hasApiSession("shared")) {
-        setSharedSessionReady(false);
-      }
-    };
-    // A change only ever reveals a session (Remember/Forget controls). Target discovery clears the
-    // session transiently, and dropping readiness there would cancel the requests that recover it.
-    const changed = (event: Event) => {
-      if ((event as CustomEvent<{ plane?: string }>).detail?.plane === "shared" && hasApiSession("shared")) {
-        setSharedSessionReady(true);
-      }
-    };
-    window.addEventListener(SESSION_UNAVAILABLE_EVENT, unavailable);
-    window.addEventListener(SESSION_CHANGED_EVENT, changed);
-    const proofChanged = (event: Event) => {
-      if ((event as CustomEvent<{ plane?: string }>).detail?.plane === "shared") setSharedSessionEpoch(epoch => epoch + 1);
-    };
-    window.addEventListener(DEVICE_PROOF_CHANGED_EVENT, proofChanged);
-    return () => { window.removeEventListener(SESSION_UNAVAILABLE_EVENT, unavailable); window.removeEventListener(SESSION_CHANGED_EVENT, changed); window.removeEventListener(DEVICE_PROOF_CHANGED_EVENT, proofChanged); };
-  }, []);
-
-  useEffect(() => {
-    const discovery = createTargetDiscovery({
-      initialBase: API_BASE,
-      discover: discoverApiTargets,
-      configure: configureApiTargets,
-      bootstrap: bootstrapApiSession,
-      hasSession: hasApiSession,
-      onTargets: next => setTargets(prev => sameApiTargets(prev, next) ? prev : next),
-      onSessionReady: setSharedSessionReady,
-      onError: setTargetError,
-      onSettled: setTargetsSettled,
-      isClientStateChanged: error => error instanceof ClientStateChangedError,
-    });
-    void discovery.refresh();
-    const refresh = () => { void discovery.refresh(); };
-    const visibility = () => { if (document.visibilityState === "visible") refresh(); };
-    window.addEventListener(SESSION_CHANGED_EVENT, refresh);
-    window.addEventListener(DEVICE_PROOF_CHANGED_EVENT, refresh);
-    window.addEventListener(TARGET_CHANGED_EVENT, refresh);
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", visibility);
-    return () => {
-      discovery.dispose();
-      window.removeEventListener(SESSION_CHANGED_EVENT, refresh);
-      window.removeEventListener(DEVICE_PROOF_CHANGED_EVENT, refresh);
-      window.removeEventListener(TARGET_CHANGED_EVENT, refresh);
-      window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", visibility);
-    };
-  }, []);
   const machineBase = apiBaseForPlane("machine", targets);
   const sharedBase = apiBaseForPlane("shared", targets);
   const sharedTarget = apiTargetIdentity(targets);
 
-  useEffect(() => {
-    if (!sharedSessionReady) return;
-    const controller = new AbortController();
-    void fetch(`${sharedBase}/api/remote-workspace`, { signal: controller.signal, cache: "no-store" })
-      .then(response => response.ok ? response.json() as Promise<{ available?: unknown }> : Promise.reject(new Error("unavailable")))
-      .then(value => { if (!controller.signal.aborted) setRemoteWorkspaceAvailable(value.available === true); })
-      .catch(() => { if (!controller.signal.aborted) setRemoteWorkspaceAvailable(false); });
-    return () => controller.abort();
-  }, [page, sharedSessionReady, sharedBase]);
-  const remoteWorkspaceAvailable = sharedSessionReady && remoteWorkspaceAvailableState;
+  const remoteWorkspaceAvailable = useRemoteWorkspaceAvailability(page, sharedSessionReady, sharedBase);
   // The sidebar row that owns this page, and the members its switcher may offer.
   const activeGroup = groupForPage(page);
   const sectionPages = activeGroup ? visibleGroupPages(activeGroup, { remoteWorkspaceAvailable }) : [];
@@ -247,25 +146,23 @@ export default function App() {
   const hubPairingAvailable = page === "remote" && runtimeRoleFromDocument() === "hub";
   const remotePairingFormOpen = hubPairingAvailable && hubPairingOpen;
 
-  // Narrow screens: the sidebar becomes an off-canvas drawer behind a hamburger toggle.
-  const [navOpen, setNavOpen] = useState(false);
   // Codex-style rail collapse on wide screens, persisted; Cmd/Ctrl+B toggles too.
   const desktopShell = isDesktopShell();
   const { collapsed: navCollapsed, toggle: toggleNavCollapse } = useSidebarCollapse({ shortcut: desktopShell });
   const desktopMac = desktopShell && hostOs() === "macos";
   const zoomManaged = desktopShell && zoomManagedOn(hostOs());
   const desktopZoom = useDesktopZoom({ managed: zoomManaged });
+  const { navOpen, setNavOpen, menuBtnRef, sidebarRef } = useNavDrawer();
   const appRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (desktopMac && appRef.current) return watchMacTitlebarMetrics(appRef.current);
   }, [desktopMac]);
-  const menuBtnRef = useRef<HTMLButtonElement>(null);
   // Menu search and row shortcuts live in SidebarNav; App only says how to show the rail
   // (expand the collapsed rail, open the phone drawer) and how to navigate.
   const revealSidebar = useCallback(() => {
     if (navCollapsed) toggleNavCollapse();
     if (typeof window.matchMedia === "function" && window.matchMedia("(max-width: 760px)").matches) setNavOpen(true);
-  }, [navCollapsed, toggleNavCollapse]);
+  }, [navCollapsed, toggleNavCollapse, setNavOpen]);
   // Deliberate sidebar navigation — push a history entry and close the phone drawer.
   const sidebarNavigate = (target: Page) => {
     navigateToPage(target);
@@ -273,50 +170,7 @@ export default function App() {
   };
   const sidebarPageLabel = (target: Page) => t(PAGE_TKEY[target]);
   const sidebarPageAvailable = (target: Page) => target !== "remote-workspace" || remoteWorkspaceAvailable;
-  const sidebarRef = useRef<HTMLElement>(null);
-  const navWasOpen = useRef(false);
-
-  useEffect(() => {
-    // External navigation (hash edit, back/forward) also dismisses the mobile drawer.
-    const dismissNav = () => setNavOpen(false);
-    window.addEventListener("hashchange", dismissNav);
-    window.addEventListener("popstate", dismissNav);
-    return () => {
-      window.removeEventListener("hashchange", dismissNav);
-      window.removeEventListener("popstate", dismissNav);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isDesktopShell()) return;
-    const interceptExternalLinks = (event: MouseEvent) => {
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const anchor = target.closest("a[href]");
-      if (!(anchor instanceof HTMLAnchorElement)) return;
-      const href = anchor.href;
-      if (!isExternalLink(href)) return;
-      event.preventDefault();
-      // Rust denies external HTTP(S) navigation and opens it in the system browser.
-      window.location.assign(href);
-    };
-    document.addEventListener("click", interceptExternalLinks, true);
-    return () => document.removeEventListener("click", interceptExternalLinks, true);
-  }, []);
-
-  useEffect(() => {
-    const el = document.documentElement;
-    if (theme === "system") { el.removeAttribute("data-theme"); localStorage.removeItem(THEME_KEY); }
-    else { el.setAttribute("data-theme", theme); localStorage.setItem(THEME_KEY, theme); }
-  }, [theme]);
-
-  // Success expires on its own; a failure and a degraded result stay until the user
-  // dismisses them, because those are the two the user has to act on.
-  useEffect(() => {
-    if (actionFeedback?.tone !== "ok") return;
-    const timer = window.setTimeout(() => setActionFeedback(null), 4500);
-    return () => window.clearTimeout(timer);
-  }, [actionFeedback, feedbackRevision]);
+  useDesktopExternalLinks();
 
   // A connected Child's machine plane is its machine listener even before discovery settles
   // (or when it fails), so the served role counts as well as the discovered targets.
@@ -328,7 +182,6 @@ export default function App() {
     { pollMs: 30_000, enabled: targetsSettled },
   );
 
-  const themeSwitch = <ThemeSwitch theme={theme} onChange={setTheme} />;
   const displayedVersion: string = healthPoll.data?.version ?? __APP_VERSION__;
   // The sidebar status follows the health check: a failed or missing health route is "Offline",
   // never a default "Online". Before the first answer it stays Online, as the page itself
@@ -337,39 +190,6 @@ export default function App() {
   const uptime = proxyOnline ? healthPoll.data?.uptime ?? null : null;
   // The sidebar row is narrow, so it shows the time alone; the status word is its tooltip.
   const uptimeLabel = uptime === null ? undefined : t("shellV2.uptimeValue", { h: String(Math.floor(uptime / 3600)), m: String(Math.floor((uptime % 3600) / 60)) });
-
-  const [stopping, setStopping] = useState(false);
-
-  useEffect(() => {
-    if (!navOpen) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setNavOpen(false); };
-    window.addEventListener("keydown", onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";         // no background scroll behind the drawer
-    return () => { window.removeEventListener("keydown", onKey); document.body.style.overflow = prevOverflow; };
-  }, [navOpen]);
-
-  // Move focus into the drawer on open; hand it back to the toggle on close.
-  useEffect(() => {
-    if (navOpen) {
-      navWasOpen.current = true;
-      // after the 180ms slide-in: while visibility is transitioning, focus() no-ops
-      // Menu search (Cmd/Ctrl+K) opens the drawer and focuses its own field; keep that focus.
-      const timer = setTimeout(() => {
-        if (!sidebarRef.current?.contains(document.activeElement)) sidebarRef.current?.focus();
-      }, 200);
-      return () => clearTimeout(timer);
-    }
-    if (navWasOpen.current) { navWasOpen.current = false; menuBtnRef.current?.focus(); }
-  }, [navOpen]);
-
-  // Growing the window past the breakpoint dismisses the drawer state.
-  useEffect(() => {
-    const mq = window.matchMedia("(min-width: 761px)");
-    const onChange = () => { if (mq.matches) setNavOpen(false); };
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
 
   // The sidebar control is on every page, including Models. Bumping an epoch on a
   // settled restart lets the models tab re-read staleness without the two surfaces
@@ -381,86 +201,23 @@ export default function App() {
     report,
   });
 
-  const handleStop = async () => {
-    const consented = await confirmAction({
-      message: t(targets.connected ? "connection.disconnectConfirm" : "dash.stopConfirm"),
-      confirmLabel: t(targets.connected ? "connection.disconnect" : "dash.stop"),
-      tone: "danger",
-    });
-    if (!consented) return;
-    setStopping(true);
-    const outcome = await requestProxyStop(machineBase, {
-      formatFailure: status => t("dash.stopFailed", { status: String(status) }),
-      formatStillRunning: () => t("dash.stopStillRunning"),
-      formatUnknown: () => t("dash.stopUnknown"),
-      mode: targets.connected ? "client" : "standalone",
-    });
-    /*
-     * Only an accepted stop leaves the control pending, because the page is about to go
-     * away with the server. A refusal and an unknown both mean the user is still here and
-     * still looking at a running dashboard, so the control comes back either way.
-     *
-     * They are not reported the same, though. A refusal is the server's own answer and
-     * reads as a failure; an unknown is the absence of an answer, and claiming either
-     * success or failure there is the thing this lane exists to stop.
-     */
-    if (outcome.status !== "accepted") {
-      setStopping(false);
-      report(outcome.message, outcome.status === "rejected" ? "err" : "warn");
-    }
-  };
+  const { stopping, handleStop } = useProxyStop({ t, connected: targets.connected, machineBase, report });
 
-  const handleSessionLogout = async () => {
-    if (sessionLoggingOut) return;
-    setSessionLoggingOut(true);
-    const loggedOut = await logoutApiSession("shared");
-    setSessionLoggingOut(false);
-    if (loggedOut) setSharedSessionReady(false);
-    else report(t(hasRememberedDashboardDevice("shared") ? "connection.forgetDeviceFailed" : "connection.sessionLogoutFailed"), "err");
-  };
+  const { sessionLoggingOut, handleSessionLogout } = useSessionLogout({ t, report, setSharedSessionReady });
   const deviceForgetAvailable = hasRememberedDashboardDevice("shared");
   const endSessionLabel = t(deviceForgetAvailable ? "connection.forgetDevice" : "connection.sessionLogout");
 
-  /*
-   * The brand is the control users reach for first when they want out of a deep page,
-   * and it used to be an inert <div>: clicking the logo did nothing, so a user on
-   * #providers had no obvious way back to the first screen. It is a button now.
-   *
-   * One node, two mount points (mobile topbar and drawer head), so both become
-   * interactive from this single definition. `navigateToPage` is the deliberate-
-   * navigation helper the nav rows use — it pushes a history entry, so Back still
-   * returns to where the user came from — and closing the drawer is required because
-   * the second mount lives inside it.
-   */
+  // One node, two mount points (mobile topbar and drawer head); closing the drawer is required
+  // because the second mount lives inside it. `navigateToPage` pushes a history entry, so Back
+  // still returns to where the user came from.
   const brand = (
-    <button
-      type="button"
-      className="brand brand-home"
-      onClick={() => { navigateToPage("home"); setNavOpen(false); }}
-      aria-label={t("nav.goHome")}
-      title={t("nav.goHome")}
-      {...(page === "home" ? { "aria-current": "page" as const } : {})}
-    >
-      <BrandMark className="ui-v2 brand-logo-v2 h-[24px] w-[27px]" label={t("app.logoAria")} />
-      <span className="name">opencodex</span>
-      <span className="ver" title={displayedVersion}>v{displayedVersion}</span>
-    </button>
+    <AppBrandButton
+      onHome={() => { navigateToPage("home"); setNavOpen(false); }}
+      current={page === "home"}
+      version={displayedVersion}
+    />
   );
-  // The wide-screen strip carries the wordmark beside the collapse toggle; the version moves
-  // to the foot there, so this copy has none. The topbar and drawer keep `brand` above.
-  const stripBrand = (
-    <button
-      type="button"
-      className="brand brand-home brand--strip"
-      onClick={() => navigateToPage("home")}
-      aria-label={t("nav.goHome")}
-      title={t("nav.goHome")}
-      {...(page === "home" ? { "aria-current": "page" as const } : {})}
-    >
-      <BrandMark className="ui-v2 brand-logo-v2 h-[22px] w-[25px]" label={t("app.logoAria")} />
-      <span className="name">opencodex</span>
-    </button>
-  );
+  const stripBrand = <AppBrandButton strip onHome={() => navigateToPage("home")} current={page === "home"} />;
 
   const quotaSummary = targetsSettled && page !== "startup" && (!targets.connected || sharedSessionReady) && (
     <ErrorBoundary key={sharedBase} pageName={t("quotaSummary.aria")} title={t("errorBoundary.title")} message={t("errorBoundary.message")} detailsLabel={t("errorBoundary.details")} reloadLabel={t("errorBoundary.reload")}>
@@ -511,111 +268,46 @@ export default function App() {
       {/* Fixed to the window's top-left; kept outside .sidebar so the sidebar's
          backdrop-filter containing block can't clip it to 0 width when collapsed. */}
       <SidebarTopStrip collapsed={navCollapsed} onToggle={toggleNavCollapse} brand={stripBrand} />
-      <aside id="app-sidebar" className={`sidebar${navOpen ? " open" : ""}`} ref={sidebarRef} tabIndex={-1}>
-        <div className="drawer-head">
-          {brand}
-          <button type="button" className="menu-toggle drawer-close" onClick={() => setNavOpen(false)}
-            aria-label={t("nav.closeMenu")} title={t("nav.closeMenu")}>
-            <IconX />
-          </button>
-        </div>
-        <nav>
-          {/*
-            Codex Auth was once filtered out of this list whenever the workspace layout
-            was active, on the grounds that the Providers workspace embeds the same
-            account pool. It is now promoted to the second slot instead: there is only
-            one layout, so that filter would have hidden the page permanently.
-          */}
-          {/*
-            The sidebar is navigation only — no row owns a mutation. That rule was
-            written when the Claude row carried the Claude Code connection switch;
-            ClaudeCode owns GET/PUT /api/claude-code now, and the row itself is gone.
-          */}
-          {/*
-            One row per navigation group (nav-groups.ts). A row lights up for any
-            page it owns, so #logs/debug highlights Usage & Logs, and a click opens the
-            group's first page.
-          */}
-          <SidebarNav
-            activeGroupId={activeGroup?.id ?? null}
-            pageLabel={sidebarPageLabel}
-            pageAvailable={sidebarPageAvailable}
-            onNavigate={sidebarNavigate}
-            onReveal={revealSidebar}
-            desktopShell={desktopShell}
-            t={t}
-          />
-        </nav>
-        <div className="sidebar-foot">
-          <ProxyControls
-            label={t("dash.actions")}
-            statusLabel={t(proxyOnline ? "dash.online" : "dash.offline")}
-            online={proxyOnline}
-            detail={uptimeLabel}
-            stopLabel={t(targets.connected ? "connection.disconnect" : "dash.stop")}
-            stoppingLabel={t("dash.stopping")}
-            restartLabel={t("dash.codexRestart")}
-            restartingLabel={t("dash.codexRestarting")}
-            leverHint={t("shellV2.leverHint", { restart: t("dash.codexRestart"), stop: t(targets.connected ? "connection.disconnect" : "dash.stop") })}
-            leverText={{
-              hover: t("shellV2.leverHover"),
-              cancel: t("shellV2.leverCancel"),
-              restart: t("shellV2.leverRelease", { action: t("shellV2.leverReload") }),
-              stop: t("shellV2.leverRelease", { action: targets.connected ? t("connection.disconnect") : t("shellV2.leverStop") }),
-            }}
-            stopping={stopping}
-            restarting={codexRestarting}
-            onStop={handleStop}
-            onRestart={() => { void handleCodexRestart(); }}
-            session={(targets.connected || deviceForgetAvailable) && sharedSessionReady ? {
-              label: endSessionLabel,
-              busyLabel: t("connection.sessionLoggingOut"),
-              busy: sessionLoggingOut,
-              onClick: () => { void handleSessionLogout(); },
-            } : undefined}
-          />
-          {/* Display preferences share one row: the language picker, then the theme orb. */}
-          <div className="sidebar-pref-row">
-            <div className="lang-toggle">
-              <IconGlobe aria-hidden />
-              <Select
-                value={locale}
-                options={LOCALES.map(l => ({ value: l.code, label: localeDisplayName(l.code) }))}
-                onChange={v => setLocale(v as Locale)}
-                label={t("lang.label")}
-                placement="right"
-                portal={false}
-                style={{ flex: 1, minWidth: 0, width: "100%" }}
-              />
-            </div>
-            <button type="button" className="sidebar-orb" onClick={() => switchDashboardEdition("classic")}
-              aria-label={t("shellV2.uiClassic")} title={t("shellV2.uiClassicHint")}>
-              <IconHistory />
-            </button>
-            {themeSwitch}
-          </div>
-          <SidebarGithubRow
-            apiBase={sharedBase}
-            enabled={targetsSettled && (!targets.connected || sharedSessionReady)}
-            onOpenUpdate={() => {
-              setNavOpen(false);
-              if (openDesktopUpdatePage()) return;
-              navigateToPage("dashboard", "update");
-            }}
-            onOpenTerminalCommand={() => {
-              setNavOpen(false);
-              openDesktopCliPage();
-            }}
-            version={<span className="sidebar-version" title={displayedVersion}>v{displayedVersion}</span>}
-          />
-          {zoomManaged && (
-            <div className="sidebar-meta-row">
-              <DesktopZoomControl percent={desktopZoom.percent} canZoomIn={desktopZoom.canZoomIn}
-                canZoomOut={desktopZoom.canZoomOut} onStep={desktopZoom.step} />
-            </div>
-          )}
-        </div>
-      </aside>
+      <AppSidebar
+        navOpen={navOpen}
+        sidebarRef={sidebarRef}
+        brand={brand}
+        onClose={() => setNavOpen(false)}
+        t={t}
+        activeGroupId={activeGroup?.id ?? null}
+        pageLabel={sidebarPageLabel}
+        pageAvailable={sidebarPageAvailable}
+        onNavigate={sidebarNavigate}
+        onReveal={revealSidebar}
+        desktopShell={desktopShell}
+        proxy={{
+          online: proxyOnline,
+          uptimeLabel,
+          connected: targets.connected,
+          stopping,
+          restarting: codexRestarting,
+          onStop: handleStop,
+          onRestart: () => { void handleCodexRestart(); },
+        }}
+        session={(targets.connected || deviceForgetAvailable) && sharedSessionReady
+          ? { label: endSessionLabel, busy: sessionLoggingOut, onLogout: () => { void handleSessionLogout(); } }
+          : null}
+        theme={theme}
+        onThemeChange={setTheme}
+        sharedBase={sharedBase}
+        githubRowEnabled={targetsSettled && (!targets.connected || sharedSessionReady)}
+        onOpenUpdate={() => {
+          setNavOpen(false);
+          if (openDesktopUpdatePage()) return;
+          navigateToPage("dashboard", "update");
+        }}
+        onOpenTerminalCommand={() => {
+          setNavOpen(false);
+          openDesktopCliPage();
+        }}
+        version={displayedVersion}
+        zoom={zoomManaged ? desktopZoom : null}
+      />
 
       <main className="main" inert={navOpen}>
         {/* Inside the desktop shell the strip is the integrated title bar's right half —

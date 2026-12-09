@@ -1,5 +1,3 @@
-import { formatRelativeTime, relativeTimeLabelsFromT } from "../../provider-workspace/usage";
-import { anthropicSubscriptionLabel } from "../../../../src/providers/anthropic-subscription";
 import { anthropicInstanceRowShapeMatches, isAnthropicInstanceId } from "../../../../src/providers/anthropic-instance-id";
 /**
  * ProviderAuthPanel — OAuth accounts, API-key pool, and forward-auth
@@ -7,33 +5,24 @@ import { anthropicInstanceRowShapeMatches, isAnthropicInstanceId } from "../../.
  * handlers via props-down; no internal auth machinery.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useT, useI18n } from "../../i18n/shared";
-import { formatAccountPauseTooltip } from "../../account-pause-display";
-import { IconLock, IconRefresh, IconTrash } from "../../icons";
+import { useT } from "../../i18n/shared";
+import { IconLock, IconRefresh } from "../../icons";
 import type { WorkspaceItem } from "../../provider-workspace/catalog";
 import { oauthAccountDisplayLabel, providerAuthSurface } from "../../provider-workspace/auth";
-import { displayAccountId } from "../../lib/privacy";
-import AccountAutoSwitchControl from "../AccountAutoSwitchControl";
-import {
-  formatOAuthHealthLabel,
-  formatOAuthHealthSummary,
-  oauthHealthBadgeClass,
-  oauthHealthIsCooldown,
-  oauthHealthShowsReauth,
-} from "../../oauth-health-display";
 import CodexAccountPool from "../CodexAccountPool";
 import AnthropicAccountPoolSettings from "./AnthropicAccountPoolSettings";
-import { LoginHint as LoginHintView } from "../login-url-block";
 import { OpenBrowserPrefToggle } from "../open-browser-pref-toggle";
-import ProviderAccountQuota from "./ProviderAccountQuota";
-import { AnthropicResetGrantBadge, AnthropicResetGrantModal } from "./AnthropicResetGrantBadge";
-import { GrokCouponBadge, GrokResetCouponModal } from "./GrokResetCoupons";
+import { AnthropicResetGrantModal } from "./AnthropicResetGrantBadge";
+import { GrokResetCouponModal } from "./GrokResetCoupons";
+import CockpitImportControl from "./CockpitImportControl";
+import ProviderApiKeyList from "./ProviderApiKeyList";
+import ProviderLoginWait from "./ProviderLoginWait";
+import ProviderOAuthAccountRow from "./ProviderOAuthAccountRow";
+import { accountShowsReauth } from "./account-reauth";
 import type { CodexAccountPoolController } from "../../hooks/useCodexAccountPool";
 import { useGrokResetCoupons } from "../../hooks/useGrokResetCoupons";
 import { Switch } from "../../ui";
-import { kiroSkipReasonKey } from "../../kiro-device-login-helpers";
-import { isApiTargetCaptureCurrent, targetFetch, type ApiTargetCapture } from "../../api";
-import { useRenderTargetCapture } from "../../use-render-target-capture";
+import type { ApiTargetCapture } from "../../api";
 import KiroDeviceLoginDialog from "../KiroDeviceLoginDialog";
 import type {
   AccountLoadState,
@@ -44,18 +33,8 @@ import type {
   ProviderUpdateCallback,
 } from "./types";
 
-const COCKPIT_IMPORT_MAX_BYTES = 256 * 1024;
 const EMPTY_OAUTH_ACCOUNTS: OAuthAccountRow[] = [];
 const EMPTY_API_KEYS: ApiKeyRow[] = [];
-
-/**
- * One predicate for "this row cannot spend a coupon right now". The read set and
- * the badge must agree: a row fetched here and hidden there is a billing RPC
- * spent on a 401.
- */
-function accountShowsReauth(account: OAuthAccountRow): boolean {
-  return Boolean(account.needsReauth) || oauthHealthShowsReauth(account.health?.status);
-}
 
 function XaiChatOptInControl({
   initialState,
@@ -115,77 +94,9 @@ function XaiChatOptInControl({
   );
 }
 
-type CockpitImportResult = {
-  importedCount: number;
-  updatedCount: number;
-  failedCount: number;
-  unsupportedCount: number;
-};
-
-const COCKPIT_RESULT_KEYS = new Set([
-  "totalCount", "importedCount", "updatedCount", "failedCount", "unsupportedCount", "results",
-]);
-const COCKPIT_RESULT_STATUSES = new Set(["imported", "updated", "failed", "unsupported"]);
-const COCKPIT_STATUS_CODES: Record<string, ReadonlySet<string>> = {
-  imported: new Set(["imported"]),
-  updated: new Set(["updated"]),
-  failed: new Set([
-    "invalid_record",
-    "credential_rejected",
-    "identity_mismatch",
-    "missing_project",
-    "login_kept",
-    "persist_failed",
-  ]),
-  unsupported: new Set(["unsupported_provider", "unsupported_format"]),
-};
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function isSafeCount(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function safeCockpitImportResult(value: unknown): CockpitImportResult | null {
-  if (!isPlainObject(value) || Object.keys(value).some(key => !COCKPIT_RESULT_KEYS.has(key))) return null;
-  const { totalCount, importedCount, updatedCount, failedCount, unsupportedCount, results } = value;
-  if (
-    !isSafeCount(totalCount)
-    || !isSafeCount(importedCount)
-    || !isSafeCount(updatedCount)
-    || !isSafeCount(failedCount)
-    || !isSafeCount(unsupportedCount)
-    || !Array.isArray(results)
-    || results.length !== totalCount
-    || importedCount + updatedCount + failedCount + unsupportedCount !== totalCount
-  ) return null;
-
-  const observed = { imported: 0, updated: 0, failed: 0, unsupported: 0 };
-  for (const [index, result] of results.entries()) {
-    if (!isPlainObject(result) || Object.keys(result).some(key => !["index", "status", "code"].includes(key))) return null;
-    const status = String(result.status);
-    const code = String(result.code);
-    if (result.index !== index || !COCKPIT_RESULT_STATUSES.has(status)) return null;
-    const allowedCodes = COCKPIT_STATUS_CODES[status];
-    if (!allowedCodes?.has(code)) return null;
-    observed[status as keyof typeof observed] += 1;
-  }
-  if (
-    observed.imported !== importedCount
-    || observed.updated !== updatedCount
-    || observed.failed !== failedCount
-    || observed.unsupported !== unsupportedCount
-  ) return null;
-  return { importedCount, updatedCount, failedCount, unsupportedCount };
-}
-
 export default function ProviderAuthPanel({
   item, apiBase, targetKey, oauth, accounts = EMPTY_OAUTH_ACCOUNTS, keys = EMPTY_API_KEYS, accountLoadState = "ready",
-  switchingAccountId = null, pausingAccountId = null, busy = false, loginHint, loginCapture, authHandlers, onCodexActiveNeedsReauthChange,
+  switchingAccountId = null, pausingAccountId = null, busy = false, loginHint, loginCapture, authHandlers,
   codexController, onUpdateProvider,
 }: {
   item: WorkspaceItem;
@@ -202,16 +113,11 @@ export default function ProviderAuthPanel({
   loginHint?: LoginHint | null;
   loginCapture?: ApiTargetCapture;
   authHandlers?: ProviderAuthHandlers;
-  onCodexActiveNeedsReauthChange?: (needs: boolean) => void;
   onUpdateProvider?: ProviderUpdateCallback;
   /** Shared Codex account state owned by Providers (WP3). */
   codexController?: CodexAccountPoolController;
 }) {
   const t = useT();
-  // The panel's render owns the target for its own import action.
-  const renderCapture = useRenderTargetCapture(apiBase, targetKey);
-  const { locale } = useI18n();
-  const [addingKey, setAddingKey] = useState(false);
   const [kiroChooser, setKiroChooser] = useState<{ addAccount: boolean } | null>(null);
   const kiroLoginTriggerRef = useRef<HTMLButtonElement>(null);
   const kiroAddTriggerRef = useRef<HTMLButtonElement>(null);
@@ -219,16 +125,6 @@ export default function ProviderAuthPanel({
     if (item.name === "kiro") setKiroChooser({ addAccount });
     else void authHandlers?.onLogin(item.name, addAccount);
   };
-  const [newKey, setNewKey] = useState("");
-  const [keyBusy, setKeyBusy] = useState(false);
-  const [importBusy, setImportBusy] = useState(false);
-  const [importStatus, setImportStatus] = useState<"idle" | "invalid" | "failed" | "complete">("idle");
-  const [importResult, setImportResult] = useState<CockpitImportResult | null>(null);
-  const importFileRef = useRef<HTMLInputElement>(null);
-  const [manualCode, setManualCode] = useState("");
-  const [manualCodeBusy, setManualCodeBusy] = useState(false);
-  const [manualCodeMsg, setManualCodeMsg] = useState("");
-  const [manualCodeOk, setManualCodeOk] = useState(true);
   const connectionIdentity = JSON.stringify([apiBase, item.name, accounts.find(account => account.active)?.id, keys.find(key => key.active)?.id]);
   const [quotaRefreshState, setQuotaRefreshState] = useState<{
     identity: string; refreshing: boolean; result: { ok: boolean; text: string } | null;
@@ -252,7 +148,7 @@ export default function ProviderAuthPanel({
   const grokCouponsEnabled = isOauth && item.name === "xai" && accounts.length > 0;
   const grokAccountIds = useMemo(
     () => (grokCouponsEnabled
-      ? accounts.filter(account => !accountShowsReauth(account)).map(account => account.id)
+      ? accounts.flatMap(account => (accountShowsReauth(account) ? [] : [account.id]))
       : []),
     [grokCouponsEnabled, accounts],
   );
@@ -289,7 +185,6 @@ export default function ProviderAuthPanel({
             targetKey={targetKey}
             embedded
             controller={codexController}
-            onActiveNeedsReauthChange={onCodexActiveNeedsReauthChange}
           />
         </div>
       </section>
@@ -299,48 +194,6 @@ export default function ProviderAuthPanel({
   if (!surface || !authHandlers) return null;
 
   const hintForThis = loginHint?.provider === item.name ? loginHint : null;
-  // Paste fallback for when the browser cannot reach the loopback callback
-  // (remote dashboard, SSH, blocked localhost). A rejected paste reports why and
-  // leaves the flow running, so the user can correct it and try again.
-  const submitManualCode = async () => {
-    const input = manualCode.trim();
-    if (!input || manualCodeBusy) return;
-    if (!loginCapture) {
-      setManualCodeOk(false);
-      setManualCodeMsg(t("prov.targetChanged"));
-      return;
-    }
-    setManualCodeBusy(true);
-    setManualCodeMsg("");
-    try {
-      const res = await targetFetch(loginCapture, `${apiBase}/api/oauth/login/code`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: item.name, input }),
-      });
-      if (!isApiTargetCaptureCurrent(loginCapture)) {
-        setManualCodeOk(false);
-        setManualCodeMsg(t("prov.targetChanged"));
-        return;
-      }
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({})) as { error?: string };
-        setManualCodeOk(false);
-        setManualCodeMsg(data.error === "target_changed"
-          ? t("prov.targetChanged")
-          : t("prov.pasteFail", { error: data.error || res.statusText }));
-        return;
-      }
-      setManualCode("");
-      setManualCodeOk(true);
-      setManualCodeMsg(t("prov.pasteOk"));
-    } catch {
-      setManualCodeOk(false);
-      setManualCodeMsg(t("modal.networkError"));
-    } finally {
-      setManualCodeBusy(false);
-    }
-  };
   const loggedIn = (accountLoadState === "ready" && accounts.length > 0) || oauth?.loggedIn === true;
   const canLogout = loggedIn || (accountLoadState === "error" && oauth?.loggedIn !== false);
   const activeReauthAccount = accounts.find(a => a.active && a.needsReauth);
@@ -348,68 +201,6 @@ export default function ProviderAuthPanel({
   const quotaRows = isOauth ? accounts : keys;
   const canRefreshQuota = Boolean(onRefreshQuota)
     && !(quotaRows.length > 0 && quotaRows.every(row => row.quotaMode === "unsupported"));
-
-  const submitKey = async () => {
-    const key = newKey.trim();
-    if (!key) return;
-    setKeyBusy(true);
-    try {
-      const ok = await authHandlers.onAddApiKey(item.name, key);
-      if (ok) { setNewKey(""); setAddingKey(false); }
-    } finally {
-      setKeyBusy(false);
-    }
-  };
-
-  const importCockpitFile = async (file: File | undefined) => {
-    if (!file || importBusy) return;
-    setImportBusy(true);
-    setImportStatus("idle");
-    setImportResult(null);
-    const capture = renderCapture;
-    try {
-      if (!file.name.toLowerCase().endsWith(".json") || file.size > COCKPIT_IMPORT_MAX_BYTES) {
-        setImportStatus("invalid");
-        return;
-      }
-      let document: unknown;
-      try {
-        document = JSON.parse(await file.text()) as unknown;
-      } catch {
-        setImportStatus("invalid");
-        return;
-      }
-      const response = await targetFetch(capture, `${apiBase}/api/oauth/accounts/import`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: "google-antigravity", format: "cockpit-tools", document }),
-      });
-      if (!response.ok) {
-        setImportStatus("failed");
-        return;
-      }
-      const result = safeCockpitImportResult(await response.json().catch(() => null));
-      if (!result) {
-        setImportStatus("failed");
-        return;
-      }
-      setImportResult(result);
-      setImportStatus("complete");
-      // The validated import is complete independently of the best-effort list refresh.
-      // The account-pool owner reports refresh failure through accountLoadState, which
-      // remains visible beside this completed import result.
-      try {
-        await authHandlers.onRetryAccounts?.(item.name);
-      } catch {
-        /* Preserve the completed import state; accountLoadState owns refresh errors. */
-      }
-    } catch {
-      setImportStatus("failed");
-    } finally {
-      if (importFileRef.current) importFileRef.current.value = "";
-      setImportBusy(false);
-    }
-  };
 
   return (
     <section className="pwi-section pwi-auth-section" aria-label={isOauth ? t("pws.availableAccounts") : t("pws.apiKeys")}>
@@ -464,38 +255,7 @@ export default function ProviderAuthPanel({
               />
             )}
             {item.name === "google-antigravity" && (
-              <div className="pwi-auth-add-key">
-                <div>
-                  <div id="cockpit-import-description" className="pwi-auth-row-secondary">
-                    {t("pws.cockpitImportDescription")}
-                  </div>
-                  <label className="sr-only" htmlFor="cockpit-import-file">{t("pws.cockpitImportFileLabel")}</label>
-                  <input
-                    ref={importFileRef}
-                    id="cockpit-import-file"
-                    type="file"
-                    accept="application/json,.json"
-                    className="sr-only"
-                    aria-describedby="cockpit-import-description cockpit-import-status"
-                    disabled={importBusy}
-                    onChange={event => { void importCockpitFile(event.currentTarget.files?.[0]); }}
-                  />
-                </div>
-                <button type="button" className="btn btn-ghost btn-sm" disabled={importBusy}
-                  onClick={() => importFileRef.current?.click()}>
-                  {importBusy ? t("pws.cockpitImporting") : t("pws.cockpitImportChooseFile")}
-                </button>
-                <div id="cockpit-import-status" role="status" aria-live="polite">
-                  {importStatus === "invalid" && t("pws.cockpitImportInvalid")}
-                  {importStatus === "failed" && t("pws.cockpitImportFailed")}
-                  {importStatus === "complete" && importResult && t("pws.cockpitImportComplete", {
-                    imported: importResult.importedCount,
-                    updated: importResult.updatedCount,
-                    failed: importResult.failedCount,
-                    unsupported: importResult.unsupportedCount,
-                  })}
-                </div>
-              </div>
+              <CockpitImportControl apiBase={apiBase} targetKey={targetKey} providerName={item.name} onRetryAccounts={authHandlers.onRetryAccounts} />
             )}
             <div className="pwi-auth-status-row">
               <span className={`pwi-auth-dot ${activeNeedsReauth ? "pwi-auth-dot--warn" : loggedIn ? "pwi-auth-dot--ok" : "pwi-auth-dot--off"}`} aria-hidden="true" />
@@ -522,33 +282,8 @@ export default function ProviderAuthPanel({
             </div>
             {!busy && <OpenBrowserPrefToggle />}
             {busy && hintForThis && (
-              <div className="pwi-auth-wait">
-                <span className="pwi-spin-inline" aria-hidden="true" />
-                <div className="pwi-auth-wait-copy">
-                  <div className="pwi-auth-wait-title">{t("prov.waitingBrowser")}</div>
-                  <LoginHintView
-                    hint={{
-                      url: hintForThis.url,
-                      deviceCode: hintForThis.deviceCode,
-                      instructions: hintForThis.instructions,
-                      browserLaunch: hintForThis.browserLaunch,
-                    }}
-                    paste={{
-                      value: manualCode,
-                      busy: manualCodeBusy,
-                      message: manualCodeMsg,
-                      ok: manualCodeOk,
-                      onChange: setManualCode,
-                      onSubmit: () => { void submitManualCode(); },
-                    }}
-                  />
-                  {authHandlers.onCancelLogin && (
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => void authHandlers.onCancelLogin?.(item.name)}>
-                      {t("common.cancel")}
-                    </button>
-                  )}
-                </div>
-              </div>
+              <ProviderLoginWait apiBase={apiBase} providerName={item.name} hint={hintForThis} loginCapture={loginCapture}
+                onCancelLogin={authHandlers.onCancelLogin} />
             )}
             {authHandlers.pendingAffinityResets?.[item.name] && (
               <div className="pwi-auth-state pwi-auth-state--error" role="alert">
@@ -576,121 +311,23 @@ export default function ProviderAuthPanel({
             )}
             {accounts.length > 0 && (
               <ul className="pwi-auth-list">
-                {accounts.map(account => {
-                  const label = oauthAccountDisplayLabel(accounts, account, t);
-                  const planLabel = isAnthropicPool ? anthropicSubscriptionLabel(account.plan) : item.name === "google-antigravity" ? account.plan : undefined;
-                  const switching = switchingAccountId === account.id;
-                  const pausing = pausingAccountId === account.id;
-                  const healthStatus = account.health?.status;
-                  const showReauth = accountShowsReauth(account);
-                  const inCooldown = oauthHealthIsCooldown(healthStatus);
-                  const maskedId = displayAccountId(account.id);
-                  const healthLabel = formatOAuthHealthLabel(t, account.health);
-                  const healthSummary = isAnthropicPool ? null : formatOAuthHealthSummary(t, item.name, account.id, account.health);
-                  return (
-                  <li key={account.id} className={`pwi-auth-acct${account.active ? " pwi-auth-acct--active" : ""}`}>
-                    <div className={`pwi-auth-row${account.active ? " pwi-auth-row--active" : ""}`}>
-                    <button type="button" className="pwi-auth-row-main"
-                      onClick={() => { if (!account.active && !account.paused && !showReauth && !inCooldown && !switchingAccountId && !pausingAccountId) void authHandlers.onSwitchAccount(item.name, account); }}
-                      aria-current={account.active ? "true" : undefined}
-                      aria-label={`${label}${planLabel ? ` — ${planLabel}` : ""}${account.active ? ` — ${t("pws.accountCurrent")}` : ""}${account.agyServing?.active ? ` — ${t("pws.agyServingNow")}` : ""}`}
-                      disabled={Boolean(account.paused || showReauth || inCooldown || switchingAccountId || pausingAccountId)}>
-                      <span className={`pwi-auth-dot ${showReauth ? "pwi-auth-dot--warn" : account.active && !account.paused ? "pwi-auth-dot--ok" : "pwi-auth-dot--off"}`} aria-hidden="true" />
-                      <span className="pwi-auth-row-copy">
-                        <span className="pwi-auth-row-heading"><span className="pwi-auth-row-label">{label}</span>{planLabel && <span className="badge badge-green">{planLabel}</span>}</span>
-                        {!isAnthropicPool && <span className="pwi-auth-row-secondary">{`${t("prov.accountId")}: ${maskedId}`}</span>}
-                        {healthSummary && (
-                          <span className="pwi-auth-row-secondary faint">{healthSummary}</span>
-                        )}
-                        {inCooldown && (
-                          <span className="pwi-auth-row-secondary faint">{t("pws.healthCooldownHint")}</span>
-                        )}
-                        {account.paused && (
-                          <span className="pwi-auth-row-secondary faint">{t("pws.accountPausedHint")}</span>
-                        )}
-                        {account.agyServing !== undefined && (
-                          <span className="pwi-auth-row-secondary faint">{account.agyServing
-                            ? `${t("pws.agyLastRequest")}: ${formatRelativeTime(account.agyServing.lastAt, relativeTimeLabelsFromT(t))}`
-                            : t("pws.agyNoRequest")}</span>
-                        )}
-                      </span>
-                      {account.agyServing?.active && <span className="badge badge-green">{t("pws.agyServingNow")}</span>}
-                      {healthLabel && (
-                        <span className={oauthHealthBadgeClass(healthStatus)}>{healthLabel}</span>
-                      )}
-                      {showReauth && !healthLabel && <span className="badge badge-amber">{t("pws.reauth")}</span>}
-                      {kiroSkipReasonKey(account, item.name) && <span className="badge badge-amber">{t(kiroSkipReasonKey(account, item.name)!)}</span>}
-                      {account.paused && <span className="badge badge-muted" title={account.pauseDetails ? formatAccountPauseTooltip(t, locale, account.pauseDetails) : undefined}>{t("codexAuth.paused")}</span>}
-                      {account.active && !account.paused && <span className="badge badge-primary">{t("prov.accountActive")}</span>}
-                      {switching && <span className="badge badge-muted">{t("pws.accountSwitching")}</span>}
-                    </button>
-                    {typeof account.paused === "boolean" && authHandlers.onPauseAccount && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        aria-label={`${t(account.paused ? "codexAuth.resume" : "codexAuth.pause")} — ${label}`}
-                        title={account.paused ? t("pws.accountPausedHint") : undefined}
-                        aria-busy={pausing}
-                        disabled={busy || Boolean(switchingAccountId) || Boolean(pausingAccountId)}
-                        onClick={() => void authHandlers.onPauseAccount(item.name, account, !account.paused)}
-                      >
-                        {t(account.paused ? "codexAuth.resume" : "codexAuth.pause")}
-                      </button>
-                    )}
-                    {showReauth && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        disabled={busy || Boolean(switchingAccountId) || Boolean(pausingAccountId)}
-                        onClick={() => void authHandlers.onReauth(item.name, account.id)}
-                      >
-                        {t("pws.reauthenticate")}
-                      </button>
-                    )}
-                    {grokCouponsEnabled && !showReauth && (
-                      <GrokCouponBadge
-                        entry={grokCoupons.entries[account.id]}
-                        t={t}
-                        onClick={() => setCouponAccount(account)}
-                      />
-                    )}
-                    {isAnthropicPool && account.quota?.resetGrant && (
-                      <AnthropicResetGrantBadge
-                        grant={account.quota.resetGrant}
-                        t={t}
-                        onClick={() => setAnthropicResetAccountId(account.id)}
-                      />
-                    )}
-                    <button type="button" className="btn btn-ghost btn-sm"
-                      onClick={() => void authHandlers.onEditAlias(item.name, "oauth", account.id, account.alias)}>
-                      {t("prov.editAlias")}
-                    </button>
-                    <button type="button" className="btn btn-ghost btn-sm pwi-auth-row-remove"
-                      aria-label={`${t("common.remove")} — ${label}`}
-                      title={`${t("common.remove")} — ${label}`}
-                      disabled={Boolean(switchingAccountId) || Boolean(pausingAccountId)}
-                      onClick={() => void authHandlers.onRemoveAccount(item.name, account)}>
-                      <IconTrash style={{ width: 13, height: 13 }} aria-hidden="true" />
-                    </button>
-                    </div>
-                    <div className="pwi-auth-acct-quota">
-                      {isAnthropicPool && account.autoSwitchThresholdOverride !== undefined
-                        && account.autoSwitchThreshold !== undefined && authHandlers.onAccountThreshold && (
-                        <AccountAutoSwitchControl
-                          accountLabel={label} inputId={`anthropic-threshold-${account.id}`}
-                          globalThreshold={account.autoSwitchThreshold} override={account.autoSwitchThresholdOverride}
-                          hintText={t("pws.anthropicAccountThresholdHint")}
-                          disabled={busy || Boolean(switchingAccountId) || Boolean(pausingAccountId)}
-                          onChange={threshold => authHandlers.onAccountThreshold!(item.name, account, threshold)}
-                        />
-                      )}
-                      <ProviderAccountQuota quotaMode={account.quotaMode} quota={account.quota}
-                        quotaUnavailable={account.quotaUnavailable} quotaPending={account.quotaPending} quotaFailure={account.quotaFailure}
-                        quotaReadAt={account.quotaReadAt} />
-                    </div>
-                  </li>
-                  );
-                })}
+                {accounts.map(account => (
+                  <ProviderOAuthAccountRow
+                    key={account.id}
+                    account={account}
+                    accounts={accounts}
+                    providerName={item.name}
+                    isAnthropicPool={isAnthropicPool}
+                    busy={busy}
+                    switchingAccountId={switchingAccountId}
+                    pausingAccountId={pausingAccountId}
+                    handlers={authHandlers}
+                    grokCouponsEnabled={grokCouponsEnabled}
+                    grokEntry={grokCoupons.entries[account.id]}
+                    onOpenGrokCoupons={setCouponAccount}
+                    onOpenAnthropicReset={setAnthropicResetAccountId}
+                  />
+                ))}
               </ul>
             )}
             {couponAccount && (
@@ -747,79 +384,9 @@ export default function ProviderAuthPanel({
         )}
 
         {isKeyAuth && (
-          <>
-            {keys.length > 0 && (
-              <ul className="pwi-auth-list">
-                {keys.map(entry => {
-                  const switching = switchingAccountId === entry.id;
-                  const pausing = pausingAccountId === entry.id;
-                  return (
-                  <li key={entry.id} className={`pwi-auth-acct${entry.active && !entry.disabled ? " pwi-auth-acct--active" : ""}`}>
-                    <div className={`pwi-auth-row${entry.active && !entry.disabled ? " pwi-auth-row--active" : ""}`}>
-                    <button type="button" className="pwi-auth-row-main"
-                      onClick={() => void authHandlers.onSwitchApiKey(item.name, entry)}
-                      aria-current={entry.active && !entry.disabled ? "true" : undefined}
-                      disabled={(entry.active && !entry.disabled) || busy || Boolean(switchingAccountId) || Boolean(pausingAccountId)} aria-label={entry.disabled ? `${t("pws.resumeAndActivateKey")} — ${entry.label ?? entry.masked}` : undefined}>
-                      <span className={`pwi-auth-dot ${entry.active && !entry.disabled ? "pwi-auth-dot--ok" : "pwi-auth-dot--off"}`} aria-hidden="true" />
-                      <span className="pwi-auth-row-copy">
-                        <span className="pwi-auth-row-label">{entry.label ?? entry.masked}</span>
-                        {entry.label && <code className="pwi-auth-row-secondary">{entry.masked} · {t("prov.accountId")}: {entry.id}</code>}
-                        {entry.disabled && (
-                          <span className="pwi-auth-row-secondary faint">{t("pws.accountPausedHint")}</span>
-                        )}
-                      </span>
-                      {entry.disabled && <span className="badge badge-muted" title={entry.pauseDetails ? formatAccountPauseTooltip(t, locale, entry.pauseDetails) : undefined}>{t("codexAuth.paused")} · {t("codexAuth.resume")}</span>}
-                      {entry.active && !entry.disabled && <span className="badge badge-primary">{t("prov.accountActive")}</span>}
-                      {switching && <span className="badge badge-muted">{t("pws.accountSwitching")}</span>}
-                    </button>
-                    {authHandlers.onPauseApiKey && (
-                      <button type="button" className="btn btn-ghost btn-sm"
-                        aria-label={`${t(entry.disabled ? "codexAuth.resume" : "codexAuth.pause")} — ${entry.label ?? entry.masked}`}
-                        title={entry.disabled ? t("pws.accountPausedHint") : undefined}
-                        aria-busy={pausing}
-                        disabled={busy || Boolean(switchingAccountId) || Boolean(pausingAccountId)}
-                        onClick={() => void authHandlers.onPauseApiKey!(item.name, entry, !entry.disabled)}>
-                        {t(entry.disabled ? "codexAuth.resume" : "codexAuth.pause")}
-                      </button>
-                    )}
-                    <button type="button" className="btn btn-ghost btn-sm"
-                      disabled={busy || Boolean(switchingAccountId) || Boolean(pausingAccountId)}
-                      onClick={() => void authHandlers.onEditAlias(item.name, "api-key", entry.id, entry.label)}>
-                      {t("prov.editAlias")}
-                    </button>
-                    <button type="button" className="btn btn-ghost btn-sm pwi-auth-row-remove"
-                      aria-label={`${t("common.remove")} — ${entry.label ?? entry.masked}`}
-                      disabled={busy || Boolean(switchingAccountId) || Boolean(pausingAccountId)}
-                      title={`${t("common.remove")} — ${entry.label ?? entry.masked}`}
-                      onClick={() => void authHandlers.onRemoveApiKey(item.name, entry)}>
-                      <IconTrash style={{ width: 13, height: 13 }} aria-hidden="true" />
-                    </button>
-                    </div>
-                    <div className="pwi-auth-acct-quota">
-                      <ProviderAccountQuota quotaMode={entry.quotaMode} quota={entry.quota}
-                        quotaUnavailable={entry.quotaUnavailable} quotaPending={entry.quotaPending} quotaFailure={entry.quotaFailure}
-                        quotaReadAt={entry.quotaReadAt} />
-                    </div>
-                  </li>
-                );})}
-              </ul>
-            )}
-            {addingKey ? (
-              <div className="pwi-auth-add-key">
-                <input className="input" type="password" value={newKey} onChange={e => setNewKey(e.target.value)}
-                  placeholder={t("modal.apiKeyPlaceholder")} autoComplete="off" disabled={keyBusy} />
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void submitKey()} disabled={keyBusy || !newKey.trim()}>
-                  {keyBusy ? t("pws.saving") : t("pws.addKey")}
-                </button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setAddingKey(false); setNewKey(""); }}>{t("common.cancel")}</button>
-              </div>
-            ) : (
-              <button type="button" className="btn btn-ghost btn-sm" style={{ marginTop: 8 }}
-                onClick={() => setAddingKey(true)}>{t("pws.addKey")}</button>
-            )}
-          </>
+          <ProviderApiKeyList providerName={item.name} keys={keys} busy={busy} switchingAccountId={switchingAccountId}
+            pausingAccountId={pausingAccountId} handlers={authHandlers} />
         )}
-
       </div>
     </section>
   );

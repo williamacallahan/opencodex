@@ -463,9 +463,7 @@ export function shadowCallModelOptions(models: ModelInfo[], current: string | un
   ]);
   const out = [
     { value: "", label: "—" },
-    ...models
-      .filter(model => !invalidSelectors.has(model.namespaced))
-      .map(model => ({ value: model.namespaced, label: model.namespaced })),
+    ...models.flatMap(model => invalidSelectors.has(model.namespaced) ? [] : [{ value: model.namespaced, label: model.namespaced }]),
   ];
   if (current && !invalidSelectors.has(current) && !out.some(option => option.value === current)) {
     out.push({ value: current, label: current });

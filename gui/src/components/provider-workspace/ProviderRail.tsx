@@ -1,52 +1,14 @@
 /**
  * ProviderRail — the provider list rail of the workspace view (WP080a):
- * icon/status helpers and RailRow. The surrounding shell (search/filter/sort
+ * provider icon, native harness badge and RailRow. The surrounding shell (search/filter/sort
  * chrome) arrives in WP080b; detail panels in WP090/091.
  */
-/* eslint-disable react-refresh/only-export-components -- label helpers co-locate with the rail row */
 import { useT, type TFn } from "../../i18n/shared";
 import { IconStar } from "../../icons";
-import {
-  binProviderStatus,
-  isFreeProvider,
-  usesUnverifiedVertexCredentials,
-  type WorkspaceItem,
-  type WorkspaceProvider,
-} from "../../provider-workspace/catalog";
-import { isSubscriptionCliProvider } from "../../provider-workspace/subscription-cli";
+import { isFreeProvider, type WorkspaceItem } from "../../provider-workspace/catalog";
 import { isLocalProvider } from "../../provider-workspace/kind";
+import { railStatusCls, statusLabel } from "../../provider-workspace/rail-labels";
 import { formatProviderDisplayName, providerIconPaint, providerIconSrc } from "../../provider-icons";
-
-export function statusLabel(p: WorkspaceProvider, t: TFn): string {
-  const s = binProviderStatus(p);
-  if (s === "disabled") return t("prov.disabledBadge");
-  if (s === "ready") return t("pws.status.ready");
-  if (usesUnverifiedVertexCredentials(p)) return t("pws.vertexUnverified");
-  if ("activeNeedsReauth" in p && (p as WorkspaceItem).activeNeedsReauth) {
-    return t("pws.status.needsAttention");
-  }
-  return t("pws.status.needsSetup");
-}
-
-export function authModeLabel(item: WorkspaceItem, t: TFn): string {
-  if (usesUnverifiedVertexCredentials(item)) return t("pws.vertexHostAuth");
-  // Configured with authMode "key" (the registry's authKind), but no key is ever used.
-  if (isSubscriptionCliProvider(item)) return t("modal.badge.subscriptionCli");
-  switch (item.authMode) {
-    case "oauth": return t("modal.badge.oauth");
-    case "forward": return t("pws.auth.chatgptPassthrough");
-    case "local": return t("modal.badge.local");
-    case "key": return t("modal.badge.apiKey");
-    default: return item.authMode ?? (item.keyOptional ? t("pws.auth.noKey") : t("modal.badge.apiKey"));
-  }
-}
-
-export function railStatusCls(item: WorkspaceItem): string {
-  const s = binProviderStatus(item);
-  if (s === "disabled") return "providers-workspace-rail-status providers-workspace-rail-status--inactive";
-  if (s === "ready") return "providers-workspace-rail-status providers-workspace-rail-status--active";
-  return "providers-workspace-rail-status providers-workspace-rail-status--warning";
-}
 
 export function ProviderIcon({ name, adapter, baseUrl, cls }: {
   name: string;

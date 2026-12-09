@@ -202,9 +202,9 @@ export default function AsideProfilesPage({ apiBase, active = true }: { apiBase:
         </button>
       </div>
       {failure && <Notice tone="err"><span className="aside-profile-failure">{failure}</span></Notice>}
-      {[...profileFailures].filter(([id]) => !profiles.some(row => row.profileId === id)).map(([id, detail]) => (
-        <Notice key={id} tone="err"><span className="aside-profile-failure">{t("integrations.aside.profile", { id })}: {detail}</span></Notice>
-      ))}
+      {[...profileFailures].flatMap(([id, detail]) => profiles.some(row => row.profileId === id) ? [] : [
+        <Notice key={id} tone="err"><span className="aside-profile-failure">{t("integrations.aside.profile", { id })}: {detail}</span></Notice>,
+      ])}
       {loadError && (
         <Notice tone="err">
           <span>{t("integrations.aside.loadError")}</span>

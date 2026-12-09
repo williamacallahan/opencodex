@@ -3,6 +3,7 @@ import { Calendar03Icon } from "@hugeicons/core-free-icons";
 import type { ReactNode } from "react";
 import type { Locale, TFn } from "../../i18n/shared";
 import { IconChevron } from "../../icons";
+import { cachedDateFormatter } from "../../intl-formatters";
 import { Button } from "@/components/ui-v2/button";
 import { cn } from "@/lib/utils";
 import type { UsageRangeError, UsageTimeWindow } from "../../usage-time-range";
@@ -91,7 +92,7 @@ export function UsageRangeToggle({ open, active, onToggle, t }: { open: boolean;
 }
 
 export function UsageAppliedWindow({ window, locale, t }: { window: UsageTimeWindow; locale: Locale; t: TFn }) {
-  const formatter = new Intl.DateTimeFormat(locale, {
+  const formatter = cachedDateFormatter(locale, {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
     second: "2-digit", fractionalSecondDigits: 3, timeZoneName: "short",
   });

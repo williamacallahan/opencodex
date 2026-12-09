@@ -68,7 +68,7 @@ export default function CustomLayerDialog({
    * mid-edit, which is the whole point of moving between them.
    */
   const draftsRef = useRef(new Map<string, { title: string; body: string }>());
-  const [parkedDirty, setParkedDirty] = useState(false);
+  const parkedDirtyRef = useRef(false);
   const editingId = layer?.id ?? null;
   const lastIdRef = useRef(editingId);
 
@@ -96,7 +96,7 @@ export default function CustomLayerDialog({
   }, [editingId, layer]);
 
   useEffect(() => {
-    setParkedDirty([...draftsRef.current].some(([id, draft]) => {
+    parkedDirtyRef.current = ([...draftsRef.current].some(([id, draft]) => {
       if (id === editingId) return false;
       const saved = others.find(candidate => candidate.id === id);
       return saved === undefined || draft.title !== saved.title || draft.body !== saved.body;
@@ -125,9 +125,9 @@ export default function CustomLayerDialog({
   }, []);
 
   const requestClose = useCallback(() => {
-    if (dirty || parkedDirty) { setDiscardAction({ kind: "close" }); return; }
+    if (dirty || parkedDirtyRef.current) { setDiscardAction({ kind: "close" }); return; }
     onClose();
-  }, [dirty, parkedDirty, onClose]);
+  }, [dirty, onClose]);
 
   const handleCancel = useCallback((event: React.SyntheticEvent) => {
     event.preventDefault();
@@ -148,7 +148,7 @@ export default function CustomLayerDialog({
   };
   const requestSave = () => {
     if (busy || problem !== null) return;
-    if (parkedDirty) { setDiscardAction({ kind: "save", targetId: editingId }); return; }
+    if (parkedDirtyRef.current) { setDiscardAction({ kind: "save", targetId: editingId }); return; }
     saveCurrent(editingId);
   };
 
@@ -242,7 +242,8 @@ export default function CustomLayerDialog({
           // The prompt text IS the accessible name. role="alertdialog" without one
           // announces an unnamed dialog, so a screen-reader user is asked to confirm
           // something the announcement never states.
-          <div
+          <dialog
+            open
             className="modal-actions codex-set-custom-dialog__discard"
             role="alertdialog"
             aria-labelledby={titleId + "-discard"}
@@ -261,7 +262,7 @@ export default function CustomLayerDialog({
             >
               {t(discardAction.kind === "save" ? "common.save" : "common.discard")}
             </button>
-          </div>
+          </dialog>
         ) : (
           <div className="modal-actions">
             <button

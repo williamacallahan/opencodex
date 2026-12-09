@@ -68,8 +68,9 @@ function NativeReasoningRetentionControls({ apiBase }: { apiBase: string }) {
     } catch {
       if (active.current && pending.current === request) setFeedback("failed");
     } finally {
+      // Unconditional so a superseded request (an API base change) cannot leave the controls disabled.
+      setBusy(false);
       request.clear();
-      if (active.current && pending.current === request) setBusy(false);
       if (pending.current === request) pending.current = null;
     }
   };

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useReducer, useRef, useState } from "react";
 import { createBoundedFetch } from "../bounded-fetch";
 import { startVisibilityPoll } from "../visibility-poll";
 import { useT, type TKey } from "../i18n/shared";
 import { Select } from "../ui";
 import { formatNamespacedModelId } from "../provider-icons";
 import { hardLockThresholds, type MainAccountHardLockStatus } from "../hooks/useCodexAccountPool";
+import { hardLockSaveReducer, INITIAL_HARD_LOCK_SAVE_STATE } from "./main-account-hard-lock-state";
 
 type Props = { apiBase: string; onSaved: () => Promise<boolean> };
 type FallbackSetting = { enabled?: boolean; model?: string; reasoningEffort?: string } | null;
@@ -95,11 +96,8 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
   const id = useId();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [loadError, setLoadError] = useState(false);
-  const [saveError, setSaveError] = useState(false);
-  const [refreshError, setRefreshError] = useState(false);
-  const [saved, setSaved] = useState<boolean | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  const [{ saving, saveError, refreshError, saved, confirming }, dispatch] = useReducer(
+    hardLockSaveReducer, INITIAL_HARD_LOCK_SAVE_STATE);
   const [fallback, setFallback] = useState<FallbackSetting>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [fallbackSaving, setFallbackSaving] = useState(false);
@@ -152,7 +150,7 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
       setSnapshot(next);
       setFallback(next.codexMainAccountHardLockFallback);
       setLoadError(false);
-      setSaved(null);
+      dispatch({ type: "readAccepted" });
     } catch {
       if (mountedRef.current && generation === generationRef.current) setLoadError(true);
     } finally {
@@ -190,7 +188,7 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
   const refreshMain = async () => {
     let confirmed = false;
     try { confirmed = await onSaved(); } catch { /* Saved config is not a failed PUT. */ }
-    if (mountedRef.current) setRefreshError(!confirmed);
+    if (mountedRef.current) dispatch({ type: "refreshChecked", failed: !confirmed });
   };
 
   const save = async (requested: boolean) => {
@@ -200,10 +198,7 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
     busyRef.current = true;
     generationRef.current += 1;
     readAbortRef.current?.abort();
-    setSaving(true);
-    setSaveError(false);
-    setRefreshError(false);
-    setSaved(null);
+    dispatch({ type: "saveStarted" });
     const bounded = createBoundedFetch(15_000);
     let acknowledged = false;
     try {
@@ -221,11 +216,11 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
       if (mountedRef.current) {
         setSnapshot(next);
         setLoadError(false);
-        setSaved(next.codexMainAccountHardLock);
+        dispatch({ type: "saveAcknowledged", saved: next.codexMainAccountHardLock });
       }
     } catch {
       if (mountedRef.current) {
-        setSaveError(true);
+        dispatch({ type: "saveFailed" });
         setLoadError(true);
       }
     } finally {
@@ -235,13 +230,12 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
     if (acknowledged) await refreshMain();
     busyRef.current = false;
     if (!mountedRef.current) return;
-    setSaving(false);
-    setConfirming(false);
+    dispatch({ type: "saveSettled" });
     if (!acknowledged) void load(); // A timeout may still have committed: re-read, never guess.
   };
 
   const cancel = () => {
-    if (!busyRef.current) setConfirming(false);
+    if (!busyRef.current) dispatch({ type: "confirmDismissed" });
   };
 
   // One immediate save per change, the same contract as the shadow-call row: the switch,
@@ -305,10 +299,10 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
     if (busyRef.current) return;
     busyRef.current = true;
     generationRef.current += 1;
-    setSaving(true);
+    dispatch({ type: "busyStarted" });
     await refreshMain();
     busyRef.current = false;
-    if (mountedRef.current) setSaving(false);
+    if (mountedRef.current) dispatch({ type: "busyEnded" });
   };
   const enabled = snapshot?.codexMainAccountHardLock;
   const thresholds = hardLockThresholds(snapshot?.mainAccountHardLock.thresholds);
@@ -333,7 +327,7 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
           if (busyRef.current || enabled === undefined || loadError) return;
           restoreFocusRef.current = true;
           if (enabled) void save(false);
-          else setConfirming(true);
+          else dispatch({ type: "confirmOpened" });
         }}><span className="toggle-knob" /></button>
       <div className="codex-main-hard-lock-feedback">
         {snapshot?.mainAccountHardLock.externalUsage && <div className="codex-main-hard-lock-status is-blocked"><p role="status">{t("codexAuth.mainExternalUsageWarning")}</p></div>}

@@ -7,8 +7,9 @@
  */
 import { describe, expect, test } from "bun:test";
 import { fetchCodexAppServerState } from "../src/codex-app-server-state";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
-const MODELS_SRC = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+const MODELS_SRC = await readModelsPageSource();
 const APP_TSX_SRC = await Bun.file(new URL("../src/App.tsx", import.meta.url)).text();
 
 function sourceSection(source: string, startMarker: string, endMarker: string): string {

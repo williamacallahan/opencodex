@@ -18,9 +18,9 @@ test("both dashboards carry a switch to the other one", async () => {
   const edition = await read("../src/lib/dashboard-edition.ts");
   expect(edition).toContain('export const DASHBOARD_EDITION_KEY = "ocx-ui";');
   expect(edition).toContain('edition === "classic" ? "/classic/" : "/"');
-  const app = await read("../src/App.tsx");
-  expect(app).toContain('switchDashboardEdition("classic")');
-  expect(app).toContain('aria-label={t("shellV2.uiClassic")}');
+  const sidebar = await read("../src/components/app-sidebar.tsx");
+  expect(sidebar).toContain('switchDashboardEdition("classic")');
+  expect(sidebar).toContain('aria-label={t("shellV2.uiClassic")}');
   const classicApp = await read("../classic/src/App.tsx");
   expect(classicApp).toContain('switchDashboardEdition("current")');
   expect(classicApp).toContain('import { switchDashboardEdition } from "./lib/dashboard-edition";');

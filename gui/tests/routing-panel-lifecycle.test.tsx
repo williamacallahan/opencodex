@@ -168,8 +168,8 @@ test("becoming visible again loads", async () => {
 });
 
 /*
- * The tab meta is only useful if it follows the list. `onCountChange` fires from an
- * effect keyed on `profiles.length`, so a reload that changes the list has to report.
+ * The tab meta is only useful if it follows the list. `onCountChange` fires from `load`
+ * once a reload lands, so a reload that changes the list has to report.
  */
 test("the profile count is reported and follows a reload", async () => {
   const seen: number[] = [];

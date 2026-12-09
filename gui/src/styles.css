@@ -1165,6 +1165,9 @@ textarea.input { resize: vertical; font-family: var(--font-code); line-height: v
   right: auto;
   bottom: auto;
 }
+/* Select.Popup is a non-modal <dialog open>: drop the UA centering margins, end inset, max size and
+   text color so it positions exactly like the listbox above. */
+dialog.select-dropdown { margin: 0; right: auto; max-width: none; color: inherit; }
 .select-dropdown-right { left: auto !important; right: 0; }
 /* Beside-placement lives inside the sidebar, which establishes a containing block via
    backdrop-filter (and a transform on the mobile drawer) — so a fixed-position fix would

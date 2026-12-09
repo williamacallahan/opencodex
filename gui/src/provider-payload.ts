@@ -40,9 +40,7 @@ export function codexAccountProviderNames(
   providers: Record<string, { authMode?: string }>,
 ): string[] {
   const configuredForward = Object.entries(providers)
-    .filter(([, provider]) => provider.authMode === "forward")
-    .map(([name]) => name)
-    .filter(name => name !== "openai")
+    .flatMap(([name, provider]) => (provider.authMode === "forward" && name !== "openai" ? [name] : []))
     .sort((a, b) => a.localeCompare(b));
   return ["openai", ...configuredForward];
 }

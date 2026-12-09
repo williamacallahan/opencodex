@@ -1,3 +1,4 @@
+import { cachedDateFormatter } from "../../intl-formatters";
 export const SOURCE_CLIENTS = ["all", "codex", "claude_code", "claude_desktop", "grok", "opencode", "aside", "pi", "amp", "antigravity_cli", "other", "unknown"] as const;
 export type SourceClient = typeof SOURCE_CLIENTS[number];
 export type SourceDevice = { kind: "all" | "no-key" | "unconfigured" } | { kind: "key"; id: string };
@@ -31,7 +32,7 @@ export function matchesFacetWindow(value: unknown): boolean {
   if (typeof since !== "number" || !Number.isSafeInteger(since) || typeof until !== "number" || !Number.isSafeInteger(until)
     || since > until || typeof timeZone !== "string" || !timeZone) return false;
   try {
-    const formatter = new Intl.DateTimeFormat("en-US-u-ca-gregory", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
+    const formatter = cachedDateFormatter("en-US-u-ca-gregory", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
     const civilDay = (instant: number) => {
       const parts = formatter.formatToParts(new Date(instant));
       const part = (name: string) => Number(parts.find(item => item.type === name)?.value);

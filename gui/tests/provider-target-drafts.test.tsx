@@ -895,7 +895,7 @@ describe("a render gap cannot retarget a provider mutation", () => {
     // The wrapper must accept the third argument; replacing a form capture here was the
     // e207 gap. The behavior is exercised through the Settings save above; this pins the
     // forwarding contract itself.
-    const source = await Bun.file(new URL("../src/components/provider-workspace/ProviderDetails.tsx", import.meta.url)).text();
+    const source = await Bun.file(new URL("../src/components/provider-workspace/useProviderDetailMutations.ts", import.meta.url)).text();
     expect(source).toContain("capture ?? updateCapture");
   });
 

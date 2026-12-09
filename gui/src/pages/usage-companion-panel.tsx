@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type RefObject } from "react";
 import { useI18n } from "../i18n/shared";
 import { hostOs } from "../lib/desktop-shell";
 import { Button } from "@/components/ui-v2/button";
@@ -62,7 +62,9 @@ export default function UsageCompanionPanel({
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [timelineError, setTimelineError] = useState<string | null>(null);
-  const [timelineLoading, setTimelineLoading] = useState(false);
+  // The request that owns the chart's loading indicator; a superseded or cancelled one never clears a newer owner.
+  const [loadingTimeline, setLoadingTimeline] = useState<AbortController | null>(null);
+  const timelineLoading = loadingTimeline !== null;
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [fetchedAt, setFetchedAt] = useState<number | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -102,21 +104,24 @@ export default function UsageCompanionPanel({
     }
   }, [apiBase, onSettingsLoaded]);
 
+  // Timers read the latest loader; only the endpoint, not the loader's identity, restarts them.
+  const refreshSettings = useEffectEvent(() => void loadSettings());
+
   useEffect(() => {
     if (!visible || response) return;
-    const timer = setTimeout(() => void loadSettings(), 0);
+    const timer = setTimeout(() => refreshSettings(), 0);
     return () => clearTimeout(timer);
-  }, [loadSettings, response, visible]);
+  }, [apiBase, response, visible]);
 
   useEffect(() => {
     if (!visible) return;
     const interval = setInterval(() => {
       if (saveStateRef.current === "saving") return;
       if (settingsRef.current && saveBaseline.current !== settingsRef.current) return;
-      void loadSettings();
+      refreshSettings();
     }, 60_000);
     return () => clearInterval(interval);
-  }, [loadSettings, visible]);
+  }, [apiBase, visible]);
 
   const chartQuery = useMemo(() => {
     if (!settings) return null;
@@ -128,7 +133,7 @@ export default function UsageCompanionPanel({
     timelineRequest.current?.abort();
     const controller = new AbortController();
     timelineRequest.current = controller;
-    setTimelineLoading(true);
+    setLoadingTimeline(controller);
     setTimelineError(null);
     try {
       const result = await fetch(`${apiBase}/api/usage/timeline?${chartQuery}`, { signal: controller.signal });
@@ -148,20 +153,24 @@ export default function UsageCompanionPanel({
     } catch (error) {
       if (!controller.signal.aborted) setTimelineError(errorMessage(error));
     } finally {
-      if (!controller.signal.aborted) setTimelineLoading(false);
+      setLoadingTimeline(owner => owner === controller && !controller.signal.aborted ? null : owner);
     }
   }, [settings, apiBase, chartQuery]);
 
+  // `settings` re-projects the fetched timeline (models null and [] share one query), so a settings
+  // change restarts the poll even when the query is unchanged.
+  const refreshTimeline = useEffectEvent(() => void loadTimeline());
+
   useEffect(() => {
     if (!visible || !chartQuery) return;
-    const timer = setTimeout(() => void loadTimeline(), 250);
-    const interval = setInterval(() => void loadTimeline(), 60_000);
+    const timer = setTimeout(() => refreshTimeline(), 250);
+    const interval = setInterval(() => refreshTimeline(), 60_000);
     return () => {
       clearTimeout(timer);
       clearInterval(interval);
       timelineRequest.current?.abort();
     };
-  }, [chartQuery, loadTimeline, visible]);
+  }, [apiBase, chartQuery, settings, visible]);
 
   const updateSettings = useCallback((patch: Partial<CompanionSettings>) => {
     if (response?.corrupt) return;
@@ -272,7 +281,7 @@ export default function UsageCompanionPanel({
       </section>
     );
   }
-  const providerNames = providers.map(provider => provider.provider).filter((provider, index, all) => all.indexOf(provider) === index).toSorted();
+  const providerNames = [...new Set(providers.map(provider => provider.provider))].toSorted();
   const modelGroups = groupCompanionModels(availableModels, knownTotals);
   const saveMessage = saveState === "saved" && response?.updatedAt
     ? t("usage.companion.saved", { time: formatSaveTime(response.updatedAt, locale) })

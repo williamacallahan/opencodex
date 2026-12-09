@@ -8,6 +8,7 @@ import { Button } from "@/components/ui-v2/button";
 import { cn } from "@/lib/utils";
 import { Banner, CopyButton, PageHeader } from "../components/v2-startup/primitives";
 import { startupPresentation } from "../startup-health-ui";
+import { StartupMachineShimBanner } from "./startup-machine-shim";
 import { useStartupDesktopFocus } from "./startup-desktop-focus";
 import {
   StartupHeroSection,
@@ -92,33 +93,6 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
   const [runtimeNoticePending, setRuntimeNoticePending] = useState(() => !cached?.data);
   const paintedRef = useRef(Boolean(cached?.data));
   const secondaryGenerationRef = useRef(0);
-  const [machineShim, setMachineShim] = useState<{ installed?: boolean; healthy?: boolean } | null>(null);
-  const [machineBusy, setMachineBusy] = useState(false);
-
-  useEffect(() => {
-    if (!connected) return;
-    const controller = new AbortController();
-    void fetch(`${machineApiBase}/api/machine/shim`, { signal: controller.signal })
-      .then(response => response.ok ? response.json() : null)
-      .then(value => { if (!controller.signal.aborted) setMachineShim(value); })
-      .catch(() => { if (!controller.signal.aborted) setMachineShim(null); });
-    return () => controller.abort();
-  }, [connected, machineApiBase]);
-
-  const runMachineShim = async (action: "install" | "repair" | "uninstall") => {
-    setMachineBusy(true);
-    try {
-      const response = await fetch(`${machineApiBase}/api/machine/shim`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
-      });
-      if (response.ok) {
-        const value = await response.json() as { shim?: { installed?: boolean; healthy?: boolean } };
-        setMachineShim(value.shim ?? null);
-      }
-    } finally { setMachineBusy(false); }
-  };
 
   useEffect(() => () => {
     secondaryGenerationRef.current += 1;
@@ -329,17 +303,7 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
         </Button>
       )} />
 
-      {connected && (
-        <Banner tone={machineShim?.healthy ? "ok" : "warn"} className="startup-machine" action={(
-          <>
-            <Button variant="outline" size="sm" disabled={machineBusy} onClick={() => void runMachineShim("repair")}>{t("connection.machine.repairShim")}</Button>
-            {machineShim?.installed && <Button variant="ghost" size="sm" disabled={machineBusy} onClick={() => void runMachineShim("uninstall")}>{t("connection.machine.removeShim")}</Button>}
-          </>
-        )}>
-          <strong className="font-semibold">{t("connection.machine.title")}</strong>{" "}
-          <span className="text-fg-muted">{machineShim?.healthy ? t("connection.machine.shimHealthy") : t("connection.machine.shimNeedsAttention")}</span>
-        </Banner>
-      )}
+      {connected && <StartupMachineShimBanner machineApiBase={machineApiBase} />}
 
       {loadState.showSkeleton && !data ? (
         <DataSurfaceSkeleton label={t("startup.loading")} rows={5} />

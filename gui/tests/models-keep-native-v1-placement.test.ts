@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
-const modelsSource = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+const modelsSource = await readModelsPageSource();
 const workspaceCss = await Bun.file(new URL("../src/styles-models-workspace.css", import.meta.url)).text();
 
 /**

@@ -155,11 +155,11 @@ function ProviderModelInventory({ item, apiBase, availableModels, selectedModels
     return "hide";
   };
   const finish = (result: Omit<Mutation, "revision">) => {
+    setRequestPending(false);
     // A completed write still invalidates the parent if its provider tab was closed meanwhile.
     if (!active.current) { onRetryModels?.(); return; }
     // Reconciliation must observe a revision started AFTER the response, not a concurrent old read.
     setMutation({ ...result, revision: currentRevision.current });
-    setRequestPending(false);
     retry();
   };
 
@@ -185,7 +185,7 @@ function ProviderModelInventory({ item, apiBase, availableModels, selectedModels
         result = { outcome: "rejected", refreshPending: false };
       }
     } catch { /* Transport/invalid acknowledgement cannot prove a rollback. */ }
-    finally { bounded.clear(); finish(result); }
+    finally { finish(result); bounded.clear(); }
   };
 
   const removeModel = async (row: ModelRow, button: HTMLButtonElement) => {
@@ -225,7 +225,7 @@ function ProviderModelInventory({ item, apiBase, availableModels, selectedModels
         result = { outcome: "rejected", refreshPending: false };
       }
     } catch { /* Re-read both resources even when the write acknowledgement was lost. */ }
-    finally { bounded.clear(); finish(result); }
+    finally { finish(result); bounded.clear(); }
   };
 
   const savedHidden = mutation?.created && reconciled && rows.some(row => row.customId === mutation.created?.id && row.disabled);

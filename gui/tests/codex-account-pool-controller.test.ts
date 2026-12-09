@@ -8,6 +8,10 @@ import { expect, test } from "bun:test";
  */
 
 const read = (p: string) => Bun.file(new URL(p, import.meta.url)).text();
+// The pool page is split across its container, its sections and its actions hook.
+const readPool = async () => (await Promise.all([
+  "CodexAccountPool.tsx", "codex-account-pool-sections.tsx", "use-codex-account-pool-actions.ts",
+].map(file => read(`../src/components/${file}`)))).join("\n");
 
 test("the controller is the single data owner and exposes the agreed contract", async () => {
   const hook = await read("../src/hooks/useCodexAccountPool.ts");
@@ -41,7 +45,7 @@ test("the controller is the single data owner and exposes the agreed contract", 
 });
 
 test("main and added account cards expose the same persisted pause control", async () => {
-  const pool = await read("../src/components/CodexAccountPool.tsx");
+  const pool = await readPool();
   const mainCard = await read("../src/components/codex-account-pool-main-card.tsx");
   const addedCards = await read("../src/components/codex-account-pool-cards.tsx");
 
@@ -55,7 +59,7 @@ test("main and added account cards expose the same persisted pause control", asy
 });
 
 test("both cards expose the selection-order control, and pin writes cannot overlap", async () => {
-  const pool = await read("../src/components/CodexAccountPool.tsx");
+  const pool = await readPool();
   const mainCard = await read("../src/components/codex-account-pool-main-card.tsx");
   const addedCards = await read("../src/components/codex-account-pool-cards.tsx");
   const hook = await read("../src/hooks/useCodexAccountPool.ts");
@@ -117,7 +121,7 @@ test("both cards expose the selection-order control, and pin writes cannot overl
 });
 
 test("selecting the pin again releases it through the null selection write", async () => {
-  const pool = await read("../src/components/CodexAccountPool.tsx");
+  const pool = await readPool();
   const mainCard = await read("../src/components/codex-account-pool-main-card.tsx");
   const addedCards = await read("../src/components/codex-account-pool-cards.tsx");
   const modal = await read("../src/components/codex-account-switch-modal.tsx");
@@ -143,7 +147,7 @@ test("selecting the pin again releases it through the null selection write", asy
 });
 
 test("the pool header exposes one bulk action backed by the atomic endpoint", async () => {
-  const pool = await read("../src/components/CodexAccountPool.tsx");
+  const pool = await readPool();
   const mainCard = await read("../src/components/codex-account-pool-main-card.tsx");
   const hook = await read("../src/hooks/useCodexAccountPool.ts");
 
@@ -182,7 +186,7 @@ test("Providers owns exactly one controller and shares it with both surfaces", a
 });
 
 test("a nested pool cannot start a second poll loop", async () => {
-  const pool = await read("../src/components/CodexAccountPool.tsx");
+  const pool = await readPool();
   const hook = await read("../src/hooks/useCodexAccountPool.ts");
 
   // React forbids conditional hooks, so the fallback instance is created but inert.
@@ -197,7 +201,7 @@ test("a nested pool cannot start a second poll loop", async () => {
 
 test("CodexAccountEntry is defined once, by the controller", async () => {
   const hook = await read("../src/hooks/useCodexAccountPool.ts");
-  const pool = await read("../src/components/CodexAccountPool.tsx");
+  const pool = await readPool();
 
   expect(hook).toContain("export interface CodexAccountEntry");
   // The component re-exports rather than declaring a rival shape.

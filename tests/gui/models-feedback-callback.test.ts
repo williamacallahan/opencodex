@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { repoPath } from "../helpers/repo-root";
+import { readModelsPageSource } from "../../gui/tests/helpers/models-page-source";
 
-const modelsSource = await Bun.file(repoPath("gui", "src", "pages", "Models.tsx")).text();
+const modelsSource = await readModelsPageSource();
 
 /**
  * `publishFeedback` is called from 21 sites and, more importantly, from inside

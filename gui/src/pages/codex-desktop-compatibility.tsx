@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef } from "react";
 import { useI18n } from "../i18n/shared";
 import { createBoundedFetch, type BoundedFetch } from "../bounded-fetch";
 import { CompatibilityApiError, readCompatibilityCertificate, readCompatibilityRuntime, readCompatibilitySnapshot, runCompatibilityAction, validateCompatibilityPairing,
   type CompatibilityAction, type CompatibilitySnapshot } from "../desktop-compatibility-api";
 import { setClientResourceData, useClientResource } from "../client-resource";
+import { compatibilityPanelReducer, INITIAL_COMPATIBILITY_PANEL_STATE } from "./codex-desktop-compatibility-state";
 import DesktopCompatibilityStartupSetting from "./desktop-compatibility-startup-setting";
 import { ConnectPairingForm } from "../connect-pairing";
 import { standaloneApiTargets } from "../api-targets";
@@ -20,10 +21,7 @@ const errorLabel = { build_unverified: "desktopCompat.blockedByBuild", egress_pr
 
 function CompatibilityPanel({ apiBase, active }: { apiBase: string; active: boolean }) {
   const { t, locale } = useI18n();
-  const [needsRefresh, setNeedsRefresh] = useState(false), [mutating, setMutating] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null), [done, setDone] = useState(false);
-  const [choice, setChoice] = useState<CompatibilityAction | null>(null), [acknowledged, setAcknowledged] = useState(false);
-  const [authorizationCurrent, setAuthorizationCurrent] = useState(true), [pairingStarted, setPairingStarted] = useState(false);
+  const [{ needsRefresh, mutating, actionError, done, choice, acknowledged, authorizationCurrent, pairingStarted }, dispatch] = useReducer(compatibilityPanelReducer, INITIAL_COMPATIBILITY_PANEL_STATE);
   const lifecycle = useRef({ alive: true, pending: false, generation: 0, operations: new Set<BoundedFetch>() });
   const certificateKey = `desktop-compatibility-certificate:${apiBase}`, runtimeKey = `desktop-compatibility-runtime:${apiBase}`;
   const certificate = useClientResource(certificateKey, signal => readCompatibilityCertificate(apiBase, signal), { enabled: active, deadlineMs: 15000, staleAfterMs: 0 });
@@ -40,7 +38,7 @@ function CompatibilityPanel({ apiBase, active }: { apiBase: string; active: bool
       if ((event as CustomEvent<{ plane?: string }>).detail?.plane !== "machine") return;
       current.generation++; current.pending = false;
       for (const op of current.operations) { op.controller.abort(); op.clear(); } current.operations.clear();
-      setMutating(false); setAuthorizationCurrent(false); setNeedsRefresh(true); setChoice(null); setAcknowledged(false); setDone(false);
+      dispatch({ type: "sessionExpired" });
     };
     window.addEventListener(SESSION_CHANGED_EVENT, expire);
     return () => { window.removeEventListener(SESSION_CHANGED_EVENT, expire); current.alive = false; current.generation++; current.pending = false;
@@ -50,20 +48,20 @@ function CompatibilityPanel({ apiBase, active }: { apiBase: string; active: bool
     const current = lifecycle.current;
     if (current.pending || (action && (!authorized || pairingStarted))) return;
     current.pending = true; const generation = ++current.generation;
-    setMutating(true); setActionError(null); setDone(false); setNeedsRefresh(true);
+    dispatch({ type: "executeStarted" });
     const op = createBoundedFetch(action ? 140000 : 15000); current.operations.add(op);
     try {
       if (action) await runCompatibilityAction(apiBase, action, op.signal);
       const value = await readCompatibilitySnapshot(apiBase, op.signal);
       if (current.alive && current.generation === generation) {
         setClientResourceData(certificateKey, value.certificate); setClientResourceData(runtimeKey, value.runtime);
-        setNeedsRefresh(false); setAuthorizationCurrent(true); setDone(!!action); setChoice(null); setAcknowledged(false);
+        dispatch({ type: "executeSucceeded", done: !!action });
       }
     } catch (cause) {
-      if (current.alive && current.generation === generation) { setActionError(cause instanceof CompatibilityApiError ? cause.code : "connection_unconfirmed"); setChoice(null); setAcknowledged(false); }
+      if (current.alive && current.generation === generation) dispatch({ type: "executeFailed", code: cause instanceof CompatibilityApiError ? cause.code : "connection_unconfirmed" });
     } finally {
       current.operations.delete(op); op.clear();
-      if (current.generation === generation) { current.pending = false; if (current.alive) setMutating(false); }
+      if (current.generation === generation) { current.pending = false; if (current.alive) dispatch({ type: "executeSettled" }); }
     }
   }, [apiBase, certificateKey, runtimeKey, authorized, pairingStarted]);
 
@@ -100,9 +98,9 @@ function CompatibilityPanel({ apiBase, active }: { apiBase: string; active: bool
     {done && <InlineBanner tone="ok" role="status">{t("desktopCompat.done")}</InlineBanner>}
     {certificate.data?.supported && (!authorized || pairingStarted) && <div className="acc-desktop__card">
       <ConnectPairingForm local target={standaloneApiTargets(apiBase).machine}
-        onPairingStart={() => { setPairingStarted(true); setChoice(null); setAcknowledged(false); setDone(false); }}
+        onPairingStart={() => dispatch({ type: "pairingStarted" })}
         onConnected={signal => validateCompatibilityPairing(apiBase, signal)}
-        onCommitted={() => { setPairingStarted(false); void execute(); }} />
+        onCommitted={() => { dispatch({ type: "pairingCommitted" }); void execute(); }} />
     </div>}
     {snapshot && <>
       {!available && <InlineBanner tone="warn">{t("desktopCompat.unsupported")}</InlineBanner>}
@@ -137,7 +135,7 @@ function CompatibilityPanel({ apiBase, active }: { apiBase: string; active: bool
     {actions.length > 0 && <div className="acc-desktop__actions flex flex-wrap gap-2">
       {actions.map(action => <button key={action.action} type="button" className="btn btn-ghost btn-sm" disabled={busy || !fresh || !authorized || pairingStarted}
         onClick={() => {
-          if (["trust", "remove-trust", "renew", "apply"].includes(action.action)) { setChoice(action); setAcknowledged(false); setDone(false); }
+          if (["trust", "remove-trust", "renew", "apply"].includes(action.action)) dispatch({ type: "choiceMade", choice: action });
           else void execute(action);
         }}>{t(label[action.action])}</button>)}
     </div>}
@@ -146,10 +144,10 @@ function CompatibilityPanel({ apiBase, active }: { apiBase: string; active: bool
       <InlineBanner tone="warn">{t(choice.action === "apply" ? "desktopCompat.trialRisk" : "desktopCompat.risk")}</InlineBanner>
       {choice.action === "apply" && <p className="muted text-control">{t("desktopCompat.cacheRefreshHint")}</p>}
       {choice.target === "certificate" && choice.fingerprint && <code style={{ overflowWrap: "anywhere" }}>{choice.fingerprint}</code>}
-      <label className="row"><input type="checkbox" checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} />{t("desktopCompat.acknowledge")}</label>
+      <label className="row"><input type="checkbox" checked={acknowledged} onChange={event => dispatch({ type: "acknowledgedSet", acknowledged: event.target.checked })} />{t("desktopCompat.acknowledge")}</label>
       <div className="row" style={{ gap: "var(--space-2)" }}>
         <button type="button" className="btn btn-primary btn-sm" disabled={!acknowledged || !fresh} onClick={() => void execute(choice)}>{t("desktopCompat.confirm")}</button>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setChoice(null); setAcknowledged(false); }}>{t("common.cancel")}</button>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => dispatch({ type: "choiceCleared" })}>{t("common.cancel")}</button>
       </div>
     </fieldset>}
   </section>;

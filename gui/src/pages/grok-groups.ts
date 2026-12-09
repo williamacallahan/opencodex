@@ -33,12 +33,11 @@ export function grokGroupView(
   group: "native" | "routed",
 ): GrokGroupView {
   const rows = candidates
-    .filter(c => (group === "native") === c.native)
-    .map(c => ({
+    .flatMap(c => (group === "native") === c.native ? [{
       ...c,
       alias: aliasById.get(c.id) ?? null,
       enabled: !excluded.has(c.id),
-    }))
+    }] : [])
     // Registered models first; stable inside each partition so server order survives.
     .toSorted((a, b) => Number(!a.enabled) - Number(!b.enabled));
   return {

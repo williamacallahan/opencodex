@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { buildProviderWorkspace, isFreeProvider, providerTier, type WorkspaceItem } from "../../gui/src/provider-workspace/catalog";
 import { bucketPresets, presetTier, type CatalogPreset } from "../../gui/src/components/provider-catalog/provider-presets";
 import { isSubscriptionCliProvider } from "../../gui/src/provider-workspace/subscription-cli";
-import { authModeLabel } from "../../gui/src/components/provider-workspace/ProviderRail";
+import { authModeLabel } from "../../gui/src/provider-workspace/rail-labels";
 import { providerAuthSurface } from "../../gui/src/provider-workspace/auth";
 import { en } from "../../gui/src/i18n/en";
 import { interpolate, type TFn } from "../../gui/src/i18n/shared";

@@ -115,7 +115,7 @@ describe("the page wires reauthentication through the gate", () => {
   });
 
   test("the pending state carries accountId through to the continuation", async () => {
-    const page = await Bun.file(PROVIDERS_PAGE).text();
-    expect(page).toContain("pending.accountId");
+    const actions = await Bun.file(join(import.meta.dir, "..", "src", "pages", "use-providers-modal-actions.ts")).text();
+    expect(actions).toContain("pending.accountId");
   });
 });

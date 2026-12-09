@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { TokenBreakdown } from "../token-breakdown";
 import type { Locale, TFn } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
-import { formatEstimatedUsdValue as formatUsdEstimate } from "../../intl-formatters";
+import { cachedNumberFormat, formatEstimatedUsdValue as formatUsdEstimate } from "../../intl-formatters";
 import { IconInfo } from "../../icons";
 import { formatPct, hasThroughput, throughputTitle, type UsageDay, type UsageSummaryTotals } from "./usage-model";
 
@@ -82,7 +82,7 @@ export function UsageSummaryCards({
   locale: Locale;
   t: TFn;
 }) {
-  const number = new Intl.NumberFormat(locale);
+  const number = cachedNumberFormat(locale);
   const excluded = (summary.unpricedRequests ?? 0) + (summary.unmeteredRequests ?? 0);
   const hasCost = summary.estimatedCostUsd !== undefined;
   const costSpark = days.some(day => day.estimatedCostUsd !== undefined) ? days.map(day => day.estimatedCostUsd ?? 0) : undefined;

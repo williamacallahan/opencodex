@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { buildProviderModelGroups } from "../src/models-groups";
 import { CAP_OPTIONS, CAP_OPTION_SET, fmtK, NATIVE_CAP_OPTIONS, NATIVE_CAP_OPTION_SET } from "../src/pages/models-shared";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
 const nativeRow = (id: string) => ({ provider: "openai", id, native: true });
 const customRow = (id: string) => ({ provider: "openai", id, native: false });
@@ -64,7 +65,7 @@ test("fmtK renders past a million as M, not as four-digit k", () => {
 });
 
 test("every provider keeps its window readable with the cap switched off", async () => {
-  const src = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const src = await readModelsPageSource();
   // This used to be the native group ALONE: routed providers hid the value when the cap
   // was off, and only a native row kept its number on screen. That asymmetry is the defect
   // the user reported — openai showed 1.05M while anthropic showed nothing, so the two
@@ -81,12 +82,12 @@ test("every provider keeps its window readable with the cap switched off", async
 });
 
 test("the native group exposes the context modal alongside the custom-model and cap controls", async () => {
-  const src = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const src = await readModelsPageSource();
   // The context button is no longer gated: the canonical openai seed check admits
   // contextWindow/modelContextWindows as user-owned overlays, and the native accessors only
   // ever narrow the measured window with them.
   expect(src).not.toContain("{!nativeProviderGroup && (");
-  expect(src).toContain('onClick={() => openContextSettings(group)}');
+  expect(src).toContain('onClick={() => dialogs.setContextDialogGroup(group)}');
   // Badge and hint follow provider identity, not row composition.
   expect(src).toContain("{nativeProviderGroup && <span");
   expect(src).toContain("{nativeProviderGroup && <p");

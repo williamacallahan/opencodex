@@ -2,7 +2,7 @@
  * Runs the bounded completion probe across every model of one provider, one request at a time,
  * and offers to hide the models that failed. Nothing is disabled without a second consent.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef } from "react";
 import { confirmAction } from "../../action-dialogs";
 import { readJsonOrThrow } from "../../fetch-json";
 import { useI18n, useT } from "../../i18n/shared";
@@ -13,21 +13,39 @@ type RowOutcome = "ok" | "failed" | "skipped";
 type Row = { model: string; outcome: RowOutcome; latencyMs?: number; detail?: string };
 type DisableState = { kind: "idle" } | { kind: "busy" } | { kind: "done"; count: number } | { kind: "error"; message: string };
 
+type BulkState = { rows: Row[]; running: boolean; stopped: boolean; notice: string | null; disable: DisableState };
+type BulkAction =
+  | { type: "start" }
+  | { type: "row"; row: Row }
+  | { type: "notice"; notice: string }
+  | { type: "settled" }
+  | { type: "stop" }
+  | { type: "disable"; disable: DisableState };
+
+const INITIAL_BULK_STATE: BulkState = { rows: [], running: false, stopped: false, notice: null, disable: { kind: "idle" } };
+
+function bulkReducer(state: BulkState, action: BulkAction): BulkState {
+  switch (action.type) {
+    case "start": return { rows: [], running: true, stopped: false, notice: null, disable: { kind: "idle" } };
+    case "row": return { ...state, rows: [...state.rows, action.row] };
+    case "notice": return { ...state, notice: action.notice };
+    case "settled": return { ...state, running: false };
+    case "stop": return { ...state, stopped: true, running: false };
+    case "disable": return { ...state, disable: action.disable };
+  }
+}
+
 type Props = { apiBase: string; provider: string; models: string[]; gate: ProbeGate; blocked: boolean };
 
 /** A failure the upstream actually answered for this model; transport aborts and HTTP refusals are not evidence. */
 function failedModelIds(rows: readonly Row[]): string[] {
-  return rows.filter(row => row.outcome === "failed").map(row => row.model);
+  return rows.flatMap(row => (row.outcome === "failed" ? [row.model] : []));
 }
 
 export default function ProviderBulkCompletionTest({ apiBase, provider, models, gate, blocked }: Props) {
   const t = useT();
   const { locale } = useI18n();
-  const [rows, setRows] = useState<Row[]>([]);
-  const [running, setRunning] = useState(false);
-  const [stopped, setStopped] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [disable, setDisable] = useState<DisableState>({ kind: "idle" });
+  const [{ rows, running, stopped, notice, disable }, dispatch] = useReducer(bulkReducer, INITIAL_BULK_STATE);
   const flight = useRef<AbortController | null>(null);
   const disableFlight = useRef<AbortController | null>(null);
   useEffect(() => () => {
@@ -69,11 +87,7 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
     if (models.length === 0 || flight.current || disableFlight.current || !gate.claim()) return;
     const controller = new AbortController();
     flight.current = controller;
-    setRunning(true);
-    setStopped(false);
-    setRows([]);
-    setNotice(null);
-    setDisable({ kind: "idle" });
+    dispatch({ type: "start" });
     try {
       if (!await confirmAction({
         message: t("pws.completion.allConfirm", { count: String(models.length), provider }),
@@ -84,14 +98,14 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
         if (controller.signal.aborted) break;
         const row = await testOne(model, controller.signal);
         if (controller.signal.aborted) break;
-        if ("stop" in row) { setNotice(row.stop); break; }
-        setRows(previous => [...previous, row]);
+        if ("stop" in row) { dispatch({ type: "notice", notice: row.stop }); break; }
+        dispatch({ type: "row", row });
       }
     } finally {
       if (flight.current === controller) {
         flight.current = null;
         gate.release();
-        setRunning(false);
+        dispatch({ type: "settled" });
       }
     }
   }
@@ -100,8 +114,7 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
     flight.current?.abort();
     flight.current = null;
     gate.release();
-    setStopped(true);
-    setRunning(false);
+    dispatch({ type: "stop" });
   }
 
   async function disableFailed() {
@@ -109,7 +122,7 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
     if (failed.length === 0 || flight.current || disableFlight.current) return;
     const controller = new AbortController();
     disableFlight.current = controller;
-    setDisable({ kind: "busy" });
+    dispatch({ type: "disable", disable: { kind: "busy" } });
     let confirmed = false;
     try {
       confirmed = await confirmAction({
@@ -120,15 +133,15 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
       if (!confirmed || controller.signal.aborted || disableFlight.current !== controller) return;
       const response = await putModelVisibility(apiBase, "models", provider, failed.map(id => ({ id })), false, fetch, controller.signal);
       await readJsonOrThrow(response, t("pws.completion.disableError"));
-      if (!controller.signal.aborted && disableFlight.current === controller) setDisable({ kind: "done", count: failed.length });
+      if (!controller.signal.aborted && disableFlight.current === controller) dispatch({ type: "disable", disable: { kind: "done", count: failed.length } });
     } catch (cause) {
       if (!controller.signal.aborted && disableFlight.current === controller) {
-        setDisable({ kind: "error", message: cause instanceof Error ? cause.message : t("pws.completion.disableError") });
+        dispatch({ type: "disable", disable: { kind: "error", message: cause instanceof Error ? cause.message : t("pws.completion.disableError") } });
       }
     } finally {
       if (disableFlight.current === controller) {
         disableFlight.current = null;
-        if (!confirmed) setDisable({ kind: "idle" });
+        if (!confirmed) dispatch({ type: "disable", disable: { kind: "idle" } });
       }
     }
   }

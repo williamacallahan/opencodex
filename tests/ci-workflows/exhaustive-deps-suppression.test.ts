@@ -9,60 +9,37 @@ async function readText(path: string): Promise<string> {
   return await Bun.file(new URL(path, root)).text();
 }
 
-describe("gui exhaustive-deps suppression stays scoped and effective", () => {
-  // `bun run doctor:gui` exited 1 on dev for one deliberate exception at
-  // gui/src/pages/Models.tsx, blocking explicit comprehensive validation.
-  // Two config edits fixed it, and each has a
-  // failure mode that is silent rather than loud, which is what these assertions cover.
+describe("gui exhaustive-deps stays enforced everywhere", () => {
+  // Models.tsx used to be the one file where both gates (oxlint and react-doctor) had
+  // exhaustive-deps switched off by config. The page was split into hooks and components whose
+  // dependency lists are real, so nothing may be exempt any more.
 
-  test("the oxlint override carries its own react plugin, or it resolves to nothing", async () => {
+  test("no oxlint override turns exhaustive-deps off for any file", async () => {
     const oxlintrc = JSON.parse(await readText("gui/.oxlintrc.json")) as {
-      overrides?: Array<{ files?: string[]; rules?: Record<string, unknown>; plugins?: string[] }>;
+      rules?: Record<string, unknown>;
+      overrides?: Array<{ files?: string[]; rules?: Record<string, unknown> }>;
     };
-    const overrides = oxlintrc.overrides ?? [];
-    const scoped = overrides.filter(entry => (entry.files ?? []).includes("src/pages/Models.tsx"));
+    const ruleSets = [oxlintrc.rules ?? {}, ...(oxlintrc.overrides ?? []).map(entry => entry.rules ?? {})];
+    const exhaustiveDeps = ruleSets.flatMap(rules => Object.entries(rules))
+      .filter(([id]) => id === "react/exhaustive-deps" || id === "react-hooks/exhaustive-deps");
 
-    expect(scoped).toHaveLength(1);
-    const override = scoped[0]!;
-
-    // Rule id must match the style the rest of this config uses ("react/..."). The
-    // eslint-style "react-hooks/..." id silently matches nothing here.
-    expect(override.rules?.["react/exhaustive-deps"]).toBe("off");
-    expect(override.rules).not.toHaveProperty("react-hooks/exhaustive-deps");
-
-    // Without a per-override plugins key the override is inert: the rule stays on and
-    // the warning comes back. This is the assertion that catches a well-meaning cleanup
-    // that deletes a key looking redundant next to the top-level plugin list.
-    expect(override.plugins).toContain("react");
-
-    // Narrow by construction: the override turns off exactly one rule. rules-of-hooks and
-    // react-compiler must keep firing in that file, and a probe confirmed they do.
-    expect(Object.keys(override.rules ?? {})).toEqual(["react/exhaustive-deps"]);
+    // The base override must keep the rule on; any other override must not mention it at all.
+    expect(exhaustiveDeps).toEqual([["react/exhaustive-deps", "warn"]]);
+    expect((oxlintrc.overrides ?? []).some(entry => (entry.files ?? []).includes("src/pages/Models.tsx"))).toBe(false);
   });
 
-  test("react-doctor scopes the ignore to one file instead of going blind everywhere", async () => {
+  test("react-doctor neither turns the rule off nor ignores a file for it", async () => {
     const config = JSON.parse(await readText("gui/doctor.config.json")) as {
       blocking?: string;
       ignore?: { overrides?: Array<{ files?: string[]; rules?: string[] }> };
       rules?: Record<string, unknown>;
     };
 
-    // A global rules entry was tried first and rejected: it silenced the rule repo-wide,
-    // proven by injecting a missing-dep violation into Startup.tsx and watching doctor
-    // report "No issues". ignore.overrides keeps that violation failing.
     expect(config.rules).not.toHaveProperty("react-doctor/exhaustive-deps");
     expect(config.rules).not.toHaveProperty("react-hooks/exhaustive-deps");
-
-    const overrides = config.ignore?.overrides ?? [];
-    const scoped = overrides.filter(entry => (entry.files ?? []).includes("src/pages/Models.tsx"));
-    expect(scoped).toHaveLength(1);
-    expect(scoped[0]!.rules).toContain("react-hooks/exhaustive-deps");
-
-    // Every ignore override must name at least one file. An empty or missing files list
-    // would apply the ignore to the whole scan, which is the failure this pair guards.
-    for (const entry of overrides) {
-      expect((entry.files ?? []).length).toBeGreaterThan(0);
-      expect((entry.rules ?? []).length).toBeGreaterThan(0);
+    for (const entry of config.ignore?.overrides ?? []) {
+      expect(entry.rules ?? []).not.toContain("react-hooks/exhaustive-deps");
+      expect(entry.rules ?? []).not.toContain("react-doctor/exhaustive-deps");
     }
 
     // blocking must stay at warning; flipping it to error would hide the next finding
@@ -70,26 +47,12 @@ describe("gui exhaustive-deps suppression stays scoped and effective", () => {
     expect(config.blocking).toBe("warning");
   });
 
-  test("the effect keeps the in-file record of why the dep array stays short", async () => {
-    const models = await readText("gui/src/pages/Models.tsx");
-    const effectEnd = models.indexOf("}, [catalogActive, loadShadowCall, loadAutoReview, loadV2]);");
-    expect(effectEnd).toBeGreaterThan(-1);
-
-    // The reasoning has to sit on the effect, not in a commit message. Read the comment
-    // block immediately above the dep array rather than the whole file, or this passes on
-    // any incidental mention elsewhere.
-    const preceding = models.slice(0, effectEnd).split(/\r?\n/).slice(-8).join("\n");
-    expect(preceding).toContain("PreserveManualMemo");
-    expect(preceding).toContain("five react-compiler");
-
-    // Both suppressions are config-side, so the note must point at the two files a reader
-    // would otherwise have to find by grep.
-    expect(preceding).toContain("gui/.oxlintrc.json");
-    expect(preceding).toContain("gui/doctor.config.json");
-
-    // An in-file react-doctor disable was tried and removed: doctor passes without it, and
-    // react/react-compiler penalises a component merely for carrying suppressions. If one
-    // reappears, the config route has been misunderstood.
-    expect(models).not.toContain("react-doctor-disable-next-line");
+  test("no Models page source file carries an exhaustive-deps disable comment", async () => {
+    const offenders: string[] = [];
+    for await (const path of new Bun.Glob("gui/src/{pages,components}/{Models,Model,use-model}*.{ts,tsx}").scan({ cwd: repoRoot() })) {
+      const text = await readText(path);
+      if (/(?:eslint|oxlint|react-doctor)-disable[^\n]*exhaustive-deps/.test(text)) offenders.push(path);
+    }
+    expect(offenders).toEqual([]);
   });
 });

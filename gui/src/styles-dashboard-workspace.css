@@ -393,6 +393,13 @@
   box-shadow: 0 4px 24px rgb(0 0 0 / 0.14);
   overflow-y: auto;
 }
+/* A non-modal <dialog open>: drop the UA centering (inset-inline: 0, auto margins) and text color
+   so the inline fixed position from computeSelectMenuStyle places it under its trigger. */
+dialog.dash-vision-advanced-popover {
+  inset: auto;
+  margin: 0;
+  color: inherit;
+}
 .dash-vision-advanced-popover-title {
   font-weight: var(--weight-semibold);
 }

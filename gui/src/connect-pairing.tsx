@@ -64,7 +64,6 @@ export function ConnectPairingForm({
         controller.signal.throwIfAborted();
         pendingHandoff.current?.commit();
         pendingHandoff.current = null;
-        setValidationPending(false);
         onCommitted?.();
       }
     } catch (failure) {
@@ -73,12 +72,14 @@ export function ConnectPairingForm({
         if (kind === "refused" || kind === "remote-link-unauthorized" || kind === "remote-link-forbidden") {
           pendingHandoff.current?.rollback();
           pendingHandoff.current = null;
-          setValidationPending(false);
         }
         setError(kind);
       }
     } finally {
-      if (!controller.signal.aborted) setBusy(false);
+      setBusy(false);
+      // A code the hub accepted stays "validating" until its handoff commits or rolls back, so a
+      // failed validation keeps the retry affordance while every settled path clears the rest.
+      setValidationPending(pendingHandoff.current !== null);
       if (activeRequest.current === controller) activeRequest.current = null;
     }
   };

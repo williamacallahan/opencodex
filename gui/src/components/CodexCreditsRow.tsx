@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import type { CodexCredits } from "../../../src/codex/quota-types";
 import type { Locale, TFn } from "../i18n/shared";
+import { cachedNumberFormat } from "../intl-formatters";
 import "../styles/codex-credits.css";
 
 /** A remaining-credit status, with no denominator or utilisation percentage. */
@@ -14,7 +15,7 @@ export default function CodexCreditsRow({ credits, t, locale }: {
     ? Number(credits.balance) : undefined;
   const usableBalance = balance !== undefined && Number.isFinite(balance);
   if (!usableBalance && credits.unlimited !== true && credits.overageLimitReached !== true) return null;
-  const format = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+  const format = cachedNumberFormat(locale, { maximumFractionDigits: 2 });
   const formattedBalance = usableBalance ? format.format(balance!) : "";
   const overage = credits.overageLimitReached === true;
   const unlimited = credits.unlimited === true;

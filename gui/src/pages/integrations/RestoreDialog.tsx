@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { useT } from "../../i18n/shared";
 import { Notice } from "../../ui";
 import { describeRefusal } from "./refusal-copy";
 import IntegrationPlanDetails from "./IntegrationPlanDetails";
+import { INITIAL_RESTORE_DIALOG_STATE, restoreDialogReducer, type BoundRestorePlan } from "./restore-dialog-state";
 import {
   bindingFor,
   IntegrationApiError,
@@ -10,13 +11,7 @@ import {
   previewIntegrationRestore,
   restoreIntegration,
   type IntegrationJournalRow,
-  type IntegrationMutationPlan,
 } from "./integration-api";
-
-interface BoundRestorePlan {
-  plan: IntegrationMutationPlan;
-  confirmDrift: boolean;
-}
 
 /**
  * Restore confirmation, including the drift second step.
@@ -61,12 +56,11 @@ export default function RestoreDialog({
   const tRef = useRef(t);
   const previewAbortRef = useRef<AbortController | null>(null);
   const previewGenerationRef = useRef(0);
-  const [boundPlan, setBoundPlan] = useState<BoundRestorePlan | null>(null);
-  const [previewPending, setPreviewPending] = useState(true);
-  const [stale, setStale] = useState(false);
-  const [pending, setPending] = useState(false);
-  const [previewFailure, setPreviewFailure] = useState<string | null>(null);
-  const [mutationFailure, setMutationFailure] = useState<string | null>(null);
+  const [{ boundPlan, stale, pending, previewFailure, mutationFailure }, dispatch] = useReducer(restoreDialogReducer, INITIAL_RESTORE_DIALOG_STATE);
+  // The load that owns the preview indicator: "first" until the first load starts, then that load's
+  // controller. A superseded or cancelled load never clears a newer owner.
+  const [previewOwner, setPreviewOwner] = useState<AbortController | "first" | null>("first");
+  const previewPending = previewOwner !== null;
   const scopedProfileId = row.clientId === "aside" ? profileId ?? row.profileId : undefined;
   const scopedHermesProfile = row.clientId === "hermes" ? hermesProfile : undefined;
   const plan = boundPlan?.plan ?? null;
@@ -133,15 +127,11 @@ export default function RestoreDialog({
 
   const loadPreview = useCallback(async () => {
     const controller = new AbortController();
-    const generation = previewGenerationRef.current + 1;
-    previewGenerationRef.current = generation;
+    const generation = ++previewGenerationRef.current;
     previewAbortRef.current?.abort();
     previewAbortRef.current = controller;
-    setPreviewPending(true);
-    setPreviewFailure(null);
-    setMutationFailure(null);
-    setBoundPlan(null);
-    setStale(false);
+    setPreviewOwner(controller);
+    dispatch({ type: "previewStarted" });
     try {
       let confirmDrift = false;
       let next = await previewIntegrationRestore(apiBase, row.opId, confirmDrift, controller.signal, scopedProfileId, scopedHermesProfile);
@@ -150,7 +140,7 @@ export default function RestoreDialog({
         next = await previewIntegrationRestore(apiBase, row.opId, confirmDrift, controller.signal, scopedProfileId, scopedHermesProfile);
       }
       if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
-      setBoundPlan({ plan: next, confirmDrift });
+      dispatch({ type: "planLoaded", bound: { plan: next, confirmDrift } });
     } catch (error) {
       if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
       if (isIntegrationPreviewUnavailable(error)) {
@@ -158,12 +148,10 @@ export default function RestoreDialog({
         onCloseRef.current();
         return;
       }
-      setPreviewFailure(tRef.current("integrations.preview.failed"));
+      dispatch({ type: "previewFailed", message: tRef.current("integrations.preview.failed") });
     } finally {
-      if (!controller.signal.aborted && generation === previewGenerationRef.current) {
-        previewAbortRef.current = null;
-        setPreviewPending(false);
-      }
+      if (generation === previewGenerationRef.current) previewAbortRef.current = null;
+      setPreviewOwner(owner => owner === controller && !controller.signal.aborted ? null : owner);
     }
   }, [apiBase, row.opId, scopedProfileId, scopedHermesProfile]);
 
@@ -185,8 +173,8 @@ export default function RestoreDialog({
   const submit = async () => {
     if (pending || previewPending || !boundPlan || !boundPlan.plan.canApply) return;
     const attemptedConfirmDrift = boundPlan.confirmDrift;
-    setPending(true);
-    setMutationFailure(null);
+    dispatch({ type: "restoreStarted" });
+    let stalePlan: BoundRestorePlan["plan"] | undefined;
     try {
       await restoreIntegration(apiBase, {
         opId: row.opId,
@@ -203,47 +191,45 @@ export default function RestoreDialog({
       // without closing the dialog or announcing a successful restore.
       if (row.clientId === "aside") onReconcileRef.current?.();
       if (error instanceof IntegrationApiError && error.stalePlan) {
-        let fresh = error.stalePlan;
-        let freshConfirmDrift = attemptedConfirmDrift;
-        setPending(false);
+        stalePlan = error.stalePlan;
+      } else {
+        // Shared formatter so a residual write — compensation itself failed, the
+        // file may be intermediate — is disclosed here too, not only its path.
+        dispatch({ type: "restoreFailed", message: describeRefusal(t, error) });
+      }
+    } finally {
+      dispatch({ type: "restoreSettled" });
+    }
+    if (!stalePlan) return;
+    let fresh = stalePlan;
+    let freshConfirmDrift = attemptedConfirmDrift;
+    try {
+      if (fresh.refusalReason === "drift_requires_confirm") {
+        const controller = new AbortController();
+        const generation = ++previewGenerationRef.current;
+        previewAbortRef.current?.abort();
+        previewAbortRef.current = controller;
+        setPreviewOwner(controller);
+        freshConfirmDrift = true;
         try {
-          if (fresh.refusalReason === "drift_requires_confirm") {
-            const controller = new AbortController();
-            const generation = previewGenerationRef.current + 1;
-            previewGenerationRef.current = generation;
-            previewAbortRef.current?.abort();
-            previewAbortRef.current = controller;
-            setPreviewPending(true);
-            freshConfirmDrift = true;
-            try {
-              fresh = await previewIntegrationRestore(apiBase, row.opId, freshConfirmDrift, controller.signal, scopedProfileId, scopedHermesProfile);
-            } finally {
-              if (!controller.signal.aborted && generation === previewGenerationRef.current) {
-                previewAbortRef.current = null;
-                setPreviewPending(false);
-              }
-            }
-            if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
-          }
-        } catch (previewError) {
-          if (previewError instanceof Error && previewError.name === "AbortError") return;
-          if (isIntegrationPreviewUnavailable(previewError)) {
-            onReconcileRef.current?.();
-            onCloseRef.current();
-            return;
-          }
-          setPreviewFailure(tRef.current("integrations.preview.failed"));
-          return;
+          fresh = await previewIntegrationRestore(apiBase, row.opId, freshConfirmDrift, controller.signal, scopedProfileId, scopedHermesProfile);
+        } finally {
+          if (generation === previewGenerationRef.current) previewAbortRef.current = null;
+          setPreviewOwner(owner => owner === controller && !controller.signal.aborted ? null : owner);
         }
-        setBoundPlan({ plan: fresh, confirmDrift: freshConfirmDrift });
-        setStale(true);
+        if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
+      }
+    } catch (previewError) {
+      if (previewError instanceof Error && previewError.name === "AbortError") return;
+      if (isIntegrationPreviewUnavailable(previewError)) {
+        onReconcileRef.current?.();
+        onCloseRef.current();
         return;
       }
-      // Shared formatter so a residual write — compensation itself failed, the
-      // file may be intermediate — is disclosed here too, not only its path.
-      setMutationFailure(describeRefusal(t, error));
-      setPending(false);
+      dispatch({ type: "previewFailed", message: tRef.current("integrations.preview.failed") });
+      return;
     }
+    dispatch({ type: "stalePlanRebound", bound: { plan: fresh, confirmDrift: freshConfirmDrift } });
   };
 
   return (

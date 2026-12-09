@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { useT, type TKey } from "../i18n/shared";
 import { IconAlert, IconInfo, IconX } from "../icons";
 import { Select } from "../ui";
@@ -42,6 +42,35 @@ function phasePayload(model: string, effort: string): PhaseSetting | undefined {
   return model ? { model, ...(effort ? { reasoningEffort: effort } : {}) } : undefined;
 }
 
+type Draft = { extractModel: string; extractEffort: string; consolidationModel: string; consolidationEffort: string };
+type DraftAction =
+  | { type: "accepted"; value: Settings }
+  | { type: "model"; phase: Phase; value: string }
+  | { type: "effort"; phase: Phase; value: string };
+
+const EMPTY_DRAFT: Draft = { extractModel: "", extractEffort: "", consolidationModel: "", consolidationEffort: "" };
+
+/** A phase switched to "Off" drops its effort, because an effort without a model is not sent. */
+function draftReducer(draft: Draft, action: DraftAction): Draft {
+  switch (action.type) {
+    case "accepted":
+      return {
+        extractModel: action.value.extract?.model ?? "",
+        extractEffort: action.value.extract?.reasoningEffort ?? "",
+        consolidationModel: action.value.consolidation?.model ?? "",
+        consolidationEffort: action.value.consolidation?.reasoningEffort ?? "",
+      };
+    case "model":
+      return action.phase === "extract"
+        ? { ...draft, extractModel: action.value, ...(action.value ? {} : { extractEffort: "" }) }
+        : { ...draft, consolidationModel: action.value, ...(action.value ? {} : { consolidationEffort: "" }) };
+    case "effort":
+      return action.phase === "extract"
+        ? { ...draft, extractEffort: action.value }
+        : { ...draft, consolidationEffort: action.value };
+  }
+}
+
 export default function MemoryModelsPanel(props: { apiBase: string; models: ModelInfo[] }) {
   return <MemoryModelsControls key={props.apiBase} {...props} />;
 }
@@ -50,10 +79,8 @@ function MemoryModelsControls({ apiBase, models }: { apiBase: string; models: Mo
   const t = useT();
   const [saved, setSaved] = useState<Settings | undefined>(undefined);
   const [infoOpen, setInfoOpen] = useState(false);
-  const [extractModel, setExtractModel] = useState("");
-  const [extractEffort, setExtractEffort] = useState("");
-  const [consolidationModel, setConsolidationModel] = useState("");
-  const [consolidationEffort, setConsolidationEffort] = useState("");
+  const [draft, dispatchDraft] = useReducer(draftReducer, EMPTY_DRAFT);
+  const { extractModel, extractEffort, consolidationModel, consolidationEffort } = draft;
   const [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [feedback, setFeedback] = useState<"saved" | "failed" | null>(null);
@@ -64,10 +91,7 @@ function MemoryModelsControls({ apiBase, models }: { apiBase: string; models: Mo
 
   const accept = useCallback((value: Settings) => {
     setSaved(value);
-    setExtractModel(value.extract?.model ?? "");
-    setExtractEffort(value.extract?.reasoningEffort ?? "");
-    setConsolidationModel(value.consolidation?.model ?? "");
-    setConsolidationEffort(value.consolidation?.reasoningEffort ?? "");
+    dispatchDraft({ type: "accepted", value });
   }, []);
 
   const load = useCallback(async () => {
@@ -127,8 +151,9 @@ function MemoryModelsControls({ apiBase, models }: { apiBase: string; models: Mo
     } catch {
       if (active.current && pending.current === request) setFeedback("failed");
     } finally {
+      // Unconditional so a superseded request (an API base change) cannot leave the controls disabled.
+      setBusy(false);
       request.clear();
-      if (active.current && pending.current === request) setBusy(false);
       if (pending.current === request) pending.current = null;
     }
   };
@@ -149,7 +174,7 @@ function MemoryModelsControls({ apiBase, models }: { apiBase: string; models: Mo
   const partiallyRouted = Boolean(extractModel) !== Boolean(consolidationModel);
   const info = t("memoryModels.info");
 
-  const row = (phase: Phase, model: string, effort: string, setModel: (value: string) => void, setEffort: (value: string) => void) => (
+  const row = (phase: Phase, model: string, effort: string) => (
     <div className="spread memory-models-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 12 }}>
       <div style={{ flex: "1 1 18rem", minWidth: 0 }}>
         <div className="font-semibold">{t(`memoryModels.${phase}` as TKey)}</div>
@@ -158,10 +183,10 @@ function MemoryModelsControls({ apiBase, models }: { apiBase: string; models: Mo
       <div className="memory-models-controls">
         <Select id={`memory-models-${phase}`} value={model} options={options} disabled={disabled}
           label={t("memoryModels.model")}
-          onChange={value => { setModel(value); if (!value) setEffort(""); setFeedback(null); }} />
+          onChange={value => { dispatchDraft({ type: "model", phase, value }); setFeedback(null); }} />
         <Select id={`memory-models-${phase}-effort`} value={effort} options={effortOptions}
           disabled={disabled || !model} align="right" label={t("memoryModels.effort")}
-          onChange={value => { setEffort(value); setFeedback(null); }} />
+          onChange={value => { dispatchDraft({ type: "effort", phase, value }); setFeedback(null); }} />
       </div>
     </div>
   );
@@ -185,8 +210,8 @@ function MemoryModelsControls({ apiBase, models }: { apiBase: string; models: Mo
         </button>
       </div>
       <div className="muted setting-hint">{t("memoryModels.description")}</div>
-      {row("extract", extractModel, extractEffort, setExtractModel, setExtractEffort)}
-      {row("consolidation", consolidationModel, consolidationEffort, setConsolidationModel, setConsolidationEffort)}
+      {row("extract", extractModel, extractEffort)}
+      {row("consolidation", consolidationModel, consolidationEffort)}
       <div className="spread" style={{ alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
         <div className="muted setting-hint" style={{ flex: "1 1 18rem", minWidth: 0 }}>{t("memoryModels.dataNotice")}</div>
         <button type="button" className="btn btn-primary btn-sm" disabled={disabled || !dirty} onClick={() => { void save(); }}>

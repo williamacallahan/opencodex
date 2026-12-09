@@ -320,6 +320,19 @@ export function providerSettingsDirty(draft: ProviderSettingsDraft, saved: Works
 }
 
 /**
+ * Whether a parked entry holds something worth guarding: a user edit since its baseline, or a
+ * difference from the saved item that has not landed yet. Parents read it from the draft store
+ * instead of being told by the form.
+ */
+export function providerSettingsEntryDirty(
+  entry: Pick<ProviderSettingsDraftEntry, "draft" | "baseline">,
+  saved: WorkspaceItem,
+): boolean {
+  return providerSettingsDraftSignature(entry.draft) !== providerSettingsDraftSignature(entry.baseline)
+    || providerSettingsDirty(entry.draft, saved);
+}
+
+/**
  * The PATCH for the fields the user actually changed, relative to the saved values the
  * draft started from. A field the user did not touch is omitted, so a saved change that
  * landed while the draft was parked survives a keep-draft save.

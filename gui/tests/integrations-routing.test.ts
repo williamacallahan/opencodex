@@ -122,7 +122,9 @@ describe("two-plane integration call routing", () => {
   test("existing integration descendants stay on the shared base and only machine controls use machineApiBase", async () => {
     const app = await Bun.file(new URL("../src/App.tsx", import.meta.url)).text();
     const integrations = await Bun.file(new URL("../src/pages/Integrations.tsx", import.meta.url)).text();
-    const startup = await Bun.file(new URL("../src/pages/Startup.tsx", import.meta.url)).text();
+    // The machine shim banner owns its own fetches and lives beside the page.
+    const startup = await Bun.file(new URL("../src/pages/Startup.tsx", import.meta.url)).text()
+      + await Bun.file(new URL("../src/pages/startup-machine-shim.tsx", import.meta.url)).text();
     expect(app).toContain('<Integrations apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />');
     expect(app).toContain('<Startup apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />');
     for (const component of ["ApiKeys", "Grok", "IntegrationsOverview", "FileIntegrationPage"]) {

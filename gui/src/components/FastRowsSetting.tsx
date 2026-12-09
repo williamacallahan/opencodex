@@ -114,9 +114,9 @@ export default function FastRowsSetting({
         onSaved?.();
       }
     } finally {
-      bounded.clear();
       savingRef.current = false;
       setSaving(false);
+      bounded.clear();
     }
   }, [apiBase, hydrated, onSaved, t]);
 

@@ -88,7 +88,7 @@ export function validateDraft(draft: Draft, others: readonly CustomLayerDto[]): 
   // OTHER enabled layer, which is why an edit can overflow while a new layer of
   // the same size would not.
   const composed = [
-    ...others.filter(l => l.enabled && l.id !== draft.id).map(l => l.body),
+    ...others.flatMap(l => (l.enabled && l.id !== draft.id ? [l.body] : [])),
     ...(draft.enabled ? [body] : []),
   ].join("\n\n");
   const composedBytes = utf8Length(composed);
@@ -114,7 +114,7 @@ export function newLayerId(taken: readonly CustomLayerDto[]): string {
  * byte-for-byte what developer_instructions will hold.
  */
 export function composeBodies(layers: readonly CustomLayerDto[]): string {
-  return layers.filter(l => l.enabled).map(l => l.body).join("\n\n");
+  return layers.flatMap(l => (l.enabled ? [l.body] : [])).join("\n\n");
 }
 
 /**

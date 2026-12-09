@@ -13,7 +13,7 @@ import { expect, test } from "bun:test";
 const raw = await Bun.file(new URL("../src/components/codex-account-pool-main-card.tsx", import.meta.url)).text();
 // Comments name these controls; matching prose is not evidence about code.
 const src = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-const pool = (await Bun.file(new URL("../src/components/CodexAccountPool.tsx", import.meta.url)).text())
+const pool = (await Bun.file(new URL("../src/components/codex-account-pool-sections.tsx", import.meta.url)).text())
   .replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 const css = await Bun.file(new URL("../src/styles.css", import.meta.url)).text();
 

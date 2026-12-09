@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useT } from "../../i18n/shared";
 import { Notice, Select, Switch } from "../../ui";
 import { readJsonOrThrow } from "../../fetch-json";
@@ -42,6 +42,7 @@ export default function SubagentForceControl({ apiBase, roster, id, onForceChang
   const pending = busy || loaded?.retry !== retry || loaded.t !== t;
   const inFlight = useRef(false);
   const active = useRef(false);
+  const announceForce = useEffectEvent((force: string | null) => { onForceChange?.(force); });
 
   useEffect(() => {
     active.current = true;
@@ -57,6 +58,7 @@ export default function SubagentForceControl({ apiBase, roster, id, onForceChang
         setState(next);
         setSelection(next.force ?? "");
         setError("");
+        announceForce(next.force);
       } catch {
         if (!cancelled) setError(t("sub.loadFail"));
       } finally {
@@ -80,13 +82,14 @@ export default function SubagentForceControl({ apiBase, roster, id, onForceChang
       if (!active.current) return;
       setState(current => current ? { ...current, force: data?.force ?? null, forceStatus: null } : current);
       setSelection(data?.force ?? selection);
+      onForceChange?.(data?.force ?? null);
       setSaved(true);
       setRetry(value => value + 1);
     } catch {
       if (active.current) setError(t("sub.saveFailed"));
     } finally {
       inFlight.current = false;
-      if (active.current) setBusy(false);
+      setBusy(false);
     }
   }
 
@@ -94,8 +97,6 @@ export default function SubagentForceControl({ apiBase, roster, id, onForceChang
   const selected = state?.force ?? selection;
   const valid = options.includes(selected);
   const status = state?.forceStatus;
-  const committedForce = state ? state.force : undefined;
-  useEffect(() => { onForceChange?.(committedForce); }, [committedForce, onForceChange]);
   const notices = [
     state?.force && (!valid || status?.targetValid === false) && <Notice key="invalid" tone="warn">{t("sub.forceInvalid")}</Notice>,
     state?.force && status?.support === "unsupported" && <Notice key="old" tone="warn">{t("sub.forceOld")}</Notice>,

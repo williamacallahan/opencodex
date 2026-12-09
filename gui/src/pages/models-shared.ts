@@ -285,7 +285,8 @@ export function routedModelOptions(
   models: readonly ModelRow[],
   saved?: string,
 ): { value: string; label: string }[] {
-  const native = new Set(models.filter(model => model.native === true).map(model => model.namespaced));
+  const native = new Set<string>();
+  for (const model of models) if (model.native === true) native.add(model.namespaced);
   const options = visible.filter(option => !native.has(option.value));
   if (saved && !options.some(option => option.value === saved)) {
     options.push({ value: saved, label: visible.find(option => option.value === saved)?.label ?? saved });

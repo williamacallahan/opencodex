@@ -198,7 +198,7 @@ export default function Tray({ resolveApiBase = resolveTrayApiBase }: TrayProps 
     {(settings?.showAccounts ?? true) && <section className="tray-providers" aria-label={t('usage.section.providers')}>
       {quotaError && <TrayAlert onRetry={retry} t={t}>{t('startup.tray.unavailable')}</TrayAlert>}
       {switchError && <TrayAlert t={t}>{switchError}</TrayAlert>}
-      {providers.filter(provider => !hiddenProviders.has(provider.name)).map(provider => <TrayProviderCard key={provider.name} provider={provider} switching={switching} onSwitch={(name, kind, id) => void switchAccount(name, kind, id)} locale={locale} t={t} />)}
+      {providers.flatMap(provider => hiddenProviders.has(provider.name) ? [] : [<TrayProviderCard key={provider.name} provider={provider} switching={switching} onSwitch={(name, kind, id) => void switchAccount(name, kind, id)} locale={locale} t={t} />])}
     </section>}
     {settings && <TrayTotalsCard usage={usage} settings={settings} locale={locale} t={t} />}
     {usageError && <TrayAlert onRetry={retry} t={t}>{t('usage.loadError')}</TrayAlert>}
