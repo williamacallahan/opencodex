@@ -229,6 +229,24 @@ describe("prompt cache reuse evidence", () => {
     expect(result.account_move_since).toBe(0);
   });
 
+  test("a prefix another conversation cached on a different account is not this conversation's account move", async () => {
+    const { ledger, send, fill, ready } = fixture();
+    const account = (id: string) => `oauth:anthropic:${id}:1`;
+    (await fill((await prompt()), { account: account("acct-a"), conversation: "thread-a" }));
+    // A new conversation that shares the same system prompt and tools has no predecessor of its own.
+    const other = send({ account: account("acct-b"), conversation: "thread-b" });
+    (await ready(other, (await prompt()), 0, 0));
+    const foreign = outcome(ledger, other, "unknown", "credential_changed");
+    expect(foreign.account_move_from).toBeUndefined();
+    expect(foreign.account_move_since).toBeUndefined();
+
+    // The same conversation on another account is still named as a move.
+    const same = send({ account: account("acct-c"), conversation: "thread-a" });
+    (await ready(same, (await prompt()), 0, 0));
+    const own = outcome(ledger, same, "unknown", "credential_changed");
+    expect(own.account_move_from).toBe(`anthropic-${fallbackCodexAccountLogLabel("acct-a")}`);
+  });
+
   test("a prefix change on another account still names the account move, and later same-account turns do not repeat it", async () => {
     const { ledger, send, fill, ready, time } = fixture();
     const account = (id: string) => `oauth:anthropic:${id}:1`;

@@ -386,6 +386,10 @@ export class PromptCacheReuseLedger {
     let moved = false;
     let credentialChanged = false;
     let credentialAnchor: Anchor | undefined;
+    // The newest unknown-domain anchor this send's own conversation left: only that one is the
+    // conversation's previous seat. A prefix another conversation cached (a shared system prompt
+    // and tool list) says nothing about where this conversation was served before.
+    let ownCredentialAnchor: Anchor | undefined;
     let expired = false;
     let overlap = false;
     let unreachable = false;
@@ -402,7 +406,12 @@ export class PromptCacheReuseLedger {
         if (ready && alive) {
           if (!anchor.finalized) { predecessorPending = true; continue; }
           if (relation === "distinct") moved = true;
-          else if (relation === "unknown") { credentialChanged = true; credentialAnchor ??= anchor; }
+          else if (relation === "unknown") {
+            credentialChanged = true;
+            credentialAnchor ??= anchor;
+            if (send.conversation !== undefined && anchor.conversation === this.#conversation(send)
+              && (ownCredentialAnchor === undefined || anchor.dispatchSequence > ownCredentialAnchor.dispatchSequence)) ownCredentialAnchor = anchor;
+          }
           else {
             if (measured !== undefined && measured !== anchor.tokens) return this.#result(send, "unknown", "unmeasured_anchor");
             measured = anchor.tokens;
@@ -417,8 +426,11 @@ export class PromptCacheReuseLedger {
     if (predecessorPending) return this.#result(send, "unknown", "predecessor_pending");
     if (warm) return this.#result(send, "reuse", warm.account === send.account ? "same_account_anchor" : "shared_cache_domain", warm.tokens);
     if (moved) return this.#result(send, "moved", "cache_domain_changed");
-    if (credentialChanged) return this.#result(send, "unknown", "credential_changed", undefined,
-      credentialAnchor === undefined ? undefined : { account: credentialAnchor.account, since: credentialAnchor.dispatchedAt });
+    if (credentialChanged) {
+      const previous = send.conversation === undefined ? credentialAnchor : ownCredentialAnchor;
+      return this.#result(send, "unknown", "credential_changed", undefined,
+        previous === undefined ? undefined : { account: previous.account, since: previous.dispatchedAt });
+    }
     if (overlap) return this.#result(send, "overlap", "prefill_overlap");
     if (expired) return this.#result(send, "expired", "ttl_elapsed");
     if (unreachable) return this.#result(send, "unknown", pending.prefix.breakpoints.length ? "lookback_gap" : "breakpoints_removed");
