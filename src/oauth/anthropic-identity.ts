@@ -3,6 +3,7 @@ import { hasClaudeCredentialContinuity } from "./local-token-detect";
 import { createHash } from "node:crypto";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { CLAUDE_CLI_USER_AGENT } from "../providers/claude-cli-identity";
+import { nativeHarnessOnly } from "../lib/native-harness";
 import type { OAuthCredentials } from "./types";
 import { normalizeAnthropicPlan } from "../providers/anthropic-subscription";
 
@@ -27,7 +28,9 @@ export function normalizeAnthropicIdentity(value: unknown, access: string): Anth
 
 /** Fixed destination, no redirects, bounded body and deadline; failures never include response data. */
 export const resolveAnthropicAccountIdentity: AnthropicIdentityResolver = async (access, signal) => {
-  if (!access || signal?.aborted) return undefined;
+  // A hub-built read presenting Claude Code's identity on a subscription account: refused while
+  // accounts serve only the genuine harness. Callers keep the credential without the profile's plan.
+  if (!access || signal?.aborted || nativeHarnessOnly()) return undefined;
   const deadline = AbortSignal.timeout(PROFILE_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {

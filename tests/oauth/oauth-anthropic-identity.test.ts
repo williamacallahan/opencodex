@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { getLoginStatus, OAUTH_PROVIDERS, refreshAnthropicAccountWithLock } from "../../src/oauth";
 import { AnthropicTokenError, loginAnthropic, refreshAnthropicToken } from "../../src/oauth/anthropic";
 import { resolveAnthropicAccountIdentity } from "../../src/oauth/anthropic-identity";
+import { bindNativeHarnessConfig } from "../../src/lib/native-harness";
 import { captureOAuthAccountSelection, loadAuthStore, mutateStore, removeAccount, saveAccountCredential, setAccountPaused } from "../../src/oauth/store";
 import type { OAuthCredentials } from "../../src/oauth/types";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
@@ -545,3 +546,16 @@ test("adoption reads the CLI generation only at observation and inside persisten
     expect(reads).toEqual([false, true]);
   } finally { detect.mockRestore(); }
 });
+
+test("the profile read sends nothing while accounts serve only the genuine harness", async () => {
+  let sent = 0;
+  globalThis.fetch = (async () => { sent++; return Response.json({ account: { uuid: "acct-uuid" } }); }) as unknown as typeof fetch;
+  bindNativeHarnessConfig({ nativeHarnessOnly: true });
+  try {
+    expect(await resolveAnthropicAccountIdentity("synthetic-access")).toBeUndefined();
+    expect(sent).toBe(0);
+  } finally {
+    bindNativeHarnessConfig(null);
+  }
+});
+

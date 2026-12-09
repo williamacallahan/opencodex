@@ -213,7 +213,10 @@ after its listeners drain only while its own policy is still the bound one
   (`src/server/messages-native-integrity.ts`), which then also requires a `claude-cli/` User-Agent.
   The translated adapter (`createAnthropicAdapter().buildRequest`), the non-strict managed native
   builder (`buildAnthropicMessagesPassthroughRequest`), the Anthropic web-search and vision sidecars,
-  the `claude-cli` adapter and Lab probes refuse. Account reads (usage, profile, model list) are management, not inference, and are unchanged.
+  the `claude-cli` adapter and Lab probes refuse. The account profile read
+  (`resolveAnthropicAccountIdentity`, which presents the Claude Code identity) sends nothing either: sign-in, refresh
+  and local token import keep the credential without the profile's plan label. Usage and model-list reads are
+  management, not inference, and are unchanged.
 - The `/agy` lane itself refuses while the switch is off, so it never runs beside hub-originated
   Cloud Code traffic.
 
