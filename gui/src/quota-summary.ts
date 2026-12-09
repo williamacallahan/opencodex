@@ -186,7 +186,8 @@ function accountsAbove(accounts: ProviderQuotaAccountHeadroom[] | undefined, lef
   if (!accounts) return undefined;
   return accounts.flatMap(row => {
     const remainingPercent = left(row);
-    return remainingPercent !== undefined && remainingPercent > QUOTA_SUMMARY_ACCOUNT_LEFT_PERCENT ? [{ label: row.label, remainingPercent }] : [];
+    // Compare the shown (floored) figure, so "10% left" never appears under "more than 10% left".
+    return remainingPercent !== undefined && Math.floor(remainingPercent) > QUOTA_SUMMARY_ACCOUNT_LEFT_PERCENT ? [{ label: row.label, remainingPercent }] : [];
   }).sort((a, b) => b.remainingPercent - a.remainingPercent || a.label.localeCompare(b.label));
 }
 

@@ -64,7 +64,7 @@ const timeMs = (value: string | undefined): number | undefined => {
 const iso = (ms: number) => new Date(ms).toISOString();
 
 /** A reading inside the capacity freshness bound whose window has not reset yet. */
-function current(window: QuotaPoolWindow, now: number): boolean {
+export function current(window: QuotaPoolWindow, now: number): boolean {
   const observed = timeMs(window.observedAt);
   if (observed === undefined || now - observed > CODEX_CAPACITY_MAX_QUOTA_AGE_MS) return false;
   const reset = timeMs(window.resetsAt);

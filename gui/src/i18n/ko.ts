@@ -4314,7 +4314,6 @@ export const ko: Record<TKey, string> = {
   "quotaSummary.openAccounts": "계정 관리 열기",
   "quotaSummary.accountsLeft": "남은 용량이 10% 넘는 계정",
   "quotaSummary.accountLeft": "{percent} 남음",
-  "quotaSummary.noAccountsLeft": "남은 용량이 10% 넘는 계정이 없습니다",
   "pws.protocol.title": "업스트림 와이어",
   "pws.protocol.note": "opencodex가 이 프로바이더에 보내는 API 형식입니다. 클라이언트 API를 켜거나 끄지 않으며, 그 설정은 API 페이지에 있습니다.",
   "pws.protocol.adapterLabel": "이 프로바이더가 받는 업스트림 와이어",

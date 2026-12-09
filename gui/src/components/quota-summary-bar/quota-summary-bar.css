@@ -280,8 +280,7 @@
   border-top: 1px solid var(--border);
 }
 
-.quota-summary-accounts-head,
-.quota-summary-accounts-empty {
+.quota-summary-accounts-head {
   margin: 0;
   color: var(--muted);
   font-size: var(--text-caption);

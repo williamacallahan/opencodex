@@ -551,9 +551,9 @@ describe("capacity left per account", () => {
 
   test("a model scope never has more left than the account's shared window", () => {
     // Week spent: the Fable allowance it still shows cannot be used.
-    expect(accountHeadroom("anthropic", claude(100, 40))).toEqual({ remainingPercent: 0, familyRemainingPercent: { "family:fable": 0 } });
-    expect(accountHeadroom("anthropic", claude(40, 100))).toEqual({ remainingPercent: 60, familyRemainingPercent: { "family:fable": 0 } });
-    expect(accountHeadroom("anthropic", claude(60, 20))).toEqual({ remainingPercent: 40, familyRemainingPercent: { "family:fable": 40 } });
+    expect(accountHeadroom("anthropic", claude(100, 40), NOW)).toEqual({ remainingPercent: 0, familyRemainingPercent: { "family:fable": 0 } });
+    expect(accountHeadroom("anthropic", claude(40, 100), NOW)).toEqual({ remainingPercent: 60, familyRemainingPercent: { "family:fable": 0 } });
+    expect(accountHeadroom("anthropic", claude(60, 20), NOW)).toEqual({ remainingPercent: 40, familyRemainingPercent: { "family:fable": 40 } });
   });
 
   test("Antigravity is gated by its Gemini windows, not its Claude ones", () => {
@@ -561,7 +561,12 @@ describe("capacity left per account", () => {
       updatedAt: NOW - 60_000,
       customWindows: [{ label: "Gem (Weekly)", percent: 75, resetAt: NOW + 48 * HOUR }, { label: "Cla (Weekly)", percent: 20, resetAt: NOW + 48 * HOUR }],
     }, "measured", NOW);
-    expect(accountHeadroom("google-antigravity", windows).remainingPercent).toBe(25);
+    expect(accountHeadroom("google-antigravity", windows, NOW).remainingPercent).toBe(25);
+  });
+
+  test("a reading past the freshness bound is unknown, never capacity left", () => {
+    const stale = providerQuotaWindows({ weeklyPercent: 20, weeklyResetAt: NOW + 96 * HOUR, updatedAt: NOW - 72 * HOUR }, "measured", NOW);
+    expect(accountHeadroom("anthropic", stale, NOW)).toEqual({});
   });
 
   test("a spent Luna Reserve window leaves a Codex seat's ordinary capacity counted", () => {
@@ -569,7 +574,7 @@ describe("capacity left per account", () => {
       weeklyPercent: 20, weeklyResetAt: NOW + 48 * HOUR, updatedAt: NOW - 60_000,
       customWindows: [{ label: "Luna Reserve", percent: 100, resetAt: NOW + 96 * HOUR }],
     } as StoredAccountQuota, "measured", NOW);
-    expect(accountHeadroom("openai", windows).remainingPercent).toBe(80);
+    expect(accountHeadroom("openai", windows, NOW).remainingPercent).toBe(80);
   });
 
   test("an account without capacity figures stays out of the report", () => {
@@ -588,7 +593,7 @@ describe("capacity left per account", () => {
     const account = (label: string, state: QuotaPoolAccount["state"], week: number, fable: number): QuotaPoolAccount => {
       const windows = claude(week, fable);
       return { provider: "anthropic", accountRef: `acct_${label}`, label: `o${label}`, displayLabel: `${label}@example.test`, state, windows,
-        ...accountHeadroom("anthropic", windows) };
+        ...accountHeadroom("anthropic", windows, NOW) };
     };
     const rows = [account("a", "available", 10, 50), account("b", "exhausted", 100, 0), account("c", "paused", 0, 0)];
     const familyRemainingPercent = pooledFamilyHeadroom(rows.map(row => ({ eligible: row.state !== "paused", account: row })));

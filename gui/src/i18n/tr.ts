@@ -4315,7 +4315,6 @@ export const tr: Record<TKey, string> = {
   "quotaSummary.openAccounts": "Hesap yönetimini aç",
   "quotaSummary.accountsLeft": "%10'dan fazla kapasitesi kalan hesaplar",
   "quotaSummary.accountLeft": "{percent} kaldı",
-  "quotaSummary.noAccountsLeft": "%10'dan fazla kapasitesi kalan hesap yok",
   "pws.protocol.title": "Yukarı akış protokolü",
   "pws.protocol.note": "opencodex'in bu sağlayıcıyla konuştuğu API biçimi. Hiçbir istemci API'sini açıp kapatmaz; bunlar API sayfasından yönetilir.",
   "pws.protocol.adapterLabel": "Bu sağlayıcının aldığı yukarı akış protokolü",

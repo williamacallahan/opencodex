@@ -8,13 +8,15 @@
  * windows alone reads exactly that wrong (2026-12-09: Fable averaged 74% used while every account
  * that still had Fable allowance had spent its week).
  *
- * Pure: the caller passes windows already mapped and filtered to current readings (`assemble.ts`
- * drops a window whose reset has passed), so a reading taken after a usage-limit reset wins.
+ * Pure. Only current readings count, by the same rule as the pooled windows (`pooled.ts`): a reading
+ * past the capacity freshness bound or a window whose reset has passed is unknown, never capacity left,
+ * so a reading taken after a usage-limit reset wins.
  */
 import { isAntigravityClaudeWindow } from "../providers/antigravity-window-family";
-import { POOL_RESERVE_LABEL } from "../codex/pool-reserve";
+import { POOL_RESERVE_LABEL } from "../codex/quota-types";
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers-destination";
 import type { QuotaPoolAccount, QuotaPoolWindow } from "./contract";
+import { current } from "./pooled";
 
 const ANTIGRAVITY_PROVIDER = "google-antigravity";
 
@@ -34,15 +36,17 @@ function gates(provider: string, window: QuotaPoolWindow): boolean {
   return !(provider === OPENAI_CODEX_PROVIDER_ID && window.label === POOL_RESERVE_LABEL);
 }
 
-export function accountHeadroom(provider: string, windows: readonly QuotaPoolWindow[]):
+export function accountHeadroom(provider: string, observed: readonly QuotaPoolWindow[], now: number):
   Pick<QuotaPoolAccount, "remainingPercent" | "familyRemainingPercent"> {
+  const windows = observed.filter(window => current(window, now));
   const gating = windows.filter(window => gates(provider, window)).map(left).filter((value): value is number => value !== undefined);
   const remainingPercent = gating.length > 0 ? Math.min(...gating) : undefined;
   const families: Record<string, number> = {};
   for (const window of windows) {
     const own = window.scopeModel === undefined ? undefined : left(window);
     if (own === undefined) continue;
-    families[window.scopeModel!] = Math.min(own, remainingPercent ?? 100);
+    // Two windows for one scope: the tighter one binds.
+    families[window.scopeModel!] = Math.min(own, remainingPercent ?? 100, families[window.scopeModel!] ?? 100);
   }
   return {
     ...(remainingPercent !== undefined ? { remainingPercent } : {}),

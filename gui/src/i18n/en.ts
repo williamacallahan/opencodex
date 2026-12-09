@@ -4327,7 +4327,6 @@ export const en = {
   "quotaSummary.openAccounts": "Open account management",
   "quotaSummary.accountsLeft": "Accounts with more than 10% left",
   "quotaSummary.accountLeft": "{percent} left",
-  "quotaSummary.noAccountsLeft": "No account has more than 10% left",
   "pws.protocol.title": "Upstream wire",
   "pws.protocol.note": "The API format opencodex speaks to this provider. It does not turn any client API on or off; the API page controls those.",
   "pws.protocol.adapterLabel": "Upstream wire this provider receives",

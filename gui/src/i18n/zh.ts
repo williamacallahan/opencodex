@@ -4313,7 +4313,6 @@ export const zh: Record<TKey, string> = {
   "quotaSummary.openAccounts": "打开账号管理",
   "quotaSummary.accountsLeft": "剩余超过 10% 的账号",
   "quotaSummary.accountLeft": "剩余 {percent}",
-  "quotaSummary.noAccountsLeft": "没有账号剩余超过 10%",
   "pws.protocol.title": "上游协议",
   "pws.protocol.note": "opencodex 与此提供商通信时使用的 API 格式。它不会开启或关闭任何客户端 API；这些在 API 页面设置。",
   "pws.protocol.adapterLabel": "此提供商接收的上游协议",

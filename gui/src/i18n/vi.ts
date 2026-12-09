@@ -4284,7 +4284,6 @@ export const vi: Record<TKey, string> = {
   "quotaSummary.openAccounts": "Mở quản lý tài khoản",
   "quotaSummary.accountsLeft": "Tài khoản còn hơn 10%",
   "quotaSummary.accountLeft": "Còn {percent}",
-  "quotaSummary.noAccountsLeft": "Không tài khoản nào còn hơn 10%",
   "pws.protocol.title": "Giao thức upstream",
   "pws.protocol.note": "Định dạng API mà opencodex dùng để gọi nhà cung cấp này. Nó không bật hay tắt API phía client nào; các API đó nằm ở trang API.",
   "pws.protocol.adapterLabel": "Giao thức upstream mà nhà cung cấp này nhận",

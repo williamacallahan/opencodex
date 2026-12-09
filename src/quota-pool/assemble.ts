@@ -363,7 +363,7 @@ async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: Qu
       ? pooledWindows(rows.map(row => row.pool), now)
       : report ? providerQuotaWindows(report.quota, reportSource(report), now) : [];
     // Capacity left is a routing fact: an account automatic routing never picks has none to offer.
-    for (const row of rows) if (row.pool.eligible) Object.assign(row.account, accountHeadroom(name, row.account.windows));
+    for (const row of rows) if (row.pool.eligible) Object.assign(row.account, accountHeadroom(name, row.account.windows, now));
     const pooled: QuotaPoolProvider["pooled"] = { windows };
     const next = nextResetAt(windows);
     if (next) pooled.nextResetAt = next;

@@ -248,11 +248,10 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
               ))}
             </tbody>
           </table>
-          {row.accounts && (
+          {row.accounts && row.accounts.length > 0 && (
             <div className="quota-summary-accounts">
               <div className="quota-summary-accounts-head">{t("quotaSummary.accountsLeft")}</div>
-              {row.accounts.length > 0 ? (
-                <ul className="quota-summary-accounts-list">
+              <ul className="quota-summary-accounts-list">
                   {row.accounts.map((account, index) => (
                     <li key={`${account.label}#${index}`}>
                       <span className="quota-summary-account-name">{account.label}</span>
@@ -261,10 +260,7 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
                       </span>
                     </li>
                   ))}
-                </ul>
-              ) : (
-                <p className="quota-summary-accounts-empty">{t("quotaSummary.noAccountsLeft")}</p>
-              )}
+              </ul>
             </div>
           )}
           <div className="quota-summary-popover-foot">

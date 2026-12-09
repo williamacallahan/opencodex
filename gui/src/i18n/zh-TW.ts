@@ -4278,7 +4278,6 @@ export const zhTW: Record<TKey, string> = {
   "quotaSummary.openAccounts": "開啟帳號管理",
   "quotaSummary.accountsLeft": "剩餘超過 10% 的帳號",
   "quotaSummary.accountLeft": "剩餘 {percent}",
-  "quotaSummary.noAccountsLeft": "沒有帳號剩餘超過 10%",
   "pws.protocol.title": "上游協定",
   "pws.protocol.note": "opencodex 與此供應商溝通時使用的 API 格式。它不會開啟或關閉任何用戶端 API；那些在 API 頁面設定。",
   "pws.protocol.adapterLabel": "此供應商接收的上游協定",

@@ -21,6 +21,8 @@ export const TERMINAL_SHORT_WINDOW_FRESHNESS_MS = 5 * 60_000;
  * question and cannot import the routing or disk-cache owners to do it.
  */
 export const CODEX_EXHAUSTED_USAGE_PERCENT = 100;
+/** The Codex seat window that serves only `gpt-6-luna`, on its own clock. */
+export const POOL_RESERVE_LABEL = "Luna Reserve";
 
 /** Credits have a separate clock: ordinary usage headers do not re-observe the balance. */
 export const CODEX_CREDITS_FRESHNESS_MS = 5 * 60_000;

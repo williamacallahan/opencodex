@@ -4315,7 +4315,6 @@ export const ru: Record<TKey, string> = {
   "quotaSummary.openAccounts": "Открыть управление аккаунтами",
   "quotaSummary.accountsLeft": "Аккаунты, у которых осталось больше 10%",
   "quotaSummary.accountLeft": "Осталось {percent}",
-  "quotaSummary.noAccountsLeft": "Ни у одного аккаунта не осталось больше 10%",
   "pws.protocol.title": "Протокол к провайдеру",
   "pws.protocol.note": "Формат API, которым opencodex обращается к этому провайдеру. Он не включает и не выключает клиентские API — это настраивается на странице API.",
   "pws.protocol.adapterLabel": "Протокол, который получает этот провайдер",

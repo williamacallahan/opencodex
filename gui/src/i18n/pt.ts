@@ -4287,7 +4287,6 @@ export const pt: Record<TKey, string> = {
   "quotaSummary.openAccounts": "Abrir gerenciamento de contas",
   "quotaSummary.accountsLeft": "Contas com mais de 10% restantes",
   "quotaSummary.accountLeft": "{percent} restantes",
-  "quotaSummary.noAccountsLeft": "Nenhuma conta tem mais de 10% restantes",
   "pws.protocol.title": "Wire upstream",
   "pws.protocol.note": "O formato de API que o opencodex usa para falar com este provedor. Ele não ativa nem desativa nenhuma API de cliente; a página de API controla isso.",
   "pws.protocol.adapterLabel": "Wire upstream que este provedor recebe",

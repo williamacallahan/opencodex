@@ -4314,7 +4314,6 @@ export const ja: Record<TKey, string> = {
   "quotaSummary.openAccounts": "アカウント管理を開く",
   "quotaSummary.accountsLeft": "残りが10%を超えるアカウント",
   "quotaSummary.accountLeft": "残り{percent}",
-  "quotaSummary.noAccountsLeft": "残りが10%を超えるアカウントはありません",
   "pws.protocol.title": "アップストリームのワイヤー形式",
   "pws.protocol.note": "opencodex がこのプロバイダーと通信する API 形式です。クライアント API のオン/オフは切り替えません。それは API ページで設定します。",
   "pws.protocol.adapterLabel": "このプロバイダーが受け取るワイヤー形式",

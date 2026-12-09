@@ -4,7 +4,7 @@ import type { CodexAccountUsabilityOptions } from "./account-usability";
 import { codexUsageLimitResetAt } from "./account-credit-use";
 import { NATIVE_RESERVE_MODEL } from "./catalog/native-models";
 import { getAccountQuota } from "./quota";
-import { resetAtToMs, type StoredAccountQuota, type WhamUsageResponse } from "./quota-types";
+import { POOL_RESERVE_LABEL as LABEL, resetAtToMs, type StoredAccountQuota, type WhamUsageResponse } from "./quota-types";
 import { grantsReserve, reserveLimits } from "./reserve-availability";
 import { getEligiblePoolAccounts, isCodexAccountSelectable, shouldFailover } from "./routing/selection";
 import { peekConversationStateIssuer, peekConversationStateStoredIssuerAccount, CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER, getThreadAffinity, isThreadAffinityExpired, isThreadAffinityGenerationLive } from "./routing/thread-affinity";
@@ -14,9 +14,6 @@ import { canTryUnknownCodexReserve, releaseStaleReserveBackoff } from "./routing
 import { CODEX_QUOTA_PROBE_INTERVAL_MS, CODEX_RESERVE_EVIDENCE_TTL_MS, isReserveRefusalHeld } from "./routing/cooldown-math";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers-destination";
 
-/** The Codex seat window that serves only `gpt-6-luna`, on its own clock. */
-export const POOL_RESERVE_LABEL = "Luna Reserve";
-const LABEL = POOL_RESERVE_LABEL;
 export const POOL_RESERVE_UNAVAILABLE_MESSAGE = "No Codex pool account can serve Luna Reserve right now; nothing was sent.";
 /** The one model whose ChatGPT pool seats can hold a separate Reserve window. */
 export const modelHasPoolReserve = (modelId: unknown): boolean => modelId === "gpt-6-luna";
