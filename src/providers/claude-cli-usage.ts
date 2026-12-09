@@ -3,6 +3,7 @@ import { rawAnthropicUsageWindows } from "./quota/anthropic-decision-windows";
 import { anthropicUsageBuckets, type AnthropicUsageBucket } from "./quota/anthropic-usage-windows";
 import { bindRawDecisionWindows } from "./quota-decision-publication";
 import { decisionQuotaSinkActive } from "../lib/decision-quota-sink";
+import { nativeHarnessOnly } from "../lib/native-harness";
 import { CLAUDE_CLI_USER_AGENT } from "./claude-cli-identity";
 import { asRecord, normalizePercent, normalizeResetAt, readQuotaJson, REQUEST_TIMEOUT_MS } from "./quota-wire";
 import type { ProviderQuota, ProviderQuotaWindow, QuotaFailureCode } from "./quota-types";
@@ -35,6 +36,7 @@ export interface AnthropicUsageProbe {
 }
 
 export async function probeAnthropicUsageQuota(accessToken: string): Promise<AnthropicUsageProbe> {
+  if (nativeHarnessOnly()) return { quota: null, failure: "native_harness_only" };
   const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
     headers: {
       Accept: "application/json, text/plain, */*",

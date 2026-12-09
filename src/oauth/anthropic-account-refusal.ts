@@ -227,12 +227,18 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     const decision = options.currentDecision ? options.currentDecision() : options.decision ?? null;
     const kind = classifyAnthropic429(response.headers);
     if (kind === "family-quota" && anthropicModelFamily(options.model) === "Fable") {
+      const beganOn = options.requestKey ? retryStatesByInstance.get(instance)?.get(options.requestKey)?.firstAccountId : undefined;
+      const releaseFableUnconfirmed = () => {
+        if (!options.sessionKey) return;
+        routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, sent.accountId);
+        if (beganOn && beganOn !== sent.accountId) routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, beganOn);
+      };
       if (!options.canRetry || options.allow429Recovery === false) {
-        if (options.sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, sent.accountId);
+        releaseFableUnconfirmed();
         return null;
       }
       const alternate = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), decision, options.model, options.excludedAccountIds);
-      if (!alternate && options.sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, sent.accountId);
+      if (!alternate) releaseFableUnconfirmed();
       return alternate;
     }
     if (kind !== "shared-quota") {

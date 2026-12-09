@@ -13,6 +13,11 @@ import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/t
 import { captureGatherFlight } from "../../src/codex/catalog/gather-capture";
 import { routeModel } from "../../src/router";
 import { probeAntigravityUsageQuota } from "../../src/providers/quota/antigravity";
+import { probeAnthropicUsageQuota } from "../../src/providers/claude-cli-usage";
+import { clearAccountQuotaCache } from "../../src/providers/quota";
+import { fetchAnthropicAccountQuota } from "../../src/providers/quota/anthropic-account-quota";
+import { getAccountSet, saveCredential } from "../../src/oauth/store";
+import { createTempHome } from "../helpers/temp-home";
 
 const originalFetch = globalThis.fetch;
 let fetchCalls = 0;
@@ -128,5 +133,24 @@ describe("nativeHarnessOnly send gates", () => {
     bindNativeHarnessConfig({ nativeHarnessOnly: true });
     expect(await probeAntigravityUsageQuota("fixture-token", "fixture-project")).toMatchObject({ kind: "unavailable", failure: "native_harness_only" });
     expect(fetchCalls).toBe(0);
+  });
+
+  test("Anthropic usage probe and refreshable-token quota fetch skip upstream under nativeHarnessOnly", async () => {
+    const tempHome = createTempHome("ocx-harness-anthropic-quota-");
+    try {
+      await saveCredential("anthropic", {
+        access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 3_600_000, accountId: "fixture-acct",
+      });
+      const accountId = getAccountSet("anthropic")!.accounts[0]!.id;
+      bindNativeHarnessConfig({ nativeHarnessOnly: true });
+      expect(await probeAnthropicUsageQuota("fixture-token")).toEqual({ quota: null, failure: "native_harness_only" });
+      expect(await fetchAnthropicAccountQuota("anthropic", accountId, true, {
+        port: 0, providers: { anthropic: oauthProvider },
+      } as unknown as OcxConfig)).toMatchObject({ quota: null, unavailable: true });
+      expect(fetchCalls).toBe(0);
+    } finally {
+      clearAccountQuotaCache();
+      tempHome.remove();
+    }
   });
 });

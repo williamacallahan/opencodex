@@ -262,6 +262,7 @@ export interface AnthropicSelectionRoutingOptions {
   model?: string;
   intent?: AnthropicCommitIntent;
   familyAffinityBind?: boolean;
+  ignoreFamilyAffinity?: boolean;
 }
 
 /** No health/affinity bucket is allocated by a read or an event for a dormant instance. */
@@ -334,7 +335,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const refusedCredential = new Map<string, string>();
   const sessionAffinity = new AnthropicSessionAffinityStore(instance);
   const MAX_UNCONFIRMED_BINDS = 2_000, UNCONFIRMED_BIND_TTL_MS = 10 * 60_000;
-  const unconfirmedNewBinds = new Map<string, { accountId: string; at: number; hadKnownBase: boolean; previousBinding?: { accountId: string; lastUsedAt: number } }>();
+  const unconfirmedNewBinds = new Map<string, { accountId: string; at: number; hadKnownBase: boolean; previousBinding?: { accountId: string; lastUsedAt: number; loginFence?: string } }>();
   const sessionMoves = anthropicSessionMovesFor(instance);
   const affinityKey = (key: string | null | undefined) => anthropicAffinityDigest(instance, normalizeAffinityComponent(key));
   // Undefined means this runtime has not admitted a selection yet; null means consumed.
@@ -920,6 +921,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (!admitted(config)) return null;
     const strategy = isAnthropicAccountPoolEnabled(config) ? anthropicPoolStrategy(config) : "quota";
     const eligible = admittedCandidates(getAccountSet(PROVIDER), now, model, decision, "placement", { widen: false }).filter(id => id !== excludeId && !excludedAccountIds?.has(id));
+    if (manualPreference && eligible.includes(manualPreference.accountId) && !anthropicModelExhausted(manualPreference.accountId, model)) return manualPreference.accountId;
     if (strategy === "round-robin") {
       return peekRoundRobinAccount(poolKey, roundRobinCandidates(config, eligible, model), stickyLimitForPool(config));
     }
@@ -1245,18 +1247,20 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     config: OcxConfig, sessionKey: string | null = null, decision: AnthropicRouteDecision | null = null, model?: string, options?: AnthropicResolveOptions,
   ): Promise<string> => (await resolveAnthropicDispatchSelection(config, sessionKey, decision, model, options)).accountId;
 
-  function bindAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now(), set?: ReturnType<typeof getAccountSet>): void {
+  function bindAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now = Date.now(), set?: ReturnType<typeof getAccountSet>, deferAuxClear = false): void {
     const key = affinityKey(sessionKey);
     if (!key || !normalizeAffinityComponent(accountId)) return;
     unconfirmedNewBinds.delete(key);
-    const previous = sessionAffinity.get(key, set, now);
-    if (previous !== undefined && previous.accountId !== accountId) {
-      sessionAffinity.clearFamilyForKey(key);
-      sessionAffinity.clearDetourForKey(key);
-    } else {
-      sessionAffinity.clearFamilyForKey(key, accountId);
+    if (!deferAuxClear) {
+      const previous = sessionAffinity.get(key, set, now);
+      if (previous !== undefined && previous.accountId !== accountId) {
+        sessionAffinity.clearFamilyForKey(key);
+        sessionAffinity.clearDetourForKey(key);
+      } else {
+        sessionAffinity.clearFamilyForKey(key, accountId);
+      }
     }
-    sessionAffinity.set(key, { accountId, lastUsedAt: now }, set);
+    sessionAffinity.set(key, { accountId, lastUsedAt: now }, set, deferAuxClear);
   }
 
   function keepHealthyFamilyBinding(key: string, family: string, accountId: string, model: string, now: number, set: ReturnType<typeof getAccountSet>): boolean {
@@ -1287,22 +1291,33 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (!pending) return;
     unconfirmedNewBinds.delete(key);
     if (now - pending.at <= UNCONFIRMED_BIND_TTL_MS && pending.accountId !== accountId) bindAnthropicSessionAffinity(sessionKey, accountId, now);
+    else if (pending.previousBinding && pending.previousBinding.accountId !== accountId) {
+      sessionAffinity.clearFamilyForKey(key);
+      sessionAffinity.clearDetourForKey(key);
+    } else sessionAffinity.clearFamilyForKey(key, accountId);
   }
 
+  type UnconfirmedBind = { accountId: string; at: number; hadKnownBase: boolean; previousBinding?: { accountId: string; lastUsedAt: number; loginFence?: string } };
+  function restoreOrDropUnconfirmed(key: string, pending: UnconfirmedBind, set: ReturnType<typeof getAccountSet>): void {
+    if (sessionAffinity.get(key, set)?.accountId !== pending.accountId) return;
+    if (
+      pending.previousBinding
+      && pending.previousBinding.accountId !== pending.accountId
+      && sessionAffinity.matchesLoginFence(pending.previousBinding.accountId, pending.previousBinding.loginFence, set)
+      && anthropicBindingSurvives(anthropicAdmissionFor(pending.previousBinding.accountId, Date.now(), undefined, set))
+    ) {
+      sessionAffinity.set(key, pending.previousBinding, set, true);
+    } else {
+      sessionAffinity.deleteBase(key, !pending.hadKnownBase);
+    }
+  }
   /** Drop an unconfirmed Turn-1 cold binding (or restore its prior binding on a failed move) before any 2xx. */
   function releaseUnconfirmedAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string): boolean {
     const key = affinityKey(sessionKey);
     const pending = key ? unconfirmedNewBinds.get(key) : undefined;
     if (!key || !pending || pending.accountId !== accountId) return false;
     unconfirmedNewBinds.delete(key);
-    const set = getAccountSet(PROVIDER);
-    if (sessionAffinity.get(key, set)?.accountId === pending.accountId) {
-      if (pending.previousBinding && anthropicBindingSurvives(anthropicAdmissionFor(pending.previousBinding.accountId, Date.now(), undefined, set))) {
-        sessionAffinity.set(key, pending.previousBinding, set);
-      } else {
-        sessionAffinity.deleteBase(key, !pending.hadKnownBase);
-      }
-    }
+    restoreOrDropUnconfirmed(key, pending, getAccountSet(PROVIDER));
     return true;
   }
 
@@ -1315,8 +1330,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   }
 
   function clearAnthropicSessionAffinityForAccount(accountId: string): void {
-    for (const [key, row] of unconfirmedNewBinds) if (row.accountId === accountId) unconfirmedNewBinds.delete(key);
-    sessionAffinity.invalidate(getAccountSet(PROVIDER), id => id !== accountId);
+    const set = getAccountSet(PROVIDER);
+    for (const [key, row] of unconfirmedNewBinds) {
+      if (row.previousBinding?.accountId === accountId) delete row.previousBinding;
+      if (row.accountId === accountId) {
+        unconfirmedNewBinds.delete(key);
+        restoreOrDropUnconfirmed(key, row, set);
+      }
+    }
+    sessionAffinity.invalidate(set, id => id !== accountId);
     // The roster just lost or changed a member. This is the account-removal path, so the next
     // activation question must re-read rather than answer from a count taken while the account
     // was still present -- otherwise a delete leaves a stale quorum for the length of the TTL.
@@ -1488,7 +1510,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         return;
       }
       const keep = (candidateId: string) =>
-        !committedOk || (options.reason !== "manual" && candidateId !== accountId && anthropicSteerUntil(candidateId, now) !== undefined);
+        !committedOk || (options.reason !== "manual" && candidateId !== accountId && (options.intent === "serve" || anthropicSteerUntil(candidateId, now) !== undefined));
       if (restored
         && restored.before.storeAccountId === expectedSelection.accountId
         && restored.before.revision === expectedSelection.revision
@@ -1523,7 +1545,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       // account or a refusal's alternate is not a placement, and re-seeding the ring for one cleared its
       // weights, so the next new session took the first account again. A rotation that disagrees with its
       // peek (a reading crossed the threshold between the two) keeps the ring as advanced.
-      if (anthropicPoolStrategy(options.config) === "round-robin" && (options.reason === "round-robin" || options.reason === "manual")) {
+      if (anthropicPoolStrategy(options.config) === "round-robin" && options.intent !== "serve" && (options.reason === "round-robin" || options.reason === "manual")) {
         const limit = stickyLimitForPool(options.config);
         const picked = pickRoundRobinAccount(poolKey,
           roundRobinCandidates(options.config, admittedCandidates(set, now, options.model, options.routeDecision ?? null, "placement", { widen: true }), options.model), limit);
@@ -1546,18 +1568,19 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       const preParentFamilyRetire = bound === undefined && family !== undefined && options.familyAffinityBind === true;
       if (key && options.intent === "serve" && preParentFamilyRetire) {
         if (!keepHealthyFamilyBinding(key, family, accountId, options.model!, now, set)) sessionAffinity.setFamily(key, family, accountId, now, set);
-      } else if (!(options.intent === "serve" && ((bound !== undefined && bound.accountId !== accountId && boundSurvives && !boundQuotaExhausted) || (bound === undefined && boundFamilySurvives)))) {
+      } else if (!(options.intent === "serve" && ((bound !== undefined && bound.accountId !== accountId && boundSurvives && !boundQuotaExhausted) || (!options.ignoreFamilyAffinity && bound === undefined && boundFamilySurvives)))) {
         const priorUnconfirmed = key ? unconfirmedNewBinds.get(key) : undefined;
         const previousBinding = priorUnconfirmed && bound && priorUnconfirmed.accountId === bound.accountId
           ? priorUnconfirmed.previousBinding
           : bound && bound.accountId !== accountId
-            ? { accountId: bound.accountId, lastUsedAt: bound.lastUsedAt }
+            ? { accountId: bound.accountId, lastUsedAt: bound.lastUsedAt, loginFence: bound.loginFence }
             : undefined;
         const hadKnownBase = priorUnconfirmed && bound && priorUnconfirmed.accountId === bound.accountId
           ? priorUnconfirmed.hadKnownBase
           : key ? (bound !== undefined || sessionAffinity.hasKnownBaseKey(key)) : false;
-        bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set);
-        if (key && (!bound || bound.accountId !== accountId) && (options.intent === "place" || boundQuotaExhausted)) {
+        const trackUnconfirmed = Boolean(key && (!bound || bound.accountId !== accountId) && (options.intent === "place" || boundQuotaExhausted));
+        bindAnthropicSessionAffinity(options.sessionKey, accountId, now, set, trackUnconfirmed);
+        if (trackUnconfirmed && key) {
           for (const [k, row] of unconfirmedNewBinds) { if (now - row.at > UNCONFIRMED_BIND_TTL_MS) unconfirmedNewBinds.delete(k); else break; }
           unconfirmedNewBinds.delete(key);
           unconfirmedNewBinds.set(key, { accountId, at: now, hadKnownBase, ...(previousBinding ? { previousBinding } : {}) });

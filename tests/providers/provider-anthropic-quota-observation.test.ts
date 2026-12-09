@@ -6,9 +6,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
-import { ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS, anthropicFamilyRejected } from "../../src/oauth/anthropic-model-quota";
-import { anthropicRoutingFor, clearAnthropicAccountPoolState } from "../../src/oauth/anthropic-routing";
-import { clearAccountQuotaCache, getCachedProviderAccountQuota, recordAnthropicAccountQuotaFromHeaders, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
+import { ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS, anthropicFamilyQuotaGeneration, anthropicFamilyRejected, observeAnthropicFamilyQuota } from "../../src/oauth/anthropic-model-quota";
+import { resolveAnthropicAccountForSession, anthropicRoutingFor, clearAnthropicAccountPoolState } from "../../src/oauth/anthropic-routing";
+import { flushAccountQuotaPersistence } from "../../src/providers/account-quota-disk";
+import { clearAccountQuotaCache, getCachedProviderAccountQuota, recordAnthropicAccountQuotaFromHeaders, recordAnthropicAccountQuotaFromHeadersForInstance, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota/account-cache";
 import { handleOauthAccountRoutes } from "../../src/server/management/oauth-account-routes";
 import type { OcxConfig } from "../../src/types";
 import { createTempHome, type TempHome } from "../helpers/temp-home";
@@ -220,4 +221,82 @@ test("a newer headerless 2xx clears Fable and fences older relayed exhausted rea
     { email: SPENT, observedAt: afterClearNow, weeklyPercent: 55, weeklyResetAt: now + 20 * HOUR, fablePercent: 100, fableResetAt: afterClearNow + 4 * HOUR },
   ])).statuses).toEqual(["recorded"]);
   expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", Date.now())).toBe(true);
+});
+
+test("relayed Fable holds hydrate into spentFamilies across a cold restart", async () => {
+  const now = Date.now();
+  const fableResetAt = now + 6 * HOUR;
+  expect((await relay([
+    { email: SPENT, observedAt: now - 60_000, weeklyPercent: 50, weeklyResetAt: now + 20 * HOUR, fablePercent: 100, fableResetAt },
+    { email: "other@example.com", observedAt: now - 60_000, weeklyPercent: 40, weeklyResetAt: now + 20 * HOUR, fablePercent: 100, fableResetAt },
+  ])).statuses).toEqual(["recorded", "recorded"]);
+  await flushAccountQuotaPersistence();
+
+  clearAnthropicAccountPoolState();
+  clearAccountQuotaCache();
+
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", now)).toBe(true);
+  const routing = anthropicRoutingFor("anthropic");
+  expect(resolveAnthropicAccountForSession("cold-restart-fable", config, now, null, "claude-fable-5-2").reason).toBe("all-cooled");
+  expect(routing.anthropicPoolCooldownError(now, null, "claude-fable-5-2").usageLimit?.resetsAt).toBe(fableResetAt);
+});
+
+test("headerless Fable clear persists to disk inside the header touch cooldown", async () => {
+  const t0 = Date.now();
+  const fiveHourReset = String(Math.floor((t0 + 2 * HOUR) / 1000));
+  const weeklyReset = String(Math.floor((t0 + 20 * HOUR) / 1000));
+  const sharedHeaders = new Headers({
+    "anthropic-ratelimit-unified-5h-utilization": "0.10",
+    "anthropic-ratelimit-unified-5h-reset": fiveHourReset,
+    "anthropic-ratelimit-unified-7d-utilization": "0.20",
+    "anthropic-ratelimit-unified-7d-reset": weeklyReset,
+  });
+
+  recordAnthropicAccountQuotaFromHeaders("spent-seat", sharedHeaders, captureConfigGeneration(), 200, "claude-sonnet-4-5");
+  await flushAccountQuotaPersistence();
+  await Bun.sleep(15);
+  const relayAt = Date.now() - 1;
+
+  expect((await relay([
+    { email: SPENT, observedAt: relayAt, weeklyPercent: 20, weeklyResetAt: t0 + 20 * HOUR, fablePercent: 100, fableResetAt: t0 + 6 * HOUR },
+  ])).statuses).toEqual(["recorded"]);
+  await flushAccountQuotaPersistence();
+
+  // Owned header-carrying 200 on Fable with unchanged 5h/7d bars and no 7d_oi within 60s must strip and persist Fable removal.
+  recordAnthropicAccountQuotaFromHeaders("spent-seat", sharedHeaders, captureConfigGeneration(), 200, "claude-fable-5-2");
+  await flushAccountQuotaPersistence();
+
+  clearAnthropicAccountPoolState();
+  clearAccountQuotaCache();
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.customWindows?.some(w => w.label === "Fable")).toBeFalsy();
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", Date.now())).toBe(false);
+});
+
+test("count_tokens 2xx (allowFamilyClear=false) leaves Fable 100% hold intact without fencing external relays, while cache-only inference 200 bumps family generation", async () => {
+  const now = Date.now();
+  const fableResetAt = now + 4 * HOUR;
+  expect((await relay([
+    { email: SPENT, observedAt: now - 30_000, weeklyPercent: 20, weeklyResetAt: now + 20 * HOUR, fablePercent: 100, fableResetAt },
+  ])).statuses).toEqual(["recorded"]);
+
+  recordAnthropicAccountQuotaFromHeadersForInstance("anthropic", "spent-seat", new Headers(), captureConfigGeneration(), 200, "claude-fable-5-2", undefined, false);
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", now)).toBe(true);
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.customWindows?.some(w => w.label === "Fable" && w.rejected)).toBe(true);
+  // Not poisoned by familyClearedAt: a newer relay right after count_tokens (observedAt > previous relay, even <= count_tokens call) still records normally.
+  expect((await relay([
+    { email: SPENT, observedAt: now - 10_000, weeklyPercent: 20, weeklyResetAt: now + 20 * HOUR, fablePercent: 10, fableResetAt },
+  ])).statuses).toEqual(["recorded"]);
+  expect(anthropicFamilyRejected("spent-seat", "claude-fable-5-2", now)).toBe(false);
+
+  // Cache/exhaustedWindows-only 100% Fable (non-rejected): inference 200 without headers must strip cache AND bump familyQuotaGeneration.
+  clearAnthropicAccountPoolState();
+  clearAccountQuotaCache();
+  observeAnthropicFamilyQuota("spent-seat", [{ label: "Fable", scope: "model", percent: 100 }], now);
+  setCachedProviderAccountQuotaForTests("anthropic", "spent-seat", {
+    fiveHourPercent: 10, weeklyPercent: 20, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  const beforeGen = anthropicFamilyQuotaGeneration("spent-seat");
+  recordAnthropicAccountQuotaFromHeadersForInstance("anthropic", "spent-seat", new Headers(), captureConfigGeneration(), 200, "claude-fable-5-2", undefined, true);
+  expect(anthropicFamilyQuotaGeneration("spent-seat")).toBeGreaterThan(beforeGen);
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.customWindows?.some(w => w.label === "Fable")).toBeFalsy();
 });

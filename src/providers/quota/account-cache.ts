@@ -183,15 +183,36 @@ export function hydrateAccountQuotaCache(): void {
       const agy = key.startsWith(`${ANTIGRAVITY_OAUTH_STORE_KEY}\0`);
       const { anthropicCredentialGeneration, ...bars } = quota as AnthropicPersistedQuota;
       const { identity: agyLogin, ...observed } = quota as KiroPersistedQuota;
-      accountQuotaCache.set(key, {
+      const hydratedQuota = anthropic ? normalizeAnthropicQuota(bars, now)
+        : key.startsWith("kiro\0") ? sanitizeKiroQuota(quota) : agy ? observed : quota;
+      const entry: AccountQuotaCacheEntry = {
         ts: anthropic ? 0 : quota.updatedAt,
-        quota: anthropic ? normalizeAnthropicQuota(bars, now)
-          : key.startsWith("kiro\0") ? sanitizeKiroQuota(quota) : agy ? observed : quota,
+        quota: hydratedQuota,
         ...(anthropic ? { anthropicCredentialGeneration } : {}),
         ...(key.startsWith("kiro\0") ? { identity: (quota as KiroPersistedQuota).identity } : {}),
         // The agy sign-in an observation belongs to rides on disk beside it, never in the quota.
         ...(agy && typeof agyLogin === "string" ? { identity: agyLogin } : {}),
-      });
+      };
+      accountQuotaCache.set(key, entry);
+      if (anthropic && hydratedQuota?.customWindows?.length) {
+        const separator = key.indexOf("\0");
+        const instance = key.slice(0, separator) as AnthropicInstanceId;
+        const accountId = key.slice(separator + 1);
+        if (entry.anthropicCredentialGeneration && anthropicQuotaEntryIsCurrent(instance, accountId, entry)) {
+          for (const window of hydratedQuota.customWindows) {
+            if (
+              window.scope === "model"
+              && window.rejected === true
+              && window.observedAt !== undefined
+              && window.passiveObservedAt === undefined
+              && window.resetAt !== undefined
+              && window.resetAt > now
+            ) {
+              anthropicModelQuotaFor(instance).observeAnthropicFamilyQuota(accountId, [window], window.observedAt, false, true);
+            }
+          }
+        }
+      }
     }
   }
   for (const [key, verdict] of readPersistedKiroVerdicts(now)) {
@@ -412,6 +433,7 @@ export function recordAnthropicAccountQuotaObservation(
   const stored = getCachedProviderAccountQuota(instance, accountId);
   if (stored && stored.updatedAt >= observed.updatedAt) return false;
   mergeAnthropicObservedQuota(instance, accountId, key, observed);
+  lastPersistedAnthropicHeaderQuota.delete(key);
   persistAccountQuotaCache();
   return true;
 }
@@ -440,6 +462,7 @@ export function recordAnthropicFamilyQuotaObservation(
   mergeAnthropicObservedQuota(instance, accountId, key, {
     updatedAt: Math.max(stored?.updatedAt ?? 0, window.observedAt), customWindows: [window],
   });
+  lastPersistedAnthropicHeaderQuota.delete(key);
   persistAccountQuotaCache();
   return true;
 }
@@ -457,28 +480,38 @@ export function recordAnthropicAccountQuotaFromHeadersForInstance(
   status?: number,
   model?: string,
   decisionCredentialGeneration?: string,
+  allowFamilyClear = true,
 ): void {
   if (!accountId) return;
   const key = accountCacheKey(instance, accountId);
-  const { observeAnthropicFamilyQuota, clearAnthropicRequestedFamilyQuota } = anthropicModelQuotaFor(instance);
+  const { observeAnthropicFamilyQuota, clearAnthropicRequestedFamilyQuota, clearAnthropicPassiveFamilyQuota } = anthropicModelQuotaFor(instance);
   if (!mayCommitAccountQuotaKey(key, writerGeneration)) return;
-  if (status !== undefined && status >= 200 && status < 300) clearAnthropicRequestedFamilyQuota(accountId, model);
-  const clearedFamily = status !== undefined && status >= 200 && status < 300 ? anthropicModelFamily(model) : undefined;
   const observed = parseAnthropicRateLimitHeaders(headers, status);
-  if (clearedFamily && !observed?.customWindows?.some(w => w.scope === "model" && w.label === clearedFamily)) {
-    hydrateAccountQuotaCache();
-    const candidate = accountQuotaCache.get(key);
-    const currentEntry = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
-    const oldWindows = currentEntry?.quota?.customWindows;
-    if (oldWindows?.some(w => w.scope === "model" && w.label === clearedFamily && (w.rejected === true || w.percent >= 100))) {
-      const remaining = oldWindows.filter(w => !(w.scope === "model" && w.label === clearedFamily));
-      const { customWindows: _drop, ...restQuota } = currentEntry!.quota!;
-      const nextQuota = normalizeAnthropicQuota(
-        remaining.length ? { ...restQuota, customWindows: remaining } : restQuota,
-        observed?.updatedAt ?? Date.now(),
-      );
-      accountQuotaCache.set(key, { ...currentEntry!, quota: nextQuota });
-      if (!observed) persistAccountQuotaCache();
+  if (status !== undefined && status >= 200 && status < 300) {
+    if (!allowFamilyClear) {
+      clearAnthropicPassiveFamilyQuota(accountId, model);
+    } else {
+      const clearedFamily = anthropicModelFamily(model);
+      let hadCachedExhausted = false;
+      if (clearedFamily && !observed?.customWindows?.some(w => w.scope === "model" && w.label === clearedFamily)) {
+        hydrateAccountQuotaCache();
+        const candidate = accountQuotaCache.get(key);
+        const currentEntry = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
+        const oldWindows = currentEntry?.quota?.customWindows;
+        if (oldWindows?.some(w => w.scope === "model" && w.label === clearedFamily && (w.rejected === true || w.percent >= 100))) {
+          hadCachedExhausted = true;
+          const remaining = oldWindows.filter(w => !(w.scope === "model" && w.label === clearedFamily));
+          const { customWindows: _drop, ...restQuota } = currentEntry!.quota!;
+          const nextQuota = normalizeAnthropicQuota(
+            remaining.length ? { ...restQuota, customWindows: remaining } : restQuota,
+            observed?.updatedAt ?? Date.now(),
+          );
+          accountQuotaCache.set(key, { ...currentEntry!, quota: nextQuota });
+          lastPersistedAnthropicHeaderQuota.delete(key);
+          if (!observed) persistAccountQuotaCache();
+        }
+      }
+      clearAnthropicRequestedFamilyQuota(accountId, model, undefined, hadCachedExhausted);
     }
   }
   if (!observed) return;

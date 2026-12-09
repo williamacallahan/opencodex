@@ -1,4 +1,5 @@
 import { loadConfig } from "../../config";
+import { nativeHarnessOnly } from "../../lib/native-harness";
 import type { OcxConfig } from "../../types";
 import { credentialGeneration, getAccountCredential, getAccountSet } from "../../oauth/store";
 import { captureConfigGeneration, sweepExpiredOnWrite } from "../../lib/state-store-sweeper";
@@ -51,7 +52,7 @@ export async function fetchAnthropicAccountQuota(
   const cached = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
   // A setup token (no refresh grant) is inference-only and the usage endpoint refuses it. Its only
   // readings are the ones response headers recorded, so every reader gets those and nothing is sent.
-  const headerOnly = initialRow.credential.refresh === "";
+  const headerOnly = initialRow.credential.refresh === "" || nativeHarnessOnly();
   if (cached) {
     const now = Date.now();
     const quota = normalizeAnthropicQuota(cached.quota, now);
