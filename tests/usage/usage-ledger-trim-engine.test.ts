@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { acquireSpendLedgerOwner, currentSpendLedgerOwnerGeneration, mintSpendLedgerStorage } from "../../src/lib/spend-ledger-owner";
 import { advanceArchiveCreation, bindArchiveStore, inspectArchiveBinding, openArchiveCatalog, recoverArchiveBinding, type ArchiveCatalog, type BoundArchiveBinding } from "../../src/usage/archive-catalog";
 import { rollBackHotJournal } from "../../src/usage/archive-catalog-schema";
@@ -17,6 +18,7 @@ import {
   prepareTrim, type FinalizeOutcome, type PrepareOutcome, type TrimCheckpoint, type TrimInput,
 } from "../../src/usage/ledger-retention-engine";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { prefixPathOf } from "../../src/usage/ledger-retention-objects";
 import { resolvePendingTrim } from "../../src/usage/ledger-retention-resolve";
 import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, idsIn, row, rowsFrom, sha, trimDescribe } from "../helpers/trim-home";
 
@@ -70,7 +72,8 @@ const published = (outcome: FinalizeOutcome) => {
   if (outcome.kind !== "published") throw new Error(JSON.stringify(outcome));
   return outcome;
 };
-const segmentBytes = (binding: BoundArchiveBinding, segmentId: string): Buffer => readFileSync(join(binding.storeDir, `segment-${segmentId}.jsonl`));
+const segmentBytes = (binding: BoundArchiveBinding, segmentId: string): Buffer =>
+  gunzipSync(readFileSync(join(binding.storeDir, `segment-${segmentId}.jsonl.gz`)));
 
 trimDescribe("trim planning", () => {
   test("a ledger exactly at the ceiling is left alone and no operation begins", async () => {
@@ -262,7 +265,7 @@ trimDescribe("a trim that stops before the rename", () => {
 
   test("a file already at the prefix's fixed path defers the trim and is left byte for byte", async () => {
     const hook = hookAt("preparing", (binding, catalog) => {
-      writeFileSync(join(binding.storeDir, `segment-${catalog.pendingTrim()!.prefixObjectId}.jsonl`), "foreign prefix");
+      writeFileSync(prefixPathOf(binding, catalog.pendingTrim()!.prefixObjectId), "foreign prefix");
     });
     const staged = stage({ checkpoint: hook.checkpoint });
     Object.assign(hook.state, staged);
@@ -290,7 +293,7 @@ trimDescribe("a trim that stops before the rename", () => {
     let corrupt = true;
     const hook = hookAt("prefix-sealed", (binding, catalog) => {
       if (!corrupt) return;
-      const fd = openSync(join(binding.storeDir, `segment-${catalog.pendingTrim()!.prefixObjectId}.jsonl`), "r+");
+      const fd = openSync(prefixPathOf(binding, catalog.pendingTrim()!.prefixObjectId), "r+");
       try { writeSync(fd, "X", 100); } finally { closeSync(fd); }
     });
     const staged = stage({ checkpoint: hook.checkpoint });
@@ -426,7 +429,7 @@ trimDescribe("a prefix that gains a second link after staging", () => {
     const hook = { binding: undefined as BoundArchiveBinding | undefined, catalog: undefined as ArchiveCatalog | undefined };
     const staged = stage({
       checkpoint: name => {
-        if (name === "prefix-sealed") linkSync(join(hook.binding!.storeDir, `segment-${hook.catalog!.pendingTrim()!.prefixObjectId}.jsonl`), join(fixture.home, "alias.jsonl"));
+        if (name === "prefix-sealed") linkSync(prefixPathOf(hook.binding!, hook.catalog!.pendingTrim()!.prefixObjectId), join(fixture.home, "alias.jsonl"));
       },
     });
     Object.assign(hook, staged);

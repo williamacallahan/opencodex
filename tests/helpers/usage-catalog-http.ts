@@ -1,11 +1,13 @@
 import { expect } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { acquireSpendLedgerOwner, spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
 import { baseProviderLabel } from "../../src/providers/label";
 import { handleManagementAPI } from "../../src/server/management-api";
 import type { OcxConfig } from "../../src/types";
-import { archiveSegmentFileName } from "../../src/usage/archive-binding";
+import { archiveSegmentFileName, resolveStoreSegmentPath } from "../../src/usage/archive-binding";
+import { isCompressedArchivePath } from "../../src/usage/archive-gzip";
 import { activateFencedLedgerAppends, appendFencedLedgerRow, heldLedgerAppendsDrained } from "../../src/usage/ledger-append";
 import type { PersistedUsageEntry } from "../../src/usage/log";
 import { runCatalogTotals, runLedgerTrim, settleLedgerTrim } from "../../src/usage/ledger-retention";
@@ -21,6 +23,7 @@ export const HOUR = 3_600_000;
 export const FIRST_AT = Date.UTC(2026, 10, 1, 8, 30);
 export const WINDOW = { since: Date.UTC(2026, 10, 1), until: Date.UTC(2026, 10, 9) };
 export const segmentName = archiveSegmentFileName;
+export const trimmedSegmentName = (segmentId: string): string => archiveSegmentFileName(segmentId, { compressed: true });
 
 export const attempt = (ordinal: number, fields: Record<string, unknown>): Record<string, unknown> =>
   ({ ordinal, adapter: "openai-responses", status: 200, durationMs: 100, sendCount: 1, recoveryKinds: [], usageStatus: "reported", ...fields });
@@ -60,7 +63,11 @@ export async function appendRows(from: number, count: number): Promise<void> {
   await heldLedgerAppendsDrained();
 }
 
-export const prefixOf = (fixture: TrimHome, segmentId: string): string => readFileSync(join(fixture.storeDir, segmentName(segmentId)), "utf8");
+export const prefixOf = (fixture: TrimHome, segmentId: string): string => {
+  const path = resolveStoreSegmentPath(fixture.storeDir, segmentId);
+  const raw = readFileSync(path);
+  return isCompressedArchivePath(path) ? gunzipSync(raw).toString("utf8") : raw.toString("utf8");
+};
 
 /** Take the home's lease back if the test gave it up, then build and attach one segment's totals on the real worker. */
 export async function attachTotals(fixture: TrimHome, segmentId: string): Promise<void> {

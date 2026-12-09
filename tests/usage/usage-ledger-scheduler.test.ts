@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as archiveQuery from "../../src/usage/archive-query";
 import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { readArchiveListing } from "../../src/usage/archive-query";
 import { appendFencedLedgerRow, deactivateFencedLedgerAppends, freezeLedgerAppends, heldLedgerAppends, heldLedgerAppendsDrained, resumeLedgerAppends } from "../../src/usage/ledger-append";
 import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage/ledger-append-io";
@@ -107,7 +108,10 @@ async function listed(): Promise<Awaited<ReturnType<typeof readArchiveListing>>>
 
 async function segmentBytes(): Promise<Buffer[]> {
   const { segments } = await listed();
-  return segments.filter(entry => entry.catalog).sort((a, b) => a.catalog!.raw.epoch - b.catalog!.raw.epoch).map(entry => readFileSync(entry.path));
+  return segments
+    .filter(entry => entry.catalog)
+    .sort((a, b) => a.catalog!.raw.epoch - b.catalog!.raw.epoch)
+    .map(entry => entry.compressed ? gunzipSync(readFileSync(entry.path)) : readFileSync(entry.path));
 }
 /** A second process takes the lease only once every reference in this one is gone. */
 async function secondProcessAcquires(): Promise<string> {

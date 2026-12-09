@@ -30,13 +30,38 @@ export function assertCanonicalObjectId(id: string): string {
   return id;
 }
 
+import { ARCHIVE_GZIP_SUFFIX } from "./archive-gzip";
+
 /** The one name an archived prefix has inside the store directory, fixed by its object id. */
-export const archiveSegmentFileName = (objectId: string): string => `segment-${assertCanonicalObjectId(objectId)}.jsonl`;
+export const archiveSegmentFileName = (objectId: string, options?: { compressed?: boolean }): string =>
+  `segment-${assertCanonicalObjectId(objectId)}.jsonl${options?.compressed ? ARCHIVE_GZIP_SUFFIX : ""}`;
 /** The object id a store entry named like a segment claims, or undefined for any other name. */
 export const archiveSegmentIdOf = (name: string): string | undefined => {
-  const id = name.startsWith("segment-") && name.endsWith(".jsonl") ? name.slice(8, -6) : undefined;
-  return id !== undefined && isCanonicalObjectId(id) ? id : undefined;
+  if (!name.startsWith("segment-")) return undefined;
+  const suffix = name.endsWith(`.jsonl${ARCHIVE_GZIP_SUFFIX}`)
+    ? `.jsonl${ARCHIVE_GZIP_SUFFIX}`
+    : name.endsWith(".jsonl")
+      ? ".jsonl"
+      : undefined;
+  if (!suffix) return undefined;
+  const id = name.slice(8, -suffix.length);
+  return isCanonicalObjectId(id) ? id : undefined;
 };
+/** Resolve an existing store segment filename on disk, preferring `.jsonl.gz` and falling back to `.jsonl`. */
+export function resolveStoreSegmentFileName(storeDir: string, objectId: string): string {
+  const compressed = archiveSegmentFileName(objectId, { compressed: true });
+  try {
+    lstatSync(join(storeDir, compressed), { bigint: true });
+    return compressed;
+  } catch (error) {
+    if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return archiveSegmentFileName(objectId);
+    }
+    throw error;
+  }
+}
+export const resolveStoreSegmentPath = (storeDir: string, objectId: string): string =>
+  join(storeDir, resolveStoreSegmentFileName(storeDir, objectId));
 /** The one name a segment's totals object has in the store directory: its own namespace, never the legacy `usage-archive/` files. */
 export const catalogTotalsFileName = (segmentId: string): string => `totals-${assertCanonicalObjectId(segmentId)}.json`;
 /** Whether a store entry is named like an object this store creates: a segment prefix or a totals object. */

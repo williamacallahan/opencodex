@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, fstatSync, readFileSync, renameSync, statSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
 import { servingThreadLease } from "../../src/usage/archive-lease";
 import { activateFencedLedgerAppends, appendFencedLedgerRow, deactivateFencedLedgerAppends, fencedLedgerAppendsActive, freezeLedgerAppends, heldLedgerAppends, heldLedgerAppendsDrained } from "../../src/usage/ledger-append";
@@ -72,7 +73,7 @@ trimDescribe("runLedgerTrim", () => {
     await heldLedgerAppendsDrained();
 
     const successor = readFileSync(fixture.ledger);
-    const prefix = readFileSync(join(binding.storeDir, `segment-${outcome.publication.segment.segmentId}.jsonl`));
+    const prefix = gunzipSync(readFileSync(join(binding.storeDir, `segment-${outcome.publication.segment.segmentId}.jsonl.gz`)));
     expect(Buffer.concat([prefix, successor]).equals(Buffer.concat([original, Buffer.from(live.join("") + after)]))).toBe(true);
     // Rows that arrived after the cut sit in the successor, and the live rows fit well inside the fenced allowance.
     expect(successor.length - after.length).toBeLessThanOrEqual(SUCCESSOR_LIMIT);

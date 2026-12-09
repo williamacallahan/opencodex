@@ -2,21 +2,22 @@
  * Names and identity of the usage archive's files: the segments a ledger trim writes, and the
  * hourly totals file built beside each one.
  *
- * A segment is `<first row UTC>_<ledger inode>-<cut offset>.jsonl` and holds bytes `[0, cut)` of the
- * ledger file that inode named. A completed trim publishes the new ledger through a rename, so every
- * published segment comes from a different file and covers rows no other published segment holds.
- * Earlier builds also left copies: several segments of one file, and a segment named with the live
- * ledger's inode and first row. Nothing on disk tells a published segment from a crashed copy of the
- * same bytes, so {@link countedArchiveSegments} counts neither and reports both.
+ * A segment is `<first row UTC>_<ledger inode>-<cut offset>.jsonl` (or `.jsonl.gz` once compressed)
+ * and holds uncompressed bytes `[0, cut)` of the ledger file that inode named. A completed trim publishes
+ * the new ledger through a rename, so every published segment comes from a different file and covers rows
+ * no other published segment holds. Earlier builds also left copies: several segments of one file, and a
+ * segment named with the live ledger's inode and first row. Nothing on disk tells a published segment from a
+ * crashed copy of the same bytes, so {@link countedArchiveSegments} counts neither and reports both.
  */
 import { readSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir } from "../config";
 
 const ROW_READ_CHUNK_BYTES = 1024 * 1024;
-const SEGMENT_SUFFIX = ".jsonl";
+export const SEGMENT_SUFFIX = ".jsonl";
+export const COMPRESSED_SEGMENT_SUFFIX = ".jsonl.gz";
 const TOTALS_SUFFIX = ".hourly.json";
-const SEGMENT_NAME = /^([^_/\\]+)_(\d+)-(\d+)\.jsonl$/;
+const SEGMENT_NAME = /^([^_/\\]+)_(\d+)-(\d+)\.jsonl(\.gz)?$/;
 const TIME_LABEL = /^(\d{4}-\d{2}-\d{2}T)(\d{2})-(\d{2})-(\d{2}(?:\.\d+)?Z)$/;
 /** Names a segment whose cut span holds no row with a usable timestamp, in place of the row time. */
 const UNTIMED_SEGMENT_MARKER = "untimed";
@@ -29,8 +30,10 @@ export interface ArchiveSegmentName {
   label: string;
   /** Exact decimal inode of the ledger file the segment was cut from. */
   ino: string;
-  /** The cut offset, which is also the segment's byte length. */
+  /** The uncompressed cut offset, which is also the segment's uncompressed byte length. */
   bytes: number;
+  /** Whether the segment on disk is gzip-compressed (`.jsonl.gz`). */
+  compressed: boolean;
 }
 
 let archiveGeneration = 0;
@@ -52,25 +55,52 @@ export function usageArchiveDirectory(configDir = getConfigDir()): string {
   return join(configDir, "usage-archive");
 }
 
+export const isCompressedArchiveSegmentName = (name: string): boolean => name.endsWith(COMPRESSED_SEGMENT_SUFFIX);
+
+/** Strip `.jsonl.gz` or `.jsonl` from a segment filename, returning undefined if neither suffix matches. */
+export function archiveSegmentStem(name: string): string | undefined {
+  if (name.endsWith(COMPRESSED_SEGMENT_SUFFIX)) return name.slice(0, -COMPRESSED_SEGMENT_SUFFIX.length);
+  if (name.endsWith(SEGMENT_SUFFIX)) return name.slice(0, -SEGMENT_SUFFIX.length);
+  return undefined;
+}
+
 export function parseArchiveSegmentName(name: string): ArchiveSegmentName | undefined {
   const match = SEGMENT_NAME.exec(name);
   if (!match) return undefined;
   const bytes = Number(match[3]);
-  return Number.isSafeInteger(bytes) ? { name, label: match[1]!, ino: match[2]!, bytes } : undefined;
+  return Number.isSafeInteger(bytes)
+    ? { name, label: match[1]!, ino: match[2]!, bytes, compressed: match[4] !== undefined }
+    : undefined;
 }
 
-export function archiveSegmentName(label: string, ino: string, bytes: number): string {
-  return `${label}_${ino}-${bytes}${SEGMENT_SUFFIX}`;
+export function archiveSegmentName(label: string, ino: string, bytes: number, options?: { compressed?: boolean }): string {
+  const suffix = options?.compressed ? COMPRESSED_SEGMENT_SUFFIX : SEGMENT_SUFFIX;
+  return `${label}_${ino}-${bytes}${suffix}`;
 }
 
-/** The hourly totals file that belongs to a segment: the same name with `.hourly.json` for `.jsonl`. */
+/** The hourly totals file that belongs to a segment: the same stem with `.hourly.json` for `.jsonl` or `.jsonl.gz`. */
 export function archiveTotalsName(segmentName: string): string {
-  return `${segmentName.slice(0, -SEGMENT_SUFFIX.length)}${TOTALS_SUFFIX}`;
+  const stem = archiveSegmentStem(segmentName);
+  return stem !== undefined ? `${stem}${TOTALS_SUFFIX}` : `${segmentName}${TOTALS_SUFFIX}`;
 }
 
-/** The segment a totals file belongs to, or undefined when the name is not a totals file. */
-export function segmentNameOfTotals(name: string): string | undefined {
-  return name.endsWith(TOTALS_SUFFIX) ? `${name.slice(0, -TOTALS_SUFFIX.length)}${SEGMENT_SUFFIX}` : undefined;
+/** Both candidate segment names `[compressed, uncompressed]` for a totals filename, or undefined if not a totals file. */
+export function segmentCandidateNamesOfTotals(name: string): readonly [string, string] | undefined {
+  if (!name.endsWith(TOTALS_SUFFIX)) return undefined;
+  const stem = name.slice(0, -TOTALS_SUFFIX.length);
+  return [`${stem}${COMPRESSED_SEGMENT_SUFFIX}`, `${stem}${SEGMENT_SUFFIX}`];
+}
+
+/** The segment a totals file belongs to, preferring whichever exists in `present`, or undefined when not a totals file. */
+export function segmentNameOfTotals(name: string, present?: ReadonlySet<string>): string | undefined {
+  const candidates = segmentCandidateNamesOfTotals(name);
+  if (!candidates) return undefined;
+  const [compressed, uncompressed] = candidates;
+  if (present) {
+    if (present.has(compressed)) return compressed;
+    if (present.has(uncompressed)) return uncompressed;
+  }
+  return uncompressed;
 }
 
 /** The instant a time label names, or undefined for an untimed label. */
@@ -180,8 +210,17 @@ export function countedArchiveSegments<T extends ArchiveSegmentName>(
   segments: readonly T[],
   live: LiveLedgerHead | null,
 ): { counted: T[]; ambiguous: T[] } {
-  const byInode = new Map<string, T[]>();
+  // Collapse dual `.jsonl` + `.jsonl.gz` entries for the same `(label, ino, bytes)` stem during migration, preferring compressed.
+  const canonical = new Map<string, T>();
   for (const segment of segments) {
+    const key = `${segment.label}\0${segment.ino}\0${segment.bytes}`;
+    const existing = canonical.get(key);
+    if (!existing || (!existing.compressed && segment.compressed)) {
+      canonical.set(key, segment);
+    }
+  }
+  const byInode = new Map<string, T[]>();
+  for (const segment of canonical.values()) {
     const group = byInode.get(segment.ino);
     if (group) group.push(segment);
     else byInode.set(segment.ino, [segment]);

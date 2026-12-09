@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection } from "../server/request-log-terminal-status";
+import { isCompressedArchivePath, streamGunzipFd } from "./archive-gzip";
 import {
   currentUsageLogRevision,
   exactFileIdentity,
@@ -43,6 +44,8 @@ export interface ScanUsageLedgerOptions {
   expectedProcessedThroughDigest?: string;
   /** Test seam for forcing byte boundaries; production always uses the 1 MiB default. */
   chunkBytes?: number;
+  /** Override gzip auto-detection (`.gz` path suffix). Useful when scanning via `borrowedFd`. */
+  compressed?: boolean;
 }
 
 export interface UsageLedgerScanResult {
@@ -56,6 +59,8 @@ export interface UsageLedgerScanResult {
   /** Rows skipped after exceeding USAGE_LEDGER_MAX_LINE_BYTES. */
   oversizedRows: number;
   bytesRead: number;
+  /** Total uncompressed payload bytes of the scanned file/stream (equals `revision.size` when uncompressed). */
+  uncompressedBytes: number;
   /** Absolute byte offset immediately after the last handled LF. */
   processedThroughBytes: number;
   /** SHA-256 over at most the last 64 KiB ending at processedThroughBytes. */
@@ -322,6 +327,7 @@ export async function scanUsageLedgerCooperatively(
         tornSuffix: false,
         oversizedRows: 0,
         bytesRead: 0,
+        uncompressedBytes: 0,
         processedThroughBytes: 0,
         processedThroughDigest: createHash("sha256").digest("hex"),
         lastAnomalyRowStart: null,
@@ -329,6 +335,8 @@ export async function scanUsageLedgerCooperatively(
     }
     throw error;
   }
+
+  const compressed = options.compressed ?? isCompressedArchivePath(path);
 
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const chunk = Buffer.allocUnsafe(chunkBytes);
@@ -349,6 +357,8 @@ export async function scanUsageLedgerCooperatively(
   const pendingTail = new RollingByteWindow(USAGE_LEDGER_BOUNDARY_DIGEST_BYTES);
   let pendingLineBytes = 0;
 
+  let decompressedTotal = 0;
+
   try {
     const openedRevision = revisionFromStat(path, fd, fstatSync(fd));
     const scanEnd = openedRevision.size;
@@ -356,14 +366,14 @@ export async function scanUsageLedgerCooperatively(
     if (options.expectedIdentityKey && options.expectedIdentityKey !== openedIdentityKey) {
       throw rebuildRequired("identity_mismatch");
     }
-    if (scanEnd < startAtBytes) throw rebuildRequired("shrink");
-    if (startAtBytes > 0) {
+    if (!compressed && scanEnd < startAtBytes) throw rebuildRequired("shrink");
+    if (!compressed && startAtBytes > 0) {
       const preceding = Buffer.allocUnsafe(1);
       const read = readSync(fd, preceding, 0, 1, startAtBytes - 1);
       if (read !== 1) throw rebuildRequired("shrink");
       if (preceding[0] !== 0x0a) throw rebuildRequired("boundary_mismatch");
     }
-    if (options.expectedProcessedThroughDigest !== undefined) {
+    if (!compressed && options.expectedProcessedThroughDigest !== undefined) {
       captureRangeIntoWindow(
         fd,
         Math.max(0, startAtBytes - USAGE_LEDGER_BOUNDARY_DIGEST_BYTES),
@@ -397,81 +407,132 @@ export async function scanUsageLedgerCooperatively(
       parsedRows += 1;
     };
 
-    for (let position = startAtBytes; position < scanEnd;) {
-      throwIfAborted(options.signal);
-      const chunkStart = position;
-      const requested = Math.min(chunk.byteLength, scanEnd - position);
-      const read = readSync(fd, chunk, 0, requested, position);
-      if (read === 0) throw rebuildRequired("shrink");
-      position += read;
-      bytesRead += read;
-      bytesSinceYield += read;
-      capturedHash.update(chunk.subarray(0, read));
+    const completeLineAt = (absoluteLfOffset: number): void => {
+      linesSinceYield += 1;
+      const rowStartBytes = processedThroughBytes;
+      processedThroughBytes = absoluteLfOffset + 1;
+      if (pendingLineBytes + 1 >= USAGE_LEDGER_BOUNDARY_DIGEST_BYTES) {
+        committedTail.reset();
+      }
+      committedTail.appendWindow(pendingTail);
+      committedTail.appendByte(0x0a);
+      pendingTail.reset();
+      pendingLineBytes = 0;
+      if (droppingOversizedLine) {
+        droppingOversizedLine = false;
+        lastAnomalyRowStart = rowStartBytes;
+      } else {
+        publishLine(rowStartBytes);
+      }
+      lineLength = 0;
+    };
 
-      let cursor = 0;
-      while (cursor < read) {
-        const newline = chunk.indexOf(0x0a, cursor);
-        const segmentEnd = newline >= 0 && newline < read ? newline : read;
-        const segmentLength = segmentEnd - cursor;
-
-        if (segmentLength > 0) {
-          pendingTail.append(chunk, cursor, segmentEnd);
-          pendingLineBytes = Math.min(
-            USAGE_LEDGER_BOUNDARY_DIGEST_BYTES,
-            pendingLineBytes + segmentLength,
-          );
+    const consumeSliceSegment = (source: Buffer, cursor: number, segmentEnd: number): void => {
+      const segmentLength = segmentEnd - cursor;
+      if (segmentLength > 0) {
+        pendingTail.append(source, cursor, segmentEnd);
+        pendingLineBytes = Math.min(
+          USAGE_LEDGER_BOUNDARY_DIGEST_BYTES,
+          pendingLineBytes + segmentLength,
+        );
+      }
+      if (!droppingOversizedLine) {
+        if (lineLength + segmentLength > USAGE_LEDGER_MAX_LINE_BYTES) {
+          oversizedRows += 1;
+          droppingOversizedLine = true;
+          lineLength = 0;
+        } else if (segmentLength > 0) {
+          source.copy(line, lineLength, cursor, segmentEnd);
+          lineLength += segmentLength;
         }
+      }
+    };
 
-        if (!droppingOversizedLine) {
-          if (lineLength + segmentLength > USAGE_LEDGER_MAX_LINE_BYTES) {
-            oversizedRows += 1;
-            droppingOversizedLine = true;
-            lineLength = 0;
-          } else if (segmentLength > 0) {
-            chunk.copy(line, lineLength, cursor, segmentEnd);
-            lineLength += segmentLength;
+    if (compressed) {
+      let lastSkippedByte = -1;
+      let boundaryVerified = startAtBytes === 0;
+      await streamGunzipFd({
+        fd,
+        scanEnd,
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.chunkBytes !== undefined ? { chunkBytes: options.chunkBytes } : {}),
+        onCompressedChunk: compressedSlice => {
+          capturedHash.update(compressedSlice);
+        },
+        onChunk: decompressed => {
+          let cursor = 0;
+          if (decompressedTotal < startAtBytes) {
+            const skip = startAtBytes - decompressedTotal;
+            if (decompressed.length <= skip) {
+              if (decompressed.length > 0) lastSkippedByte = decompressed[decompressed.length - 1]!;
+              decompressedTotal += decompressed.length;
+              return;
+            }
+            lastSkippedByte = decompressed[skip - 1]!;
+            decompressedTotal += skip;
+            cursor = skip;
+          }
+          if (!boundaryVerified) {
+            boundaryVerified = true;
+            if (lastSkippedByte !== 0x0a) throw rebuildRequired("boundary_mismatch");
+          }
+          const sliceStart = decompressedTotal - cursor;
+          decompressedTotal += decompressed.length - cursor;
+          bytesRead += decompressed.length - cursor;
+          while (cursor < decompressed.length) {
+            const newline = decompressed.indexOf(0x0a, cursor);
+            const segmentEnd = newline >= 0 && newline < decompressed.length ? newline : decompressed.length;
+            consumeSliceSegment(decompressed, cursor, segmentEnd);
+            if (newline < 0 || newline >= decompressed.length) break;
+            completeLineAt(sliceStart + newline);
+            cursor = newline + 1;
+          }
+        },
+      });
+      if (!boundaryVerified) {
+        throw rebuildRequired("shrink");
+      }
+    } else {
+      for (let position = startAtBytes; position < scanEnd;) {
+        throwIfAborted(options.signal);
+        const chunkStart = position;
+        const requested = Math.min(chunk.byteLength, scanEnd - position);
+        const read = readSync(fd, chunk, 0, requested, position);
+        if (read === 0) throw rebuildRequired("shrink");
+        position += read;
+        bytesRead += read;
+        bytesSinceYield += read;
+        capturedHash.update(chunk.subarray(0, read));
+
+        let cursor = 0;
+        while (cursor < read) {
+          const newline = chunk.indexOf(0x0a, cursor);
+          const segmentEnd = newline >= 0 && newline < read ? newline : read;
+          consumeSliceSegment(chunk, cursor, segmentEnd);
+          if (newline < 0 || newline >= read) break;
+          completeLineAt(chunkStart + newline);
+          cursor = newline + 1;
+          // Bytes do not bound normalization/aggregation time on a busy host. Let
+          // network callbacks, timers and cancellation run even within the final chunk.
+          // Only elapsed time triggers this yield: a row count here would yield several
+          // times per chunk of cheap rows and slow a cold scan (the chunk boundary below
+          // keeps the row limit). setTimeout, unlike setImmediate, lets due timers run.
+          if (performance.now() - lastYieldAt >= MAX_SCAN_SLICE_MS) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+            throwIfAborted(options.signal);
+            lastYieldAt = performance.now();
+            bytesSinceYield = 0;
+            linesSinceYield = 0;
           }
         }
 
-        if (newline < 0 || newline >= read) break;
-        linesSinceYield += 1;
-        const rowStartBytes = processedThroughBytes;
-        processedThroughBytes = chunkStart + newline + 1;
-        if (pendingLineBytes + 1 >= USAGE_LEDGER_BOUNDARY_DIGEST_BYTES) {
-          committedTail.reset();
-        }
-        committedTail.appendWindow(pendingTail);
-        committedTail.appendByte(0x0a);
-        pendingTail.reset();
-        pendingLineBytes = 0;
-        if (droppingOversizedLine) {
-          droppingOversizedLine = false;
-          lastAnomalyRowStart = rowStartBytes;
-        } else {
-          publishLine(rowStartBytes);
-        }
-        lineLength = 0;
-        cursor = newline + 1;
-        // Bytes do not bound normalization/aggregation time on a busy host. Let
-        // network callbacks, timers and cancellation run even within the final chunk.
-        // Only elapsed time triggers this yield: a row count here would yield several
-        // times per chunk of cheap rows and slow a cold scan (the chunk boundary below
-        // keeps the row limit). setTimeout, unlike setImmediate, lets due timers run.
-        if (performance.now() - lastYieldAt >= MAX_SCAN_SLICE_MS) {
+        if (position < scanEnd
+          && (bytesSinceYield >= USAGE_LEDGER_READ_CHUNK_BYTES || linesSinceYield >= 1_000)) {
           await new Promise<void>(resolve => setTimeout(resolve, 0));
-          throwIfAborted(options.signal);
           lastYieldAt = performance.now();
           bytesSinceYield = 0;
           linesSinceYield = 0;
         }
-      }
-
-      if (position < scanEnd
-        && (bytesSinceYield >= USAGE_LEDGER_READ_CHUNK_BYTES || linesSinceYield >= 1_000)) {
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
-        lastYieldAt = performance.now();
-        bytesSinceYield = 0;
-        linesSinceYield = 0;
       }
     }
 
@@ -502,7 +563,7 @@ export async function scanUsageLedgerCooperatively(
       const capturedDigest = capturedHash.digest("hex");
       const verifiedDigest = await digestRangeCooperatively(
         fd,
-        startAtBytes,
+        compressed ? 0 : startAtBytes,
         scanEnd,
         line,
         options.signal,
@@ -530,6 +591,7 @@ export async function scanUsageLedgerCooperatively(
       tornSuffix,
       oversizedRows,
       bytesRead,
+      uncompressedBytes: compressed ? decompressedTotal : scanEnd,
       processedThroughBytes,
       processedThroughDigest,
       lastAnomalyRowStart,

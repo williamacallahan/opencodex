@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test";
 import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import type { BoundArchiveBinding } from "../../src/usage/archive-catalog";
 import {
   activateFencedLedgerAppends,
@@ -331,7 +332,7 @@ trimDescribe("a real trim, a kill in the journal apply, and the real resolution 
     expect(final.exitCode).toBe(0);
 
     const [segment] = fixture.durable(binding, catalog => catalog.publishedSegments());
-    const prefix = readFileSync(join(fixture.storeDir, `segment-${segment!.segmentId}.jsonl`));
+    const prefix = gunzipSync(readFileSync(join(fixture.storeDir, `segment-${segment!.segmentId}.jsonl.gz`)));
     const expected = [...Array.from({ length: 1300 }, (_, index) => `r${index}`), "r1299"];
     expect([...idsIn(prefix), ...idsIn(readFileSync(fixture.ledger))]).toEqual(expected);
     expect(journalFiles()).toEqual([]);

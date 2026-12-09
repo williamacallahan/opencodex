@@ -19,7 +19,8 @@ import { usageLogPath } from "./log";
 export const livePathOf = (binding: BoundArchiveBinding): string => usageLogPath(binding.home);
 /** The prefix of `usage.jsonl.` is reserved: uninstall preserves everything under it. */
 export const successorPathOf = (binding: BoundArchiveBinding, objectId: string): string => join(binding.home, `usage.jsonl.${assertCanonicalObjectId(objectId)}`);
-export const prefixPathOf = (binding: BoundArchiveBinding, objectId: string): string => join(binding.storeDir, archiveSegmentFileName(objectId));
+export const prefixPathOf = (binding: BoundArchiveBinding, objectId: string): string =>
+  join(binding.storeDir, archiveSegmentFileName(objectId, { compressed: true }));
 
 export const liveIdentityOf = (binding: BoundArchiveBinding, stat: BigIntStats): LiveIdentity => ({
   ...identityOf(stat), mount: binding.identities.home.mount,
@@ -106,6 +107,7 @@ export function removeOwnedObjects(binding: BoundArchiveBinding, operation: Pend
   const mayUnlink = (): boolean => cleanup.lease.home === binding.home && cleanup.lease.held();
   const outcomes = [
     removeIfOwned(prefixPathOf(binding, operation.prefixObjectId), operation.prefixObject, cleanup, mayUnlink),
+    removeIfOwned(join(binding.storeDir, archiveSegmentFileName(operation.prefixObjectId)), operation.prefixObject, cleanup, mayUnlink),
     removeIfOwned(successorPathOf(binding, operation.successorObjectId), operation.successorObject, cleanup, mayUnlink),
   ];
   syncDirectory(binding.storeDir);

@@ -1,10 +1,12 @@
 # Usage archive reads
 
 Earlier builds' ledger trim moved the oldest rows of `usage.jsonl` into
-`<config>/usage-archive/<first row UTC>_<ledger inode>-<cut offset>.jsonl` segments; that trim was
-replaced by the catalog-backed trim scheduled below, and [Dashboard Surfaces And Usage](dashboard-and-usage.md#usage-accounting)
-owns the write path. This doc owns what reads the archive. Segment names, the duplicate rule, and
-the head-row label live in `src/usage/archive-segments.ts`.
+`<config>/usage-archive/<first row UTC>_<ledger inode>-<cut offset>.jsonl[.gz]` segments (`bytes` is always
+the uncompressed cut offset); that trim was replaced by the catalog-backed trim scheduled below, and
+[Dashboard Surfaces And Usage](dashboard-and-usage.md#usage-accounting) owns the write path. This doc owns
+what reads the archive. Segment names, compression pairing, the duplicate rule, and the head-row label live in
+`src/usage/archive-segments.ts`, with bounded gzip/gunzip streaming in `src/usage/archive-gzip.ts` and atomic
+legacy segment migration in `src/usage/archive-compress.ts`.
 
 The hub serves inference on the same event loop that answers these reads, so the governing rule
 here is that no request turn does work proportional to the archive's size.
@@ -69,7 +71,7 @@ pass (`src/server/usage-archive-totals-schedule.ts`: four segments per pass, a m
 the owner reaches `idle`) stays, and a stop closes the queue (`catalogTotalsAdmitted`) so no build is submitted after it. Every
 timer sleeps in slices of at most 12 hours and rechecks its due time. A resolution is owed after `trim-unresolved`,
 `cutover-uncertain`, an uncertain `beginTrim` result, a dead worker, `attempt-timeout`, `operation-unresolved` or an abort with objects left, and runs before any
-trim or expiry pass; a pass that comes due meanwhile is armed again when the proof returns. A confirmed journal loss fences at
+trim or expiry pass; a pass that comes due meanwhile is armed again when the proof returns. `runLedgerTrim` writes newly cut catalog segments compressed as `segment-<uuid>.jsonl.gz` (recording uncompressed byte lengths and SHA-256 digests in the catalog, verified by round-trip streaming gunzip), while readers remain backward-compatible with uncompressed `segment-<uuid>.jsonl` objects. On a bound home, the scheduler also runs a bounded pass (`migrateNextLegacyArchiveSegment`, one legacy segment per tick, updating or building `.hourly.json` and verifying exact uncompressed length and SHA-256 before unlinking `.jsonl`) until no uncompressed legacy segments remain. A confirmed journal loss fences at
 once (`setLedgerAppenderListener`, which also reports a refreeze). Only the last stop cancels a running trim: clearing the limit lets it finish, and withdraws
 the expiry pass's own permission cell, which stops further retirements but not a deletion already recorded. Expiry (`runArchiveExpiry`, which
 reads its own clock) runs a minute after startup proof, then every 24 hours from one timer slot (cleared before it is set, so a

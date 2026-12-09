@@ -6,8 +6,9 @@
 import { closeSync, fstatSync, lstatSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import {
-  archiveSegmentFileName, catalogTotalsFileName, identityOf, sameIdentity, type ArchiveRefusalReason, type FileIdentity,
+  catalogTotalsFileName, identityOf, resolveStoreSegmentPath, sameIdentity, type ArchiveRefusalReason, type FileIdentity,
 } from "./archive-binding";
+import { isCompressedArchivePath } from "./archive-gzip";
 import { ArchiveCatalogError, inspectArchiveBinding, openArchiveCatalog, type ArchiveCatalog, type BoundArchiveBinding } from "./archive-catalog";
 import type { AttachedTotals, CatalogTotalsRecord } from "./archive-catalog-totals";
 import { ArchiveTrimError, type LiveState, type PublishedSegment } from "./archive-catalog-trim";
@@ -213,12 +214,13 @@ export function assertArchiveCatalogViewCurrent(view: ArchiveCatalogView): void 
 
 /** What an open descriptor must still be: a regular single-link file on the store's device with the recorded identity, length and revision, and the one its name resolves to. */
 function matchesRecorded(
-  fd: number, path: string, store: BigIntStats, recorded: { identity: FileIdentity; bytes: number; revision: string },
+  fd: number, path: string, store: BigIntStats, recorded: { identity: FileIdentity; bytes: number; revision: string; compressed?: boolean },
 ): boolean {
   const stat = fstatSync(fd, { bigint: true });
   const named = lstatOrNothing(path);
+  const recordedSize = recorded.compressed ? Number(recorded.revision.split(":")[0]) : recorded.bytes;
   return stat.isFile() && stat.nlink === 1n && stat.dev === store.dev && sameIdentity(recorded.identity, identityOf(stat))
-    && Number(stat.size) === recorded.bytes && revisionOf(stat) === recorded.revision
+    && Number(stat.size) === recordedSize && revisionOf(stat) === recorded.revision
     && named !== undefined && named.isFile() && named.dev === stat.dev && named.ino === stat.ino;
 }
 
@@ -240,11 +242,16 @@ const isMissing = (error: unknown): boolean => error !== null && typeof error ==
  * object under a reader: an exclusive holder is "changed" (retry), and a platform without `flock` is "unavailable".
  */
 export async function withVerifiedArchiveObject<T>(
-  binding: BoundArchiveBinding, object: PublishedSegment | AttachedTotals, read: (fd: number) => Promise<T>,
+  binding: BoundArchiveBinding, object: PublishedSegment | AttachedTotals, read: (fd: number, path: string) => Promise<T>,
 ): Promise<T | undefined> {
   if (object.revision === undefined) return undefined;
-  const recorded = { identity: object.identity, bytes: object.bytes, revision: object.revision };
-  const path = join(binding.storeDir, "phase" in object ? catalogTotalsFileName(object.segmentId) : archiveSegmentFileName(object.segmentId));
+  const path = "phase" in object
+    ? join(binding.storeDir, catalogTotalsFileName(object.segmentId))
+    : resolveStoreSegmentPath(binding.storeDir, object.segmentId);
+  const recorded = {
+    identity: object.identity, bytes: object.bytes, revision: object.revision,
+    compressed: !("phase" in object) && isCompressedArchivePath(path),
+  };
   const store = verifiedStore(binding);
   if (!store) return undefined;
   let fd: number;
@@ -258,7 +265,7 @@ export async function withVerifiedArchiveObject<T>(
     const lock = tryFileFlock(fd, "shared");
     if (lock !== "locked") throw new ArchiveCatalogViewError(lock === "contended" ? "changed" : "unavailable");
     if (!matchesRecorded(fd, path, store, recorded)) return undefined;
-    const result = await read(fd);
+    const result = await read(fd, path);
     return matchesRecorded(fd, path, store, recorded) ? result : undefined;
   } finally {
     closeSync(fd);
@@ -280,7 +287,9 @@ export function openArchiveObjectForExpiry(binding: BoundArchiveBinding, deletio
   if (!("revision" in recorded) || recorded.revision === undefined) return { kind: "unverified" };
   const store = verifiedStore(binding);
   if (!store) return { kind: "unverified" };
-  const path = join(binding.storeDir, object === "raw" ? archiveSegmentFileName(deletion.raw.segmentId) : catalogTotalsFileName(deletion.raw.segmentId));
+  const path = object === "raw"
+    ? resolveStoreSegmentPath(binding.storeDir, deletion.raw.segmentId)
+    : join(binding.storeDir, catalogTotalsFileName(deletion.raw.segmentId));
   let fd: number;
   try {
     fd = openReadOnly(path);
@@ -291,7 +300,10 @@ export function openArchiveObjectForExpiry(binding: BoundArchiveBinding, deletio
   let handedOver = false;
   try {
     const lock = tryFileFlock(fd, "exclusive");
-    if (lock === "locked" && matchesRecorded(fd, path, store, { identity: recorded.identity, bytes: recorded.bytes, revision: recorded.revision })) {
+    if (lock === "locked" && matchesRecorded(fd, path, store, {
+      identity: recorded.identity, bytes: recorded.bytes, revision: recorded.revision,
+      compressed: object === "raw" && isCompressedArchivePath(path),
+    })) {
       handedOver = true;
       return { kind: "locked", fd, path };
     }

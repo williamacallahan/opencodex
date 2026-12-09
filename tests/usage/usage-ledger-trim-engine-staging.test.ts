@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { closeSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { activateFencedLedgerAppends, appendFencedLedgerRow, deactivateFencedLedgerAppends, freezeLedgerAppends, heldLedgerAppendsDrained, resumeLedgerAppends } from "../../src/usage/ledger-append";
 import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage/ledger-append-io";
 import type { ArchiveCatalog, BoundArchiveBinding } from "../../src/usage/archive-catalog";
@@ -61,7 +62,7 @@ async function publish(input: TrimInput, catalog: ArchiveCatalog): Promise<Buffe
   if (outcome.kind !== "published") throw new Error(JSON.stringify(outcome));
   resumeLedgerAppends(fence, openLedgerSuccessor(fixture.ledger));
   await heldLedgerAppendsDrained();
-  return Buffer.concat([readFileSync(join(bound.storeDir, `segment-${outcome.publication.segment.segmentId}.jsonl`)), readFileSync(fixture.ledger)]);
+  return Buffer.concat([gunzipSync(readFileSync(join(bound.storeDir, `segment-${outcome.publication.segment.segmentId}.jsonl.gz`))), readFileSync(fixture.ledger)]);
 }
 
 trimDescribe("a staging file whose record fails is removed by the code that created it", () => {
