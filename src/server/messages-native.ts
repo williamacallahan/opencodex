@@ -568,13 +568,15 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         : `${scope} have reached their usage limit${date ? `; the first one resets at ${date}` : ""}`;
       finishLog(429, error.message);
       const response = markProxyError(fail(429, message, "rate_limit_error"), date === undefined ? undefined : "usage");
-      const advice = error.retryAfterSeconds !== null ? formatClientRetryAfter(error.retryAfterSeconds) : undefined;
-      if (advice !== undefined) response.headers.set("retry-after", advice);
       // A spent usage window whose reset is unknown or more than 300 s away is final for this
       // attempt (same rule as formatUsageLimitReachedResponse); a transient hold is unchanged.
-      if (error.usageLimit !== null && (date === undefined || (reset as number) - Date.now() > 300_000)) {
-        response.headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
-      }
+      const final = error.usageLimit !== null && (date === undefined || (reset as number) - Date.now() > 300_000);
+      // A final refusal advises its reset, not the hold's own deadline: a Fable hold lapses after
+      // 30 minutes for revalidation, so its deadline told a pool spent for days to retry in ~28m.
+      const advice = final && date !== undefined ? formatClientRetryAfter(Math.ceil(((reset as number) - Date.now()) / 1000))
+        : error.retryAfterSeconds !== null ? formatClientRetryAfter(error.retryAfterSeconds) : undefined;
+      if (advice !== undefined) response.headers.set("retry-after", advice);
+      if (final) response.headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
       return response;
     }
     if (error instanceof OAuthAccountPausedError) return markProxyError(fail(403, publicOAuthAuthenticationErrorMessage(error), "permission_error"), publicOAuthErrorPresentation(error));

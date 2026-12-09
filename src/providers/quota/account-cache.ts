@@ -19,7 +19,7 @@ import { getProviderRegistryEntry } from "../registry";
 import { getProviderQuotaReportCache, hasQuotaRows, routingEvidence, setProviderQuotaReportCache } from "./report-cache";
 import { isCanonicalCommandCodeBaseUrl, isCanonicalKimiCodeBaseUrl } from "./vendor-probes-key";
 import { isWeeklyAllowancePercent, type AccountQuotaMode, type ProviderQuota, type ProviderQuotaWindow, type QuotaFailureCode } from "../quota-types";
-import type { OcxConfig, OcxProviderConfig } from "../../types";
+import type { OcxProviderConfig } from "../../types";
 import { nativeHarnessOnly } from "../../lib/native-harness";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../antigravity-quota-identity";
 import { stripAntigravityClaudeQuota } from "../antigravity-window-family";
@@ -407,6 +407,30 @@ export function recordAnthropicAccountQuotaObservation(
   const stored = getCachedProviderAccountQuota(instance, accountId);
   if (stored && stored.updatedAt >= observed.updatedAt) return false;
   mergeAnthropicObservedQuota(instance, accountId, key, observed);
+  persistAccountQuotaCache();
+  return true;
+}
+
+/**
+ * Record one model family's window another reader measured. Its freshness is judged against the
+ * stored window of that family, not the account row: every served response advances the row,
+ * so an account still serving other models would refuse every relayed family reading as stale.
+ */
+export function recordAnthropicFamilyQuotaObservation(
+  instance: AnthropicInstanceId,
+  accountId: string,
+  window: ProviderQuotaWindow & { passiveObservedAt: number },
+  writerGeneration: number,
+): boolean {
+  const key = accountCacheKey(instance, accountId);
+  if (!mayCommitAccountQuotaKey(key, writerGeneration)) return false;
+  const stored = getCachedProviderAccountQuota(instance, accountId);
+  const prior = stored?.customWindows?.find(row => row.scope === "model" && row.label === window.label);
+  if (prior?.passiveObservedAt !== undefined && prior.passiveObservedAt >= window.passiveObservedAt) return false;
+  // The row's clock never moves back: the window carries its own observation time.
+  mergeAnthropicObservedQuota(instance, accountId, key, {
+    updatedAt: Math.max(stored?.updatedAt ?? 0, window.passiveObservedAt), customWindows: [window],
+  });
   persistAccountQuotaCache();
   return true;
 }

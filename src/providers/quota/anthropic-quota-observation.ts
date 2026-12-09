@@ -16,7 +16,7 @@ import { anthropicRoutingFor, type AnthropicQuotaWindow } from "../../oauth/anth
 import { getAccountSet } from "../../oauth/store";
 import type { AnthropicInstanceId } from "../anthropic-instance-id";
 import type { ProviderQuota, ProviderQuotaWindow } from "../quota-types";
-import { recordAnthropicAccountQuotaObservation } from "./account-cache";
+import { recordAnthropicAccountQuotaObservation, recordAnthropicFamilyQuotaObservation } from "./account-cache";
 
 /**
  * `recorded`: the reading replaced the stored one. `stale`: the stored reading is as new or newer.
@@ -31,7 +31,8 @@ const SHARED_WINDOWS = [
   { window: "weekly", percent: "weeklyPercent", resetAt: "weeklyResetAt", spanMs: 7 * 24 * HOUR_MS },
 ] as const satisfies readonly { window: AnthropicQuotaWindow; percent: keyof ProviderQuota; resetAt: keyof ProviderQuota; spanMs: number }[];
 
-type ParsedObservation = { email: string; quota: ProviderQuota; open: Set<AnthropicQuotaWindow> };
+type FableWindow = ProviderQuotaWindow & { passiveObservedAt: number };
+type ParsedObservation = { email: string; quota: ProviderQuota; open: Set<AnthropicQuotaWindow>; fable?: FableWindow };
 
 function parseObservation(raw: unknown, now: number): ParsedObservation | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -52,17 +53,17 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
     quota[shared.resetAt] = resetAt;
     if (percent < 100) open.add(shared.window);
   }
+  let fable: FableWindow | undefined;
   const fablePercent = entry.fablePercent;
   const fableResetAt = entry.fableResetAt;
   if (fablePercent !== undefined || fableResetAt !== undefined) {
     if (typeof fablePercent !== "number" || !Number.isFinite(fablePercent) || fablePercent < 0 || fablePercent > 100
       || typeof fableResetAt !== "number" || !(fableResetAt > observedAt && fableResetAt <= observedAt + 7 * 24 * HOUR_MS)) return null;
     // A spent window holds the seat for Fable as a 429's `7d_oi` rejection does; an open one lifts that hold.
-    const fable: ProviderQuotaWindow = { label: "Fable", scope: "model", percent: fablePercent, passiveObservedAt: observedAt,
+    fable = { label: "Fable", scope: "model", percent: fablePercent, passiveObservedAt: observedAt,
       resetAt: fableResetAt, ...(fablePercent >= 100 ? { rejected: true as const } : {}) };
-    quota.customWindows = [fable];
   }
-  return quota.weeklyPercent === undefined && quota.fiveHourPercent === undefined ? null : { email, quota, open };
+  return quota.weeklyPercent === undefined && quota.fiveHourPercent === undefined ? null : { email, quota, open, ...(fable ? { fable } : {}) };
 }
 
 /**
@@ -82,9 +83,11 @@ export function recordAnthropicQuotaObservations(
     const holders = accounts.filter(account => account.credential.email?.trim().toLowerCase() === parsed.email);
     if (holders.length !== 1) return "unknown_account";
     const accountId = holders[0]!.id;
-    if (!recordAnthropicAccountQuotaObservation(instance, accountId, parsed.quota, writerGeneration)) return "stale";
-    if (parsed.quota.customWindows) anthropicModelQuotaFor(instance).observeAnthropicFamilyQuota(accountId, parsed.quota.customWindows, parsed.quota.updatedAt);
-    anthropicRoutingFor(instance).clearAnthropicAccountCooldownForReading(accountId, parsed.quota.updatedAt, parsed.open);
-    return "recorded";
+    const shared = recordAnthropicAccountQuotaObservation(instance, accountId, parsed.quota, writerGeneration);
+    // The family window has its own clock: an account serving other models keeps advancing the shared row.
+    const family = parsed.fable !== undefined && recordAnthropicFamilyQuotaObservation(instance, accountId, parsed.fable, writerGeneration);
+    if (family) anthropicModelQuotaFor(instance).observeAnthropicFamilyQuota(accountId, [parsed.fable!], parsed.fable!.passiveObservedAt);
+    if (shared) anthropicRoutingFor(instance).clearAnthropicAccountCooldownForReading(accountId, parsed.quota.updatedAt, parsed.open);
+    return shared || family ? "recorded" : "stale";
   });
 }

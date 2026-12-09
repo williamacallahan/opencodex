@@ -128,6 +128,23 @@ test("a relayed Fable reading holds a spent seat for Fable only, and a newer ope
   expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual(["spent-seat"]);
 });
 
+test("a Fable reading lands on an account whose row a newer served response already advanced", async () => {
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  const weeklyResetAt = now + 20 * HOUR;
+  // The account kept serving Opus after cswap read it: the shared row is newer than the reading.
+  setCachedProviderAccountQuotaForTests("anthropic", "spent-seat", { weeklyPercent: 60, weeklyResetAt, updatedAt: now - 30_000 });
+  const reading = (observedAt: number, fablePercent: number) =>
+    ({ email: SPENT, observedAt, weeklyPercent: 50, weeklyResetAt, fablePercent, fableResetAt: now + 30 * HOUR });
+
+  expect((await relay([reading(now - 120_000, 100)])).statuses).toEqual(["recorded"]);
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")).toMatchObject({ weeklyPercent: 60, updatedAt: now - 30_000 });
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual(["other-seat"]);
+  // The same reading sent again, or an older one, changes nothing.
+  expect((await relay([reading(now - 120_000, 100), reading(now - 180_000, 0)])).statuses).toEqual(["stale", "stale"]);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual(["other-seat"]);
+});
+
 test("malformed, future-dated and unmatched entries change nothing", async () => {
   const now = Date.now();
   const weeklyResetAt = now + 20 * HOUR;

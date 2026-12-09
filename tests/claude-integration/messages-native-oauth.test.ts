@@ -1037,6 +1037,25 @@ test("a pool whose every account refuses on spent quota answers the usage limit 
   expect(row.protocolTrace?.mode).toBe("native");
 });
 
+test("a pool whose every account refuses on a spent Fable window advises the Fable reset, not the 30-minute revalidation", async () => {
+  await seed(2);
+  const config = fixtureConfig();
+  config.anthropicAccountPool = { enabled: true };
+  const resetSeconds = Math.floor(Date.now() / 1000) + 3 * 86_400;
+  config.providers.anthropic!.fetch = (async (input, init) => {
+    sent.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+    return Response.json({ type: "error", error: { type: "rate_limit_error", message: "fixture fable spent" } }, {
+      status: 429,
+      headers: { "anthropic-ratelimit-unified-7d_oi-status": "rejected", "anthropic-ratelimit-unified-7d_oi-reset": String(resetSeconds) },
+    });
+  }) as typeof fetch;
+  await send(config, { ...BODY, model: "claude-fable-5-2", stream: false });
+  const { response, text } = await send(config, { ...BODY, model: "claude-fable-5-2", stream: false });
+  expect(response.status).toBe(429);
+  expect(JSON.parse(text).error.message).toBe("Every account that can serve this model has reached its usage limit. Wait for a reset or choose another model (retry in ~3d).");
+  expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(2 * 86_400);
+});
+
 test("a pool usage limit that resets within five minutes stays retryable", async () => {
   await seed(2);
   const config = fixtureConfig();

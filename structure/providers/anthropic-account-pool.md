@@ -477,7 +477,9 @@ Regression coverage: `tests/adapters/anthropic/anthropic-pool-usage-limit.test.t
 `src/providers/quota/anthropic-family-headers.ts` attributes 7d_oi only to fixture-confirmed
 Fable 5 models. It preserves independent shared and model windows, including rejection-only
 family evidence only on HTTP 429, without advancing the usage-probe clock. Other response
-statuses retain soft utilization without creating a hard family refusal.
+statuses retain soft utilization without creating a hard family refusal. A relayed Fable reading
+at 100 (`quota-observations`, above) is the one other source of a hard family refusal; its freshness
+is judged against the stored Fable window, not the account row every served response advances.
 `src/oauth/anthropic-model-quota.ts` reads shared 5h/weekly and only the requested family's scoped weekly. Manual, affinity,
 strategy, reactive selection and physical dispatch use that model. A family-only refusal
 preserves unrelated sessions and account-wide health. Numeric thresholds stay soft: zero
