@@ -8,6 +8,7 @@ let answers: { address: string; family: number }[] = [];
 let dnsCalls = 0;
 mock.module("node:dns/promises", () => ({ lookup: async () => { dnsCalls++; return answers; } }));
 const { providerOutboundGet, providerOutboundPost, ProviderOutboundPolicyError } = await import("../../src/lib/provider-outbound");
+const { resetDestinationDnsCacheForTests } = await import("../../src/lib/destination-policy");
 const target = "https://opencode.ai/zen/v1/models";
 const fake = { address: "fdfe:dcba:9876::1", family: 6 };
 const body = '{"project":"mihomo-fixture"}';
@@ -27,6 +28,8 @@ for (const method of ["GET", "POST"] as const) {
     Object.assign(process.env, env);
     answers = dns;
     dnsCalls = 0;
+    // Provider URLs cache positive lookups for 30 s; every case asks the same host with its own answers.
+    resetDestinationDnsCacheForTests();
     let pinnedCalls = 0;
     let fetchCalls = 0;
     const originalFetch = globalThis.fetch;
