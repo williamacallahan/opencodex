@@ -60,6 +60,8 @@ import {
 import { quotaPoolAccountRef, readQuotaPoolIdentity, type QuotaPoolIdentity } from "./identity";
 import { pooledWindows, type PooledAccountInput } from "./pooled";
 import { codexCapacityWeight } from "../providers/codex-capacity";
+import { emailMaskingEnabled, maskedAccountLabel } from "../lib/privacy";
+import { accountHeadroom, pooledFamilyHeadroom } from "./headroom";
 
 const VERSION = packageVersion("0.0.0");
 const SHORT_BURST_MAX_SECONDS = 6 * 3600;
@@ -235,7 +237,13 @@ interface TrackedAccount {
   pool: PooledAccountInput;
 }
 
-function codexAccounts(identity: QuotaPoolIdentity, accounts: Awaited<ReturnType<typeof listCodexAuthAccountsSnapshot>>["accounts"], now: number): TrackedAccount[] {
+/** The alias, else a masked email; never an unmasked address, whatever the dashboard's masking setting. */
+function displayLabel(alias: string | undefined, email: string | undefined, emailAlreadyMasked: boolean): string | undefined {
+  if (alias?.trim()) return alias.trim();
+  return maskedAccountLabel(email) ?? (emailAlreadyMasked && email?.includes("@") ? email : undefined);
+}
+
+function codexAccounts(identity: QuotaPoolIdentity, accounts: Awaited<ReturnType<typeof listCodexAuthAccountsSnapshot>>["accounts"], now: number, emailsMasked: boolean): TrackedAccount[] {
   const provider = OPENAI_CODEX_PROVIDER_ID;
   return accounts.map(dto => {
     const source: QuotaPoolSource = latestCodexQuotaObservationSource(dto.id) === "response-header" ? "header" : "measured";
@@ -249,6 +257,9 @@ function codexAccounts(identity: QuotaPoolIdentity, accounts: Awaited<ReturnType
       windows,
     };
     if (typeof dto.logLabel === "string" && ACCOUNT_LOG_LABEL_RE.test(dto.logLabel)) account.label = dto.logLabel;
+    // The snapshot's email follows the masking setting: masked already, or the stored address.
+    const shown = displayLabel(dto.alias, dto.email, emailsMasked);
+    if (shown) account.displayLabel = shown;
     if (typeof dto.plan === "string" && dto.plan.trim()) account.plan = dto.plan.trim();
     // A plan-excluded account and a duplicate of the main login are outside automatic routing.
     const eligible = !dto.paused && dto.needsReauth !== true && dto.selectionExcludedReason === undefined;
@@ -267,10 +278,12 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
     const quota = getCachedProviderAccountQuota(provider, row.id);
     const entry = accountQuotaCache.get(accountCacheKey(provider, row.id));
     const windows = quota ? providerQuotaWindows(quota, "measured", now) : [];
+    const shown = displayLabel(row.alias, row.credential.email, false);
     const account: QuotaPoolAccount = {
       provider,
       accountRef: quotaPoolAccountRef(identity, provider, row.id),
       label: oauthAccountLogLabel(row.id, provider),
+      ...(shown ? { displayLabel: shown } : {}),
       state: accountState({ reauth: row.needsReauth === true, paused: row.paused === true, windows }),
       windows,
     };
@@ -333,7 +346,7 @@ async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: Qu
     let poolFromRows = true;
     if (codexPool && name === OPENAI_CODEX_PROVIDER_ID) {
       tracked = true;
-      rows = codexAccounts(identity, codex, now);
+      rows = codexAccounts(identity, codex, now, emailMaskingEnabled(config));
     } else if (provider.adapter === "claude-cli") {
       tracked = true;
       rows = claudeCliAccounts(identity, name, deps, now);
@@ -349,9 +362,12 @@ async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: Qu
     const windows = poolFromRows && (rows.length > 0 || provider.adapter === "claude-cli")
       ? pooledWindows(rows.map(row => row.pool), now)
       : report ? providerQuotaWindows(report.quota, reportSource(report), now) : [];
+    for (const row of rows) Object.assign(row.account, accountHeadroom(name, row.account.windows));
     const pooled: QuotaPoolProvider["pooled"] = { windows };
     const next = nextResetAt(windows);
     if (next) pooled.nextResetAt = next;
+    const familyRemaining = pooledFamilyHeadroom(rows.map(row => ({ eligible: row.pool.eligible, account: row.account })));
+    if (familyRemaining) pooled.familyRemainingPercent = familyRemaining;
     providers.push({ provider: name, accounts: rows.map(row => row.account), pooled });
   }
   return {

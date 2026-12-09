@@ -8,10 +8,12 @@
 import type { AccountQuota } from "./codex-quota-utils";
 import type { TKey } from "./i18n/en";
 import { quotaWindows, resetTimestamp } from "./pages/tray-data";
-import { accountQuotaFromReport, type ProviderQuotaReportView } from "./provider-workspace/report";
+import { accountQuotaFromReport, type ProviderQuotaAccountHeadroom, type ProviderQuotaReportView } from "./provider-workspace/report";
 import { pinnedProviderRank } from "./provider-workspace/catalog";
 import { isAntigravityClaudeWindow, isAntigravityGeminiWindow } from "../../src/providers/antigravity-window-family";
 
+/** The detail lists accounts with more than this share of their capacity left. */
+export const QUOTA_SUMMARY_ACCOUNT_LEFT_PERCENT = 10;
 export const QUOTA_SUMMARY_WARN_PERCENT = 70;
 export const QUOTA_SUMMARY_CRITICAL_PERCENT = 90;
 
@@ -35,14 +37,23 @@ export interface QuotaSummaryWindow {
   severity: QuotaSummarySeverity;
 }
 
+export interface QuotaSummaryAccount {
+  label: string;
+  remainingPercent: number;
+}
+
 export interface QuotaSummaryRow {
   provider: string;
+  /** A sub-limit of another row's provider (Fable of Anthropic): it sorts and links with that provider. */
+  subsetOf?: string;
   label: string;
   headline: QuotaSummaryWindow;
   windows: QuotaSummaryWindow[];
   updatedAt?: number;
   observed: boolean;
   severity: QuotaSummarySeverity;
+  /** Present when the hub reported account capacity: those above the threshold, most left first. */
+  accounts?: QuotaSummaryAccount[];
 }
 
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -170,6 +181,31 @@ function pickHeadline(windows: QuotaSummaryWindow[], now: number, antigravity = 
   return headline ?? windows.find(window => window.unknownBudget);
 }
 
+function accountsAbove(accounts: ProviderQuotaAccountHeadroom[] | undefined, left: (row: ProviderQuotaAccountHeadroom) => number | undefined):
+  QuotaSummaryAccount[] | undefined {
+  if (!accounts) return undefined;
+  return accounts.flatMap(row => {
+    const remainingPercent = left(row);
+    return remainingPercent !== undefined && remainingPercent > QUOTA_SUMMARY_ACCOUNT_LEFT_PERCENT ? [{ label: row.label, remainingPercent }] : [];
+  }).sort((a, b) => b.remainingPercent - a.remainingPercent || a.label.localeCompare(b.label));
+}
+
+/** The Fable chip: a sub-set of Anthropic's capacity, right after the Claude chip. */
+function fableRow(parent: QuotaSummaryRow, report: ProviderQuotaReportView): QuotaSummaryRow | undefined {
+  if (!report.fable) return undefined;
+  const severity = quotaSeverity(report.fable.usedPercent);
+  const headline: QuotaSummaryWindow = {
+    id: "fable", label: "Fable", percent: report.fable.usedPercent, severity,
+    ...(report.fable.resetAt !== undefined ? { resetAt: report.fable.resetAt } : {}),
+  };
+  const accounts = accountsAbove(report.accounts, row => row.fableRemainingPercent);
+  return {
+    provider: `${parent.provider}/fable`, subsetOf: parent.provider, label: "Fable", headline, windows: [headline],
+    ...(parent.updatedAt !== undefined ? { updatedAt: parent.updatedAt } : {}),
+    observed: parent.observed, severity, ...(accounts ? { accounts } : {}),
+  };
+}
+
 /**
  * Build one summary row per provider that reported at least one measured window.
  * `reports` is the map produced by `freshQuotaReportsFromResponse`, so stale probes are
@@ -188,7 +224,8 @@ export function buildQuotaSummary(
     const windows = summaryWindows(quota, antigravity);
     const headline = pickHeadline(windows, now, antigravity);
     if (!headline) continue;
-    rows.push({
+    const accounts = accountsAbove(report.accounts, row => row.remainingPercent);
+    const row: QuotaSummaryRow = {
       provider,
       label: report.label?.trim() || displayName(provider),
       headline,
@@ -196,7 +233,12 @@ export function buildQuotaSummary(
       ...(finite(report.updatedAt) ? { updatedAt: report.updatedAt } : {}),
       observed: report.observed === true,
       severity: headline.severity,
-    });
+      ...(accounts ? { accounts } : {}),
+    };
+    rows.push(row);
+    const fable = fableRow(row, report);
+    if (fable) rows.push(fable);
   }
-  return rows.sort((a, b) => pinnedProviderRank(a.provider) - pinnedProviderRank(b.provider));
+  // A stable sort: a sub-set row keeps its place right after its provider's row.
+  return rows.sort((a, b) => pinnedProviderRank(a.subsetOf ?? a.provider) - pinnedProviderRank(b.subsetOf ?? b.provider));
 }

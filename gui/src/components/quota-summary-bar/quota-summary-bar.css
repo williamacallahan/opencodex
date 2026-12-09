@@ -273,6 +273,43 @@
   color: var(--red);
 }
 
+/* Accounts with capacity left: one rule above, rows set like the window table's. */
+.quota-summary-accounts {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.quota-summary-accounts-head,
+.quota-summary-accounts-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-caption);
+}
+
+.quota-summary-accounts-list {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.quota-summary-accounts-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+}
+
+.quota-summary-account-name {
+  overflow-wrap: anywhere;
+}
+
+.quota-summary-account-left {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .quota-summary-popover-foot {
   display: flex;
   flex-wrap: wrap;

@@ -37,9 +37,15 @@ export interface QuotaPoolAccount {
   /** Opaque, stable for this install, never an email or a raw account id (see identity.ts). */
   accountRef: string;
   label?: string;
+  /** The alias, else the masked email the dashboard's Accounts page shows; display only. */
+  displayLabel?: string;
   plan?: string;
   state: QuotaPoolAccountState;
   windows: QuotaPoolWindow[];
+  /** Capacity left (0-100): 100 minus the fullest current window that gates every model. */
+  remainingPercent?: number;
+  /** Capacity left per model scope (`family:fable`), never above `remainingPercent`. */
+  familyRemainingPercent?: Record<string, number>;
   /** A closed `QuotaFailureCode`; never upstream text. */
   failure?: string;
 }
@@ -47,7 +53,13 @@ export interface QuotaPoolAccount {
 export interface QuotaPoolProvider {
   provider: string;
   accounts: QuotaPoolAccount[];
-  pooled: { windows: QuotaPoolWindow[]; headroom?: number; nextResetAt?: string };
+  pooled: {
+    windows: QuotaPoolWindow[];
+    headroom?: number;
+    nextResetAt?: string;
+    /** Mean of the routable accounts' `familyRemainingPercent` per model scope. */
+    familyRemainingPercent?: Record<string, number>;
+  };
 }
 
 export interface QuotaPool {

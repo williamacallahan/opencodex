@@ -1,0 +1,58 @@
+/**
+ * Capacity left per account and per model scope, from the account windows the pool already holds.
+ *
+ * An account's remaining capacity is 100 minus the fullest window that gates every model it serves;
+ * an exhausted window leaves 0. A model scope (`family:fable`) is a sub-limit of that account, so its
+ * remaining capacity is the smaller of its own and the account's: an account whose shared week is
+ * spent serves no Fable however much of the Fable allowance it shows. A pooled average of the scoped
+ * windows alone reads exactly that wrong (2026-12-09: Fable averaged 74% used while every account
+ * that still had Fable allowance had spent its week).
+ *
+ * Pure: the caller passes windows already mapped and filtered to current readings (`assemble.ts`
+ * drops a window whose reset has passed), so a reading taken after a usage-limit reset wins.
+ */
+import { isAntigravityClaudeWindow } from "../providers/antigravity-window-family";
+import type { QuotaPoolAccount, QuotaPoolWindow } from "./contract";
+
+const ANTIGRAVITY_PROVIDER = "google-antigravity";
+
+function left(window: QuotaPoolWindow): number | undefined {
+  if (window.exhausted === true) return 0;
+  return window.usedPercent === undefined ? undefined : Math.max(0, Math.min(100, 100 - window.usedPercent));
+}
+
+/** Antigravity's headline is its Gemini pool; its Claude windows describe another model family. */
+function gates(provider: string, window: QuotaPoolWindow): boolean {
+  return window.scopeModel === undefined && !(provider === ANTIGRAVITY_PROVIDER && isAntigravityClaudeWindow(window));
+}
+
+export function accountHeadroom(provider: string, windows: readonly QuotaPoolWindow[]):
+  Pick<QuotaPoolAccount, "remainingPercent" | "familyRemainingPercent"> {
+  const gating = windows.filter(window => gates(provider, window)).map(left).filter((value): value is number => value !== undefined);
+  const remainingPercent = gating.length > 0 ? Math.min(...gating) : undefined;
+  const families: Record<string, number> = {};
+  for (const window of windows) {
+    const own = window.scopeModel === undefined ? undefined : left(window);
+    if (own === undefined) continue;
+    families[window.scopeModel!] = Math.min(own, remainingPercent ?? 100);
+  }
+  return {
+    ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+    ...(Object.keys(families).length > 0 ? { familyRemainingPercent: families } : {}),
+  };
+}
+
+/** The mean of the routable accounts' scoped capacity left, per scope; accounts without that scope's reading stay out. */
+export function pooledFamilyHeadroom(accounts: readonly { eligible: boolean; account: QuotaPoolAccount }[]): Record<string, number> | undefined {
+  const sums = new Map<string, { total: number; count: number }>();
+  for (const { eligible, account } of accounts) {
+    if (!eligible) continue;
+    for (const [scope, value] of Object.entries(account.familyRemainingPercent ?? {})) {
+      const sum = sums.get(scope) ?? { total: 0, count: 0 };
+      sum.total += value;
+      sum.count += 1;
+      sums.set(scope, sum);
+    }
+  }
+  return sums.size > 0 ? Object.fromEntries([...sums].map(([scope, { total, count }]) => [scope, total / count])) : undefined;
+}

@@ -294,4 +294,32 @@ describe("quota summary", () => {
     ]);
     expect(highestGemini!.windows.some(window => window.label === "claude-sonnet-4-6")).toBe(false);
   });
+
+  test("Anthropic gets a Fable chip right after Claude, and each lists accounts with more than 10% left", () => {
+    const reports = freshQuotaReportsFromResponse([
+      { provider: "anthropic", label: "Anthropic Claude", updatedAt: now, quota: { weeklyPercent: 72, updatedAt: now },
+        accounts: [
+          { label: "a***a@one.test", remainingPercent: 94, fableRemainingPercent: 94 },
+          { label: "b***b@two.test", remainingPercent: 40, fableRemainingPercent: 0 },
+          { label: "c***c@three.test", remainingPercent: 0, fableRemainingPercent: 0 },
+          { label: "d***d@four.test", remainingPercent: 10, fableRemainingPercent: 10 },
+          { label: "", remainingPercent: 80 },
+          { label: "e***e@five.test", remainingPercent: 140 },
+        ],
+        fable: { usedPercent: 93.7, resetAt: now + 3_600_000 } },
+      { provider: "openai", label: "OpenAI", updatedAt: now, quota: { weeklyPercent: 100, updatedAt: now }, accounts: [{ label: "main", remainingPercent: 0 }] },
+      { provider: "zai", label: "Z.ai", updatedAt: now, quota: { weeklyPercent: 21, updatedAt: now } },
+    ], now);
+    const rows = buildQuotaSummary(reports, name, now);
+    expect(rows.map(row => [row.label, row.subsetOf, formatQuotaPercent(row.headline.percent), row.severity, row.accounts]))
+      .toEqual([
+        ["Anthropic Claude", undefined, "72%", "warn", [{ label: "a***a@one.test", remainingPercent: 94 }, { label: "b***b@two.test", remainingPercent: 40 }]],
+        ["Fable", "anthropic", "93%", "critical", [{ label: "a***a@one.test", remainingPercent: 94 }]],
+        // Reported but none above the threshold: the empty list says so; no report: no section.
+        ["OpenAI", undefined, "100%", "critical", []],
+        ["Z.ai", undefined, "21%", "normal", undefined],
+      ].sort((a, b) => rows.findIndex(row => row.label === a[0]) - rows.findIndex(row => row.label === b[0])));
+    const claude = rows.findIndex(row => row.label === "Anthropic Claude");
+    expect(rows[claude + 1]!.label).toBe("Fable");
+  });
 });

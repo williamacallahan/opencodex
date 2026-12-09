@@ -124,6 +124,8 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
   const popoverRef = useRef<HTMLDivElement>(null);
   const pointerTypeRef = useRef<string>("");
   const popoverId = useId();
+  /** A sub-set chip (Fable) opens its provider's accounts. */
+  const accountsProvider = row.subsetOf ?? row.provider;
   const open = !suppressed && (hovered || focused || tapped);
 
   const close = useCallback(() => {
@@ -179,7 +181,7 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
     // Only a resting mouse pointer needs the detail held shut; a finger has already lifted, and
     // suppressing there would leave nothing to lift it, making the chip inert to later taps.
     if (!viaTouch) setSuppressed(true);
-    openProviderAccounts(row.provider);
+    openProviderAccounts(accountsProvider);
   };
 
   const { headline } = row;
@@ -201,7 +203,7 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
     >
       <a
         ref={chipRef}
-        href={`#${providerAccountsHash(row.provider)}`}
+        href={`#${providerAccountsHash(accountsProvider)}`}
         className={`quota-summary-chip${open ? " quota-summary-chip--open" : ""}`}
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
@@ -246,12 +248,31 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
               ))}
             </tbody>
           </table>
+          {row.accounts && (
+            <div className="quota-summary-accounts">
+              <div className="quota-summary-accounts-head">{t("quotaSummary.accountsLeft")}</div>
+              {row.accounts.length > 0 ? (
+                <ul className="quota-summary-accounts-list">
+                  {row.accounts.map((account, index) => (
+                    <li key={`${account.label}#${index}`}>
+                      <span className="quota-summary-account-name">{account.label}</span>
+                      <span className="quota-summary-account-left">
+                        {t("quotaSummary.accountLeft", { percent: formatQuotaPercent(account.remainingPercent) })}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="quota-summary-accounts-empty">{t("quotaSummary.noAccountsLeft")}</p>
+              )}
+            </div>
+          )}
           <div className="quota-summary-popover-foot">
             {row.updatedAt !== undefined && (
               <span>{t(row.observed ? "quotaSummary.observedAt" : "quotaSummary.dataAt", { time: formatClock(row.updatedAt, locale) })}</span>
             )}
             <a
-              href={`#${providerAccountsHash(row.provider)}`}
+              href={`#${providerAccountsHash(accountsProvider)}`}
               className="quota-summary-popover-link"
               onPointerDown={event => { pointerTypeRef.current = event.pointerType; }}
               onClick={onClick}

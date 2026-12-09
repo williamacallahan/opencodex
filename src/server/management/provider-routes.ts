@@ -1,6 +1,8 @@
 import { contextTierRecordConfigError, modelCapabilitiesConfigError, mergeModelCapabilities } from "../../config/provider-validation";
 import { applyProviderSamplingPatch, applyProviderWindowsPatch } from "./provider-sampling-patch";
 import { computeProviderBatchDiff } from "./provider-batch-diff";
+import { readQuotaPool } from "../../quota-pool/assemble";
+import { reportHeadroom } from "../../quota-pool/report-headroom";
 import { DECLARABLE_HOSTED_TOOL_TYPES } from "../../responses/hosted-tool-policy";
 import { randomUUID } from "node:crypto";
 import { cleanupRemovedGcpCredentials, providerGcpCredentialMarkers, snapshotProviderGcpCredentialMarkers } from "../../providers/gcp-credential-cleanup";
@@ -868,6 +870,9 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
   if (url.pathname === "/api/provider-quotas" && req.method === "GET") {
     const forceRefresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
     const snapshot = await fetchProviderQuotaReports(config, forceRefresh, { staleWhileRevalidate: !forceRefresh });
+    // Per-account capacity for the header detail, from the pool's held readings (a passive read).
+    const pool = await readQuotaPool(config);
+    const heldPool = pool.ok ? pool.pool : undefined;
     const now = Date.now();
     const muse = config.providers["meta-muse"];
     return jsonResponse({
@@ -879,6 +884,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
           ...report,
           quota: credits ? { ...quota, codexCredits: credits } : quota,
           routingQuota: providerRoutingQuota(config, report.provider, now),
+          ...reportHeadroom(heldPool, report.provider),
         };
       }),
     });

@@ -18,6 +18,45 @@ export interface ProviderQuotaReportView {
    */
   observed?: boolean;
   aggregation?: unknown;
+  /** Routable accounts with their capacity left, from the hub's quota pool. */
+  accounts?: ProviderQuotaAccountHeadroom[];
+  /** Anthropic only: the Fable sub-limit across those accounts. */
+  fable?: { usedPercent: number; resetAt?: number };
+}
+
+export interface ProviderQuotaAccountHeadroom {
+  label: string;
+  remainingPercent?: number;
+  fableRemainingPercent?: number;
+}
+
+const percentOrUndefined = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100 ? value : undefined;
+
+/** Accept only well-formed rows; a malformed one is left out rather than shown as 0%. */
+function narrowAccounts(value: unknown): ProviderQuotaAccountHeadroom[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap(raw => {
+    if (!raw || typeof raw !== "object") return [];
+    const row = raw as Record<string, unknown>;
+    if (typeof row.label !== "string" || !row.label.trim()) return [];
+    const remainingPercent = percentOrUndefined(row.remainingPercent);
+    const fableRemainingPercent = percentOrUndefined(row.fableRemainingPercent);
+    return [{
+      label: row.label,
+      ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+      ...(fableRemainingPercent !== undefined ? { fableRemainingPercent } : {}),
+    }];
+  });
+}
+
+function narrowFable(value: unknown): ProviderQuotaReportView["fable"] {
+  if (!value || typeof value !== "object") return undefined;
+  const row = value as Record<string, unknown>;
+  const usedPercent = percentOrUndefined(row.usedPercent);
+  if (usedPercent === undefined) return undefined;
+  const resetAt = typeof row.resetAt === "number" && Number.isFinite(row.resetAt) ? row.resetAt : undefined;
+  return { usedPercent, ...(resetAt !== undefined ? { resetAt } : {}) };
 }
 
 /**
@@ -49,6 +88,8 @@ export function freshQuotaReport(value: unknown, now: number): ProviderQuotaRepo
   if (!("quota" in row)) return null;
   if (row.label !== undefined && typeof row.label !== "string") return null;
   if (row.source !== undefined && typeof row.source !== "string") return null;
+  const accounts = narrowAccounts(row.accounts);
+  const fable = narrowFable(row.fable);
   return {
     ...(typeof row.label === "string" ? { label: row.label } : {}),
     ...(typeof row.source === "string" ? { source: row.source } : {}),
@@ -58,6 +99,8 @@ export function freshQuotaReport(value: unknown, now: number): ProviderQuotaRepo
     // session cache, so an unpropagated flag would drop the row on the next page load.
     ...(observed ? { observed: true } : {}),
     ...(row.aggregation !== undefined ? { aggregation: row.aggregation } : {}),
+    ...(accounts ? { accounts } : {}),
+    ...(fable ? { fable } : {}),
   };
 }
 
