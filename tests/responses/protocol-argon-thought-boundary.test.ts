@@ -16,6 +16,7 @@ import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 // Synthetic protocol markers, not a transcript or an assertion about Argon's live output.
 const THOUGHT = "MARKER_T1MARKER_T2";
@@ -77,6 +78,9 @@ beforeEach(async () => {
   }) as typeof fetch;
 });
 
+// Each served request ends with one prompt-cache line for the Antigravity provider; nothing else is expected.
+const logs = captureConsoleEachTest(["info", "warn"]);
+const CACHE_OUTCOME = /^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=google-antigravity provider_id=google-antigravity namespace=google-antigravity requested_model=google-antigravity\/gemini-4-argon served_model=gemini-4-argon /;
 afterEach(() => {
   try { releaseSpend?.(); }
   finally {
@@ -87,6 +91,7 @@ afterEach(() => {
     codexHome?.restore();
     if (home) removeTreeWithRetry(home);
   }
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], [CACHE_OUTCOME])).toEqual([]);
 });
 
 function frames(text: string): Rec[] {
@@ -199,6 +204,7 @@ async function verify(protocol: Protocol, direct: boolean, mode: typeof modes[nu
     }
     expect(trace?.requestPath).toEqual(direct ? [protocol, "ir", "other"] : [protocol, "responses-internal", "ir", "other"]);
     expect(trace?.responsePath).toEqual(direct ? ["other", "ir", protocol] : ["other", "ir", "responses-internal", protocol]);
+    expect(logs.lines("info").filter(line => CACHE_OUTCOME.test(line))).toHaveLength(1);
   }
 }
 

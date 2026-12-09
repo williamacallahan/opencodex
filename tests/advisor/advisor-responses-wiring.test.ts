@@ -23,13 +23,21 @@ import type { OcxConfig } from "../../src/types";
 import { advisorActivityStore } from "../../src/advisor/activity";
 import { scanEventsForWebSearch } from "../../src/web-search/loop";
 import type { AdapterEvent } from "../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const originalFetch = globalThis.fetch;
 let releaseSpendHome: (() => void) | undefined;
+// The advisor and the web-search loop report each consultation or loop on the warn level.
+const logs = captureConsoleEachTest(["warn"]);
+const consultations = (trigger: string): string[] => logs.lines("warn").filter(line => line.startsWith(`[advisor] consultation ok trigger=${trigger} `));
 afterEach(() => {
   releaseSpendHome?.();
   releaseSpendHome = undefined;
   globalThis.fetch = originalFetch;
+  expect(unexpectedLines(logs.lines("warn"), [
+    /^\[advisor\] consultation ok trigger=(manual|preflight|repair_failure) worker=deepseek-v4 advisor=expert\/gpt-6-astra durationMs=\d+ usage=in=\d+ out=\d+$/,
+    /^\[web-search-loop\] (done — \d+ searche?s?, \d+ iterations?|cancelled — \d+ real searches, \d+ placeholders), \d+ms$/,
+  ])).toEqual([]);
 });
 
 const logCtx = { model: "", provider: "" };
@@ -411,6 +419,8 @@ describe("advisor responses wiring (end-to-end)", () => {
     // 6. The worker continued and produced its own final answer.
     expect(frames.some(frame => frame.event === "response.completed")).toBe(true);
     expect(serialized).toContain("Following the advice");
+    // 7. The operator log carries one consultation line for the one expert call.
+    expect(consultations("manual")).toHaveLength(1);
   });
 
   test.each([true, false])("manual advisor works while the web-search sidecar owns the turn (stream=%s)", async stream => {
@@ -678,6 +688,7 @@ describe("advisor responses wiring (end-to-end)", () => {
       .some(message => JSON.stringify(message.content).includes(ADVISOR_ADVICE))).toBe(false);
     // The client stream stays clean of the advisor machinery.
     expect(JSON.stringify(secondFrames)).not.toContain("opencodex_advisor");
+    expect(consultations("preflight")).toHaveLength(1);
   });
 
   test("preflight fires only once per task across turns", async () => {

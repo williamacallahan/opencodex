@@ -17,6 +17,16 @@ import { CAPABILITIES, capabilityInvocation } from "../../src/cli/capabilities";
 import { codexRestartLines, handleSystemCommand } from "../../src/cli/system-command";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Commands print JSON documents and a few summary lines; a refusal prints `Error: <reason>` and then its usage text.
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+const refusals = (): string[] => logs.lines("error").filter(line => line.startsWith("Error: "));
+afterEach(() => {
+  expect(unexpectedLines(logs.lines("log"), [/^\{[\s\S]*\}$/, /^Provider edit: provider configuration saved\.$/, /^No client catalog refresh was requested by this operation\.$/])).toEqual([]);
+  expect(unexpectedLines(logs.lines("error"), [/^Error: \S/, /^(Usage:|Prices are USD per 1M tokens\.|Price selectors use )[\s\S]*$/, /^ {2,}\S[\s\S]*$/, /^$/])).toEqual([]);
+  expect([...logs.lines("info"), ...logs.lines("warn")]).toEqual([]);
+});
 
 type Recorded = { path: string; method: string; body: unknown };
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -683,6 +693,7 @@ describe("headless GUI parity CLI", () => {
     const runtime = fakeRuntime();
     expect(await handleProviderRuntimeCommand("edit", args, runtime.deps)).toBe(2);
     expect(runtime.requests).toHaveLength(0);
+    expect(refusals()).toEqual([args.length === 2 ? "Error: --xai-chat requires a value" : args[0] === "other" ? "Error: --xai-chat is valid only for provider xai" : "Error: --xai-chat must be on or off"]);
   });
 
   test("provider edit sends only validated Copilot context tiers", async () => {
@@ -693,6 +704,7 @@ describe("headless GUI parity CLI", () => {
     expect(await handleProviderRuntimeCommand("edit", ["github-copilot", "--model-context-tier", "gpt-5.5=wide"], deps)).toBe(2);
     expect(await handleProviderRuntimeCommand("edit", ["openai", "--model-context-tier", "gpt-5.5=default"], deps)).toBe(2);
     expect(requests).toHaveLength(1);
+    expect(refusals()).toEqual(["Error: --model-context-tier must use model=default or model=long_context", "Error: --model-context-tier is valid only for provider github-copilot"]);
   });
 
   test("provider edit --headers sends the parsed block and - clears it", async () => {
@@ -725,6 +737,7 @@ describe("headless GUI parity CLI", () => {
     const bad = fakeRuntime();
     expect(await handleProviderRuntimeCommand("keychain", ["relay", "explode"], bad.deps)).toBe(2);
     expect(bad.requests).toEqual([]);
+    expect(refusals()).toEqual(["Error: unknown keychain action explode"]);
   });
 
   test("provider edit --retain-models sends the csv list and - clears it", async () => {
@@ -755,6 +768,7 @@ describe("headless GUI parity CLI", () => {
     const arrayCode = await handleProviderRuntimeCommand("edit", ["agw", "--headers", '["x-app"]'], arrayRuntime.deps);
     expect(arrayCode).toBe(2);
     expect(arrayRuntime.requests).toEqual([]);
+    expect(refusals()).toEqual(["Error: --headers must be valid JSON", 'Error: --headers must be a JSON object like {"X-Custom":"value"}']);
   });
 
   test("provider edit usage errors redact --headers values", async () => {
@@ -841,6 +855,7 @@ describe("headless GUI parity CLI", () => {
     const rejectedCode = await handleModelsRuntimeCommand("context", ["provider", "openai", "off", "--value", "128_000", "--json"], rejectedRuntime.deps);
     expect(rejectedCode).toBe(2);
     expect(rejectedRuntime.requests).toEqual([]);
+    expect(refusals()).toEqual(["Error: --value can only be used with on"]);
   });
 
   test("combo set parses ordered weighted targets", async () => {
@@ -1197,6 +1212,7 @@ describe("headless GUI parity CLI", () => {
     } finally {
       logSpy.mockRestore();
     }
+    expect(refusals()).toEqual(["Error: describe the delegated work to size"]);
     expect(runtime.requests).toEqual([
       { path: "/api/injection-model/suggest", method: "POST", body: { work: "rename symbols", model: "a/sizer" } },
       { path: "/api/injection-model/suggest", method: "POST", body: { work: "rename symbols" } },
@@ -1366,6 +1382,7 @@ describe("headless GUI parity CLI", () => {
       runtime.deps,
     )).not.toBe(0);
     expect(runtime.requests).toEqual([]);
+    expect(refusals()).toEqual(["Error: --overwrite-conflict applies only to enable"]);
   });
 
   test("a client integration command without its required target fails instead of guessing", async () => {
@@ -1374,6 +1391,7 @@ describe("headless GUI parity CLI", () => {
     expect(await handleClientIntegrationCommand(["enable", "--json"], runtime.deps)).not.toBe(0);
     expect(await handleClientIntegrationCommand(["restore", "--json"], runtime.deps)).not.toBe(0);
     expect(runtime.requests).toEqual([]);
+    expect(refusals()).toEqual(["Error: --client <id> is required", "Error: --op <opId> is required"]);
   });
 
   test("config set validates the complete candidate before the atomic write", async () => {
@@ -1390,6 +1408,7 @@ describe("headless GUI parity CLI", () => {
       expect(JSON.parse(readFileSync(join(home, "config.json"), "utf8")).codexAutoStart).toBe(false);
       expect(await handleConfigCommand(["set", "port", "-1", "--json"])).not.toBe(0);
       expect(JSON.parse(readFileSync(join(home, "config.json"), "utf8")).port).toBe(10100);
+      expect(refusals()).toEqual(["Error: schema_invalid: port: Too small: expected number to be >=0"]);
     } finally {
       if (previous === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previous;
@@ -1420,6 +1439,7 @@ describe("headless GUI parity CLI", () => {
       expect(readFileSync(configPath, "utf8")).toBe(original);
       expect(await handleConfigCommand(["import", importPath, "--yes", "--json"])).not.toBe(0);
       expect(readFileSync(configPath, "utf8")).toBe(original);
+      expect(refusals()).toEqual(Array(2).fill("Error: schema_invalid: appOwnedMemoryBudgetMb: must be an integer from 64 to 4096"));
     } finally {
       if (previous === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previous;
@@ -1662,6 +1682,8 @@ describe("Aside profile integration CLI", () => {
     const runtime = fakeRuntime();
     expect(await handleClientIntegrationCommand(args, runtime.deps)).toBe(2);
     expect(runtime.requests).toHaveLength(0);
+    expect(refusals()).toHaveLength(1);
+    expect(refusals()[0]).toMatch(/^Error: (--profile requires --client aside|--profile must be a nonnegative integer account ID|restore --client requires --profile)$/);
   });
 
   test("unqualified Aside enable remains bulk and reports partial failure as nonzero", async () => {
@@ -1671,6 +1693,7 @@ describe("Aside profile integration CLI", () => {
     }));
     expect(await handleClientIntegrationCommand(["enable", "--client", "aside", "--json"], runtime.deps)).toBe(1);
     expect(runtime.requests[0]).toEqual({ path: "/api/client-integrations/aside/profiles", method: "PUT", body: { enabled: true } });
+    expect(refusals()).toEqual(["Error: one profile refused"]);
   });
 });
 
@@ -1866,4 +1889,5 @@ test("Claude intercept start uses the management POST and preserves refusal exit
   const refused = fakeRuntime(() => Response.json({ ok: false, reason: "port_in_use" }, { status: 409 }));
   expect(await handleClaudeInterceptCommand(["start", "--json"], refused.deps)).not.toBe(0);
   expect(refused.requests).toHaveLength(1);
+  expect(refusals()).toEqual(["Error: Management request failed (409)\nreason: port_in_use"]);
 });

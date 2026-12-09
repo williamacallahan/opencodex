@@ -9,6 +9,7 @@ import { requestPolicyView, resolveApiAuth } from "../../src/server/auth-cors";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const ENV_KEY = "link-env-admission";
 const OTHER_KEY = "link-other-admission";
@@ -112,6 +113,10 @@ async function request(base: string, route: Route, credential?: string, extra?: 
   });
 }
 
+// Starting the server and sending empty POSTs to every route prints operator warnings; the capture
+// is registered before the hook that starts the server so startup output is accounted for too.
+const logs = captureConsoleEachTest(["info", "warn"]);
+const HANDLER_ROUTES = ROUTES.filter(route => route.expectation === "handler-error").map(route => route.path);
 beforeEach(async () => {
   testHome = mkdtempSync(join(tmpdir(), "ocx-link-admission-"));
   process.env.OPENCODEX_HOME = testHome;
@@ -151,6 +156,14 @@ afterEach(async () => {
   else process.env.OPENCODEX_API_AUTH_TOKEN = previous.apiToken;
   if (testHome) await removeTreeAfterBackgroundWork(testHome);
   testHome = "";
+  expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=unknown /])).toEqual([]);
+  expect(unexpectedLines(logs.lines("warn"), [
+    // The test home's path exceeds the unix-socket limit, so the local control listener falls back to TCP.
+    /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+    /^\[opencodex\] Provider model discovery for "mock" threw Error \[urlClass=provider-models, fallback=configured\]\.$/,
+    /^\[openai-provider-migration\] Preserved rollback snapshot at \S+\.bak$/,
+    new RegExp(`^\\[opencodex\\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=bun:via-opencodex route=(${HANDLER_ROUTES.join("|")}) attempt=0 .* status=400 `),
+  ])).toEqual([]);
 });
 
 describe("hub-link admission", () => {
@@ -220,6 +233,12 @@ describe("hub-link admission", () => {
         expect(body.error.message).not.toContain("opencodex API key required");
         expect(body.error.message).not.toContain("Unknown endpoint");
       }
+    }
+    // Each empty POST that reached its handler was refused once with a 400 and logged once; the
+    // token-count route validates before any upstream attempt and logs nothing.
+    for (const path of HANDLER_ROUTES) {
+      const logged = logs.lines("warn").filter(line => line.includes(`route=${path} attempt=`));
+      expect({ path, logged: logged.length }).toEqual({ path, logged: path === "/v1/messages/count_tokens" ? 0 : 1 });
     }
   });
 

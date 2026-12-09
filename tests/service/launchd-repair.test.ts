@@ -51,6 +51,7 @@ import type {
 import { protectedLaunchAgentsDirForTests } from "../../src/lib/test-home-guard";
 import { repoPath } from "../helpers/repo-root";
 import { reportServiceServing } from "../../src/service/health";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 /**
  * Pin OPENCODEX_HOME per case. `buildPlist` reads config through `getConfigDir()`, and when
@@ -64,6 +65,11 @@ import { reportServiceServing } from "../../src/service/health";
  * the next file in the same worker read a home this one deleted.
  */
 const previousOpenCodexHome = process.env.OPENCODEX_HOME;
+const logs = captureConsoleEachTest(["log", "warn"]);
+const ALREADY_LOADED = /^ℹ️ {2}service is already loaded from the current plist; nothing to do\.$/;
+const TOKEN_STORED = /^🔐 Data-plane token taken from OPENCODEX_API_AUTH_TOKEN and stored at \S+\/\.opencodex\/service-api-token \(owner-only\)\.$/;
+const UNVERIFIED_AFTER_LAUNCHCTL = /^⚠️ {2}launchctl accepted the (bootstrap|restart) but the job state could not be verified — /;
+const RESTARTED = /^ℹ️ {2}service restarted \(launchctl kickstart -k gui\/\d+\/com\.opencodex\.proxy\)\.$/;
 beforeEach(() => {
   const home = mkdtempSync(join(tmpdir(), "ocx-launchd-home-"));
   mkdirSync(join(home, ".opencodex"), { recursive: true });
@@ -73,6 +79,8 @@ afterEach(() => {
   setUninstallServiceHooksForTests(null);
   if (previousOpenCodexHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousOpenCodexHome;
+  expect(unexpectedLines(logs.lines("log"), [ALREADY_LOADED, TOKEN_STORED, RESTARTED])).toEqual([]);
+  expect(unexpectedLines(logs.lines("warn"), [UNVERIFIED_AFTER_LAUNCHCTL])).toEqual([]);
 });
 
 type LaunchctlResult = { ok: boolean; stdout: string; stderr: string; status: number | null };
@@ -150,19 +158,6 @@ function renderedPlist(): string {
   return buildPlist(resolvedProxyEnv());
 }
 
-/** Collect `console.log` lines for the one case whose contract IS the printed line. */
-function captureLog(body: () => void): string[] {
-  const lines: string[] = [];
-  const previous = console.log;
-  console.log = (...parts: unknown[]) => { lines.push(parts.join(" ")); };
-  try {
-    body();
-  } finally {
-    console.log = previous;
-  }
-  return lines;
-}
-
 describe("installLaunchd: repair must not be an outage (#4236 defect 1)", () => {
   test("a healthy job loaded from a byte-identical plist is a no-op — launchd is never touched", () => {
     const plistPath = fixturePlist();
@@ -176,6 +171,7 @@ describe("installLaunchd: repair must not be an outage (#4236 defect 1)", () => 
     expect(argv).toEqual([]);
     // And nothing was backed up, because nothing was overwritten.
     expect(existsSync(`${plistPath}.prev`)).toBe(false);
+    expect(logs.lines("log").filter(line => ALREADY_LOADED.test(line))).toHaveLength(1);
   });
 
   test("repair upgrades the launchd resource policy once and preserves it on later repairs", () => {
@@ -369,6 +365,9 @@ describe("installLaunchd: repair must not be an outage (#4236 defect 1)", () => 
             launchctl: again.launchctl, plistPath, probe: loadedCurrent().probe, sleepSync: () => {},
           }).reloaded).toBe(false);
           expect(again.argv).toEqual([]);
+          // Each completed install announced the token it stored; the final no-op announced itself.
+          expect(logs.lines("log").filter(line => TOKEN_STORED.test(line)).length).toBeGreaterThanOrEqual(1);
+          expect(logs.lines("log").filter(line => ALREADY_LOADED.test(line))).toHaveLength(1);
         } finally {
           if (previousToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
           else process.env.OPENCODEX_API_AUTH_TOKEN = previousToken;
@@ -967,6 +966,7 @@ describe("installLaunchd: repair must not be an outage (#4236 defect 1)", () => 
     // would evict a job we cannot prove is down.
     expect(verbs(argv).filter(v => v === "bootstrap")).toHaveLength(1);
     expect(readFileSync(plistPath, "utf8")).toBe(renderedPlist());
+    expect(logs.lines("warn").filter(line => UNVERIFIED_AFTER_LAUNCHCTL.test(line) && line.includes("launchctl could not be run: EPERM"))).toHaveLength(1);
   });
 
   test("a bootstrap that FAILED under an unverifiable state throws without claiming the job is down", () => {
@@ -1137,13 +1137,15 @@ describe("restart restarts, repair stays a no-op (#4249)", () => {
 
   test("restartLaunchdJob verifies with the probe and says what it ran", () => {
     const { argv, launchctl } = recordingLaunchctl({});
-    const logged = captureLog(() => restartLaunchdJob({ launchctl, probe: loadedCurrent().probe }));
+    restartLaunchdJob({ launchctl, probe: loadedCurrent().probe });
+    const logged = logs.lines("log");
 
     expect(verbs(argv)).toEqual(["kickstart"]);
     // One line, naming the exact command, so an operator reading the output can repeat it.
     expect(logged).toHaveLength(1);
     expect(logged[0]).toContain("service restarted (launchctl kickstart -k gui/");
     expect(logged[0]).toContain("/com.opencodex.proxy)");
+    expect(logged[0]).toMatch(RESTARTED);
   });
 
   test("a kickstart whose job is gone afterwards throws instead of claiming a restart", () => {
@@ -1155,18 +1157,12 @@ describe("restart restarts, repair stays a no-op (#4249)", () => {
 
   test("an unverifiable state after the kick warns — a probe that cannot answer is not a failure", () => {
     const { launchctl } = recordingLaunchctl({});
-    const warned: string[] = [];
-    const previous = console.warn;
-    console.warn = (...parts: unknown[]) => { warned.push(parts.join(" ")); };
-    try {
-      // `unknown` is never evidence: EPERM from a non-Aqua context says nothing about the job.
-      restartLaunchdJob({
-        launchctl,
-        probe: scriptedProbe({ state: "unknown", detail: "launchctl could not be run" }).probe,
-      });
-    } finally {
-      console.warn = previous;
-    }
+    // `unknown` is never evidence: EPERM from a non-Aqua context says nothing about the job.
+    restartLaunchdJob({
+      launchctl,
+      probe: scriptedProbe({ state: "unknown", detail: "launchctl could not be run" }).probe,
+    });
+    const warned = logs.lines("warn");
     expect(warned).toHaveLength(1);
     expect(warned[0]).toContain("could not be verified");
   });

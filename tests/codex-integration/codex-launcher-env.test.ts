@@ -7,9 +7,11 @@ import { spawnSync } from "node:child_process";
 import { buildProviderTableBlockForTarget } from "../../src/codex/inject/config-toml";
 import { standaloneCodexRoutingTarget } from "../../src/codex/inject/routing-target";
 import { codexCredentialDestinationIsTrusted } from "../../src/cli/codex-launch-auth";
+import { codexTokenWithheldDiagnostic, type CodexTokenRefusal } from "../../src/cli/codex-launch-diagnostics";
 import { codexLaunchHomeIsOwned } from "../../src/cli/codex-launch-ownership";
 import { resolveTrustedWindowsPowerShellExe } from "../../src/lib/windows-elevation";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsole } from "../helpers/captured-console";
 import { fixturePath } from "../helpers/repo-root";
 import { SPAWN_BUDGET_MS } from "../helpers/test-budget";
 import { createCodexLaunchFixtureRoot, codexLaunchOwnershipTest, codexLaunchProjectRefusalTest, buildCodexPrivateFixtureLaunchEnv as buildCodexLaunchEnv } from "../helpers/codex-launch-private-fixture";
@@ -45,11 +47,24 @@ async function fixture(run: (root: string, home: string) => void | Promise<void>
 }
 
 function launch(base = { ...process.env }) {
-  let reads = 0, reason: string | undefined;
-  const env = buildCodexLaunchEnv(base, {
-    routingKind: "opencodex-local", runtimeAttestation: { origin: "http://127.0.0.1:12199" }, serviceToken: () => { reads++; return token; },
-    credentialDestination: (home, report, proof) => codexCredentialDestinationIsTrusted(home, join(home, "system-namespace-fixture"), r => { reason = r; report?.(r); }, proof),
-  });
+  let reads = 0, reason: CodexTokenRefusal | undefined;
+  const output = captureConsole(["error"]);
+  let env: ReturnType<typeof buildCodexLaunchEnv>;
+  try {
+    env = buildCodexLaunchEnv(base, {
+      routingKind: "opencodex-local", runtimeAttestation: { origin: "http://127.0.0.1:12199" }, serviceToken: () => { reads++; return token; },
+      credentialDestination: (home, report, proof) => codexCredentialDestinationIsTrusted(home, join(home, "system-namespace-fixture"), r => { reason = r; report?.(r); }, proof),
+    });
+  } finally { output.restore(); }
+  // A launch that read the token prints nothing; one that withheld it tells the operator once, naming the reason it recorded.
+  const printed = output.lines("error");
+  if (reads > 0) expect(printed).toEqual([]);
+  else if (reason !== undefined) expect(printed).toEqual([codexTokenWithheldDiagnostic(reason)]);
+  else if (base.OPENCODEX_API_AUTH_TOKEN?.trim()) expect(printed).toEqual([]);
+  else {
+    expect(printed).toHaveLength(1);
+    expect(printed[0]).toStartWith("OpenCodex: automatic service token withheld; ");
+  }
   return { env, reads, reason };
 }
 
@@ -244,8 +259,12 @@ describe("Codex launcher native home and proxy environment", () => {
   test("feature argv cannot enable a bypass-ignoring system proxy", () => fixture(() => {
     for (const args of [["--enable", "respect_system_proxy"], ["--enable=respect_system_proxy"]]) {
       let reads = 0;
-      buildCodexLaunchEnv(process.env, { routingKind: "opencodex-local", runtimeAttestation: { origin: "http://127.0.0.1:12199" }, args, serviceToken: () => { reads++; return token; } });
+      const output = captureConsole(["error"]);
+      try {
+        buildCodexLaunchEnv(process.env, { routingKind: "opencodex-local", runtimeAttestation: { origin: "http://127.0.0.1:12199" }, args, serviceToken: () => { reads++; return token; } });
+      } finally { output.restore(); }
       expect(reads).toBe(0);
+      expect(output.lines("error")).toEqual([codexTokenWithheldDiagnostic("args")]);
     }
   }));
 

@@ -16,10 +16,15 @@ import { captureAdmissionPolicy, inheritAdmissionPolicy } from "../../src/server
 import { parseRequest } from "../../src/responses/parser";
 import { admissionMayUseMeteredComboTargets, admissionScopeDenial, resolveAdmissionModelScope, routeAllowedByScope } from "../../src/server/admission-model-scope";
 import { nativeMessagesToolScopeDenial } from "../../src/server/messages-native-scope";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const originalFetch = globalThis.fetch;
 const caller = { kind: "configured", keyId: "caller", source: "bearer" } as const;
 let release: (() => void) | undefined;
+// Refused and failed consultations are the point of these cases; each prints its combo hops, its
+// upstream failure warnings, and one advisor line, and every request ends with its cache line.
+const logs = captureConsoleEachTest(["info", "warn"]);
+const advisorLines = (): string[] => logs.lines("warn").filter(line => line.startsWith("[advisor] consultation "));
 beforeEach(() => {
   release = acquireOwnedSpendHome();
   clearComboSelectionState();
@@ -32,6 +37,12 @@ afterEach(() => {
   clearComboSelectionState();
   clearComboTargetCooldowns();
   resetSubagentModelFallbackStateForTests();
+  expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=(combo|primary) /])).toEqual([]);
+  expect(unexpectedLines(logs.lines("warn"), [
+    /^\[advisor\] consultation (ok|failed) trigger=preflight worker=m advisor=(combo\/(inner|outer)|primary\/m) durationMs=\d+( usage=in=\d+ out=\d+| error=advisor HTTP (404|503))$/,
+    /^\[combo\] combo \d+: target \d+ \(expert\) failed with 404 after \d+ms: model_unavailable$/,
+    /^\[opencodex\] level=warn upstream failure request=(policy-consult-\d+|forged-paid-policy) caller=unknown route=unknown attempt=\d+ provider=(combo|primary|expert) model=\S+ status=(404|503) /,
+  ])).toEqual([]);
 });
 
 function answer(init?: RequestInit, text = "fixture advice"): Response {
@@ -116,6 +127,8 @@ async function run(f: ReturnType<typeof fixture>, direct = false, collapsed = fa
     ], stream: false }),
   }), f.config, { model: "", provider: "" }, { admission: caller, ...(direct ? { advisorInternal: true } : {}) });
   await response.text();
+  // A consultation prints exactly one advisor line, and a refused direct caller prints none.
+  expect(advisorLines()).toHaveLength(direct ? 0 : 1);
   if (!direct) {
     expect(f.token()).toBeTruthy();
     expect(readAdvisorAdmissionPolicy(f.token(), internalCallCapability())).toBeUndefined();

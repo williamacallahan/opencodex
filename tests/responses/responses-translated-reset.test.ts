@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,12 +13,24 @@ import { handleResponses } from "../../src/server/responses";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, replayRefusalResponse, retainReplayRefusal } from "../../src/lib/upstream-retry";
 import { requestLogDto } from "../../src/server/management/shared";
 import { responseWithDeferredRequestLog } from "../../src/server/relay";
 import { sanitizeNonReplayableUpstreamError } from "../../src/server/responses/non-replayable-error";
 import { createTranslatorBudget, finalizeTranslatorBudgetResponse } from "../../src/lib/translator-budget";
 import { finalizeAccountLease, finalizeOwnedTranslatorBudget } from "../../src/server/responses/core-lifetime";
+
+// Each replaced reset, refused replay and rate-limit refusal prints its own warning, and every served request its cache line.
+const logs = captureConsoleEachTest(["info", "warn"]);
+const RESET_REPLACEMENT = /^\[upstream-retry\] connection reset \((synthetic\.invalid|\d+\.\d+\.\d+\.\d+:\d+|cli-chat-proxy\.grok\.com)\) — replacing \(\d+\/\d+\)$/;
+afterEach(() => {
+  expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=fixture-provider /])).toEqual([]);
+  expect(unexpectedLines(logs.lines("warn"), [
+    RESET_REPLACEMENT,
+    /^\[opencodex\] level=warn upstream failure request=\S+ caller=unknown route=unknown attempt=\d+ provider=fixture-provider model=fixture-model status=\d+ type=unknown code=(unknown|rate_limit_exceeded) cause=(transport-ambiguous|rate-limit) final=\d+/,
+  ])).toEqual([]);
+});
 
 async function probe(options: {
   provider?: Partial<OcxProviderConfig>;
@@ -139,6 +151,7 @@ describe("translated Responses pre-header reset replay (#6510)", () => {
     expect(result.bodies).toHaveLength(2);
     expect(result.bodies[0]).toBe(result.bodies[1]);
     expect(result.used).toBe(2);
+    expect(logs.lines("warn").filter(line => RESET_REPLACEMENT.test(line))).toHaveLength(1);
   });
 
   test.each([
