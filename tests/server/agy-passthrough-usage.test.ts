@@ -64,9 +64,9 @@ describe("agy generation usage", () => {
   });
 
   afterEach(async () => {
-    info?.mockRestore();
     await proxy?.stop(true);
     await upstream?.stop(true);
+    info?.mockRestore();
     await drainAndRemoveFixtureRoots({ roots: [], restoreEnvironment() {} });
     globalThis.fetch = savedFetch;
     clearGenericFailoverHealth(); clearPoolRotationState(); resetAgyAccountState(); clearAccountQuotaCache();

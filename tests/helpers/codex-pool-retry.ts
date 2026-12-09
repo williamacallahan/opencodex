@@ -103,6 +103,9 @@ export function createPoolRetryHarness(context: {
     const dispatches: string[] = [];
     const upstream = Bun.serve({
       port: 0,
+      // This fixture resets a response body on purpose; development mode would print that as a stack trace.
+      development: false,
+      reusePort: false,
       async fetch(request) {
         const accountId = request.headers.get("chatgpt-account-id") ?? "missing";
         if (new URL(request.url).pathname === "/models") {
