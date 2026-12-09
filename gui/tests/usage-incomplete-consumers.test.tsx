@@ -69,6 +69,11 @@ async function mount(node: ReactNode) {
     await act(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
   }
   expect(host.textContent, "expected usage notice must finish rendering").toContain(warning);
+  // The shell schedules zero-delay effects and reads after the notice appears; let them land inside
+  // act so none fires between the test body and the next test.
+  for (let turn = 0; turn < 3; turn += 1) {
+    await act(async () => { await new Promise<void>(resolve => setTimeout(resolve, 0)); });
+  }
 }
 async function remountFromCache(node: ReactNode) {
   await act(async () => { root!.unmount(); }); root = null;

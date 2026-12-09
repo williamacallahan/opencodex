@@ -6,7 +6,6 @@ import type { TKey } from "../src/i18n";
 import { LOCALES } from "../src/i18n/shared";
 import { labSupplement } from "../src/i18n/lab-translations";
 import { ROUTING_COMPATIBILITY_FIELD_LABELS } from "../src/i18n/routing-compatibility-labels";
-import { visionReasoningLabel } from "../src/i18n/vision-reasoning-labels";
 import { formatCreditDate, formatCreditDateTime } from "../src/intl-formatters";
 import { formatCreatedDate } from "../src/pages/api-keys-utils";
 import { statusCodeInfo } from "../src/status-codes";
@@ -332,8 +331,7 @@ describe("French auxiliary localization surfaces", () => {
     expect(statusCodeInfo(401, "fr-CA")?.label).toBe("Non autorisé");
   });
 
-  test("localizes reasoning and routing compatibility labels", () => {
-    expect(visionReasoningLabel("fr", "xhigh")).toBe("Très élevé");
+  test("localizes routing compatibility labels", () => {
     expect(ROUTING_COMPATIBILITY_FIELD_LABELS.fr).toEqual({
       maxEvidenceAgeMs: "Âge maximal des preuves (ms)",
       unknownEvidence: "Preuves inconnues",

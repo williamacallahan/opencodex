@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test as bunTest } from "bun:test";
 import { Window } from "happy-dom";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import type { Root } from "react-dom/client";
 import { clearClientResourceStoresForTests, invalidateClientResource, useClientResource } from "../src/client-resource";
 import { classifyDataSurface } from "../src/data-surface";
@@ -64,11 +64,12 @@ async function mountSeeded(opts: {
   document.body.append(container);
   const probe: Probe = { current: null };
   function Page() {
-    probe.current = useClientResource(opts.key, opts.fetcher, {
+    const snapshot = useClientResource(opts.key, opts.fetcher, {
       initialData: opts.seed,
       initialDataCachedAt: opts.cachedAt,
       staleAfterMs: opts.staleAfterMs,
     });
+    useLayoutEffect(() => { probe.current = snapshot; });
     return null;
   }
   let root!: Root;

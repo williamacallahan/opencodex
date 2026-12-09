@@ -115,7 +115,8 @@ function Probe({
     dispatch,
     t: ((key: string) => key) as never,
   });
-  useEffect(() => oauth.bindCallbacks(onAdded, () => {}), [oauth.bindCallbacks, onAdded]);
+  const { bindCallbacks } = oauth;
+  useEffect(() => bindCallbacks(onAdded, () => {}), [bindCallbacks, onAdded]);
   return <div data-testid="oauth-probe" data-step={ui.step} />;
 }
 

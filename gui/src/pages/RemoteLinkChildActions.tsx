@@ -181,7 +181,7 @@ function RestartCodexBody(props: { alias: string; onCancel(): void;
   </>;
 }
 
-export function RestartCodexDialog(props: { alias: string; open: boolean; onCancel(): void;
+function RestartCodexDialog(props: { alias: string; open: boolean; onCancel(): void;
   onConfirm(scope: "app-server" | "codex"): void }): ReactElement {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {

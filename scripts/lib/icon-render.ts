@@ -129,6 +129,73 @@ export function toRgba(bytes: Buffer): Buffer {
   ]);
 }
 
+/** An 8-bit non-interlaced RGBA image as one flat pixel buffer. */
+export interface RgbaImage {
+  width: number;
+  height: number;
+  pixels: Buffer;
+}
+
+/** Decode a PNG that `toRgba` has already normalized to 8-bit truecolour with alpha. */
+export function decodeRgba(bytes: Buffer): RgbaImage {
+  if (!bytes.subarray(0, 8).equals(PNG_SIGNATURE)) throw new Error("not a PNG");
+  let width = 0;
+  let height = 0;
+  const idat: Buffer[] = [];
+  for (let at = 8; at + 8 <= bytes.length; ) {
+    const length = bytes.readUInt32BE(at);
+    const type = bytes.subarray(at + 4, at + 8).toString("latin1");
+    const data = bytes.subarray(at + 8, at + 8 + length);
+    if (type === "IHDR") {
+      if (data[8] !== 8 || data[9] !== 6 || data[12] !== 0) throw new Error("PNG is not 8-bit non-interlaced RGBA");
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+    } else if (type === "IDAT") idat.push(Buffer.from(data));
+    else if (type === "IEND") break;
+    at += 12 + length;
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * 4;
+  const pixels = Buffer.alloc(height * stride);
+  let prior = Buffer.alloc(stride);
+  for (let y = 0; y < height; y += 1) {
+    const start = y * (1 + stride);
+    const row = Buffer.from(raw.subarray(start + 1, start + 1 + stride));
+    unfilter(raw[start]!, row, prior, 4);
+    row.copy(pixels, y * stride);
+    prior = row;
+  }
+  return { width, height, pixels };
+}
+
+/**
+ * Whether two renders show the same image, allowing each channel to differ by `tolerance`.
+ *
+ * Different librsvg and cairo versions round the premultiplied alpha of antialiased edge pixels
+ * one level apart and write the PNG with different compression, so the bytes of an unchanged
+ * icon differ from host to host. A drifted or wrong icon differs far more than one level.
+ */
+export function rgbaImagesMatch(a: RgbaImage, b: RgbaImage, tolerance: number): boolean {
+  if (a.width !== b.width || a.height !== b.height) return false;
+  for (let i = 0; i < a.pixels.length; i += 1) {
+    if (Math.abs(a.pixels[i]! - b.pixels[i]!) > tolerance) return false;
+  }
+  return true;
+}
+
+/** The PNG payloads of an ICO, in directory order. */
+export function icoImages(ico: Buffer): Buffer[] {
+  const count = ico.readUInt16LE(4);
+  const images: Buffer[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const entry = 6 + i * 16;
+    const length = ico.readUInt32LE(entry + 8);
+    const offset = ico.readUInt32LE(entry + 12);
+    images.push(ico.subarray(offset, offset + length));
+  }
+  return images;
+}
+
 /**
  * Pack PNGs into an ICO.
  *

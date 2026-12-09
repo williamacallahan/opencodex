@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { join } from "node:path";
 import { repoPath } from "../helpers/repo-root";
+import { decodeRgba, icoImages, rgbaImagesMatch } from "../../scripts/lib/icon-render";
 
 /**
  * The favicons the dashboard and the documentation site serve are generated from the brand mark
- * vector by scripts/brand-favicons.ts. That script's --check compares byte for byte and needs
+ * vector by scripts/brand-favicons.ts. That script's --check compares the decoded pixels and needs
  * rsvg-convert, which CI does not have, so what is asserted here is the shape of the committed
  * set: the sizes the sites reference, the alpha channel, and the one property the old artwork
  * failed.
@@ -169,5 +170,16 @@ describe("brand favicons", () => {
       if (coverage < 0.1) failures.push(output + ": only " + (coverage * 100).toFixed(1) + "% ink on a light tab");
     }
     expect(failures, "these favicons vanish on a light tab strip").toEqual([]);
+  });
+
+  test("a renderer's one-level rounding still matches, and a real drift does not", () => {
+    const committed = decodeRgba(readFileSync(repoPath("gui/public/favicon.png")));
+    const rounded = { ...committed, pixels: Buffer.from(committed.pixels) };
+    rounded.pixels[3] = rounded.pixels[3]! < 200 ? rounded.pixels[3]! + 1 : rounded.pixels[3]! - 1;
+    expect(rgbaImagesMatch(committed, rounded, 1)).toBe(true);
+    rounded.pixels[3] = committed.pixels[3]! < 200 ? committed.pixels[3]! + 2 : committed.pixels[3]! - 2;
+    expect(rgbaImagesMatch(committed, rounded, 1)).toBe(false);
+    expect(rgbaImagesMatch(committed, { ...committed, width: committed.width + 1 }, 1)).toBe(false);
+    expect(icoImages(readFileSync(repoPath(icoOutput!)))).toHaveLength(icoSizes.length);
   });
 });

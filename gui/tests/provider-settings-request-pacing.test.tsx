@@ -139,7 +139,7 @@ test("key allocation and per-key limits save through the existing provider setti
   await act(async () => { container.querySelector<HTMLButtonElement>(".pwi-settings-sticky-bar .btn-primary")!.click(); });
   expect(patches[0]?.requestPacing).toMatchObject({ enabled: true, keySelection: "round-robin", keys: { requestsPerMinute: 15, maxConcurrentRequests: 1 } });
   expect(container.textContent).toContain("Keys in the same project may share quotas");
-  container.unmount();
+  await act(async () => { container.unmount(); });
 });
 
 test("a concurrency-only pacing rule saves without the rule-required error", async () => {

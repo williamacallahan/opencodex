@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import http2 from "node:http2";
 import { act } from "react";
@@ -29,6 +29,19 @@ const originalFetch = globalThis.fetch;
  */
 const gatherRoutedModels: typeof gatherRoutedModelsDirect = (config, options) =>
   gatherRoutedModelsDirect(withStubbedProviderFetch(config), options);
+
+/** Discovery failures are logged on purpose; these tests induce them, so each one asserts its own log line instead of printing it. */
+async function gatherWithWarnings(
+  config: Parameters<typeof gatherRoutedModels>[0],
+): Promise<{ models: Awaited<ReturnType<typeof gatherRoutedModels>>; warnings: string[] }> {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const models = await gatherRoutedModels(config);
+    return { models, warnings: warn.mock.calls.map(call => call.map(String).join(" ")) };
+  } finally {
+    warn.mockRestore();
+  }
+}
 
 beforeEach(() => {
   clearClientResourceStoresForTests();
@@ -609,7 +622,7 @@ test("HTTP 401 discovery exposes HTTP status and badge", async () => {
   const provider = "activation-http-401";
   globalThis.fetch = (async () => new Response(null, { status: 401 })) as typeof fetch;
 
-  await gatherRoutedModels({
+  const { warnings } = await gatherWithWarnings({
     providers: {
       [provider]: {
         adapter: "openai-chat",
@@ -620,6 +633,9 @@ test("HTTP 401 discovery exposes HTTP status and badge", async () => {
   });
 
   const discovery = { status: "failed", reason: "http", httpStatus: 401 } as const;
+  expect(warnings).toEqual([
+    `[opencodex] Provider model discovery for "${provider}" failed with HTTP 401 [urlClass=provider-models, fallback=configured].`,
+  ]);
   expect(getProviderDiscoveryStatus(provider)).toEqual(discovery);
   expect(await providerDto(provider)).toMatchObject({ discovery });
   const html = renderHint(true, discovery);
@@ -636,7 +652,7 @@ test("destination-blocked discovery exposes blocked status and badge", async () 
     return Response.json({ data: [] });
   }) as typeof fetch;
 
-  const models = await gatherRoutedModels({
+  const { models, warnings } = await gatherWithWarnings({
     providers: {
       [provider]: {
         adapter: "openai-chat",
@@ -649,6 +665,9 @@ test("destination-blocked discovery exposes blocked status and badge", async () 
 
   const discovery = { status: "failed", reason: "blocked" } as const;
   expect(fetchCalls).toBe(0);
+  expect(warnings).toEqual([
+    `[opencodex] Provider model discovery for "${provider}" was blocked by destination policy: baseUrl points to a benchmark address; set allowPrivateNetwork:true only for intentionally local/self-hosted providers [urlClass=provider-models, fallback=configured].`,
+  ]);
   expect(models.map(model => model.id)).toEqual(["static-fallback"]);
   expect(getProviderDiscoveryStatus(provider)).toEqual(discovery);
   expect(await providerDto(provider)).toMatchObject({ discovery });
@@ -660,9 +679,9 @@ test("destination-blocked discovery exposes blocked status and badge", async () 
 
 test("invalid JSON or malformed model data exposes invalid-response status and badge", async () => {
   const fixtures = [
-    { name: "invalid-json", body: "{not-json" },
-    { name: "missing-data", body: JSON.stringify({ models: [] }) },
-    { name: "malformed-data", body: JSON.stringify({ data: [{ id: 42 }] }) },
+    { name: "invalid-json", body: "{not-json", detail: "returned invalid JSON in a 2xx response [status=200, contentType=application/json, urlClass=provider-models, fallback=configured]." },
+    { name: "missing-data", body: JSON.stringify({ models: [] }), detail: "returned malformed 2xx data [status=200, contentType=application/json, urlClass=provider-models, fallback=configured]. A newly added API-key provider can keep its model selection pending while discovery fails; a static models list with liveModels: false avoids discovery for gateways publishing invalid rows." },
+    { name: "malformed-data", body: JSON.stringify({ data: [{ id: 42 }] }), detail: "returned malformed 2xx data [status=200, contentType=application/json, urlClass=provider-models, fallback=configured] (row 0 has a non-string id; 1 of 1 rows invalid). A newly added API-key provider can keep its model selection pending while discovery fails; set modelDiscovery.skipInvalidRows: true on this provider to skip invalid rows and keep the valid ones, or use a static models list with liveModels: false to avoid discovery for gateways publishing invalid rows." },
   ];
 
   for (const fixture of fixtures) {
@@ -671,7 +690,7 @@ test("invalid JSON or malformed model data exposes invalid-response status and b
       status: 200,
       headers: { "content-type": "application/json" },
     })) as typeof fetch;
-    const models = await gatherRoutedModels({
+    const { models, warnings } = await gatherWithWarnings({
       providers: {
         [provider]: {
           adapter: "openai-chat",
@@ -683,6 +702,7 @@ test("invalid JSON or malformed model data exposes invalid-response status and b
     });
 
     const discovery = { status: "failed", reason: "invalid_response" } as const;
+    expect(warnings).toEqual([`[opencodex] Provider model discovery for "${provider}" ${fixture.detail}`]);
     expect(models.map(model => model.id)).toEqual(["static-fallback"]);
     expect(getProviderDiscoveryStatus(provider)).toEqual(discovery);
     expect(await providerDto(provider)).toMatchObject({ discovery });
@@ -700,7 +720,7 @@ test("network discovery failure exposes sanitized network status and badge", asy
     throw new TypeError(sentinel);
   }) as typeof fetch;
 
-  await gatherRoutedModels({
+  const { warnings } = await gatherWithWarnings({
     providers: {
       [provider]: {
         adapter: "openai-chat",
@@ -711,6 +731,9 @@ test("network discovery failure exposes sanitized network status and badge", asy
   });
 
   const discovery = { status: "failed", reason: "network" } as const;
+  expect(warnings).toEqual([
+    `[opencodex] Provider model discovery for "${provider}" threw TypeError [urlClass=provider-models, fallback=configured].`,
+  ]);
   expect(getProviderDiscoveryStatus(provider)).toEqual(discovery);
   const dto = await providerDto(provider);
   expect(dto).toMatchObject({ discovery });
@@ -724,7 +747,7 @@ test("network discovery failure exposes sanitized network status and badge", asy
 test("Cursor discovery failure exposes provider status and badge", async () => {
   const provider = "activation-cursor";
   const rawDetail = "HTTP 401";
-  const models = await withCursorDiscoveryServer(401, baseUrl => gatherRoutedModels({
+  const { models, warnings } = await withCursorDiscoveryServer(401, baseUrl => gatherWithWarnings({
     providers: {
       [provider]: {
         adapter: "cursor",
@@ -736,6 +759,9 @@ test("Cursor discovery failure exposes provider status and badge", async () => {
   }));
 
   const discovery = { status: "failed", reason: "provider" } as const;
+  expect(warnings).toEqual([
+    `[opencodex] Cursor model discovery for "${provider}" failed [auth]: HTTP 401; using stale/static catalog degradation.`,
+  ]);
   expect(models.map(model => model.id)).toEqual(["auto"]);
   expect(getProviderDiscoveryStatus(provider)).toEqual(discovery);
   const dto = await providerDto(provider, "cursor");
@@ -760,7 +786,7 @@ test("successful discovery clears every prior failure reason", async () => {
 
   for (const { status: _status, ...failure } of failures) {
     markProviderDiscoveryFailed(provider, failure);
-    await gatherRoutedModels({
+    const { warnings } = await gatherWithWarnings({
       modelCacheTtlMs: 0,
       providers: {
         [provider]: {
@@ -772,6 +798,9 @@ test("successful discovery clears every prior failure reason", async () => {
     });
 
     const discovery = { status: "ok" } as const;
+    expect(warnings).toEqual([
+      `[opencodex] Provider model discovery for "${provider}" returned an authoritative empty catalog; no models will be exposed.`,
+    ]);
     expect(getProviderDiscoveryStatus(provider)).toEqual(discovery);
     expect(await providerDto(provider)).toMatchObject({ discovery });
     const html = renderHint(true, discovery);

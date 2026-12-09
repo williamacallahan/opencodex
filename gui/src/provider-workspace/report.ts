@@ -368,31 +368,3 @@ export function formatQuotaSourceLabel(source: string | undefined): string {
   if (!path) return source;
   return `${provider} · ${path.replace(/-/g, " ")}`;
 }
-
-/**
- * Models-tab list derivation: live models, else configured static ids, else
- * the default model as a single-row fallback; filtered by substring query.
- */
-export function filterModels(
-  base: string[],
-  defaultModel: string | undefined,
-  query: string,
-  configuredModels: string[] | undefined,
-  customModels: string[],
-  /**
-   * Whether the last successful discovery returned any rows, taken from the server. Required:
-   * inferring it by subtracting custom ids from `base` misreads a live catalog as custom-only
-   * whenever a custom id also appears upstream, which wrongly keeps the configured fallback
-   * authoritative.
-   */
-  hasLiveModels: boolean,
-): string[] {
-  const fallback = configuredModels && configuredModels.length > 0
-    ? configuredModels
-    : defaultModel ? [defaultModel] : [];
-  const primary = hasLiveModels ? base : fallback;
-  const list = [...new Set([...primary, ...customModels])];
-  const q = query.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter(id => id.toLowerCase().includes(q));
-}

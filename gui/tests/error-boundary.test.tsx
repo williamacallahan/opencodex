@@ -27,6 +27,20 @@ afterEach(() => {
   }
 });
 
+/** React reports a render error once through console.error; the test induces it, so it asserts it instead of letting it print. */
+let reactErrorLog: ReturnType<typeof spyOn<Console, "error">>;
+beforeEach(() => { reactErrorLog = spyOn(console, "error").mockImplementation(() => {}); });
+afterEach(() => { reactErrorLog.mockRestore(); });
+
+function expectReactRenderErrorLogged(thrownMessage: string, componentName: string): void {
+  expect(reactErrorLog).toHaveBeenCalledTimes(1);
+  const [, thrown, componentLine, boundaryLine] = reactErrorLog.mock.calls[0]!;
+  expect(thrown).toBeInstanceOf(Error);
+  expect((thrown as Error).message).toBe(thrownMessage);
+  expect(componentLine).toBe(`The above error occurred in the <${componentName}> component.`);
+  expect(boundaryLine).toContain("using the error boundary you provided, ErrorBoundary.");
+}
+
 test("shows the failed page and recovers when Reload resets the boundary", async () => {
   const { createRoot } = await import("react-dom/client");
   const container = document.createElement("div");
@@ -54,6 +68,7 @@ test("shows the failed page and recovers when Reload resets the boundary", async
     );
   });
 
+  expectReactRenderErrorLogged("render exploded", "Page");
   expect(container.textContent).toContain("Providers: Page failed to load");
   expect(container.textContent).toContain("render exploded");
 
@@ -86,6 +101,7 @@ test("reloading a failed deferred page reloads the document", async () => {
         </ErrorBoundary>,
       );
     });
+    expectReactRenderErrorLogged("fixture deferred page failed", "FailedPage");
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("fixture deferred page failed");
     await act(async () => { container.querySelector("button")?.click(); });
     expect(reload).toHaveBeenCalledTimes(1);

@@ -85,7 +85,7 @@ export default function ProviderDetails({
   modelUsage?: ProviderModelUsageRow[];
   quotaReport?: ProviderQuotaReportView;
   availableModels: string[];
-  /** Server-reported live-catalog provenance; see filterModels(). */
+  /** Whether the server's last successful discovery returned any rows. */
   hasLiveModels: boolean;
   selectedModels: string[];
   modelRows: ModelRow[] | null;

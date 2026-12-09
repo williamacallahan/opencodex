@@ -25,7 +25,7 @@ import { JOURNAL_KIND_KEY } from "./overview-clients";
 /** Matches LANE_PAGE in claude-desktop-lane.ts, the local precedent. */
 const PAGE = 6;
 
-export function RollbackRow({
+function RollbackRow({
   row,
   showClient,
   onRestore,

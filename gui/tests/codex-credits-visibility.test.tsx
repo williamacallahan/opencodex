@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { act, type ReactNode } from "react";
+import { act, useLayoutEffect, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
 import { useCodexCreditsVisibility } from "../src/hooks/useCodexCreditsVisibility";
@@ -29,10 +29,11 @@ function deferred<T>() {
   return { promise, resolve };
 }
 function Harness({ apiBase, revision = 0 }: { apiBase: string; revision?: number }) {
-  current = useCodexCreditsVisibility(apiBase, reload, (message, tone) => { feedback.push([message, tone]); }, t, { revision, onRead: () => {} });
+  const credits = useCodexCreditsVisibility(apiBase, reload, (message, tone) => { feedback.push([message, tone]); }, t, { revision, onRead: () => {} });
+  useLayoutEffect(() => { current = credits; });
   return <CodexAccountPoolPageHead t={t} embedded={false} refreshingQuota={false} pausingExhausted={false}
-    onRefresh={() => {}} onPauseExhausted={() => {}} creditsVisible={current.visible} creditsBusy={current.busy}
-    onToggleCredits={() => { void current.toggle(); }} />;
+    onRefresh={() => {}} onPauseExhausted={() => {}} creditsVisible={credits.visible} creditsBusy={credits.busy}
+    onToggleCredits={() => { void credits.toggle(); }} />;
 }
 async function paint(node: ReactNode) {
   await act(async () => {

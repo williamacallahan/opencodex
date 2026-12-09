@@ -470,15 +470,16 @@ test.each(["delete", "logout"] as const)("%s with failed reads retains explicit 
     const aliveRef = useRef(true);
     const [status, setOauthStatus] = useState<Record<string, OAuthStatus>>({ anthropic2: { loggedIn: true }, anthropic: { loggedIn: true } });
     const loader = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {}, setOauthStatus, notify: () => {}, invalidateProviderQuotas: () => {} });
-    pools = useProviderAccountPools({ apiBase: "", config: null, aliveRef, t: key => key, oauthStatus: status, notify: message => notices.push(message),
+    const accountPools = useProviderAccountPools({ apiBase: "", config: null, aliveRef, t: key => key, oauthStatus: status, notify: message => notices.push(message),
       fetchConfig: async () => {}, fetchOauth: loader.fetchOauth, fetchProviderQuotas: async () => {}, codexActiveNeedsReauth: false,
       invalidateOauthStatusReads: loader.invalidateOauthStatusReads, setOauthStatus });
-    const oauth = useProvidersOAuth({ apiBase: "", t: key => key, aliveRef, accountSets: pools.accountSets, setAccountSets: pools.setAccountSets,
+    useLayoutEffect(() => { pools = accountPools; });
+    const oauth = useProvidersOAuth({ apiBase: "", t: key => key, aliveRef, accountSets: accountPools.accountSets, setAccountSets: accountPools.setAccountSets,
       setBusy: () => {}, setStatus: () => {}, setLoginInfo: () => {}, setOauthStatus, invalidateOauthStatusReads: loader.invalidateOauthStatusReads,
-      beginAccountLogout: pools.beginAccountLogout, notify: message => notices.push(message), fetchConfig: async () => {}, fetchOauth: loader.fetchOauth,
-      fetchAccountSets: pools.fetchAccountSets, fetchProviderQuotas: async () => {}, bumpModelsRefresh: () => {} });
-    return <><output data-other>{String(status.anthropic?.loggedIn)}</output><ProviderAuthPanel item={POOL_B} apiBase="" oauth={status.anthropic2} accounts={pools.accountSets.anthropic2?.accounts ?? []}
-      accountLoadState={pools.accountLoadStates.anthropic2} authHandlers={{ ...recordingHandlers([]), onLogout: oauth.logoutOAuth, onRemoveAccount: pools.removeAccount }} /></>;
+      beginAccountLogout: accountPools.beginAccountLogout, notify: message => notices.push(message), fetchConfig: async () => {}, fetchOauth: loader.fetchOauth,
+      fetchAccountSets: accountPools.fetchAccountSets, fetchProviderQuotas: async () => {}, bumpModelsRefresh: () => {} });
+    return <><output data-other>{String(status.anthropic?.loggedIn)}</output><ProviderAuthPanel item={POOL_B} apiBase="" oauth={status.anthropic2} accounts={accountPools.accountSets.anthropic2?.accounts ?? []}
+      accountLoadState={accountPools.accountLoadStates.anthropic2} authHandlers={{ ...recordingHandlers([]), onLogout: oauth.logoutOAuth, onRemoveAccount: accountPools.removeAccount }} /></>;
   }
   await render(<Harness />);
   await act(async () => { await pools.fetchAccountSets(["anthropic2"]); });
@@ -523,14 +524,15 @@ test("pending login cancellation does not prevent logout or account removal", as
   function Harness() {
     const aliveRef = useRef(true);
     const [statuses, setOauthStatus] = useState<Record<string, OAuthStatus>>({});
-    pools = useProviderAccountPools({ apiBase: "", config: null, aliveRef, t: key => key, oauthStatus: statuses,
+    const accountPools = useProviderAccountPools({ apiBase: "", config: null, aliveRef, t: key => key, oauthStatus: statuses,
       notify: () => {}, fetchConfig: async () => {}, fetchOauth: async () => {},
       fetchProviderQuotas: async () => {}, codexActiveNeedsReauth: false });
-    oauth = useProvidersOAuth({ apiBase: "", t: key => key, aliveRef, accountSets: pools.accountSets,
-      setAccountSets: pools.setAccountSets, setBusy: () => {}, setStatus: () => {}, setLoginInfo: () => {}, setOauthStatus,
-      beginAccountLogout: pools.beginAccountLogout,
-      notify: () => {}, fetchConfig: async () => {}, fetchOauth: async () => {}, fetchAccountSets: pools.fetchAccountSets,
+    const providersOAuth = useProvidersOAuth({ apiBase: "", t: key => key, aliveRef, accountSets: accountPools.accountSets,
+      setAccountSets: accountPools.setAccountSets, setBusy: () => {}, setStatus: () => {}, setLoginInfo: () => {}, setOauthStatus,
+      beginAccountLogout: accountPools.beginAccountLogout,
+      notify: () => {}, fetchConfig: async () => {}, fetchOauth: async () => {}, fetchAccountSets: accountPools.fetchAccountSets,
       fetchProviderQuotas: async () => {}, bumpModelsRefresh: () => {} });
+    useLayoutEffect(() => { pools = accountPools; oauth = providersOAuth; });
     return null;
   }
   try {

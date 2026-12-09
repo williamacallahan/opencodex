@@ -507,10 +507,10 @@ test("unmounting the subscriber that owns an in-flight request must not overwrit
   }
 
   function SubscriberB() {
-    const resource = useClientResource(KEY, async () => deferredB);
+    const { refresh } = useClientResource(KEY, async () => deferredB);
     useEffect(() => {
-      api.refreshB = () => resource.refresh();
-    }, [resource.refresh]);
+      api.refreshB = () => refresh();
+    }, [refresh]);
     return <span data-b="" />;
   }
 
@@ -651,7 +651,9 @@ test("keyed deps changes force loading while retaining previous data until refet
 
   function Page() {
     const [filter, setFilterState] = useState("one");
-    setFilter = setFilterState;
+    useEffect(() => {
+      setFilter = setFilterState;
+    }, [setFilterState]);
     const resource = useKeyedClientResource(
       KEY,
       [filter],
@@ -704,7 +706,9 @@ test("changing pollMs keeps cached data without a cold refetch", async () => {
 
   function Page() {
     const [pollMs, setPollMsState] = useState(40);
-    setPollMs = setPollMsState;
+    useEffect(() => {
+      setPollMs = setPollMsState;
+    }, [setPollMsState]);
     const resource = useClientResource(
       KEY,
       async () => {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act, useState } from "react";
+import { act, useLayoutEffect, useState } from "react";
 import type { Root } from "react-dom/client";
 import { clearClientResourceStoresForTests, type ResourceSnapshot } from "../src/client-resource";
 import { classifyDataSurface, useDataSurface, type DataSurfaceState } from "../src/data-surface";
@@ -209,7 +209,7 @@ test("a disabled surface issues no request and starts fetching once enabled", as
 
   function Surface() {
     const [enabled, setEnabled] = useState(false);
-    flip = () => setEnabled(true);
+    useLayoutEffect(() => { flip = () => setEnabled(true); }, []);
     const { state } = useDataSurface<string[]>(
       KEY,
       [],

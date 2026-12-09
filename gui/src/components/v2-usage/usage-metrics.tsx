@@ -30,7 +30,7 @@ function Sparkline({ values }: { values: number[] }) {
 }
 
 /** A hint people can reach by keyboard as well as by pointer: the button carries the sentence. */
-export function UsageHint({ text }: { text: string }) {
+function UsageHint({ text }: { text: string }) {
   return (
     <button type="button" aria-label={text} title={text}
       className="ui-v2 inline-grid size-5 shrink-0 cursor-help place-items-center rounded-full text-fg-subtle transition-colors hover:bg-surface-2 hover:text-fg-muted focus-visible:outline-2 focus-visible:outline-highlight [&_svg]:size-3.5">

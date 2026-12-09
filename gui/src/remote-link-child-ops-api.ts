@@ -7,11 +7,11 @@ export type ChildUpdateRoute = "orchestrated" | "desktop-request" | "owner-actio
 export const CHILD_OPS = ["observe", "sync", "restart-codex", "update"] as const;
 export type ChildOp = typeof CHILD_OPS[number];
 /** src/link/child-ops-types.ts `CHILD_ITEM_STATES` (11). */
-export const CHILD_ITEM_STATES = ["queued", "running", "succeeded", "up-to-date", "busy", "offline", "refused",
+const CHILD_ITEM_STATES = ["queued", "running", "succeeded", "up-to-date", "busy", "offline", "refused",
   "owner-action", "unsupported", "failed", "uncertain"] as const;
 export type ChildItemState = typeof CHILD_ITEM_STATES[number];
 /** 030 ships exactly these four (child-ops-types.ts:24). 080 may widen it; an unknown value renders as <code>. */
-export const CHILD_RESTART_OUTCOMES = ["requested", "unsupported", "not-run", "skipped"] as const;
+const CHILD_RESTART_OUTCOMES = ["requested", "unsupported", "not-run", "skipped"] as const;
 export type ChildRestartOutcome = typeof CHILD_RESTART_OUTCOMES[number];
 
 export interface ChildCodexView { appServers: "fresh" | "stale" | "not_running" | "unknown"; staleCount: number;

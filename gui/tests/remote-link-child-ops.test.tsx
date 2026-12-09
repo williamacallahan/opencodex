@@ -37,6 +37,11 @@ afterEach(async () => {
 
 function response(body: unknown, status = 200): Response { return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }); }
 async function flush(): Promise<void> { await act(async () => { await Promise.resolve(); await Promise.resolve(); }); }
+/** Lets the mount-time loads (FallbackPanel loads from a 0 ms timer) land inside act before the test goes on. */
+async function settleMountLoads(): Promise<void> {
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  await flush();
+}
 async function settleUntil(done: () => boolean, limitMs = 3_000): Promise<void> {
   const deadline = Date.now() + limitMs;
   while (!done() && Date.now() < deadline) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
@@ -89,7 +94,7 @@ async function mount(): Promise<HTMLDivElement> {
   win.document.body.append(host);
   root = (await import("react-dom/client")).createRoot(host);
   await act(async () => { root?.render(<LanguageProvider><RemoteLink apiBase={HOME} diagnosticsApiBase={HOME} sessionReady /></LanguageProvider>); });
-  await flush();
+  await settleMountLoads();
   return host;
 }
 
@@ -99,7 +104,7 @@ async function mountNode(element: ReactElement): Promise<HTMLDivElement> {
   win.document.body.append(host);
   root = (await import("react-dom/client")).createRoot(host);
   await act(async () => { root?.render(<LanguageProvider>{element}</LanguageProvider>); });
-  await flush();
+  await settleMountLoads();
   return host;
 }
 

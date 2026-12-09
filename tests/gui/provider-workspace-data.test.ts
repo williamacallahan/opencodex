@@ -15,12 +15,9 @@ import {
 import {
   buildAttentionItems,
   buildMostUsedProviders,
-  countAvailableModels,
   formatRelativeTime,
   formatRequestCount,
   formatTokenCount,
-  parseAvailableModels,
-  parseSelectedModels,
   relativeTimeLabelsFromT,
 } from "../../gui/src/provider-workspace/usage";
 import {
@@ -317,17 +314,6 @@ describe("catalog: chatgpt hiding", () => {
     expect(out).not.toBe(both);
   });
 
-});
-
-describe("usage: model parsing", () => {
-  test("parseAvailableModels/parseSelectedModels filter non-strings and malformed shapes", () => {
-    const data = { available: { a: ["m1", "m2", 3], b: "nope" }, selected: { a: ["m1"] } };
-    expect(parseAvailableModels(data)).toEqual({ a: ["m1", "m2"] });
-    expect(parseSelectedModels(data)).toEqual({ a: ["m1"] });
-    expect(parseAvailableModels(null)).toEqual({});
-    expect(parseSelectedModels([])).toEqual({});
-    expect(countAvailableModels(data)).toEqual({ a: 2 });
-  });
 });
 
 describe("usage: most-used and attention", () => {
