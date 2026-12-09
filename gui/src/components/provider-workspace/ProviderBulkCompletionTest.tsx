@@ -2,7 +2,7 @@
  * Runs the bounded completion probe across every model of one provider, one request at a time,
  * and offers to hide the models that failed. Nothing is disabled without a second consent.
  */
-import { useEffect, useReducer, useRef } from "react";
+import { useEffect, useReducer, useRef, type RefObject } from "react";
 import { confirmAction } from "../../action-dialogs";
 import { readJsonOrThrow } from "../../fetch-json";
 import { useI18n, useT } from "../../i18n/shared";
@@ -48,6 +48,18 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
   const [{ rows, running, stopped, notice, disable }, dispatch] = useReducer(bulkReducer, INITIAL_BULK_STATE);
   const flight = useRef<AbortController | null>(null);
   const disableFlight = useRef<AbortController | null>(null);
+  const runButton = useRef<HTMLButtonElement>(null);
+  const disableButton = useRef<HTMLButtonElement>(null);
+  // The trigger is disabled while its consent dialog is open, and the browser refuses focus on a
+  // disabled control, so the dialog cannot hand focus back itself. A declined consent records its
+  // trigger here and the effect below returns focus once the control is enabled again.
+  const refocus = useRef<RefObject<HTMLButtonElement | null> | null>(null);
+  useEffect(() => {
+    const target = refocus.current?.current;
+    if (!target || target.disabled) return;
+    refocus.current = null;
+    if (document.activeElement === document.body || document.activeElement === null) target.focus();
+  }, [running, disable.kind]);
   useEffect(() => () => {
     if (flight.current) { flight.current.abort(); flight.current = null; gate.release(); }
     disableFlight.current?.abort(); disableFlight.current = null;
@@ -92,7 +104,7 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
       if (!await confirmAction({
         message: t("pws.completion.allConfirm", { count: String(models.length), provider }),
         confirmLabel: t("pws.completion.runAll"), signal: controller.signal, locale,
-      }) || controller.signal.aborted) return;
+      }) || controller.signal.aborted) { refocus.current = runButton; return; }
       // Sequential on purpose: the server admits one completion test per provider at a time.
       for (const model of models) {
         if (controller.signal.aborted) break;
@@ -130,7 +142,10 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
         confirmLabel: t("pws.completion.disableFailed", { count: String(failed.length) }),
         tone: "danger", locale, signal: controller.signal,
       });
-      if (!confirmed || controller.signal.aborted || disableFlight.current !== controller) return;
+      if (!confirmed || controller.signal.aborted || disableFlight.current !== controller) {
+        if (!confirmed) refocus.current = disableButton;
+        return;
+      }
       const response = await putModelVisibility(apiBase, "models", provider, failed.map(id => ({ id })), false, fetch, controller.signal);
       await readJsonOrThrow(response, t("pws.completion.disableError"));
       if (!controller.signal.aborted && disableFlight.current === controller) dispatch({ type: "disable", disable: { kind: "done", count: failed.length } });
@@ -154,7 +169,7 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
   return (
     <div className="pws-completion-bulk">
       <div className="row pws-completion-bulk-actions">
-        <button type="button" className="btn btn-ghost btn-sm" disabled={models.length === 0 || running || disable.kind === "busy" || blocked} onClick={() => void run()}>
+        <button ref={runButton} type="button" className="btn btn-ghost btn-sm" disabled={models.length === 0 || running || disable.kind === "busy" || blocked} onClick={() => void run()}>
           {running ? t("pws.completion.progress", { done: String(rows.length), total: String(models.length) }) : t("pws.completion.runAll")}
         </button>
         {running && <button type="button" className="btn btn-ghost btn-sm" onClick={stop}>{t("pws.completion.stop")}</button>}
@@ -183,7 +198,7 @@ export default function ProviderBulkCompletionTest({ apiBase, provider, models, 
             </tbody>
           </table>
           {!running && failedCount > 0 && disable.kind !== "done" && (
-            <button type="button" className="btn btn-ghost btn-sm" disabled={disable.kind === "busy"} onClick={() => void disableFailed()}>
+            <button ref={disableButton} type="button" className="btn btn-ghost btn-sm" disabled={disable.kind === "busy"} onClick={() => void disableFailed()}>
               {t("pws.completion.disableFailed", { count: String(failedCount) })}
             </button>
           )}
