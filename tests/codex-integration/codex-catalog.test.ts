@@ -175,6 +175,9 @@ async function liveModelCountAfterDiscovery(provider: string, models: string[] |
   return body.liveModelCounts?.[provider];
 }
 
+// Catalog sync notices (discovery fallbacks, reviewer selectors, metadata replacement) are the provoked warnings.
+guardOperatorLogs({ warn: [CODEX_CATALOG_NOTICE_LINE], info: [], error: [] });
+
 describe("live model provenance (#448 custom-model misclassification)", () => {
   afterEach(() => { globalThis.fetch = originalFetch; clearModelCache(); });
 
@@ -7731,6 +7734,7 @@ describe("provider-level auto_review_model overrides", () => {
 });
 
 import { ManagementRequest as Request } from "../helpers/management-auth";
+import { CODEX_CATALOG_NOTICE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 describe("#2465 model preset management routes", () => {
   const originalFetchForPresets = globalThis.fetch;

@@ -31,6 +31,21 @@ import { clearComboRecallForTests } from "../../../src/server/responses/combo-se
 import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
 import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+    /^\[anthropic-pool\] route:#\d+ (manual|affinity|active)$/,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=combo-steer-\S+ caller=/,
+    /^\[combo\] combo \S+: target \d+ \(anthropic\) failed with \d+ after \d+ms: rate_limited$/,
+    /^\[anthropic-pool\] /,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const SONNET = "claude-sonnet-4-5";
 const HAIKU = "claude-haiku-4-5";
@@ -225,6 +240,7 @@ describe("Anthropic combo target cooldowns and shared strike counting", () => {
       anthropicRatePolicyFor("anthropic").pauseAnthropicRateAdmission(b!, Date.now() + 60_000);
       expect((await sendCombo(wire, config, `${wire}-all-held`)).status).toBe(200);
       expect(isComboTargetInCooldown("waterfall", target)).toBe(true);
+      expect(consoleLogs.lines("warn").some(line => /^\[combo\] combo \S+: target \d+ \(anthropic\) failed with \d+ after \d+ms: rate_limited$/.test(line))).toBe(true);
     });
 
     test(`${wire}: two Anthropic combo targets in one client request count as one strike and avoid premature steering/move`, async () => {

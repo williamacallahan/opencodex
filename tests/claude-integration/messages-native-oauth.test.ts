@@ -38,6 +38,7 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 import { saveMessagesListenerConfig } from "../helpers/messages-listener-config";
+import { ACCOUNT_AUTO_PAUSE_LINE, ACCOUNT_NEEDS_REAUTH_LINE, ANTHROPIC_BETA_DROPPED_LINE, ANTHROPIC_POOL_LINE, PROMPT_CACHE_OUTCOME_LINE, QUOTA_DISK_PERSIST_ENOENT_LINE, UPSTREAM_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 const ALLOWED_BETA = "interleaved-thinking-2025-05-14";
 const UNKNOWN_BETA = "fixture-unlisted-beta-2099-01-01";
@@ -55,6 +56,12 @@ let previousHome: string | undefined;
 let originalFetch: typeof globalThis.fetch;
 let unexpectedFetches = 0;
 let releaseSpendHome: (() => void) | undefined;
+
+// Every line the suite provokes is a known operator log; an unlisted warning fails its test.
+const logs = guardOperatorLogs({
+  info: [PROMPT_CACHE_OUTCOME_LINE, ACCOUNT_NEEDS_REAUTH_LINE],
+  warn: [UPSTREAM_FAILURE_LINE, ANTHROPIC_POOL_LINE, ACCOUNT_AUTO_PAUSE_LINE, ANTHROPIC_BETA_DROPPED_LINE, QUOTA_DISK_PERSIST_ENOENT_LINE],
+});
 
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
@@ -477,14 +484,11 @@ describe("managed native Messages over Anthropic OAuth", () => {
   });
 
   test("no stored account answers 401 in Anthropic shape, names the pool recovery and the provider in the failure log, and sends nothing", async () => {
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const { response, text } = await send(fixtureConfig(), { ...BODY, stream: false });
-      expect(response.status).toBe(401);
-      expect(JSON.parse(text)).toMatchObject({ type: "error", error: { type: "authentication_error", message: "The anthropic provider needs sign-in. Run cswap-fleet-tokens hub, then retry." } });
-      expect(sent).toHaveLength(0);
-      expect(warn.mock.calls.map(call => String(call[0])).some(line => line.includes("upstream failure") && line.includes(" oauth_login_provider=anthropic"))).toBe(true);
-    } finally { warn.mockRestore(); }
+    const { response, text } = await send(fixtureConfig(), { ...BODY, stream: false });
+    expect(response.status).toBe(401);
+    expect(JSON.parse(text)).toMatchObject({ type: "error", error: { type: "authentication_error", message: "The anthropic provider needs sign-in. Run cswap-fleet-tokens hub, then retry." } });
+    expect(sent).toHaveLength(0);
+    expect(logs.lines("warn").some(line => line.includes("upstream failure") && line.includes(" oauth_login_provider=anthropic"))).toBe(true);
   });
 
   test("the second Anthropic pool, which fleet tokens never load, keeps the ocx login recovery", async () => {
@@ -1439,11 +1443,9 @@ describe("strict Messages OAuth public HTTP transport", () => {
       const warm = await asSession(session);
       expect(warm.status).toBe(200); await warm.arrayBuffer();
       refusing = true;
-      const warn = spyOn(console, "warn").mockImplementation(() => {});
       const refused = await asSession(session);
       await expectRetryableHold(refused);
-      const heldLines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes("upstream failure") && line.includes("status=429"));
-      warn.mockRestore();
+      const heldLines = logs.lines("warn").filter(line => line.includes("upstream failure") && line.includes("status=429"));
       expect(heldLines).toHaveLength(1);
       expect(heldLines[0]).toContain("code=account_refusal_retry");
       expect(getAnthropicAccountHealthSnapshot(refusedId!)).not.toBeNull();
@@ -1455,12 +1457,10 @@ describe("strict Messages OAuth public HTTP transport", () => {
     test("T12: an organization OAuth refusal with no account to serve the retry is forwarded unchanged with its type and code logged", async () => {
       const [refusedId] = await seed(1);
       await launch(() => orgRefused());
-      const warn = spyOn(console, "warn").mockImplementation(() => {});
       const refused = await asSession("fixture-org-refusal-alone");
       expect(refused.status).toBe(403);
       expect(new Uint8Array(await refused.arrayBuffer())).toEqual(orgRefusalBytes);
-      const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes("upstream failure"));
-      warn.mockRestore();
+      const lines = logs.lines("warn").filter(line => line.includes("upstream failure"));
       expect(lines).toHaveLength(1);
       expect(lines[0]).toContain("status=403 type=permission_error code=oauth_not_allowed_for_organization");
       expect(getRequestLogEntries().findLast(row => row.status === 403)).toMatchObject({ upstreamErrorType: "permission_error", upstreamErrorCode: "oauth_not_allowed_for_organization" });
@@ -1480,14 +1480,12 @@ describe("strict Messages OAuth public HTTP transport", () => {
       const warm = await asSession(session, streamed);
       expect(warm.status).toBe(200); await warm.arrayBuffer();
       refusing = true;
-      const warn = spyOn(console, "warn").mockImplementation(() => {});
       const refused = await asSession(session, streamed);
       expect(captured).toHaveLength(2);
       expect(refused.headers.get("request-id")).toBeNull();
       expect(refused.headers.get("x-test-upstream")).toBeNull();
       await expectRetryableHold(refused);
-      const heldLines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes("upstream failure") && line.includes("status=429"));
-      warn.mockRestore();
+      const heldLines = logs.lines("warn").filter(line => line.includes("upstream failure") && line.includes("status=429"));
       expect(heldLines).toHaveLength(1);
       expect(heldLines[0]).toContain("code=account_quota_retry");
       expect(bearers()).toEqual([bearerOf(0), bearerOf(0)]);

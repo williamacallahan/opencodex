@@ -28,6 +28,21 @@ import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[vibe-passthrough\] upstream failure \{/,
+    /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+    /^\[openai-provider-migration\] Preserved rollback snapshot at /,
+    /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=\/vibe /,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const hubKey = `ocx_data_${"r".repeat(40)}`;
 const vibeUa = "mistral-client-python/Mistral-Vibe/3.1.4";

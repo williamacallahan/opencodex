@@ -13,6 +13,20 @@ import type { AdapterEvent, OcxConfig, OcxProviderConfig } from "../../../src/ty
 import type { DataPlaneAdmission } from "../../../src/server/auth-cors";
 import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=chain-test caller=/,
+    /^\[combo\] combo \S+: target \d+ \(\S+\) failed with \d+ after \d+ms: rate_limited$/,
+    /^\[anthropic-pool\] /,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const MODEL = "claude-opus-5-5";
 const ISSUED_KEY_ID = "issued-key";
@@ -209,6 +223,8 @@ test("every subscription account spent moves to Cursor's claude-opus-5-5 at the 
   expect(cursorModels).toEqual([MODEL]);
   expect(cursorEfforts).toEqual(["medium"]);
   expect(lanes().every(lane => lane === "subscription")).toBe(true);
+  expect(consoleLogs.lines("warn").some(line => /^\[anthropic-pool\] usage limit /.test(line))).toBe(true);
+  expect(consoleLogs.lines("warn").some(line => /^\[combo\] combo \S+: target \d+ \(anthropic\) failed with \d+ after \d+ms: rate_limited$/.test(line))).toBe(true);
 });
 
 test("subscription and Cursor limited moves an opted-in caller to the API key with x-api-key and cache_control", async () => {

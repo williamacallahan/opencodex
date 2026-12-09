@@ -13,6 +13,18 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { createWebsocketHandler } from "../../src/server/index/websocket-handler";
 import { tryReserveCodexWebSocket } from "../../src/codex/websocket-registry";
 import { buildResponsesWsData, type WsData } from "../../src/server/ws-bridge";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=(unknown|ws:\/v1\/responses) /,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const issued = { id: "issued", name: "issued", key: "ocx_data_" + "a".repeat(40), createdAt: "2026-10-15T00:00:00Z" };
 const keyed: DataPlaneAdmission = { kind: "configured", keyId: issued.id, source: "bearer" };
@@ -147,4 +159,5 @@ test("WebSocket frames retain local or keyed consent and reject spoofed consent"
   cfg.apiKeys![0] = { ...issued, allowMeteredComboTargets: true };
   await websocket(cfg, keyed);
   expect(sent).toEqual(["paid"]);
+  expect(consoleLogs.lines("warn").filter(line => line.includes("route=ws:/v1/responses ") && line.includes("upstream failure")).length).toBeGreaterThan(0);
 });

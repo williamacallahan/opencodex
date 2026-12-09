@@ -27,6 +27,21 @@ import * as proxyEnv from "../../src/lib/proxy-env";
 import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
 import { consumeComboFailure } from "../../src/server/responses/core-combo-failure";
 import { workflowRefusalResponse } from "../../src/server/workflow-refusal";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Per-request telemetry plus the local refusals, 5xx failures and retries these spend cases provoke.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure /,
+  /^\[combo\] combo \d+: target \d+ \(\w+\) failed with 429 after \d+ms: rate_limited$/,
+  /^\[key-failover\] mock: 429 on key \S+; rotating to key \S+$/,
+  /^\[upstream-retry\] transient 503 \([^)]+\) — retrying \(\d+\/\d+\)$/,
+  /^\[upstream-retry\] pre-output stream reset( replacement refused)? \([^)]+\); (using one replacement stream|preserving original stream)$/,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 let previousHome: string | undefined;
 let testDir = "";
@@ -236,6 +251,7 @@ test("native Chat refuses a physical send that exceeds the configured pool spend
     expect(response.headers.get("x-opencodex-local-refusal")).toBe("workflow_spend_exhausted");
     expect(await response.text()).toContain("no provider was contacted");
     expect(upstream.captured).toHaveLength(0);
+    expect(logs.lines("warn").some(line => /level=warn upstream failure .*route=\/v1\/chat\/completions .*provider=mock .*status=429 .*cause=local-refusal /.test(line))).toBe(true);
   } finally {
     await stopFixtureServers();
   }
@@ -445,6 +461,7 @@ test("native Chat replaces a zero-output mid-stream reset exactly once under the
     expect(text).toContain("Recovered");
     // The allowance buys ONE replacement send, not one more retry ladder.
     expect(upstream.sends()).toBe(2);
+    expect(logs.lines("warn").filter(line => /^\[upstream-retry\] pre-output stream reset \([^)]+\); using one replacement stream$/.test(line))).toHaveLength(1);
   } finally {
     await stopFixtureServers();
   }

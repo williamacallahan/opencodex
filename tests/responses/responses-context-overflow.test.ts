@@ -13,10 +13,18 @@ import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { clearComboTargetCooldowns, coolComboTarget } from "../../src/combos";
+import { COMBO_TARGET_FAILURE_LINE, OPENAI_MIGRATION_ROLLBACK_LINE, PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 let testDir = "";
 let previousOcxHome: string | undefined;
 const upstreams: Array<ReturnType<typeof Bun.serve>> = [];
+
+// The overflow refusals are provoked on purpose: each request logs its outcome, the refused attempt, and the combo failover.
+guardOperatorLogs({
+  info: [PROMPT_CACHE_OUTCOME_LINE],
+  warn: [UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE, COMBO_TARGET_FAILURE_LINE, OPENAI_MIGRATION_ROLLBACK_LINE],
+  error: [],
+});
 
 beforeEach(() => {
   previousOcxHome = process.env.OPENCODEX_HOME;

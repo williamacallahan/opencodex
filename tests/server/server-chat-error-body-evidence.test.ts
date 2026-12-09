@@ -1,5 +1,5 @@
 import { comboFailureDecision, comboFailureCooldownScope } from "../../src/combos/failover";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { attachComboFailureEvidence, ownedChatErrorPayload } from "../../src/lib/client-error-body";
 import { attachCredentialMask, createOutboundCredentialMask } from "../../src/lib/outbound-credential-registry";
 import { consumeComboFailure } from "../../src/server/responses/core-combo-failure";
@@ -8,8 +8,15 @@ import { markResponseNonReplayable, markReplayRefusalResponse } from "../../src/
 import { responseWithDeferredRequestLog, markPreinspectedJsonResponse } from "../../src/server/relay";
 import { createBoundedResponseLogBody } from "../../src/server/response-log-body";
 import type { RequestLogContext } from "../../src/server/request-log";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const KEY = "zq7Vb2LmN4pX9tR1sK8wD3fH6jY0cA5e";
+// The deferred request log prints the per-request cache line and one warning per failed upstream attempt.
+const logs = captureConsoleEachTest(["info", "warn"]);
+afterEach(() => {
+  expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=(fixture|meta-muse) /])).toEqual([]);
+  expect(unexpectedLines(logs.lines("warn"), [/^\[opencodex\] level=warn upstream failure request=fixture caller=unknown route=unknown attempt=\d+ provider=(fixture|meta-muse) model=fixture status=(400|429|500|502) /])).toEqual([]);
+});
 for (const [status, code, message] of [[429, "rate_limit_exceeded", "rate limit"], [500, "insufficient_quota", "quota exhausted"],
   [400, "cyber_policy", "cyber policy"], [400, "model_not_in_plan", "plan refusal"], [429, "upstream_reset_replay_refused", "connection closed"],
   [403, "model_not_allowed_for_key", "not allowed"], [400, "usage_limit_reached", "usage limit reached"], [401, "invalid_api_key", "invalid api key"]] as const) {
@@ -68,6 +75,8 @@ for (const end of ["eof", "cancel", "chunk-cancel", "read-error"] as const) {
       // Timing fields belong to the request clock, not body inspection.
       for (const result of [before, after]) for (const row of result.rows as Array<Record<string, unknown>>) { delete row.timestamp; delete row.latencyMs; delete row.ttfbMs; delete row.durationMs; }
       expect(after).toEqual(before);
+      // A body that errors mid-read is the one deliberate 502: one warning per inspected response.
+      expect(logs.lines("warn").filter(line => line.includes("status=502"))).toHaveLength(end === "read-error" ? 2 : 0);
     });
   }
 }
@@ -97,6 +106,7 @@ test("deferred legacy inspection preserves numeric reset and diagnostic projecti
     expect(response.status).toBe(429); await response.text(); expect(rows).toHaveLength(1);
     const row = rows[0]!; expect(row.rateLimitResetAt).toBe(Date.parse(resetAt)); expect(row.errorCode).toBe("rate_limit_exceeded"); expect(row.upstreamCondition).toBe("rate_limited");
     expect(JSON.stringify(row)).not.toContain(KEY); delete row.durationMs; delete row.timestamp;
+    expect(logs.lines("warn").some(line => line.includes("provider=meta-muse") && line.includes("status=429 type=rate_limit_error code=rate_limit_exceeded cause=rate-limit"))).toBe(true);
     return { row, ctx };
   }
   expect(await project(true)).toEqual(await project(false));

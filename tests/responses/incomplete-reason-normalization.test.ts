@@ -11,6 +11,7 @@ import { startServer } from "../../src/server";
 import { resetProviderRequestPacingForTest } from "../../src/providers/request-pacing";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 const aliases = [
   ["length", "max_output_tokens"], [" MAX_TOKENS ", "max_output_tokens"],
@@ -28,6 +29,9 @@ const snapshot = (reason: string) => ({
   usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
 });
 const frame = (response: unknown) => `event: response.incomplete\ndata: ${JSON.stringify({ type: "response.incomplete", response })}\n\n`;
+
+// Every transport case finishes a request, so each logs its outcome and the upstream failure it provokes.
+guardOperatorLogs({ info: [PROMPT_CACHE_OUTCOME_LINE], warn: [UPSTREAM_FAILURE_LINE], error: [] });
 
 describe("Responses incomplete reasons at transport boundaries", () => {
   test.each([

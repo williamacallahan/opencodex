@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { candidateCapabilityEvidence } from "../../src/routing/capability";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest } from "../helpers/captured-console";
 
 let testDir = "";
 let previousHome: string | undefined;
@@ -89,6 +90,8 @@ async function apiGet(path: string, cfg: OcxConfig): Promise<Response> {
 }
 
 describe("route explainability (RI-09)", () => {
+  const logs = captureConsoleEachTest(["log", "error"]);
+
   test("route-decision endpoint merges trace, attempts, and outcome", async () => {
     appendUsageEntry(tracedEntry("explain-me"));
     const response = await apiGet("/api/request-history/explain-me/route-decision", config());
@@ -275,29 +278,25 @@ describe("route explainability (RI-09)", () => {
     expect(code).toBe(0);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.path).toBe("/api/request-history/id%20with%20spaces/route-decision");
+    expect(JSON.parse(logs.lines("log").join("\n"))).toEqual(payload);
   });
 
   test("CLI logs explain text output keeps line breaks and still escapes values", async () => {
     const { handleObserveCommand } = await import("../../src/cli/observe");
     // U+009B (C1 CSI) survives JSON.stringify, so only the terminal-safety pass can escape it.
     const payload = { requestId: "explain-text", summary: { finalModel: "m1\u009b31m" } };
-    const output = spyOn(console, "log").mockImplementation(() => {});
-    try {
-      const code = await handleObserveCommand(["logs", "explain", "explain-text"], {
-        baseUrl: "http://cli.test",
-        fetchImpl: async () => new Response(JSON.stringify(payload), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-      });
-      expect(code).toBe(0);
-      const lines = output.mock.calls.map(call => String(call[0]));
-      expect(lines).toEqual(JSON.stringify(payload, null, 2).replace("\u009b", "\\u009b").split("\n"));
-      expect(lines.join("\n")).not.toContain("\\x0a");
-      expect(lines.join("\n")).not.toContain("\u009b");
-    } finally {
-      output.mockRestore();
-    }
+    const code = await handleObserveCommand(["logs", "explain", "explain-text"], {
+      baseUrl: "http://cli.test",
+      fetchImpl: async () => new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    });
+    expect(code).toBe(0);
+    const lines = logs.lines("log");
+    expect(lines).toEqual(JSON.stringify(payload, null, 2).replace("\u009b", "\\u009b").split("\n"));
+    expect(lines.join("\n")).not.toContain("\\x0a");
+    expect(lines.join("\n")).not.toContain("\u009b");
   });
 
   test("CLI logs explain rejects missing request ids", async () => {
@@ -309,6 +308,9 @@ describe("route explainability (RI-09)", () => {
       },
     });
     expect(code).toBe(2);
+    const message = logs.lines("error").join("\n");
+    expect(message).toContain("Error: request id is required");
+    expect(message).toContain("ocx logs explain <request-id>");
   });
 
   test("CLI route policy evaluate posts dry-run evidence and rejects option-like ids", async () => {
@@ -326,6 +328,7 @@ describe("route explainability (RI-09)", () => {
       },
     });
     expect(ok).toBe(0);
+    expect(JSON.parse(logs.lines("log").join("\n"))).toEqual({ selectedIndex: 0, candidates: [] });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.path).toBe("/api/routing-profiles/dry-run");
     expect(calls[0]!.init?.method).toBe("POST");
@@ -342,5 +345,8 @@ describe("route explainability (RI-09)", () => {
       },
     });
     expect(bad).toBe(2);
+    const message = logs.lines("error").join("\n");
+    expect(message).toContain("Error: profile id is required");
+    expect(message).toContain("ocx route policy evaluate <id>");
   });
 });

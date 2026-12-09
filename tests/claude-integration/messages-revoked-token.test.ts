@@ -8,6 +8,7 @@ import {
   anthropicInstanceBarrier, createAnthropicInstanceFixture, instanceFixtureCredential, instanceFixtureUuid,
   type AnthropicInstanceFixture,
 } from "../helpers/anthropic-instance-fixture";
+import { ACCOUNT_NEEDS_REAUTH_LINE, PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 type Rec = Record<string, unknown>;
 type Sent = { instance: AnthropicInstanceId; url: string; headers: Headers; body: Rec };
@@ -25,6 +26,12 @@ let pacing: typeof import("../../src/providers/request-pacing");
 let logs: typeof import("../../src/server/request-log");
 let releaseSpend: (() => void) | undefined;
 const restorations: Array<() => void> = [];
+// Each revoked-token request logs its outcome, the upstream failure, and the reauth notice the test is about.
+guardOperatorLogs({
+  info: [PROMPT_CACHE_OUTCOME_LINE, ACCOUNT_NEEDS_REAUTH_LINE],
+  warn: [UPSTREAM_FAILURE_LINE],
+  error: [],
+});
 
 beforeEach(async () => {
   // The shared fixture creates all homes and blocks network before runtime imports.

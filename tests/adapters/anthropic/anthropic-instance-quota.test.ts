@@ -7,6 +7,7 @@ import {
 } from "../../helpers/anthropic-instance-fixture";
 import type { AnthropicInstanceId } from "../../../src/providers/anthropic-instance-id";
 import type { GenerationContext } from "../../../src/lib/state-store-sweeper";
+import { ANTHROPIC_POOL_LINE, guardOperatorLogs } from "../../helpers/operator-log-guard";
 
 let f: AnthropicInstanceFixture;
 let cache: typeof import("../../../src/providers/quota/account-cache");
@@ -17,6 +18,8 @@ let sweeper: typeof import("../../../src/lib/state-store-sweeper");
 let retry: typeof import("../../../src/lib/upstream-retry");
 let sendOwnership: typeof import("../../../src/oauth/anthropic-send-ownership");
 let reconciliationGeneration = 0;
+// Quota refusals and failovers print pool notices; any other warning is unexpected.
+guardOperatorLogs({ warn: [ANTHROPIC_POOL_LINE], info: [], error: [] });
 
 type PendingOutcome<T> = { kind: "value"; value: T } | { kind: "error"; error: unknown };
 function observePending<T>(pending: Promise<T>): Promise<PendingOutcome<T>> {

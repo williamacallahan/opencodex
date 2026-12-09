@@ -17,6 +17,7 @@ import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
 import { readUsageEntries } from "../../../src/usage/log";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
 
 const LOGICAL_MODEL = "grok-4.7";
 const FAST_MODEL = "grok-4.7-build-fast";
@@ -32,6 +33,11 @@ let previousHome: string | undefined;
 let testDir: string;
 let codexHome: IsolatedCodexHome;
 let server: Server | undefined;
+// Every served request prints its cache line, each scope refusal and the combo's failed first target print one
+// warning, and each started server notes that the test directory's socket path exceeds the unix-socket limit.
+const logs = captureConsoleEachTest(["info", "warn"]);
+const SCOPE_REFUSAL = /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=unknown route=\/v1\/(responses|responses\/compact|chat\/completions|messages) attempt=0 provider=unknown model=unknown status=403 type=unknown code=unknown cause=credential-rejected final=403$/;
+const scopeRefusals = (): string[] => logs.lines("warn").filter(line => SCOPE_REFUSAL.test(line));
 
 beforeEach(() => {
   originalFetch = globalThis.fetch;
@@ -54,6 +60,14 @@ afterEach(async () => {
     else process.env.OPENCODEX_HOME = previousHome;
     removeTreeWithRetry(testDir);
   }
+  expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=(xai|unknown|backup) /])).toEqual([]);
+  expect(unexpectedLines(logs.lines("warn"), [
+    /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+    SCOPE_REFUSAL,
+    /^\[combo\] combo \d+: target \d+ \(xai\) failed with 500 after \d+ms: upstream_failed$/,
+    /^\[upstream-retry\] transient 500 \(cli-chat-proxy\.grok\.com\) — retrying \(\d+\/\d+\)$/,
+    /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=unknown route=\/v1\/responses attempt=1 provider=xai model=grok-4\.7 status=500 .* final=200 /,
+  ])).toEqual([]);
 });
 
 function xaiConfig(
@@ -254,10 +268,12 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
     if (status === 403) {
       expect(json).toMatchObject({ error: { type: "model_not_allowed_for_key" } });
       expect(fixture.sends).toHaveLength(0);
+      expect(scopeRefusals()).toHaveLength(1);
     } else {
       expect(fixture.sends).toHaveLength(1);
       expect(fixture.sends[0]!.body.model).toBe(allowed);
       expect(json).toMatchObject({ model: allowed });
+      expect(scopeRefusals()).toEqual([]);
     }
   });
 
@@ -302,7 +318,9 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
       if (status === 403) {
         expect(json).toMatchObject({ error: { type: "model_not_allowed_for_key" } });
         expect(fixture.sends).toHaveLength(0);
+        expect(scopeRefusals()).toHaveLength(1);
       } else {
+        expect(scopeRefusals()).toEqual([]);
         expect(fixture.sends).toHaveLength(1);
         expect(fixture.sends[0]!.body.model).toBe(allowed);
         if (allowed === FAST_MODEL) assertFastSend(fixture.sends[0]!);
@@ -459,6 +477,8 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
     });
     expect(JSON.stringify(fixture.sends.at(-1)!.body)).not.toContain(FAST_MODEL);
     expect(json.model).toBe(backupModel);
+    // The failed first target is logged once as an upstream failure that the backup then answered.
+    expect(logs.lines("warn").filter(line => line.includes("provider=xai model=grok-4.7 status=500") && line.includes("final=200"))).toHaveLength(1);
     for (const receipt of [getRequestLogEntries().at(-1), readUsageEntries().at(-1)]) {
       expect(receipt).toMatchObject({
         model: "combo/fast-failover", resolvedModel: backupModel,

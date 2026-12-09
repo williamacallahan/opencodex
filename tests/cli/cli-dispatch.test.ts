@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { CLI_COMMANDS } from "../../src/cli/registry";
 import { DISPATCH_ALIASES, DISPATCH_COMMANDS, dispatchCommand, resolveDispatchCommand, decideBusyPreferredPort, decideStartExitTeardown, decideStartWithLiveOwner, selectDefaultGuiUrl, startupLeftCodexNativeLine } from "../../src/cli/dispatch";
 import {
@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getConfigDir } from "../../src/config";
 import { getAccountSet, removeCredential, saveCredential } from "../../src/oauth/store";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
 import type { OcxConfig } from "../../src/types";
@@ -35,6 +36,21 @@ import type { OcxConfig } from "../../src/types";
 /** Minimal fake deps. dispatchCommand only touches deps for real command
  * runners, which these tests never invoke, so an empty object is enough. */
 const fakeDeps = {} as unknown as CliDispatchDeps;
+
+// Commands print their user-facing text straight to the console; the tests assert the lines they
+// are about and this allow-list accounts for the rest, so any other output fails the test.
+const logs = captureConsoleEachTest(["log", "warn", "error"]);
+const ALLOWED_CLI_OUTPUT = [
+  /^opencodex \(ocx\) — Universal provider proxy for Codex\nUsage: ocx <command> \[options\]/,
+  /^Unknown command(: \S+)?\.?\nSee: ocx help --all$/,
+  /^Client state is invalid: client\.serverUrl invalid: remote client mode is disabled until config\.json is repaired$/,
+  /^Proxy (healthy \(PID \d+, port \d+\)|not healthy)$/,
+  /^No stored credential for 'gemini'\.$/,
+  /^Usage: ocx gui \[pair --origin <browser-origin> \[--json\]\]$/,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("log"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_CLI_OUTPUT)).toEqual([]);
+});
 
 test.each(["models", "provider"])("%s dispatch retains normal handler exit codes", async command => {
   const handler = command === "models"
@@ -286,11 +302,15 @@ describe("dispatchCommand exit codes", () => {
     expect(await dispatchCommand({ kind: "help", command: "--help", args: ["--help"] }, fakeDeps)).toBe(0);
     expect(await dispatchCommand({ kind: "help", command: "-h", args: ["-h"] }, fakeDeps)).toBe(0);
     expect(await dispatchCommand({ kind: "command", command: undefined, args: [] }, fakeDeps)).toBe(0);
+    const usage = logs.lines("log").filter(line => line.startsWith("opencodex (ocx) — Universal provider proxy for Codex"));
+    expect(usage).toHaveLength(4);
+    for (const text of usage) expect(text).toContain("Usage: ocx <command> [options]");
   });
 
   test("returns 1 for an unknown command", async () => {
     const head = { kind: "command" as const, command: "definitely-not-a-command", args: ["definitely-not-a-command"] };
     expect(await dispatchCommand(head, fakeDeps)).toBe(1);
+    expect(logs.lines("error")).toEqual(["Unknown command: definitely-not-a-command\nSee: ocx help --all"]);
   });
 
   test("returns 1 for inherited Object property names", async () => {
@@ -298,6 +318,8 @@ describe("dispatchCommand exit codes", () => {
       const head = { kind: "command" as const, command: name, args: [name] };
       expect(await dispatchCommand(head, fakeDeps), `${name} must be unknown`).toBe(1);
     }
+    expect(logs.lines("error")).toEqual(["__proto__", "constructor", "toString"].map(name =>
+      name === "__proto__" ? "Unknown command.\nSee: ocx help --all" : `Unknown command: ${name}\nSee: ocx help --all`));
   });
 
   test("forwards service arguments and preserves handler exit codes", async () => {
@@ -366,6 +388,7 @@ describe("health retries a just-started proxy", () => {
     // stop path's, and is asserted rather than inferred so a silent drop back to
     // one probe fails here.
     expect(seen).toEqual([3]);
+    expect(logs.lines("log")).toEqual(["Proxy healthy (PID 4242, port 10100)"]);
   });
 
   test("still reports an absent proxy as unhealthy", async () => {
@@ -376,6 +399,7 @@ describe("health retries a just-started proxy", () => {
     } as unknown as CliDispatchDeps;
 
     expect(await dispatchCommand({ kind: "command", command: "health", args: deps.args }, deps)).toBe(1);
+    expect(logs.lines("log")).toEqual(["Proxy not healthy"]);
   });
 });
 
@@ -1192,6 +1216,7 @@ describe("GUI command delegation", () => {
     expect(opens).toBe(1);
     expect(await runGuiCommand(["pair"], deps)).toBe(1);
     expect(await runGuiCommand(["pair", "--origin", "https://dashboard.example.test", "extra"], deps)).toBe(1);
+    expect([...logs.lines("log"), ...logs.lines("error")]).toEqual(Array(2).fill("Usage: ocx gui [pair --origin <browser-origin> [--json]]"));
   });
 
   test("prints a created grant once and maps remote API refusal to exit 1 without echoing response data", async () => {

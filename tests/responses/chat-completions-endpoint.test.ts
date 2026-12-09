@@ -10,6 +10,7 @@ import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspec
 import { OPENAI_PROVIDER_TIER_VERSION, type OcxConfig, type OcxProviderConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { chatCompletionsToResponsesBody, ChatCompletionsRequestError } from "../../src/chat/inbound";
 import { chatCompletionsUsage } from "../../src/chat/outbound";
 import { parseRequest } from "../../src/responses/parser";
@@ -63,6 +64,8 @@ let isolatedCodexHome: IsolatedCodexHome | null = null;
 const originalFetch = globalThis.fetch;
 const { startServer, stopLeftoverServers } = createServerTracker();
 let webSocketGuard: ReturnType<typeof guardWebSocketDials> | undefined;
+const logs = captureConsoleEachTest(["info", "warn"]);
+const OPERATOR_LOG = [/^\[opencodex\] level=(info event=prompt_cache\.outcome|warn upstream failure) /, /^\[(upstream-retry|key-failover)\] /, /^\[opencodex\] Provider model discovery for "mock" failed with HTTP 404 /, /^native-main admission is fenced /];
 
 // A case that calls a handler directly never takes the writer lease startServer takes, so its
 // dispatch is refused. Never file-wide: most cases here start a real server that takes it too.
@@ -96,6 +99,7 @@ afterEach(async () => {
       if (testDir) removeTreeWithRetry(testDir);
     } finally {
       expect(refusedDials).toEqual([]);
+      expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], OPERATOR_LOG)).toEqual([]);
     }
   }
 });
@@ -1136,7 +1140,6 @@ test("chat-native non-stream fold preserves tool calls and finish reason", async
   }
 });
 
-
 test("chat-native non-stream upstream overflow returns 502 without hanging", async () => {
   // Provider-controlled overflow is a 502; the second request proves the reader was released.
   let calls = 0;
@@ -1524,6 +1527,7 @@ test("chat-native shares the transient send budget across same-target 429 recove
     expect(response.status).toBe(503);
     await response.text();
     expect(upstreamSends).toBe(3);
+    expect(logs.lines("warn").filter(line => /^\[upstream-retry\] transient 503 \(localhost:\d+\) — retrying \(2\/2\)$/.test(line))).toHaveLength(1);
   } finally {
     await server.stop(true);
     upstream.stop(true);
@@ -1585,6 +1589,7 @@ test("chat-native shares the transient send budget across key rotation", async (
       "Bearer key-one",
       "Bearer key-two",
     ]);
+    expect(logs.lines("warn")).toContain("[key-failover] mock: 429 on key one; rotating to key two");
   } finally {
     await server.stop(true);
     upstream.stop(true);
@@ -2358,7 +2363,6 @@ test("POST /v1/chat/completions logs native cyber terminals as 400 cyber_policy"
   }
 });
 
-
 test("responsesSseToChatCompletionsSse reconciles done-frame final arguments (last-write-wins)", async () => {
   const { responsesSseToChatCompletionsSse, collectChatCompletion } = budgetedChatOutbound(await import("../../src/chat/outbound"));
   const frames = [
@@ -2769,7 +2773,6 @@ test("streaming /v1/chat/completions does not clean-DONE after response.failed",
     globalThis.fetch = originalFetch;
   }
 });
-
 
 test("responsesSseToChatCompletionsSse emits one complete named tool call", async () => {
   const { responsesSseToChatCompletionsSse, collectChatCompletion } = budgetedChatOutbound(await import("../../src/chat/outbound"));

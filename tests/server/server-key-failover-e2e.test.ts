@@ -25,6 +25,7 @@ import { handleResponses } from "../../src/server/responses";
 import type { AdapterEvent, OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { managementFetch } from "../helpers/management-auth";
 import { resolveContextPrincipal } from "../../src/server/auth-cors";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, setProviderRequestPacingRuntimeForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
@@ -49,6 +50,15 @@ function startTrackedServer(port = 0): ReturnType<typeof startServer> {
   trackedServers.add(server);
   return server;
 }
+
+// Each rotation prints its key-failover line and a warning for the 429 that caused it; every served request ends with its cache line.
+const logs = captureConsoleEachTest(["info", "warn"]);
+const UPSTREAM_FAILURE = /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=bun:via-opencodex route=\/v1\/(responses|chat\/completions) attempt=[12] provider=\S+ model=\S+ status=(429 type=unknown code=unknown cause=rate-limit final=(200|502)|502 type=server_error code=unknown cause=upstream-fault final=502|200 type=(unknown|server_error) code=unknown cause=empty-output final=200)$/;
+const OPERATOR_LOG = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=\S+ /, UPSTREAM_FAILURE,
+  /^\[key-failover\] \S+: (401|429) on key \S+; rotating to key \S+$/, /^\[key-failover\] cli-pool: all 2 keys in cooldown after (401|429); returning the upstream status to the client$/, /^\[upstream-retry\] transient 503 \(127\.0\.0\.1:\d+\) — retrying \(\d+\/\d+\)$/,
+  /^⚠️ {2}config\.json providers\."refetch"\.retryOn429( has no valid fields left — removing the policy \(an empty policy would enable retries with defaults\)|\.attempts \(number\) is invalid — ignoring the field)$/,
+];
 
 beforeEach(() => {
   // Do not inherit a pacing runtime swapped in by an earlier file or an earlier timed-out test.
@@ -89,6 +99,7 @@ afterEach(async () => {
   clearReasoningReplayCacheForTests();
   clearBridgeSearchReplayCacheForTests();
   if (stopFailures.length > 0) throw new AggregateError(stopFailures, "tracked server stop failed in afterEach");
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], OPERATOR_LOG)).toEqual([]);
 });
 
 describe("server 429 key failover (end-to-end)", () => {
@@ -332,6 +343,7 @@ describe("server 429 key failover (end-to-end)", () => {
       expect(res.status).toBe(200);
       const json = await res.json() as { output?: { type: string; content?: { text?: string }[] }[] };
       expect(json.output?.find(o => o.type === "message")?.content?.[0]?.text).toBe("ok after rotate");
+      expect(logs.lines("warn")).toContain("[key-failover] xai: 429 on key k1; rotating to key k2");
       expect(seenHeaders).toHaveLength(2);
       expect(seenHeaders.map(headers => headers.get("authorization"))).toEqual([
         "Bearer key-alpha-000111222333",
@@ -1269,6 +1281,9 @@ test.each([false, true])("key refetch retains transient recovery metadata (strea
     expect(response.status).toBe(200);
     expect(await response.text()).toContain("recovered");
     expect(seen).toEqual(["Bearer synthetic-refetch-a", "Bearer synthetic-refetch-b", "Bearer synthetic-refetch-b"]);
+    // The zero-attempt 429 policy is invalid on purpose; loading the config says so, and the 503 retry is announced.
+    expect(logs.lines("warn")).toContain('⚠️  config.json providers."refetch".retryOn429.attempts (number) is invalid — ignoring the field');
+    expect(logs.lines("warn").filter(line => line.startsWith("[upstream-retry] transient 503 "))).toHaveLength(1);
     const attempts = readUsageEntries()[0]?.attempts;
     expect(attempts).toHaveLength(2);
     expect(attempts?.[0]).toMatchObject({ sendCount: 1, usage: { inputTokens: 1, outputTokens: 0 } });
@@ -1764,6 +1779,7 @@ describe("runTurn API-key recovery", () => {
     expect(result.body).toContain("insufficient_quota");
     expect(result.aCooldown).not.toBeNull(); expect(result.bCooldown).not.toBeNull();
     expect(result.budgetUsed).toBe(2);
+    expect(logs.lines("warn").filter(line => line.startsWith("[key-failover] cli-pool: all 2 keys in cooldown after "))).toHaveLength(1);
   });
 
   test("a silent first event cannot hold the SSE response past the stall bound", async () => {

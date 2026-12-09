@@ -8,6 +8,7 @@ import { clearGenericFailoverHealth } from "../../src/oauth/generic-account-fail
 import { DEVIN_CLI_CREDENTIALS_ENV } from "../../src/oauth/devin/cli-import";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { createTempHome } from "../helpers/temp-home";
+import { OAUTH_EVENT_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 const DEAD = "devin-session-token$synthetic-dead";
 const LIVE = "devin-session-token$synthetic-live";
@@ -77,6 +78,9 @@ const { handleResponses } = await import("../../src/server/responses");
 let home: ReturnType<typeof createTempHome>;
 let release: (() => void) | undefined;
 let previousCliPath: string | undefined;
+
+// Each replayed 401 refreshes the Devin credential, which logs its refresh and rotation at info level.
+guardOperatorLogs({ info: [OAUTH_EVENT_LINE], warn: [], error: [] });
 
 beforeEach(() => {
   home = createTempHome("ocx-devin-401-replay-");

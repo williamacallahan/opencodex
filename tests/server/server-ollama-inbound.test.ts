@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test, afterEach } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,20 @@ import { startServer } from "../../src/server";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=\/api\/(chat|generate) /,
+    /^\[openai-provider-migration\] Preserved rollback snapshot at /,
+    /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const DATA_TOKEN = "ocx_data_ollamafixture";
 const ADMIN_TOKEN = "admin-secret-for-ollama";
@@ -218,6 +232,7 @@ describe("Ollama-compatible inbound routes", () => {
         expect(await res.json()).toEqual({ error: "request rejected" });
         expect(newRows()).toHaveLength(1);
         expect(rowFor(res)!.status).toBe(400);
+        expect(consoleLogs.lines("warn").filter(line => line.includes("upstream failure") && line.includes(`route=/api/${kind} `) && line.includes("status=400"))).toHaveLength(1);
       });
     });
 

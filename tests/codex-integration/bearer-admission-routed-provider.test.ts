@@ -16,6 +16,7 @@ import { waitForNativeMainStartupGate } from "../../src/codex/native-profile-sta
 import { handleNativeProfileAPI } from "../../src/codex/native-profile-api";
 import type { NativeProfileManager } from "../../src/codex/native-profile-manager";
 import type { OcxConfig } from "../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
@@ -200,6 +201,21 @@ async function withCursorCaptureServer<T>(
     await close();
   }
 }
+
+// Per-request operator telemetry plus the failure warnings these admission and Cursor cases provoke.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure /,
+  /^\[combo\] combo \d+: target \d+ \(\w+\) failed with (401|502) after \d+ms: (auth_failed|upstream_failed)/,
+  /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+  /^\[openai-provider-migration\] Preserved rollback snapshot at /,
+  // The quota cache write can land after the test's home was removed.
+  /^\[codex-quota\] quota snapshot persist failed: ENOENT/,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 beforeEach(() => {
   resetVisionDescriptionCache();
@@ -830,6 +846,7 @@ describe("#2132 bearer admission does not require a ChatGPT credential for route
       expect(routedAuth).toEqual([`Bearer ${ROUTED_KEY}`]);
       expect(routedAuth.join("|")).not.toContain(ADMISSION_SECRET);
       expect(nativeAuth).toHaveLength(0);
+      expect(logs.lines("info").some(line => /event=prompt_cache\.outcome provider_name=gateway .*served_model=gateway-model /.test(line))).toBe(true);
     } finally {
       await server.stop(true);
     }
@@ -849,6 +866,7 @@ describe("#2132 bearer admission does not require a ChatGPT credential for route
       expect(response.status).toBe(401);
       expect(nativeAuth).toHaveLength(0);
       expect(routedAuth).toHaveLength(0);
+      expect(logs.lines("warn").some(line => /level=warn upstream failure .*provider=openai model=gpt-5\.5 status=401 .*cause=credential-rejected/.test(line))).toBe(true);
     } finally {
       await server.stop(true);
     }

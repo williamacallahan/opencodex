@@ -72,6 +72,19 @@ import {
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Per-request telemetry, the shape log, the refusals these resilience cases provoke, and the token refresh they trigger.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=info event=agy\.unlabelled_generate_shape /,
+  /^\[agy-passthrough\] local refusal \{/,
+  /^\[opencodex\] OAuth refresh started provider=google-antigravity account=\S+$/,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 const hubKey = `ocx_data_${"c".repeat(40)}`;
 const agyAgent = "antigravity/cli/1.5.12 (aidev_client; os_type=linux; arch=x64; cl=1; auth_method=consumer)";

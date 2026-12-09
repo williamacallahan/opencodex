@@ -44,6 +44,7 @@ import { ManagementRequest } from "../helpers/management-auth";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
+import { PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 const ADMIN_TOKEN = "ocx_admin_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DATA_TOKEN = "ocx_data_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -332,6 +333,13 @@ async function runWebSocketTurn(server: ReturnType<typeof startServer>): Promise
     }, { once: true });
   });
 }
+
+// The metrics fixtures finish requests on purpose, so each one logs its outcome and, when it fails, an upstream failure.
+const logs = guardOperatorLogs({
+  info: [PROMPT_CACHE_OUTCOME_LINE],
+  warn: [UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE],
+  error: [],
+});
 
 describe("request metrics aggregation", () => {
   test("a 200 stream whose terminal failed counts as a failed logical request", () => {

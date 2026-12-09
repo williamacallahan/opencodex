@@ -4,6 +4,20 @@ import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
 import type { AnthropicInstanceId } from "../../../src/providers/anthropic-instance-id";
 import type { HandleResponsesOptions } from "../../../src/server/responses/core-options";
 import { createAnthropicInstanceFixture, instanceFixtureCredential, instanceFixtureUuid, type AnthropicInstanceFixture } from "../../helpers/anthropic-instance-fixture";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[anthropic\d*-pool\] route:#\d+ active$/,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[anthropic\d*-pool\] /,
+    /^\[web-search-loop\] cancelled — \d+ real searches, \d+ placeholders, \d+ms$/,
+    /^\[combo\] combo \S+: target \d+ \(anthropic\d*\) failed with \d+ after \d+ms: rate_limited$/,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const instances = ["anthropic", "anthropic2"] as const;
 let store: typeof import("../../../src/oauth/store");
@@ -318,6 +332,7 @@ test("an explicit B then A combo retains its declared cross-instance transition"
   await response.text(); expect(response.status).toBe(200);
   expect(sends.map(send => send.instance)).toEqual(["anthropic2", "anthropic"]);
   expect(sends.map(send => send.token)).toEqual((["anthropic2", "anthropic"] as const).map(instance => `Bearer ${instanceFixtureCredential(instance, 1).access}`));
+  expect(consoleLogs.lines("warn").some(line => /^\[combo\] combo \S+: target 1 \(anthropic2\) failed with 429 after \d+ms: rate_limited$/.test(line))).toBe(true);
 });
 
 for (const surface of ["responses", "chat"] as const) {

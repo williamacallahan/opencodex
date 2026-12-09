@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
 import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
@@ -51,6 +52,7 @@ let fetchMock: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
 let seen: { url: string; body: Rec; headers: Headers }[];
 let answer: (body: Rec, native: boolean) => Response;
 
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
   home = mkdtempSync(join(tmpdir(), "ocx-native-messages-combo-"));
@@ -75,6 +77,15 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
+  expect(unexpectedLines(consoleLogs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome /])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=\S+ caller=/,
+    /^\[combo\] combo \S+: target \d+ \(\S+\) failed with \d+ after \d+ms: /,
+    /^\[anthropic\] anthropic-beta-dropped=/,
+    /^\[key-failover\] anth: 401 on key k1; rotating to key k2$/,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
   fetchMock.mockRestore();
   releaseSpend();
   await flushResponseState(); clearResponseStateForTests();
@@ -348,19 +359,15 @@ describe("native Messages candidates in a combo", () => {
   test("pre-output refusal keeps upstream account and prompt echoes out of the final diagnostic", async () => {
     const echo = "fixture-private-account: private fixture prompt";
     answer = () => stream(prelude + frame("error", { error: { type: "overloaded_error", message: echo } }));
-    const warnings: unknown[][] = [];
-    const warning = spyOn(console, "warn").mockImplementation((...args) => { warnings.push(args); });
-    let result: Awaited<ReturnType<typeof send>>;
-    try { result = await send({ tools: [{ type: "bash_20250124", name: "bash" }] }); }
-    finally { warning.mockRestore(); }
-    const { response, text, rows } = result;
+    const { response, text, rows } = await send({ tools: [{ type: "bash_20250124", name: "bash" }] });
     expect(response.status).toBe(529);
     expect(text).toContain("overloaded_error");
     expect(text).not.toContain(echo);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.errorCode).toBe("server_is_overloaded");
     expect(JSON.stringify(rows[0])).not.toContain(echo);
-    expect(JSON.stringify(warnings)).not.toContain(echo);
+    expect(consoleLogs.lines("warn").some(line => line.includes("upstream failure") && line.includes("code=server_is_overloaded"))).toBe(true);
+    expect(consoleLogs.lines("warn").join("\n")).not.toContain(echo);
     expect(seen).toHaveLength(1);
   });
   for (const output of [false, true]) test(`non-streaming fold ${output ? "never replays output" : "hops before output"}`, async () => {
@@ -548,6 +555,7 @@ describe("native Messages candidates in a combo", () => {
     await send({ config: settings, headers: { "anthropic-beta": "interleaved-thinking-2025-05-14,fixture-unlisted-beta-2099-02-02" } });
     expect(seen).toHaveLength(1);
     expect(seen[0]!.headers.get("anthropic-beta")).toBeNull();
+    expect(consoleLogs.lines("warn")).toContain("[anthropic] anthropic-beta-dropped=interleaved-thinking-2025-05-14 (+1 unnamed)");
   });
   test("compatible child enforces caller scope before a send", async () => {
     const settings = config();
@@ -578,6 +586,7 @@ describe("native Messages candidates in a combo", () => {
     expect(response.status).toBe(200);
     expect(seen.map(entry => entry.headers.get("x-api-key"))).toEqual(["fixture-managed-key", "fixture-second-key"]);
     expect(seen[1]!.body).toEqual(seen[0]!.body);
+    expect(consoleLogs.lines("warn")).toContain("[key-failover] anth: 401 on key k1; rotating to key k2");
   });
   test("compatible candidate rejects OAuth, pinned effort and combo rewrites before native dispatch", async () => {
     const { createComboProtocolLanes } = await import("../../src/server/responses/core-combo-native");

@@ -15,6 +15,7 @@ import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const originalFetch = globalThis.fetch;
 const originalHome = process.env.OPENCODEX_HOME;
@@ -23,6 +24,11 @@ const REDACTED = "synthetic-search-redacted-thinking";
 const REJECTION = "Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the thinking block and retry.";
 let home = "";
 let release: (() => void) | undefined;
+// The search loop reports its end state and its forced-answer recovery on the warn level.
+const logs = captureConsoleEachTest(["warn"]);
+const EMPTY_FORCED_ANSWER = "[web-search-loop] empty forced answer — retrying once with tool calls disabled";
+const UNUSABLE_FORCED_ANSWER = /^\[web-search-loop\] unusable forced answer \{"model":"claude-(opus|sonnet)-[\d-]+","recoveryAttempt":\d+,"searchCalls":\d+,"malformed":false,"stopReason":"end_turn","eventTypes":\["done"\]\}$/;
+const FORCED_ANSWER_RETRIED = (): boolean => logs.lines("warn").includes(EMPTY_FORCED_ANSWER) && logs.lines("warn").some(line => UNUSABLE_FORCED_ANSWER.test(line));
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "ocx-search-thinking-recovery-"));
@@ -43,6 +49,12 @@ afterEach(() => {
     else process.env.OPENCODEX_HOME = originalHome;
     removeTreeWithRetry(home);
   }
+  expect(unexpectedLines(logs.lines("warn"), [
+    /^\[web-search-loop\] done — \d+ searche?s?( \(\d+ failed\))?, \d+ iterations?, \d+ms$/,
+    /^\[web-search-loop\] cancelled — \d+ real searches, \d+ placeholders, \d+ms$/,
+    UNUSABLE_FORCED_ANSWER,
+    new RegExp(`^${EMPTY_FORCED_ANSWER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+  ])).toEqual([]);
 });
 
 function config(): OcxConfig {
@@ -694,6 +706,7 @@ test("forced-answer tool calls and empty retry retain bound catalog and nudge po
     expect(current.system).toEqual(requests[0].system);
   }
   expect(requests[4].tool_choice).toEqual({ type: "none" });
+  expect(FORCED_ANSWER_RETRIED()).toBe(true);
   const withoutCache = (value: unknown) => JSON.parse(JSON.stringify(value, (key, item) => key === "cache_control" ? undefined : item));
   const prefix = withoutCache(requests[2].messages);
   expect(withoutCache(requests[3].messages).slice(0, prefix.length)).toEqual(prefix);
@@ -730,6 +743,7 @@ for (const choice of ["auto", "none", { type: "function", name: "web_search" },
       expect(current.thinking).toEqual({ type: "adaptive", display: "summarized" });
     }
     expect(requests.at(-1).tool_choice).toEqual({ type: "none" });
+    expect(FORCED_ANSWER_RETRIED()).toBe(choice !== "none");
   });
 }
 

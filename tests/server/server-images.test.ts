@@ -21,6 +21,7 @@ import { ANTIGRAVITY_REQUEST_UA } from "../../src/adapters/google-antigravity-wi
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -29,6 +30,9 @@ const originalFetch = globalThis.fetch;
 const TEST_DIR = join(import.meta.dir, ".tmp-server-images-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const OPERATOR_LOG = [/^\[opencodex\] level=(info event=prompt_cache\.outcome|warn upstream failure) /, /^\[local-control\] socket path is too long; /, /^\[key-failover\] openai-apikey: 429 on key first; rotating to key second$/, /^\[images\] Pool credential failed; reauthentication required$/, /^\[opencodex\] OAuth refresh started provider=google-antigravity /];
+const resetCodexRouting = (): void => { clearCodexUpstreamHealth(); clearThreadAccountMap(); clearAccountNeedsReauth("pool-a"); clearAccountQuota(); };
 
 beforeEach(() => {
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
@@ -37,10 +41,7 @@ beforeEach(() => {
   delete process.env.OPENCODEX_API_AUTH_TOKEN;
   process.env.OPENCODEX_TEST_IMAGES_API_KEY = "custom-images-key";
   isolatedCodexHome = installIsolatedCodexHome("ocx-server-images-codex-");
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountQuota();
+  resetCodexRouting();
   globalThis.fetch = originalFetch;
 });
 
@@ -55,11 +56,9 @@ afterEach(() => {
   else process.env.OPENCODEX_TEST_IMAGES_API_KEY = previousImagesApiKey;
   isolatedCodexHome?.restore();
   isolatedCodexHome = null;
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountQuota();
+  resetCodexRouting();
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], OPERATOR_LOG)).toEqual([]);
 });
 
 interface CapturedRequest {
@@ -686,7 +685,6 @@ test("zstd-compressed request bodies are decoded before the relay", async () => 
   }
 });
 
-
 test("a cooled committed key is replaced before the first keyed image send", async () => {
   const captured: CapturedRequest[] = [];
   const upstream = fakeImagesUpstream(captured);
@@ -1245,6 +1243,7 @@ test("pool auth failure is not hidden by the keyed API provider", async () => {
     expect(captured).toHaveLength(0);
     const json = await response.json() as { error: { message: string } };
     expect(json.error.message).toContain("reauthentication");
+    expect(logs.lines("error")).toEqual(["[images] Pool credential failed; reauthentication required"]);
   } finally {
     await server.stop(true);
     await upstream.stop(true);
@@ -1276,6 +1275,7 @@ test("forward-auth failure surfaces its own error when no keyed provider exists"
     expect(response.status).toBe(401);
     const json = await response.json() as { error: { message: string } };
     expect(json.error.message).toContain("reauthentication");
+    expect(logs.lines("error")).toEqual(["[images] Pool credential failed; reauthentication required"]);
   } finally {
     await server.stop(true);
   }

@@ -21,6 +21,7 @@ import { ownedServiceHomeInspection } from "../../helpers/owned-service-home-ins
 import { phaseTimer } from "../../helpers/phase-timing";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
 import { repoPath } from "../../helpers/repo-root";
+import { CODEX_CATALOG_NOTICE_LINE, PROMPT_CACHE_OUTCOME_LINE, TEST_PHASE_LINE, guardOperatorLogs } from "../../helpers/operator-log-guard";
 type Capture = {
   url: string;
   method: string;
@@ -120,6 +121,9 @@ function responsesLifecycle(body: Record<string, unknown>): string {
   ];
   return frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join("");
 }
+
+// The spine serves real requests, so it logs each outcome and the catalog's metadata replacement notice.
+guardOperatorLogs({ info: [PROMPT_CACHE_OUTCOME_LINE, TEST_PHASE_LINE], warn: [CODEX_CATALOG_NOTICE_LINE], error: [] });
 
 describe("OpenAI provider-option integration spine", () => {
   test("keeps Pool, Direct, and API ownership stable across transports and management", async () => {

@@ -30,6 +30,16 @@ import { clearPoolRotationState } from "../../../src/codex/pool-rotation";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
 import { settleAccountQuotaPersistForTests } from "../../../src/providers/account-quota-disk";
 import type { OcxConfig } from "../../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(consoleLogs.lines("info")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[anthropic-pool\] /,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const originalHome = process.env.OPENCODEX_HOME;
 const originalFetch = globalThis.fetch;
@@ -116,6 +126,10 @@ describe("Anthropic cooldown honours the stated window", () => {
     const health = getAnthropicAccountHealthSnapshot(ids[0]!, start);
     expect(health?.cooldownUntil).toBe(start + 7_999_000);
     expect(health?.cooldownSource).toBe("retry-after");
+    expect(consoleLogs.lines("warn").map(line => line.replace(/ on p[0-9a-f]+/g, " on <account>").replace(/ to p[0-9a-f]+$/, " to <account>"))).toEqual([
+      "[anthropic-pool] usage limit (429) on <account>; held 7999s, its sessions move on their next turn",
+      "[anthropic-pool] 429 on <account>; failing over to <account>",
+    ]);
   });
 
   test("a week-long Retry-After retains its stated deadline", async () => {

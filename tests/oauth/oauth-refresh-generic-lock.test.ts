@@ -20,6 +20,17 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { getActiveTurnCount, tryAdmitTurn } from "../../src/server/lifecycle";
 import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// The refresh events the lock tests drive, plus the fixed-endpoint warning the kimi fixture's baseUrl provokes.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] OAuth (refresh started|credentials rotated and persisted) provider=\S+ account=\S+$/,
+  /^⚠️  config\.json provider "\w+": configured baseUrl \S+ is ignored because this provider.s endpoint is fixed at /,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 // Gate/CAS refresh races can exceed the 5s default under windows-latest contention
 // (same flake class as kiro-oauth / oauth queue budgets).

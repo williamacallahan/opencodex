@@ -21,6 +21,16 @@ import { currentSpendLedgerOwnerGeneration } from "../../src/lib/spend-ledger-ow
 import { statSync } from "node:fs";
 import { log } from "../helpers/request-log-entry";
 import { MAX_BYTES, HOME_MOUNT, TrimHome, idsIn, row, testWorker, trimDescribe } from "../helpers/trim-home";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// The prompt-cache outcome line each logged request prints; nothing else may be written.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 const config: OcxConfig = { port: 0, hostname: "127.0.0.1", defaultProvider: "test", providers: {} };
 const fixture = new TrimHome();
@@ -128,6 +138,7 @@ describe.each([
     const snapshot = requestLogRetainedStoreSnapshot();
     expect(snapshot.count).toBe(ring.length);
     expect(snapshot.bytes).toBe(ring.reduce((total, entry) => total + Buffer.byteLength(JSON.stringify(entry), "utf8"), 0));
+    expect(logs.lines("info").some(line => /event=prompt_cache\.outcome provider_name=mock .*requested_model=m /.test(line))).toBe(true);
   });
 });
 });

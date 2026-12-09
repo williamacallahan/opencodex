@@ -9,6 +9,7 @@ import {
   anthropicInstanceBarrier, createAnthropicInstanceFixture, instanceFixtureCredential, instanceFixtureUuid,
   type AnthropicInstanceFixture,
 } from "../helpers/anthropic-instance-fixture";
+import { ANTHROPIC_POOL_LINE, PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 type Rec = Record<string, unknown>;
 type Sent = { instance: AnthropicInstanceId; url: string; headers: Headers; body: Rec };
@@ -26,6 +27,12 @@ let pacing: typeof import("../../src/providers/request-pacing");
 let logs: typeof import("../../src/server/request-log");
 let releaseSpend: (() => void) | undefined;
 const restorations: Array<() => void> = [];
+// Each routed request logs its outcome; quota refusals and failovers log pool notices and upstream failures.
+const operatorLogs = guardOperatorLogs({
+  info: [PROMPT_CACHE_OUTCOME_LINE],
+  warn: [UPSTREAM_FAILURE_LINE, ANTHROPIC_POOL_LINE],
+  error: [],
+});
 
 beforeEach(async () => {
   // The shared fixture creates all homes and blocks network before runtime imports.
@@ -825,13 +832,11 @@ describe("prompt-cache continuity on the active-account (pooling off) translated
       return new Response(frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""),
         { headers: { "content-type": "text/event-stream" } });
     });
-    const info = spyOn(console, "info").mockImplementation(() => {});
-    restorations.push(() => info.mockRestore());
     for (let turn = 0; turn < 2; turn++) {
       const { response, text } = await send(`anthropic/${f.model}`, {}, { sessionKey: "fixture-cache-continuity" });
       expect(response.status, text).toBe(200);
     }
-    const lines = info.mock.calls.map(call => String(call[0])).filter(line => line.includes("event=prompt_cache.outcome"));
+    const lines = operatorLogs.lines("info").filter(line => line.includes("event=prompt_cache.outcome"));
     expect(lines).toHaveLength(2);
     const second = lines[1]!;
     expect(second).toContain("reuse_expectation=reuse");

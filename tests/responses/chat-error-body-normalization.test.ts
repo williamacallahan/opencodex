@@ -1,5 +1,5 @@
 import { admittedLane, loopbackAdmission } from "../helpers/combo-recall-admission";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { nativeChatSse } from "../../src/server/chat-native-sse";
 import { handleChatCompletions } from "../../src/server/chat-completions";
 import { foldChatCompletion } from "../../src/protocols/encoders/chat";
@@ -8,8 +8,19 @@ import { createTestTranslatorBudget } from "../helpers/translator-budget";
 import type { AdapterEvent, OcxConfig } from "../../src/types";
 
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 const releaseSpendHome = acquireOwnedSpendHome();
 afterAll(() => releaseSpendHome());
+// Failed upstream attempts print their warnings, each combo hop and transient retry its own line, and every served request its cache line.
+const logs = captureConsoleEachTest(["info", "warn"]);
+afterEach(() => {
+  expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=("")?[\w-]* /])).toEqual([]);
+  expect(unexpectedLines(logs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=\S+ attempt=\d+ provider=\S+ model=\S+ status=\d+ type=\S+ code=\S+ cause=\S+ final=\d+/,
+    /^\[combo\] combo \d+: target \d+ \(fixture\) failed with \d+ after \d+ms: [a-z_]+$/,
+    /^\[upstream-retry\] transient 500 \(127\.0\.0\.1:\d+\) — retrying \(\d+\/\d+\)$/,
+  ])).toEqual([]);
+});
 
 const KEY = "zq7Vb2LmN4pX9tR1sK8wD3fH6jY0cA5e";
 const bytes = (text: string) => { const data = new TextEncoder().encode(text); let offset = 0; return new ReadableStream<Uint8Array>({ pull(controller) { if (offset >= data.length) controller.close(); else { controller.enqueue(data.slice(offset, offset + 7)); offset += 7; } } }); };
@@ -198,6 +209,7 @@ for (const kind of ["quota", "cyber"]) test(`native combo preserves ${kind} rout
     if (kind === "quota") { expect(body.choices[0].message.content).toBe("ok"); expect(sends).toEqual(["first", "next"]); }
     else { expect(body.error.type).toBe("upstream_error"); expect(body.error.code).toBe("cyber_policy"); expect(sends).toEqual(["first"]); }
     expect(JSON.stringify(body)).not.toContain(KEY);
+    expect(logs.lines("warn").filter(line => line.startsWith("[combo] combo 1: target 1 (fixture) failed with 500 after "))).toHaveLength(kind === "quota" ? 1 : 0);
   } finally { await upstream.stop(true); clearComboTargetCooldowns(); clearComboSelectionState(); }
 });
 

@@ -28,6 +28,7 @@ import { Database } from "bun:sqlite";
 import { settleUsageColdRebuildForTests } from "../../src/usage/cold-rebuild-slot";
 import { usageFilterIndexPath } from "../../src/usage/filter-index";
 import { recordPromptCacheBreak } from "../../src/server/prompt-cache-breaks";
+import { APP_OWNED_MEMORY_OVER_BUDGET_LINE, CODEX_CATALOG_NOTICE_LINE, CODEX_POOL_REFRESH_TRANSIENT_LINE, LOCAL_CONTROL_SOCKET_PATH_LINE, OAUTH_STORE_UNREADABLE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 const ENV_KEY = "link-mgmt-env-admission";
 const OTHER_KEY = "link-mgmt-other-admission";
@@ -179,6 +180,13 @@ function get(base: string, path: string, credential?: string, init: RequestInit 
     headers: { ...(credential ? { authorization: `Bearer ${credential}` } : {}), ...(init.headers as Record<string, string> | undefined) },
   });
 }
+
+// The relay fixtures start real listeners over an empty or unreadable account store; each notice they print is listed.
+guardOperatorLogs({
+  info: [OAUTH_STORE_UNREADABLE_LINE],
+  warn: [CODEX_POOL_REFRESH_TRANSIENT_LINE, LOCAL_CONTROL_SOCKET_PATH_LINE, APP_OWNED_MEMORY_OVER_BUDGET_LINE, CODEX_CATALOG_NOTICE_LINE],
+  error: [],
+});
 
 beforeEach(async () => {
   testHome = mkdtempSync(join(tmpdir(), "ocx-link-mgmt-"));
