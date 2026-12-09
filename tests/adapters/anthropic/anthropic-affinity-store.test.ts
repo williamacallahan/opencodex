@@ -1,15 +1,23 @@
 import { afterEach, beforeEach, expect, test, spyOn } from "bun:test";
+import { Database } from "bun:sqlite";
 import { existsSync, lstatSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
 import { getAccountSet, removeAccount, saveCredential, saveAccountCredential, markAccountNeedsReauth } from "../../../src/oauth/store";
-import { AnthropicSessionAffinityStore, anthropicAffinityDigest, anthropicAffinityPath,
-  AFFINITY_IDLE_TTL_MS, MAX_AFFINITY_FILE_BYTES } from "../../../src/oauth/anthropic-session-affinity-store";
-import { atomicWriteFile, atomicWriteFileNoFollow } from "../../../src/config/atomic-write";
+import {
+  AnthropicSessionAffinityStore,
+  anthropicAffinityDigest,
+  anthropicAffinityPath,
+  anthropicLegacyAffinityJsonPath,
+  AFFINITY_IDLE_TTL_MS,
+  MAX_AFFINITY_FILE_BYTES,
+} from "../../../src/oauth/anthropic-session-affinity-store";
 import { runOptionalShutdownHooks } from "../../../src/lib/optional-shutdown-hooks";
 import { settleBackgroundWork } from "../../../src/lib/background-work";
 import * as authStore from "../../../src/oauth/store";
+
+type PersistedRow = { sessionDigest: string; accountId: string; loginFence: string; lastUsedAt: number };
 
 const originalHome = process.env.OPENCODEX_HOME;
 let home: string;
@@ -18,10 +26,47 @@ let stores: AnthropicSessionAffinityStore[];
 const secret = "never-store-this-session-or-bearer";
 const key = anthropicAffinityDigest("anthropic", secret);
 const path = () => anthropicAffinityPath(home, "anthropic");
+const legacyPath = () => anthropicLegacyAffinityJsonPath(home, "anthropic");
 const credential = () => ({ access: "fixture-only-bearer", refresh: "fixture-only-refresh", expires: Date.now() + 3_600_000, accountId: "fixture-account" });
-function owner(instance: "anthropic" | "anthropic2" = "anthropic", write?: typeof atomicWriteFile) {
+
+function owner(instance: "anthropic" | "anthropic2" = "anthropic", write?: (target: string, content: string) => void | Promise<void>) {
   const store = new AnthropicSessionAffinityStore(instance, write); stores.push(store); return store;
 }
+
+function readPersistedRows(dbPath = path()): PersistedRow[] {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    return db
+      .query<{ session_digest: string; account_id: string; login_fence: string; last_used_at: number }, []>(
+        "SELECT session_digest, account_id, login_fence, last_used_at FROM entries ORDER BY last_used_at ASC, session_digest ASC",
+      )
+      .all()
+      .map(row => ({
+        sessionDigest: row.session_digest,
+        accountId: row.account_id,
+        loginFence: row.login_fence,
+        lastUsedAt: row.last_used_at,
+      }));
+  } finally {
+    db.close();
+  }
+}
+
+function seedPersistedRows(rows: readonly PersistedRow[], dbPath = path()): void {
+  const db = new Database(dbPath);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    db.exec("DELETE FROM entries");
+    const stmt = db.query(
+      "INSERT OR REPLACE INTO entries(session_digest, account_id, login_fence, last_used_at) VALUES (?, ?, ?, ?)",
+    );
+    for (const row of rows) stmt.run(row.sessionDigest, row.accountId, row.loginFence, row.lastUsedAt);
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+}
+
 beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), "ocx-affinity-store-")); process.env.OPENCODEX_HOME = home; stores = [];
   await saveCredential("anthropic", credential()); id = getAccountSet("anthropic")!.accounts[0]!.id;
@@ -33,18 +78,21 @@ afterEach(async () => {
 });
 async function snapshot() {
   const store = owner(); store.set(key, { accountId: id, lastUsedAt: Date.now() }); await store.flush();
-  return { store, data: JSON.parse(readFileSync(path(), "utf8")) };
+  return { store, entries: readPersistedRows() };
 }
 test("snapshot contains only digests, opaque account and timestamp", async () => {
-  const { store } = await snapshot(); const bytes = readFileSync(path(), "utf8");
-  for (const value of [secret, "fixture-only-bearer", "fixture-only-refresh", "fixture-account"]) expect(bytes).not.toContain(value);
-  const row = JSON.parse(bytes).entries[0];
+  const { store, entries } = await snapshot();
+  const rawBytes = readFileSync(path(), "latin1");
+  for (const value of [secret, "fixture-only-bearer", "fixture-only-refresh", "fixture-account"]) {
+    expect(rawBytes).not.toContain(value);
+  }
+  const row = entries[0]!;
   expect(Object.keys(row).sort()).toEqual(["accountId", "lastUsedAt", "loginFence", "sessionDigest"]);
   expect(row.sessionDigest).toBe(key); expect(row.loginFence).toMatch(/^[a-f0-9]{64}$/);
   store.resetMemory(); expect(store.get(key)?.accountId).toBe(id);
 });
 test("back-to-back structural mutations are both persisted and raw keys are refused", async () => {
-  let writes = 0; const store = owner("anthropic", (...args) => { writes++; atomicWriteFile(...args); });
+  let writes = 0; const store = owner("anthropic", () => { writes++; });
   const other = anthropicAffinityDigest("anthropic", "second");
   store.set(key, { accountId: id, lastUsedAt: Date.now() });
   store.set(other, { accountId: id, lastUsedAt: Date.now() });
@@ -52,11 +100,11 @@ test("back-to-back structural mutations are both persisted and raw keys are refu
   expect(writes).toBe(0);
   await store.flush(); store.resetMemory();
   expect(writes).toBe(1); expect(store.size).toBe(2); expect(store.get(other)?.accountId).toBe(id);
-  expect(readFileSync(path(), "utf8")).not.toContain(secret);
+  expect(readFileSync(path(), "latin1")).not.toContain(secret);
 });
 test("the publication timer writes the latest mutations without an explicit flush", async () => {
   let writes = 0;
-  const store = owner("anthropic", (...args) => { writes++; atomicWriteFile(...args); });
+  const store = owner("anthropic", () => { writes++; });
   const other = anthropicAffinityDigest("anthropic", "timer-second");
   store.set(key, { accountId: id, lastUsedAt: Date.now() });
   store.set(other, { accountId: id, lastUsedAt: Date.now() });
@@ -65,15 +113,19 @@ test("the publication timer writes the latest mutations without an explicit flus
   await new Promise(resolve => setTimeout(resolve, 1_100));
   expect((await settleBackgroundWork({ timeoutMs: 5_000 })).settled).toBe(true);
   expect(writes).toBe(1);
-  expect(JSON.parse(readFileSync(path(), "utf8")).entries.map((row: { sessionDigest: string }) => row.sessionDigest)).toEqual([other]);
+  expect(readPersistedRows().map(row => row.sessionDigest)).toEqual([other]);
 }, 10_000);
 
 test("capacity ties preserve stable ordering and evict the newest equal-timestamp binding", async () => {
-  const { store, data } = await snapshot();
+  const { store, entries } = await snapshot();
   const now = Date.now();
-  data.entries = Array.from({ length: 2_000 }, (_, i) => ({ ...data.entries[0],
-    sessionDigest: i.toString(16).padStart(64, "0"), lastUsedAt: now }));
-  writeFileSync(path(), JSON.stringify(data)); store.resetMemory();
+  const seeded = Array.from({ length: 2_000 }, (_, i) => ({
+    ...entries[0]!,
+    sessionDigest: i.toString(16).padStart(64, "0"),
+    lastUsedAt: now,
+  }));
+  store.resetMemory();
+  seedPersistedRows(seeded);
   const newest = "f".repeat(64);
   store.set(newest, { accountId: id, lastUsedAt: now });
   expect(store.size).toBe(2_000);
@@ -82,17 +134,39 @@ test("capacity ties preserve stable ordering and evict the newest equal-timestam
 });
 
 test("load rejects expired and future rows and keeps the newest 2000", async () => {
-  const { store, data } = await snapshot(); const now = Date.now(); const base = data.entries[0];
-  data.entries = Array.from({ length: 2002 }, (_, i) => ({ ...base,
-    sessionDigest: i.toString(16).padStart(64, "0"), lastUsedAt: now - i }));
-  data.entries.push({ ...base, sessionDigest: "a".repeat(64), lastUsedAt: now - AFFINITY_IDLE_TTL_MS - 1 },
-    { ...base, sessionDigest: "b".repeat(64), lastUsedAt: now + 60_000 });
-  writeFileSync(path(), JSON.stringify(data)); store.resetMemory();
+  const { store, entries } = await snapshot(); const now = Date.now(); const base = entries[0]!;
+  const seeded = Array.from({ length: 2002 }, (_, i) => ({
+    ...base,
+    sessionDigest: i.toString(16).padStart(64, "0"),
+    lastUsedAt: now - i,
+  }));
+  seeded.push(
+    { ...base, sessionDigest: "a".repeat(64), lastUsedAt: now - AFFINITY_IDLE_TTL_MS - 1 },
+    { ...base, sessionDigest: "b".repeat(64), lastUsedAt: now + 60_000 },
+  );
+  store.resetMemory();
+  seedPersistedRows(seeded);
   expect(store.size).toBe(2000); expect(store.get((2001).toString(16).padStart(64, "0"))).toBeUndefined();
   expect(store.get("a".repeat(64))).toBeUndefined(); expect(store.get("b".repeat(64))).toBeUndefined();
 });
-test.each(["{bad json", JSON.stringify({ version: 2, entries: [] }), JSON.stringify({ version: 1, entries: [{}] }), " ".repeat(MAX_AFFINITY_FILE_BYTES + 1)])("invalid or oversized snapshot is ignored (%#)", bytes => {
-  writeFileSync(path(), bytes); expect(owner().size).toBe(0);
+test.each(["{bad json", JSON.stringify({ version: 2, entries: [] }), JSON.stringify({ version: 1, entries: [{}] }), " ".repeat(MAX_AFFINITY_FILE_BYTES + 1)])("invalid or oversized legacy snapshot is ignored (%#)", bytes => {
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    writeFileSync(legacyPath(), bytes);
+    expect(owner().size).toBe(0);
+  } finally {
+    warning.mockRestore();
+  }
+});
+test("corrupt SQLite file is ignored without crashing", () => {
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    writeFileSync(path(), "{not sqlite");
+    expect(owner().size).toBe(0);
+    expect(warning).toHaveBeenCalled();
+  } finally {
+    warning.mockRestore();
+  }
 });
 test("provider instance and config home are isolated", async () => {
   const { store } = await snapshot();
@@ -110,9 +184,11 @@ test("token refresh keeps the fence while replacement login invalidates", async 
   store.resetMemory(); expect(store.get(key)).toBeUndefined();
 });
 test("removal and re-add cannot resurrect the old snapshot", async () => {
-  const { store } = await snapshot(); const old = readFileSync(path(), "utf8");
+  const { store, entries } = await snapshot();
+  store.resetMemory();
   await removeAccount("anthropic", id); await saveCredential("anthropic", credential());
-  writeFileSync(path(), old); store.resetMemory(); expect(store.get(key)).toBeUndefined();
+  seedPersistedRows(entries);
+  expect(store.get(key)).toBeUndefined();
 });
 test("reauthentication invalidation is persisted before the flag clears", async () => {
   const { store } = await snapshot();
@@ -120,56 +196,58 @@ test("reauthentication invalidation is persisted before the flag clears", async 
   store.resetMemory(); expect(store.get(key)).toBeUndefined(); await store.flush();
   await markAccountNeedsReauth("anthropic", id, false);
   store.resetMemory(); expect(store.get(key)).toBeUndefined();
-  expect(JSON.parse(readFileSync(path(), "utf8")).entries).toEqual([]);
+  expect(readPersistedRows()).toEqual([]);
 });
-test("failed atomic publication retains previous bytes and reports no identifiers", async () => {
-  await snapshot(); const before = readFileSync(path(), "utf8");
+test("failed publication retains previous rows and reports no identifiers", async () => {
+  await snapshot(); const before = readPersistedRows();
   const warning = spyOn(console, "warn").mockImplementation(() => {});
   try {
-    const store = owner("anthropic", (p, content) => atomicWriteFile(p, content, undefined, {
-      beforeRename: () => { throw new Error("fixture publication failure"); },
-    }));
+    const store = owner("anthropic", () => {
+      throw new Error("fixture publication failure");
+    });
     store.set(anthropicAffinityDigest("anthropic", "second"), { accountId: id, lastUsedAt: Date.now() });
-    await store.flush(); expect(readFileSync(path(), "utf8")).toBe(before);
+    await store.flush(); expect(readPersistedRows()).toEqual(before);
     expect(warning).toHaveBeenCalled(); expect(JSON.stringify(warning.mock.calls)).not.toContain(secret);
     store.resetMemory();
   } finally { warning.mockRestore(); }
 });
 test("confirmed flush reports a failed reset and succeeds on an explicit retry", async () => {
   await snapshot();
-  const before = readFileSync(path(), "utf8");
+  const before = readPersistedRows();
   let fail = true;
-  const store = owner("anthropic", (...args) => {
+  const store = owner("anthropic", () => {
     if (fail) throw new Error("fixture publication failure");
-    atomicWriteFileNoFollow(...args);
   });
   const warning = spyOn(console, "warn").mockImplementation(() => {});
   try {
     store.clear();
     expect(await store.flushConfirmed()).toBe(false);
-    expect(readFileSync(path(), "utf8")).toBe(before);
+    expect(readPersistedRows()).toEqual(before);
     fail = false;
     expect(await store.flushConfirmed()).toBe(true);
-    expect(JSON.parse(readFileSync(path(), "utf8")).entries).toEqual([]);
+    expect(readPersistedRows()).toEqual([]);
     expect(JSON.stringify(warning.mock.calls)).not.toContain(secret);
   } finally { store.resetMemory(); warning.mockRestore(); }
 });
 test("timestamp touches coalesce and shutdown flushes the latest use", async () => {
-  let writes = 0; const store = owner("anthropic", (...args) => { writes++; atomicWriteFile(...args); });
+  let writes = 0; const store = owner("anthropic", () => { writes++; });
   const now = Date.now(); store.set(key, { accountId: id, lastUsedAt: now - 100 }); await store.flush();
   store.set(key, { accountId: id, lastUsedAt: now - 50 }); store.set(key, { accountId: id, lastUsedAt: now });
   await new Promise(resolve => setTimeout(resolve, 1_100));
   expect(writes).toBe(1); runOptionalShutdownHooks();
   expect((await settleBackgroundWork({ timeoutMs: 5_000 })).settled).toBe(true);
   expect(writes).toBe(2);
-  expect(JSON.parse(readFileSync(path(), "utf8")).entries[0].lastUsedAt).toBe(now);
+  expect(readPersistedRows()[0]!.lastUsedAt).toBe(now);
 }, 10_000);
 
 test("2000 bindings use one auth snapshot per hydration, touch and invalidation", async () => {
-  const { store, data } = await snapshot();
-  data.entries = Array.from({ length: 2000 }, (_, i) => ({ ...data.entries[0],
-    sessionDigest: i.toString(16).padStart(64, "0") }));
-  writeFileSync(path(), JSON.stringify(data)); store.resetMemory();
+  const { store, entries } = await snapshot();
+  const seeded = Array.from({ length: 2000 }, (_, i) => ({
+    ...entries[0]!,
+    sessionDigest: i.toString(16).padStart(64, "0"),
+  }));
+  store.resetMemory();
+  seedPersistedRows(seeded);
   const accounts = getAccountSet("anthropic");
   const reads = spyOn(authStore, "getAccountSet").mockImplementation(() => accounts);
   try {
@@ -198,34 +276,31 @@ catch (error) {
   console.warn("[affinity test] skipping file symlinks: Windows EPERM (symlink privilege unavailable)");
 } finally { removeTreeWithRetry(linkProbe); }
 for (const dangling of [false, true]) test.skipIf(linkUnavailable)(`final ${dangling ? "dangling" : "external-target"} symlink is neither loaded nor followed on publication`, async () => {
-  const { store, data } = await snapshot(); store.resetMemory();
+  const { store } = await snapshot(); store.resetMemory();
   const external = mkdtempSync(join(tmpdir(), "ocx-affinity-external-"));
-  const target = join(external, "snapshot.json");
+  const target = join(external, "snapshot.sqlite");
   const warning = spyOn(console, "warn").mockImplementation(() => {});
   try {
-    // Replace the fixture's own snapshot with a link to a target outside the config home.
-    unlinkSync(path());
-    if (!dangling) writeFileSync(target, JSON.stringify(data));
+    // Replace the fixture's own database with a link to a target outside the config home.
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      try { unlinkSync(path() + suffix); } catch {}
+    }
+    if (!dangling) writeFileSync(target, "external-sentinel");
     symlinkSync(target, path(), "file");
     expect(store.size).toBe(0); expect(warning).toHaveBeenCalled();
     expect(JSON.stringify(warning.mock.calls)).not.toContain(home);
     expect(JSON.stringify(warning.mock.calls)).not.toContain(id);
-    store.set(key, { accountId: id, lastUsedAt: Date.now() }); await store.flush();
-    expect(lstatSync(path()).isSymbolicLink()).toBe(false);
+    store.set(key, { accountId: id, lastUsedAt: Date.now() });
+    expect(await store.flushConfirmed()).toBe(false);
+    expect(lstatSync(path()).isSymbolicLink()).toBe(true);
     if (dangling) expect(existsSync(target)).toBe(false);
-    else expect(readFileSync(target, "utf8")).toBe(JSON.stringify(data));
+    else expect(readFileSync(target, "utf8")).toBe("external-sentinel");
   } finally { warning.mockRestore(); store.resetMemory(); removeTreeWithRetry(external); }
 });
 
 test("pending writes and shutdown cannot publish a previous home's rows", async () => {
-  // Every publication is recorded: the invariant is that rows bound to `home` are only ever
-  // written under `home`. Whether the first write settles before the switch is platform
-  // timing (Windows waits for ACL settlement, POSIX writes at once), so it is not asserted.
   const targets: string[] = [];
-  const store = owner("anthropic", ((target: string, ...rest: unknown[]) => {
-    targets.push(target);
-    return (atomicWriteFileNoFollow as (...args: unknown[]) => unknown)(target, ...rest);
-  }) as typeof atomicWriteFile);
+  const store = owner("anthropic", target => { targets.push(target); });
   const other = mkdtempSync(join(tmpdir(), "ocx-affinity-switched-"));
   try {
     store.set(key, { accountId: id, lastUsedAt: Date.now() });

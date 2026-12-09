@@ -18,7 +18,6 @@
  * a restart forgets it, and agy's next `loadCodeAssist` rebuilds it.
  */
 import { createHash, randomInt } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { oauthAccountLogLabel } from "../codex/account-label";
 import { getConfigDir } from "../config/paths";
 import { recordPoolSeatRelease } from "../lib/pool-seat-release";
@@ -34,7 +33,7 @@ import type { ProviderQuotaWindow } from "../providers/quota-types";
 import {
   AGY_CACHE_LIFETIME_MS,
   AgySessionAffinityStore,
-  agyAffinityPath,
+  removeAgyAffinityFiles,
   agySessionDigest,
   clearAgyManualSelection,
   flushAgySessionAffinity,
@@ -694,6 +693,6 @@ export function resetAgyAccountState(options?: { readonly preservePersisted?: bo
   clearAgyManualSelection();
   sessionAffinity.resetMemory();
   if (!options?.preservePersisted && isTestHomeGuardArmed()) {
-    try { unlinkSync(agyAffinityPath(getConfigDir())); } catch {}
+    removeAgyAffinityFiles(getConfigDir());
   }
 }

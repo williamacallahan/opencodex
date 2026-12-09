@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, spyOn } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
@@ -30,6 +31,20 @@ async function deleteAccount(id: string, retryAffinityReset = false) {
   const req = new Request(`http://127.0.0.1:10100/api/oauth/accounts?provider=anthropic&id=${encodeURIComponent(id)}${retryAffinityReset ? "&retryAffinityReset=true" : ""}`, { method: "DELETE" });
   return handleOauthAccountRoutes({ req, url: new URL(req.url), config, deps: {}, version: "test", principal: "gui-session",
     syncClaudeAgentDefsBestEffort: async () => {} });
+}
+async function readPersistedEntries() {
+  const { anthropicAffinityPath } = await import("../../../src/oauth/anthropic-session-affinity-store");
+  const db = new Database(anthropicAffinityPath(home, "anthropic"), { readonly: true });
+  try {
+    return db
+      .query<{ session_digest: string; account_id: string }, []>(
+        "SELECT session_digest, account_id FROM entries ORDER BY last_used_at ASC",
+      )
+      .all()
+      .map(row => ({ sessionDigest: row.session_digest, accountId: row.account_id }));
+  } finally {
+    db.close();
+  }
 }
 async function flush() {
   // This owner exists with the implementation; keeping the regression runnable on dev
@@ -94,10 +109,10 @@ test("inactive pause durably invalidates only its bindings before a resume and r
   const response = await accountMutation("pause", { provider: "anthropic", accountId: b, paused: true });
   expect(response?.status).toBe(200);
   expect(await response!.json()).toMatchObject({ activeAccountChanged: false });
-  const { anthropicAffinityPath, anthropicAffinityDigest } = await import("../../../src/oauth/anthropic-session-affinity-store");
-  const snapshot = JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8"));
-  expect(snapshot.entries.map((entry: { accountId: string }) => entry.accountId)).toEqual([a]);
-  expect(snapshot.entries[0].sessionDigest).toBe(anthropicAffinityDigest("anthropic", otherSession));
+  const { anthropicAffinityDigest } = await import("../../../src/oauth/anthropic-session-affinity-store");
+  const entries = await readPersistedEntries();
+  expect(entries.map(entry => entry.accountId)).toEqual([a]);
+  expect(entries[0]!.sessionDigest).toBe(anthropicAffinityDigest("anthropic", otherSession));
   clearAnthropicAccountPoolState(); // Drop the pending timer before an auth-only resume.
   const { setAccountPaused } = await import("../../../src/oauth/store");
   await setAccountPaused("anthropic", b, false);
@@ -119,8 +134,7 @@ test("inactive pause reports a committed publication failure", async () => {
   clearAnthropicAccountPoolState();
   const retry = await accountMutation("pause", { provider: "anthropic", accountId: b, paused: true });
   expect(retry?.status).toBe(200);
-  const { anthropicAffinityPath } = await import("../../../src/oauth/anthropic-session-affinity-store");
-  expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
+  expect(await readPersistedEntries()).toEqual([]);
 }, 20_000);
 
 test("a manual selection keeps a running session's binding across a restart", async () => {
@@ -139,7 +153,7 @@ for (const action of ["active", "pause"] as const) {
   test(`${action} reports an unpersisted reset and an unchanged retry completes it`, async () => {
     const { a, b } = await seed();
     await flush();
-    const { AnthropicSessionAffinityStore, anthropicAffinityPath } = await import("../../../src/oauth/anthropic-session-affinity-store");
+    const { AnthropicSessionAffinityStore } = await import("../../../src/oauth/anthropic-session-affinity-store");
     const original = AnthropicSessionAffinityStore.prototype.flushConfirmed;
     let attempts = 0;
     const confirmation = spyOn(AnthropicSessionAffinityStore.prototype, "flushConfirmed")
@@ -162,7 +176,7 @@ for (const action of ["active", "pause"] as const) {
       const completed = await retry!.json();
       if (action === "pause") expect(completed).toMatchObject({ activeAccountChanged: false, paused: true });
       expect(attempts).toBe(failures + 1);
-      expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
+      expect(await readPersistedEntries()).toEqual([]);
       clearAnthropicAccountPoolState();
       expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
     } finally { confirmation.mockRestore(); }
@@ -177,7 +191,7 @@ test("explicit pause reset retry survives loss of process-local pending state", 
   await setActiveAccount("anthropic", a);
   bindAnthropicSessionAffinity(session, c);
   await flush();
-  const { AnthropicSessionAffinityStore, anthropicAffinityPath } = await import("../../../src/oauth/anthropic-session-affinity-store");
+  const { AnthropicSessionAffinityStore } = await import("../../../src/oauth/anthropic-session-affinity-store");
   const original = AnthropicSessionAffinityStore.prototype.flushConfirmed;
   let attempts = 0;
   const confirmation = spyOn(AnthropicSessionAffinityStore.prototype, "flushConfirmed")
@@ -195,7 +209,7 @@ test("explicit pause reset retry survives loss of process-local pending state", 
     const retry = await accountMutation("pause", { ...body, retryAffinityReset: true });
     expect(retry?.status).toBe(200);
     expect(await retry!.json()).toMatchObject({ activeAccountId: b, activeAccountChanged: false });
-    expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
+    expect(await readPersistedEntries()).toEqual([]);
     clearAnthropicAccountPoolState();
     expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
   } finally { confirmation.mockRestore(); }
@@ -204,7 +218,7 @@ test("explicit pause reset retry survives loss of process-local pending state", 
 test("pausing an unrelated inactive account confirms an outstanding reset", async () => {
   const { a, b } = await seed();
   await flush();
-  const { AnthropicSessionAffinityStore, anthropicAffinityPath } = await import("../../../src/oauth/anthropic-session-affinity-store");
+  const { AnthropicSessionAffinityStore } = await import("../../../src/oauth/anthropic-session-affinity-store");
   const original = AnthropicSessionAffinityStore.prototype.flushConfirmed;
   let attempts = 0;
   const confirmation = spyOn(AnthropicSessionAffinityStore.prototype, "flushConfirmed")
@@ -218,7 +232,7 @@ test("pausing an unrelated inactive account confirms an outstanding reset", asyn
     expect(unrelated?.status).toBe(200);
     expect(await unrelated!.json()).toMatchObject({ activeAccountId: b, activeAccountChanged: false });
     expect(attempts).toBe(2);
-    expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
+    expect(await readPersistedEntries()).toEqual([]);
   } finally { confirmation.mockRestore(); }
 }, 20_000);
 
@@ -251,7 +265,7 @@ test.each([false, true])("deleted reset target remains retryable across publicat
   await setActiveAccount("anthropic", a);
   bindAnthropicSessionAffinity(session, c);
   await flush();
-  const { AnthropicSessionAffinityStore, anthropicAffinityPath } = await import("../../../src/oauth/anthropic-session-affinity-store");
+  const { AnthropicSessionAffinityStore } = await import("../../../src/oauth/anthropic-session-affinity-store");
   const original = AnthropicSessionAffinityStore.prototype.flushConfirmed;
   let fail = true;
   const confirmation = spyOn(AnthropicSessionAffinityStore.prototype, "flushConfirmed")
@@ -281,7 +295,7 @@ test.each([false, true])("deleted reset target remains retryable across publicat
     expect(completed?.status).toBe(200);
     expect(await completed!.json()).toMatchObject({ affinityResetConfirmed: true });
     expect(getAccountSet("anthropic")!.activeAccountId).toBe(b);
-    expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
+    expect(await readPersistedEntries()).toEqual([]);
     clearAnthropicAccountPoolState();
     expect(resolveAnthropicAccountForSession(session, config).accountId).toBe(b);
   } finally { confirmation.mockRestore(); }
@@ -292,13 +306,12 @@ test("ordinary deletion preserves surviving affinity, while reset-only confirmat
   bindAnthropicSessionAffinity(session, b);
   await flush();
   expect((await deleteAccount(a))?.status).toBe(200);
-  const { anthropicAffinityPath } = await import("../../../src/oauth/anthropic-session-affinity-store");
-  expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toHaveLength(1);
+  expect(await readPersistedEntries()).toHaveLength(1);
   expect((await deleteAccount(b))?.status).toBe(200);
   const reset = await accountMutation("affinity-reset", { provider: "anthropic" });
   expect(reset?.status).toBe(200);
   expect(await reset!.json()).toMatchObject({ affinityResetConfirmed: true });
-  expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
+  expect(await readPersistedEntries()).toEqual([]);
 }, 20_000);
 
 test("reset-only rejects malformed bodies and unrelated providers without selecting an account", async () => {

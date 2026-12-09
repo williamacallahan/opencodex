@@ -70,14 +70,28 @@ Coverage: `tests/codex-integration/codex-pool-reserve.test.ts` and `codex-pool-r
 
 Both writers coalesce updates with a 2 s idle debounce and a 10 s maximum
 deferral from the first pending update, measured on the monotonic clock, and skip
-rewrites whose serialized content matches the last persisted snapshot. Codex history
-observations deduplicate unchanged same-source (`wham` or `response-header`) samples
+rewrites whose serialized content matches the last persisted snapshot. `src/providers/account-quota-disk.ts`
+also computes a deterministic semantic signature (sorted keys with volatile `updatedAt`,
+`observedAt`, and `passiveObservedAt` timestamps stripped) and coalesces timestamp-only
+refreshes for 5 minutes (1 minute while Kiro rows or verdicts are present), while writing
+any percentage, reset, grant, identity, or verdict change after the normal 2 s debounce.
+Codex history observations deduplicate unchanged same-source (`wham` or `response-header`) samples
 within a 5-minute window while preserving source transitions, and startup/periodic
 temp recovery reclaims stale `codex-quota-cache` and `provider-account-quota-cache`
 atomic-write temps. Continued
 observations cannot postpone the scheduled write beyond that deadline; event-loop delays
 and disk failures remain best-effort. This uses bounded deferral matching the quota
 reset ledger in `src/quota/reset-seen-store.ts` without making producer calls write synchronously.
+
+`src/codex/routing/health-cooldown-store.ts` persists `codex-health-cooldowns.json` lazily per
+config dir, coalescing background flushes off the synchronous event loop on POSIX via
+`atomicWriteFileAsync` inside `withConfigDirHardeningSettled` (Windows keeps synchronous
+publication inside ACL admission). Pure `reserveSuccess.at` advances on the `reserve` scope
+within `CODEX_RESERVE_SUCCESS_PERSIST_INTERVAL_MS` (15 minutes of the 6-hour Reserve evidence
+TTL) with identical remaining fields are deferred without rewriting disk during steady-state
+traffic, piggybacked on unrelated flushes, and flushed cleanly on shutdown via both
+`registerOptionalAsyncFlushHook` and `flushForShutdown`. `tests/storage/storage-wal-and-cooldown-coalesce.test.ts`
+covers async coalesced cooldown writes and provider quota timestamp-only write reduction.
 
 Each timer queues at most one write behind an in-flight write, replacing the queued request;
 the snapshot is built when that write starts. Writes are async except on Windows, where the

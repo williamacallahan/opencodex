@@ -42,6 +42,13 @@ const PERSIST_DEBOUNCE_MS = 2_000;
 const FLUSH_BOUND_MS = 500;
 /** Match the Codex quota snapshot's maximum deferral under sustained quota observations. */
 const MAX_PERSIST_DEFERRAL_MS = 10_000;
+/**
+ * Coalesce snapshots whose bars, reset instants, grants, identities, and verdicts are identical
+ * and only observation timestamps ticked forward. Any meaningful field change writes immediately
+ * after the normal 2 s debounce.
+ */
+export const QUOTA_TIMESTAMP_ONLY_COALESCE_MS = 5 * 60_000;
+const KIRO_TIMESTAMP_ONLY_COALESCE_MS = 60_000;
 
 /** Private Anthropic ownership metadata in the existing snapshot, never in quota DTOs. */
 export type AnthropicPersistedQuota = ProviderQuota & { anthropicCredentialGeneration?: string };
@@ -61,9 +68,57 @@ let persistStartedAt: number | null = null;
 let persistGeneration = 0;
 let persistWrite: Promise<void> = Promise.resolve();
 let queuedPersist: (() => Promise<void>) | undefined;
-let lastPersistedContent: { dir: string; content: string } | null = null;
+let lastPersisted: {
+  dir: string;
+  content: string;
+  semanticSignature: string;
+  persistedAt: number;
+} | null = null;
 /** Test seam: wait for a fired persistence callback's admitted write (as settleQuotaPersistenceForTests). */
 export function settleAccountQuotaPersistForTests(): Promise<void> { return persistWrite; }
+
+function normalizeWindowsForSignature(windows: readonly ProviderQuotaWindow[] | undefined): unknown {
+  if (!windows) return null;
+  return windows.map(({ observedAt: _observedAt, passiveObservedAt: _passiveObservedAt, ...rest }) => rest);
+}
+
+function normalizeQuotaForSignature(
+  quota: ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota,
+): unknown {
+  const {
+    updatedAt: _updatedAt,
+    customWindows,
+    displayWindows,
+    resetGrant,
+    ...rest
+  } = quota;
+  const normalizedGrant = resetGrant
+    ? (() => {
+      const { observedAt: _observedAt, ...grantRest } = resetGrant;
+      return grantRest;
+    })()
+    : null;
+  return [
+    rest,
+    normalizeWindowsForSignature(customWindows),
+    normalizeWindowsForSignature(displayWindows),
+    normalizedGrant,
+  ];
+}
+
+function quotaSnapshotSemanticSignature(
+  rows: Record<string, ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota>,
+  kiroVerdicts: Record<string, KiroPersistedVerdict>,
+): string {
+  const rowKeys = Object.keys(rows).sort();
+  const normalizedRows = rowKeys.map(key => [key, normalizeQuotaForSignature(rows[key]!)]);
+  const verdictKeys = Object.keys(kiroVerdicts).sort();
+  const normalizedVerdicts = verdictKeys.map(key => {
+    const { observedAt: _observedAt, ...rest } = kiroVerdicts[key]!;
+    return [key, rest];
+  });
+  return JSON.stringify([normalizedRows, normalizedVerdicts]);
+}
 
 function futureReset(resetAt: unknown, now: number): boolean {
   return typeof resetAt === "number" && (epochMillis(resetAt) ?? 0) > now;
@@ -186,20 +241,39 @@ export function schedulePersistAccountQuotas(
     const alreadyQueued = queuedPersist !== undefined;
     queuedPersist = () => withConfigDirHardeningSettled(dir, () => {
       if (generation !== persistGeneration) return;
-      const out: Record<string, ProviderQuota> = {};
-      for (const [key, quota] of rows()) out[key] = quota;
+      const out: Record<string, ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota> = {};
+      let hasKiro = false;
+      for (const [key, quota] of rows()) {
+        out[key] = quota;
+        if (key.startsWith("kiro\0")) hasKiro = true;
+      }
       const kiroVerdicts: Record<string, KiroPersistedVerdict> = {};
       for (const [key, verdict] of verdicts()) {
-        if (key.startsWith("kiro\0") && /^[a-f0-9]{64}$/.test(verdict.identity)) kiroVerdicts[key] = verdict;
+        if (key.startsWith("kiro\0") && /^[a-f0-9]{64}$/.test(verdict.identity)) {
+          kiroVerdicts[key] = verdict;
+          hasKiro = true;
+        }
       }
       const body: DiskFile = { version: 1, rows: out, kiroVerdicts };
       const path = join(dir, FILENAME);
       const content = `${JSON.stringify(body)}\n`;
-      if (lastPersistedContent?.dir === dir && lastPersistedContent.content === content) return;
+      const semanticSignature = quotaSnapshotSemanticSignature(out, kiroVerdicts);
+      const nowMono = performance.now();
+      const coalesceMs = hasKiro ? KIRO_TIMESTAMP_ONLY_COALESCE_MS : QUOTA_TIMESTAMP_ONLY_COALESCE_MS;
+      if (lastPersisted?.dir === dir && existsSync(path)) {
+        if (lastPersisted.content === content) return;
+        if (
+          lastPersisted.semanticSignature === semanticSignature
+          && nowMono >= lastPersisted.persistedAt
+          && nowMono - lastPersisted.persistedAt < coalesceMs
+        ) {
+          return;
+        }
+      }
       // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
       if (windowsHardeningApplies()) {
         atomicWriteFile(path, content);
-        lastPersistedContent = { dir, content };
+        lastPersisted = { dir, content, semanticSignature, persistedAt: performance.now() };
         return;
       }
       let committed = false;
@@ -211,7 +285,9 @@ export function schedulePersistAccountQuotas(
           return committed;
         },
       }).then(() => {
-        if (committed && generation === persistGeneration) lastPersistedContent = { dir, content };
+        if (committed && generation === persistGeneration) {
+          lastPersisted = { dir, content, semanticSignature, persistedAt: performance.now() };
+        }
       });
     }).then(() => undefined);
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
@@ -244,5 +320,5 @@ export function cancelPendingAccountQuotaPersist(): void {
   pendingPersistFire = null;
   persistStartedAt = null;
   persistGeneration += 1;
-  lastPersistedContent = null;
+  lastPersisted = null;
 }

@@ -773,15 +773,21 @@ describe("agy pass-through public HTTP lane", () => {
     expect((await post("loadCodeAssist", "{}")).status).toBe(200);
     const session = served;
     expect(session).not.toBe(spentBearer);
-    // A recheck run from the same sign-in reads the spent account.
+    // A recheck run from the same sign-in reads the spent account (including GET cascadeNuxes).
     expect((await post("loadCodeAssist", "{}", {}, hubKey, recheck("loadCodeAssist"))).status).toBe(200);
     expect(served).toBe(spentBearer);
+    expect((await get("/agy/recheck/run-00000001/v1internal/cascadeNuxes")).status).toBe(200);
+    expect(served).toBe(spentBearer);
+    expect(calls.at(-1)?.method).toBe("GET");
+    expect(calls.at(-1)?.path).toBe("/v1internal/cascadeNuxes");
     // It never sends a model turn, or any call outside agy's start-up and quota reads.
     const sent = calls.length;
     const turn = JSON.stringify({ project: spent.credential.projectId, request: {} });
     for (const method of ["streamGenerateContent", "streamGenerateChat", "completeCode", "claimBankedQuotaReset"]) {
       expect((await post(method, turn, {}, hubKey, recheck(method))).status).toBe(403);
     }
+    expect((await get("/agy/recheck/run-00000001/v1internal/agentPlugins")).status).toBe(403);
+    expect(logs.lines("warn").findLast(line => line.startsWith("[agy-passthrough] local refusal "))).toContain('"reason":"recheck-method"');
     expect(calls).toHaveLength(sent);
     // Hold the account the way production does: a quota 429 on a turn that names its project.
     reply = () => new Response(JSON.stringify({ error: { code: 429, message: "You have exhausted your capacity on this model.", status: "RESOURCE_EXHAUSTED" } }),

@@ -145,10 +145,13 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   project is a local 400; a project whose owners are all paused or reauth-marked is a local 503.
 - **Per-session persisted affinity (`src/server/agy-session-affinity-store.ts`).** Every request carrying
   a session identifier (`trajectory_id`, `sessionId`, or top-level `trajectoryId` from `agyBodyView`, which also extracts top-level `model` / duplicate-`model` in that same single walk) is
-  pinned to its serving account by a SHA-256 session digest in `agy-session-affinity.json` under the
-  config directory (bounded to `MAX_AGY_AFFINITY_ENTRIES = 2_000` / 1 MiB, `AGY_AFFINITY_IDLE_TTL_MS`
-  24-hour disk TTL, and fenced by `antigravityLoginIdentity` so changing the Google login in a slot
-  voids its pins; flushed on shutdown via `flushAgySessionAffinity`). Within the 30-minute session-account
+  pinned to its serving account by a SHA-256 session digest in `agy-session-affinity.sqlite`
+  (incremental SQLite WAL backed by `src/lib/session-affinity-sqlite.ts`, bounded to
+  `MAX_AGY_AFFINITY_ENTRIES = 2_000`, `AGY_AFFINITY_IDLE_TTL_MS` 24-hour disk TTL, and fenced by
+  `antigravityLoginIdentity` so changing the Google login in a slot voids its pins; flushed and
+  checkpointed on shutdown via `flushAgySessionAffinity`). On first load without an existing
+  database, any valid legacy `agy-session-affinity.json` snapshot is imported once into SQLite WAL
+  (`meta.migrated_json = '1'`) so active seat pins survive rollout idempotently. Within the 30-minute session-account
   pin (`AGY_CACHE_LIFETIME_MS = 30 * 60_000`, kept to catch tail hits past the 5-minute continuity horizon), a warm session stays pinned across hourly
   local-bearer rotations (`callerKey` changes), sibling sessions' `loadCodeAssist` rebalances, and hub
   restarts, without touching the shared `callerAccounts` map. An idle session past 30 minutes (or an
@@ -183,7 +186,7 @@ fallback. `tests/server/agy-passthrough.test.ts` and
 - A learned project is bound to the sign-in it was returned to: another login in the slot voids it,
   and it is written back to the stored credential only while that sign-in still holds the slot. While
   `callerAccounts` is process-local (rebuilt by `loadCodeAssist` on restart or hourly bearer refreshes),
-  per-session conversation pins in `agy-session-affinity.json` persist across both restarts and bearer
+  per-session conversation pins in `agy-session-affinity.sqlite` persist across both restarts and bearer
   rotations until 24 hours idle or a slot login change.
 - A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/recheck/<run id>`, scheduled outside the
   hub (`agy-recheck`, which gives each invocation its own id). The path admits only the calls `agy models` was seen

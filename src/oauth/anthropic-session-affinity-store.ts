@@ -1,13 +1,17 @@
-/** Private, bounded Anthropic affinity snapshots. No session or credential bytes reach disk. */
+/** Private, bounded Anthropic affinity store (SQLite WAL with one-time legacy JSON import). */
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWriteFileNoFollowAsync } from "../config/atomic-write";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
 import { boundedSettle, registerOptionalAsyncFlushHook, registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { trackBackgroundWork } from "../lib/background-work";
-import { getAccountSet } from "./store";
 import { readBoundedRegularFileSync } from "../lib/bounded-file-read";
+import {
+  SessionAffinityDeltaBuffer,
+  SessionAffinitySqliteHandle,
+  type LegacyAffinityLoadResult,
+  type PersistedSessionAffinityRow,
+} from "../lib/session-affinity-sqlite";
+import { getAccountSet } from "./store";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 
 export const AFFINITY_IDLE_TTL_MS = 24 * 60 * 60_000;
@@ -17,21 +21,39 @@ export const MAX_AFFINITY_FILE_BYTES = 1_048_576;
 const WRITE_DELAY_MS = 1_000;
 /** Pure timestamp touches on an unchanged binding coalesce over 5m; explicit flush/shutdown still writes immediately. */
 const TOUCH_WRITE_DELAY_MS = 5 * 60_000;
+const DIGEST_RE = /^[a-f0-9]{64}$/;
 type Entry = { accountId: string; lastUsedAt: number; loginFence?: string };
 type FamilyEntry = { accountId: string; lastUsedAt: number; loginFence?: string };
 type DetourOrigin = { homeAccountId: string; detourAccountId: string; cause: AnthropicPoolMove["cause"]; homeLoginFence?: string; detourLoginFence?: string; agentId?: string };
 type AccountSnapshot = ReturnType<typeof getAccountSet>;
 type Fences = ReadonlyMap<string, string | undefined>;
-type Scope = { home: string; rows: Map<string, Entry>; dirty: boolean; active: boolean; revision: number;
-  monotonicOrder: boolean; maxLastUsedAt: number; lastWrittenPayload: string | null;
-  timer?: ReturnType<typeof setTimeout>; timerTouchOnly?: boolean; pending?: Promise<void> };
+type Scope = {
+  home: string;
+  backend: SessionAffinitySqliteHandle;
+  deltas: SessionAffinityDeltaBuffer;
+  rows: Map<string, Entry>;
+  dirty: boolean;
+  active: boolean;
+  revision: number;
+  monotonicOrder: boolean;
+  maxLastUsedAt: number;
+  timer?: ReturnType<typeof setTimeout>;
+  timerTouchOnly?: boolean;
+  pending?: Promise<void>;
+};
 const owners = new Set<AnthropicSessionAffinityStore>();
 const digest = (domain: string, value: string) => createHash("sha256").update(`${domain}\0${value}`).digest("hex");
 export function anthropicAffinityDigest(instance: AnthropicInstanceId, normalizedKey: string): string {
   return normalizedKey ? digest(`opencodex/anthropic-affinity/session/v1/${instance}`, normalizedKey) : "";
 }
+function instanceDigest(instance: AnthropicInstanceId): string {
+  return digest("opencodex/anthropic-affinity/instance/v1", instance);
+}
 export function anthropicAffinityPath(home: string, instance: AnthropicInstanceId): string {
-  return join(home, `anthropic-affinity-${digest("opencodex/anthropic-affinity/instance/v1", instance)}.json`);
+  return join(home, `anthropic-affinity-${instanceDigest(instance)}.sqlite`);
+}
+export function anthropicLegacyAffinityJsonPath(home: string, instance: AnthropicInstanceId): string {
+  return join(home, `anthropic-affinity-${instanceDigest(instance)}.json`);
 }
 function warn(): void { console.warn("[anthropic-affinity] snapshot persistence failed; using runtime affinity"); }
 
@@ -73,54 +95,109 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const fences = this.fences(snapshot);
     return fences.has(accountId) && fences.get(accountId) === loginFence;
   }
+  private queueEntry(scope: Scope, key: string, entry: Entry): void {
+    if (entry.loginFence) {
+      scope.deltas.queueUpsert({ sessionDigest: key, accountId: entry.accountId, loginFence: entry.loginFence, lastUsedAt: entry.lastUsedAt });
+    } else {
+      scope.deltas.queueDelete(key);
+    }
+  }
+  private filterHydratedRows(
+    rawRows: readonly PersistedSessionAffinityRow[],
+    fences: Fences,
+    now: number,
+  ): { kept: Array<[string, Entry]>; droppedDigests: string[] } {
+    const deduped = new Map<string, Entry>();
+    const dropped = new Set<string>();
+    for (const row of rawRows) {
+      if (typeof row.sessionDigest !== "string" || !DIGEST_RE.test(row.sessionDigest)
+        || typeof row.accountId !== "string" || row.accountId.length > 512
+        || typeof row.loginFence !== "string" || !DIGEST_RE.test(row.loginFence)
+        || !Number.isFinite(row.lastUsedAt) || row.lastUsedAt > now) {
+        if (typeof row.sessionDigest === "string") dropped.add(row.sessionDigest);
+        continue;
+      }
+      // A well-formed row proves this session once held a binding, even when a fence or TTL now rejects it.
+      this.knownKeys.add(row.sessionDigest);
+      if (now - row.lastUsedAt > AFFINITY_IDLE_TTL_MS || !this.valid(row, fences)) {
+        dropped.add(row.sessionDigest);
+        continue;
+      }
+      const previous = deduped.get(row.sessionDigest);
+      if (!previous || previous.lastUsedAt < row.lastUsedAt) {
+        deduped.set(row.sessionDigest, { accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence });
+      }
+    }
+    const ordered = [...deduped.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+    const dropCount = ordered.length > MAX_AFFINITY_ENTRIES ? ordered.length - MAX_AFFINITY_ENTRIES : 0;
+    for (let i = 0; i < dropCount; i += 1) dropped.add(ordered[i]![0]);
+    const kept = dropCount > 0 ? ordered.slice(dropCount) : ordered;
+    for (const [sessionDigest] of kept) dropped.delete(sessionDigest);
+    return { kept, droppedDigests: [...dropped] };
+  }
+  private readLegacyJson(legacyPath: string, getFences: () => Fences, now: number): LegacyAffinityLoadResult {
+    let bytes: Buffer;
+    try { bytes = readBoundedRegularFileSync(legacyPath, MAX_AFFINITY_FILE_BYTES); }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? { status: "missing" } : { status: "invalid" }; }
+    let snapshot: unknown;
+    try { snapshot = JSON.parse(bytes.toString("utf8")); } catch { return { status: "invalid" }; }
+    if (!snapshot || typeof snapshot !== "object" || (snapshot as { version?: unknown }).version !== 1
+      || !Array.isArray((snapshot as { entries?: unknown }).entries)) return { status: "invalid" };
+    const candidates: PersistedSessionAffinityRow[] = [];
+    for (const row of (snapshot as { entries: unknown[] }).entries) {
+      if (!row || typeof row !== "object") continue;
+      const r = row as Record<string, unknown>;
+      if (typeof r.sessionDigest !== "string" || !DIGEST_RE.test(r.sessionDigest)
+        || typeof r.accountId !== "string" || r.accountId.length > 512
+        || typeof r.loginFence !== "string" || !DIGEST_RE.test(r.loginFence)
+        || typeof r.lastUsedAt !== "number" || !Number.isFinite(r.lastUsedAt) || r.lastUsedAt > now) continue;
+      candidates.push({ sessionDigest: r.sessionDigest, accountId: r.accountId, loginFence: r.loginFence, lastUsedAt: r.lastUsedAt });
+    }
+    const { kept } = this.filterHydratedRows(candidates, getFences(), now);
+    return {
+      status: "ok",
+      rows: kept.map(([sessionDigest, entry]) => ({
+        sessionDigest, accountId: entry.accountId, loginFence: entry.loginFence!, lastUsedAt: entry.lastUsedAt,
+      })),
+    };
+  }
   private current(fences?: Fences): Scope {
     const home = getConfigDir();
     if (this.scope?.home === home) return this.scope;
     this.resetMemory();
+    const backend = new SessionAffinitySqliteHandle(anthropicAffinityPath(home, this.instance), home);
     const scope: Scope = {
-      home, rows: new Map(), dirty: false, active: true, revision: 0,
-      monotonicOrder: true, maxLastUsedAt: -Infinity, lastWrittenPayload: null,
+      home, backend, deltas: new SessionAffinityDeltaBuffer(), rows: new Map(),
+      dirty: false, active: true, revision: 0, monotonicOrder: true, maxLastUsedAt: -Infinity,
     };
     this.scope = scope;
     // Starts synchronously; retained ACL children are joined by the tracked writer.
     registerOptionalShutdownHook(`anthropic-affinity:${this.instance}`, () => { void this.flush(); });
     registerOptionalAsyncFlushHook(`anthropic-affinity:${this.instance}`, () => boundedSettle(this.flush(), 2_000));
+    const resolveFences = () => (fences ??= this.fences());
+    const legacyPath = anthropicLegacyAffinityJsonPath(home, this.instance);
+    const now = Date.now();
     try {
-      const bytes = readBoundedRegularFileSync(anthropicAffinityPath(home, this.instance), MAX_AFFINITY_FILE_BYTES);
-      const rawPayload = bytes.toString("utf8");
-      const snapshot = JSON.parse(rawPayload);
-      if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.entries)) return scope;
-      fences ??= this.fences();
-      const now = Date.now();
-      const deduped = new Map<string, Entry>();
-      for (const row of snapshot.entries) {
-        if (!row || typeof row.sessionDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.sessionDigest)
-          || typeof row.accountId !== "string" || row.accountId.length > 512
-          || typeof row.loginFence !== "string" || !/^[a-f0-9]{64}$/.test(row.loginFence)
-          || !Number.isFinite(row.lastUsedAt) || row.lastUsedAt > now) continue;
-        // A well-formed row proves this session once held a binding, even when a changed login
-        // fence or the idle TTL now rejects it: a read-only request that finds no usable row must
-        // not call that a pool placement when the binding was dropped for a credential reason.
-        this.knownKeys.add(row.sessionDigest);
-        if (now - row.lastUsedAt > AFFINITY_IDLE_TTL_MS || !this.valid(row, fences)) continue;
-        const previous = deduped.get(row.sessionDigest);
-        if (!previous || previous.lastUsedAt < row.lastUsedAt) deduped.set(row.sessionDigest, {
-          accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence,
-        });
+      const loaded = backend.loadOrMigrate({
+        legacyJsonPath: legacyPath,
+        readLegacyJson: () => this.readLegacyJson(legacyPath, resolveFences, now),
+      });
+      if (loaded.legacyInvalid) console.warn("[anthropic-affinity] snapshot unavailable or invalid; using runtime affinity");
+      if (loaded.migrationPersistFailed) warn();
+      if (loaded.rows.length > 0) {
+        const { kept, droppedDigests } = this.filterHydratedRows(loaded.rows, resolveFences(), now);
+        for (const [sessionDigest, entry] of kept) {
+          scope.rows.set(sessionDigest, entry);
+          if (entry.lastUsedAt > scope.maxLastUsedAt) scope.maxLastUsedAt = entry.lastUsedAt;
+        }
+        if (droppedDigests.length > 0 && !loaded.migratedFromJson) {
+          for (const key of droppedDigests) scope.deltas.queueDelete(key);
+          this.changed(scope);
+        }
       }
-      // Keep Map insertion order ascending by lastUsedAt so steady-state eviction is O(1).
-      const ordered = [...deduped.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
-      const kept = ordered.length > MAX_AFFINITY_ENTRIES ? ordered.slice(ordered.length - MAX_AFFINITY_ENTRIES) : ordered;
-      for (const [sessionDigest, entry] of kept) {
-        scope.rows.set(sessionDigest, entry);
-        if (entry.lastUsedAt > scope.maxLastUsedAt) scope.maxLastUsedAt = entry.lastUsedAt;
-      }
-      if (scope.rows.size !== snapshot.entries.length) this.changed(scope);
-      else scope.lastWrittenPayload = rawPayload;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn("[anthropic-affinity] snapshot unavailable or invalid; using runtime affinity");
-      }
+    } catch {
+      backend.close(false);
+      console.warn("[anthropic-affinity] snapshot unavailable or invalid; using runtime affinity");
     }
     return scope;
   }
@@ -130,23 +207,18 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       const iter = scope.rows.entries();
       const first = iter.next().value;
       const second = iter.next().value;
-      // Strictly unique oldest timestamp can be evicted in O(1); equal timestamps preserve `<=` tie-breaking below.
       if (first && (!second || first[1].lastUsedAt < second[1].lastUsedAt)) {
-        scope.rows.delete(first[0]);
-        this.clearFamilyForKey(first[0]);
-        this.clearDetourForKey(first[0]);
+        scope.rows.delete(first[0]); scope.deltas.queueDelete(first[0]);
+        this.clearFamilyForKey(first[0]); this.clearDetourForKey(first[0]);
         return;
       }
     }
     if (scope.rows.size === MAX_AFFINITY_ENTRIES + 1) {
       let oldest: [string, Entry] | undefined;
-      for (const row of scope.rows) {
-        if (!oldest || row[1].lastUsedAt <= oldest[1].lastUsedAt) oldest = row;
-      }
+      for (const row of scope.rows) if (!oldest || row[1].lastUsedAt <= oldest[1].lastUsedAt) oldest = row;
       if (oldest) {
-        scope.rows.delete(oldest[0]);
-        this.clearFamilyForKey(oldest[0]);
-        this.clearDetourForKey(oldest[0]);
+        scope.rows.delete(oldest[0]); scope.deltas.queueDelete(oldest[0]);
+        this.clearFamilyForKey(oldest[0]); this.clearDetourForKey(oldest[0]);
       }
       return;
     }
@@ -156,8 +228,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     for (let i = 0; i < ordered.length; i += 1) {
       const [key, entry] = ordered[i]!;
       if (i < dropCount) {
-        this.clearFamilyForKey(key);
-        this.clearDetourForKey(key);
+        scope.deltas.queueDelete(key); this.clearFamilyForKey(key); this.clearDetourForKey(key);
       } else {
         scope.rows.set(key, entry);
       }
@@ -168,20 +239,14 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     scope.dirty = true;
     scope.revision++;
     if (scope.timer && !touchOnly && scope.timerTouchOnly) {
-      clearTimeout(scope.timer);
-      scope.timer = undefined;
-      scope.timerTouchOnly = undefined;
+      clearTimeout(scope.timer); scope.timer = undefined; scope.timerTouchOnly = undefined;
     }
     if (!scope.timer) {
       scope.timerTouchOnly = touchOnly;
-      scope.timer = setTimeout(
-        () => {
-          scope.timer = undefined;
-          scope.timerTouchOnly = undefined;
-          void this.flushScope(scope);
-        },
-        touchOnly ? TOUCH_WRITE_DELAY_MS : WRITE_DELAY_MS,
-      );
+      scope.timer = setTimeout(() => {
+        scope.timer = undefined; scope.timerTouchOnly = undefined;
+        void this.flushScope(scope);
+      }, touchOnly ? TOUCH_WRITE_DELAY_MS : WRITE_DELAY_MS);
       scope.timer.unref();
     }
   }
@@ -189,26 +254,28 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (!scope.active || !scope.dirty || this.scope !== scope) return;
     if (getConfigDir() !== scope.home) { this.resetMemory(); return; }
     const snapshotRevision = scope.revision;
+    const delta = scope.deltas.take(() =>
+      [...scope.rows].filter(([, row]) => Boolean(row.loginFence)).map(([sessionDigest, row]) => ({
+        sessionDigest, accountId: row.accountId, loginFence: row.loginFence!, lastUsedAt: row.lastUsedAt,
+      })),
+    );
+    if (!delta.clearAll && delta.upserts.length === 0 && delta.deletes.length === 0) {
+      if (scope.revision === snapshotRevision) scope.dirty = false;
+      return;
+    }
     try {
-      const entries = [...scope.rows].filter(([, row]) => row.loginFence).map(([sessionDigest, row]) => ({ sessionDigest, ...row }));
       const path = anthropicAffinityPath(scope.home, this.instance);
-      const payload = JSON.stringify({ version: 1, entries });
-      if (!this.write && scope.lastWrittenPayload === payload && existsSync(path)) {
-        if (scope.revision === snapshotRevision) scope.dirty = false;
-        return;
-      }
-      await (this.write ? this.write(path, payload) : atomicWriteFileNoFollowAsync(path, payload, scope.home, { durable: false }));
-      scope.lastWrittenPayload = payload;
+      if (this.write) await this.write(path, JSON.stringify({ version: 1, ...delta }));
+      if (!scope.active || this.scope !== scope || getConfigDir() !== scope.home) return;
+      scope.backend.commitDelta(delta);
       if (scope.revision === snapshotRevision) scope.dirty = false;
     } catch {
-      scope.lastWrittenPayload = null;
+      scope.deltas.markClearAll();
       warn();
     }
   }
-  async flush(): Promise<void> {
-    const scope = this.scope;
-    if (scope) await this.flushScope(scope);
-  }
+  async flush(): Promise<void> { const scope = this.scope; if (scope) await this.flushScope(scope); }
+  checkpoint(): void { this.scope?.backend.checkpoint(); }
   /** Operator acknowledgements require publication, not only completion of an attempt. */
   async flushConfirmed(): Promise<boolean> {
     const scope = this.scope;
@@ -227,10 +294,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     scope.pending = trackBackgroundWork(
       "anthropic-affinity-write",
       withConfigDirHardeningSettled(scope.home, () => undefined)
-        .then(async () => {
-          attemptedRevision = scope.revision;
-          await this.flushWrite(scope);
-        })
+        .then(async () => { attemptedRevision = scope.revision; await this.flushWrite(scope); })
         .catch(() => { warn(); })
         .finally(() => {
           scope.pending = undefined;
@@ -244,6 +308,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (this.scope) {
       this.scope.active = false;
       if (this.scope.timer) clearTimeout(this.scope.timer);
+      this.scope.backend.close(false);
     }
     this.scope = undefined;
     this.familyRows.clear();
@@ -256,7 +321,8 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const row = scope.rows.get(key);
     if (row && (!this.valid(row, fences) || now - row.lastUsedAt > AFFINITY_IDLE_TTL_MS)) {
       if (!readOnly) {
-        scope.rows.delete(key); this.clearFamilyForKey(key); this.clearDetourForKey(key); this.changed(scope);
+        scope.rows.delete(key); scope.deltas.queueDelete(key);
+        this.clearFamilyForKey(key); this.clearDetourForKey(key); this.changed(scope);
       }
       return undefined;
     }
@@ -296,23 +362,16 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const prefix = `${key}\0`;
     for (const dKey of this.detourOrigins.keys()) if (dKey.startsWith(prefix)) this.detourOrigins.delete(dKey);
   }
-  private detourKey(key: string, model?: string, agentId?: string): string {
-    return `${key}\0${model ?? ""}\0${agentId || ""}`;
-  }
+  private detourKey(key: string, model?: string, agentId?: string): string { return `${key}\0${model ?? ""}\0${agentId || ""}`; }
   recordDetourOrigin(key: string, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, snapshot: AccountSnapshot = getAccountSet(this.instance), agentId?: string): void {
     const normalizedAgentId = agentId || undefined;
     const dKey = this.detourKey(key, model, normalizedAgentId);
     const fences = this.fences(snapshot);
     const existing = this.detourOrigins.get(dKey);
-    const existingHomeValid = existing !== undefined
-      && existing.detourAccountId === homeAccountId
-      && fences.has(existing.homeAccountId)
-      && fences.get(existing.homeAccountId) === existing.homeLoginFence;
+    const existingHomeValid = existing !== undefined && existing.detourAccountId === homeAccountId
+      && fences.has(existing.homeAccountId) && fences.get(existing.homeAccountId) === existing.homeLoginFence;
     const effectiveHome = existingHomeValid ? existing.homeAccountId : homeAccountId;
-    if (effectiveHome === detourAccountId) {
-      this.detourOrigins.delete(dKey);
-      return;
-    }
+    if (effectiveHome === detourAccountId) { this.detourOrigins.delete(dKey); return; }
     this.detourOrigins.delete(dKey);
     this.detourOrigins.set(dKey, {
       homeAccountId: effectiveHome, detourAccountId, cause,
@@ -346,22 +405,17 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     }
   }
   set(key: string, value: Entry, snapshot: AccountSnapshot = getAccountSet(this.instance), deferAuxClear = false): void {
-    if (!/^[a-f0-9]{64}$/.test(key) || !Number.isFinite(value.lastUsedAt)) return;
+    if (!DIGEST_RE.test(key) || !Number.isFinite(value.lastUsedAt)) return;
     const fences = this.fences(snapshot);
     const scope = this.current(fences);
     if (!fences.has(value.accountId)) { this.delete(key); return; }
     const loginFence = fences.get(value.accountId);
     const previous = scope.rows.get(key);
-    if (previous && previous.accountId === value.accountId && previous.loginFence === loginFence && previous.lastUsedAt === value.lastUsedAt) {
-      return;
-    }
+    if (previous && previous.accountId === value.accountId && previous.loginFence === loginFence && previous.lastUsedAt === value.lastUsedAt) return;
     if (!deferAuxClear) {
       if (previous && (previous.accountId !== value.accountId || previous.loginFence !== loginFence)) {
-        this.clearFamilyForKey(key);
-        this.clearDetourForKey(key);
-      } else {
-        this.clearFamilyForKey(key, value.accountId);
-      }
+        this.clearFamilyForKey(key); this.clearDetourForKey(key);
+      } else { this.clearFamilyForKey(key, value.accountId); }
     }
     const sizeBefore = scope.rows.size;
     this.knownKeys.add(key);
@@ -370,13 +424,12 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (value.lastUsedAt < scope.maxLastUsedAt) scope.monotonicOrder = false;
     else scope.maxLastUsedAt = value.lastUsedAt;
     scope.rows.delete(key);
-    scope.rows.set(key, { accountId: value.accountId, lastUsedAt: value.lastUsedAt, loginFence });
+    const nextEntry: Entry = { accountId: value.accountId, lastUsedAt: value.lastUsedAt, loginFence };
+    scope.rows.set(key, nextEntry);
     this.trim(scope);
-    const touchOnly = previous !== undefined
-      && previous.accountId === value.accountId
-      && previous.loginFence === loginFence
-      && scope.rows.size === sizeBefore
-      && scope.rows.has(key);
+    if (scope.rows.has(key)) this.queueEntry(scope, key, nextEntry);
+    const touchOnly = previous !== undefined && previous.accountId === value.accountId
+      && previous.loginFence === loginFence && scope.rows.size === sizeBefore && scope.rows.has(key);
     this.changed(scope, touchOnly);
   }
   /** A seat ran out: its bound sessions will be placed anew, and that placement is the pool's, not a credential event. */
@@ -403,23 +456,18 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const now = Date.now();
     let removed = 0;
     for (const [key, row] of scope.rows) {
-      if (this.valid(row, fences) && keep(row.accountId)
-        && row.lastUsedAt <= now && now - row.lastUsedAt <= AFFINITY_IDLE_TTL_MS) continue;
-      scope.rows.delete(key); this.clearFamilyForKey(key); this.clearDetourForKey(key); removed++;
+      if (this.valid(row, fences) && keep(row.accountId) && row.lastUsedAt <= now && now - row.lastUsedAt <= AFFINITY_IDLE_TTL_MS) continue;
+      scope.rows.delete(key); scope.deltas.queueDelete(key); this.clearFamilyForKey(key); this.clearDetourForKey(key); removed++;
     }
     for (const [famKey, entry] of this.familyRows) {
       if (!fences.has(entry.accountId) || fences.get(entry.accountId) !== entry.loginFence || !keep(entry.accountId)
-        || entry.lastUsedAt > now || now - entry.lastUsedAt > AFFINITY_IDLE_TTL_MS) {
-        this.familyRows.delete(famKey);
-      }
+        || entry.lastUsedAt > now || now - entry.lastUsedAt > AFFINITY_IDLE_TTL_MS) this.familyRows.delete(famKey);
     }
     for (const [key, origin] of this.detourOrigins) {
       if (!fences.has(origin.homeAccountId) || !fences.has(origin.detourAccountId)
         || fences.get(origin.homeAccountId) !== origin.homeLoginFence
         || fences.get(origin.detourAccountId) !== origin.detourLoginFence
-        || !keep(origin.homeAccountId) || !keep(origin.detourAccountId)) {
-        this.detourOrigins.delete(key);
-      }
+        || !keep(origin.homeAccountId) || !keep(origin.detourAccountId)) this.detourOrigins.delete(key);
     }
     if (removed) this.changed(scope);
     return removed;
@@ -428,21 +476,25 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     const scope = this.current();
     if (dropUnconfirmedKnown) this.knownKeys.delete(key);
     const deleted = scope.rows.delete(key);
-    if (deleted) this.changed(scope);
+    if (deleted) { scope.deltas.queueDelete(key); this.changed(scope); }
     return deleted;
   }
   delete(key: string): boolean {
     const scope = this.current();
-    this.clearFamilyForKey(key);
-    this.clearDetourForKey(key);
+    this.clearFamilyForKey(key); this.clearDetourForKey(key);
     const deleted = scope.rows.delete(key);
-    if (deleted) this.changed(scope);
+    if (deleted) { scope.deltas.queueDelete(key); this.changed(scope); }
     return deleted;
   }
-  clear(): void { const scope = this.current(); scope.rows.clear(); this.familyRows.clear(); this.detourOrigins.clear(); this.changed(scope); }
+  clear(): void {
+    const scope = this.current();
+    scope.rows.clear(); scope.deltas.markClearAll();
+    this.familyRows.clear(); this.detourOrigins.clear();
+    this.changed(scope);
+  }
   *entries(): IterableIterator<[string, Entry]> { yield* this.current().rows; }
   [Symbol.iterator](): IterableIterator<[string, Entry]> { return this.entries(); }
 }
 export async function flushAnthropicSessionAffinity(): Promise<void> {
-  for (const owner of owners) await owner.flush();
+  for (const owner of owners) { await owner.flush(); owner.checkpoint(); }
 }

@@ -1,7 +1,8 @@
 /** Physical response attribution through the real adapter and response/search loops. */
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, getEligibleAnthropicAccounts, getAnthropicAccountHealthSnapshot } from "../../../src/oauth/anthropic-routing";
@@ -193,6 +194,14 @@ test("an affinity reset during the OAuth commit fences stale transport admission
   const oauthStore = await import("../../../src/oauth/store");
   const { anthropicRoutingFor } = await import("../../../src/oauth/anthropic-routing");
   const { anthropicAffinityPath, flushAnthropicSessionAffinity } = await import("../../../src/oauth/anthropic-session-affinity-store");
+  const readPersistedAffinityRows = () => {
+    const db = new Database(anthropicAffinityPath(home, "anthropic"), { readonly: true });
+    try {
+      return db.query<{ session_digest: string }, []>("SELECT session_digest FROM entries").all();
+    } finally {
+      db.close();
+    }
+  };
   const originalCommit = oauthStore.commitOAuthAccountSelection;
   let reset = true;
   let commits = 0;
@@ -213,7 +222,7 @@ test("an affinity reset during the OAuth commit fences stale transport admission
     expect(sent).toHaveLength(0);
     expect(getAccountSet("anthropic")!.activeAccountId).toBe(active!);
     await flushAnthropicSessionAffinity();
-    expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
+    expect(readPersistedAffinityRows()).toEqual([]);
     const fresh = await post(config, { prompt_cache_key: "reset-during-commit" });
     expect(fresh.status).toBe(200);
     await fresh.text();
@@ -254,6 +263,14 @@ test.each([200, 429])("an affinity reset during a physical %i response preserves
   await seed();
   const { anthropicRoutingFor } = await import("../../../src/oauth/anthropic-routing");
   const { anthropicAffinityPath, flushAnthropicSessionAffinity } = await import("../../../src/oauth/anthropic-session-affinity-store");
+  const readPersistedAffinityRows = () => {
+    const db = new Database(anthropicAffinityPath(home, "anthropic"), { readonly: true });
+    try {
+      return db.query<{ session_digest: string }, []>("SELECT session_digest FROM entries").all();
+    } finally {
+      db.close();
+    }
+  };
   const config = configFor(async () => {
     if (sent.length === 1) {
       expect(await anthropicRoutingFor("anthropic").resetAnthropicSessionAffinityConfirmed()).toBe(true);
@@ -267,7 +284,7 @@ test.each([200, 429])("an affinity reset during a physical %i response preserves
   await response.text();
   expect(sent).toHaveLength(1);
   await flushAnthropicSessionAffinity();
-  expect(JSON.parse(readFileSync(anthropicAffinityPath(home, "anthropic"), "utf8")).entries).toEqual([]);
+  expect(readPersistedAffinityRows()).toEqual([]);
   const fresh = await post(config, { prompt_cache_key: "reset-before-recovery" });
   expect(fresh.status).toBe(200);
   await fresh.text();
