@@ -18,6 +18,7 @@ import {
   UnsupportedContentEncodingError,
 } from "../../src/server/request-decompress";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
+import { occupyEveryDecodeSlot } from "../helpers/decode-slots";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { decodeRequestErrorResponse } from "../../src/server/responses/core";
 import { serializedJsonByteLength } from "../../src/server/json-serialized-bytes";
@@ -727,12 +728,6 @@ describe("decode jobs run under a bounded concurrency", () => {
     expect(new TextDecoder().decode(await following)).toBe("ok");
   });
 });
-
-/** Decodes that hold every slot, so the next decode is queued; await each to drain them. */
-function occupyEveryDecodeSlot(): Promise<Uint8Array>[] {
-  const large = gzipSync(Buffer.alloc(64 * 1024 * 1024));
-  return Array.from({ length: MAX_CONCURRENT_DECODES }, () => decodeRequestBody(large, "gzip"));
-}
 
 describe("a request cancelled during its decode is not admitted", () => {
   test("the read rejects with the abort reason instead of returning the parsed body", async () => {
