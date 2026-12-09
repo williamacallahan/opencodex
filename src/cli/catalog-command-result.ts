@@ -50,9 +50,19 @@ export function printCatalogResult(
 ): number {
   const catalogRefresh = normalizeCatalogDisposition(refresh);
   if (catalogRefresh === null) throw new Error("Invalid catalog outcome");
-  const converged = catalogRefresh.status === "committed" && !catalogRefresh.degraded;
-  const outcome = converged ? "Catalog committed."
-    : "Change saved, but catalog convergence is incomplete. Read back before retrying.";
+  // A committed catalog whose only notice is `fallback` was built from the cached catalog because
+  // this host has no Codex runtime to read a bundled template from (a hub, a container). That is
+  // the steady state there, so reporting it as incomplete convergence sent every saved change
+  // to exit 1 with nothing to retry. Provider auth and network notices still mean stale models.
+  const committed = catalogRefresh.status === "committed";
+  const fallbackOnly = committed && catalogRefresh.notices.length > 0
+    && catalogRefresh.notices.every(notice => notice === "fallback");
+  const converged = committed && (!catalogRefresh.degraded || fallbackOnly);
+  const outcome = fallbackOnly ? "Catalog committed from the cached catalog; no Codex runtime was available to refresh it."
+    : converged ? "Catalog committed."
+      : committed
+        ? `Change saved and catalog committed, but provider models could not be fully refreshed (${catalogRefresh.notices.join(", ") || "degraded"}). Check the provider before retrying.`
+        : "Change saved, but catalog convergence is incomplete. Read back before retrying.";
   printData({ ...data, catalogRefresh }, wantsJson, [...lines, outcome]);
   return converged ? 0 : 1;
 }

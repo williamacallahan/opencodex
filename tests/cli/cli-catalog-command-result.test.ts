@@ -12,13 +12,23 @@ const secret = "fixture-value-with-no-recognizable-secret-prefix";
 
 test.each([
   { refresh: { status: "committed", changed: false, degraded: false, notices: [] }, code: 0 },
-  { refresh: { status: "committed", changed: true, degraded: true, notices: ["fallback"] }, code: 1 },
+  { refresh: { status: "committed", changed: true, degraded: true, notices: ["fallback"] }, code: 0 },
+  { refresh: { status: "committed", changed: true, degraded: true, notices: ["fallback", "provider-network"] }, code: 1 },
   { refresh: { status: "skipped", reason: "stale", retryable: true }, code: 1 },
   { refresh: { status: "failed", reason: "disk", phase: "commit", retryable: false, partialWrite: true }, code: 1 },
 ])("catalog outcome retains the saved identity and numeric result", async ({ refresh, code }) => {
   expect(await runCatalogAction(async () => printCatalogResult({ saved: true, id: "fixture" }, refresh, true, ["Saved."]))).toBe(code);
   expect(JSON.parse(String(output.mock.calls[0]![0]))).toEqual({ saved: true, id: "fixture", catalogRefresh: refresh });
   expect(errors.mock.calls).toEqual([]);
+});
+
+test.each([
+  { refresh: { status: "committed", changed: true, degraded: true, notices: ["fallback"] }, line: "Catalog committed from the cached catalog; no Codex runtime was available to refresh it." },
+  { refresh: { status: "committed", changed: true, degraded: true, notices: ["provider-auth"] }, line: "Change saved and catalog committed, but provider models could not be fully refreshed (provider-auth). Check the provider before retrying." },
+  { refresh: { status: "skipped", reason: "busy", retryable: true }, line: "Change saved, but catalog convergence is incomplete. Read back before retrying." },
+])("the closing line says what the catalog did: $refresh.status", ({ refresh, line }) => {
+  printCatalogResult({ saved: true }, refresh, false, ["Saved."]);
+  expect(output.mock.calls.flat().join("\n")).toContain(line);
 });
 
 test.each([null, undefined, {}, { status: "failed", reason: secret }])("malformed refresh never prints a fabricated successful write", async refresh => {
