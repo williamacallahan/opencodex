@@ -40,6 +40,8 @@ function isForbiddenFieldKey(key: string): boolean {
 export function logOAuthEvent(
   event: string,
   fields: { provider?: string; accountId?: string; [key: string]: unknown },
+  /** The console method; an event whose text says `level=error` or `level=warn` must pass the same level here. */
+  level: "info" | "warn" | "error" = "info",
 ): void {
   const parts = [`[opencodex] ${event}`];
   if (fields.provider) parts.push(`provider=${fields.provider}`);
@@ -50,5 +52,5 @@ export function logOAuthEvent(
     if (value === undefined) continue;
     parts.push(`${key}=${String(value)}`);
   }
-  console.info(redactSecretString(parts.join(" ")));
+  console[level](redactSecretString(parts.join(" ")));
 }

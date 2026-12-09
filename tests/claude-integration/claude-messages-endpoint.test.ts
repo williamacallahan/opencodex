@@ -50,10 +50,10 @@ afterEach(() => {
   expect(unexpectedLines(consoleLogs.lines("info"), [
     /^\[opencodex\] level=info event=prompt_cache\.outcome /,
     /^\[web-search-loop\] (done|cancelled) /,
+    /^\[openai-provider-migration\] Preserved rollback snapshot at /,
   ])).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("warn"), [
     /^\[opencodex\] level=warn upstream failure request=ocx-\S+ caller=\S+ route=\/v1\/messages /,
-    /^\[openai-provider-migration\] Preserved rollback snapshot at /,
     /^native-main admission is fenced \(reason: manual-recovery\)/,
   ])).toEqual([]);
   expect(consoleLogs.lines("log")).toEqual([]);

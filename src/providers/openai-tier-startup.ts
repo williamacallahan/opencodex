@@ -19,7 +19,7 @@ function defaultPreserveRollback(error: OpenAiTierBackupCollisionError): void {
   if (!error.configPath) throw error;
   try {
     const preserved = preserveOpenAiTierRollbackSnapshot(error.configPath);
-    console.warn(`[openai-provider-migration] Preserved rollback snapshot at ${preserved}`);
+    console.info(`[openai-provider-migration] Preserved rollback snapshot at ${preserved}`);
   } catch (cause) {
     if (
       cause instanceof OpenAiTierRollbackPreserveError

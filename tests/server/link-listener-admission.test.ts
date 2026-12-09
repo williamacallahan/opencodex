@@ -156,12 +156,14 @@ afterEach(async () => {
   else process.env.OPENCODEX_API_AUTH_TOKEN = previous.apiToken;
   if (testHome) await removeTreeAfterBackgroundWork(testHome);
   testHome = "";
-  expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=unknown /])).toEqual([]);
+  expect(unexpectedLines(logs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=unknown /,
+    /^\[openai-provider-migration\] Preserved rollback snapshot at \S+\.bak$/,
+  ])).toEqual([]);
   expect(unexpectedLines(logs.lines("warn"), [
     // The test home's path exceeds the unix-socket limit, so the local control listener falls back to TCP.
     /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
     /^\[opencodex\] Provider model discovery for "mock" threw Error \[urlClass=provider-models, fallback=configured\]\.$/,
-    /^\[openai-provider-migration\] Preserved rollback snapshot at \S+\.bak$/,
     new RegExp(`^\\[opencodex\\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=bun:via-opencodex route=(${HANDLER_ROUTES.join("|")}) attempt=0 .* status=400 `),
   ])).toEqual([]);
 });
