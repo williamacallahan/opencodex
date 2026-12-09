@@ -758,7 +758,7 @@ describe("headless GUI parity CLI", () => {
   });
 
   test("provider edit usage errors redact --headers values", async () => {
-    const errorSpy = spyOn(console, "error");
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {});
     try {
       // `--headers={...}` is not consumed by takeOption, so the value lands in the
       // leftovers rejectArgs reports. Header values can carry tokens, so they must

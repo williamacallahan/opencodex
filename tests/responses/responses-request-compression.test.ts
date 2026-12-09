@@ -272,8 +272,8 @@ describe("final HTTP send compression", () => {
     bind("gzip");
     let attempts = 0;
     setUpstreamRequestCompressionForTests({ compressor: () => { attempts++; throw new Error("codec exploded"); } });
-    const errors = spyOn(console, "error");
-    const warnings = spyOn(console, "warn");
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    const warnings = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const capture = captureFetch();
       const body = JSON.stringify({ input: "x".repeat(1024 * 1024) });

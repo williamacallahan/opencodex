@@ -204,7 +204,7 @@ describe("the server redeems a handle only for the same caller, provider and acc
       test(`${transport}: ${name}`, async () => {
         const server = startServer(0);
         captureUpstream(server);
-        const warn = spyOn(console, "warn");
+        const warn = spyOn(console, "warn").mockImplementation(() => {});
         try {
           await post(server);
           expect(forwarded.length).toBe(1);

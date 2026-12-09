@@ -73,7 +73,7 @@ function liteFirstTurn(tools: unknown[]): unknown[] {
 beforeEach(() => {
   home = createTempHome("ocx-codex-tool-catalog-");
   upstreamCalls = 0;
-  warn = spyOn(console, "warn");
+  warn = spyOn(console, "warn").mockImplementation(() => {});
   upstream = Bun.serve({
     port: 0,
     async fetch(req) {

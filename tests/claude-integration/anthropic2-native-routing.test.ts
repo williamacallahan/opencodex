@@ -825,7 +825,7 @@ describe("prompt-cache continuity on the active-account (pooling off) translated
       return new Response(frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""),
         { headers: { "content-type": "text/event-stream" } });
     });
-    const info = spyOn(console, "info");
+    const info = spyOn(console, "info").mockImplementation(() => {});
     restorations.push(() => info.mockRestore());
     for (let turn = 0; turn < 2; turn++) {
       const { response, text } = await send(`anthropic/${f.model}`, {}, { sessionKey: "fixture-cache-continuity" });

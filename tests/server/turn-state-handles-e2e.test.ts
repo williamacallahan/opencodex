@@ -355,7 +355,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       accessToken: fakeChatGptJwt({ chatgpt_account_id: "acct-b", exp }), refreshToken: "rb", expiresAt: exp * 1000, chatgptAccountId: "acct-b",
     });
     clearThreadAccountMap();
-    const warn = spyOn(console, "warn");
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
     const prevAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
     process.env.OPENCODEX_ADMIN_AUTH_TOKEN = "turn-state-test-admin";
     const originalFetch = globalThis.fetch;
