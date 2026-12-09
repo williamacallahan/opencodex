@@ -22,7 +22,7 @@ import { canConfigureResponsesReasoningReplay } from "../../responses-reasoning-
 import { ResponsesReasoningReplayControl } from "../responses-reasoning-replay-control";
 import { providerSupportsLiveModelDiscovery } from "../../provider-workspace/catalog";
 import type { CatalogPreset } from "../provider-catalog/provider-presets";
-import { authModeLabel } from "./ProviderRail";
+import { authModeLabel } from "../../provider-workspace/rail-labels";
 import { ProviderProtocolPanel } from "./ProviderProtocolPanel";
 import { ProviderKeyPacing, type KeyPacingDraft, type KeyPacingStatus } from "./ProviderKeyPacing";
 import type { WorkspaceItem, ProviderUpdatePatch, ProviderUpdateResult } from "./types";
