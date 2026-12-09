@@ -47,7 +47,10 @@ export type WindowsInstallationFilesResult =
     | "volume-unavailable" | "not-found" | "open-refused" | "reparse-point" | "not-regular-file"
     | "size-limit" | "read-failed" | "identity-changed" | "inspection-failed";
     /** NTSTATUS behind an "open-refused" NtCreateFile result: a fixed code for diagnostics, never a path. */
-    ntStatus?: number };
+    ntStatus?: number;
+    /** Which open was refused: the volume root, an ancestor's depth below it (1 = first), or the leaf; never a path. */
+    refusedAt?: RefusedComponent };
+type RefusedComponent = "root" | "leaf" | number;
 
 type Refusal = Extract<WindowsInstallationFilesResult, { kind: "refused" }>["reason"];
 /** Only these two NTSTATUS values prove that a candidate or its ancestor is absent. */
@@ -61,7 +64,7 @@ export function ntCreateFileRefusal(status: number): Refusal {
   }
 }
 class InspectionRefusal extends Error {
-  constructor(readonly reason: Refusal, readonly ntStatus?: number) { super(reason); }
+  constructor(readonly reason: Refusal, readonly ntStatus?: number, readonly refusedAt?: RefusedComponent) { super(reason); }
 }
 const MIB = 1024 * 1024;
 // One native backing, the unchanged production Node bound, and at most twelve
@@ -186,12 +189,14 @@ export async function inspectWindowsInstallationFiles(
       const guid = name.toString("utf16le").split("\0", 1)[0]!;
       if (!/^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$/i.test(guid)) throw new InspectionRefusal("volume-unavailable");
       const path = wide(guid);
-      const handle = keep(BigInt(k.CreateFileW!(ffi.ptr(path), 0x100081, 1, null, 3, 0x02200000, 0n)));
+      const opened = BigInt(k.CreateFileW!(ffi.ptr(path), 0x100081, 1, null, 3, 0x02200000, 0n));
+      if (opened === 0n || opened === INVALID_HANDLE) throw new InspectionRefusal("open-refused", undefined, "root");
+      const handle = keep(opened);
       inspect(handle, true);
       roots.set(drive, handle);
       return handle;
     };
-    const relativeOpen = (parent: bigint, component: string, directory: boolean): bigint => {
+    const relativeOpen = (parent: bigint, component: string, directory: boolean, at: RefusedComponent): bigint => {
       const name = wide(component);
       const unicode = Buffer.alloc(16);
       unicode.writeUInt16LE(name.length - 2, 0);
@@ -210,7 +215,8 @@ export async function inspectWindowsInstallationFiles(
         ffi.ptr(status), null, 0, 1, 1, 0x200020 | (directory ? 1 : 0), null, 0);
       if (result < 0) {
         const refusal = ntCreateFileRefusal(result);
-        throw new InspectionRefusal(refusal, refusal === "open-refused" ? result >>> 0 : undefined);
+        if (refusal === "open-refused") throw new InspectionRefusal(refusal, result >>> 0, at);
+        throw new InspectionRefusal(refusal);
       }
       const handle = keep(output.readBigUInt64LE(0));
       inspect(handle, directory);
@@ -232,16 +238,16 @@ export async function inspectWindowsInstallationFiles(
       const { drive, names } = parsed[index]!;
       let parent = root(drive);
       let key = drive;
-      for (const component of names.slice(0, -1)) {
+      for (const [depth, component] of names.slice(0, -1).entries()) {
         key += `${component}\\`;
         let handle = directories.get(key);
         if (handle === undefined) {
-          handle = relativeOpen(parent, component, true);
+          handle = relativeOpen(parent, component, true, depth + 1);
           directories.set(key, handle);
         }
         parent = handle;
       }
-      const handle = relativeOpen(parent, names[names.length - 1]!, Boolean(request.directory));
+      const handle = relativeOpen(parent, names[names.length - 1]!, Boolean(request.directory), "leaf");
       const identity = inspect(handle, Boolean(request.directory));
       if (request.requireCanonicalPath) checkCanonicalPath(handle, request.path);
       if (!request.metadataOnly && !(request.prefixOnly && !request.hashOnly)
@@ -289,8 +295,8 @@ export async function inspectWindowsInstallationFiles(
     return { kind: "observed", files: observed };
   } catch (error) {
     if (!(error instanceof InspectionRefusal)) return { kind: "refused", reason: "inspection-failed" };
-    return error.ntStatus === undefined ? { kind: "refused", reason: error.reason }
-      : { kind: "refused", reason: error.reason, ntStatus: error.ntStatus };
+    return { kind: "refused", reason: error.reason, ...error.ntStatus === undefined ? {} : { ntStatus: error.ntStatus },
+      ...error.refusedAt === undefined ? {} : { refusedAt: error.refusedAt } };
   } finally {
     for (const handle of handles.reverse()) kernel?.symbols.CloseHandle?.(handle);
     nt?.close();

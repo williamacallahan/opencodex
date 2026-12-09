@@ -44,7 +44,7 @@ type WindowsInstallationRefused = Extract<WindowsInstallationFilesResult, { kind
 type WindowsPlanRefusalReason = WindowsInstallationRefused["reason"]
   | Extract<Awaited<ReturnType<typeof deriveCodexCliInstallationInput>>, { kind: "unavailable" }>["reason"];
 interface WindowsPlanRefusal { readonly gate: WindowsPlanRefusalGate; readonly reason?: WindowsPlanRefusalReason;
-  readonly ntStatus?: number }
+  readonly ntStatus?: number; readonly refusedAt?: WindowsInstallationRefused["refusedAt"] }
 const refusals = new WeakMap<CodexCliInstallReport, WindowsPlanRefusal>();
 /** Test diagnostics only: fixed codes, never paths, exception messages or public report fields. */
 export const windowsCodexCliPlanRefusalForTests = (report: CodexCliInstallReport): WindowsPlanRefusal | null => refusals.get(report) ?? null;
@@ -143,9 +143,11 @@ export async function inspectWindowsCodexCliPlanInstall(
   deps: CodexCliInstallProvenanceDeps, fallback: CodexCliInstallReport, excluded: (path: string) => boolean,
   exclusionRoots: readonly string[] = [],
 ): Promise<CodexCliInstallReport> {
-  const refuse = (gate: WindowsPlanRefusalGate, reason?: WindowsPlanRefusalReason, ntStatus?: number): CodexCliInstallReport => {
+  const refuse = (gate: WindowsPlanRefusalGate, reason?: WindowsPlanRefusalReason,
+    cause?: Pick<WindowsInstallationRefused, "ntStatus" | "refusedAt">): CodexCliInstallReport => {
     refusals.set(fallback, Object.freeze({ gate, ...reason === undefined ? {} : { reason },
-      ...ntStatus === undefined ? {} : { ntStatus } }));
+      ...cause?.ntStatus === undefined ? {} : { ntStatus: cause.ntStatus },
+      ...cause?.refusedAt === undefined ? {} : { refusedAt: cause.refusedAt } }));
     return fallback;
   };
   const env = deps.env ?? {};
@@ -162,7 +164,7 @@ export async function inspectWindowsCodexCliPlanInstall(
       const toolchain = evidence.get(report);
       if (toolchain) evidence.set(report, Object.freeze({ ...toolchain, exclusionRoots: roots }));
     }
-    return report ?? refuse("exclusion-roots", refused?.reason, refused?.ntStatus);
+    return report ?? refuse("exclusion-roots", refused?.reason, refused);
   }
   // The bounded content read is opt-in: a bare ownership check holds the same
   // reparse-refusing handles; only bounded ownership/header reads remain.
@@ -170,7 +172,7 @@ export async function inspectWindowsCodexCliPlanInstall(
   const prefix = win32.dirname(candidate);
   const localNodePath = win32.join(prefix, "node.exe");
   const localNode = await inspectWindowsInstallationFiles([{ path: localNodePath, maxBytes: 0, metadataOnly: true }]);
-  if (localNode.kind === "refused" && localNode.reason !== "not-found") return refuse("local-node", localNode.reason, localNode.ntStatus);
+  if (localNode.kind === "refused" && localNode.reason !== "not-found") return refuse("local-node", localNode.reason, localNode);
   const selectedPath = env.PATH;
   const selectedPathExt = env.PATHEXT;
   const derivation = await deriveCodexCliInstallationInput({
@@ -201,7 +203,7 @@ export async function inspectWindowsCodexCliPlanInstall(
       { path: manifest, maxBytes: 256 * 1024 }, { path: npmManifest, maxBytes: 256 * 1024 },
       { path: node, maxBytes: 4096, prefixOnly: true },
     ]);
-    if (first.kind !== "observed") return refuse("initial-observation", first.reason, first.ntStatus);
+    if (first.kind !== "observed") return refuse("initial-observation", first.reason, first);
     const initial = new Map(first.files.map(file => [file.path, file]));
     const main = json(initial.get(manifest)!); const npm = json(initial.get(npmManifest)!);
     const arch = peArch(initial.get(node)!.bytes);
@@ -225,7 +227,7 @@ export async function inspectWindowsCodexCliPlanInstall(
       return null; // No global module lookup or vendor fallback adoption.
     };
     const backingManifest = await backingSelection();
-    if (!backingManifest) return refuse("backing-selection", backingRefusal?.reason ?? "not-found", backingRefusal?.ntStatus);
+    if (!backingManifest) return refuse("backing-selection", backingRefusal?.reason ?? "not-found", backingRefusal);
     const native = win32.join(win32.dirname(backingManifest), "vendor", triple, "bin", "codex.exe");
     // Ownership requires the manifests, shim and backing manifest bytes plus the
     // bounded Node header read above; entrypoint, npm CLI, Node and native
@@ -248,7 +250,7 @@ export async function inspectWindowsCodexCliPlanInstall(
       && await backingSelection() === backingManifest);
     if (final.kind !== "observed") {
       const cause = backingRefusal ?? final;
-      return refuse("final-observation", cause.reason, cause.ntStatus);
+      return refuse("final-observation", cause.reason, cause);
     }
     const files = new Map(final.files.map(file => [file.path, file]));
     if (!npmCodexCommandShim(files.get(candidate)!.bytes)) return refuse("shim-content");

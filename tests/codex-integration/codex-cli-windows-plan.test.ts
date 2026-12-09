@@ -147,8 +147,8 @@ native("Windows plan sharing refusals retain bounded gate and reason diagnostics
       try {
         const report = await inspectCodexCliInstall(f.deps);
         expect(report).toMatchObject({ managed: false, reason: "windows_inspection_deferred", installContentDigest: null });
-        // STATUS_SHARING_VIOLATION: the held writer, not some other refusal, blocked the read-only open.
-        expect(windowsCodexCliPlanRefusalForTests(report)).toEqual({ gate, reason: "open-refused", ntStatus: 0xc0000043 });
+        // STATUS_SHARING_VIOLATION on the leaf: the held writer blocked the read-only open, not an ancestor.
+        expect(windowsCodexCliPlanRefusalForTests(report)).toEqual({ gate, reason: "open-refused", ntStatus: 0xc0000043, refusedAt: "leaf" });
         expect(JSON.stringify(report)).not.toContain(f.root);
         expect(JSON.stringify(report)).not.toContain(gate);
       } finally { expect(kernel.symbols.CloseHandle(handle)).not.toBe(0); }
