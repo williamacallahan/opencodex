@@ -6,3 +6,5 @@
 /.dirfd-probe-*
 # tests/server/api-catalog-route.test.ts and sibling suites: per-process test scratch directories
 /tests/**/.tmp-*
+# desktop/src-tauri/build.rs (tauri_build::build): the capability ACL schemas, rewritten on every desktop build or cargo check
+/desktop/src-tauri/gen/
