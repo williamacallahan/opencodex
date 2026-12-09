@@ -34,11 +34,11 @@ afterEach(() => {
   expect(consoleLogs.lines("log")).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("info"), [
     /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+    /^\[openai-provider-migration\] Preserved rollback snapshot at /,
   ])).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("warn"), [
     /^\[vibe-passthrough\] upstream failure \{/,
     /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
-    /^\[openai-provider-migration\] Preserved rollback snapshot at /,
     /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=\/vibe /,
   ])).toEqual([]);
   expect(consoleLogs.lines("error")).toEqual([]);

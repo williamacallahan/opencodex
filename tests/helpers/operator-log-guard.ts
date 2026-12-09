@@ -24,13 +24,13 @@ export const ANTHROPIC_REFRESH_INTENT_CLEANUP_LINE = /^\[opencodex\] Anthropic r
 export const XAI_STALE_CREDENTIAL_LINE = /^\[oauth:xai\] Grok CLI credential was stale; /;
 /** A combo target's failure notice from `core-combo-failure.ts`. */
 export const COMBO_TARGET_FAILURE_LINE = /^\[combo\] combo \S+: .+ failed with \d+ after \d+ms/;
-/** The notice that the OpenAI tier migration kept a rollback snapshot of the config. */
+/** The info notice that the OpenAI tier migration kept a rollback snapshot of the config; keeping a backup needs no operator action. */
 export const OPENAI_MIGRATION_ROLLBACK_LINE = /^\[openai-provider-migration\] Preserved rollback snapshot at /;
 /** The catalog builder's notices about discovery fallbacks, reviewer selectors, and replaced live metadata. */
 export const CODEX_CATALOG_NOTICE_LINE = /^\[opencodex\] (?:catalog sync: |Provider model discovery for |auto_review_model |replacing conflicting live OpenAI API metadata )/;
 /** The CI timing record `phase-timing.ts` prints on purpose for an instrumented case. */
 export const TEST_PHASE_LINE = /^\[test-phase\] /;
-/** The info-level record `oauth/store.ts` prints (labelled `level=error`) when the account file cannot be parsed. */
+/** The error-level record `oauth/store.ts` prints when the account file cannot be parsed. */
 export const OAUTH_STORE_UNREADABLE_LINE = /^\[opencodex\] level=error OAuth account store unreadable; /;
 /** A Codex pool refresh that failed transiently. */
 export const CODEX_POOL_REFRESH_TRANSIENT_LINE = /^\[codex\] pool refresh \S+: transient status=/;

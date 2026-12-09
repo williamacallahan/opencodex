@@ -21,8 +21,8 @@ const upstreams: Array<ReturnType<typeof Bun.serve>> = [];
 
 // The overflow refusals are provoked on purpose: each request logs its outcome, the refused attempt, and the combo failover.
 guardOperatorLogs({
-  info: [PROMPT_CACHE_OUTCOME_LINE],
-  warn: [UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE, COMBO_TARGET_FAILURE_LINE, OPENAI_MIGRATION_ROLLBACK_LINE],
+  info: [PROMPT_CACHE_OUTCOME_LINE, OPENAI_MIGRATION_ROLLBACK_LINE],
+  warn: [UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE, COMBO_TARGET_FAILURE_LINE],
   error: [],
 });
 
