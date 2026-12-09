@@ -326,6 +326,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
     ...(requestMetrics ? { requestMetrics: { snapshot: () => requestMetrics.snapshot() } } : {}),
   };
   const serveOptions = {
+      // A response stream the proxy errors on purpose (an upstream cut mid-body) must reach the client as an abort
+      // and be reported once by the passthrough's own redacted log line. Bun's development mode additionally prints
+      // the raw error and a source excerpt to stderr for every such stream, which also fires under `bun test`.
+      development: false,
       idleTimeout: 255,
       // Bun rejects an oversized body before `fetch` runs, so the listener has to be raised
       // with the admission limit or the opt-in would do nothing. Fixed at bind time: a live

@@ -135,6 +135,8 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
         // The public listener's idle limit (serve-options.ts). Bun's 10 s default would cut a
         // relayed turn that the Home holds or that streams with a long gap.
         idleTimeout: 255,
+        // Same as the public listener: Bun's development mode prints a relayed stream the proxy errors on purpose.
+        development: false,
         maxRequestBodySize: startContext.maxRequestBodySize,
         fetch: (req: Request, server: Server<unknown>) => sessions.dispatch(req, server as Server<T>, startContext!.dispatch),
       } as Parameters<typeof Bun.serve>[0]);
