@@ -514,7 +514,7 @@ export function preflightReserveFirstResponse(
 }
 
 export type ComboStreamPreflightResult =
-  | { kind: "accepted"; response: Response }
+  | { kind: "accepted"; response: Response; skipped?: true }
   | { kind: "hard-stop"; response: Response; status: number }
   | { kind: "failed"; response: Response; terminalStatus?: "failed" | "incomplete"; codexModelRefusal?: CodexAccountModelRefusal }
   /**
@@ -554,11 +554,8 @@ export async function preflightComboStreamResponse(
   const contentType = response.headers.get("content-type");
   const isEventStream = hasResponseMediaType(response.headers, "text/event-stream")
     || (!contentType && options?.allowMissingContentType === true);
-  if (!response.ok || !response.body) {
-    return { kind: "accepted", response };
-  }
-  if (!isEventStream) {
-    return { kind: "accepted", response };
+  if (!response.ok || !response.body || !isEventStream) {
+    return { kind: "accepted", response, skipped: true };
   }
 
   const reader = response.body.getReader();

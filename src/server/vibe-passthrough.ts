@@ -677,7 +677,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         }
       },
       abort: () => controller.abort(),
-      isAborted: () => req.signal.aborted,
+      abortStatus: () => req.signal.aborted ? 499 : undefined,
       onError: error => failLog("body", error, reusedSocket),
     }),
     { status: upstream.status, statusText: upstream.statusText, headers: respHeaders },

@@ -169,14 +169,20 @@ function refuse(status: number, message: string, headers: Record<string, string>
   });
 }
 
+type AgyUploadTimeoutCause = "queue" | "total" | "body-idle";
+
 /**
  * One line per refusal this lane decides before sending Google anything, so an episode can be
  * attributed from the record instead of from a response body's byte count. It carries no request
  * path, no body, and no account. `stage` separates a refusal that never admitted a turn from one
- * that fails after admission, because both can report `reason: "draining"`.
+ * that fails after admission, because both can report `reason: "draining"`. An upload deadline
+ * also names when body reading started and which timer ended the upload.
  */
-function logLocalRefusal(requestId: string, status: number, reason: string, arrivedAt: number, stage: "admission" | "post-admission"): void {
-  console.warn(`[agy-passthrough] local refusal ${JSON.stringify({ request: requestId, status, reason, stage, elapsedMs: Date.now() - arrivedAt })}`);
+function logLocalRefusal(
+  requestId: string, status: number, reason: string, arrivedAt: number, stage: "admission" | "post-admission",
+  upload?: { bodyReadStartMs: number | null; timeoutCause: AgyUploadTimeoutCause },
+): void {
+  console.warn(`[agy-passthrough] local refusal ${JSON.stringify({ request: requestId, status, reason, stage, elapsedMs: Date.now() - arrivedAt, ...upload })}`);
 }
 
 function choiceRefusal(choice: Exclude<AgyAccountChoice, { kind: "account" }>): Response {
@@ -997,25 +1003,33 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   // until the streamed response hands it to settlement.
   try {
     disableResponsesRequestTimeout(req, ctx.server);
+    let bodyReadStartMs: number | null = null;
+    // A later client disconnect must not relabel a deadline that already fired.
+    let uploadTerminal: AgyUploadTimeoutCause | "client-abort" | undefined;
     const abandonLocal = (response: Response, reason: string): Response => {
-      logLocalRefusal(requestId, response.status, reason, arrivedAt, "post-admission");
+      const timeout = reason === "upload-timeout" && uploadTerminal !== undefined && uploadTerminal !== "client-abort"
+        ? { bodyReadStartMs, timeoutCause: uploadTerminal } : undefined;
+      logLocalRefusal(requestId, response.status, reason, arrivedAt, "post-admission", timeout);
       recordLocalMetric(response.status, reason);
       return withRequestLogId(response, requestId);
     };
     const abandon = (status: number, message: string, reason: string, headers: Record<string, string> = {}): Response =>
       abandonLocal(refuse(status, message, headers), reason);
+    const refusedUpload = () => uploadTerminal === "client-abort"
+      ? abandon(499, "request cancelled", "client-abort")
+      : uploadTerminal !== undefined
+        ? abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout")
+        : undefined;
     const uploadAbort = new AbortController();
-    // The first terminal condition wins, so a slow cancellation cannot relabel a size refusal as 408 or
-    // a timeout as a client abort.
-    let uploadTerminal: "timeout" | "client-abort" | undefined;
     const abortUploadOnClientAbort = () => {
       uploadTerminal ??= "client-abort";
       uploadAbort.abort(req.signal.reason);
     };
     if (req.signal.aborted) abortUploadOnClientAbort();
     else req.signal.addEventListener("abort", abortUploadOnClientAbort, { once: true });
+    const uploadStartMs = performance.now();
     const uploadDeadline = setTimeout(() => {
-      uploadTerminal ??= "timeout";
+      uploadTerminal ??= bodyReadStartMs === null ? "queue" : "total";
       uploadAbort.abort(new Error("agy upload deadline"));
     }, agyUploadDeadlineMs);
     let bytes: Uint8Array<ArrayBuffer> | null = null;
@@ -1026,34 +1040,25 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           MAX_AGY_REQUEST_BYTES,
           inboundBodyBudget.capacity(),
         );
-        try {
-          bodyLease = await inboundBodyBudget.acquire(reserveBytes, uploadAbort.signal, agyUploadDeadlineMs);
-        } catch (error) {
-          if (uploadTerminal === "client-abort") return abandon(499, "request cancelled", "client-abort");
-          if (uploadTerminal === "timeout") return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
-          throw error;
-        }
-        if (bodyLease === null) {
-          if (uploadTerminal === "client-abort") return abandon(499, "request cancelled", "client-abort");
-          if (uploadTerminal === "timeout") return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
-          return abandon(503, "hub inbound body budget is saturated; retry", "upload-capacity");
-        }
+        bodyLease = await inboundBodyBudget.acquire(reserveBytes, uploadAbort.signal, agyUploadDeadlineMs);
+        if (bodyLease === null) return refusedUpload() ?? abandon(503, "hub inbound body budget is saturated; retry", "upload-capacity");
       }
+      bodyReadStartMs = performance.now() - uploadStartMs;
       bytes = await readBoundedRequestBytes(req, MAX_AGY_REQUEST_BYTES, uploadAbort.signal, {
         chunkIdleTimeoutMs: Math.min(60_000, agyUploadDeadlineMs),
-        onChunkIdleTimeout: () => { uploadTerminal ??= "timeout"; },
+        onChunkIdleTimeout: () => { uploadTerminal ??= "body-idle"; },
       });
       if (bytes !== null) bodyLease?.shrink(bytes.byteLength);
+    } catch (error) {
+      const refusal = refusedUpload();
+      if (refusal) return refusal;
+      throw error;
     } finally {
       clearTimeout(uploadDeadline);
       req.signal.removeEventListener("abort", abortUploadOnClientAbort);
       releaseUploadSlot();
     }
-    if (bytes === null) {
-      if (uploadTerminal === "client-abort") return abandon(499, "request cancelled", "client-abort");
-      if (uploadTerminal === "timeout") return abandon(408, "the request body did not finish uploading before the pass-through deadline", "upload-timeout");
-      return abandon(413, "request body exceeds the pass-through limit", "body-too-large");
-    }
+    if (bytes === null) return refusedUpload() ?? abandon(413, "request body exceeds the pass-through limit", "body-too-large");
     if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
     let relayDecoded: Awaited<ReturnType<typeof decodeRelayTransportBody>> | undefined =
       await decodeRelayTransportBody(req, bytes, MAX_AGY_REQUEST_BYTES);
@@ -1192,6 +1197,11 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     const onClientAbort = () => controller.abort(req.signal.reason);
     req.signal.addEventListener("abort", onClientAbort, { once: true });
     lease.bindAbortController(controller);
+    if (req.signal.aborted) onClientAbort();
+    // The turn lease can forward the caller's reason before this handler's listener runs.
+    const abortStatus = (): 499 | 503 | undefined =>
+      controller.signal.aborted && (!req.signal.aborted || controller.signal.reason !== req.signal.reason)
+        ? 503 : req.signal.aborted ? 499 : undefined;
     let releaseInFlight: (() => void) | undefined;
     let settled = false;
     let upstreamStatus = 0;
@@ -1203,6 +1213,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       req.signal.removeEventListener("abort", onClientAbort);
       lease.unbindAbortController(controller);
       lease.release();
+      if (status === 503 && abortStatus() === 503) logCtx.cancellationReason = controller.signal.reason;
       addFinalRequestLog(requestId, start, logCtx, status === "complete" ? upstreamStatus : status);
     };
 
@@ -1219,10 +1230,14 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }, error);
 
     const refuseAbortedOrUnreachable = () => {
-      const cancelled = req.signal.aborted || controller.signal.aborted;
-      settle(isDraining() ? 503 : cancelled ? 499 : 502);
-      if (isDraining()) return refuseLocal(503, "hub is restarting", "draining", {}, true);
-      return cancelled ? refuseLocal(499, "request cancelled", "client-abort", {}, true) : refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable", {}, true);
+      const status = abortStatus();
+      const draining = status === undefined && isDraining();
+      if (status === undefined && !draining) logCtx.causeHint = "transport-ambiguous";
+      settle(status ?? 503);
+      if (status === 499) return refuseLocal(499, "request cancelled", "client-abort", {}, true);
+      if (status === 503) return refuseLocal(503, "hub ended the request", "hub-cancelled", {}, true);
+      if (draining) return refuseLocal(503, "hub is restarting", "draining", {}, true);
+      return refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable", {}, true);
     };
 
     const origin = cloudCodeOrigin(config);
@@ -1246,6 +1261,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     const method = parts.method.slice("/v1internal:".length);
     let upstream: ExactResponse | undefined;
     for (let attempt = 0; attempt < MAX_AGY_503_SENDS; attempt += 1) {
+      if (abortStatus() !== undefined) return refuseAbortedOrUnreachable();
       releaseInFlight?.();
       releaseInFlight = beginAgyAccountInFlight(activeAccountId);
       const inferenceAttempt = beginInferenceAttempt(logCtx, {
@@ -1482,7 +1498,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           usageObserver?.observe(chunk);
         },
         abort: () => controller.abort(),
-        isAborted: () => req.signal.aborted,
+        abortStatus,
         onError: error => failLog("body", error, finalUpstream.reusedSocket),
       }),
       { status: finalUpstream.status, statusText: finalUpstream.statusText, headers: respHeaders },

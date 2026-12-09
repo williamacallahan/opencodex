@@ -19,6 +19,7 @@ const SERVING_MODEL = /^[A-Za-z0-9][A-Za-z0-9._\-/]{0,95}$/;
  */
 export function observeAgyUsage(contentType: string | null, encoding: string | null, logCtx: RequestLogContext) {
   let latest: OcxUsage | undefined;
+  let invalidCache = false;
   let servingModel: string | undefined;
   let failed = false;
   let lineBytes = 0;
@@ -64,6 +65,14 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
         cachedContentTokenCount,
         ...(thoughtsTokenCount !== undefined ? { thoughtsTokenCount } : {}),
       });
+      if (!latest) continue;
+      if (raw.cachedContentTokenCount !== undefined) invalidCache = false;
+      const read = latest.cachedInputTokens;
+      if (read !== undefined && (!Number.isSafeInteger(latest.inputTokens) || !Number.isSafeInteger(read) || read < 0 || read > latest.inputTokens)) {
+        invalidCache = true;
+      }
+      // An omitted counter cannot repair a previously contradictory observation.
+      if (invalidCache) delete latest.cachedInputTokens;
     }
   }, payload => payload.includes("usageMetadata") || (!servingModel && payload.includes("modelVersion")));
   // Fixed-size output blocks, so a highly compressible body cannot expand into one large buffer.
