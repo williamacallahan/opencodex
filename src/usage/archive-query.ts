@@ -232,16 +232,18 @@ async function listDirectory(directory: string, directoryMtimeMs: number, now: n
     if (listed.has(compressed) || listed.has(uncompressed) || !parseArchiveSegmentName(uncompressed)) return [];
     return [{ segment: uncompressed, totalsPath: join(directory, name) }];
   });
-  // Forget parsed totals and spans of files that are gone, so neither cache outlives the archive.
-  const totalsPaths = new Set(entries.map(entry => totalsPathOf(entry)));
+  // Forget parsed totals and spans of files that are gone (or changed segment extension), so neither cache outlives the archive.
+  const totalsSegments = new Map(entries.map(entry => [totalsPathOf(entry), entry.name]));
   for (const key of [...totalsCache.keys()]) {
-    if (key.startsWith(directory) && !totalsPaths.has(key)) {
+    if (key.startsWith(directory) && !totalsSegments.has(key)) {
       cachedBuckets -= totalsCache.get(key)!.totals.buckets.length;
       totalsCache.delete(key);
     }
   }
-  for (const key of [...spanCache.keys()]) if (key.startsWith(directory) && !totalsPaths.has(key)) spanCache.delete(key);
-  for (const key of [...unusableTotals.keys()]) if (key.startsWith(directory) && !totalsPaths.has(key)) unusableTotals.delete(key);
+  for (const key of [...spanCache.keys()]) if (key.startsWith(directory) && !totalsSegments.has(key)) spanCache.delete(key);
+  for (const [key, unusable] of [...unusableTotals.entries()]) {
+    if (key.startsWith(directory) && totalsSegments.get(key) !== unusable.segment) unusableTotals.delete(key);
+  }
   return { directory, generation, directoryMtimeMs, checkedAt: now, listedAt: now, entries, missing };
 }
 
@@ -407,8 +409,8 @@ function evictTotals(): void {
   }
 }
 
-/** Totals files last observed unreadable or incompatible, by the file's observed revision and the segment length they were checked against. */
-const unusableTotals = new Map<string, { revision: string; bytes: number }>();
+/** Totals files last observed unreadable or incompatible, keyed with their segment filename so .jsonl -> .jsonl.gz transitions cannot poison them. */
+const unusableTotals = new Map<string, { revision: string; bytes: number; segment: string }>();
 
 /** A file's observed revision (device, inode, size, mtime and ctime in nanoseconds), or undefined when it cannot be statted. */
 export async function archiveFileRevision(path: string): Promise<string | undefined> {
@@ -469,7 +471,7 @@ export async function loadTotals(entry: ArchiveSegmentEntry, signal?: AbortSigna
   // A corrupt or incompatible totals file is read once per revision, not on every request.
   const revision = totalsNow;
   const unusable = unusableTotals.get(key);
-  if (revision !== undefined && unusable?.revision === revision && unusable.bytes === entry.bytes) return undefined;
+  if (revision !== undefined && unusable?.revision === revision && unusable.bytes === entry.bytes && unusable.segment === entry.name) return undefined;
   archiveTotalsReads.count += 1;
   let totals: ArchiveTotalsFile | undefined;
   try {
@@ -482,7 +484,7 @@ export async function loadTotals(entry: ArchiveSegmentEntry, signal?: AbortSigna
   }
   if (signal?.aborted) return undefined;
   if (!totals) {
-    if (revision !== undefined) unusableTotals.set(key, { revision, bytes: entry.bytes });
+    if (revision !== undefined) unusableTotals.set(key, { revision, bytes: entry.bytes, segment: entry.name });
     else unusableTotals.delete(key);
     return undefined;
   }
@@ -490,7 +492,7 @@ export async function loadTotals(entry: ArchiveSegmentEntry, signal?: AbortSigna
   // Cancelled during the last check: nothing is learned about the files, so nothing is cached.
   if (current === undefined || signal?.aborted) return undefined;
   if (!current) {
-    if (revision !== undefined) unusableTotals.set(key, { revision, bytes: entry.bytes });
+    if (revision !== undefined) unusableTotals.set(key, { revision, bytes: entry.bytes, segment: entry.name });
     return undefined;
   }
   unusableTotals.delete(key);

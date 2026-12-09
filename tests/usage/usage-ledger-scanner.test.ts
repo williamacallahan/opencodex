@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import {
   scanUsageLedgerCooperatively,
   USAGE_LEDGER_BOUNDARY_DIGEST_BYTES,
@@ -585,4 +586,46 @@ describe("usage ledger cooperative scanner", () => {
       onEntry: () => { throw sentinel; },
     })).rejects.toBe(sentinel);
   });
+
+  test("seeking startAtBytes equal to uncompressed EOF on a compressed segment returns clean EOF instead of shrink", async () => {
+    const content = line("eof-1") + line("eof-2");
+    const eof = Buffer.byteLength(content);
+    const gzPath = join(testDir, "segment.jsonl.gz");
+    writeFileSync(gzPath, gzipSync(Buffer.from(content)));
+
+    const seen: string[] = [];
+    const eofResult = await scanUsageLedgerCooperatively({
+      path: gzPath,
+      compressed: true,
+      startAtBytes: eof,
+      scanEnd: statSyncSize(gzPath),
+      onEntry: row => { seen.push(row.requestId); },
+    });
+    expect(seen).toEqual([]);
+    expect(eofResult.bytesRead).toBe(0);
+    expect(eofResult.processedThroughBytes).toBe(eof);
+
+    const noNewline = '{"requestId":"bad"';
+    const badGzPath = join(testDir, "bad-eof.jsonl.gz");
+    writeFileSync(badGzPath, gzipSync(Buffer.from(noNewline)));
+    await expect(scanUsageLedgerCooperatively({
+      path: badGzPath,
+      compressed: true,
+      startAtBytes: Buffer.byteLength(noNewline),
+      scanEnd: statSyncSize(badGzPath),
+      onEntry: () => {},
+    })).rejects.toMatchObject({ code: "usage_ledger_rebuild_required", reason: "boundary_mismatch" });
+
+    await expect(scanUsageLedgerCooperatively({
+      path: gzPath,
+      compressed: true,
+      startAtBytes: eof + 10,
+      scanEnd: statSyncSize(gzPath),
+      onEntry: () => {},
+    })).rejects.toMatchObject({ code: "usage_ledger_rebuild_required", reason: "shrink" });
+  });
 });
+
+function statSyncSize(path: string): number {
+  return Bun.file(path).size;
+}

@@ -107,6 +107,8 @@ let running: Running | undefined;
 let trimTimer: ReturnType<typeof setTimeout> | null = null;
 let expiryTimer: ReturnType<typeof setTimeout> | null = null;
 let compressTimer: ReturnType<typeof setTimeout> | null = null;
+let compressionFlight: Promise<void> | undefined;
+let compressionGeneration = 0;
 
 export const configuredUsageLedgerMaxBytes = (): number | undefined => limit;
 
@@ -405,30 +407,50 @@ function armCompression(delayMs: number): void {
   compressTimer = sleepUntil(timing.nowMs() + delayMs, () => { compressTimer = null; void compressLegacyStep(); });
 }
 
+/** Resolve once any in-flight legacy archive compression pass has finished unwinding and closing file descriptors. */
+export function settleArchiveCompression(): Promise<void> {
+  return compressionFlight ?? Promise.resolve();
+}
+
 /** Progressively compress one uncompressed legacy `usage-archive/` segment per tick, keeping the event loop responsive. */
 async function compressLegacyStep(): Promise<void> {
   const s = running;
   if (!s || s.fenced || s.compressionRunning) return;
   const stepDelayMs = timing.compressIntervalMs ?? DEFAULT_ARCHIVE_COMPRESS_INTERVAL_MS;
-  if (s.unresolved || s.activity !== "idle" || s.expiryRunning) { armCompression(stepDelayMs); return; }
+  if (compressionFlight || s.unresolved || s.activity !== "idle" || s.expiryRunning) { armCompression(stepDelayMs); return; }
   const abort = new AbortController();
   s.compressionAbort = abort;
   s.compressionRunning = true;
   let remaining = 0;
-  try {
-    const outcome = await migrateNextLegacyArchiveSegment(s.home, { signal: abort.signal, skip: s.failedCompressions });
-    remaining = outcome.remaining;
-    if (outcome.kind === "failed") {
-      s.failedCompressions.add(outcome.segment);
-      console.warn(`[usage-archive] skipping compression of ${outcome.segment}: ${outcome.error}`);
+  const gen = ++compressionGeneration;
+  const flight = (async () => {
+    try {
+      const outcome = await migrateNextLegacyArchiveSegment(s.home, {
+        signal: abort.signal,
+        shouldContinue: () => {
+          if (running !== s || s.fenced) throw abort.signal.reason ?? new DOMException("Aborted", "AbortError");
+        },
+        skip: s.failedCompressions,
+      });
+      if (running !== s || s.fenced || abort.signal.aborted) return;
+      remaining = outcome.remaining;
+      if (outcome.kind === "failed") {
+        s.failedCompressions.add(outcome.segment);
+        console.warn(`[usage-archive] skipping compression of ${outcome.segment}: ${outcome.error}`);
+      }
+    } catch (error) {
+      if (!abort.signal.aborted && running === s && !s.fenced) {
+        console.warn(`[usage-archive] archive compression pass failed (${error instanceof Error ? error.message : String(error)})`);
+      }
+    } finally {
+      s.compressionAbort = undefined;
+      s.compressionRunning = false;
+      if (compressionGeneration === gen) compressionFlight = undefined;
     }
-  } catch (error) {
-    if (!abort.signal.aborted) console.warn(`[usage-archive] archive compression pass failed (${error instanceof Error ? error.message : String(error)})`);
-  } finally {
-    s.compressionAbort = undefined;
-    s.compressionRunning = false;
-  }
-  if (running === s && !s.fenced && remaining > 0) armCompression(stepDelayMs);
+    if (running === s && !s.fenced && remaining > 0) armCompression(stepDelayMs);
+  })();
+  compressionFlight = flight;
+  await flight;
 }
 
 function clearTrimAndExpiryTimers(): void {

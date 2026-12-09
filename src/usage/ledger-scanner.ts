@@ -490,7 +490,8 @@ export async function scanUsageLedgerCooperatively(
         },
       });
       if (!boundaryVerified) {
-        throw rebuildRequired("shrink");
+        if (decompressedTotal < startAtBytes) throw rebuildRequired("shrink");
+        if (lastSkippedByte !== 0x0a) throw rebuildRequired("boundary_mismatch");
       }
     } else {
       for (let position = startAtBytes; position < scanEnd;) {

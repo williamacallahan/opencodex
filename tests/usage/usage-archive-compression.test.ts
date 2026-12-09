@@ -9,13 +9,14 @@ import { handleManagementAPI } from "../../src/server/management-api";
 import {
   setUsageLedgerStartupTestOptions, startUsageLedgerRetention, stopUsageLedgerRetention, usageLedgerRetentionStatus,
 } from "../../src/server/usage-ledger-retention";
+import { settleArchiveCompression } from "../../src/server/usage-ledger-scheduler";
 import type { OcxConfig } from "../../src/types";
 import { archiveSegmentFileName, archiveSegmentIdOf, isStoreObjectName } from "../../src/usage/archive-binding";
 import { accountedObjectNames } from "../../src/usage/archive-catalog-schema";
 import {
   compressArchiveSegmentFile, migrateLegacyArchiveSegments, migrateNextLegacyArchiveSegment,
 } from "../../src/usage/archive-compress";
-import { readArchiveListing } from "../../src/usage/archive-query";
+import { loadTotals, readArchiveListing } from "../../src/usage/archive-query";
 import {
   archiveSegmentName, archiveTotalsName, countedArchiveSegments, noteArchiveChanged, parseArchiveSegmentName,
   segmentCandidateNamesOfTotals, segmentNameOfTotals,
@@ -407,4 +408,94 @@ test("sample JSONL usage rows achieve >3x gzip compression ratio losslessly", ()
   const ratio = rawBytes / gz.length;
   expect(ratio).toBeGreaterThan(3);
   expect(gunzipSync(gz).toString("utf8")).toBe(sample);
+});
+
+test("abort/shouldContinue before cutover stops totals write and unlink, and stop awaits settleArchiveCompression", async () => {
+  const fixture = new TrimHome();
+  fixture.setup();
+  try {
+    const seg = writeSegment(fixture.archiveDir, "701", jsonl(archiveRows(8, 60_000, 0)), "2026-11-01T08-30-00.000Z");
+    const abortAtTotals = new AbortController();
+    await expect(
+      compressArchiveSegmentFile(seg, {
+        signal: abortAtTotals.signal,
+        onStage: stage => { if (stage === "before-totals") abortAtTotals.abort(); },
+      }),
+    ).rejects.toThrow();
+    expect(existsSync(archiveTotalsPath(seg))).toBe(false);
+    expect(existsSync(seg)).toBe(true);
+
+    let fenced = false;
+    await expect(
+      compressArchiveSegmentFile(seg, {
+        shouldContinue: () => { if (fenced) throw new Error("fenced"); },
+        onStage: stage => { if (stage === "before-unlink") fenced = true; },
+      }),
+    ).rejects.toThrow("fenced");
+    expect(existsSync(seg)).toBe(true);
+    expect(existsSync(`${seg}.gz`)).toBe(true);
+    expect(existsSync(archiveTotalsPath(seg))).toBe(true);
+
+    // Scheduler stop awaits any in-flight archive compression pass before releasing lease.
+    const rows = archiveRows(200, 5_000, 0);
+    writeSegment(fixture.archiveDir, "702", jsonl(rows), "2026-11-01T10-30-00.000Z");
+    writeFileSync(fixture.ledger, rowsFrom(0, 10));
+    fixture.bound();
+    setUsageLedgerStartupTestOptions(
+      { spawn: testWorker },
+      { tickMs: 25, compressFirstMs: 5, compressIntervalMs: 50, expiryFirstMs: 60_000 },
+    );
+    startUsageLedgerRetention(fixture.home, undefined);
+    await Bun.sleep(15);
+    const stopped = await stopUsageLedgerRetention(5_000);
+    expect(stopped).toBe(true);
+    await settleArchiveCompression();
+  } finally {
+    setUsageLedgerStartupTestOptions(undefined);
+    await stopUsageLedgerRetention(5_000);
+    deactivateFencedLedgerAppends();
+    fixture.teardown();
+  }
+});
+
+test("unusableTotals mismatch recorded for .jsonl does not poison .jsonl.gz with identical .hourly.json revision", async () => {
+  const fixture = new TrimHome();
+  fixture.setup();
+  try {
+    const raw = jsonl(archiveRows(6, 60_000, 0));
+    const seg = writeSegment(fixture.archiveDir, "801", raw, "2026-11-01T08-30-00.000Z");
+    await writeArchiveTotals(seg);
+    const totalsPath = archiveTotalsPath(seg);
+    const compressed = await compressArchiveSegmentFile(seg, {
+      onStage: () => {},
+      shouldContinue: () => { throw new Error("halt-before-totals-or-unlink"); },
+    }).catch(() => null);
+    expect(compressed).toBeNull();
+
+    // Update totals to describe .jsonl.gz while keeping the uncompressed .jsonl temporarily alongside it.
+    const gzPath = `${seg}.gz`;
+    writeFileSync(gzPath, gzipSync(Buffer.from(raw)));
+    const gzStat = statSync(gzPath, { bigint: true });
+    const parsedTotals = JSON.parse(readFileSync(totalsPath, "utf8")) as Record<string, unknown>;
+    parsedTotals.segment = basename(gzPath);
+    parsedTotals.source = `${gzStat.dev}:${gzStat.ino}:${gzStat.size}:${gzStat.mtimeNs}`;
+    writeFileSync(totalsPath, JSON.stringify(parsedTotals));
+
+    // Read under the colliding listing (or simulate mismatched .jsonl entry before unlink): .jsonl sees incompatible totals -> undefined.
+    const beforeUnlink = await readArchiveListing(fixture.home);
+    const gzEntryFirst = beforeUnlink.segments.find(entry => entry.path === gzPath);
+    if (gzEntryFirst) {
+      // Simulate loading with an outdated .jsonl segment entry against the updated .hourly.json revision.
+      const fakeJsonlEntry = { ...gzEntryFirst, path: seg, name: basename(seg), compressed: false };
+      expect(await loadTotals(fakeJsonlEntry)).toBeUndefined();
+    }
+    unlinkSync(seg);
+    noteArchiveChanged();
+    const afterUnlink = await readArchiveListing(fixture.home);
+    const gzEntry = afterUnlink.segments.find(entry => entry.path === gzPath);
+    expect(gzEntry).toBeDefined();
+    expect(await loadTotals(gzEntry!)).toBeDefined();
+  } finally {
+    fixture.teardown();
+  }
 });

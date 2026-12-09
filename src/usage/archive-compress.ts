@@ -149,10 +149,16 @@ export async function compressArchiveSegmentFile(
     throw error;
   }
 
+  const checkContinue = (): void => {
+    options.signal?.throwIfAborted();
+    options.shouldContinue?.();
+  };
+
   let sourceStat: BigIntStats;
   let sourceSha256: string;
   let sourceSize: number;
   try {
+    checkContinue();
     sourceStat = fstatSync(sourceFd, { bigint: true });
     const lstat = lstatOrUndefined(jsonlPath);
     if (!sourceStat.isFile() || sourceStat.nlink !== 1n || !lstat || !lstat.isFile() || lstat.dev !== sourceStat.dev || lstat.ino !== sourceStat.ino) {
@@ -173,6 +179,7 @@ export async function compressArchiveSegmentFile(
           gzFd = openNoFollowReadOnly(gzPath);
           const openedGzStat = fstatSync(gzFd, { bigint: true });
           sourceSha256 = await hashFdRanges(sourceFd, sourceSize, options.signal);
+          checkContinue();
           const verifiedExisting = await hashAndMeasureGunzipFd(gzFd, Number(openedGzStat.size), {
             ...(options.signal ? { signal: options.signal } : {}),
             ...(options.shouldContinue ? { shouldContinue: options.shouldContinue } : {}),
@@ -180,8 +187,8 @@ export async function compressArchiveSegmentFile(
           if (verifiedExisting.bytes === sourceSize && verifiedExisting.sha256 === sourceSha256) {
             reusedExisting = true;
           }
-        } catch (error) {
-          if (options.signal?.aborted) throw error;
+        } catch {
+          checkContinue();
         } finally {
           if (gzFd !== undefined) closeSync(gzFd);
         }
@@ -238,10 +245,12 @@ export async function compressArchiveSegmentFile(
           closeSync(verifyFd);
         }
 
+        checkContinue();
         if (revisionOf(fstatSync(sourceFd, { bigint: true })) !== sourceRevision) {
           return { kind: "skipped", reason: "changed" };
         }
         options.onStage?.("verified-tmp", { jsonlPath, gzPath, tmpPath, totalsPath });
+        checkContinue();
         renameSync(tmpPath, gzPath);
         tmpRemoved = true;
         syncDirectory(dir);
@@ -250,33 +259,40 @@ export async function compressArchiveSegmentFile(
       }
     }
 
+    checkContinue();
     const gzStat = statSync(gzPath, { bigint: true });
     const gzSource = totalsSourceOf(gzStat);
     const oldSource = totalsSourceOf(sourceStat);
 
     options.onStage?.("before-totals", { jsonlPath, gzPath, totalsPath });
+    checkContinue();
     const existingOldTotals = await readArchiveTotals(jsonlPath, sourceSize, options.signal);
+    checkContinue();
     if (existingOldTotals && (existingOldTotals.source === undefined || existingOldTotals.source === oldSource)) {
       const updatedTotals: ArchiveTotalsFile = {
         ...existingOldTotals,
         segment: gzName,
         ...(existingOldTotals.version === ARCHIVE_TOTALS_FORMAT_VERSION ? { source: gzSource } : {}),
       };
+      checkContinue();
       writeTotalsAtomically(totalsPath, updatedTotals);
     } else {
       const existingGzTotals = await readArchiveTotals(gzPath, sourceSize, options.signal);
+      checkContinue();
       if (!existingGzTotals || (existingGzTotals.source !== undefined && existingGzTotals.source !== gzSource)) {
         if (options.buildTotals !== false) {
           const built = await buildArchiveTotals(gzPath, options.signal ? { signal: options.signal } : {});
           if (!built || built.bytes !== sourceSize || built.source !== gzSource) {
             throw new Error(`could not build matching totals for compressed segment ${gzName}`);
           }
+          checkContinue();
           writeTotalsAtomically(totalsPath, built);
         }
       }
     }
 
     options.onStage?.("before-unlink", { jsonlPath, gzPath, totalsPath });
+    checkContinue();
 
     // Confirm `.jsonl` still names the identical single-link inode before unlinking it.
     const latestJsonl = lstatOrUndefined(jsonlPath);
@@ -285,6 +301,7 @@ export async function compressArchiveSegmentFile(
       || revisionOf(latestJsonl) !== sourceRevision) {
       return { kind: "skipped", reason: "changed" };
     }
+    checkContinue();
     unlinkSync(jsonlPath);
     syncDirectory(dir);
     noteArchiveChanged();
@@ -343,7 +360,8 @@ export async function migrateNextLegacyArchiveSegment(
     }
     return { kind: "failed", segment: target.name, error: result.reason, remaining: remainingAfter };
   } catch (error) {
-    if (options.signal?.aborted) throw error;
+    options.signal?.throwIfAborted();
+    options.shouldContinue?.();
     return {
       kind: "failed",
       segment: target.name,

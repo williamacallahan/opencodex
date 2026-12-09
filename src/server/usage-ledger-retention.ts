@@ -19,8 +19,8 @@ import { hydrateLocatedRequestLogs, hydrateRequestLogsFromDisk } from "./request
 import { setCatalogTotalsAdmitted, setUsageLedgerAdmissionStatus, usageLedgerAdmissionStatus } from "../usage/ledger-admission";
 import { scheduleArchiveTotalsStartupBuild, setArchiveTotalsTestOptions, settleArchiveTotalsPass, stopArchiveTotalsStartupBuild } from "./usage-archive-totals-schedule";
 import {
-  configuredUsageLedgerMaxBytes, setSchedulerTesting, setUsageLedgerSchedulerLimit, startUsageLedgerScheduler, stopUsageLedgerScheduler,
-  usageLedgerSchedulerState, type SchedulerTiming,
+  configuredUsageLedgerMaxBytes, setSchedulerTesting, setUsageLedgerSchedulerLimit, settleArchiveCompression,
+  startUsageLedgerScheduler, stopUsageLedgerScheduler, usageLedgerSchedulerState, type SchedulerTiming,
 } from "./usage-ledger-scheduler";
 
 /** Install or update the limit: a bound home acts on it at once, an unbound one reports `restart-required` until the next start binds it. */
@@ -203,7 +203,7 @@ export async function stopUsageLedgerRetention(deadlineMs: number = DEFAULT_STOP
   cancelLedgerTrim();
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const settled = await Promise.race([
-    Promise.all([settleLedgerTrim(), settleArchiveTotalsPass()]).then(() => true),
+    Promise.all([settleLedgerTrim(), settleArchiveTotalsPass(), settleArchiveCompression()]).then(() => true),
     new Promise<boolean>(resolve => { deadline = setTimeout(() => resolve(false), Math.max(0, deadlineMs)); }),
   ]);
   clearTimeout(deadline);
