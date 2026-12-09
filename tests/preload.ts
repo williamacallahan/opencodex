@@ -184,3 +184,7 @@ afterEach(async () => {
   const { settled, pending } = await settleBackgroundWork({ timeoutMs: 2_000 });
   if (!settled) console.warn(`[test] background work outlived its case: ${pending.join(", ")}`);
 });
+
+// Every case prints its operator logs through a per-file allow-list instead of into the run output.
+// Registered last so its case check sees the lines the settle above lets late work print.
+await import("./helpers/suite-operator-log-default");

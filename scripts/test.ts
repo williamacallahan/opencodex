@@ -43,7 +43,10 @@ export const LIVE_INSTALL_CREDENTIAL_ENV = [
 export function createIsolatedTestEnvironment(
   baseEnv: Record<string, string | undefined> = process.env,
 ): IsolatedTestEnvironment {
-  const hostTemp = tmpdir();
+  // A sandbox made inside another sandbox (the wrapper's root, then the preload's root in each
+  // worker) must still hang off the real host temp. Rooting it under the outer sandbox's own
+  // `tmp` doubles the prefix and pushes every unix-socket path past the platform limit.
+  const hostTemp = baseEnv.OCX_REAL_TMPDIR || tmpdir();
   const skipRecovery = baseEnv.OCX_TEST_SKIP_STALE_RECOVERY === "1";
   const recovery = skipRecovery ? null : recoverStaleTestTempArtifactsOnce({ tempRoot: hostTemp });
   if (recovery && (recovery.removed > 0 || recovery.errors > 0 || recovery.truncated)) {
