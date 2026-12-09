@@ -89,11 +89,16 @@ const ops = {
     try { let rows = 0; for (let page = read.nextPage(); page.length > 0; page = read.nextPage()) rows += page.length; return { rows }; }
     finally { read.close(); }
   },
-  // A passive read declines on any error, and on Windows its first page can meet the publishing process's WAL
-  // recovery, so where a published row is expected a decline is retried briefly instead of failing the probe.
+  // On Windows a passive read's open or first page can meet the publishing process's WAL recovery: the open
+  // declines, a later page throws a busy page error. Where a published row is expected, both are retried briefly.
   passivePublished: async () => {
     for (let attempt = 0; ; attempt += 1) {
-      const result = await ops.passive();
+      let result: { declined?: boolean; rows?: number };
+      try { result = await ops.passive(); }
+      catch (error) {
+        if (attempt >= 4 || !(error instanceof UsageFilterIndexPageError) || !isBusyError(error.pageError)) throw error;
+        result = { declined: true };
+      }
       if (!result.declined || attempt >= 4) return result;
       await new Promise(resolve => setTimeout(resolve, 50));
     }

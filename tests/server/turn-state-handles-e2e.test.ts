@@ -116,6 +116,8 @@ const EXPECTED_LOGS = [
   /^\[local-control\] socket path is too long; /,
   /^\[upstream-retry\] transient \d+ \(chatgpt\.com\) — retrying \(\d+\/\d+\)$/,
   /^\[opencodex\] turn_state_binding_mismatch: a turn-state handle was not forwarded$/,
+  // The fixture stores no Pool account, so a request can fall back to the caller's own credential and say so.
+  /^\[codex\] Pool used caller-owned main credential: no selectable stored account\.$/,
   /^\[openai-provider-migration\] Preserved rollback snapshot at /,
   /^Codex affinity persistence unavailable; continuing in memory\.$/,
 ];
