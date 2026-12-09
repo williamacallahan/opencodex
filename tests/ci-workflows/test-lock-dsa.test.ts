@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseOriginRepoSlug, resolveChangedBaseRef } from "../../scripts/lib/changed-base";
@@ -20,6 +20,7 @@ import {
   withExclusiveTestResourceLock,
 } from "../../scripts/test-run-lock";
 import { recoverStaleTestTempArtifacts, TEST_TEMP_OWNER_FILE, TEST_TEMP_RECOVERY_AGE_MS } from "../../scripts/test-temp";
+import { repoPath } from "../helpers/repo-root";
 
 const tempDirs: string[] = [];
 
@@ -125,6 +126,64 @@ describe("bounded test-run semaphore & waiter wakeup", () => {
     });
     expect(await Promise.all([runTask(), runTask(), runTask()])).toEqual(["ok", "ok", "ok"]);
     expect(maxActive).toBe(1);
+  });
+
+  test("a fresh contender queues behind a live earlier waiter instead of taking the freed slot", async () => {
+    const lockPath = join(makeScratchDir("ocx-fifo-"), "suite.lock");
+    const holder = await acquireTestRunLock({ runId: "holder", lockPath, env: {}, pollMs: 10, maxWaitMs: 2_000 });
+    const waitersDir = `${lockPath}.waiters`;
+    mkdirSync(waitersDir, { recursive: true });
+    const earlierTicket = join(waitersDir, `${String(Date.now() - 1_000).padStart(15, "0")}-${String(process.pid).padStart(7, "0")}-earlier`);
+    writeFileSync(earlierTicket, "{}");
+    holder.release();
+
+    let settled = false;
+    const contender = acquireTestRunLock({ runId: "fresh", lockPath, env: {}, pollMs: 20, maxWaitMs: 5_000 })
+      .finally(() => { settled = true; });
+    await Bun.sleep(200);
+    expect(settled).toBe(false);
+
+    unlinkSync(earlierTicket);
+    const acquired = await contender;
+    expect(acquired.acquired).toBe(true);
+    acquired.release();
+  });
+
+  test("sandboxed workers in separate processes share one exclusive resource lock", async () => {
+    const shared = makeScratchDir("ocx-resource-shared-");
+    const script = join(shared, "hold.ts");
+    writeFileSync(script, [
+      'import { appendFileSync, mkdirSync, rmdirSync } from "node:fs";',
+      'import { join } from "node:path";',
+      `import { withExclusiveTestResourceLock } from ${JSON.stringify(repoPath("scripts", "test-run-lock.ts"))};`,
+      "const [dir, resource] = process.argv.slice(2);",
+      "await withExclusiveTestResourceLock(resource!, async () => {",
+      '  try { mkdirSync(join(dir!, "holder")); } catch { appendFileSync(join(dir!, "overlap"), "x"); return; }',
+      "  await Bun.sleep(300);",
+      '  rmdirSync(join(dir!, "holder"));',
+      "});",
+    ].join("\n"));
+    const resource = `cross-sandbox-${process.pid}-${Date.now()}`;
+    const sandboxes = [0, 1].map(() => createIsolatedTestEnvironment({
+      ...process.env,
+      XDG_RUNTIME_DIR: undefined,
+      OCX_TEST_RUN_ID: undefined,
+      OCX_TEST_RUN_LOCK_PATH: undefined,
+      OCX_TEST_RUN_LOCK_TOKEN: undefined,
+      OCX_REAL_TMPDIR: shared,
+      OCX_TEST_SKIP_STALE_RECOVERY: "1",
+    }));
+    try {
+      expect(sandboxes[0]!.env.TMPDIR).not.toBe(sandboxes[1]!.env.TMPDIR);
+      const children = sandboxes.map(sandbox => Bun.spawn([process.execPath, script, shared, resource], {
+        env: sandbox.env, stdout: "ignore", stderr: "pipe",
+      }));
+      const exits = await Promise.all(children.map(child => child.exited));
+      expect(exits).toEqual([0, 0]);
+      expect(existsSync(join(shared, "overlap"))).toBe(false);
+    } finally {
+      for (const sandbox of sandboxes) sandbox.cleanup();
+    }
   });
 });
 

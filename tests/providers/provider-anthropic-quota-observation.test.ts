@@ -8,8 +8,9 @@ import { writeFileSync } from "node:fs";
 import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
 import { ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS, anthropicFamilyQuotaGeneration, anthropicFamilyRejected, observeAnthropicFamilyQuota } from "../../src/oauth/anthropic-model-quota";
 import { resolveAnthropicAccountForSession, anthropicRoutingFor, clearAnthropicAccountPoolState } from "../../src/oauth/anthropic-routing";
-import { flushAccountQuotaPersistence } from "../../src/providers/account-quota-disk";
-import { clearAccountQuotaCache, getCachedProviderAccountQuota, recordAnthropicAccountQuotaFromHeaders, recordAnthropicAccountQuotaFromHeadersForInstance, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota/account-cache";
+import { flushAccountQuotaPersistence, readPersistedAccountQuotas } from "../../src/providers/account-quota-disk";
+import { clearAccountQuotaCache, getCachedProviderAccountQuota, recordAnthropicAccountQuotaFromHeaders, recordAnthropicAccountQuotaFromHeadersForInstance, recordAnthropicAccountResetGrantObservation, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota/account-cache";
+import { isProviderQuotaResetGrantCurrent } from "../../src/providers/quota/anthropic-cedar-ember-parse";
 import { handleOauthAccountRoutes } from "../../src/server/management/oauth-account-routes";
 import type { OcxConfig } from "../../src/types";
 import { createTempHome, type TempHome } from "../helpers/temp-home";
@@ -361,4 +362,72 @@ test("relayed resetGrant status persists across header updates and cold restart 
     updatedAt: now - 1_000,
   });
   expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.resetGrant).toBeUndefined();
+});
+
+test("a reset grant observed in the future is not current", () => {
+  const now = Date.now();
+  expect(isProviderQuotaResetGrantCurrent({ eligible: true, observedAt: now + HOUR }, now)).toBe(false);
+  expect(isProviderQuotaResetGrantCurrent({ eligible: true, observedAt: now - 60_000 }, now)).toBe(true);
+});
+
+test("a future-dated reset grant on disk is dropped on load while a past one survives", () => {
+  const now = Date.now();
+  const bars = { updatedAt: now - 60_000, fiveHourPercent: 10, fiveHourResetAt: now + HOUR };
+  writeFileSync(home.path("provider-account-quota-cache.json"), JSON.stringify({ version: 1, rows: {
+    "anthropic\u0000spent-seat": { ...bars, resetGrant: { eligible: true, remainingCount: 2, observedAt: now + HOUR } },
+    "anthropic\u0000other-seat": { ...bars, resetGrant: { eligible: true, remainingCount: 1, observedAt: now - 60_000 } },
+  } }), { mode: 0o600 });
+
+  const rows = readPersistedAccountQuotas(now);
+
+  expect(rows.get("anthropic\u0000spent-seat")?.fiveHourPercent).toBe(10);
+  expect(rows.get("anthropic\u0000spent-seat")?.resetGrant).toBeUndefined();
+  expect(rows.get("anthropic\u0000other-seat")?.resetGrant).toMatchObject({ remainingCount: 1 });
+});
+
+test("a future-dated reset grant observation is refused and cannot block a live one", () => {
+  const now = Date.now();
+  setCachedProviderAccountQuotaForTests("anthropic", "spent-seat", {
+    fiveHourPercent: 10, fiveHourResetAt: now + HOUR, updatedAt: now - 60_000,
+    resetGrant: { eligible: false, remainingCount: 0, observedAt: now + HOUR, source: "relay" },
+  });
+
+  expect(recordAnthropicAccountResetGrantObservation("anthropic", "spent-seat",
+    { eligible: true, remainingCount: 5, observedAt: now + 10 * 60_000, source: "intercept" }, captureConfigGeneration(), now)).toBe(false);
+  expect(recordAnthropicAccountResetGrantObservation("anthropic", "spent-seat",
+    { eligible: true, remainingCount: 2, observedAt: now - 1_000, source: "intercept" }, captureConfigGeneration(), now)).toBe(true);
+
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.resetGrant).toMatchObject({ eligible: true, remainingCount: 2, observedAt: now - 1_000 });
+});
+
+test("a relayed Claude Code reset cache reads holdsUnusedReset as one reset or none", async () => {
+  const checkedAt = Date.now() - 60_000;
+  const validUntil = checkedAt + 86_400_000;
+  const cache = (holdsUnusedReset: boolean) => ({ accountUuid: "acct-test", holdsUnusedReset, checkedAt, validUntil });
+
+  expect((await relay([
+    { email: SPENT, observedAt: checkedAt, unusedLimitResetStatusCache: cache(true) },
+    { email: "other@example.com", observedAt: checkedAt, resetGrant: cache(false) },
+  ])).statuses).toEqual(["recorded", "recorded"]);
+
+  const held = getCachedProviderAccountQuota("anthropic", "spent-seat");
+  expect(held?.resetGrant).toMatchObject({ eligible: true, remainingCount: 1, validUntil, observedAt: checkedAt });
+  expect(getCachedProviderAccountQuota("anthropic", "other-seat")?.resetGrant).toMatchObject({ eligible: false, remainingCount: 0 });
+  expect(JSON.stringify(held)).not.toContain("acct-test");
+});
+
+test("a relayed reading older than a stored reset grant keeps that grant", async () => {
+  const now = Date.now();
+  const weeklyResetAt = now + 20 * HOUR;
+  const grantObservedAt = now - 60_000;
+  setCachedProviderAccountQuotaForTests("anthropic", "spent-seat", {
+    weeklyPercent: 40, weeklyResetAt, updatedAt: now - 10 * 60_000,
+    resetGrant: { eligible: true, remainingCount: 1, observedAt: grantObservedAt, source: "intercept" },
+  });
+
+  expect((await relay([{ email: SPENT, observedAt: now - 5 * 60_000, weeklyPercent: 50, weeklyResetAt }])).statuses).toEqual(["recorded"]);
+
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")).toMatchObject({
+    weeklyPercent: 50, resetGrant: { remainingCount: 1, observedAt: grantObservedAt },
+  });
 });

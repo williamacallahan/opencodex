@@ -9,6 +9,7 @@ import { fetchAnthropicUsageProbeForInstance } from "./vendor-probes-oauth";
 import { thrownQuotaFailure } from "./failure-codes";
 import type { QuotaFailureCode } from "../quota-types";
 import { AnthropicQuotaProbeOwnershipError, anthropicCooldownRecoveryFor, type AnthropicQuotaRecoveryResult } from "./anthropic-cooldown-recovery";
+import { pickNewerResetGrant } from "./anthropic-cedar-ember-parse";
 import {
   accountCacheKey, accountQuotaCache, accountQuotaInflight, captureProviderAccountQuotaEpoch,
   anthropicQuotaEntryIsCurrent, getTokenForAccountQuotaProbe, hydrateAccountQuotaCache, mayCommitAccountQuotaKey,
@@ -91,8 +92,16 @@ export async function fetchAnthropicAccountQuota(
     const previous = accountQuotaCache.get(key);
     const retained = anthropicQuotaEntryIsCurrent(instance, accountId, previous) ? previous : undefined;
     const isCurrent = result?.isCurrent ?? flightCurrent;
+    const now = Date.now();
+    const rawQuota = result?.quota ?? retained?.quota;
+    const preservedGrant = result?.quota
+      ? pickNewerResetGrant(normalizeAnthropicQuota(retained?.quota, now)?.resetGrant, result.quota.resetGrant)
+      : undefined;
+    const mergedQuota = rawQuota && preservedGrant && rawQuota.resetGrant !== preservedGrant
+      ? { ...rawQuota, resetGrant: preservedGrant }
+      : rawQuota;
     const entry: AccountQuotaCacheEntry = {
-      ts: Date.now(), quota: normalizeAnthropicQuota(result?.quota ?? retained?.quota, Date.now()),
+      ts: now, quota: normalizeAnthropicQuota(mergedQuota, now),
       anthropicCredentialGeneration: generation,
       ...(!result ? { unavailable: true as const } : {}), isCurrent,
       ...(!result && failure ? { quotaFailure: failure, quotaFailureIsCurrent: isCurrent } : {}),

@@ -126,7 +126,7 @@ export function normalizeAnthropicQuota(quota: ProviderQuota | null | undefined,
     }
   }
   if (quota.resetGrant !== undefined) {
-    const normalizedGrant = normalizeProviderQuotaResetGrant(quota.resetGrant);
+    const normalizedGrant = normalizeProviderQuotaResetGrant(quota.resetGrant, now);
     const validGrant = normalizedGrant && isProviderQuotaResetGrantCurrent(normalizedGrant, now) ? normalizedGrant : undefined;
     if (validGrant !== quota.resetGrant) {
       if (result === quota) result = { ...quota };
@@ -412,13 +412,16 @@ function mergeAnthropicObservedQuota(instance: AnthropicInstanceId, accountId: s
   const credential = getAccountCredential(instance, accountId);
   const generation = credential && credentialGeneration(credential);
   const previous = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
-  const previousNormalized = normalizeAnthropicQuota(previous?.quota, observed.updatedAt);
+  // Normalize against the wall clock, never the reading's date: a reset grant observed after an
+  // older relayed reading is current, and judging it as of that reading would drop it as future-dated.
+  const now = Date.now();
+  const previousNormalized = normalizeAnthropicQuota(previous?.quota, now);
   const resetGrant = pickNewerResetGrant(previousNormalized?.resetGrant, observed.resetGrant);
   const nextQuota = normalizeAnthropicQuota({
     ...previousNormalized, ...observed,
     ...(resetGrant ? { resetGrant } : {}),
     ...(observed.customWindows ? { customWindows: mergeAnthropicFamilyWindows(previous?.quota?.customWindows, observed.customWindows) } : {}),
-  }, observed.updatedAt);
+  }, now);
   accountQuotaCache.set(key, {
     ...previous,
     ...(generation ? { anthropicCredentialGeneration: generation, isCurrent: undefined } : {}),
@@ -489,15 +492,16 @@ export function recordAnthropicAccountResetGrantObservation(
   accountId: string,
   resetGrant: ProviderQuotaResetGrant,
   writerGeneration: number,
+  now = Date.now(),
 ): boolean {
-  const normalized = normalizeProviderQuotaResetGrant(resetGrant);
-  if (!normalized || !accountId) return false;
+  const normalized = normalizeProviderQuotaResetGrant(resetGrant, now);
+  if (!normalized || !isProviderQuotaResetGrantCurrent(normalized, now) || !accountId) return false;
   const key = accountCacheKey(instance, accountId);
   if (!mayCommitAccountQuotaKey(key, writerGeneration)) return false;
   hydrateAccountQuotaCache();
   const candidate = accountQuotaCache.get(key);
   const previous = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
-  const stored = normalizeAnthropicQuota(previous?.quota, normalized.observedAt);
+  const stored = normalizeAnthropicQuota(previous?.quota, now);
   if (stored?.resetGrant && stored.resetGrant.observedAt >= normalized.observedAt) return false;
   mergeAnthropicObservedQuota(instance, accountId, key, {
     updatedAt: Math.max(stored?.updatedAt ?? 0, normalized.observedAt),

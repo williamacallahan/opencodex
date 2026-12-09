@@ -108,6 +108,33 @@ test("clicking a chip opens its quota modal with calendar timestamp and keeps th
   await view.unmount();
 });
 
+test("a modal whose provider drops out of a poll closes and stays closed when the provider returns", async () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(container);
+  const render = (renderRows: typeof rows) => act(async () => {
+    root.render(<QuotaSummaryChips rows={renderRows} t={t} locale="en" />);
+  });
+  try {
+    await render(rows);
+    const chip = [...container.querySelectorAll("a.quota-summary-chip")].find(element => element.textContent?.includes("xAI Grok"))!;
+    await click(chip);
+    const dialog = container.querySelector<HTMLDialogElement>("dialog.modal-overlay")!;
+    expect(dialog).not.toBeNull();
+
+    await render(rows.filter(row => row.provider !== "xai"));
+    expect(container.querySelector("dialog.modal-overlay")).toBeNull();
+    expect(dialog.open).toBe(false);
+
+    await render(rows);
+    expect(container.querySelector("dialog.modal-overlay")).toBeNull();
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});
+
 test("popover placement shares the rounded gap with its hover bridge and updates on scroll", async () => {
   const view = await mount();
   const chip = view.chip("xAI Grok");

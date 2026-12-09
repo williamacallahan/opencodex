@@ -369,3 +369,24 @@ for (const instance of INSTANCE_FIXTURE_INSTANCES) {
     }
   }
 }
+
+test("an active usage read without cedar_ember keeps the passively observed reset grant", async () => {
+  const [{ fetchAnthropicAccountQuota }, cache, sweeper] = await Promise.all([
+    import("../../../src/providers/quota/anthropic-account-quota"), import("../../../src/providers/quota/account-cache"),
+    import("../../../src/lib/state-store-sweeper"),
+  ]);
+  const id = f.ids[0];
+  usage(10, 10);
+  await fetchAnthropicAccountQuota("anthropic", id, false, f.config);
+  const observedAt = Date.now() - 1_000;
+  expect(cache.recordAnthropicAccountResetGrantObservation("anthropic", id, {
+    eligible: true, remainingCount: 2, totalCount: 3, observedAt, validUntil: observedAt + 12 * HOUR, source: "intercept",
+  }, sweeper.captureConfigGeneration())).toBe(true);
+
+  usage(20, 30);
+  await fetchAnthropicAccountQuota("anthropic", id, true, f.config, true);
+
+  const quota = cache.getCachedProviderAccountQuota("anthropic", id);
+  expect(quota?.weeklyPercent).toBe(30);
+  expect(quota?.resetGrant).toMatchObject({ eligible: true, remainingCount: 2, totalCount: 3, observedAt });
+});

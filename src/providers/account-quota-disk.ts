@@ -93,7 +93,7 @@ function retainedAnthropicSnapshot(quota: ProviderQuota, now: number, expired: b
       if (expired) hasFutureWindow = true;
     } else delete retained[field];
   }
-  const normalizedGrant = normalizeProviderQuotaResetGrant(quota.resetGrant);
+  const normalizedGrant = normalizeProviderQuotaResetGrant(quota.resetGrant, now);
   if (normalizedGrant && isProviderQuotaResetGrantCurrent(normalizedGrant, now)) {
     retained.resetGrant = normalizedGrant;
     if (expired) hasFutureWindow = true;

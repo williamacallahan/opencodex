@@ -46,6 +46,26 @@ function forwardUnmockedFetch(originalFetch: typeof globalThis.fetch, input: Req
   return originalFetch(input, init);
 }
 
+/**
+ * Cancelling settles a login at once, but its callback listener on 54545 closes only after the
+ * background login unwinds. Hold the resource lock until the port binds again, so the next
+ * holder never finds it still taken.
+ */
+async function cancelCallbackLoginAndAwaitPortRelease(): Promise<void> {
+  cancelLoginFlow("anthropic");
+  clearLoginState("anthropic");
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      Bun.serve({ hostname: "127.0.0.1", port: 54545, reusePort: false, fetch: () => new Response("") }).stop(true);
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await Bun.sleep(20);
+    }
+  }
+}
+
 function b64url(input: Buffer | string): string {
   return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
@@ -217,8 +237,7 @@ describe("OAuth code-display login", () => {
         expect(new URL(callback.url).searchParams.get("redirect_uri")).toBe("http://localhost:54545/callback");
       } finally {
         serve.mockRestore();
-        cancelLoginFlow("anthropic");
-        clearLoginState("anthropic");
+        await cancelCallbackLoginAndAwaitPortRelease();
       }
     });
   });
@@ -450,8 +469,7 @@ describe("OAuth code-display login", () => {
         expect(await callback.json()).toEqual({ ok: false, error: "no_pending_login" });
         expect(getLoginStatus("anthropic", true, "callback-flow").status).toBe("pending");
       } finally {
-        cancelLoginFlow("anthropic");
-        clearLoginState("anthropic");
+        await cancelCallbackLoginAndAwaitPortRelease();
         await server.stop(true);
       }
     });
@@ -623,8 +641,7 @@ describe("OAuth code-display login", () => {
         expect(body).not.toHaveProperty("expiresAt");
         expect(getLoginStatus("anthropic").mode).toBeUndefined();
       } finally {
-        cancelLoginFlow("anthropic");
-        clearLoginState("anthropic");
+        await cancelCallbackLoginAndAwaitPortRelease();
         await server.stop(true);
       }
     });
