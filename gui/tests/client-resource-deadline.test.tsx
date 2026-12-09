@@ -88,7 +88,7 @@ test("never-settling fetcher settles failed within the deadline", async () => {
   await waitFor(() => probe.current?.lastAttemptOk === false && probe.current?.error instanceof Error);
   expect(probe.current?.loading).toBe(false);
   expect(probe.current?.refreshing).toBe(false);
-  expect(String((probe.current?.error as Error).message)).toContain("timed out");
+  expect(probe.current?.error instanceof Error ? probe.current.error.message : "").toContain("timed out");
 });
 
 test("polled store self-heals after a timed-out attempt", async () => {

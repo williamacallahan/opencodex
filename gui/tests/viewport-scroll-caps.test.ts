@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { allRuleBodies, effectiveDeclaration, ruleBodies, withoutComments } from "./helpers/css-declarations";
+import { allRuleBodies, effectiveDeclaration, withoutComments } from "./helpers/css-declarations";
 
 /**
  * Viewport-dependent sizing contracts in the shared stylesheet.

@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ProviderCapacityQuota } from "../src/components/provider-workspace/ProviderCapacityQuota";
 import { LanguageProvider } from "../src/i18n/provider";
 
-const PERIOD_END = Date.UTC(2026, 7, 26);
+// Local noon keeps the rendered calendar day the same in every host time zone.
+const PERIOD_END = new Date(2026, 7, 26, 12).getTime();
 
 function renderCredits(expiresAt?: number): string {
   return renderToStaticMarkup(
