@@ -19,8 +19,6 @@ const PRIVATE = "SECRET_MUST_NOT_APPEAR";
 const rows = [{ id: "a", alias: "Alpha", autoSwitchThresholdOverride: null, quota: { shortWindowSeconds: 18000, shortResetAt: 123, weeklyResetAt: 456 } },
   { id: "b", alias: "Beta", autoSwitchThresholdOverride: 0, quota: null },
   { id: "__main__", autoSwitchThresholdOverride: null, quota: null }];
-const grants = { accountId: "anthropic-one", eligible: false, ineligibleReason: "no_grant", atLimit: false, grants: [],
-  nextGrantId: null, weeklyResetsAt: null, cooldownUntil: null, pendingOperation: null, journalAvailable: true };
 type Call = { path: string; method: string; body?: Record<string, unknown>; url: string };
 function fixture(handler?: (call: Call, index: number) => unknown | Promise<unknown>) {
   const calls: Call[] = []; let probes = 0;
@@ -46,7 +44,6 @@ function fixture(handler?: (call: Call, index: number) => unknown | Promise<unkn
         const change = call.body!.codexQuotaAutoRefresh as { id: string; window: string; enabled: boolean };
         return Response.json({ ok: true, codexQuotaAutoRefresh: { [change.id]: { fiveHour: false, weekly: false, [change.window]: change.enabled } }, token: PRIVATE });
       }
-      if (call.path.startsWith("/api/anthropic/reset-grants")) return Response.json({ ...grants, token: PRIVATE });
       throw new Error("Unexpected fixture route");
     }) as typeof fetch,
   };
@@ -108,7 +105,6 @@ describe("account policy argument and identity boundaries", () => {
     ["pool", ["openai", "--sticky", "0"]], ["pool", ["openai", "--strategy", "least-loaded"]],
     ["pool", ["anthropic", "--strategy", "reset-first"]], ["pool", ["kiro", "--quota-window", "weekly"]],
     ["pool", ["anthropic", "--quota-window", "fiveHour"]], ["pool", ["kiro", "--enabled", "on", "--enabled", "off"]],
-    ["anthropic-reset-grants", ["id", "--consume"]], ["anthropic-reset-grants", ["--all"]],
   ];
   test.each(invalid)("refuses invalid %s operands before discovery %j", async (sub, args) => {
     const f = fixture(); expect(await policy(sub, args, f.deps)).toBe(2);
@@ -183,21 +179,6 @@ describe("policy tasks and safe receipts", () => {
   test("quota read-back failure after acceptance is nonzero", async () => {
     const f = fixture((_c, n) => n === 3 ? Response.json({ error: PRIVATE }, { status: 503 }) : undefined);
     expect(await policy("quota-activation", ["openai", "a", "--window", "weekly", "off", "--json"], f.deps)).toBe(1); expect(stdout.mock.calls).toHaveLength(0); privateOutput();
-  });
-  test.each([undefined, "anthropic-one"])("reset read %s makes exactly one GET, not consumption", async id => {
-    const f = fixture(); expect(await policy("anthropic-reset-grants", [...(id ? [id] : []), "--json"], f.deps)).toBe(0);
-    expect(f.calls).toHaveLength(1); expect(f.calls[0]!.method).toBe("GET"); expect(result()).toEqual(grants); privateOutput();
-  });
-  test("reset pending and nullable status fields survive while secret extras disappear", async () => {
-    const payload = { ...grants, journalAvailable: false, pendingOperation: { operationId: "00000000-0000-4000-8000-000000000000", grantId: "g1", createdAt: 1, retryableUntil: 2, token: PRIVATE },
-      grants: [{ id: "g1", label: "Reset", resetsTotal: 2, resetsLeft: 1, startsAt: null, endsAt: null, clears: ["five_hour"], paused: false,
-        usableNow: true, useRequiresLimit: true, percentUsed: { five_hour: 100, token: PRIVATE }, token: PRIVATE }] };
-    const f = fixture(() => payload); expect(await policy("anthropic-reset-grants", ["--json"], f.deps)).toBe(0);
-    expect(result().pendingOperation.retryableUntil).toBe(2); privateOutput();
-  });
-  test("reset upstream refusal uses known actionable fixed code", async () => {
-    const f = fixture(() => Response.json({ error: { code: "auth_failed", message: PRIVATE } }, { status: 401 }));
-    expect(await policy("anthropic-reset-grants", [], f.deps)).toBe(1); expect(stderr.mock.calls[0]![0]).toContain("Sign in"); privateOutput();
   });
 });
 
@@ -275,8 +256,6 @@ test("isolated real handlers persist one/all credits, thresholds, pool and selec
     const {handleCodexAuthAPI} = await import('./src/codex/auth-api/routes.ts');
     const {handleOauthAccountRoutes} = await import('./src/server/management/oauth-account-routes.ts');
     const {handleConfigRoutes} = await import('./src/server/management/config-routes.ts');
-    const {handleAnthropicResetGrantRoutes} = await import('./src/server/management/anthropic-reset-grant-routes.ts');
-    let grantReads = 0;
     const {handleAccountPolicyCommand} = await import('./src/cli/account-policy.ts');
     const {saveConfig,loadConfig} = await import('./src/config.ts');
     const {startupHealthFixture} = await import('./tests/helpers/startup-health.ts');
@@ -297,12 +276,7 @@ test("isolated real handlers persist one/all credits, thresholds, pool and selec
         convergeCodexCatalog:async()=>{throw Error('CATALOG NOT EXPECTED');},syncClaudeAgentDefsBestEffort:async()=>{throw Error('NATIVE NOT EXPECTED');}};
       const res = url.pathname.startsWith('/api/codex-auth/') ? await handleCodexAuthAPI(req,url,config)
         : url.pathname === '/api/pool/settings' ? await handleOauthAccountRoutes(ctx)
-        : url.pathname === '/api/anthropic/reset-grants' ? await handleAnthropicResetGrantRoutes(ctx, {
-          listAccountIds:()=>['anthropic-one'], activeAccountId:()=> 'anthropic-one', accessTokenFor:async()=> 'synthetic-token',
-          journalPath:process.env.OPENCODEX_HOME + '/grant-journal.json',
-          fetchFn:async(_url,init)=>{assert.equal(init.method,'GET');grantReads++;return Response.json({cedar_ember:{eligible:true,at_limit:true,
-            grants:[{id:'g1',label:'Grant',resets_total:2,resets_left:1,starts_at:'2026-10-04',clears:['five_hour'],usable_now:true}],next_grant_id:'g1'}});}
-        }) : await handleConfigRoutes(ctx);
+        : await handleConfigRoutes(ctx);
       assert(res); return res;
     };
     const run = async (sub,args) => {const code=await handleAccountPolicyCommand(sub,[...args,'--json'],{baseUrl:'http://127.0.0.1:32100',fetchImpl});assert.equal(code,0);return captured.at(-1);};
@@ -319,8 +293,6 @@ test("isolated real handlers persist one/all credits, thresholds, pool and selec
     await run('quota-activation',['openai','a','--window','weekly','off']); assert.deepEqual(config.codexQuotaAutoRefresh.a,{fiveHour:true});
     await run('quota-activation',['openai','a','--window','fiveHour','off']); assert.equal(config.codexQuotaAutoRefresh,undefined);
     assert.equal(scheduled,4); assert.equal(config.showCodexCredits,false);
-    const grants = await run('anthropic-reset-grants',[]); assert.equal(grantReads,1);
-    assert.equal(grants.grants[0].startsAt,'2026-10-04');assert.equal(grants.grants[0].resetsLeft,1);assert.equal(grants.pendingOperation,null);
     process.stdout.write('REAL_HANDLER_PROOF_PASS');
   `;
   const child = Bun.spawn([process.execPath, "--eval", script], {
@@ -350,14 +322,5 @@ describe("unverified outcomes refuse success", () => {
     const f = fixture(() => { throw new Error(PRIVATE); });
     expect(await policy("credits", ["openai", "--all", "on", "--json"], f.deps)).toBe(1);
     expect(f.calls).toHaveLength(1); privateOutput();
-  });
-  test("reset unavailable/malformed status does not masquerade as empty grants", async () => {
-    const f = fixture(() => ({ accountId: "anthropic-one", eligible: false, grants: [], error: PRIVATE }));
-    expect(await policy("anthropic-reset-grants", ["--json"], f.deps)).toBe(1); expect(stdout.mock.calls).toHaveLength(0); privateOutput();
-  });
-  test("human terminal output escapes grant labels", async () => {
-    const f = fixture(() => ({ ...grants, accountId: "fixture\u001b[2J" }));
-    expect(await policy("anthropic-reset-grants", [], f.deps)).toBe(0);
-    expect(JSON.stringify(stdout.mock.calls)).not.toContain("\\u001b");
   });
 });

@@ -1,12 +1,9 @@
 /**
  * The Claude Code client identity opencodex presents on Anthropic account
- * endpoints (`/api/oauth/usage`, `/api/oauth/profile`, the reset-grant claim).
+ * endpoints (`/api/oauth/usage`).
  *
- * Upstream gates some response blocks on this header. With `claude-cli/2.1.63` the
- * usage endpoint answers the reset-grant block with `ineligible_reason:
- * "cli_version"`; `claude-code/<ver>` is answered with `"surface"`. Only the
- * `claude-cli/<ver> (external, cli)` form of a current release is treated as the
- * Claude Code CLI surface. Bump the version together with a live GET check.
+ * Only the `claude-cli/<ver> (external, cli)` form of a current release is treated
+ * as the Claude Code CLI surface. Bump the version together with a live GET check.
  *
  * Model access is gated on it too: Anthropic answers claude-fable-5-2 with
  * "Claude Code 2.1.280 does not support this model; version 2.1.290 or newer is required".

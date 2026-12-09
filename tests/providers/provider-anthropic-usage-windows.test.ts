@@ -6,11 +6,10 @@ import { anthropicModelPercents, anthropicModelRankPercent, anthropicModelWeekly
 import { resolveAnthropicAccountIdentity } from "../../src/oauth/anthropic-identity";
 import { providerQuotaWindows } from "../../src/quota-pool/assemble";
 import { pooledWindows } from "../../src/quota-pool/pooled";
-import { anthropicResetGrantBlocker, parseAnthropicResetGrantStatus } from "../../src/providers/anthropic-reset-grants";
 import { normalizeAnthropicQuota } from "../../src/providers/quota/account-cache";
 import { earliestQuotaResetAt } from "../../src/combos/reset-window";
 import type { ProviderQuota } from "../../src/providers/quota-types";
-import { inactiveFableShareUsage, inactiveFableWeeklyReset, inactiveSessionUsage, maxTeamInactiveWeeklyUsage, maxTeamInactiveSessionUsage, legacyMax20xUsage, noResetGrant, ultraUsage, weeklyReset } from "../fixtures/anthropic-usage-shapes";
+import { inactiveFableShareUsage, inactiveFableWeeklyReset, inactiveSessionUsage, maxTeamInactiveWeeklyUsage, maxTeamInactiveSessionUsage, legacyMax20xUsage, ultraUsage, weeklyReset } from "../fixtures/anthropic-usage-shapes";
 
 const originalFetch = globalThis.fetch;
 const now = Date.parse("2026-10-31T14:00:00Z");
@@ -168,14 +167,6 @@ for (const [tier, plan] of [["default_claude_ultra", "ultra"], ["claude_ultra", 
     expect((await resolveAnthropicAccountIdentity("synthetic-profile-bearer"))?.plan).toBe(plan);
   });
 }
-
-test("no-grant and future ineligibility reasons remain displayable and refuse spending", () => {
-  for (const reason of ["no_grant", "future_reason"]) {
-    const status = parseAnthropicResetGrantStatus({ ...noResetGrant, ineligible_reason: reason });
-    expect(status?.ineligibleReason).toBe(reason === "no_grant" ? reason : "unknown");
-    expect(anthropicResetGrantBlocker(status!, "synthetic-grant")).toBe("ineligible");
-  }
-});
 
 for (const tier of ["claude_pro", "default_claude_max_5x"]) {
   test(`${tier} retains its real five-hour and weekly meters`, async () => {

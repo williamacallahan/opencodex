@@ -253,8 +253,7 @@ Unsupported pool fields or conflicting account selectors refuse before writing.
 Null stored policy, effective state and inert pooling are different; do not turn
 null into false or retry an unsupported setting. OpenAI per-account auto-switch
 requires `--account`; omission retains pool scope. Unavailable quota activation
-may return 409: inspect window availability, never enable paid credits or consume
-a reset grant as recovery. Anthropic grant GET may read upstream but never spends.
+may return 409: inspect window availability, never enable paid credits as recovery.
 
 Login options depend on the actual flow. Device-only browser flags, add-account
 on reauth/Codex, or either new flag on native Kiro `--method` refuse before login.

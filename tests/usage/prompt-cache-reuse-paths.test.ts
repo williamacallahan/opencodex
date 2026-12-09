@@ -6,7 +6,7 @@ import { saveConfig } from "../../src/config";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
 import { appOwnedBytesSnapshot } from "../../src/lib/app-owned-memory";
 import { clearKeyCooldowns } from "../../src/providers/key-failover";
-import { clearAnthropicAccountCooldownForReset, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, recordAnthropicAccount429 } from "../../src/oauth/anthropic-routing";
+import { clearAnthropicAccountCooldown, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum, recordAnthropicAccount429 } from "../../src/oauth/anthropic-routing";
 import { clearAnthropicRatePauses } from "../../src/oauth/anthropic-rate-limit-policy";
 import { getAccountSet, getAccountCredential, saveAccountCredential, saveCredential, setAccountPaused, setActiveAccount } from "../../src/oauth/store";
 import { routeModel } from "../../src/router";
@@ -708,7 +708,7 @@ describe("native prompt cache observation paths", () => {
     expect(detoured.line).not.toContain("account_move_cause=credential_changed");
 
     // Once accountIds[0] cools off, a concurrent parent 2xx on accountIds[0] must not erase sub-detour's return provenance.
-    clearAnthropicAccountCooldownForReset(accountIds[0]!);
+    clearAnthropicAccountCooldown(accountIds[0]!);
     clearAnthropicRatePauses();
     respond = () => streamingReply(2048, 0);
     await send(parentBody, "/strict/v1/messages", { "x-claude-code-session-id": sharedSession });

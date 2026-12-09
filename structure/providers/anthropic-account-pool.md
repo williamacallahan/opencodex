@@ -51,7 +51,7 @@ or the original unfamiliar validated tier. Dashboard OAuth rows prefer a user al
 management roster's `accountLabel`, then its always-masked `maskedLabel`, then a localized
 ordinal. `accountLabel` follows `privacy.maskEmails` (#8286): the validated masked identity by
 default, the trimmed stored email when the operator sets the flag to `false`. The same
-policy in `gui/src/provider-workspace/auth.ts` covers reset-grant dialogs and account mutation
+policy in `gui/src/provider-workspace/auth.ts` covers account mutation
 confirmations/notifications through `gui/src/hooks/useProviderAccountPools.ts`. The roster label
 `maskedLabel`, which tray surfaces read, never follows the unmasked email projection; malformed
 identities are omitted from both labels in masked mode.
@@ -187,7 +187,7 @@ preserves, `null` deletes and an instance sets; an unset choice is never written
 `anthropic`. The option DTOs in `web-search-sidecar-options.ts` and
 `vision-sidecar-options.ts` report the selected, parent, mixed and available pools.
 
-## Pool-bound quota and reset grants
+## Pool-bound quota
 
 `src/providers/quota/anthropic-usage-windows.ts` selects the same source windows for
 `src/providers/claude-cli-usage.ts` display and the raw advisory projection in
@@ -219,7 +219,7 @@ admission, raw precision, pool projection, weekly shares and legacy compatibilit
 Profile tiers in `src/oauth/anthropic-identity.ts` accept both `default_claude_`
 and `claude_` prefixes and the Ultra display spelling. `max_20x` remains the legacy
 Ultra alias. Unknown safe tier strings remain display metadata and never grant
-quota, reset eligibility, billing credit or routing capacity.
+quota, billing credit or routing capacity.
 
 `src/providers/quota/anthropic-account-quota.ts` probes per-account usage for either
 instance. It refuses an unconfigured instance, resolves token renewal before keying its
@@ -257,24 +257,6 @@ and `timeout` or `transport_error` for a thrown dispatch. Ownership and cooldown
 no code. The code is published only while the flight is current, never carries upstream text,
 and never changes account health or `needsReauth`.
 
-`src/providers/anthropic-reset-grant-ledger.ts` names the journal by instance:
-`anthropic-reset-grant-ledger.json` keeps the primary pool's existing bytes and records,
-and Pool 2 uses `anthropic2-reset-grant-ledger.json`.
-`src/server/management/anthropic-reset-grant-routes.ts` reads `provider` from the GET
-query and the consume body, treats omission as the primary pool, echoes the provider and
-returns `invalid_provider` for an unconfigured instance. Account, grant and operation IDs,
-unknown-outcome retry ownership and session consent stay bound to that instance.
-An upstream rate limit on a status read returns `429 rate_limited` with a validated,
-browser-readable `Retry-After`. It does not report an empty grant list or authorize a claim.
-The dashboard defers both status reads and claim attempts until that deadline, retaining any unresolved operation ID.
-An already-authorized grant request reports Anthropic credential rejection as `424 upstream_auth_rejected`,
-a superseded account as `409 account_changed`, and a temporary credential-resolution failure as
-`503 credential_unavailable`. These outcomes do not invalidate the dashboard session.
-The dashboard scopes grant reads, retry deadlines, and pending spends to the connected hub, pool,
-and account. A definitive pre-claim refusal releases a new spend; it does not settle an earlier
-pending spend. If an account is superseded while resolving its credential, the route reports the
-account change even when the credential lookup rejects.
-
 ## Pool-bound management surfaces
 
 `src/server/management/anthropic-pool-settings.ts` owns Anthropic pool persistence.
@@ -288,8 +270,7 @@ uncertain-save comparison and live publication; an unknown outcome returns 409
 `/api/oauth/accounts/pool` and 400 from `/api/pool/settings`, which has no pool kind for it.
 
 `src/cli/account.ts` and its siblings accept `anthropic2` for pool, auto-switch, routes
-and account selection; `ocx account anthropic-reset-grants` keeps its syntax and adds
-`--provider anthropic|anthropic2`. `src/codex/catalog/provider-models.ts` discovers Pool 2
+and account selection. `src/codex/catalog/provider-models.ts` discovers Pool 2
 like the primary pool. `src/providers/label.ts` and `src/usage/cost.ts` keep Pool 2's own
 label and grouping while pricing it from the shared Anthropic family metadata.
 `gui/src/provider-icons.ts` maps `anthropic2` to the green Claude mark, mirrored by

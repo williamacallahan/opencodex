@@ -335,7 +335,6 @@ test("the 128-record limit refuses an additional device without overwriting the 
 
 const guarded = [
   ["/api/github/star", {}, "agent_consent_required"],
-  ["/api/anthropic/reset-grants/consume", {}, "session_required"],
   ["/api/codex-prompt/repair", {}, "dashboard_session_required"],
   ["/api/oauth/login", { provider: "meta-muse" }, "oauth_consent_required"],
   ["/api/codex/desktop-compatibility/certificate", { action: "prepare", confirmed: true }, "local_dashboard_confirmation_required"],
@@ -372,14 +371,14 @@ test("ordinary loopback sessions reach the sidebar and paired sessions reach des
     trust: async () => status, removeTrust: async () => status, renew: async () => status,
   } };
   // Desktop compatibility mutations additionally require a paired session.
-  expect((await dispatch(deviceRequest(loopback, guarded[4][0], { body: guarded[4][1] }), deps, true)).status).toBe(403);
+  expect((await dispatch(deviceRequest(loopback, guarded[3][0], { body: guarded[3][1] }), deps, true)).status).toBe(403);
   expect(calls).toEqual([]);
   const grant = createGuiPairingGrant(origin, config, state);
   const paired = consumeGuiPairingGrant(request("/opencodex-session", { origin, method: "POST", token: null }), { grant: grant.grant },
     config, state, Date.now(), { ingress: "public", peerAddress: "127.0.0.1", tailscaleUser: null, browserOrigin: origin });
   expect(paired && "token" in paired).toBe(true);
   const device = { origin, cookie: "", body: { session: paired } } as Device;
-  expect((await dispatch(deviceRequest(device, guarded[4][0], { body: guarded[4][1] }), deps, true)).status).toBe(200);
+  expect((await dispatch(deviceRequest(device, guarded[3][0], { body: guarded[3][1] }), deps, true)).status).toBe(200);
   expect(calls).toEqual(["prepare"]);
   const runtime = createDesktopCompatibilityRuntime({ platform: "linux" });
   runtime.observe = async () => { calls.push("observe"); return runtime.status(); };
@@ -388,7 +387,7 @@ test("ordinary loopback sessions reach the sidebar and paired sessions reach des
     status: () => ({ startOnProxyStart: false, revision: "a".repeat(64) }),
     set: (value, revision) => { calls.push("settings"); return { startOnProxyStart: value, revision }; },
   };
-  for (const index of [5, 6] as const) {
+  for (const index of [4, 5] as const) {
     expect((await dispatch(deviceRequest(device, guarded[index][0], { body: guarded[index][1] }), deps, true)).status).toBe(200);
   }
   expect(calls).toEqual(["prepare", "observe", "settings"]);

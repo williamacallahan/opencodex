@@ -66,7 +66,6 @@
 12978	tests/adapters/anthropic/anthropic-ratelimit-headers.test.ts
 185	tests/adapters/anthropic/anthropic-reasoning.test.ts
 80	tests/adapters/anthropic/anthropic-replay.test.ts
-1270	tests/adapters/anthropic/anthropic-reset-grants.test.ts
 11001	tests/adapters/anthropic/anthropic-revoked-token-boundaries.test.ts
 6523	tests/adapters/anthropic/anthropic-revoked-token-continuation.test.ts
 11546	tests/adapters/anthropic/anthropic-revoked-token-sidecars.test.ts
@@ -2635,7 +2634,6 @@
 192	tests/server/loopback-listener-admission.test.ts
 85125	tests/server/loopback-listener-integration.test.ts
 2113	tests/server/management-account-auto-pause.test.ts
-3280	tests/server/management-anthropic-reset-grants.test.ts
 513	tests/server/management-api-logs-metrics.test.ts
 478	tests/server/management-api-logs-timing-basis.test.ts
 2678	tests/server/management-auto-review-auth.test.ts

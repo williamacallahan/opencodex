@@ -747,15 +747,6 @@ Enabling may schedule quota refresh; unavailable enablement can return 409 while
 disabling remains allowed. The receipt's `available` is observed availability,
 not a claim that a refresh already completed.
 
-```bash
-ocx account anthropic-reset-grants --json
-```
-
-An optional exact Anthropic account ID selects the read; this is not the Codex
-alias/main resolver. The GET may contact upstream status, but never consumes a
-grant or resumes `pendingOperation`. Preserve unavailable versus empty grants,
-nullable dates/reasons and journal state. Spending remains a human GUI handoff.
-
 ## 18. Choose login options for the actual flow
 
 Use `ocx account login --help` for grammar. Ordinary fresh provider OAuth accepts

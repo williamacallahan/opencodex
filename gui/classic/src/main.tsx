@@ -9,7 +9,6 @@ import "./styles/claude-desktop-mode-picker.css";
 import "./styles/claude-first-party-bindings.css";
 import "./styles/lazycodex-role-models.css";
 import "./styles/claude-desktop-picker.css";
-import "./styles/anthropic-reset-grants.css";
 import "./styles/star-onboarding.css";
 import "./styles/sidebar-zoom.css";
 import "./styles/protocol-evidence.css";

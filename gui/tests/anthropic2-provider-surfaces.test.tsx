@@ -93,9 +93,6 @@ function buttonsByText(label: string): HTMLButtonElement[] {
 function poolToggle(): HTMLButtonElement | null {
   return host.querySelector<HTMLButtonElement>('button.toggle[aria-label="' + en["anthropicPool.title"] + '"]');
 }
-function grantBadges(): Array<string | null> {
-  return [...host.querySelectorAll("[data-anthropic-grant-badge]")].map(node => node.getAttribute("data-anthropic-grant-badge"));
-}
 
 const POOL_A = { name: "anthropic", adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth" } as unknown as WorkspaceItem;
 const POOL_B = { ...POOL_A, name: "anthropic2", anthropicOAuthInstance: "anthropic2" } as unknown as WorkspaceItem;
@@ -110,17 +107,6 @@ function accounts(pool: string): OAuthAccountRow[] {
 }
 function poolSettings(provider: string, enabled: boolean, threshold: number) {
   return { provider, kind: "anthropic", enabled, enabledEffective: enabled, autoSwitchThreshold: threshold, nativeMessages: true };
-}
-function grantSnapshot(provider: string, resets: number) {
-  return {
-    provider, accountId: "shared", eligible: true, ineligibleReason: null, atLimit: false,
-    grants: [{
-      id: "fixture-grant", label: "Launch reset", resetsTotal: resets, resetsLeft: resets,
-      startsAt: "2026-09-22T16:00:00+00:00", endsAt: "2099-10-22T16:00:00+00:00", clears: ["five_hour", "seven_day"],
-      paused: false, usableNow: true, useRequiresLimit: false, percentUsed: { five_hour: 3, seven_day: 14 },
-    }],
-    nextGrantId: "fixture-grant", pendingOperation: null, journalAvailable: true,
-  };
 }
 function idOf(value: unknown): unknown {
   return typeof value === "object" && value !== null && "id" in value ? (value as { id: unknown }).id : value;
@@ -139,7 +125,7 @@ function recordingHandlers(calls: Call[]): ProviderAuthHandlers {
 test("UX-04: Pool 2 onboarding and sign-in start browser OAuth for anthropic2 and offer no CLI import", async () => {
   respond = async request => request.path === "/api/pool/settings"
     ? Response.json(poolSettings("anthropic2", false, 55))
-    : Response.json(grantSnapshot("anthropic2", 1));
+    : Response.json({});
   const tEn = ((key: keyof typeof en) => en[key]) as unknown as TFn;
   const row = buildAddModalAccountRows({ providers: {} } as unknown as ProvidersConfig, ["anthropic2", "anthropic"], tEn)
     .find(entry => entry.id === "anthropic2");
@@ -224,21 +210,16 @@ test("UX-04: a failed Pool 2 sign-in names only anthropic2 and leaves the primar
   expect(view.oauthStatus).toBe(PRIMARY_STATUS);
 });
 
-test("UX-05: every Pool 2 account, pool-settings and reset-grant mutation names anthropic2", async () => {
+test("UX-05: every Pool 2 account and pool-settings mutation names anthropic2", async () => {
   const calls: Call[] = [];
   respond = async request => {
     if (request.path === "/api/pool/settings") return Response.json(poolSettings("anthropic2", request.method === "PUT", 55));
-    if (request.path === "/api/anthropic/reset-grants") return Response.json(grantSnapshot("anthropic2", 1));
-    if (request.path === "/api/anthropic/reset-grants/consume") {
-      return Response.json({ provider: "anthropic2", code: "reset", replayed: false, resetsLeft: 0 });
-    }
     throw new Error("unexpected " + request.method + " " + request.path);
   };
   await render(<ProviderAuthPanel item={POOL_B} apiBase="" accounts={accounts("anthropic2")} authHandlers={recordingHandlers(calls)} />);
   await tick();
   await tick();
   expect(calls).toEqual([["poolThreshold", "anthropic2", 55]]);
-  expect(grantBadges()).toEqual(["1", "1"]);
 
   await click(poolToggle());
   expect(poolToggle()?.getAttribute("aria-pressed")).toBe("true");
@@ -247,9 +228,6 @@ test("UX-05: every Pool 2 account, pool-settings and reset-grant mutation names 
   await click(host.querySelectorAll(".pwi-auth-row-main")[1]);
   await click(buttonsByText(en["prov.editAlias"])[1]);
   await click(host.querySelectorAll(".pwi-auth-row-remove")[1]);
-  await click(host.querySelector("[data-anthropic-grant-badge]"));
-  await click(host.querySelector("[data-anthropic-grant-use]"));
-  await click(host.querySelector("[data-anthropic-grant-confirm]"));
 
   expect(calls.filter(call => call[0] !== "poolThreshold")).toEqual([
     ["pause", "anthropic2", "other", true],
@@ -261,122 +239,42 @@ test("UX-05: every Pool 2 account, pool-settings and reset-grant mutation names 
   expect(calls.every(call => call[1] === "anthropic2")).toBe(true);
   const sent = requests.map(request => request.method + " " + request.path);
   expect(sent).toContain("PUT /api/pool/settings");
-  expect(sent).toContain("POST /api/anthropic/reset-grants/consume");
-  expect(requests.find(request => request.path.endsWith("/consume"))?.body).toMatchObject({ provider: "anthropic2", accountId: "shared" });
   // No request reached an endpoint without naming Pool 2.
   expect(requests.every(request => request.provider === "anthropic2")).toBe(true);
 });
 
-test("UX-05: late Pool 2 settings and reset reads never render in the primary pool after a switch", async () => {
+test("UX-05: late Pool 2 settings reads never render in the primary pool after a switch", async () => {
   const calls: Call[] = [];
   const held: Array<() => void> = [];
   respond = async request => {
-    // The primary pool's legacy reset read carries no provider parameter.
     const pool = request.provider ?? "anthropic";
-    const response = request.path === "/api/pool/settings"
-      ? Response.json(poolSettings(pool, pool === "anthropic2", pool === "anthropic2" ? 55 : 40))
-      : Response.json(grantSnapshot(pool, pool === "anthropic2" ? 3 : 1));
+    const response = Response.json(poolSettings(pool, pool === "anthropic2", pool === "anthropic2" ? 55 : 40));
     if (pool !== "anthropic2") return response;
     return new Promise<Response>(resolve => { held.push(() => resolve(response)); });
   };
   await render(<ProviderAuthPanel item={POOL_B} apiBase="" accounts={accounts("anthropic2")} authHandlers={recordingHandlers(calls)} />);
   await tick();
   await tick();
-  expect(held).toHaveLength(3);
+  expect(held).toHaveLength(1);
 
   await render(<ProviderAuthPanel item={POOL_A} apiBase="" accounts={accounts("anthropic")} authHandlers={recordingHandlers(calls)} />);
   await tick();
   await tick();
-  // A stalled Pool 2 read does not occupy the primary pool's read slots.
-  expect(grantBadges()).toEqual(["1", "1"]);
   expect(poolToggle()?.getAttribute("aria-pressed")).toBe("false");
 
   await act(async () => { held.forEach(release => release()); });
   await tick();
   await tick();
-  expect(grantBadges()).toEqual(["1", "1"]);
   expect(poolToggle()?.getAttribute("aria-pressed")).toBe("false");
   expect(calls).toEqual([["poolThreshold", "anthropic", 40]]);
 });
 
-for (const item of [POOL_A, POOL_B]) {
-  for (const uncertain of [false, true]) {
-    test(`${item.name}: pause closes the reset dialog until a click${uncertain ? " and recovers the same uncertain operation" : ""}`, async () => {
-      const posts: Array<Record<string, unknown>> = [];
-      let pendingOperation: Record<string, unknown> | null = null;
-      respond = async request => {
-        const provider = request.provider ?? "anthropic";
-        if (request.path === "/api/pool/settings") return Response.json(poolSettings(provider, true, 55));
-        if (request.path === "/api/anthropic/reset-grants") return Response.json({ ...grantSnapshot(provider, 1), pendingOperation });
-        if (request.path.endsWith("/consume")) {
-          posts.push(request.body!);
-          if (posts.length === 1) {
-            pendingOperation = { ...request.body, retryableUntil: Date.now() + 60_000 };
-            throw new TypeError("synthetic unknown claim outcome");
-          }
-          pendingOperation = null;
-          return Response.json({ provider, code: "reset", resetsLeft: 0 });
-        }
-        throw new Error("unexpected request");
-      };
-      const rows = accounts(item.name);
-      const handlers = recordingHandlers([]);
-      const panel = (roster: OAuthAccountRow[]) => <ProviderAuthPanel item={item} apiBase="" accounts={roster} authHandlers={handlers} />;
-      await render(panel(rows));
-      await tick();
-      await tick();
-      await click(host.querySelector("[data-anthropic-grant-badge]"));
-      expect(host.querySelector("dialog[open]")).not.toBeNull();
-      if (uncertain) {
-        await click(host.querySelector("[data-anthropic-grant-use]"));
-        await click(host.querySelector("[data-anthropic-grant-confirm]"));
-        expect(posts).toHaveLength(1);
-        expect(host.querySelector("[data-anthropic-grant-retry]")).not.toBeNull();
-      }
-      await render(panel(rows.map(row => row.id === "shared" ? { ...row, paused: true } : row)));
-      expect(host.querySelector("dialog")).toBeNull();
-      await render(panel(rows));
-      await tick();
-      await tick();
-      expect(host.querySelector("dialog")).toBeNull();
-      expect(posts).toHaveLength(uncertain ? 1 : 0);
-      await click(host.querySelector("[data-anthropic-grant-badge]"));
-      expect(host.querySelector("dialog[open]")).not.toBeNull();
-      if (uncertain) {
-        expect(host.querySelector("[data-anthropic-grant-use]")).toBeNull();
-        await click(host.querySelector("[data-anthropic-grant-retry]"));
-        expect(posts).toHaveLength(2);
-        expect(posts[1]).toEqual(posts[0]);
-      } else expect(posts).toEqual([]);
-    });
-  }
-}
-
-test("a reset selection is hidden outside its roster and scope without adopting an equal-ID paused row", async () => {
-  respond = async request => request.path === "/api/pool/settings"
-    ? Response.json(poolSettings(request.provider ?? "anthropic", true, 55))
-    : Response.json(grantSnapshot(request.provider ?? "anthropic", 1));
-  const handlers = recordingHandlers([]);
-  await render(<ProviderAuthPanel item={POOL_A} apiBase="" accounts={accounts("anthropic")} authHandlers={handlers} />);
-  await tick();
-  await tick();
-  await click(host.querySelector("[data-anthropic-grant-badge]"));
-  await render(<ProviderAuthPanel item={POOL_A} apiBase="" accounts={accounts("anthropic").filter(row => row.id !== "shared")} authHandlers={handlers} />);
-  expect(host.querySelector("dialog")).toBeNull();
-  await render(<ProviderAuthPanel item={POOL_B} apiBase="" accounts={accounts("anthropic2").map(row => ({ ...row, paused: true }))} authHandlers={handlers} />);
-  expect(host.querySelector("dialog")).toBeNull();
-  await render(<ProviderAuthPanel item={POOL_A} apiBase="" accounts={accounts("anthropic")} authHandlers={handlers} />);
-  expect(host.querySelector("dialog[open]")).not.toBeNull();
-  expect(requests.filter(request => request.method === "POST")).toEqual([]);
-});
-
-test("UX-05: an unmarked custom anthropic2 row receives neither pool's settings nor reset reads", async () => {
+test("UX-05: an unmarked custom anthropic2 row receives no pool settings reads", async () => {
   respond = async () => Response.json({});
   await render(<ProviderAuthPanel item={CUSTOM_B} apiBase="" accounts={accounts("custom")} authHandlers={recordingHandlers([])} />);
   await tick();
   await tick();
   expect(poolToggle()).toBeNull();
-  expect(grantBadges()).toEqual([]);
   expect(requests).toEqual([]);
 });
 
@@ -438,153 +336,6 @@ test("UX-05: equal account IDs keep pool-keyed rosters and thresholds in the acc
 });
 
 for (const item of [POOL_A, POOL_B]) {
-  for (const statusRead of ["slow", "failed", "null"] as const) {
-    test(`${item.name}: a settled lost response survives pause and close with ${statusRead} GET`, async () => {
-      const posts: Array<Record<string, unknown>> = [];
-      const releases: Array<() => void> = [];
-      let settled = false;
-      let reread = false;
-      let physicalClaims = 0;
-      respond = async request => {
-        const provider = request.provider ?? "anthropic";
-        if (request.path === "/api/pool/settings") return Response.json(poolSettings(provider, true, 55));
-        if (request.path === "/api/anthropic/reset-grants") {
-          if (reread && statusRead === "slow") await new Promise<void>(resolve => releases.push(resolve));
-          if (reread && statusRead === "failed") throw new TypeError("synthetic status failure");
-          // Real settled journal rows are NOT returned by pendingAnthropicResetOperation.
-          return Response.json(grantSnapshot(provider, 1));
-        }
-        posts.push(request.body!);
-        if (!settled) {
-          physicalClaims++;
-          settled = true;
-          throw new TypeError("the server settled the claim but its HTTP response was lost");
-        }
-        if (posts.length === 2) return Response.json({ error: { code: "ledger_busy" } }, { status: 503 });
-        expect(posts.at(-1)).toEqual(posts[0]);
-        return Response.json({ provider, code: "reset", replayed: true, resetsLeft: 1,
-          operationId: request.body!.operationId });
-      };
-      const rows = accounts(item.name);
-      const handlers = recordingHandlers([]);
-      const apiBase = `http://${item.name}-${statusRead}.example.test`;
-      const panel = (roster: OAuthAccountRow[]) => <ProviderAuthPanel item={item} apiBase={apiBase}
-        accounts={roster} authHandlers={handlers} />;
-      try {
-        await render(panel(rows));
-        await tick();
-        await tick();
-        await click(host.querySelector("[data-anthropic-grant-badge]"));
-        await click(host.querySelector("[data-anthropic-grant-use]"));
-        await click(host.querySelector("[data-anthropic-grant-confirm]"));
-        expect(posts).toHaveLength(1);
-        reread = true;
-        await render(panel(rows.map(row => row.id === "shared" ? { ...row, paused: true } : row)));
-        expect(host.querySelector("dialog")).toBeNull();
-        await render(panel(rows));
-        await tick();
-        expect(host.querySelector("dialog")).toBeNull();
-        expect(posts).toHaveLength(1);
-        await click(host.querySelector("[data-anthropic-grant-badge]"));
-        expect(host.querySelector("[data-anthropic-grant-use]")).toBeNull();
-        expect(host.querySelector("[data-anthropic-grant-retry]")).not.toBeNull();
-        // A preliminary refusal cannot release an earlier uncertain claim.
-        await click(host.querySelector("[data-anthropic-grant-retry]"));
-        expect(posts[1]).toEqual(posts[0]);
-        await click(buttonsByText(en["common.close"]).at(-1));
-        expect(host.querySelector("dialog")).toBeNull();
-        await click(host.querySelector("[data-anthropic-grant-badge]"));
-        expect(host.querySelector("[data-anthropic-grant-use]")).toBeNull();
-        reread = false;
-        await click(host.querySelector("[data-anthropic-grant-retry]"));
-        expect(posts).toHaveLength(3);
-        expect(posts[2]).toEqual(posts[0]);
-        expect(physicalClaims).toBe(1);
-        expect(host.querySelector("[data-anthropic-grant-retry]")).toBeNull();
-      } finally {
-        reread = false;
-        await act(async () => { releases.forEach(release => release()); });
-      }
-    });
-  }
-  test(`${item.name}: an in-flight claim survives a full panel remount and isolates equal IDs`, async () => {
-    let release!: () => void;
-    const heldResponse = new Promise<void>(resolve => { release = resolve; });
-    const posts: Array<Record<string, unknown>> = [];
-    respond = async request => {
-      const provider = request.provider ?? "anthropic";
-      if (request.path === "/api/pool/settings") return Response.json(poolSettings(provider, true, 55));
-      if (request.path === "/api/anthropic/reset-grants") return Response.json(grantSnapshot(provider, 1));
-      posts.push(request.body!);
-      await heldResponse;
-      return Response.json({ provider, code: "reset", resetsLeft: 1, operationId: request.body!.operationId });
-    };
-    const handlers = recordingHandlers([]);
-    const apiBase = `http://${item.name}-remount.example.test`;
-    const panel = (key: string, scope = apiBase, pool = item) => <ProviderAuthPanel key={key} item={pool}
-      apiBase={scope} accounts={accounts(pool.name)} authHandlers={handlers} />;
-    try {
-      await render(panel("first"));
-      await tick();
-      await tick();
-      await click(host.querySelector("[data-anthropic-grant-badge]"));
-      await click(host.querySelector("[data-anthropic-grant-use]"));
-      await click(host.querySelector("[data-anthropic-grant-confirm]"));
-      expect(posts).toHaveLength(1);
-      await render(panel("remounted"));
-      await tick();
-      await click(host.querySelector("[data-anthropic-grant-badge]"));
-      expect(host.querySelector("[data-anthropic-grant-use]")).toBeNull();
-      expect(host.querySelector<HTMLButtonElement>("[data-anthropic-grant-retry]")?.disabled).toBe(true);
-      // Neither another hub nor the sibling pool adopts the same account's hold.
-      for (const [scope, pool] of [["http://other-hub.example.test", item], [apiBase, item === POOL_A ? POOL_B : POOL_A]] as const) {
-        await render(panel(scope + pool.name, scope, pool));
-        await tick();
-        await click(host.querySelector("[data-anthropic-grant-badge]"));
-        expect(host.querySelector("[data-anthropic-grant-retry]")).toBeNull();
-        expect(host.querySelector("[data-anthropic-grant-use]")).not.toBeNull();
-      }
-      await render(panel("returned"));
-      await tick();
-      await click(host.querySelector("[data-anthropic-grant-badge]"));
-      expect(host.querySelector<HTMLButtonElement>("[data-anthropic-grant-retry]")?.disabled).toBe(true);
-      await act(async () => { release(); });
-      await tick();
-      expect(host.querySelector("[data-anthropic-grant-retry]")).toBeNull();
-      expect(posts).toHaveLength(1);
-    } finally { await act(async () => { release(); }); }
-  });
-}
-
-for (const item of [POOL_A, POOL_B]) {
-  for (const code of ["unknown_outcome_expired", "operation_identity_mismatch"]) {
-    test(`${item.name}: ${code} releases only its held attempt`, async () => {
-      const posts: Array<Record<string, unknown>> = [];
-      respond = async request => {
-        const provider = request.provider ?? "anthropic";
-        if (request.path === "/api/pool/settings") return Response.json(poolSettings(provider, true, 55));
-        if (request.path === "/api/anthropic/reset-grants") return Response.json(grantSnapshot(provider, 1));
-        posts.push(request.body!);
-        if (posts.length === 1) throw new TypeError("synthetic uncertain delivery");
-        return Response.json({ error: { code } }, { status: 409 });
-      };
-      await render(<ProviderAuthPanel item={item} apiBase={`http://${item.name}-${code}.example.test`}
-        accounts={accounts(item.name)} authHandlers={recordingHandlers([])} />);
-      await tick();
-      await tick();
-      await click(host.querySelector("[data-anthropic-grant-badge]"));
-      await click(host.querySelector("[data-anthropic-grant-use]"));
-      await click(host.querySelector("[data-anthropic-grant-confirm]"));
-      await click(host.querySelector("[data-anthropic-grant-retry]"));
-      expect(posts).toHaveLength(2);
-      expect(posts[1]).toEqual(posts[0]);
-      expect(host.querySelector("[data-anthropic-grant-retry]")).toBeNull();
-      expect(host.querySelector("[data-anthropic-grant-use]")).not.toBeNull();
-    });
-  }
-}
-
-for (const item of [POOL_A, POOL_B]) {
   test(`${item.name} Overview shows only a verified current account label`, () => {
     const renderOverview = (rows: OAuthAccountRow[], accountLoadState: "idle" | "loading" | "ready" | "error", loggedIn: boolean) => renderToStaticMarkup(
       <LanguageProvider><ProviderDetails item={item} accounts={rows} accountLoadState={accountLoadState} oauth={{ loggedIn }} oauthEmail={`raw@${item.name}.test`}
@@ -605,7 +356,7 @@ for (const item of [POOL_A, POOL_B]) {
   });
   test(`${item.name} account rows prefer aliases and masked labels without rendering raw email`, async () => {
     respond = async request => request.path === "/api/pool/settings"
-      ? Response.json(poolSettings(item.name, false, 55)) : Response.json(grantSnapshot(item.name, 1));
+      ? Response.json(poolSettings(item.name, false, 55)) : Response.json({});
     const rows = accounts(item.name).map((row, index) => ({ ...row,
       maskedLabel: index === 0 ? "s***d@example.test" : "o***r@example.test",
       ...(index === 0 ? { alias: "Work" } : {}),
@@ -617,16 +368,6 @@ for (const item of [POOL_A, POOL_B]) {
     expect(host.textContent).not.toContain(`shared@${item.name}.test`);
     expect(host.textContent).not.toContain(`other@${item.name}.test`);
     expect(host.querySelector('[aria-label*="Work"]')).not.toBeNull();
-  });
-  test(`${item.name} reset-grant dialog keeps the ordinal account label`, async () => {
-    respond = async request => request.path === "/api/pool/settings"
-      ? Response.json(poolSettings(item.name, false, 55))
-      : Response.json(grantSnapshot(item.name, 1));
-    await render(<ProviderAuthPanel item={item} apiBase="" accounts={accounts(item.name)} authHandlers={recordingHandlers([])} />);
-    await tick();
-    await click(host.querySelector("[data-anthropic-grant-badge]"));
-    expect(win.document.body.textContent).toContain("Account 1");
-    expect(win.document.body.textContent).not.toContain(`shared@${item.name}.test`);
   });
 }
 
@@ -670,7 +411,6 @@ test.each(["switch", "pause"] as const)("logout explains a pending %s and succee
     if (request.path === "/api/oauth/logout") return Response.json({ ok: true });
     if (request.path === "/api/oauth/accounts") return Response.json({ activeAccountId: "shared", accounts: accounts("anthropic2") });
     if (request.path === "/api/pool/settings") return Response.json(poolSettings("anthropic2", false, 55));
-    if (request.path === "/api/anthropic/reset-grants") return Response.json(grantSnapshot("anthropic2", 1));
     return Response.json({});
   };
   function Harness() {
@@ -701,7 +441,7 @@ test.each(["switch", "pause"] as const)("logout explains a pending %s and succee
 
 test("unverified OAuth status never reports a stale roster as logged in or logged out", async () => {
   respond = async request => request.path === "/api/pool/settings"
-    ? Response.json(poolSettings("anthropic2", false, 55)) : Response.json(grantSnapshot("anthropic2", 1));
+    ? Response.json(poolSettings("anthropic2", false, 55)) : Response.json({});
   await render(<ProviderAuthPanel item={POOL_B} apiBase="" accounts={accounts("anthropic2")}
     accountLoadState="error" authHandlers={recordingHandlers([])} />);
   expect(host.querySelector(".pwi-auth-status-text")?.textContent).toBe(en["startup.unverified"]);
@@ -724,7 +464,7 @@ test.each(["delete", "logout"] as const)("%s with failed reads retains explicit 
     if (request.path === "/api/oauth/providers") return Response.json({ providers: ["anthropic2", "anthropic"] });
     if (request.path === "/api/oauth/status") return failReads && request.provider === "anthropic2" ? new Response(null, { status: 503 }) : Response.json({ loggedIn: true });
     if (request.path === "/api/pool/settings") return Response.json(poolSettings("anthropic2", false, 55));
-    return Response.json(grantSnapshot("anthropic2", 1));
+    return Response.json({});
   };
   function Harness() {
     const aliveRef = useRef(true);
@@ -758,7 +498,7 @@ test.each(["delete", "logout"] as const)("%s with failed reads retains explicit 
 
 test("login cancellation is offered only after the provider supplies a hint", async () => {
   respond = async request => request.path === "/api/pool/settings"
-    ? Response.json(poolSettings("anthropic2", false, 55)) : Response.json(grantSnapshot("anthropic2", 1));
+    ? Response.json(poolSettings("anthropic2", false, 55)) : Response.json({});
   const handlers = { ...recordingHandlers([]), onCancelLogin: () => {} };
   await render(<ProviderAuthPanel item={POOL_B} apiBase="" oauth={{ loggedIn: false }} busy authHandlers={handlers} />);
   expect(buttonsByText(en["common.cancel"])).toHaveLength(0);

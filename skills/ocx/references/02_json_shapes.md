@@ -303,14 +303,7 @@ autoSwitchThresholdOverride, autoSwitchThreshold}`. Null override means inherita
 the effective value is separately observed. Credits for one return
 `{ok, id, creditsAfterLimit}`; all returns `{ok, all, ids}` using the actual applied
 IDs. Quota activation returns `{ok, id, window, enabled, available}`, with window
-`fiveHour` or `weekly`; this is not a completed-refresh or reset-consumption receipt.
-
-Anthropic reset-grants returns `accountId`, `eligible`, nullable `ineligibleReason`,
-`atLimit`, `grants`, nullable `nextGrantId`, `weeklyResetsAt`, `cooldownUntil`,
-`pendingOperation`, and `journalAvailable`. Grants preserve counts, nullable dates,
-`clears`, `paused`, `usableNow`, `useRequiresLimit` and observed `percentUsed`.
-Pending operation contains operation/grant IDs and timing; it is never an instruction
-to resume spending. Empty grants and unavailable status differ.
+`fiveHour` or `weekly`; this is not a completed-refresh receipt.
 
 Login start/status returns the flow's public URL/device instructions and safe state;
 fields vary by flow. `flowId`, account identity and device code are different.

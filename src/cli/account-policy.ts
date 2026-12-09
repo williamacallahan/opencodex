@@ -4,26 +4,17 @@ import { isValidProviderName } from "../config/provider-name";
 import { resolveCodexAccountTargetFromRows } from "./account-target";
 import { runCatalogAction } from "./catalog-command-result";
 import { serializeManagementJson } from "./json-input";
-import { creditAllReceipt, creditReceipt, grantsSchema, parseDto, poolSchema, record,
+import { creditAllReceipt, creditReceipt, parseDto, poolSchema, record,
   rosterSchema, threshold, thresholdReceipt, remainingQuotaReceipt } from "./account-policy-dto";
 import { CliUsageError, RuntimeApiError, printData, runtimeBaseUrl, runtimeRequest, summaryLines,
   takeFlag, takeOptionWithSyntax, type RuntimeApiDeps } from "./runtime-api";
 
-type Subcommand = "pool" | "auto-switch" | "credits" | "quota-activation" | "anthropic-reset-grants" | "use-remaining";
+type Subcommand = "pool" | "auto-switch" | "credits" | "quota-activation" | "use-remaining";
 const USAGE = "Usage: ocx account pool <provider> [--enabled on|off] [--threshold 0-100] [--strategy NAME] [--sticky 1-100] [--quota-window NAME] [--json]\n"
   + "       ocx account auto-switch openai <status|on|off|inherit|threshold N> --account ID [--json]\n"
   + "       ocx account credits openai <ID on|off|--all on|off> [--json]\n"
   + "       ocx account use-remaining openai ID <on|off|status> [--json]\n"
-  + "       ocx account quota-activation openai ID --window <fiveHour|weekly> <on|off> [--json]\n"
-  + "       ocx account anthropic-reset-grants [ID] [--provider anthropic|anthropic2] [--json]";
-const READ_ERRORS = { no_account: "No matching Anthropic OAuth account.", auth_failed: "Sign in to this Anthropic account again.",
-  upstream_auth_rejected: "Anthropic rejected this account's reset-grant request.",
-  account_changed: "The Anthropic account changed. Refresh its reset-grant status.",
-  credential_unavailable: "OpenCodex could not resolve this Anthropic account's credential.",
-  account_paused: "This account is paused; resume it to read or use its resets.",
-  rate_limited: "Anthropic rate-limited the reset-grant read. Try again later.",
-  upstream_unavailable: "Anthropic did not return the reset-grant status.", ledger_unavailable: "The reset journal is unavailable.",
-  ledger_busy: "The reset journal is busy. No grant was consumed." };
+  + "       ocx account quota-activation openai ID --window <fiveHour|weekly> <on|off> [--json]";
 function usage(): never { throw new CliUsageError("Invalid account policy arguments.", USAGE); }
 function onOff(value: string | undefined): boolean { if (value !== "on" && value !== "off") usage(); return value === "on"; }
 function integer(value: string, min: number): number {
@@ -191,20 +182,6 @@ export async function handleAccountPolicyCommand(sub: Subcommand, args: string[]
     if (rest.includes("--json")) usage();
     if (sub === "pool") return pool(rest, json, deps);
     if (sub === "use-remaining") return useRemaining(rest, json, deps);
-    if (sub !== "anthropic-reset-grants") return codex(sub, rest, json, deps);
-    const selectedProvider = option(rest, "--provider");
-    const provider = selectedProvider ?? "anthropic";
-    if (!isAnthropicInstanceId(provider)) usage();
-    const id = rest.length ? selector(rest.shift()) : undefined;
-    done(rest);
-    const pinned = { ...deps, baseUrl: await runtimeBaseUrl(deps) };
-    // Omission preserves legacy A request syntax; explicit calls verify the echoed instance.
-    const query = new URLSearchParams();
-    if (id) query.set("accountId", id);
-    if (selectedProvider !== undefined) query.set("provider", provider);
-    const result = parseDto(grantsSchema, await request(`/api/anthropic/reset-grants${query.size ? `?${query}` : ""}`, pinned));
-    if (selectedProvider !== undefined || result.provider !== undefined) requireEqual(result.provider, provider);
-    if (id) requireEqual(result.accountId, id);
-    return output(result, json, "Reset-grant status read; no grant was consumed.");
-  }, READ_ERRORS);
+    return codex(sub, rest, json, deps);
+  });
 }

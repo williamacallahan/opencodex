@@ -695,21 +695,6 @@ export function clearAccountQuotaCache(provider?: string): void {
   persistAccountQuotaCache();
 }
 
-/** Drop one account's cached bars and any joined probe so a reset is not ranked from the old window. */
-export function forgetCachedProviderAccountQuota(provider: string, accountId: string): void {
-  // Advisory decision evidence of the same account is a copy of the dropped bars; it must not
-  // keep ranking the account from the pre-reset window while the reread is pending or fails.
-  clearDecisionAccountQuotas(provider, accountId);
-  hydrateAccountQuotaCache();
-  const key = accountCacheKey(provider, accountId);
-  accountQuotaCache.delete(key);
-  lastPersistedAnthropicHeaderQuota.delete(key);
-  for (const flight of [...accountQuotaInflight.keys()]) {
-    if (flight === key || flight.startsWith(key + "\u0000")) accountQuotaInflight.delete(flight);
-  }
-  persistAccountQuotaCache();
-}
-
 /**
  * Resolve a bearer for quota probing without silently adopting a newer global
  * Claude CLI credential into a background multiauth slot.

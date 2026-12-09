@@ -126,9 +126,9 @@ interface AccountHealth {
   rejectedQuotaWindows?: AnthropicQuotaWindow[];
   /** Monotonic fence so an older quota probe cannot erase a newer refusal. */
   cooldownGeneration: number;
-  /** When the refusal was recorded; a reset settled earlier must not lift it. */
+  /** When the refusal was recorded; a usage reading taken earlier must not lift it. */
   recordedAt: number;
-  /** 429 (shared quota) or 403 (entitlement); only a quota refusal can be lifted by a reset grant. */
+  /** 429 (shared quota) or 403 (entitlement); only a quota refusal can be lifted by a fresh reading. */
   refusalStatus: 429 | 403;
   /** Windows a 429 reported as rejected, whatever set the deadline; empty when it named none. */
   refusedQuotaWindows: AnthropicQuotaWindow[];
@@ -285,7 +285,6 @@ type RoutingFacadeSymbol =
   | "settleAnthropicCooldownRecovery"
   | "getAnthropicAccountHealthSnapshot"
   | "clearAnthropicAccountCooldown"
-  | "clearAnthropicAccountCooldownForReset"
   | "clearAnthropicAccountCooldownForReading"
   | "sweepExpiredAnthropicRoutingHealth"
   | "clearAnthropicAccountPoolState"
@@ -450,33 +449,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return cleared;
   }
 
-  /**
-   * Lift a quota cooldown for a reset grant. `claimedAt` is when the claim was first journaled,
-   * before it was sent: a refusal recorded at or after it may already describe the post-reset
-   * account (a tie within one clock tick cannot be ordered, so it stays too). The windows the
-   * grant confirmed cleared must cover every window the refusal named; a refusal that named none
-   * needs both windows cleared, and an entitlement (403) refusal is never lifted by a reset.
-   */
-  function clearAnthropicAccountCooldownForReset(
-    accountId: string,
-    claimedAt: number,
-    clearedWindows: ReadonlySet<AnthropicQuotaWindow>,
-  ): "cleared" | "absent" | "newer" | "uncovered" {
-    const entry = upstreamHealth.get(accountId);
-    if (!entry) return "absent";
-    if (entry.recordedAt >= claimedAt) return "newer";
-    const named = entry.rejectedQuotaWindows?.length ? entry.rejectedQuotaWindows : entry.refusedQuotaWindows;
-    const required: readonly AnthropicQuotaWindow[] = named.length ? named : ["five-hour", "weekly"];
-    if (entry.refusalStatus !== 429 || !required.every(window => clearedWindows.has(window))) {
-      // Kept, but reads that started before the grant are now stale. Move the entry to the same
-      // new generation so a fresh usage read can still recover a 429 quota cooldown.
-      entry.cooldownGeneration = noteAnthropicCooldownMutation(accountId);
-      return "uncovered";
-    }
-    upstreamHealth.delete(accountId);
-    noteAnthropicCooldownMutation(accountId);
-    return "cleared";
-  }
 
   /**
    * Lift a quota cooldown that a usage reading taken at `readAt` disproves: a 429 refusal recorded
@@ -1711,7 +1683,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     instance, affinityResetGeneration: () => affinityResetGeneration, captureAnthropicManualSelectionGeneration, anthropicAccountPoolConfig,
     isAnthropicAccountPoolEnabled, isAnthropicAccountAdmitted, anthropicAdmissionFor, anthropicAutoSwitchThreshold, anthropicAccountAutoSwitchThreshold,
     captureAnthropicCooldownRecovery, settleAnthropicCooldownRecovery, getAnthropicAccountHealthSnapshot,
-    clearAnthropicAccountCooldown, clearAnthropicAccountCooldownForReset, clearAnthropicAccountCooldownForReading, sweepExpiredAnthropicRoutingHealth, clearAnthropicAccountPoolState,
+    clearAnthropicAccountCooldown, clearAnthropicAccountCooldownForReading, sweepExpiredAnthropicRoutingHealth, clearAnthropicAccountPoolState,
     anthropicSessionAffinitySizeForTests, hasAnthropicSessionBinding, getEligibleAnthropicAccounts, hasAnthropicFailoverQuorum,
     forgetAnthropicFailoverQuorum, getAnthropicPoolRetryAfterSeconds, anthropicPoolCooldownError,
     anthropicPoolUsageLimitAfterRefusal, anthropicRetryHasAlternate, pickAlternateAnthropicAccount,
@@ -1787,14 +1759,6 @@ export function getAnthropicAccountHealthSnapshot(
 
 export function clearAnthropicAccountCooldown(accountId: string): boolean {
   return anthropicRoutingFor("anthropic").clearAnthropicAccountCooldown(accountId);
-}
-
-export function clearAnthropicAccountCooldownForReset(
-  accountId: string,
-  claimedAt: number,
-  clearedWindows: ReadonlySet<AnthropicQuotaWindow>,
-): "cleared" | "absent" | "newer" | "uncovered" {
-  return anthropicRoutingFor("anthropic").clearAnthropicAccountCooldownForReset(accountId, claimedAt, clearedWindows);
 }
 
 export function clearAnthropicAccountCooldownForReading(

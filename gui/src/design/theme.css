@@ -23,7 +23,6 @@
 @import "../styles/claude-first-party-bindings.css" layer(legacy);
 @import "../styles/lazycodex-role-models.css" layer(legacy);
 @import "../styles/claude-desktop-picker.css" layer(legacy);
-@import "../styles/anthropic-reset-grants.css" layer(legacy);
 @import "../styles/star-onboarding.css" layer(legacy);
 @import "../styles/sidebar-zoom.css" layer(legacy);
 @import "../styles/protocol-evidence.css" layer(legacy);

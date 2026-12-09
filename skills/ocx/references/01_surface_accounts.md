@@ -8,7 +8,7 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 43.
+Declared capabilities: 42.
 
 ### `ocx account login`
 
@@ -899,24 +899,4 @@ State-changing: yes. JSON mode: `envelope`.
 | `--json` | boolean | Emit the validated task result as one JSON document. |
 
 - Writes only the selected account/window mutation, preserving siblings. Enabling an unavailable window returns conflict; disabling remains allowed.
-- The server may schedule a quota refresh. This does not redeem a reset grant or opt into paid credits.
-
-### `ocx account anthropic-reset-grants`
-
-Usage: `ocx account anthropic-reset-grants [account-id] [--provider anthropic|anthropic2] [--json]`
-
-Read Anthropic reset-grant eligibility and pending status without consuming a grant.
-
-State-changing: no. JSON mode: `envelope`.
-
-| Method | Route |
-|---|---|
-| GET | `/api/anthropic/reset-grants` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--provider` | string | Anthropic OAuth instance: anthropic or anthropic2; omission keeps the legacy Anthropic pool. |
-| `--json` | boolean | Emit the validated task result as one JSON document. |
-
-- Optional identity is the exact Anthropic account ID. Omission delegates active/fallback account choice to the server, not the Codex alias resolver.
-- This GET can refresh access/status information upstream. Empty grants, unavailable status, pending operation and unavailable journal remain distinct. Consume remains a GUI-session-only human handoff; no session acquisition or retry is performed.
+- The server may schedule a quota refresh. This does not opt into paid credits.
