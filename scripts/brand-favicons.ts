@@ -12,14 +12,16 @@
  * Sizes and names here are the ones gui/index.html and docs-site/astro.config.mjs already
  * reference, so nothing on either site has to change to pick these up.
  *
- * --check regenerates into a temporary directory and compares byte for byte, the same contract
- * desktop/scripts/generate-icons.ts has for the app icon set.
+ * --check regenerates into a temporary directory and compares the decoded pixels, allowing one
+ * level of renderer rounding per channel. The committed bytes cannot be the contract: another
+ * librsvg version draws the same mark with antialiased edge pixels one level apart and writes the
+ * PNG with different compression.
  */
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildIco, render } from "./lib/icon-render";
+import { buildIco, decodeRgba, icoImages, render, rgbaImagesMatch } from "./lib/icon-render";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const source = join(repoRoot, "scripts", "brand", "opencodex-mark.svg");
@@ -33,6 +35,18 @@ const FAVICON_SIZES: Record<string, number> = {
 /** The documentation site's .ico, which Starlight names directly, and the sizes it carries. */
 const ICO_OUTPUT = "docs-site/public/favicon.ico";
 const ICO_SIZES = [16, 32, 48];
+
+/** Per-channel difference that two librsvg versions can leave on an unchanged mark. */
+const RENDERER_ROUNDING = 1;
+
+/** Whether a committed favicon shows the same image as a fresh render of it. */
+function sameImage(output: string, fresh: Buffer, committed: Buffer): boolean {
+  const pair = output.endsWith(".ico") ? [icoImages(fresh), icoImages(committed)] : [[fresh], [committed]];
+  const [freshImages, committedImages] = pair as [Buffer[], Buffer[]];
+  if (freshImages.length !== committedImages.length) return false;
+  return freshImages.every((image, index) =>
+    rgbaImagesMatch(decodeRgba(image), decodeRgba(committedImages[index]!), RENDERER_ROUNDING));
+}
 
 /** Scratch files are flat, so a nested output name becomes one path segment. */
 function scratchName(output: string): string {
@@ -81,7 +95,7 @@ function main(): number {
     const drifted = produced.filter(output => {
       const committed = join(repoRoot, output);
       if (!existsSync(committed)) return true;
-      return !readFileSync(join(scratch, scratchName(output))).equals(readFileSync(committed));
+      return !sameImage(output, readFileSync(join(scratch, scratchName(output))), readFileSync(committed));
     });
     if (drifted.length > 0) {
       console.error(`[favicons] these do not match the app icon vector: ${drifted.join(", ")}`);
