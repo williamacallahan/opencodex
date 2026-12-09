@@ -24,9 +24,8 @@ export type { ResponseSpillDirInspection } from "./spill-store";
 export { recoverStaleResponseStateTemps, reclaimAbandonedResponseStateTemps, inspectAbandonedResponseStateTemps, sweepAbandonedResponseStateTemps } from "./state/temp-recovery";
 import { recoverStaleResponseStateTemps } from "./state/temp-recovery";
 export type { ResponseSpillWriteFailureCode, ResponseSpillWriteStatus, ResponseSpillWriteFailureOrigin } from "./state/spill-failure";
-import type { ResponseSpillWriteFailureCode, ResponseSpillWriteStatus, ResponseSpillWriteFailureOrigin } from "./state/spill-failure";
 export { responseAdmissionCountersForTests } from "./state/spill-failure";
-import { admissionCounters, noteSpillWriteFailure, noteSpillWriteSuccess, resetSpillCountersForTests, spillCounters, spillWriteHealth } from "./state/spill-failure";
+import { admissionCounters, resetSpillCountersForTests, spillCounters, spillWriteHealth } from "./state/spill-failure";
 import { loadSnapshotEntry } from "./state/snapshot-codec";
 import { isBodyNonPersistable } from "./state/body-policy";
 export { isBodyNonPersistable, markBodyNonPersistable } from "./state/body-policy";
@@ -55,7 +54,7 @@ const MAX_STORED_RESPONSES = 1_000;
  * moves eviction from the clock to those budgets rather than growing the ceiling.
  */
 export const RESPONSE_TTL_MS = 24 * 60 * 60 * 1_000;
-const SNAPSHOT_DEBOUNCE_MS = 15_000;
+const SNAPSHOT_DEBOUNCE_MS = 2_000;
 const SNAPSHOT_DEBOUNCE_SCALE_FROM_BYTES = 1 * 1024 * 1024;
 const SNAPSHOT_DEBOUNCE_PER_EXTRA_MIB_MS = 21_500;
 /** Continuation state is read only on restart and graceful shutdown flushes synchronously,
