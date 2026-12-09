@@ -47,6 +47,8 @@ export interface AccountQuota {
   resetCredits?: number;
   /** A pooling relay's purchased credit balance (codex-lb), rendered like a Codex seat's credits. */
   codexCredits?: import("../../src/codex/quota-types").CodexCredits;
+  /** Passively observed Claude Code usage-limit reset status (`cedar_ember`). */
+  resetGrant?: import("../../src/providers/quota-types").ProviderQuotaResetGrant;
   updatedAt: number;
 }
 

@@ -75,6 +75,23 @@ export interface ProviderQuotaCreditsUsd {
   unlimited?: boolean;
 }
 
+export interface ProviderQuotaResetGrantItem {
+  id?: string;
+  expiresAt?: number;
+  status?: string;
+}
+
+export interface ProviderQuotaResetGrant {
+  eligible?: boolean;
+  ineligibleReason?: string;
+  remainingCount?: number;
+  totalCount?: number;
+  observedAt: number;
+  validUntil?: number;
+  items?: ProviderQuotaResetGrantItem[];
+  source?: "intercept" | "relay";
+}
+
 export interface ProviderQuota {
   /** Display-only budget windows for which the upstream did not provide a usable entitlement. */
   unknownBudgetWindows?: { label: string; resetAt?: number }[];
@@ -99,6 +116,8 @@ export interface ProviderQuota {
   creditsUsd?: ProviderQuotaCreditsUsd;
   /** Display-only purchased ChatGPT credits of a pooling relay (codex-lb), the Codex seat credits shape. */
   codexCredits?: import("../codex/quota-types").CodexCredits;
+  /** Passively observed Claude Code usage-limit reset status (`cedar_ember`). */
+  resetGrant?: ProviderQuotaResetGrant;
   updatedAt: number;
 }
 

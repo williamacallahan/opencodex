@@ -341,6 +341,32 @@
   color: var(--amber);
 }
 
+.quota-summary-modal-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.quota-summary-modal-meta {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: var(--text-caption);
+}
+
+.quota-summary-accounts-empty {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: var(--text-label);
+}
+
+.quota-summary-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+}
+
 /*
   The combos workspace is a fixed 100dvh shell. With the bar above it, let the shell take
   the remaining height instead of pushing the page 1 bar-height past the viewport.

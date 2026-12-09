@@ -26,6 +26,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
+import { resolveChangedBaseRef } from "./lib/changed-base";
 
 /** True when any changed path is the gui directory or inside it (slash-guarded). */
 function guiPathsChanged(files: string[]): boolean {
@@ -35,18 +36,6 @@ function guiPathsChanged(files: string[]): boolean {
 if (import.meta.main) {
   const repoRoot = resolve(import.meta.dirname, "..");
   const guiDir = join(repoRoot, "gui");
-
-  const hasRef = (ref: string): boolean => {
-    try {
-      const probe = spawnSync("git", ["rev-parse", "--verify", ref], {
-        cwd: repoRoot,
-        stdio: "ignore",
-      });
-      return probe.status === 0;
-    } catch {
-      return false;
-    }
-  };
 
   /** Changed paths for the range, or null when git could not produce them. */
   const diffNames = (range: string): string[] | null => {
@@ -67,7 +56,7 @@ if (import.meta.main) {
   if (process.env.TYPECHECK_FILES !== undefined) {
     files = process.env.TYPECHECK_FILES.split(/\r?\n/).map(f => f.trim()).filter(Boolean);
   } else {
-    const base = ["upstream/dev", "origin/dev", "dev"].find(hasRef);
+    const base = resolveChangedBaseRef({ cwd: repoRoot });
     files = base ? diffNames(`${base}...HEAD`) : null;
   }
 

@@ -27,8 +27,10 @@ trap 'rm -f "$log"' EXIT
 
 # storage-policy and api-usage keep their own fresh-process jobs (see ci.yml);
 # keep them out of this shared pool for the same reason the shards do.
+# Run file-size-ratchet as an `--also` lane under the SAME test-run lock!
 set +e
 bun scripts/test.ts "--changed=${base}" \
+  --also=./tests/ci-workflows/file-size-ratchet.test.ts \
   --path-ignore-patterns='**/api-storage-policy*.test.ts' \
   --path-ignore-patterns='**/api-storage.test.ts' \
   --path-ignore-patterns='**/api-usage.test.ts' 2>&1 | tee "$log"
@@ -36,15 +38,9 @@ status="${PIPESTATUS[0]}"
 set -e
 
 if [ "$status" -ne 0 ] && grep -Eq 'no test files are affected|selected 0 tests across 0 files|No tests found!' "$log" \
-  && ! grep -Eq '^\s*[1-9][0-9]* fail\b' "$log"; then
+  && ! grep -Eq '^\s*[1-9][0-9]* fail\b|\[test\] also-lane .* failed' "$log"; then
   echo "::notice::No test file imports a changed module. gates covered this pull request; the batched dev run is the backstop."
   status=0
-fi
-
-# Read-as-data guards the import graph never selects. The file-size ratchet is
-# the one that most often goes red only after two green pull requests merge.
-if ! bun scripts/test.ts ./tests/ci-workflows/file-size-ratchet.test.ts; then
-  status=1
 fi
 
 exit "$status"

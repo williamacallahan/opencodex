@@ -26,6 +26,7 @@ import AnthropicAccountPoolSettings from "./AnthropicAccountPoolSettings";
 import { LoginHint as LoginHintView } from "../login-url-block";
 import { OpenBrowserPrefToggle } from "../open-browser-pref-toggle";
 import ProviderAccountQuota from "./ProviderAccountQuota";
+import { AnthropicResetGrantBadge, AnthropicResetGrantModal } from "./AnthropicResetGrantBadge";
 import { GrokCouponBadge, GrokResetCouponModal } from "./GrokResetCoupons";
 import type { CodexAccountPoolController } from "../../hooks/useCodexAccountPool";
 import { useGrokResetCoupons } from "../../hooks/useGrokResetCoupons";
@@ -257,6 +258,7 @@ export default function ProviderAuthPanel({
   );
   const grokCoupons = useGrokResetCoupons({ apiBase, accountIds: grokAccountIds, enabled: grokCouponsEnabled });
   const [couponAccount, setCouponAccount] = useState<OAuthAccountRow | null>(null);
+  const [anthropicResetAccountId, setAnthropicResetAccountId] = useState<string | null>(null);
   const isAnthropicPool = isAnthropicInstanceId(item.name) && anthropicInstanceRowShapeMatches(item.name, item);
   const refreshQuota = async () => {
     if (!onRefreshQuota || refreshingQuota) return;
@@ -648,6 +650,13 @@ export default function ProviderAuthPanel({
                         onClick={() => setCouponAccount(account)}
                       />
                     )}
+                    {isAnthropicPool && account.quota?.resetGrant && (
+                      <AnthropicResetGrantBadge
+                        grant={account.quota.resetGrant}
+                        t={t}
+                        onClick={() => setAnthropicResetAccountId(account.id)}
+                      />
+                    )}
                     <button type="button" className="btn btn-ghost btn-sm"
                       onClick={() => void authHandlers.onEditAlias(item.name, "oauth", account.id, account.alias)}>
                       {t("prov.editAlias")}
@@ -689,6 +698,16 @@ export default function ProviderAuthPanel({
                 onClose={() => setCouponAccount(null)}
               />
             )}
+            {(() => {
+              const target = anthropicResetAccountId ? accounts.find(account => account.id === anthropicResetAccountId) : undefined;
+              return target?.quota?.resetGrant ? (
+                <AnthropicResetGrantModal
+                  accountLabel={oauthAccountDisplayLabel(accounts, target, t)}
+                  grant={target.quota.resetGrant}
+                  onClose={() => setAnthropicResetAccountId(null)}
+                />
+              ) : null;
+            })()}
             {accountLoadState === "ready" && loggedIn && accounts.length === 0 && (
               <div className="pwi-auth-state pwi-auth-state--empty">{t("pws.noAccounts")}</div>
             )}

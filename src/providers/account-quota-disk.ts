@@ -20,6 +20,7 @@ import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-
 import type { ProviderQuota, ProviderQuotaWindow } from "./quota-types";
 import type { KiroPersistedQuota, KiroPersistedVerdict } from "./kiro-account-state-disk";
 import { ACCOUNT_QUOTA_TTL_MS, epochMillis, PASSIVE_OBSERVATION_MAX_AGE_MS } from "./quota-wire";
+import { isProviderQuotaResetGrantCurrent, normalizeProviderQuotaResetGrant } from "./quota/anthropic-cedar-ember-parse";
 
 const FILENAME = "provider-account-quota-cache.json";
 
@@ -91,6 +92,13 @@ function retainedAnthropicSnapshot(quota: ProviderQuota, now: number, expired: b
       retained[field] = valid;
       if (expired) hasFutureWindow = true;
     } else delete retained[field];
+  }
+  const normalizedGrant = normalizeProviderQuotaResetGrant(quota.resetGrant);
+  if (normalizedGrant && isProviderQuotaResetGrantCurrent(normalizedGrant, now)) {
+    retained.resetGrant = normalizedGrant;
+    if (expired) hasFutureWindow = true;
+  } else {
+    delete retained.resetGrant;
   }
   return expired && !hasFutureWindow ? null : retained;
 }

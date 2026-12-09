@@ -63,7 +63,62 @@ export function forwardHeadersForUpstream(source: Headers): Headers {
   return headers;
 }
 
-export async function relayToUpstream(req: Request, upstreamBase: string, fetchImpl: typeof fetch = fetch): Promise<Response> {
+const MAX_RELAY_TAP_BYTES = 262_144;
+const RESET_RATE_LIMITS_PATH_RE = /^\/api\/organizations\/[^/]+\/reset_rate_limits$/;
+
+export interface ClaudeRelayedResponseEvent {
+  method: string;
+  path: string;
+  status: number;
+  authorization?: string;
+  bodyText: string;
+}
+
+function shouldTapRelayedResponse(method: string, pathname: string, response: Response): boolean {
+  if (response.status !== 200 || !response.body) return false;
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.includes("json")) return false;
+  const upperMethod = method.toUpperCase();
+  if (upperMethod === "GET" && (pathname === "/api/oauth/usage" || pathname.startsWith("/api/oauth/usage/"))) {
+    return true;
+  }
+  return upperMethod === "POST" && RESET_RATE_LIMITS_PATH_RE.test(pathname);
+}
+
+async function readBoundedTapStream(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string | null> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+export async function relayToUpstream(
+  req: Request,
+  upstreamBase: string,
+  fetchImpl: typeof fetch = fetch,
+  onRelayedResponse?: (event: ClaudeRelayedResponseEvent) => void,
+): Promise<Response> {
   const url = new URL(req.url);
   const target = `${upstreamBase.replace(/\/$/, "")}${url.pathname}${url.search}`;
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
@@ -88,7 +143,21 @@ export async function relayToUpstream(req: Request, upstreamBase: string, fetchI
   upstream.headers.forEach((value, name) => {
     if (!RESPONSE_STRIP_HEADERS.has(name.toLowerCase())) headers.append(name, value);
   });
-  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers });
+  let body: BodyInit | null = upstream.body;
+  if (onRelayedResponse && shouldTapRelayedResponse(req.method, url.pathname, upstream) && upstream.body) {
+    const [clientBody, tapBody] = upstream.body.tee();
+    body = clientBody;
+    const authorization = req.headers.get("authorization") ?? undefined;
+    const method = req.method.toUpperCase();
+    const path = url.pathname;
+    const status = upstream.status;
+    void readBoundedTapStream(tapBody, MAX_RELAY_TAP_BYTES).then(bodyText => {
+      if (bodyText !== null) {
+        onRelayedResponse({ method, path, status, authorization, bodyText });
+      }
+    }).catch(() => {});
+  }
+  return new Response(body, { status: upstream.status, statusText: upstream.statusText, headers });
 }
 
 export interface ClaudeInterceptListenerOptions<T = undefined> {
@@ -102,6 +171,8 @@ export interface ClaudeInterceptListenerOptions<T = undefined> {
    * Consulted for every catalog GET, including ones `route` sends to the native upstream.
    */
   cliCatalog?: (req: Request, kind: CliCatalogKind) => Promise<readonly PickerModelEntry[] | null>;
+  /** Passive observer for relayed JSON responses (usage reset grants); never delays the client stream. */
+  onRelayedResponse?: (event: ClaudeRelayedResponseEvent) => void;
   upstreamBase?: string;
   maxRequestBodySize?: number;
   idleTimeout?: number;
@@ -135,7 +206,7 @@ export function startClaudeInterceptListener<T = undefined>(options: ClaudeInter
           return rewriteCliCatalogResponse(await relayToUpstream(req, upstream, options.fetchImpl), catalog, models);
         }
       }
-      return relayToUpstream(req, upstream, options.fetchImpl);
+      return relayToUpstream(req, upstream, options.fetchImpl, options.onRelayedResponse);
     },
   });
   loopbackOrigin = `http://127.0.0.1:${server.port}`;

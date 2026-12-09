@@ -278,8 +278,6 @@ export function recoverStaleTestTempArtifacts(options: RecoveryOptions = {}): Te
     truncated: false,
   };
   const platform = options.platform ?? process.platform;
-  if (platform !== "win32") return result;
-
   const nowMs = options.nowMs ?? Date.now();
   const isAlive = options.processIsAlive ?? processIsAlive;
   const minimumAgeMs = options.minimumAgeMs ?? TEST_TEMP_RECOVERY_AGE_MS;

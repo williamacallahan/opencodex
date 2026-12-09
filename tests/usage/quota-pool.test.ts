@@ -611,4 +611,56 @@ describe("capacity left per account", () => {
     });
     expect(reportHeadroom(pool, "openai")).toEqual({});
   });
+
+  test("reportHeadroom prefers availability recovery and falls back to eligible account Fable resets", () => {
+    const availabilityMs = NOW + 12 * HOUR;
+    const accountResetMs = NOW + 36 * HOUR;
+    const blockedPool: QuotaPool = {
+      schema: "ocx.quota-pool/1",
+      producer: { version: "0", role: "hub", homeId: "home_x" },
+      generatedAt: new Date(NOW).toISOString(),
+      providers: [{
+        provider: "anthropic",
+        accounts: [{
+          provider: "anthropic", accountRef: "acct_a", label: "oa", displayLabel: "a@example.test",
+          state: "exhausted", remainingPercent: 0, familyRemainingPercent: { "family:fable": 0 },
+          windows: claude(100, 10),
+        }],
+        pooled: {
+          windows: [
+            ...claude(100, 10),
+            { id: "availability:family:fable", kind: "custom", label: "Pool availability (Fable)",
+              scopeModel: "family:fable", source: "estimated", observedAt: new Date(NOW).toISOString(),
+              resetsAt: new Date(availabilityMs).toISOString(), exhausted: true },
+          ],
+          familyRemainingPercent: { "family:fable": 0 },
+        },
+      }],
+    };
+    expect(reportHeadroom(blockedPool, "anthropic").fable).toEqual({ usedPercent: 100, resetAt: availabilityMs });
+
+    const rejectionOnlyPool: QuotaPool = {
+      schema: "ocx.quota-pool/1",
+      producer: { version: "0", role: "hub", homeId: "home_x" },
+      generatedAt: new Date(NOW).toISOString(),
+      providers: [{
+        provider: "anthropic",
+        accounts: [
+          {
+            provider: "anthropic", accountRef: "acct_p", label: "op", displayLabel: "paused@example.test",
+            state: "paused", windows: [{ id: "family:fable", kind: "custom", label: "Fable", scopeModel: "family:fable",
+              source: "measured", observedAt: new Date(NOW - 60_000).toISOString(), resetsAt: new Date(NOW + 2 * HOUR).toISOString(), exhausted: true }],
+          },
+          {
+            provider: "anthropic", accountRef: "acct_a", label: "oa", displayLabel: "a@example.test",
+            state: "exhausted", remainingPercent: 60, familyRemainingPercent: { "family:fable": 0 },
+            windows: [{ id: "family:fable", kind: "custom", label: "Fable", scopeModel: "family:fable",
+              source: "measured", observedAt: new Date(NOW - 60_000).toISOString(), resetsAt: new Date(accountResetMs).toISOString(), exhausted: true }],
+          },
+        ],
+        pooled: { windows: [], familyRemainingPercent: { "family:fable": 0 } },
+      }],
+    };
+    expect(reportHeadroom(rejectionOnlyPool, "anthropic").fable).toEqual({ usedPercent: 100, resetAt: accountResetMs });
+  });
 });

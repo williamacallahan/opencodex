@@ -11,11 +11,14 @@ import {
   rmdirSync,
   rmSync,
   statSync,
+  unlinkSync,
+  utimesSync,
+  watch,
   writeFileSync,
 } from "node:fs";
-import { hostname, tmpdir } from "node:os";
-import { join, posix, win32 } from "node:path";
-import { dlopen, FFIType } from "bun:ffi";
+import { availableParallelism, cpus, hostname, tmpdir } from "node:os";
+import { basename, dirname, join, posix, win32 } from "node:path";
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import type { UserIdentity } from "../src/codex/convergence-types";
 import {
   resolveEffectiveUserIdentity,
@@ -28,11 +31,33 @@ import { openTestRunLockGate, TEST_RUN_LOCK_RELEASE_WAIT_MS, withTestRunLockGate
 export const TEST_RUN_ID_ENV = "OCX_TEST_RUN_ID";
 export const TEST_RUN_LOCK_PATH_ENV = "OCX_TEST_RUN_LOCK_PATH";
 export const TEST_RUN_LOCK_TOKEN_ENV = "OCX_TEST_RUN_LOCK_TOKEN";
+export const TEST_RUN_JOINED_MEMBER_ENV = "OCX_TEST_JOINED_MEMBER";
 export const TEST_RUN_NO_QUEUE_ENV = "OCX_TEST_NO_QUEUE";
+export const TEST_RUN_MAX_CONCURRENCY_ENV = "OCX_TEST_MAX_CONCURRENCY";
 const OWNER_FILE = "owner.json";
 const MEMBERS_DIR = "members";
 const INCOMPLETE_OWNER_GRACE_MS = 10_000;
 const POSIX_PRIVATE_MODE = 0o700;
+const DEFAULT_MIN_SLOTS = 4;
+const DEFAULT_MAX_SLOTS = 8;
+const MAX_WAIT_BACKOFF_MS = 1_000;
+const INITIAL_WAIT_BACKOFF_MS = 50;
+const WAITER_YIELD_STALE_MS = 1_500;
+
+/**
+ * Resolve the bounded semaphore width for concurrent OpenCodex test runners (`W`).
+ * Clamps host core count to `[4, 8]`, or honors `OCX_TEST_MAX_CONCURRENCY` in `[1, 32]`.
+ */
+export function resolveDefaultTestRunSlotCount(env: NodeJS.ProcessEnv = process.env): number {
+  const override = env[TEST_RUN_MAX_CONCURRENCY_ENV]?.trim();
+  if (override && /^\d+$/.test(override)) {
+    const parsed = Number(override);
+    if (Number.isSafeInteger(parsed) && parsed >= 1) return Math.min(32, parsed);
+  }
+  const hostCores = typeof availableParallelism === "function" ? availableParallelism() : cpus().length;
+  const normalized = Number.isFinite(hostCores) && hostCores > 0 ? hostCores : DEFAULT_MIN_SLOTS;
+  return Math.min(DEFAULT_MAX_SLOTS, Math.max(DEFAULT_MIN_SLOTS, normalized));
+}
 
 interface RuntimeDirectoryEntry {
   uid: number;
@@ -76,6 +101,7 @@ export interface TestRunLockOwner {
 
 export interface TestRunLock {
   acquired: boolean;
+  lockPath?: string;
   owner: TestRunLockOwner | null;
   release(): void;
 }
@@ -86,6 +112,7 @@ export interface AcquireTestRunLockOptions {
   lockPath?: string;
   validatedRuntimePath?: boolean;
   joinExistingOwnerToken?: string;
+  maxSlots?: number;
   pollMs?: number;
   maxWaitMs?: number;
   env?: NodeJS.ProcessEnv;
@@ -162,36 +189,73 @@ function machineDiscriminator(hostName: string): string {
   return createHash("sha256").update(normalized).digest("hex").slice(0, 16);
 }
 
+function matchesSlotLockName(base: string, expectedName: string): boolean {
+  if (base === expectedName) return true;
+  const prefix = `${expectedName}.slot-`;
+  if (!base.startsWith(prefix)) return false;
+  return /^\d+$/.test(base.slice(prefix.length));
+}
+
 /**
- * Read a Windows-wrapper-provided lock path without repeating effective-user
- * discovery in every Bun worker. Bare and POSIX runs never trust this environment
- * value. Wrapped Windows paths are constrained to the exact host-specific lock
- * filename and namespace shape; the wrapper remains responsible for resolving
- * and validating the directory.
+ * Read a wrapper-provided lock capability on Windows or POSIX without repeating
+ * directory/semaphore slot discovery in every Bun worker. Missing env on POSIX
+ * degrades cleanly for standalone callers; malformed or partial capabilities fail closed.
  */
 export function resolveInheritedTestRunLock(
   options: ResolveInheritedTestRunLockOptions,
 ): InheritedTestRunLock | undefined {
   if (!options.wrappedRunId) return undefined;
   const platform = options.platform ?? process.platform;
-  if (platform !== "win32") return undefined;
   if (options.env?.[TEST_RUN_NO_QUEUE_ENV] === "1") return undefined;
   const candidate = options.env?.[TEST_RUN_LOCK_PATH_ENV]?.trim();
   const ownerToken = options.env?.[TEST_RUN_LOCK_TOKEN_ENV]?.trim();
+  if (platform !== "win32" && !candidate && !ownerToken) return undefined;
   if (!candidate || !ownerToken) {
     throw new Error("The wrapped Bun test lock capability is incomplete; refusing inherited lock access.");
   }
 
   const expectedName = `opencodex-bun-test-${machineDiscriminator(options.hostName ?? hostname())}.lock`;
+  const tokenValid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ownerToken);
+  if (platform === "win32") {
+    if (
+      !win32.isAbsolute(candidate)
+      || !matchesSlotLockName(win32.basename(candidate), expectedName)
+      || win32.basename(win32.dirname(candidate)) !== "bun-test-locks"
+      || !tokenValid
+    ) {
+      throw new Error("The wrapped Bun test lock capability is invalid; refusing inherited lock access.");
+    }
+    return { lockPath: candidate, ownerToken };
+  }
+  const parent = posix.dirname(candidate);
   if (
-    !win32.isAbsolute(candidate)
-    || win32.basename(candidate) !== expectedName
-    || win32.basename(win32.dirname(candidate)) !== "bun-test-locks"
-    || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ownerToken)
+    !posix.isAbsolute(candidate)
+    || parent === "/"
+    || parent === "."
+    || !matchesSlotLockName(posix.basename(candidate), expectedName)
+    || !tokenValid
   ) {
     throw new Error("The wrapped Bun test lock capability is invalid; refusing inherited lock access.");
   }
   return { lockPath: candidate, ownerToken };
+}
+
+/** Reuse a wrapper-joined worker lock within the same PID across isolated test files. */
+export function tryReuseJoinedTestRunLock(options: {
+  runId: string;
+  lockPath: string;
+  ownerToken: string;
+  pid?: number;
+  env?: NodeJS.ProcessEnv;
+}): TestRunLock | null {
+  const pid = options.pid ?? process.pid;
+  const expectedKey = `${pid}:${options.runId}:${options.lockPath}:${options.ownerToken}`;
+  if ((options.env ?? process.env)[TEST_RUN_JOINED_MEMBER_ENV] !== expectedKey) return null;
+  const current = readOwner(options.lockPath);
+  if (current?.runId === options.runId && current.token === options.ownerToken) {
+    return { acquired: false, lockPath: options.lockPath, owner: current, release() {} };
+  }
+  return null;
 }
 
 /** Resolve once in the wrapper, preserving the no-queue escape hatch as a true no-op. */
@@ -430,12 +494,16 @@ function validProcessStart(value: unknown): value is string {
   );
 }
 
+let cachedLinuxBootId: string | undefined;
+
 /** No wall-clock conversion: btime shifts when the system clock is corrected. */
 function linuxProcessStart(pid: number): string | null {
   try {
+    cachedLinuxBootId ??= readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim().toLowerCase() || undefined;
+    if (!cachedLinuxBootId) return null;
     return parseLinuxTestProcessStart(
       readFileSync(`/proc/${pid}/stat`, "utf8"),
-      readFileSync("/proc/sys/kernel/random/boot_id", "utf8"),
+      cachedLinuxBootId,
     );
   } catch {
     return null;
@@ -465,7 +533,68 @@ export function parseDarwinTestProcessStart(value: string): string | null {
   return `darwin:${date.toISOString().replace(".000Z", "Z")}`;
 }
 
-function darwinProcessStartBatch(pids: readonly number[]): Map<number, string | null> {
+interface DarwinSysctlLib {
+  sysctl(
+    name: ReturnType<typeof ptr>,
+    namelen: number,
+    oldp: ReturnType<typeof ptr>,
+    oldlenp: ReturnType<typeof ptr>,
+    newp: null,
+    newlen: number,
+  ): number;
+}
+
+const DARWIN_CTL_KERN = 1;
+const DARWIN_KERN_PROC = 14;
+const DARWIN_KERN_PROC_PID = 1;
+const DARWIN_KINFO_PROC_BYTES = 648;
+
+let darwinSysctlLib: DarwinSysctlLib | null | undefined;
+
+function darwinSysctlQuery(): DarwinSysctlLib | null {
+  if (darwinSysctlLib !== undefined) return darwinSysctlLib;
+  if (process.arch === "ia32") {
+    darwinSysctlLib = null;
+    return null;
+  }
+  try {
+    darwinSysctlLib = dlopen("/usr/lib/libSystem.B.dylib", {
+      sysctl: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.usize],
+        returns: FFIType.i32,
+      },
+    }).symbols as unknown as DarwinSysctlLib;
+  } catch {
+    darwinSysctlLib = null;
+  }
+  return darwinSysctlLib;
+}
+
+/**
+ * Spawn-free Darwin start identity via sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID).
+ * `ok: true` with `start: null` means the PID does not exist and avoids spawning `/bin/ps`.
+ */
+export function darwinSysctlProcessStart(pid: number): { ok: true; start: string | null } | { ok: false } {
+  const lib = darwinSysctlQuery();
+  if (!lib) return { ok: false };
+  try {
+    const mib = new Int32Array([DARWIN_CTL_KERN, DARWIN_KERN_PROC, DARWIN_KERN_PROC_PID, pid]);
+    const buf = new Uint8Array(DARWIN_KINFO_PROC_BYTES);
+    const sizeOut = new BigUint64Array([BigInt(DARWIN_KINFO_PROC_BYTES)]);
+    const rc = lib.sysctl(ptr(mib), 4, ptr(buf), ptr(sizeOut), null, 0);
+    if (rc !== 0) return { ok: false };
+    if (sizeOut[0] === 0n) return { ok: true, start: null };
+    if (Number(sizeOut[0]) < 16) return { ok: false };
+    const tvSec = new DataView(buf.buffer).getBigInt64(0, true);
+    if (tvSec <= 0n || tvSec > 32_503_680_000n) return { ok: false };
+    const identity = `darwin:${new Date(Number(tvSec) * 1000).toISOString().replace(".000Z", "Z")}`;
+    return validProcessStart(identity) ? { ok: true, start: identity } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function darwinPsProcessStartBatch(pids: readonly number[]): Map<number, string | null> {
   const out = new Map<number, string | null>(pids.map(pid => [pid, null]));
   if (pids.length === 0) return out;
   try {
@@ -484,6 +613,18 @@ function darwinProcessStartBatch(pids: readonly number[]): Map<number, string | 
   } catch {
     /* Unreadable identity keeps the live veto. */
   }
+  return out;
+}
+
+function darwinProcessStartBatch(pids: readonly number[]): Map<number, string | null> {
+  const out = new Map<number, string | null>();
+  const fallback: number[] = [];
+  for (const pid of new Set(pids)) {
+    const direct = darwinSysctlProcessStart(pid);
+    if (direct.ok) out.set(pid, direct.start);
+    else fallback.push(pid);
+  }
+  for (const [pid, start] of darwinPsProcessStartBatch(fallback)) out.set(pid, start);
   return out;
 }
 
@@ -770,13 +911,13 @@ function sameGeneration(lockPath: string, expected: LockGeneration): boolean {
   return current?.dev === expected.dev && current.ino === expected.ino && current.ownerText === expected.ownerText;
 }
 
-function reclaimStaleLock(lockPath: string, expected: LockGeneration): boolean {
-  if (!sameGeneration(lockPath, expected)) return false;
+function retireLockDirectory(lockPath: string, expected: LockGeneration): string | null {
+  if (!sameGeneration(lockPath, expected)) return null;
   const stalePath = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
   try {
     renameSync(lockPath, stalePath);
   } catch (error) {
-    if (["ENOENT", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+    if (["ENOENT", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
     throw error;
   }
   if (!sameGeneration(stalePath, expected)) {
@@ -784,8 +925,7 @@ function reclaimStaleLock(lockPath: string, expected: LockGeneration): boolean {
     // object rather than deleting it or overwriting a newer canonical owner.
     throw new Error("Bun test lock changed during retirement; the displaced directory was preserved.");
   }
-  rmSync(stalePath, { recursive: true });
-  return true;
+  return stalePath;
 }
 
 function ownsLock(lockPath: string, owner: TestRunLockOwner): boolean {
@@ -793,18 +933,102 @@ function ownsLock(lockPath: string, owner: TestRunLockOwner): boolean {
   return current?.runId === owner.runId && current.token === owner.token && current.pid === owner.pid;
 }
 
+interface WaiterTicket {
+  path: string;
+  key: string;
+}
+
+function createWaiterTicket(waitersDir: string, startedAt: number): WaiterTicket | null {
+  const key = `${String(startedAt).padStart(15, "0")}-${String(process.pid).padStart(7, "0")}-${randomUUID()}`;
+  const path = join(waitersDir, key);
+  try {
+    mkdirSync(waitersDir, { recursive: true, mode: POSIX_PRIVATE_MODE });
+    writeFileSync(path, JSON.stringify({ pid: process.pid, ts: startedAt }), { mode: 0o600, flag: "wx" });
+    return { path, key };
+  } catch {
+    return null;
+  }
+}
+
+function removeWaiterTicket(ticket: WaiterTicket | null): void {
+  if (!ticket) return;
+  try { unlinkSync(ticket.path); } catch { /* already gone */ }
+}
+
+function touchWaiterTicket(ticket: WaiterTicket | null): void {
+  if (!ticket) return;
+  try {
+    const now = new Date();
+    utimesSync(ticket.path, now, now);
+  } catch { /* best-effort freshness heartbeat */ }
+}
+
+function shouldYieldToEarlierWaiter(waitersDir: string, ownTicket: WaiterTicket | null): boolean {
+  if (!ownTicket) return false;
+  let files: string[];
+  try {
+    files = readdirSync(waitersDir).sort();
+  } catch {
+    return false;
+  }
+  const now = Date.now();
+  for (const name of files) {
+    if (name >= ownTicket.key) return false;
+    const match = /^(\d+)-0*(\d+)-/.exec(name);
+    if (!match) continue;
+    const pid = Number(match[2]);
+    if (processIsAlive(pid) === false) {
+      try { unlinkSync(join(waitersDir, name)); } catch { /* raced cleanup */ }
+      continue;
+    }
+    const ticketPath = join(waitersDir, name);
+    try {
+      const mtimeMs = statSync(ticketPath).mtimeMs;
+      if (now - mtimeMs < WAITER_YIELD_STALE_MS) return true;
+    } catch {
+      /* disappeared while checking */
+    }
+  }
+  return false;
+}
+
+async function waitForLockChange(watchDir: string, waitMs: number): Promise<void> {
+  if (waitMs <= 0) return;
+  await new Promise<void>(resolve => {
+    let settled = false;
+    let watcher: ReturnType<typeof watch> | undefined;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { watcher?.close(); } catch { /* ignore */ }
+      resolve();
+    };
+    const timer = setTimeout(done, waitMs);
+    try {
+      watcher = watch(watchDir, { persistent: false }, () => done());
+      watcher.on("error", () => {});
+    } catch {
+      /* Fall back cleanly to timed sleep when fs.watch is unavailable (e.g., ENOSPC). */
+    }
+  });
+}
+
+function cleanupRetiredPaths(paths: string[]): void {
+  for (const stalePath of paths.splice(0)) {
+    try { rmSync(stalePath, { recursive: true }); }
+    catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+    }
+  }
+}
+
 /**
- * Acquire the user-scoped, machine-local OpenCodex Bun-test lock.
+ * Acquire a slot from the user-scoped, machine-local OpenCodex Bun-test semaphore.
  *
- * A stable SQLite sibling serializes updated runners' generation transitions.
- * The owner PID makes a lock left by
- * SIGKILL recoverable, while the run ID lets every worker belonging to one bare
- * `bun test --parallel` invocation join the same lock without blocking its siblings.
- * Joiners register their own PIDs so a worker-owned lock remains live if its first
- * worker exits before the rest of the pool. PID liveness is bound to process
- * identity when available. Legacy records and unreadable identities retain the
- * live-PID veto. Old in-flight executables ignore the gate: complete them before
- * upgrading to obtain the updated-runner guarantee.
+ * A stable SQLite sibling (`<base>.gate.sqlite`) serializes generation transitions
+ * across slots `0..maxSlots-1`. Recursive deletion and process identity probing run
+ * outside `BEGIN IMMEDIATE` to eliminate lock convoy contention.
  */
 export async function acquireTestRunLock(options: AcquireTestRunLockOptions): Promise<TestRunLock> {
   const env = options.env ?? process.env;
@@ -814,19 +1038,80 @@ export async function acquireTestRunLock(options: AcquireTestRunLockOptions): Pr
 
   const usesDefaultLockPath = options.lockPath === undefined || options.validatedRuntimePath === true;
   const lockPath = options.lockPath ?? resolveDefaultTestRunLockPath({ env });
+  const slotCount = Number.isInteger(options.maxSlots) && (options.maxSlots ?? 1) > 1
+    ? Math.min(32, options.maxSlots!)
+    : 1;
+  const slotPaths = Array.from({ length: slotCount }, (_, index) => (
+    index === 0 ? lockPath : `${lockPath}.slot-${index}`
+  ));
   const ownerPid = options.ownerPid ?? process.pid;
   const evidence: LockLivenessEvidence = {
     startBatch: options.processStartBatch ?? readTestRunProcessStartBatch,
   };
+  if (options.processStartBatch === undefined && options.joinExistingOwnerToken === undefined && ownerPid === process.pid) {
+    readTestRunProcessStartBatch([ownerPid]);
+  }
   const pollMs = Math.max(1, options.pollMs ?? 5_000);
   const maxWaitMs = Math.max(pollMs, options.maxWaitMs ?? 45 * 60 * 1000);
   // Required path/ACL setup is outside the queue-wait budget, just like default
   // runtime resolution. Keep one SQLite connection across asynchronous polls.
   const gate = openTestRunLockGate(lockPath);
   const startedAt = Date.now();
+  const waitersDir = `${lockPath}.waiters`;
   let announced = false;
+  let ticket: WaiterTicket | null = null;
+  let backoffMs = Math.min(pollMs, INITIAL_WAIT_BACKOFF_MS);
+  const stalePathsToRemove: string[] = [];
 
-  const tryAcquire = (canRetire = true): TestRunLock | "retry" | null => {
+  const claimEmptySlot = (slotPath: string): TestRunLock => {
+    const processStart = processIsAlive(ownerPid) === true ? readStart(evidence, ownerPid) : undefined;
+    const owner: TestRunLockOwner = {
+      version: 1,
+      runId: options.runId,
+      token: randomUUID(),
+      pid: ownerPid,
+      acquiredAt: new Date().toISOString(),
+      ...(processStart ? { processStart } : {}),
+    };
+    const created = (() => {
+      if (readGeneration(slotPath)) throw Object.assign(new Error("Lock already exists."), { code: "EEXIST" });
+      mkdirSync(slotPath, { mode: POSIX_PRIVATE_MODE });
+      return readGeneration(slotPath);
+    })();
+    try {
+      writeFileSync(ownerPath(slotPath), `${JSON.stringify(owner)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    } catch (error) {
+      // No recursive deletion through the current path after publication fails.
+      if (created && sameGeneration(slotPath, created)) {
+        try { rmdirSync(slotPath); }
+        catch (cleanupError) {
+          if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(errorCode(cleanupError))) throw cleanupError;
+        }
+      }
+      throw error;
+    }
+    const acquiredGeneration = readGeneration(slotPath);
+    if (!created || !acquiredGeneration || created.dev !== acquiredGeneration.dev
+      || created.ino !== acquiredGeneration.ino || !ownsLock(slotPath, owner)) {
+      throw new Error("Bun test lock generation changed during owner publication.");
+    }
+    return {
+      acquired: true,
+      lockPath: slotPath,
+      owner,
+      release() {
+        let retired: string | null = null;
+        const released = withTestRunLockGate(lockPath, () => {
+          if (!ownsLock(slotPath, owner)) return;
+          retired = retireLockDirectory(slotPath, acquiredGeneration);
+        }, TEST_RUN_LOCK_RELEASE_WAIT_MS);
+        if (!released) throw new Error("Timed out entering the Bun test lock generation gate during release.");
+        if (retired) cleanupRetiredPaths([retired]);
+      },
+    };
+  };
+
+  const tryAcquire = (): TestRunLock | "retry" | null => {
     if (options.joinExistingOwnerToken !== undefined) {
       const current = readOwner(lockPath);
       if (
@@ -835,7 +1120,7 @@ export async function acquireTestRunLock(options: AcquireTestRunLockOptions): Pr
         && lockIsLive(lockPath, current, evidence)
         && registerMember(lockPath, current, process.pid, evidence)
       ) {
-        return { acquired: false, owner: current, release() {} };
+        return { acquired: false, lockPath, owner: current, release() {} };
       }
       throw new Error(
         "Cannot join the wrapper-owned Bun test lock because its exact live owner no longer matches; "
@@ -843,82 +1128,73 @@ export async function acquireTestRunLock(options: AcquireTestRunLockOptions): Pr
       );
     }
 
-    const owner: TestRunLockOwner = {
-      version: 1,
-      runId: options.runId,
-      token: randomUUID(),
-      pid: ownerPid,
-      acquiredAt: new Date().toISOString(),
-    };
-    try {
-      if (readGeneration(lockPath)) throw Object.assign(new Error("Lock already exists."), { code: "EEXIST" });
-      const processStart = processIsAlive(ownerPid) === true ? readStart(evidence, ownerPid) : undefined;
-      if (processStart) owner.processStart = processStart;
-      mkdirSync(lockPath, { mode: 0o700 });
-      const created = readGeneration(lockPath);
-      try {
-        writeFileSync(ownerPath(lockPath), `${JSON.stringify(owner)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
-      } catch (error) {
-        // No recursive deletion through the current path after publication fails.
-        if (created && sameGeneration(lockPath, created)) {
-          try { rmdirSync(lockPath); }
-          catch (cleanupError) {
-            if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(errorCode(cleanupError))) throw cleanupError;
-          }
+    // Pass 1: let parallel sibling workers of the same run join their coordinator slot.
+    const slotStates: Array<{ slotPath: string; generation: LockGeneration | null; current: TestRunLockOwner | null; live: boolean }> = [];
+    for (const slotPath of slotPaths) {
+      const generation = readGeneration(slotPath);
+      if (!generation) {
+        slotStates.push({ slotPath, generation: null, current: null, live: false });
+        continue;
+      }
+      const current = readOwner(slotPath);
+      const live = current === null ? incompleteOwnerIsRecent(slotPath) : lockIsLive(slotPath, current, evidence);
+      if (current?.runId === options.runId && live) {
+        if (registerMember(slotPath, current, process.pid, evidence)) {
+          return { acquired: false, lockPath: slotPath, owner: current, release() {} };
         }
-        throw error;
+        return "retry";
       }
-      const acquiredGeneration = readGeneration(lockPath);
-      if (!created || !acquiredGeneration || created.dev !== acquiredGeneration.dev
-        || created.ino !== acquiredGeneration.ino || !ownsLock(lockPath, owner)) {
-        throw new Error("Bun test lock generation changed during owner publication.");
-      }
-      return {
-        acquired: true,
-        owner,
-        release() {
-          const released = withTestRunLockGate(lockPath, () => {
-            if (!ownsLock(lockPath, owner)) return;
-            reclaimStaleLock(lockPath, acquiredGeneration);
-          }, TEST_RUN_LOCK_RELEASE_WAIT_MS);
-          if (!released) throw new Error("Timed out entering the Bun test lock generation gate during release.");
-        },
-      };
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") {
-        if (usesDefaultLockPath && ["EACCES", "ENOENT", "EPERM", "EROFS"].includes(code ?? "")) {
-          throw new Error(
-            "Cannot acquire the user-scoped Bun test lock because its validated runtime directory "
-              + "became unavailable or unwritable. Check the effective-user runtime directory and its permissions.",
-            { cause: error },
-          );
-        }
-        throw error;
-      }
+      slotStates.push({ slotPath, generation, current, live });
     }
 
-    const generation = readGeneration(lockPath);
-    const current = readOwner(lockPath);
-    const currentIsLive = current === null
-      ? incompleteOwnerIsRecent(lockPath)
-      : lockIsLive(lockPath, current, evidence);
-    if (current?.runId === options.runId && currentIsLive) {
-      if (registerMember(lockPath, current, process.pid, evidence)) {
-        return { acquired: false, owner: current, release() {} };
+    if (shouldYieldToEarlierWaiter(waitersDir, ticket)) return null;
+
+    // Pass 2: claim a free or stale slot.
+    for (const state of slotStates) {
+      if (state.generation === null) {
+        try {
+          return claimEmptySlot(state.slotPath);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "EEXIST") {
+            if (usesDefaultLockPath && ["EACCES", "ENOENT", "EPERM", "EROFS"].includes(code ?? "")) {
+              throw new Error(
+                "Cannot acquire the user-scoped Bun test lock because its validated runtime directory "
+                  + "became unavailable or unwritable. Check the effective-user runtime directory and its permissions.",
+                { cause: error },
+              );
+            }
+            throw error;
+          }
+          continue;
+        }
       }
-      return "retry";
-    }
-    if (!currentIsLive && generation) {
-      if (!canRetire) throw new Error("Bun test lock changed between retirement and owner publication.");
-      if (reclaimStaleLock(lockPath, generation)) return tryAcquire(false);
+      if (!state.live && state.generation) {
+        const retired = retireLockDirectory(state.slotPath, state.generation);
+        if (!retired) continue;
+        stalePathsToRemove.push(retired);
+        try {
+          return claimEmptySlot(state.slotPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+            throw new Error("Bun test lock changed between retirement and owner publication.");
+          }
+          throw error;
+        }
+      }
     }
     return null;
   };
 
+  const watchDir = dirname(lockPath);
   try {
     for (;;) {
-      const attempt = gate.run(tryAcquire);
+      let attempt: { value: TestRunLock | "retry" | null } | undefined;
+      try {
+        attempt = gate.run(tryAcquire, options.joinExistingOwnerToken !== undefined ? 150 : 0);
+      } finally {
+        cleanupRetiredPaths(stalePathsToRemove);
+      }
       if (attempt?.value === "retry" && Date.now() - startedAt < maxWaitMs) continue;
       if (attempt?.value && attempt.value !== "retry") {
         if (attempt.value.acquired && announced) options.onAcquiredAfterWait?.(Date.now() - startedAt);
@@ -927,16 +1203,54 @@ export async function acquireTestRunLock(options: AcquireTestRunLockOptions): Pr
       const current = readOwner(lockPath);
       if (!announced) {
         announced = true;
+        ticket = createWaiterTicket(waitersDir, startedAt);
         options.onWait?.(current);
       }
-      if (Date.now() - startedAt >= maxWaitMs) {
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= maxWaitMs) {
         const holder = current ? `pid ${current.pid} (run ${current.runId})` : "an initializing runner";
         throw new Error(
           `timed out after ${Math.round(maxWaitMs / 1000)}s waiting for ${holder} to release ${lockPath}; `
           + `set ${TEST_RUN_NO_QUEUE_ENV}=1 only when overlapping test runners are intentional`,
         );
       }
-      await Bun.sleep(pollMs);
+      const stepMs = Math.min(pollMs, backoffMs, Math.max(1, maxWaitMs - elapsedMs));
+      await waitForLockChange(watchDir, stepMs);
+      touchWaiterTicket(ticket);
+      backoffMs = Math.min(pollMs, MAX_WAIT_BACKOFF_MS, backoffMs * 2);
     }
-  } finally { gate.close(); }
+  } finally {
+    removeWaiterTicket(ticket);
+    gate.close();
+  }
+}
+
+/**
+ * Serialize only tests that contend on a shared machine-global resource (such as localhost:54545),
+ * keeping parallel test runner slots unlocked for disjoint suites.
+ */
+export async function withExclusiveTestResourceLock<T>(
+  resourceName: string,
+  action: () => Promise<T> | T,
+  options: { env?: NodeJS.ProcessEnv; maxWaitMs?: number } = {},
+): Promise<T> {
+  const baseEnv = options.env ?? process.env;
+  const runtimeDir = dirname(resolveDefaultTestRunLockPath({ env: baseEnv }));
+  const discriminator = machineDiscriminator(hostname());
+  const slug = resourceName.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "resource";
+  const lockPath = join(runtimeDir, `opencodex-test-resource-${slug}-${discriminator}.lock`);
+  const lock = await acquireTestRunLock({
+    runId: `${slug}-${randomUUID()}`,
+    lockPath,
+    validatedRuntimePath: true,
+    maxSlots: 1,
+    pollMs: 250,
+    maxWaitMs: options.maxWaitMs ?? 120_000,
+    env: { ...baseEnv, [TEST_RUN_NO_QUEUE_ENV]: undefined },
+  });
+  try {
+    return await action();
+  } finally {
+    lock.release();
+  }
 }
