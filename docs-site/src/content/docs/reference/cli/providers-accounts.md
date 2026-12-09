@@ -438,7 +438,7 @@ The preference persists across restarts until turned off; original threshold set
 stored and resume applying when it is disabled. It does not select an account itself or override
 round-robin scheduling, manual/automatic pause, entitlement checks, reauthentication, or upstream
 cooldowns. Paid-credit permission remains a separate setting; enabling this never opts an account
-into credits or redeems a reset grant. The default-on main hard lock still refuses at 100%.
+into credits. The default-on main hard lock still refuses at 100%.
 
 `GET /api/codex-auth/accounts/use-remaining?id=<account-id>` reads the live policy.
 `PUT /api/codex-auth/accounts/use-remaining` accepts `{ id, useRemainingQuota: boolean }`.

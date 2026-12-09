@@ -1,5 +1,10 @@
 # Default-on (opt-out) telemetry and the opencodex.me usage dashboard
 
+**Outcome (this fork): removed.** This deployment fork does not run upstream's anonymous telemetry. The
+client, consent dialog, settings panel, profile card, Windows installer page, collector and docs were
+removed in `2df5f7d816`, `4e7301efa2` and `50504bbe2f` (merged as `9b75d7427f`). The plan below is the
+upstream design, kept as a record; do not rebuild it here.
+
 ## Objective and scope
 
 Add anonymous, default-on (opt-out) product telemetry to the opencodex proxy and a public, project-wide

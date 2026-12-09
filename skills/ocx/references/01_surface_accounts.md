@@ -878,7 +878,7 @@ State-changing: yes. JSON mode: `envelope`.
 | `--json` | boolean | Emit the validated task result as one JSON document. |
 
 - Requires explicit operator on/off intent. Showing credit balances does not grant paid-use permission; no login/quota failure auto-enables it.
-- One/all shapes are exclusive. Strict selected-runtime account resolution refuses ambiguity/unavailable roster; the response owns the applied set. It never consumes a reset grant.
+- One/all shapes are exclusive. Strict selected-runtime account resolution refuses ambiguity/unavailable roster; the response owns the applied set.
 
 ### `ocx account quota-activation`
 

@@ -341,7 +341,7 @@ const guarded = [
   ["/api/codex/desktop-compatibility/runtime", { action: "observe", confirmed: true }, "local_dashboard_confirmation_required"],
   ["/api/codex/desktop-compatibility/settings", { startOnProxyStart: false, revision: "a".repeat(64), confirmed: true }, "local_dashboard_confirmation_required"],
 ] as const;
-test("remembered admission reaches and refuses all seven consent routes even with trusted loopback ingress", async () => {
+test("remembered admission reaches and refuses every consent route even with trusted loopback ingress", async () => {
   const device = await remember("http://127.0.0.1:10100");
   for (const [path, body, code] of guarded) {
     const response = await dispatch(deviceRequest(device, path, { body }), {}, true);
