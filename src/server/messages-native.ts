@@ -1072,6 +1072,8 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         rebuildFor(rotated);
         response = await send("key-401");
       }
+      // The billing loop above consumed this response; only a later loop may hand it a new refusal.
+      const billingLoopResponse = response;
       if (pass === 0) retryPolicy = oauthBinding ? undefined : rateLimitRetryPolicyFor(activeProvider);
       // A refusal this proxy synthesized for a reset replay is not a provider rate limit.
       while (
@@ -1112,7 +1114,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       if (wasAccountAutoPaused(response) && autoPauseMoves < 3) continue;
       if (distributedResponseOwnsKey && (
         (billingRecoveryActive && [401, 429].includes(response.status))
-        || (activeProvider.adapter === "anthropic" && hasKeyPoolFailover(activeProvider) && [400, 402].includes(response.status))
+        || (activeProvider.adapter === "anthropic" && hasKeyPoolFailover(activeProvider) && [400, 402].includes(response.status) && response !== billingLoopResponse)
       )) continue;
       if (!activeProvider._apiKeyAttempt?.distributed || !distributedResponseOwnsKey
         || (response.status !== 401 && response.status !== 429) || pass + 1 >= recoveryPasses) break;

@@ -393,7 +393,7 @@ for (const lane of ["native", "translated"] as const) describe(`${lane} Anthropi
     expect(getKeyCooldownUntil("anth", "k1")).not.toBeNull();
     const failover = [...logs.lines("info"), ...logs.lines("warn")];
     expect(failover).toContain("[key-failover] anth: credit-balance refusal on key k0; rotating to key k1");
-    expect(failover.some(line => line.startsWith("[key-failover] anth: all 2 keys in cooldown after credit-balance refusal"))).toBe(true);
+    expect(failover.filter(line => line.startsWith("[key-failover] anth: all 2 keys in cooldown after credit-balance refusal"))).toHaveLength(1);
   });
 
   for (const keys of [0, 1]) test(`${keys === 0 ? "an empty pool" : "a single key"} does not rotate or cool on billing`, async () => {
