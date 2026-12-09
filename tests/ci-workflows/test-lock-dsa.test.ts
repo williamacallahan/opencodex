@@ -178,7 +178,7 @@ test("--also planning, skip-recovery sandbox, and shared .noindex cache helpers 
   expect(shared).toBeDefined();
   if (shared) {
     expect(shared).toContain("bun-transpiler-cache.noindex");
-    expect(statSync(shared).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") expect(statSync(shared).mode & 0o777).toBe(0o700);
   }
   expect(resolveSharedTranspilerCacheDir({ BUN_RUNTIME_TRANSPILER_CACHE_PATH: "" })).toBeUndefined();
 
@@ -193,7 +193,7 @@ test("--also planning, skip-recovery sandbox, and shared .noindex cache helpers 
 test("tryReuseJoinedTestRunLock reuses same-PID joined lock and rejects mismatched PID, token, or owner", async () => {
   const dir = makeScratchDir("ocx-reuse-join-");
   const lockPath = join(dir, "opencodex-bun-test-reuse.lock");
-  const owner = await acquireTestRunLock({ runId: "reuse-run", lockPath, pollMs: 10, maxWaitMs: 2_000 });
+  const owner = await acquireTestRunLock({ runId: "reuse-run", lockPath, pollMs: 10, maxWaitMs: 2_000, env: {} });
   try {
     const token = owner.owner!.token;
     const key = `${process.pid}:reuse-run:${lockPath}:${token}`;
