@@ -6,6 +6,7 @@ import Combos from "../src/pages/Combos";
 import { LanguageProvider } from "../src/i18n/provider";
 import { clearClientResourceStoresForTests } from "../src/client-resource";
 import { writeSessionListCache } from "../src/session-list-cache";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
 /**
  * WP3 (devlog/_fin/260730_gui_hydration_loading_unify/020_page_migration.md).
@@ -19,7 +20,9 @@ import { writeSessionListCache } from "../src/session-list-cache";
  * ledger for WP3.
  */
 
-const read = (path: string) => Bun.file(new URL(path, import.meta.url)).text();
+const read = (path: string) => path.endsWith("/pages/Models.tsx")
+  ? readModelsPageSource()
+  : Bun.file(new URL(path, import.meta.url)).text();
 
 /**
  * Pages name their local state binding differently (`state`, `loadState`, `logsState`), so match
@@ -33,7 +36,7 @@ const usesField = (source: string, field: string): boolean =>
 const MIGRATED = [
   { name: "Grok", file: "../src/pages/Grok.tsx" },
   { name: "Subagents", file: "../src/pages/Subagents.tsx" },
-  { name: "Combos", file: "../src/pages/Combos.tsx" },
+  { name: "Combos", file: "../src/pages/Combos.tsx", dataFile: "../src/pages/use-combos-page.ts" },
   { name: "Usage", file: "../src/pages/Usage.tsx", resourceFile: "../src/components/v2-usage/use-usage-report.ts" },
   { name: "Startup", file: "../src/pages/Startup.tsx" },
   { name: "Logs", file: "../src/pages/Logs.tsx" },
@@ -41,7 +44,7 @@ const MIGRATED = [
   { name: "ClaudeCode", file: "../src/pages/ClaudeCode.tsx" },
   { name: "ClaudeDesktop", file: "../src/pages/ClaudeDesktop.tsx" },
   { name: "Storage", file: "../src/pages/Storage.tsx" },
-  { name: "ApiKeys", file: "../src/pages/ApiKeys.tsx" },
+  { name: "ApiKeys", file: "../src/pages/ApiKeys.tsx", dataFile: "../src/pages/use-api-keys-data.ts" },
   { name: "Models", file: "../src/pages/Models.tsx" },
   { name: "CodexSetPrompt", file: "../src/pages/codex-set-prompt.tsx" },
 ] as const;
@@ -50,7 +53,10 @@ test("every migrated surface subscribes through the shared resource layer", asyn
   for (const surface of MIGRATED) {
     const source = await read(surface.file);
     if ("resourceFile" in surface) expect(source, surface.name).toContain("useUsageReport(");
-    expect("resourceFile" in surface ? await read(surface.resourceFile) : source, surface.name).toContain("useDataSurface");
+    const resourceSource = "resourceFile" in surface
+      ? await read(surface.resourceFile)
+      : "dataFile" in surface ? await read(surface.dataFile) : source;
+    expect(resourceSource, surface.name).toContain("useDataSurface");
   }
 });
 

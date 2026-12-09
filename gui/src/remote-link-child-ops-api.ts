@@ -89,11 +89,12 @@ export function parseChildJob(value: unknown): ChildJobView {
     trigger: value.trigger === "auto" ? "auto" : "manual",
     restart: member(["none", "app-server", "codex"] as const, value.restart) ?? "none",
     state: member(["queued", "running", "done"] as const, value.state) ?? "running",
-    items: value.items.filter(isRecord).map(raw => {
+    items: value.items.flatMap(raw => {
+      if (!isRecord(raw)) return [];
       const sync = isRecord(raw.sync) ? { state: text(raw.sync.state) ?? "failed", reason: text(raw.sync.reason) } : null;
       const restart = isRecord(raw.restart) ? { requested: text(raw.restart.requested) ?? "app-server", outcome: text(raw.restart.outcome) ?? "" } : null;
-      return { linkId: text(raw.linkId) ?? "", alias: text(raw.alias) ?? "", state: text(raw.state) ?? "failed",
-        reason: text(raw.reason), hint: text(raw.hint), fromVersion: text(raw.fromVersion), toVersion: text(raw.toVersion), sync, restart };
+      return [{ linkId: text(raw.linkId) ?? "", alias: text(raw.alias) ?? "", state: text(raw.state) ?? "failed",
+        reason: text(raw.reason), hint: text(raw.hint), fromVersion: text(raw.fromVersion), toVersion: text(raw.toVersion), sync, restart }];
     }),
   };
 }

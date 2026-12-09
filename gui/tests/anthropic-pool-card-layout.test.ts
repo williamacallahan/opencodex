@@ -15,6 +15,10 @@ const tsxUrl = new URL(
   "../src/components/provider-workspace/AnthropicAccountPoolSettings.tsx",
   import.meta.url,
 );
+const tuningUrl = new URL(
+  "../src/components/provider-workspace/AnthropicPoolTuning.tsx",
+  import.meta.url,
+);
 
 /** Strip comments so no assertion can pass on prose that quotes a value. */
 function withoutComments(css: string): string {
@@ -84,7 +88,8 @@ test("the help line inside the threshold field is not indented twice", async () 
 });
 
 test("the component styles the warning and the field by class, not inline", async () => {
-  const tsx = await Bun.file(tsxUrl).text();
+  // The card is split: the tuning fields (threshold, strategy, window) render in their own file.
+  const tsx = (await Bun.file(tsxUrl).text()) + (await Bun.file(tuningUrl).text());
 
   expect(tsx).toContain('className="card-sub anthropic-pool-card__notice"');
   expect(tsx).toContain('className="field anthropic-pool-card__field"');

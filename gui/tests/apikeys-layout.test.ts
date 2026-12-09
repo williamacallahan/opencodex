@@ -41,6 +41,7 @@ test("ApiKeys uses workspace shell (no classic layout toggle)", async () => {
 test("ApiKeys workspace avoids nested main and stacks via container query", async () => {
   const src = await Bun.file(new URL("../src/components/apikeys-workspace/ApiKeysWorkspace.tsx", import.meta.url)).text();
   const page = await Bun.file(new URL("../src/pages/ApiKeys.tsx", import.meta.url)).text();
+  const data = await Bun.file(new URL("../src/pages/use-api-keys-data.ts", import.meta.url)).text();
   const css = await Bun.file(new URL("../src/styles-apikeys-workspace.css", import.meta.url)).text();
 
   expect(src).toContain('<section className="apikeys-workspace-main"');
@@ -54,9 +55,9 @@ test("ApiKeys workspace avoids nested main and stacks via container query", asyn
   expect(page).toContain("creatingRef");
   expect(page).toContain("if (creatingRef.current) return false");
   // Cold paint: seed Endpoints from apiBase only when it has a usable origin/host.
-  expect(page).toContain("seedEndpointsFromApiBase");
-  expect(page).toContain("DEFAULT_ENDPOINTS");
-  expect(page).toContain("if (!url.host) return DEFAULT_ENDPOINTS");
+  expect(data).toContain("seedEndpointsFromApiBase");
+  expect(data).toContain("DEFAULT_ENDPOINTS");
+  expect(data).toContain("if (!url.host) return DEFAULT_ENDPOINTS");
 
   expect(css).toContain("container-name: apikeys-workspace");
   expect(css).toContain("container-type: inline-size");
@@ -69,7 +70,7 @@ test("ApiKeys workspace avoids nested main and stacks via container query", asyn
 
 test("ApiKeys workspace keeps endpoint, generate, models, and usage panels", async () => {
   const src = await apiKeysSources();
-  const page = await Bun.file(new URL("../src/pages/ApiKeys.tsx", import.meta.url)).text();
+  const page = await Bun.file(new URL("../src/pages/use-api-keys-data.ts", import.meta.url)).text();
   const workspace = await Bun.file(new URL("../src/components/apikeys-workspace/ApiKeysWorkspace.tsx", import.meta.url)).text();
 
   expect(src).toContain("ApiKeysEndpointsPanel");

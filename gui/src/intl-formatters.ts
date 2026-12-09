@@ -48,7 +48,7 @@ const QUOTA_DATE_TIME_WITH_YEAR_OPTIONS: Intl.DateTimeFormatOptions = {
 
 const dateFormatters = new Map<string, Intl.DateTimeFormat>();
 
-function cachedDateFormatter(locale: string | undefined, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+export function cachedDateFormatter(locale: string | undefined, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
   const key = cacheKey(locale, options);
   let fmt = dateFormatters.get(key);
   if (!fmt) {

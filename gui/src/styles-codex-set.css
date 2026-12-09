@@ -190,6 +190,19 @@
   gap: 8px;
   margin-top: 12px;
 }
+/* An inline confirmation as a non-modal <dialog open>: undo the UA dialog box (absolute
+   position, centering margins, border, fill and fit-content sizing) so it flows like the notice. */
+dialog.codex-set-custom__confirm {
+  position: static;
+  inset: auto;
+  width: auto;
+  height: auto;
+  max-height: none;
+  margin-inline: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
 
 .codex-set-custom__deleted {
   display: flex;
@@ -481,4 +494,18 @@
   flex-shrink: 0;
   white-space: nowrap;
   font-weight: normal;
+}
+
+/* The discard prompt is a native non-modal <dialog open>; drop the UA box so it stays an inline row. */
+dialog.codex-set-custom-dialog__discard {
+  position: static;
+  inset: auto;
+  margin: 16px 0 0;
+  padding: 0;
+  border: 0;
+  width: auto;
+  max-width: none;
+  height: auto;
+  background: transparent;
+  color: inherit;
 }

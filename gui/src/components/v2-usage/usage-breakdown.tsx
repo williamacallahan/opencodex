@@ -3,7 +3,7 @@ import { TokenBreakdown } from "../token-breakdown";
 import type { TokenBreakdownSource } from "../../../../src/usage/token-breakdown";
 import type { Locale, TFn } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
-import { formatEstimatedUsdValue as formatUsdEstimate } from "../../intl-formatters";
+import { cachedNumberFormat, formatEstimatedUsdValue as formatUsdEstimate } from "../../intl-formatters";
 import { formatProviderDisplayName } from "../../provider-icons";
 import { modelLabel } from "../../model-display";
 import { IconSearch } from "../../icons";
@@ -290,7 +290,7 @@ export function UsageClientAddressesTable({
     <p className="m-0 text-xs text-fg-muted">
       {unattributedRequests === 1
         ? t("usageV2.clientIpUnrecordedOne")
-        : t("usageV2.clientIpUnrecorded", { count: new Intl.NumberFormat(locale).format(unattributedRequests) })}
+        : t("usageV2.clientIpUnrecorded", { count: cachedNumberFormat(locale).format(unattributedRequests) })}
     </p>
   ) : null;
 
@@ -441,7 +441,7 @@ export function UsageProvidersTable({ providers, locale, t }: { providers: Usage
  * (React Bits Pro dashboard-5) with the exact counts beside each swatch.
  */
 export function UsageCoveragePanel({ summary, locale, t }: { summary: UsageSummaryTotals; locale: Locale; t: TFn }) {
-  const number = new Intl.NumberFormat(locale);
+  const number = cachedNumberFormat(locale);
   const total = Math.max(1, summary.requests);
   // Measured = reported + estimated; whatever the two do not explain stays inside "measured".
   const otherMeasured = Math.max(0, summary.measuredRequests - summary.reportedRequests - summary.estimatedRequests);

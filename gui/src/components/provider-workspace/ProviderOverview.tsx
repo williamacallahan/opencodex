@@ -10,16 +10,18 @@ import { TokenBreakdown } from "../token-breakdown";
 import { IconAlert, IconCheck } from "../../icons";
 import { binProviderStatus, usesUnverifiedVertexCredentials, type WorkspaceItem } from "../../provider-workspace/catalog";
 import { formatRequestCount, formatTokenCount } from "../../provider-workspace/usage";
-import { modelVisible } from "../../model-visibility";
-import { discoveryFailureLabel, type ModelRow } from "../../pages/models-shared";
+import type { ModelRow } from "../../pages/models-shared";
 import type { ProviderQuotaReportView } from "../../provider-workspace/report";
 import type { AccountQuotaReading, ProviderUsageTotals } from "./types";
-import { authModeLabel } from "./ProviderRail";
+import { authModeLabel } from "../../provider-workspace/rail-labels";
 import type { ProviderUpdateCallback } from "./types";
 import ProviderCurrentQuota from "./ProviderCurrentQuota";
 import type { CatalogPreset } from "../provider-catalog/provider-presets";
 import ProviderSponsor from "./ProviderSponsor";
-import ProviderCompletionTest, { type CompletionProbeStatus } from "./ProviderCompletionTest";
+import ProviderAuthSummary from "./ProviderAuthSummary";
+import ProviderFirstResponse from "./ProviderFirstResponse";
+import ProviderOverviewNotes from "./ProviderOverviewNotes";
+import ProviderCompletionTest from "./ProviderCompletionTest";
 import { useProviderProbeState, type ProviderProbeController } from "./use-provider-probe-state";
 
 type ConnectionTestResult = {
@@ -37,9 +39,11 @@ type ConnectionTestState = {
   result: ConnectionTestResult | null;
 };
 
+const EMPTY_MODELS: string[] = [];
+
 export default function ProviderOverview({
   item, preset, usageTotals, quotaReport, currentQuotaReading, onRefreshQuota, oauthEmail, activeQuotaCredentialId, currentAccountLabel, oauth,
-  apiBase, connectionIdentity, probeController, availableModels = [], selectedModels, modelRows, modelRowsReady = false,
+  apiBase, connectionIdentity, probeController, availableModels = EMPTY_MODELS, selectedModels, modelRows, modelRowsReady = false,
   modelsLoading = false, modelsLoadFailed = false, onRetryModels, onOpenAccounts, onOpenModelsTab, onOpenModels, onOpenConnect,
   onEditSettings, onViewUsage, onUpdateProvider,
   onCreateJevAuto,
@@ -106,13 +110,6 @@ export default function ProviderOverview({
   const connectionAbortRef = useRef<{ key: string; controller: AbortController } | null>(null);
   const testingConnection = connectionTest?.key === connectionProbeKey && connectionTest.testing;
   const connectionResult = connectionTest?.key === connectionProbeKey ? connectionTest.result : null;
-  const configuredModels = [
-    ...new Set([
-      ...(item.models ?? []),
-      ...(item.defaultModel ? [item.defaultModel] : []),
-    ]),
-  ];
-
   useEffect(() => {
     return () => {
       if (connectionAbortRef.current?.key === connectionProbeKey) {
@@ -168,89 +165,6 @@ export default function ProviderOverview({
     : connectionResult?.ok === true
       ? (connectionResult.message || t("pws.connectionOk"))
       : (connectionResult?.error || t("pws.connectionFailed"));
-  const providerStepState = item.disabled === true
-    ? "disabled"
-    : needsAttention
-      ? "needs-attention"
-      : needsOAuthLogin
-        ? "needs-login"
-        : effectiveStatus === "needs-setup" || effectiveStatus === "unverified"
-          ? "needs-setup"
-          : "saved";
-  const providerStepText = providerStepState === "disabled"
-    ? t("pws.firstResponse.providerDisabled")
-    : providerStepState === "needs-attention"
-      ? t("pws.firstResponse.providerNeedsAttention")
-      : providerStepState === "needs-login"
-        ? t("pws.firstResponse.providerNeedsLogin")
-        : providerStepState === "needs-setup"
-          ? t(vertexUnverified ? "pws.vertexSavedUnverified" : "pws.firstResponse.providerNeedsSetup")
-          : t("pws.firstResponse.providerSaved");
-
-  const providerRows = (modelRows ?? []).filter(row => row.provider === item.name);
-  const enabledRows = providerRows.filter(row =>
-    modelVisible({ [item.name]: selectedModels ?? [] }, item.name, row.id, row.native === true, row.disabled),
-  );
-  const snapshotReady = modelRows !== undefined && modelRows !== null && modelRowsReady;
-  // Once the model snapshot has settled, its rows are authoritative for whether initial
-  // selection is still pending: /api/config is not re-read when discovery finishes without an
-  // open registration notice, so a stale item.initialModelSelection.status === "pending" must
-  // not override a ready snapshot whose rows have already cleared initialSelectionPending.
-  const isPending = snapshotReady
-    ? providerRows.some(row => row.initialSelectionPending === true)
-    : item.initialModelSelection?.status === "pending";
-  const discoveryFailure = item.liveModels !== false && item.discovery?.status === "failed"
-    ? item.discovery
-    : undefined;
-  const modelsStepState = modelsLoading
-    ? "loading"
-    : modelsLoadFailed
-      ? "failed"
-      : discoveryFailure && (!snapshotReady || isPending || enabledRows.length === 0)
-        ? "failed"
-        : isPending
-          ? "pending"
-          : snapshotReady
-            ? enabledRows.length > 0
-              ? (discoveryFailure ? "ready-discovery-failed" : "ready")
-              : (providerRows.length > 0 || item.initialModelSelection?.status === "all-off")
-                ? "all-off"
-                : configuredModels.length > 0
-                  ? "configured"
-                  : "empty"
-            : item.initialModelSelection?.status === "all-off"
-              ? "all-off"
-              : configuredModels.length > 0 || availableModels.length > 0
-                ? "configured"
-                : "empty";
-  const modelsStepText = modelsStepState === "loading"
-    ? t("pws.firstResponse.modelsLoading")
-    : modelsStepState === "failed"
-      ? (discoveryFailure ? discoveryFailureLabel(t, discoveryFailure) : t("pws.firstResponse.modelsFailed"))
-      : modelsStepState === "pending"
-        ? t("pws.firstResponse.modelsPending")
-        : modelsStepState === "ready-discovery-failed"
-          ? t("pws.firstResponse.modelsReadyDiscoveryFailed", { count: enabledRows.length })
-          : modelsStepState === "ready"
-            ? t("pws.firstResponse.modelsReady", { count: enabledRows.length })
-            : modelsStepState === "all-off"
-              ? t("pws.firstResponse.modelsAllOff")
-              : modelsStepState === "configured"
-                ? t("pws.firstResponse.modelsConfigured", { count: configuredModels.length || availableModels.length })
-                : t("pws.firstResponse.modelsEmpty");
-  const probeStepState: CompletionProbeStatus = completionProbe?.status ?? "untested";
-  const reverifyPending = probeStepState === "untested" && reverifyModel !== null;
-  const probeStepText = probeStepState === "testing"
-    ? t("pws.testing")
-    : probeStepState === "ok"
-      ? t("pws.firstResponse.probeOk", { model: completionProbe?.model ?? "" })
-      : probeStepState === "failed"
-        ? t("pws.firstResponse.probeFailed", { model: completionProbe?.model ?? "" })
-        : probeStepState === "not-applicable"
-          ? t("pws.completion.notApplicable")
-          : reverifyPending
-            ? t("pws.firstResponse.probeReverify", { model: reverifyModel })
-            : t("pws.firstResponse.probeUntested");
   const displayEmail = isAnthropicInstanceId(item.name) && anthropicInstanceRowShapeMatches(item.name, item) ? undefined : oauthEmail;
   const currentClaudeAccount = isAnthropicInstanceId(item.name) && anthropicInstanceRowShapeMatches(item.name, item) ? currentAccountLabel : undefined;
   const openModelsAction = onOpenModelsTab ?? onOpenModels;
@@ -289,71 +203,24 @@ export default function ProviderOverview({
             <dd>{item.defaultModel ?? <span className="muted">—</span>}</dd>
           </div>
         </dl>
-        <div className="pws-first-response" aria-label={t("pws.firstResponse.title")}>
-          <div className="pws-first-response-row" data-first-response-step="provider" data-step-state={providerStepState}>
-            <span className="pws-first-response-label">{t("pws.firstResponse.stepProvider")}</span>
-            <span className={providerStepState === "saved" ? "pws-status-ok" : "pws-status-warn"}>
-              {providerStepText}
-            </span>
-          </div>
-          <div className="pws-first-response-row" data-first-response-step="models" data-step-state={modelsStepState}>
-            <span className="pws-first-response-label">{t("pws.firstResponse.stepModels")}</span>
-            <span className={
-              modelsStepState === "ready"
-                ? "pws-status-ok"
-                : modelsStepState === "failed" || modelsStepState === "all-off" || modelsStepState === "empty" || modelsStepState === "ready-discovery-failed"
-                  ? "pws-status-warn"
-                  : "muted"
-            }>
-              {modelsStepText}
-            </span>
-            {modelsStepState === "failed" && onRetryModels && (
-              <button type="button" className="link-btn" onClick={onRetryModels}>
-                {t("common.retry")}
-              </button>
-            )}
-            {openModelsAction && (
-              <button type="button" className="link-btn" onClick={openModelsAction}>
-                {t("pws.firstResponse.openProviderModels")}
-              </button>
-            )}
-          </div>
-          <div className="pws-first-response-row" data-first-response-step="clients" data-step-state="info">
-            <span className="pws-first-response-label">{t("pws.firstResponse.stepClients")}</span>
-            <span className="muted">{t("pws.firstResponse.clientStep", { provider: item.name })}</span>
-            {onOpenConnect && (
-              <button type="button" className="link-btn" onClick={onOpenConnect}>
-                {t("pws.firstResponse.openConnect")}
-              </button>
-            )}
-          </div>
-          <div
-            className="pws-first-response-row"
-            data-first-response-step="probe"
-            data-step-state={probeStepState}
-            {...(reverifyPending ? { "data-reverify-pending": "true" } : {})}
-          >
-            <span className="pws-first-response-label">{t("pws.firstResponse.stepProbe")}</span>
-            <span className={
-              probeStepState === "ok"
-                ? "pws-status-ok"
-                : probeStepState === "failed" || reverifyPending
-                  ? "pws-status-warn"
-                  : "muted"
-            }>
-              {probeStepText}
-            </span>
-          </div>
-          <div className="pws-first-response-row" data-first-response-step="disconnect" data-step-state="info">
-            <span className="pws-first-response-label">{t("pws.firstResponse.stepDisconnect")}</span>
-            <span className="muted">{t("pws.firstResponse.disconnectNote", { provider: item.name })}</span>
-            {onOpenConnect && (
-              <button type="button" className="link-btn" onClick={onOpenConnect}>
-                {t("pws.firstResponse.openConnect")}
-              </button>
-            )}
-          </div>
-        </div>
+        <ProviderFirstResponse
+          item={item}
+          effectiveStatus={effectiveStatus}
+          needsAttention={needsAttention}
+          needsOAuthLogin={needsOAuthLogin}
+          vertexUnverified={vertexUnverified}
+          completionProbe={completionProbe}
+          reverifyModel={reverifyModel}
+          selectedModels={selectedModels}
+          modelRows={modelRows}
+          modelRowsReady={modelRowsReady}
+          modelsLoading={modelsLoading}
+          modelsLoadFailed={modelsLoadFailed}
+          availableModels={availableModels}
+          onRetryModels={onRetryModels}
+          openModelsAction={openModelsAction}
+          onOpenConnect={onOpenConnect}
+        />
         {apiBase !== undefined && (
           <div className="row" style={{ marginTop: 12, alignItems: "center" }}>
             <button
@@ -419,56 +286,16 @@ export default function ProviderOverview({
         </section>
       )}
 
-      <section className="pws-section" aria-label={t("pws.authSummary")}>
-        <h3 className="pws-section-title">{t("pws.authSummary")}</h3>
-        {needsAttention ? (
-          <div className="pws-auth-summary pws-auth-summary--warn" role="status">
-            <IconAlert style={{ width: 14, height: 14 }} aria-hidden="true" />
-            <div className="pws-auth-summary-body">
-              <span>
-                <strong>{t("pws.status.needsAttention")}</strong>
-                {" — "}
-                {item.authMode === "forward"
-                  ? t("pws.attention.reauthForward")
-                  : t("pws.attention.reauth")}
-              </span>
-              {onReauthenticate && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={reauthBusy}
-                  onClick={() => onReauthenticate()}
-                >
-                  {reauthBusy ? t("prov.waitingBrowser") : t("pws.reauthenticate")}
-                </button>
-              )}
-              {reauthBusy && onCancelLogin && (
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => onCancelLogin()}>
-                  {t("common.cancel")}
-                </button>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="pws-auth-summary">
-            <span className="pws-auth-dot" />
-            <span>
-              {item.authMode === "forward"
-                ? t("pws.passthrough")
-                : item.authMode === "oauth"
-                  ? (displayEmail
-                    ? t("pws.loggedInAs", { email: displayEmail })
-                    : oauth?.loggedIn === true
-                      ? t("pws.loggedInTitle")
-                      : oauth?.loggedIn === false ? t("pws.notLoggedIn") : t("startup.unverified"))
-                  : item.hasApiKey
-                    ? t("pws.apiKeyConfigured")
-                    : authModeLabel(item, t)}
-            </span>
-          </div>
-        )}
-      </section>
-      <NotesSection item={item} onUpdateProvider={onUpdateProvider} />
+      <ProviderAuthSummary
+        item={item}
+        needsAttention={needsAttention}
+        displayEmail={displayEmail}
+        oauth={oauth}
+        reauthBusy={reauthBusy}
+        onReauthenticate={onReauthenticate}
+        onCancelLogin={onCancelLogin}
+      />
+      <ProviderOverviewNotes item={item} onUpdateProvider={onUpdateProvider} />
       </div>
 
       <aside className="pws-overview-sidebar">
@@ -502,85 +329,5 @@ export default function ProviderOverview({
       </aside>
     </div>
     </>
-  );
-}
-
-function NotesSection({ item, onUpdateProvider }: {
-  item: WorkspaceItem;
-  onUpdateProvider?: ProviderUpdateCallback;
-}) {
-  const t = useT();
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-  useEffect(() => {
-    if (editing) textareaRef.current?.focus();
-  }, [editing]);
-
-  const save = useCallback(async () => {
-    if (saving || !onUpdateProvider) return;
-    const trimmed = draft.trim();
-    if (trimmed === (item.note ?? "")) {
-      setEditing(false);
-      setError("");
-      return;
-    }
-    setSaving(true);
-    try {
-      const result = await onUpdateProvider(item.name, { note: trimmed || undefined });
-      if (!result.ok) {
-        setError(result.error || t("prov.saveFailed"));
-        return;
-      }
-      setError("");
-      setEditing(false);
-    } finally {
-      setSaving(false);
-    }
-  // oxlint-disable-next-line react/react-compiler -- preserve existing callback dependency semantics during Oxlint migration
-  }, [draft, item.name, item.note, onUpdateProvider, saving, t]);
-
-  if (!editing) {
-    return (
-      <section className="pws-section pws-notes-section" aria-label={t("pws.notes")}>
-        <h3 className="pws-section-title">{t("pws.notes")}</h3>
-        <button
-          type="button"
-          className="pws-notes-display"
-          onClick={() => {
-            if (!onUpdateProvider) return;
-            setDraft(item.note ?? "");
-            setError("");
-            setEditing(true);
-          }}
-          disabled={!onUpdateProvider}
-        >
-          {item.note || <span className="muted">{t("pws.notePlaceholder")}</span>}
-        </button>
-      </section>
-    );
-  }
-
-  return (
-    <section className="pws-section pws-notes-section" aria-label={t("pws.notes")}>
-      <h3 className="pws-section-title">{t("pws.notes")}</h3>
-      <textarea
-        ref={textareaRef}
-        className="pws-notes-textarea"
-        value={draft}
-        onChange={e => setDraft(e.target.value)}
-        onBlur={() => void save()}
-        onKeyDown={e => {
-          if (e.key === "Escape") { setDraft(item.note ?? ""); setError(""); setEditing(false); }
-        }}
-        placeholder={t("pws.notePlaceholder")}
-        rows={3}
-        disabled={saving}
-      />
-      {error ? <p className="pws-inline-error" role="alert">{error}</p> : null}
-    </section>
   );
 }

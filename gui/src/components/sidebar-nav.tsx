@@ -6,7 +6,7 @@
  * shown. Search covers every page a row owns (Logs inside Usage & Logs, Startup inside
  * Home, Claude inside Route), so a page two clicks deep is one search away.
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { Page } from "../app-routing";
 import type { TFn } from "../i18n/shared";
 import { IconChevron, IconSearch, IconX } from "../icons";
@@ -67,11 +67,12 @@ export function SidebarNav({ activeGroupId, pageLabel, pageAvailable, onNavigate
 
   const entries = useMemo<SearchEntry[]>(() => NAV_GROUPS.flatMap(group => {
     const groupLabel = t(group.tkey);
-    return [...group.pages, ...(group.embedded ?? [])].map((page, index) => {
+    return [...group.pages, ...(group.embedded ?? [])].flatMap((page, index) => {
+      if (!pageAvailable(page)) return [];
       const label = index === 0 ? groupLabel : pageLabel(page);
       const context = index === 0 || label === groupLabel ? null : groupLabel;
-      return { group, page, label, context, haystack: `${label} ${groupLabel}`.toLowerCase() };
-    }).filter(entry => pageAvailable(entry.page));
+      return [{ group, page, label, context, haystack: `${label} ${groupLabel}`.toLowerCase() }];
+    });
   }), [pageAvailable, pageLabel, t]);
 
   const trimmed = query.trim().toLowerCase();
@@ -151,19 +152,23 @@ export function SidebarNav({ activeGroupId, pageLabel, pageAvailable, onNavigate
 
   const daily = useMemo(() => NAV_GROUPS.filter(group => group.tier === "daily"), []);
 
+  // The shortcut listener always reaches the latest handlers without being re-registered.
+  const shortcutOpenSearch = useEffectEvent(() => openSearch());
+  const shortcutNavigate = useEffectEvent((page: Page) => onNavigate(page));
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (searching || event.defaultPrevented || event.isComposing) return;
       const commandK = (style.endsWith("mac") ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.altKey && !event.shiftKey && (event.key === "k" || event.key === "K");
       if (commandK || (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !isEditableTarget(event.target))) {
         event.preventDefault();
-        openSearch();
+        shortcutOpenSearch();
         return;
       }
       // Settings live under the platform's settings shortcut in the desktop app.
       if (desktopShell && (style === "desktop-mac" ? event.metaKey : event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === ",") {
         event.preventDefault();
-        onNavigate("advanced");
+        shortcutNavigate("advanced");
         return;
       }
       const digit = /^Digit([1-9])$/.exec(event.code)?.[1];
@@ -173,11 +178,11 @@ export function SidebarNav({ activeGroupId, pageLabel, pageAvailable, onNavigate
       const group = daily[Number(digit) - 1];
       if (!group) return;
       event.preventDefault();
-      onNavigate(group.pages[0]);
+      shortcutNavigate(group.pages[0]);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [daily, desktopShell, onNavigate, openSearch, searching, style]);
+  }, [daily, desktopShell, searching, style]);
 
   const onDialogKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;

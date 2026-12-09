@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { effectiveDeclaration, withoutComments } from "./helpers/css-declarations";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
 test("Models provider headers use wrap-safe classes and a sibling toggle boundary", async () => {
-  const src = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const src = await readModelsPageSource();
   expect(src).toContain("models-provider-head");
   expect(src).toContain("models-provider-actions");
   expect(src).toContain("models-provider-toggle");
@@ -33,7 +34,7 @@ test("Models workspace stacks via content-width container query before mobile dr
 });
 
 test("Models exposes provider and per-model context-window controls (#1073)", async () => {
-  const page = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const page = await readModelsPageSource();
   const groups = await Bun.file(new URL("../src/models-groups.ts", import.meta.url)).text();
 
   expect(groups).toContain("contextWindow?: number");
@@ -63,7 +64,7 @@ test("Models exposes provider and per-model context-window controls (#1073)", as
  * file can do is stop the specific declarations from being removed or narrowed silently.
  */
 test("the provider toggle keeps a real flex basis so the header can wrap (#2958)", async () => {
-  const page = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const page = await readModelsPageSource();
 
   // Scoped to the toggle's own style object on purpose. A file-wide search for `flex: 1`
   // would be wrong: an unrelated `style={{ flex: 1 }}` on the alias-row `<code>` is
@@ -101,7 +102,7 @@ test("every provider-toggle child can shrink, and the chevron cannot (#2958)", a
 });
 
 test("provider-toggle children stay element-wrapped, which is what the child rule needs (#2958)", async () => {
-  const page = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const page = await readModelsPageSource();
 
   // `> *` selects ELEMENT children. A bare interpolated string inside the button would
   // become an anonymous flex item that no selector can reach, and it would keep its own

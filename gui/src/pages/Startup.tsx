@@ -8,6 +8,7 @@ import { Button } from "@/components/ui-v2/button";
 import { cn } from "@/lib/utils";
 import { Banner, CopyButton, PageHeader } from "../components/v2-startup/primitives";
 import { startupPresentation } from "../startup-health-ui";
+import { StartupMachineShimBanner } from "./startup-machine-shim";
 import { useStartupDesktopFocus } from "./startup-desktop-focus";
 import {
   StartupHeroSection,
@@ -81,44 +82,19 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
 
   const [copied, setCopied] = useState<string | null>(null);
   const [tray, setTray] = useState<TrayStatusData | null>(() => cached?.tray ?? null);
-  const [trayLoading, setTrayLoading] = useState(() => !cached?.data);
   const [trayBusy, setTrayBusy] = useState(false);
   const [trayError, setTrayError] = useState(false);
   const [installBusy, setInstallBusy] = useState<StartupInstallAction | null>(null);
   const [installResult, setInstallResult] = useState<{ kind: "success" | "error"; action: StartupInstallAction; repair?: boolean; detail?: string; forLocalRouting?: boolean } | null>(null);
   const [codexRuntimeWarning, setCodexRuntimeWarning] = useState<string | null>(() => cached?.warning ?? null);
   const [codexRuntimeFix, setCodexRuntimeFix] = useState<string | null>(() => cached?.fix ?? null);
-  /** True while settings (runtime notice) are still in flight — reserves notice slot height. */
-  const [runtimeNoticePending, setRuntimeNoticePending] = useState(() => !cached?.data);
+  /** The fetch generation whose settings and tray requests are still in flight; 0 before the first fetch. */
+  const [secondaryOwner, setSecondaryOwner] = useState<number | null>(() => cached?.data ? null : 0);
+  // Reserves the tray and runtime-notice slot height while those requests are in flight.
+  const trayLoading = secondaryOwner !== null;
+  const runtimeNoticePending = secondaryOwner !== null;
   const paintedRef = useRef(Boolean(cached?.data));
   const secondaryGenerationRef = useRef(0);
-  const [machineShim, setMachineShim] = useState<{ installed?: boolean; healthy?: boolean } | null>(null);
-  const [machineBusy, setMachineBusy] = useState(false);
-
-  useEffect(() => {
-    if (!connected) return;
-    const controller = new AbortController();
-    void fetch(`${machineApiBase}/api/machine/shim`, { signal: controller.signal })
-      .then(response => response.ok ? response.json() : null)
-      .then(value => { if (!controller.signal.aborted) setMachineShim(value); })
-      .catch(() => { if (!controller.signal.aborted) setMachineShim(null); });
-    return () => controller.abort();
-  }, [connected, machineApiBase]);
-
-  const runMachineShim = async (action: "install" | "repair" | "uninstall") => {
-    setMachineBusy(true);
-    try {
-      const response = await fetch(`${machineApiBase}/api/machine/shim`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
-      });
-      if (response.ok) {
-        const value = await response.json() as { shim?: { installed?: boolean; healthy?: boolean } };
-        setMachineShim(value.shim ?? null);
-      }
-    } finally { setMachineBusy(false); }
-  };
 
   useEffect(() => () => {
     secondaryGenerationRef.current += 1;
@@ -128,10 +104,8 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
     const secondaryGeneration = ++secondaryGenerationRef.current;
     const keepSecondary = paintedRef.current;
     // Keep prior notice/tray visible on revalidation; only reserve empty slots on first paint.
-    if (!keepSecondary) {
-      setTrayLoading(true);
-      setRuntimeNoticePending(true);
-    }
+    if (!keepSecondary) setSecondaryOwner(secondaryGeneration);
+    let secondaryStarted = false;
     try {
       // Kick settings off immediately so it overlaps the health round-trip.
       const settingsPromise = fetch(`${apiBase}/api/settings`, { signal })
@@ -190,6 +164,7 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
 
       // Health drives the main page, so publish it before the lower-priority settings/tray
       // requests finish. Their result updates the existing reserved slots independently.
+      secondaryStarted = true;
       void Promise.all([settingsPromise, trayPromise]).then(([settings, trayResult]) => {
         if (signal.aborted || secondaryGeneration !== secondaryGenerationRef.current) return;
         const nextTray = next.platform === "win32" ? trayResult.tray : null;
@@ -200,8 +175,7 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
           setTray(null);
           setTrayError(false);
         }
-        setTrayLoading(false);
-        setRuntimeNoticePending(false);
+        setSecondaryOwner(current => current === secondaryGeneration ? null : current);
 
         if (settings) {
           const notice = deriveCodexRuntimeNotice(settings.codexRuntime, t, next.platform);
@@ -234,9 +208,10 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
         setCodexRuntimeWarning(null);
         setCodexRuntimeFix(null);
       }
-      setRuntimeNoticePending(false);
-      setTrayLoading(false);
       throw error;
+    } finally {
+      // Once started, the deferred settings/tray settle owns the release.
+      if (!secondaryStarted && !signal.aborted) setSecondaryOwner(current => current === secondaryGeneration ? null : current);
     }
   }, [apiBase, cacheKey, t]);
 
@@ -329,17 +304,7 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
         </Button>
       )} />
 
-      {connected && (
-        <Banner tone={machineShim?.healthy ? "ok" : "warn"} className="startup-machine" action={(
-          <>
-            <Button variant="outline" size="sm" disabled={machineBusy} onClick={() => void runMachineShim("repair")}>{t("connection.machine.repairShim")}</Button>
-            {machineShim?.installed && <Button variant="ghost" size="sm" disabled={machineBusy} onClick={() => void runMachineShim("uninstall")}>{t("connection.machine.removeShim")}</Button>}
-          </>
-        )}>
-          <strong className="font-semibold">{t("connection.machine.title")}</strong>{" "}
-          <span className="text-fg-muted">{machineShim?.healthy ? t("connection.machine.shimHealthy") : t("connection.machine.shimNeedsAttention")}</span>
-        </Banner>
-      )}
+      {connected && <StartupMachineShimBanner machineApiBase={machineApiBase} />}
 
       {loadState.showSkeleton && !data ? (
         <DataSurfaceSkeleton label={t("startup.loading")} rows={5} />

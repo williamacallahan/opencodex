@@ -8,7 +8,7 @@ import {
   isQuotaWarn,
   maxQuotaUtilisation,
   quotaBarTone,
-} from "../../gui/src/components/QuotaBars";
+} from "../../gui/src/quota-display";
 import { quotaAutoRefreshAvailability, type AccountQuota } from "../../gui/src/codex-quota-utils";
 import type { TFn } from "../../gui/src/i18n";
 

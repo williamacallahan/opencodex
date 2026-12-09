@@ -3,33 +3,22 @@
  * and composes the Overview/Models/Usage/Settings panels.
  */
 import { useCallback, useMemo, useRef, useState } from "react";
-import { useT } from "../../i18n/shared";
-import type { WorkspaceItem } from "../../provider-workspace/catalog";
-import { formatProviderDisplayName } from "../../provider-icons";
-import { isAccountProvider, isFreeProvider } from "../../provider-workspace/catalog";
-import { isLocalProvider } from "../../provider-workspace/kind";
-import { oauthAccountDisplayLabel, providerAuthSurface } from "../../provider-workspace/auth";
-import { NativeHarnessBadge, ProviderIcon } from "./ProviderRail";
-import { Switch } from "../../ui";
-import { IconChevron, IconTrash } from "../../icons";
-import ProviderOverview from "./ProviderOverview";
-import { useProviderProbeState } from "./use-provider-probe-state";
+import { providerAuthSurface } from "../../provider-workspace/auth";
+import { isAccountProvider, type WorkspaceItem } from "../../provider-workspace/catalog";
 import type { CatalogPreset } from "../provider-catalog/provider-presets";
 import type { ModelRow } from "../../pages/models-shared";
-import ProviderModels from "./ProviderModels";
-import ProviderUsage from "./ProviderUsage";
-import ProviderAuthPanel from "./ProviderAuthPanel";
 import type { CodexAccountPoolController } from "../../hooks/useCodexAccountPool";
-import ProviderSettings from "./ProviderSettings";
 import type { ProviderDeepLinkFocus } from "../../protocol-deep-links";
-import { UnsavedLeaveDialog } from "./ProviderDialogs";
 import type { ProviderQuotaReportView } from "../../provider-workspace/report";
-import type { AccountLoadState, ProviderModelUsageRow, ProviderUsageTotals, OAuthAccountRow, ApiKeyRow, LoginHint, ProviderAuthHandlers, ProviderUpdatePatch, ProviderUpdateResult, ProviderUpdateCallback } from "./types";
-import { createProviderDraftStore, providerDraftTargetLabel, type ProviderDraftStore } from "../../provider-workspace/target-drafts";
-import { useRenderTargetCapture } from "../../use-render-target-capture";
-import { anthropicInstanceRowShapeMatches } from "../../../../src/providers/anthropic-instance-id";
-
-type Tab = "overview" | "models" | "usage" | "accounts" | "settings";
+import type { AccountLoadState, ProviderModelUsageRow, ProviderUsageTotals, OAuthAccountRow, ApiKeyRow, LoginHint, ProviderAuthHandlers, ProviderUpdateCallback } from "./types";
+import { createProviderDraftStore, providerDraftTargetLabel, providerSettingsEntryDirty, type ProviderDraftStore } from "../../provider-workspace/target-drafts";
+import ProviderDetailHeader from "./ProviderDetailHeader";
+import ProviderDetailPanel from "./ProviderDetailPanel";
+import ProviderDetailTabs, { type ProviderDetailTab } from "./ProviderDetailTabs";
+import ProviderSettingsLeaveDialog, { type PendingSettingsLeave } from "./ProviderSettingsLeaveDialog";
+import { providerConnectionIdentity } from "./provider-connection-identity";
+import { useProviderDetailMutations } from "./useProviderDetailMutations";
+import { useProviderProbeState } from "./use-provider-probe-state";
 
 export default function ProviderDetails({
   item,
@@ -67,7 +56,6 @@ export default function ProviderDetails({
   loginHint,
   loginCapture,
   authHandlers,
-  onCodexActiveNeedsReauthChange,
   codexController,
   onUpdateProvider,
   targetKey,
@@ -119,7 +107,6 @@ export default function ProviderDetails({
   loginHint?: LoginHint | null;
   loginCapture?: import("../../api").ApiTargetCapture;
   authHandlers?: ProviderAuthHandlers;
-  onCodexActiveNeedsReauthChange?: (needs: boolean) => void;
   /** Shared Codex account state owned by Providers (WP3). */
   codexController?: CodexAccountPoolController;
   onUpdateProvider?: ProviderUpdateCallback;
@@ -136,18 +123,18 @@ export default function ProviderDetails({
   /** Force a fresh quota read for this provider; resolves with whether it succeeded. */
   onRefreshQuota?: () => Promise<boolean>;
 }) {
-  const t = useT();
   const settingsTargetKey = targetKey ?? "";
   const settingsTargetLabel = targetLabel ?? providerDraftTargetLabel(settingsTargetKey);
   const localDraftStore = useMemo(() => draftStore ?? createProviderDraftStore(), [draftStore]);
-  const [tab, setTab] = useState<Tab>("overview");
-  const [settingsDirty, setSettingsDirty] = useState(false);
-  const [pendingLeave, setPendingLeave] = useState<{ next: Tab | "deselect"; targetKey: string } | null>(null);
-  const [leaveSaving, setLeaveSaving] = useState(false);
+  const [tab, setTab] = useState<ProviderDetailTab>("overview");
+  const [pendingLeave, setPendingLeave] = useState<PendingSettingsLeave | null>(null);
   const settingsSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const settingsDiscardRef = useRef<(() => void) | null>(null);
   const registerSettingsDiscard = useCallback((discard: (() => void) | null) => {
     settingsDiscardRef.current = discard;
+  }, []);
+  const registerSettingsSave = useCallback((save: (() => Promise<boolean>) | null) => {
+    settingsSaveRef.current = save;
   }, []);
   // A leave confirmation belongs to the target that opened it. Close it when the
   // logical target changes so its Discard/Save cannot act on the new target.
@@ -163,112 +150,31 @@ export default function ProviderDetails({
   // Pending until ProviderSettings has focused the control, so reopening Settings later does not
   // pull focus back to it.
   const [accountModeFocusToken, setAccountModeFocusToken] = useState(0);
-  const [mutationRevision, setMutationRevision] = useState(0);
-  const registerSettingsSave = useCallback((save: (() => Promise<boolean>) | null) => {
-    settingsSaveRef.current = save;
-  }, []);
-  const isDisabled = item.disabled === true;
-  const free = useMemo(() => isFreeProvider(item), [item]);
-  const local = useMemo(() => isLocalProvider(item), [item]);
   const authSurface = useMemo(() => providerAuthSurface(item), [item]);
-  const activeOAuthAccount = accounts?.find(account => account.active);
-  // A cached provider report is not tied to the account about to arrive in the roster.
-  const currentQuotaReport = authSurface === "oauth-accounts" && anthropicInstanceRowShapeMatches(item.name, item)
-    ? undefined : quotaReport;
-  const currentQuotaReading = authSurface === "oauth-accounts"
-    ? activeOAuthAccount
-    : authSurface === "api-keys" ? keys?.find(entry => entry.active) : undefined;
+  const usesCodexPool = isAccountProvider(item.name, item);
+  const { mutationRevision, handleUpdateProvider, wrappedAuthHandlers } = useProviderDetailMutations({
+    apiBase, targetKey, onUpdateProvider, authHandlers,
+  });
   // Global counter from Providers — only honor it for the reveal target.
   const scopedAccountsFocusToken = accountsFocusProvider === item.name ? accountsFocusToken : 0;
-  const usesCodexPool = isAccountProvider(item.name, item);
-  const connectionIdentity = JSON.stringify([
-    usesCodexPool ? (codexController?.activeId ?? "") : "",
-    usesCodexPool
-      ? (codexController?.accounts ?? []).map(account => [
-          account.id,
-          account.isMain === true,
-          account.paused === true,
-          account.priority ?? 0,
-          account.hasCredential === true,
-        ])
-      : [],
-    accounts?.find(account => account.active)?.id ?? "",
-    (accounts ?? []).map(account => [
-      account.id,
-      account.active,
-      account.paused === true,
-      account.needsReauth === true,
-      account.expiresAt ?? null,
-    ]),
-    keys?.find(entry => entry.active)?.id ?? "",
-    (keys ?? []).map(entry => [
-      entry.id,
-      entry.active,
-      entry.disabled === true,
-    ]),
-    oauth?.loggedIn === undefined ? "" : String(oauth.loggedIn),
-    oauth?.needsReauth === undefined ? "" : String(oauth.needsReauth),
-    oauthEmail ?? "",
-  ]);
+  const connectionIdentity = providerConnectionIdentity({ usesCodexPool, codexController, accounts, keys, oauth, oauthEmail });
   const probeController = useProviderProbeState(item, apiBase, connectionIdentity, availableModels, mutationRevision);
   if (tab !== "overview" && probeController.completionProbe?.status === "testing") {
     probeController.clearIfTesting();
   }
-  // The detail pane's render owns the target for every child update. A module-level
-  // target change that has not re-rendered this pane cannot retarget a stale form.
-  const updateCapture = useRenderTargetCapture(apiBase, targetKey);
-  const handleUpdateProvider = useMemo(
-    () => onUpdateProvider
-      ? async (name: string, patch: ProviderUpdatePatch, capture?: import("../../api").ApiTargetCapture): Promise<ProviderUpdateResult> => {
-          // A form that owns its capture keeps it; this pane only supplies one when the
-          // caller did not. Replacing a form capture here would reintroduce the gap.
-          const result = await onUpdateProvider(name, patch, capture ?? updateCapture);
-          const affectsConnection = Object.keys(patch).some(key => key !== "note" && key !== "setDefault");
-          if (result.ok && affectsConnection) setMutationRevision(revision => revision + 1);
-          return result;
-        }
-      : undefined,
-    [onUpdateProvider, updateCapture],
-  );
-  const wrappedAuthHandlers = useMemo<ProviderAuthHandlers | undefined>(() => {
-    if (!authHandlers) return undefined;
-    const bump = () => setMutationRevision(revision => revision + 1);
-    // Void-returning handlers (such as removeApiKey or login launchers) resolve normally when
-    // confirmation is cancelled or a dialog opens; confirmed roster changes already flow through
-    // accounts/keys/oauth in connectionIdentity above. Only explicit boolean/outcome receipts
-    // bump mutationRevision directly.
-    return {
-      ...authHandlers,
-      async onAddApiKey(provider, key) {
-        const ok = await authHandlers.onAddApiKey(provider, key);
-        if (ok) bump();
-        return ok;
-      },
-      ...(authHandlers.onNativeLoginSettled
-        ? {
-            async onNativeLoginSettled(provider, outcome) {
-              await authHandlers.onNativeLoginSettled?.(provider, outcome);
-              if (outcome === "added") bump();
-            },
-          }
-        : {}),
-    };
-  }, [authHandlers]);
-  const tabs = useMemo<{ id: Tab; label: string }[]>(() => [
-    { id: "overview", label: t("pws.tab.overview") },
-    { id: "models", label: t("pws.tab.models") },
-    { id: "usage", label: t("pws.tab.usage") },
-    ...(authSurface ? [{ id: "accounts" as const, label: authSurface === "api-keys" ? t("pws.apiKeys") : t("pws.tab.accounts") }] : []),
-    { id: "settings", label: t("pws.tab.settings") },
-  ], [authSurface, t]);
 
-  const switchTab = useCallback((next: Tab) => {
-    if (settingsDirty && tab === "settings" && next !== "settings") {
+  /** Unsaved Settings edits ask before the user leaves the tab; the form parks its draft in the page-owned store. */
+  const settingsDirty = () => {
+    const parked = tab === "settings" ? localDraftStore.read(settingsTargetKey, item.name) : undefined;
+    return parked !== undefined && providerSettingsEntryDirty(parked, item);
+  };
+  const switchTab = (next: ProviderDetailTab) => {
+    if (next !== "settings" && settingsDirty()) {
       setPendingLeave({ next, targetKey: settingsTargetKey });
       return;
     }
     setTab(next);
-  }, [tab, settingsDirty, settingsTargetKey]);
+  };
 
   // Adjust related state when accountsFocusToken changes during render (not in an
   // effect) so the Accounts tab is selected without a one-frame stale paint.
@@ -278,7 +184,7 @@ export default function ProviderDetails({
   if (scopedAccountsFocusToken !== seenAccountsFocusToken && !(scopedAccountsFocusToken && !authSurface)) {
     setSeenAccountsFocusToken(scopedAccountsFocusToken);
     if (scopedAccountsFocusToken && authSurface) {
-      if (settingsDirty && tab === "settings") {
+      if (settingsDirty()) {
         setPendingLeave({ next: "accounts", targetKey: settingsTargetKey });
       } else {
         setTab("accounts");
@@ -298,266 +204,81 @@ export default function ProviderDetails({
   }
   const clearAccountModeFocus = useCallback(() => setAccountModeFocusToken(0), []);
 
-  const requestDeselect = useCallback(() => {
-    if (settingsDirty && tab === "settings") {
+  const requestDeselect = () => {
+    if (settingsDirty()) {
       setPendingLeave({ next: "deselect", targetKey: settingsTargetKey });
       return;
     }
     onDeselect();
-  }, [settingsDirty, tab, onDeselect, settingsTargetKey]);
-
-  const onTabKeyDown = useCallback((event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-    let next: number;
-    if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
-    else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = tabs.length - 1;
-    else return;
-    event.preventDefault();
-    switchTab(tabs[next]!.id);
-    event.currentTarget.parentElement
-      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]
-      ?.focus();
-  }, [switchTab, tabs]);
-
-  const activeTabId = `pws-tab-${tab}`;
-  const activePanelId = `pws-panel-${tab}`;
-  const displayName = formatProviderDisplayName(item.name, t);
+  };
 
   return (
     <div className="pws-detail">
-      <div className="pws-detail-head">
-        <button type="button" className="pws-detail-back-link" onClick={requestDeselect}>
-          <IconChevron className="pws-detail-back-chevron" aria-hidden="true" />
-          {t("pws.allProviders")}
-        </button>
-      </div>
-      <div className="pws-detail-head-main">
-        <ProviderIcon name={item.name} adapter={item.adapter} baseUrl={item.baseUrl} cls="pws-detail-icon" />
-        <div className="pws-detail-title-wrap">
-          <h2 className="pws-detail-title">
-            {displayName}
-            {displayName !== item.name && <code className="pws-detail-id">{item.name}</code>}
-            {local && <span className="pwi-rail-badge pwi-rail-badge--local">{t("modal.badge.local")}</span>}
-            {!local && free && <span className="pwi-rail-badge pwi-rail-badge--free">{t("modal.badge.free")}</span>}
-            <NativeHarnessBadge harness={item.nativeHarness} t={t} />
-          </h2>
-        </div>
-        <div className="pws-detail-actions">
-          {!isDefault && !isDisabled && onSetDefault && (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => onSetDefault(item.name)}>
-              {t("prov.setDefault")}
-            </button>
-          )}
-          {onRemoveProvider && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm btn-icon-only"
-              onClick={() => onRemoveProvider(item.name)}
-              aria-label={t("pws.removeConfirmTitle")}
-              title={t("pws.removeConfirmTitle")}
-            >
-              <IconTrash style={{ width: 15, height: 15 }} aria-hidden="true" />
-            </button>
-          )}
-          {onSetDisabled && (
-            <div className="pws-detail-toggle">
-              <span className="pws-detail-toggle-label">{t("pws.enabledLabel")}</span>
-              <Switch
-                on={!isDisabled}
-                onClick={() => onSetDisabled(item.name, !isDisabled)}
-                disabled={isDefault}
-                label={t("pws.enabledLabel")}
-              />
-            </div>
-          )}
-        </div>
-      </div>
-      <div className="pws-detail-tabs" role="tablist">
-        {tabs.map((candidate, index) => (
-          <button
-            key={candidate.id}
-            type="button"
-            role="tab"
-            id={`pws-tab-${candidate.id}`}
-            aria-controls={`pws-panel-${candidate.id}`}
-            aria-selected={tab === candidate.id}
-            tabIndex={tab === candidate.id ? 0 : -1}
-            className={`pws-detail-tab${tab === candidate.id ? " pws-detail-tab--active" : ""}`}
-            onClick={() => switchTab(candidate.id)}
-            onKeyDown={event => onTabKeyDown(event, index)}
-          >
-            {candidate.label}
-          </button>
-        ))}
-      </div>
-      <div
-        className="pws-detail-panel"
-        role="tabpanel"
-        id={activePanelId}
-        aria-labelledby={activeTabId}
-        tabIndex={0}
-      >
-        {tab === "overview" && (
-          <ProviderOverview
-            item={item}
-            preset={preset}
-            apiBase={apiBase}
-            connectionIdentity={connectionIdentity}
-            probeController={probeController}
-            availableModels={availableModels}
-            selectedModels={selectedModels}
-            modelRows={modelRows}
-            modelRowsReady={modelRowsReady}
-            modelsLoading={modelsLoading}
-            modelsLoadFailed={modelsLoadFailed}
-            onRetryModels={onRetryModels}
-            onOpenAccounts={authSurface ? () => switchTab("accounts") : undefined}
-            onOpenModelsTab={() => switchTab("models")}
-            onOpenModels={onOpenModels}
-            onOpenConnect={onOpenConnect}
-            usageTotals={usageTotals}
-            quotaReport={currentQuotaReport}
-            currentQuotaReading={currentQuotaReading}
-            onRefreshQuota={onRefreshQuota}
-            oauthEmail={oauthEmail}
-            activeQuotaCredentialId={currentQuotaReading?.id}
-            currentAccountLabel={authSurface === "oauth-accounts" && accountLoadState === "ready" && activeOAuthAccount
-              ? oauthAccountDisplayLabel(accounts ?? [], activeOAuthAccount, t) : undefined}
-            oauth={oauth}
-            onEditSettings={() => switchTab("settings")}
-            onViewUsage={() => switchTab("usage")}
-            onCreateJevAuto={onCreateJevAuto}
-            onUpdateProvider={handleUpdateProvider}
-            reauthBusy={busyProvider === item.name}
-            onCancelLogin={authHandlers?.onCancelLogin ? () => void authHandlers.onCancelLogin?.(item.name) : undefined}
-            onReauthenticate={
-              item.activeNeedsReauth
-                ? () => {
-                    if (item.authMode === "oauth") {
-                      const rows = accounts ?? [];
-                      const active = rows.find(a => a.active && a.needsReauth)
-                        ?? rows.find(a => a.needsReauth);
-                      void authHandlers?.onReauth(item.name, active?.id);
-                      return;
-                    }
-                    // Codex / forward: Accounts tab owns the pool reauth CTA.
-                    switchTab("accounts");
-                  }
-                : undefined
-            }
-          />
-        )}
-        {tab === "models" && (
-          <ProviderModels
-            key={item.name}
-            item={item}
-            apiBase={apiBase}
-            availableModels={availableModels}
-            hasLiveModels={hasLiveModels}
-            selectedModels={selectedModels}
-            modelRows={modelRows}
-            modelRevision={modelRevision}
-            modelRowsReady={modelRowsReady}
-            onOpenModels={onOpenModels}
-            modelsLoading={modelsLoading}
-            modelsLoadFailed={modelsLoadFailed}
-            needsReauth={
-              (accounts ?? []).some(account => account.active && account.needsReauth)
-              || oauth?.needsReauth === true
-            }
-            onRetryModels={onRetryModels}
-            onOpenAccounts={authSurface ? () => switchTab("accounts") : undefined}
-          />
-        )}
-        {tab === "usage" && (
-          <ProviderUsage
-            item={item}
-            usageTotals={usageTotals}
-            quotaReport={currentQuotaReport}
-            currentQuotaReading={currentQuotaReading}
-            quotaIdentity={connectionIdentity}
-            modelUsage={modelUsage}
-            {...(onRefreshQuota ? { onRefreshQuota } : {})}
-          />
-        )}
-        {tab === "accounts" && (
-          <ProviderAuthPanel
-            item={item}
-            apiBase={apiBase}
-            targetKey={targetKey}
-            oauth={oauth}
-            accounts={accounts}
-            keys={keys}
-            accountLoadState={accountLoadState}
-            switchingAccountId={switchingAccountId}
-            pausingAccountId={pausingAccountId}
-            busy={busyProvider === item.name}
-            loginHint={loginHint}
-            loginCapture={loginCapture}
-            authHandlers={wrappedAuthHandlers}
-            onUpdateProvider={handleUpdateProvider}
-            onCodexActiveNeedsReauthChange={onCodexActiveNeedsReauthChange}
-            codexController={codexController}
-          />
-        )}
-        {tab === "settings" && (
-          <ProviderSettings
-            key={`${settingsTargetKey}\u0000${item.name}`}
-            item={item}
-            apiBase={apiBase}
-            targetKey={settingsTargetKey}
-            targetLabel={settingsTargetLabel}
-            draftStore={localDraftStore}
-            availableModels={availableModels}
-            onUpdateProvider={handleUpdateProvider}
-            onDirtyChange={setSettingsDirty}
-            onRegisterSave={registerSettingsSave}
-            onRegisterDiscard={registerSettingsDiscard}
-            accountModeFocusToken={accountModeFocusToken}
-            onAccountModeFocused={clearAccountModeFocus}
-          />
-        )}
-      </div>
+      <ProviderDetailHeader
+        item={item}
+        isDefault={isDefault}
+        onBack={requestDeselect}
+        onSetDefault={onSetDefault}
+        onRemoveProvider={onRemoveProvider}
+        onSetDisabled={onSetDisabled}
+      />
+      <ProviderDetailTabs tab={tab} authSurface={authSurface} onSelect={switchTab} />
+      <ProviderDetailPanel
+        tab={tab}
+        onSwitchTab={switchTab}
+        item={item}
+        preset={preset}
+        usageTotals={usageTotals}
+        modelUsage={modelUsage}
+        quotaReport={quotaReport}
+        availableModels={availableModels}
+        hasLiveModels={hasLiveModels}
+        selectedModels={selectedModels}
+        modelRows={modelRows}
+        modelRevision={modelRevision}
+        modelRowsReady={modelRowsReady}
+        onOpenModels={onOpenModels}
+        onOpenConnect={onOpenConnect}
+        onCreateJevAuto={onCreateJevAuto}
+        modelsLoading={modelsLoading}
+        modelsLoadFailed={modelsLoadFailed}
+        onRetryModels={onRetryModels}
+        oauthEmail={oauthEmail}
+        apiBase={apiBase}
+        oauth={oauth}
+        accounts={accounts}
+        accountLoadState={accountLoadState}
+        switchingAccountId={switchingAccountId}
+        pausingAccountId={pausingAccountId}
+        keys={keys}
+        busyProvider={busyProvider}
+        loginHint={loginHint}
+        loginCapture={loginCapture}
+        codexController={codexController}
+        onRefreshQuota={onRefreshQuota}
+        targetKey={targetKey}
+        authHandlers={wrappedAuthHandlers}
+        onUpdateProvider={handleUpdateProvider}
+        connectionIdentity={connectionIdentity}
+        probeController={probeController}
+        settingsTargetKey={settingsTargetKey}
+        settingsTargetLabel={settingsTargetLabel}
+        settingsDraftStore={localDraftStore}
+        registerSettingsSave={registerSettingsSave}
+        registerSettingsDiscard={registerSettingsDiscard}
+        accountModeFocusToken={accountModeFocusToken}
+        onAccountModeFocused={clearAccountModeFocus}
+      />
       {pendingLeave && (
-        <UnsavedLeaveDialog
-          saving={leaveSaving}
-          onCancel={() => { if (!leaveSaving) setPendingLeave(null); }}
-          onDiscard={() => {
-            if (leaveSaving) return;
-            const pending = pendingLeave;
-            setPendingLeave(null);
-            setSettingsDirty(false);
-            // The confirmation belongs to the target that opened it. A stale confirmation
-            // must not clear the new target's draft or navigate under it.
-            if (!pending || pending.targetKey !== settingsTargetKey) return;
-            // Discard means the parked draft must not come back when Settings is reopened.
-            if (settingsDiscardRef.current) settingsDiscardRef.current();
-            else localDraftStore.clear(pending.targetKey, item.name);
-            if (pending.next === "deselect") onDeselect();
-            else setTab(pending.next);
-          }}
-          onSave={() => {
-            void (async () => {
-              if (leaveSaving) return;
-              const pending = pendingLeave;
-              if (!pending || pending.targetKey !== settingsTargetKey) {
-                setPendingLeave(null);
-                return;
-              }
-              setLeaveSaving(true);
-              try {
-                const ok = await settingsSaveRef.current?.() ?? false;
-                if (!ok) return;
-                setPendingLeave(null);
-                setSettingsDirty(false);
-                if (pending.next === "deselect") onDeselect();
-                else setTab(pending.next);
-              } finally {
-                setLeaveSaving(false);
-              }
-            })();
-          }}
+        <ProviderSettingsLeaveDialog
+          pending={pendingLeave}
+          settingsTargetKey={settingsTargetKey}
+          providerName={item.name}
+          draftStore={localDraftStore}
+          discardRef={settingsDiscardRef}
+          saveRef={settingsSaveRef}
+          onClose={() => setPendingLeave(null)}
+          onLeave={next => { if (next === "deselect") onDeselect(); else setTab(next); }}
         />
       )}
     </div>

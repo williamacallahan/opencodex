@@ -138,7 +138,7 @@ async function openAddDialog(): Promise<HTMLElement> {
     .find(button => button.textContent?.includes("Add custom model"))!;
   expect(addButton).toBeTruthy();
   await act(async () => { addButton.click(); });
-  const dialog = container.querySelector<HTMLElement>('[role="dialog"][aria-label^="Add custom model"]')!;
+  const dialog = container.querySelector<HTMLElement>('dialog[aria-label^="Add custom model"]')!;
   expect(dialog).toBeTruthy();
   return dialog;
 }
@@ -155,7 +155,7 @@ async function openEditDialog(): Promise<HTMLElement> {
     .find(button => button.textContent === "Edit")!;
   expect(editButton).toBeTruthy();
   await act(async () => { editButton.click(); });
-  const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+  const dialog = container.querySelector<HTMLElement>('dialog')!;
   expect(dialog.textContent).toContain("Edit custom model");
   return dialog;
 }
@@ -193,7 +193,7 @@ const expectInvalidBlocked = (dialog: HTMLElement, writes: Array<Record<string, 
   // The dialog must stay open and explain the rejection; the silent-drop behaviour sent the
   // write with contextWindow omitted/nulled and showed success.
   expect(writes).toHaveLength(0);
-  expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(container.querySelector('dialog')).not.toBeNull();
   expect(dialog.textContent).toContain("Context windows must be positive whole numbers");
 };
 
@@ -241,7 +241,7 @@ test("custom model add accepts a comma-grouped context window after correcting a
     modelId: "qwen4-max-preview",
     contextWindow: 350_000,
   });
-  expect(container.querySelector('[role="dialog"]')).toBeNull();
+  expect(container.querySelector('dialog')).toBeNull();
 });
 
 test("custom model add without a context window omits the field (unset means inherit)", async () => {
@@ -291,5 +291,5 @@ test("custom model edit clearing the context window PUTs null (reset to inherit)
   expect(puts).toHaveLength(1);
   expect(puts[0]).toMatchObject({ modelId: "qwen4-max-preview", contextWindow: null });
   expect(posts).toHaveLength(0);
-  expect(container.querySelector('[role="dialog"]')).toBeNull();
+  expect(container.querySelector('dialog')).toBeNull();
 });

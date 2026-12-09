@@ -1,6 +1,6 @@
 import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { describe, expect, test } from "bun:test";
-import { formatResetFuture } from "../src/components/QuotaBars";
+import { formatResetFuture } from "../src/quota-display";
 import { formatUptime } from "../src/formatUptime";
 import type { TKey } from "../src/i18n";
 import { LOCALES } from "../src/i18n/shared";

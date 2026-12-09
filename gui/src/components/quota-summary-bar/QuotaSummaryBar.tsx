@@ -30,7 +30,7 @@ import { formatProviderDisplayName } from "../../provider-icons";
 import { freshQuotaReportsFromResponse, type ProviderQuotaReportView } from "../../provider-workspace/report";
 import { openProviderAccounts, providerAccountsHash } from "../../protocol-deep-links";
 import { buildQuotaSummary, formatQuotaPercent, type QuotaSummaryAccount, type QuotaSummaryRow, type QuotaSummarySeverity, type QuotaSummaryWindow } from "../../quota-summary";
-import { formatResetFuture } from "../QuotaBars";
+import { formatResetFuture } from "../../quota-display";
 import { keyedByOccurrence } from "../../list-keys";
 import { publishStickyTop } from "./sticky-top";
 import "./quota-summary-bar.css";

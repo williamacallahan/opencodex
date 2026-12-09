@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { shadowCallModelOptions } from "../src/pages/dashboard-shared";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
 const models = [
   { provider: "openai", id: "gpt-5.6-luna", namespaced: "gpt-5.6-luna" },
@@ -57,7 +58,7 @@ test("shadow-call options do not append a fallback for an empty current value", 
 test("both shadow-call selects use the canonical option helper", async () => {
   const [overview, modelsPage] = await Promise.all([
     Bun.file(new URL("../src/pages/dashboard-overview-sections.tsx", import.meta.url)).text(),
-    Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text(),
+    readModelsPageSource(),
   ]);
 
   expect(overview).toContain("shadowCallModelOptions(models, shadowCall?.model, shadowCall?.sourceModels)");

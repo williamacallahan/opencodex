@@ -1,113 +1,39 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import ComboWorkspace from "../components/ComboWorkspace";
 import { comboVisionSidecarTargets } from "../combo-capabilities";
-import {
-  type ComboItem,
-  comboModelId,
-  parseComboList,
-  providerQuotaStatesFromReports,
-  nextProviderQuotaStateExpiration,
-  toPutBody,
-} from "../combo-workspace-data";
-import { hostDocumentHidden, onHostVisibilityChange } from "../host-visibility";
-import { hideRedundantChatGptForwardProviders } from "../provider-workspace/catalog";
-import { readSessionListCacheEntry, writeSessionListCacheEntry } from "../session-list-cache";
+import { type ComboItem, comboModelId, toPutBody } from "../combo-workspace-data";
+import { responseError, responseSucceeded } from "./combos-page-data";
+import { useCombosPage, type CombosPage } from "./use-combos-page";
+import { useComboProviderQuotas } from "./use-combo-provider-quotas";
 import { Notice } from "../ui";
 import { useT } from "../i18n/shared";
-import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton } from "../components/data-surface";
 import { replaceHash } from "../hash-routing";
 import { jevAutoCreateDecisionProvider } from "../app-routing";
 import type { ComboAddIntent } from "../components/combo-workspace-types";
 
-type ProviderOption = {
-  name: string;
-  disabled?: boolean;
-  hiddenFromPicker?: boolean;
-  authMode?: string;
-  adapter?: string;
-  baseUrl?: string;
-  defaultModel?: string;
-  models?: string[];
-};
-type ModelOption = {
-  provider: string;
-  id: string;
-  namespaced?: string;
-  reasoningEfforts?: string[];
-  inputModalities?: string[];
-  inputModalitiesDeclared?: string[];
-  visionSidecarConsumer?: boolean;
-};
-type ProviderDto = {
-  adapter: string;
-  baseUrl: string;
-  disabled?: boolean;
-  defaultModel?: string;
-  models?: string[];
-  authMode?: string;
-};
-type ConfigDto = { providers?: Record<string, ProviderDto> };
-type CachedCombosPage = {
-  combos: ComboItem[];
-  providers: ProviderOption[];
-  models: ModelOption[];
-  capabilityModels?: ModelOption[];
-  cataloguedComboIds: string[];
-};
-type ProviderQuotasDto = { reports?: unknown };
-
-function responseError(data: unknown): string | undefined {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
-  const error = (data as { error?: unknown }).error;
-  return typeof error === "string" && error.trim() ? error : undefined;
+export default function Combos({ apiBase, active = true }: { apiBase: string; active?: boolean }) {
+  const page = useCombosPage(apiBase, active);
+  return <CombosView apiBase={apiBase} active={active} page={page} />;
 }
 
-function responseSucceeded(data: unknown): boolean {
-  return !!data && typeof data === "object" && !Array.isArray(data)
-    && (data as { success?: unknown }).success === true;
-}
-
-function seedCombos(cacheKey: string): CachedCombosPage | null {
-  return readSessionListCacheEntry<CachedCombosPage>(cacheKey)?.data ?? null;
-}
-
-function seedCombosCachedAt(cacheKey: string): number | null {
-  return readSessionListCacheEntry<CachedCombosPage>(cacheKey)?.cachedAt ?? null;
-}
-
-export default function Combos({
+export function CombosView({
   apiBase,
-  active = true,
-  onCountChange,
+  active,
+  page,
 }: {
   apiBase: string;
   /**
    * False while this panel is mounted but hidden behind another Models tab. It gates
-   * the NETWORK only — the rendered tree stays put so unsaved editor drafts survive a
-   * tab hop. Defaults true so the standalone page keeps its existing behaviour.
+   * the NETWORK only; the rendered tree stays put so unsaved editor drafts survive a
+   * tab hop.
    */
-  active?: boolean;
-  /** Reports the combo count up to the tab strip. */
-  onCountChange?: (count: number) => void;
+  active: boolean;
+  page: CombosPage;
 }) {
   const t = useT();
-  const cacheKey = `ocx.combos.workspace.v2:${apiBase}`;
-  const cached = useMemo(() => seedCombos(cacheKey), [cacheKey]);
-
-  /*
-   * The last coherent payload, kept so a hidden panel can keep rendering.
-   *
-   * While `active` is false the resource is disabled and reports `data: undefined` with
-   * no skeleton and no error. Falling back to empty arrays there swaps the whole
-   * ComboWorkspace for a first-run empty state and takes every unsaved draft with it —
-   * proven in a browser: type into a combo, switch tabs, come back, field blank.
-   *
-   * State rather than a ref: this repo avoids render-time ref reads under React
-   * Compiler, and a ref would not re-render when the retained payload changes. Written
-   * on the load success path, never during render and never from an effect.
-   */
-  const [retainedData, setRetainedData] = useState<CachedCombosPage | null>(cached ?? null);
+  const { resource, data } = page;
+  const { state } = resource;
   const [status, setStatus] = useState("");
   const [statusOk, setStatusOk] = useState(false);
   const [addIntent, setAddIntent] = useState<ComboAddIntent | null>(() => (
@@ -141,128 +67,6 @@ export default function Combos({
     return () => window.clearTimeout(timer);
   }, [status, statusOk]);
 
-  const loadCombos = useCallback(async (signal?: AbortSignal): Promise<CachedCombosPage> => {
-    // Keep all three requests parallel: this workspace is only coherent once every input arrives.
-    const [combosRes, configRes, modelsRes] = await Promise.all([
-      // Signals were missing entirely, so resource cleanup could not cancel these.
-      fetch(`${apiBase}/api/combos`, { signal }),
-      fetch(`${apiBase}/api/config`, { signal }),
-      fetch(`${apiBase}/api/models`, { signal }),
-    ]);
-    if (!combosRes.ok || !configRes.ok || !modelsRes.ok) {
-      throw new Error("combo workspace load failed");
-    }
-    const combosJson = await combosRes.json();
-    const configJson = await configRes.json() as ConfigDto;
-    // /api/models returns a bare array (not { models: [...] }).
-    const modelsRaw = await modelsRes.json() as unknown;
-    const modelRows = Array.isArray(modelsRaw)
-      ? modelsRaw
-      : Array.isArray((modelsRaw as { models?: unknown })?.models)
-        ? (modelsRaw as { models: unknown[] }).models
-        : [];
-
-    const combos = parseComboList(combosJson);
-    const allProviders = configJson.providers ?? {};
-    // Collapse canonical forward aliases only in the new-member picker. Validation keeps
-    // every configured provider id, including legacy chatgpt members already in a combo.
-    const visibleProviders = hideRedundantChatGptForwardProviders(allProviders);
-    const providers = Object.entries(allProviders).map(([name, p]) => ({
-      name,
-      disabled: !!p.disabled,
-      hiddenFromPicker: p.adapter === "jev-decision" || !Object.hasOwn(visibleProviders, name),
-      authMode: p.authMode,
-      adapter: p.adapter,
-      baseUrl: p.baseUrl,
-      ...(typeof p.defaultModel === "string" ? { defaultModel: p.defaultModel } : {}),
-      ...(Array.isArray(p.models) ? { models: p.models.filter((model): model is string => typeof model === "string") } : {}),
-    }));
-
-    const models: ModelOption[] = [];
-    const capabilityModels: ModelOption[] = [];
-    const catalogued = new Set<string>();
-    const parseModalities = (raw: unknown): string[] | undefined =>
-      Array.isArray(raw)
-        ? raw.flatMap((modality) => {
-          const trimmed = typeof modality === "string" ? modality.trim() : "";
-          return trimmed ? [trimmed] : [];
-        })
-        : undefined;
-    for (const row of modelRows) {
-      if (!row || typeof row !== "object") continue;
-      const model = row as {
-        provider?: unknown;
-        id?: unknown;
-        namespaced?: unknown;
-        disabled?: unknown;
-        reasoningEfforts?: unknown;
-        inputModalities?: unknown;
-        inputModalitiesDeclared?: unknown;
-        visionSidecarConsumer?: unknown;
-      };
-      if (typeof model.provider !== "string" || typeof model.id !== "string") continue;
-      const provider = model.provider.trim();
-      const id = model.id.trim();
-      if (!provider || !id) continue;
-      if (provider === "combo") {
-        catalogued.add(id);
-        continue; // combos cannot nest other combos as targets
-      }
-      const reasoningEfforts = Array.isArray(model.reasoningEfforts)
-        ? model.reasoningEfforts.filter((effort): effort is string => typeof effort === "string")
-        : undefined;
-      const inputModalities = parseModalities(model.inputModalities);
-      const inputModalitiesDeclared = parseModalities(model.inputModalitiesDeclared);
-      const option: ModelOption = {
-        provider,
-        id,
-        namespaced: typeof model.namespaced === "string" ? model.namespaced : undefined,
-        ...(reasoningEfforts ? { reasoningEfforts } : {}),
-        ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
-        ...(inputModalitiesDeclared && inputModalitiesDeclared.length > 0 ? { inputModalitiesDeclared } : {}),
-        visionSidecarConsumer: model.visionSidecarConsumer === true,
-      };
-      capabilityModels.push(option);
-      models.push(option); // Catalog visibility does not restrict internal Combo selection.
-    }
-
-    // Add a default placeholder only when the catalog has no row, including disabled rows.
-    for (const [name, provider] of Object.entries(allProviders)) {
-      const defaultModel = typeof provider.defaultModel === "string" ? provider.defaultModel.trim() : "";
-      if (!defaultModel || provider.disabled) continue;
-      if (!capabilityModels.some(model => model.provider === name && model.id === defaultModel)) {
-        models.push({ provider: name, id: defaultModel, namespaced: `${name}/${defaultModel}` });
-      }
-    }
-
-    const next = { combos, providers, models, capabilityModels, cataloguedComboIds: [...catalogued] } satisfies CachedCombosPage;
-    writeSessionListCacheEntry(cacheKey, next);
-    // Retain the coherent payload here — one place, on the success path, never during
-    // render. See the `retainedData` note below.
-    setRetainedData(next);
-    return next;
-  }, [apiBase, cacheKey]);
-
-  const resource = useDataSurface<CachedCombosPage>(
-    cacheKey,
-    [apiBase],
-    loadCombos,
-    /*
-     * Gate the network, never the tree. A hidden panel must not fetch, but the rendered
-     * workspace has to stay mounted so an unsaved editor draft survives a tab hop.
-     * Disabling reports `data: undefined`, so `retainedData` below keeps the last good
-     * payload and the subtree never unmounts.
-     */
-    {
-      isEmpty: () => false,
-      initialData: cached ?? undefined,
-      initialDataCachedAt: seedCombosCachedAt(cacheKey),
-      staleAfterMs: 60_000,
-      enabled: active,
-    },
-  );
-  const { state } = resource;
-
   /*
    * Vision Sidecar enabled state for the enrollment warning. Deliberately
    * separate from the workspace payload: a failure here must never block or
@@ -285,56 +89,10 @@ export default function Combos({
     return () => { cancelled = true; };
   }, [active, apiBase]);
 
-  const [quotaNow, setQuotaClock] = useState(() => Date.now());
-  const loadProviderQuotas = useCallback(async (signal?: AbortSignal): Promise<ProviderQuotasDto> => {
-    const response = await fetch(`${apiBase}/api/provider-quotas`, { signal });
-    if (!response.ok) throw new Error("combo quota load failed");
-    const payload = await response.json() as unknown;
-    if (!signal?.aborted) setQuotaClock(Date.now());
-    return payload && typeof payload === "object" && !Array.isArray(payload)
-      ? payload as ProviderQuotasDto
-      : {};
-  }, [apiBase]);
-  const quotaResource = useDataSurface<ProviderQuotasDto>(
-    `ocx.combos.provider-quotas.v1:${apiBase}`,
-    [apiBase],
-    loadProviderQuotas,
-    {
-      isEmpty: () => false,
-      pollMs: 60_000,
-      pauseWhenHidden: true,
-      enabled: active,
-    },
-  );
-  const quotaReports = active && quotaResource.lastAttemptOk ? quotaResource.data?.reports : undefined;
-  const providerQuotaStates = providerQuotaStatesFromReports(quotaReports, quotaNow);
-  const quotaExpiry = nextProviderQuotaStateExpiration(quotaReports, quotaNow);
-  useEffect(() => {
-    if (!active) return;
-    const recheck = () => setQuotaClock(Date.now());
-    // The render may cross this boundary before effects run. Keep its deadline and wake now.
-    // A new snapshot may be newer than this clock, so unknown state also gets one immediate check.
-    const timer = window.setTimeout(recheck,
-      quotaExpiry === undefined ? 0 : Math.max(0, quotaExpiry - Date.now()));
-    const onVisible = () => { if (!hostDocumentHidden()) recheck(); };
-    const unsubscribeVisibility = onHostVisibilityChange(onVisible);
-    return () => {
-      window.clearTimeout(timer);
-      unsubscribeVisibility();
-    };
-  }, [active, apiBase, quotaResource.data, quotaResource.lastAttemptOk, quotaExpiry]);
+  const providerQuotas = useComboProviderQuotas(apiBase, active);
 
-  const data = state.data ?? retainedData ?? undefined;
   const combos = data?.combos ?? [];
 
-  /*
-   * Report the count up to the tab strip from an effect keyed on the list length, not
-   * during render, so a parent re-render cannot refire it.
-   */
-  useEffect(() => {
-    if (!data) return;
-    onCountChange?.(combos.length);
-  }, [combos.length, data, onCountChange]);
   const providers = data?.providers ?? [];
   const models = data?.models ?? [];
   const capabilityModels = data?.capabilityModels ?? models;
@@ -443,14 +201,14 @@ export default function Combos({
         <ComboWorkspace
           apiBase={apiBase}
           combos={combos}
-          providerQuotaStates={providerQuotaStates}
+          providerQuotaStates={providerQuotas.states}
           providers={providers}
           models={models}
           capabilityModels={capabilityModels}
           cataloguedComboIds={cataloguedComboIds}
           visionEnabled={visionEnabled}
           loading={false}
-          onRefresh={() => { resource.refresh(); quotaResource.refresh(); }}
+          onRefresh={() => { resource.refresh(); providerQuotas.refresh(); }}
           onSave={saveCombo}
           onRemove={removeCombo}
           onAdd={(intent = "blank") => setAddIntent(intent)}

@@ -26,7 +26,7 @@ export interface ShadowCallSourceOption {
 
 export function shadowSourceModelList(sourceModels?: string[]): string[] {
   const raw = Array.isArray(sourceModels)
-    ? sourceModels.filter(v => typeof v === "string" && v.trim() !== "").map(v => v.trim())
+    ? sourceModels.flatMap(v => typeof v === "string" && v.trim() !== "" ? [v.trim()] : [])
     : [];
   if (raw.length === 0) return FALLBACK_SOURCE_MODELS;
   // A routed model id can never match: the runtime hard-excludes slashes before

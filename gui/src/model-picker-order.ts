@@ -115,11 +115,16 @@ export function normalizePickerIds(ids: readonly string[], available: readonly s
   const candidates = new Set(available.filter(id => id.includes("/")));
   const resolve = (id: string): string | undefined => {
     if (candidates.has(id)) return id;
-    const matches = new Set(identities.filter(row => candidates.has(row.namespaced)
-      && id === `${row.provider}/${row.id}`).map(row => row.namespaced));
+    const matches = new Set<string>();
+    for (const row of identities) if (candidates.has(row.namespaced) && id === `${row.provider}/${row.id}`) matches.add(row.namespaced);
     return matches.size === 1 ? [...matches][0] : undefined;
   };
-  return [...new Set(ids.map(id => resolve(id.trim())).filter((id): id is string => id !== undefined))];
+  const resolved = new Set<string>();
+  for (const id of ids) {
+    const match = resolve(id.trim());
+    if (match !== undefined) resolved.add(match);
+  }
+  return [...resolved];
 }
 
 export function pickerSnapshotSignature(apiBase: string, generation: number, settings: PickerOrderSettings): string {

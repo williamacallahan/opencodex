@@ -2,15 +2,12 @@
  * ApiKeysWorkspace — rail + main for the API tab. Overview hosts the existing
  * endpoint/auth/generate/models/usage panels; selecting a key opens detail.
  */
-import { useEffect, useMemo, useState } from "react";
-import { IconChevron, IconTrash } from "../../icons";
+import { useMemo } from "react";
 import { SectionTabs } from "../section-tabs";
 import { sectionAnchorId } from "../../section-anchors";
 import { useT } from "../../i18n/shared";
 import type { ExternalModelRow, GatewayInboundProtocol } from "../../api-access-models";
 import {
-  API_KEY_NAME_MAX_LENGTH,
-  formatCreatedDate,
   type ApiAuthMatrixRow,
   type ApiEndpointInfo,
   type ApiKeyEntry,
@@ -26,8 +23,9 @@ import {
 } from "../../pages/api-keys-panels";
 import ClientConfigPanel from "./ClientConfigPanel";
 import ApiKeysListPanel from "./ApiKeysListPanel";
+import { ApiKeyDetail } from "./ApiKeyDetail";
+import { useApiKeyDetail } from "./use-api-key-detail";
 import type { UsageReadMetadata } from "../../usage-summary-resource";
-import { UsageIncompleteNotice } from "../usage-incomplete-notice";
 import { DictationPanel, LiveVoicePanel } from "./AudioApiPanel";
 import { ProtocolPlanPanel } from "../protocols/ProtocolPlanPanel";
 
@@ -153,75 +151,8 @@ export default function ApiKeysWorkspace({
   protocolLabel,
 }: ApiKeysWorkspaceProps) {
   const t = useT();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  /** Armed after a short delay so a double-click / retained focus cannot confirm immediately. */
-  const [confirmArmed, setConfirmArmed] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [renaming, setRenaming] = useState(false);
-  const [renameDraft, setRenameDraft] = useState("");
-  const [renamePending, setRenamePending] = useState(false);
-  /** Scoped to the open editor: a page-level banner outlives the key it is about
-   *  and can end up attached to whichever key the user selects next. */
-  const [renameFailed, setRenameFailed] = useState(false);
-  const [deleteFailed, setDeleteFailed] = useState(false);
-  const [rotationPending, setRotationPending] = useState(false);
-  const [rotationFailed, setRotationFailed] = useState(false);
-  const [rotationCopyFailed, setRotationCopyFailed] = useState(false);
-  // Fallback "copied" badge for when the host shows the one-time secret without
-  // wiring onCopyRotationSecret — records the copied rotation's id so a fresh
-  // secret does not inherit the badge.
-  const [rotationCopyFallbackId, setRotationCopyFallbackId] = useState<string | null>(null);
-
-  const selected = selectedId ? (keys.find(k => k.id === selectedId) ?? null) : null;
-  const selectedRotationId = selected
-    ? (rotationSecret?.id === selected.id ? rotationSecret.rotationId : selected.pendingRotation?.id)
-    : undefined;
-  // A pending rotation keeps the section up no matter which handlers are wired:
-  // the pending/expiry notice is status, not an action, and hiding it would
-  // leave the user unable to tell a rotation is in flight — or strand a
-  // revealed one-time secret. Only an idle key still needs a callable start.
-  // Buttons inside keep their own per-handler gating.
-  const rotationEnabled = selectedRotationId !== undefined || Boolean(onRotationStart);
-  const mutationPending = deleting || renamePending || rotationPending;
-
-  // When the host did not wire a copy handler, the one-time secret still needs
-  // a way off the screen — a disabled button would strand it. Falls back to a
-  // direct clipboard write; the secret is shown once, so a failed write must
-  // say so instead of leaving the button to imply it copied.
-  const copyRotationSecretFallback = () => {
-    const secret = rotationSecret;
-    if (!secret) return;
-    const write = navigator.clipboard?.writeText?.(secret.key);
-    if (!write) {
-      setRotationCopyFailed(true);
-      return;
-    }
-    void write.then(() => {
-      setRotationCopyFailed(false);
-      setRotationCopyFallbackId(secret.rotationId);
-      window.setTimeout(() => setRotationCopyFallbackId(null), 2000);
-    }).catch(() => {
-      setRotationCopyFailed(true);
-    });
-  };
-
-  const runRotation = async (operation: "start" | "commit" | "abort") => {
-    if (!selected || rotationPending) return;
-    setRotationPending(true);
-    setRotationFailed(false);
-    try {
-      const rotationId = selectedRotationId;
-      const ok = operation === "start"
-        ? (await onRotationStart?.(selected.id)) ?? false
-        : rotationId
-          ? (await (operation === "commit" ? onRotationCommit : onRotationAbort)?.(selected.id, rotationId)) ?? false
-          : false;
-      if (!ok) setRotationFailed(true);
-    } finally {
-      setRotationPending(false);
-    }
-  };
+  const detail = useApiKeyDetail({ keys, rotationSecret, onDelete, onRename, onRotationStart, onRotationCommit, onRotationAbort });
+  const { selected, mutationPending } = detail;
 
   /** The strip's items. Counts sit in `meta` so the strip reports scale, not just names. */
   const sectionTabs = useMemo(() => [
@@ -235,77 +166,6 @@ export default function ApiKeysWorkspace({
     { id: "examples", label: t("api.section.examples") },
   ], [t, keys.length, keysLoading, modelCount]);
 
-  const clearDeleteConfirm = () => {
-    setConfirmDelete(false);
-    setConfirmArmed(false);
-  };
-
-  const showOverview = () => {
-    setSelectedId(null);
-    clearDeleteConfirm();
-    setRenaming(false);
-    setRenameFailed(false);
-    setDeleteFailed(false);
-  };
-
-  useEffect(() => {
-    // Every path that closes confirmation goes through clearDeleteConfirm(), which
-    // already resets confirmArmed, so resetting again here was a redundant cascade.
-    if (!confirmDelete) return;
-    const timer = window.setTimeout(() => setConfirmArmed(true), 300);
-    return () => window.clearTimeout(timer);
-  }, [confirmDelete]);
-
-  const handleRequestDelete = () => {
-    if (!selected) return;
-    setConfirmDelete(true);
-  };
-
-  const handleConfirmDelete = async () => {
-    if (!selected || !confirmArmed || deleting) return;
-    setDeleting(true);
-    setDeleteFailed(false);
-    try {
-      // Navigate only on a real deletion. Clearing the selection first meant a
-      // failure surfaced as a page-level banner detached from the key it was
-      // about, with the pane already gone.
-      if (await onDelete(selected.id)) {
-        clearDeleteConfirm();
-        setSelectedId(null);
-      } else {
-        setDeleteFailed(true);
-      }
-    } finally {
-      setDeleting(false);
-    }
-  };
-
-  const startRename = () => {
-    if (!selected) return;
-    setRenameDraft(selected.name);
-    setRenameFailed(false);
-    setRenaming(true);
-  };
-
-  const submitRename = async () => {
-    if (!selected || renamePending) return;
-    const next = renameDraft.trim();
-    if (!next || next === selected.name) {
-      setRenaming(false);
-      return;
-    }
-    setRenamePending(true);
-    setRenameFailed(false);
-    try {
-      // Pessimistic: a failure keeps the form and the draft, because retyping a
-      // name the user already typed is the rudest possible recovery.
-      if (await onRename(selected.id, next)) setRenaming(false);
-      else setRenameFailed(true);
-    } finally {
-      setRenamePending(false);
-    }
-  };
-
   return (
     <div className="apikeys-workspace-shell">
       {/* No side rail. Sections stay in the document and a pinned strip scrolls to
@@ -316,204 +176,13 @@ export default function ApiKeysWorkspace({
       <div className="apikeys-workspace-root">
         <section className="apikeys-workspace-main" aria-label={t("api.workspace.details")}>
           {selected ? (
-            <div className="awi-detail">
-              <div className="awi-detail-toolbar">
-                <button type="button" className="awi-back" onClick={showOverview} disabled={mutationPending}>
-                  <IconChevron className="awi-back-chevron" aria-hidden="true" />
-                  {t("modal.back")}
-                </button>
-              </div>
-              <div className="awi-detail-body">
-                <div className="awi-detail-head">
-                  <h2 className="awi-detail-title">{selected.name}</h2>
-                  <span className="awi-detail-actions">
-                    {confirmDelete ? (
-                      <>
-                        <button
-                          key="confirm-delete"
-                          type="button"
-                          className="btn btn-danger btn-sm awi-confirm-delete"
-                          onClick={() => { void handleConfirmDelete(); }}
-                          disabled={!confirmArmed || deleting}
-                        >
-                          <IconTrash /> {deleting ? t("api.key.deleting") : t("api.confirm")}
-                        </button>
-                        <button type="button" className="btn btn-ghost btn-sm" onClick={clearDeleteConfirm} disabled={deleting}>
-                          {t("common.cancel")}
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          key="rename"
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={startRename}
-                          disabled={renaming}
-                        >
-                          {t("api.key.rename")}
-                        </button>
-                        <button
-                          key="request-delete"
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          onClick={handleRequestDelete}
-                          aria-label={t("api.deleteAria")}
-                        >
-                          <IconTrash /> {t("api.workspace.deleteKey")}
-                        </button>
-                      </>
-                    )}
-                  </span>
-                </div>
-                {confirmDelete && (
-                  <p className="muted awi-delete-hint">{t("api.workspace.deleteConfirm")}</p>
-                )}
-                {deleteFailed && (
-                  <p className="awi-delete-error" role="alert">{t("api.deleteFailed")}</p>
-                )}
-                {renaming && (
-                  <div className="awi-rename">
-                    <label className="awi-rename-label" htmlFor="awi-key-name">{t("api.key.name")}</label>
-                    <input
-                      id="awi-key-name"
-                      className="input"
-                      type="text"
-                      value={renameDraft}
-                      maxLength={API_KEY_NAME_MAX_LENGTH}
-                      disabled={renamePending}
-                      onChange={event => setRenameDraft(event.target.value)}
-                      onKeyDown={event => {
-                        // Enter still saves, without relying on implicit form
-                        // submission (which browsers and test DOMs disagree on).
-                        if (event.key === "Enter") { event.preventDefault(); void submitRename(); }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => { void submitRename(); }}
-                      disabled={renamePending}
-                    >
-                      {renamePending ? t("api.key.renaming") : t("api.key.saveName")}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setRenaming(false)}
-                      disabled={renamePending}
-                    >
-                      {t("common.cancel")}
-                    </button>
-                    {renameFailed && (
-                      <p className="awi-rename-error" role="alert">{t("api.key.renameFailed")}</p>
-                    )}
-                  </div>
-                )}
-                <div className="awi-section">
-                  <h3 className="awi-section-title">{t("api.workspace.keyDetails")}</h3>
-                  <dl className="awi-kv">
-                    <div className="awi-kv-row">
-                      <dt>{t("api.workspace.keyPrefix")}</dt>
-                      <dd><code>{selected.prefix}</code></dd>
-                    </div>
-                    <div className="awi-kv-row">
-                      <dt>{t("api.colCreated")}</dt>
-                      <dd>{formatCreatedDate(selected.createdAt, localeTag)}</dd>
-                    </div>
-                  </dl>
-                </div>
-                {rotationEnabled && <div className="awi-section" aria-live="polite">
-                  <h3 className="awi-section-title">{t("api.rotation.title")}</h3>
-                  {selectedRotationId ? (
-                    <>
-                      <p className="muted">{t("api.rotation.pending")}</p>
-                      {selected.pendingRotation && (
-                        <p className="muted">{t("api.rotation.expires")} {formatCreatedDate(selected.pendingRotation.expiresAt, localeTag)}</p>
-                      )}
-                      {rotationSecret?.id === selected.id && (
-                        <div className="api-key-reveal" role="status">
-                          <p>{t("api.rotation.secretOnce")}</p>
-                          <code>{rotationSecret.key}</code>
-                          <span>
-                            <button type="button" className="btn btn-sm" onClick={onCopyRotationSecret ?? copyRotationSecretFallback}>
-                              {(rotationCopied || rotationCopyFallbackId === rotationSecret.rotationId) ? t("api.copied") : t("api.copy")}
-                            </button>
-                            {onDismissRotationSecret && (
-                              <button type="button" className="btn btn-ghost btn-sm" onClick={onDismissRotationSecret}>{t("common.close")}</button>
-                            )}
-                          </span>
-                          {rotationCopyFailed && <p className="awi-delete-error" role="alert">{t("api.key.copyFailed")}</p>}
-                        </div>
-                      )}
-                      {(onRotationCommit || onRotationAbort) && (
-                        <div className="awi-detail-actions">
-                          {onRotationCommit && (
-                            <button type="button" className="btn btn-sm" disabled={rotationPending} onClick={() => { void runRotation("commit"); }}>
-                              {t("api.rotation.commit")}
-                            </button>
-                          )}
-                          {onRotationAbort && (
-                            <button type="button" className="btn btn-ghost btn-sm" disabled={rotationPending} onClick={() => { void runRotation("abort"); }}>
-                              {t("api.rotation.abort")}
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <p className="muted">{t("api.rotation.description")}</p>
-                      <button type="button" className="btn btn-ghost btn-sm" disabled={rotationPending} onClick={() => { void runRotation("start"); }}>
-                        {rotationPending ? t("api.rotation.starting") : t("api.rotation.start")}
-                      </button>
-                    </>
-                  )}
-                  {rotationFailed && <p className="awi-delete-error" role="alert">{t("api.rotation.failed")}</p>}
-                </div>}
-                <div className="awi-section">
-                  <h3 className="awi-section-title">{t("api.attribution.title")}</h3>
-                  <UsageIncompleteNotice data={usageMetadata} />
-                  {/* Branch on the DATASET field, not on `usage`: a key with zero
-                      requests under a live dataset really was used zero times,
-                      which is not the same as having nothing to attribute. */}
-                  {!selected.usage ? (
-                    <p className="muted" role="status">{t(usageState === "pending" ? "common.loading" : "api.attribution.unavailable")}</p>
-                  ) : !attributionSince ? (
-                    <p className="muted">{t("api.attribution.unavailableDetail")}</p>
-                  ) : selected.usage.ambiguous ? (
-                    <p className="muted">{t("api.attribution.ambiguous")}</p>
-                  ) : (
-                    <dl className="awi-kv">
-                      <div className="awi-kv-row">
-                        <dt>{t("api.attribution.requests7d")}</dt>
-                        <dd>{selected.usage.requests7d.toLocaleString(localeTag)}</dd>
-                      </div>
-                      <div className="awi-kv-row">
-                        <dt>{historyTruncated || usageMetadata?.usageIncomplete ? t("api.attribution.totalRequestsAvailable") : t("api.attribution.totalRequests")}</dt>
-                        <dd>{selected.usage.totalRequests.toLocaleString(localeTag)}</dd>
-                      </div>
-                      <div className="awi-kv-row">
-                        <dt>{t("api.attribution.lastUsed")}</dt>
-                        <dd>{selected.usage.lastUsedAt
-                          ? formatCreatedDate(selected.usage.lastUsedAt, localeTag)
-                          : t(usageMetadata?.usageIncomplete ? "api.attribution.noRecordedUse" : "api.attribution.neverUsed")}</dd>
-                      </div>
-                      <div className="awi-kv-row">
-                        <dt>{historyTruncated || usageMetadata?.usageIncomplete ? t("api.attribution.sinceAvailable") : t("api.attribution.since")}</dt>
-                        <dd>{formatCreatedDate(attributionSince, localeTag)}</dd>
-                      </div>
-                      {usageAsOf && (
-                        <div className="awi-kv-row awi-usage-as-of">
-                          <dt>{t("lab.col.asOf")}</dt>
-                          <dd>{new Date(usageAsOf).toLocaleString(localeTag)}</dd>
-                        </div>
-                      )}
-                    </dl>
-                  )}
-                </div>
-              </div>
-            </div>
+            <ApiKeyDetail
+              detail={detail} localeTag={localeTag} rotationSecret={rotationSecret} rotationCopied={rotationCopied}
+              onCopyRotationSecret={onCopyRotationSecret} onDismissRotationSecret={onDismissRotationSecret}
+              onRotationCommit={onRotationCommit} onRotationAbort={onRotationAbort}
+              attributionSince={attributionSince} historyTruncated={historyTruncated} usageMetadata={usageMetadata}
+              usageState={usageState} usageAsOf={usageAsOf}
+            />
           ) : (
             <div className="awi-overview">
               {/* One column, in reading order: identity (generate a key) →
@@ -559,13 +228,7 @@ export default function ApiKeysWorkspace({
                     busy={mutationPending}
                     onDelete={onDelete}
                     onReveal={onRevealKey}
-                    onSelect={id => {
-                      setSelectedId(id);
-                      clearDeleteConfirm();
-                      setRenaming(false);
-                      setRenameFailed(false);
-                      setDeleteFailed(false);
-                    }}
+                    onSelect={detail.selectKey}
                   />
                 </div>
                 {/* Transport before reference: "where do I point a client" is the

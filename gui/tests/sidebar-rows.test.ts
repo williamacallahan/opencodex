@@ -62,7 +62,8 @@ test("the sidebar is eleven group rows in two tiers, owning every sidebar page o
 
   // The sidebar renders the table, one tier at a time, rather than a copy of it.
   const nav = await Bun.file(new URL("../src/components/sidebar-nav.tsx", import.meta.url)).text();
-  expect(src).toContain("<SidebarNav");
+  const appSidebar = await Bun.file(new URL("../src/components/app-sidebar.tsx", import.meta.url)).text();
+  expect(appSidebar).toContain("<SidebarNav");
   expect(nav).toContain("NAV_TIERS.map(");
   expect(nav).toContain("NAV_GROUPS.filter(group => group.tier === tier)");
   expect(src).not.toContain("const NAV: NavEntry[]");

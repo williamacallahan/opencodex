@@ -10,7 +10,9 @@ import { InlineBanner } from "../components/v2-accounts/surface";
 export default function DesktopCompatibilityStartupSetting({ apiBase, active, authorized }: { apiBase: string; active: boolean; authorized: boolean }) {
   const t = useT(), key = `desktop-compatibility-startup:${apiBase}`;
   const resource = useClientResource(key, signal => readCompatibilityStartupSettings(apiBase, signal), { enabled: active, deadlineMs: 15000, staleAfterMs: 0 });
-  const [busy, setBusy] = useState(false), [uncertain, setUncertain] = useState(false), [error, setError] = useState<string | null>(null);
+  const [busyOperation, setBusyOperation] = useState<BoundedFetch | null>(null), [uncertain, setUncertain] = useState(false), [error, setError] = useState<string | null>(null);
+  // The operation that owns the busy state; an expired session clears it, so one still unwinding never clears a newer one.
+  const busy = busyOperation !== null;
   const ownership = useRef({ alive: true, pending: false, generation: 0, refreshRequired: false, operation: null as BoundedFetch | null });
   useEffect(() => { const owned = ownership.current; owned.alive = true;
     const invalidate = () => {
@@ -21,7 +23,7 @@ export default function DesktopCompatibilityStartupSetting({ apiBase, active, au
       if ((event as CustomEvent<{ plane?: string }>).detail?.plane !== "machine") return;
       const interrupted = owned.pending;
       if (interrupted) owned.refreshRequired = true;
-      invalidate(); setBusy(false);
+      invalidate(); setBusyOperation(null);
       if (interrupted) { setUncertain(true); setError("connection_unconfirmed"); }
     };
     window.addEventListener(SESSION_CHANGED_EVENT, expire);
@@ -29,8 +31,8 @@ export default function DesktopCompatibilityStartupSetting({ apiBase, active, au
   async function run(toggle: boolean) {
     const owner = ownership.current;
     if (!owner.alive || owner.pending || (toggle && (owner.refreshRequired || !resource.data || !authorized))) return;
-    owner.pending = true; const generation = ++owner.generation; setBusy(true); setError(null);
-    const op = createBoundedFetch(15000); owner.operation = op;
+    owner.pending = true; const generation = ++owner.generation; setError(null);
+    const op = createBoundedFetch(15000); owner.operation = op; setBusyOperation(op);
     const current = () => owner.alive && owner.generation === generation && owner.operation === op;
     try {
       if (toggle) await saveCompatibilityStartupSettings(apiBase, resource.data!, !resource.data!.startOnProxyStart, op.signal);
@@ -43,7 +45,8 @@ export default function DesktopCompatibilityStartupSetting({ apiBase, active, au
     } finally {
       op.clear();
       if (owner.operation === op) owner.operation = null;
-      if (owner.generation === generation) { owner.pending = false; if (owner.alive) setBusy(false); }
+      if (owner.generation === generation) owner.pending = false;
+      setBusyOperation(held => held === op ? null : held);
     }
   }
   const readError = resource.error instanceof CompatibilityApiError ? resource.error.code : resource.error ? "connection_unconfirmed" : null;

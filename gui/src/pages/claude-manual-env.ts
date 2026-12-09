@@ -119,9 +119,7 @@ export function buildManualEnv(state: ClaudeManualEnvState): string {
   // env was built under 200k waits for the next read rather than adding the window alone.
   const autoCompactActive = accounting !== "200k" && served !== "200k" && state.autoContext && state.maxContextTokens === null;
   const modelEnv = manualModelEnv(state);
-  const modelEnvExports = MODEL_ENV_NAMES
-    .filter(name => modelEnv[name])
-    .map(name => `export ${name}=${modelEnv[name]}`);
+  const modelEnvExports = MODEL_ENV_NAMES.flatMap(name => modelEnv[name] ? [`export ${name}=${modelEnv[name]}`] : []);
 
   return [
     `export ANTHROPIC_BASE_URL=${baseUrl}`,

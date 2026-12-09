@@ -59,10 +59,9 @@ export default function AccountPoolStrategyControls({
 }: AccountPoolStrategyControlsProps) {
   const t = useT();
   const help = useHelp();
-  const strategyOptions = ACCOUNT_POOL_STRATEGIES.filter(value => codex || value !== "reset-first").map((value) => ({
-    value,
-    label: t(STRATEGY_LABEL_KEYS[value]),
-  }));
+  const strategyOptions = ACCOUNT_POOL_STRATEGIES.flatMap(value => codex || value !== "reset-first"
+    ? [{ value, label: t(STRATEGY_LABEL_KEYS[value]) }]
+    : []);
 
   const thresholdSummary = (() => {
     if (threshold === undefined) return null;

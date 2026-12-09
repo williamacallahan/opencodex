@@ -8,6 +8,7 @@ import {
   type LogEntryBase as LogEntry,
 } from "../../gui/src/pages/log-route-decision";
 import { repoPath } from "../helpers/repo-root";
+import { readModelsPageSource } from "../../gui/tests/helpers/models-page-source";
 
 const guiRoot = repoPath("gui", "src");
 
@@ -27,7 +28,10 @@ test("routing is a Models tab with a registered nested hash", () => {
 });
 
 test("Routing page wires profile CRUD, dry-run, and analytics against management APIs", () => {
-  const page = readFileSync(join(guiRoot, "pages", "RoutingProfiles.tsx"), "utf8");
+  // The page owns the writes; the analytics read and the dry-run call live in the modules it composes.
+  const page = ["RoutingProfiles.tsx", "routing-profiles-load.ts", "use-routing-dry-run.ts"]
+    .map(file => readFileSync(join(guiRoot, "pages", file), "utf8"))
+    .join("\n");
   expect(page).toContain("/api/routing-profiles");
   expect(page).toContain('method: "PUT"');
   expect(page).toContain('method: "DELETE"');
@@ -40,7 +44,7 @@ test("Routing page wires profile CRUD, dry-run, and analytics against management
 });
 
 test("Logs detail renders a route-decision section with an honest empty state", () => {
-  const page = readFileSync(join(guiRoot, "pages", "Logs.tsx"), "utf8");
+  const page = readFileSync(join(guiRoot, "pages", "logs-detail-sections.tsx"), "utf8");
   expect(page).toContain("routeDecision");
   expect(page).toContain('logs.detail.route.section');
   expect(page).toContain('logs.detail.route.unknown');
@@ -93,8 +97,8 @@ test("sanitizeLogEntryRouteDecision drops invalid routeDecision and keeps valid 
   expect(sanitizeLogEntryRouteDecision(baseLog).routeDecision).toBeUndefined();
 });
 
-test("Models mounts RoutingProfiles as a tab, and App no longer owns a Routing row", () => {
-  const models = readFileSync(join(guiRoot, "pages", "Models.tsx"), "utf8");
+test("Models mounts RoutingProfiles as a tab, and App no longer owns a Routing row", async () => {
+  const models = await readModelsPageSource();
   expect(models).toContain("RoutingProfiles");
   expect(models).toContain('modelsPanelDomId("routing")');
 

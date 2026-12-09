@@ -6,6 +6,7 @@ export interface AdvisorModelRow {
 
 /** Keep routing selectors opaque: labels and model display names are not model IDs. */
 export function advisorModelValues(rows: readonly AdvisorModelRow[]): string[] {
-  return [...new Set(rows.filter(row => !row.disabled && !row.initialSelectionPending)
-    .map(row => row.namespaced))];
+  const values = new Set<string>();
+  for (const row of rows) if (!row.disabled && !row.initialSelectionPending) values.add(row.namespaced);
+  return [...values];
 }

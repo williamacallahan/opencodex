@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { railStatusCls, statusLabel } from "../../gui/src/components/provider-workspace/ProviderRail";
+import { railStatusCls, statusLabel } from "../../gui/src/provider-workspace/rail-labels";
 import type { WorkspaceItem } from "../../gui/src/provider-workspace/catalog";
 import type { TFn } from "../../gui/src/i18n";
 
@@ -41,7 +41,9 @@ describe("provider rail status semantics", () => {
 
 describe("provider rail source contract", () => {
   test("has one page-owned action surface and one option focus model", async () => {
-    const shell = await Bun.file("gui/src/components/provider-workspace/ProviderWorkspaceShell.tsx").text();
+    // The shell composes the rail list, which owns the group labels and option focus handlers.
+    const shell = await Bun.file("gui/src/components/provider-workspace/ProviderWorkspaceShell.tsx").text()
+      + await Bun.file("gui/src/components/provider-workspace/ProviderRailList.tsx").text();
     expect(shell).not.toContain('className="pws-rail-header"');
     expect(shell).not.toContain('className="pws-rail-title"');
     expect(shell).not.toMatch(/className="pws-rail-list"[\s\S]{0,160}tabIndex=\{0\}/);
@@ -49,7 +51,8 @@ describe("provider rail source contract", () => {
     expect(shell).toContain('className="pws-rail-group-label"');
     expect(shell).toContain('className="pws-rail-group-count"');
     expect(shell).toContain("railTabbableName");
-    expect(shell).toContain("onFocus={() => setRailFocusName(item.name)}");
+    expect(shell).toContain("onFocus={() => onFocusName(item.name)}");
+    expect(shell).toContain("onFocusName={setRailFocusName}");
   });
 
   test("uses icon, two-line copy, and trail without a chevron sibling", async () => {

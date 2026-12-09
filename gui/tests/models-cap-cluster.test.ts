@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { effectiveDeclaration, withoutComments } from "./helpers/css-declarations";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
 /**
  * WP3 (devlog/_fin/260830_models_provider_header/040_cap_cluster_and_occupied_slot.md).
@@ -11,7 +12,7 @@ import { effectiveDeclaration, withoutComments } from "./helpers/css-declaration
  * which is an honest rendering of "no opinion".
  */
 
-const readPage = () => Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+const readPage = () => readModelsPageSource();
 const readCss = async () => withoutComments(await Bun.file(new URL("../src/styles-models-workspace.css", import.meta.url)).text());
 
 test("the cap Select is no longer conditional on the cap being on", async () => {

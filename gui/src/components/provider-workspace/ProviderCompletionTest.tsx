@@ -180,10 +180,12 @@ function CompletionRun({
         onStatusChange?.({ status: "failed", model, result: null, error: message });
       }
     } finally {
+      // First, so a failing release can never leave the button disabled. An unmount aborts the run
+      // and clears `flight`, so only the current run can reach a mounted setter.
+      setBusy(false);
       if (flight.current === controller) {
         flight.current = null;
         gate.release();
-        if (mounted.current && !controller.signal.aborted) setBusy(false);
       }
     }
   }

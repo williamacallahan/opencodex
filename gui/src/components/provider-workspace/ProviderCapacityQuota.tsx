@@ -7,6 +7,7 @@
 import { useContext } from "react";
 import { useT, useI18n, type Locale } from "../../i18n/shared";
 import { CodexCreditsVisibilityContext } from "../../hooks/useCodexCreditsVisibility";
+import { cachedDateFormatter, cachedNumberFormat } from "../../intl-formatters";
 import {
   accountQuotaFromReport,
   capacityAggregationFromReport,
@@ -14,7 +15,7 @@ import {
   type CapacityWindowView,
   type ProviderQuotaReportView,
 } from "../../provider-workspace/report";
-import { type QuotaWindowKey } from "../QuotaBars";
+import { type QuotaWindowKey } from "../../quota-display";
 import QuotaBars from "../QuotaBars";
 import { WorkBuddyCredits } from "./WorkBuddyCredits";
 import CodexCreditsRow from "../CodexCreditsRow";
@@ -73,22 +74,22 @@ export function ProviderCapacityQuota({ report, pending }: { report: ProviderQuo
     ...(aggregation.monthly ? [{ key: 2, label: t("codexAuth.monthly"), window: aggregation.monthly }] : []),
     ...(aggregation.customWindows ?? []).map((window, index) => ({ key: index + 3, label: window.label, window })),
   ] : [];
-  const formatPercent = (value: number) => new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(value);
+  const formatPercent = (value: number) => cachedNumberFormat(locale, { maximumFractionDigits: 1 }).format(value);
   const formatRecoveryAt = (value: number) => {
     const date = asDate(value);
-    return date === null ? null : new Intl.DateTimeFormat(locale, {
+    return date === null ? null : cachedDateFormatter(locale, {
       dateStyle: "medium",
       timeStyle: "short",
     }).format(date);
   };
   const localeTag = bcp47(locale);
-  const formatCredits = (value: number) => new Intl.NumberFormat(localeTag, {
+  const formatCredits = (value: number) => cachedNumberFormat(localeTag, {
     style: "currency",
     currency: "USD",
   }).format(value);
   const formatPeriodEnd = (value: number) => {
     const date = asDate(value);
-    return date === null ? null : new Intl.DateTimeFormat(localeTag, { dateStyle: "medium" }).format(date);
+    return date === null ? null : cachedDateFormatter(localeTag, { dateStyle: "medium" }).format(date);
   };
   const periodEnd = credits?.expiresAt === undefined ? null : formatPeriodEnd(credits.expiresAt);
 

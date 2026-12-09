@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
  * paints instead of flashing a skeleton) but must always revalidate.
  */
 const MIRROR_SURFACES = [
-  "src/pages/integrations/IntegrationsOverview.tsx",
+  "src/pages/integrations/useIntegrationsOverviewData.ts",
   "src/pages/integrations/FileIntegrationPage.tsx",
 ];
 
@@ -27,7 +27,7 @@ test("integration mirror surfaces seed from cache but never suppress revalidatio
  * behind their back, so a revisit inside it is genuinely up to date.
  */
 test("self-owned surfaces keep their staleness window", () => {
-  for (const path of ["src/pages/Combos.tsx", "src/pages/ApiKeys.tsx", "src/pages/Grok.tsx"]) {
+  for (const path of ["src/pages/Combos.tsx", "src/pages/use-api-keys-data.ts", "src/pages/Grok.tsx"]) {
     const source = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
     expect(source).toContain("staleAfterMs");
   }

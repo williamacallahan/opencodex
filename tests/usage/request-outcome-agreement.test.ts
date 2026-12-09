@@ -185,7 +185,7 @@ describe("send totals agree across surfaces", () => {
   });
 
   test("the dashboard shows the send total and the unresolved remainder", () => {
-    const page = readFileSync(repoPath("gui", "src", "pages", "Logs.tsx"), "utf8");
+    const page = readFileSync(repoPath("gui", "src", "pages", "logs-detail-sections.tsx"), "utf8");
     expect(page).toContain("summary.sends");
     expect(page).toContain("summary.unresolved");
   });
@@ -199,7 +199,7 @@ describe("the dashboard reaches only browser-safe contract modules", () => {
    * build, where a parameter property fails to compile. The page must reach the leaf instead.
    */
   test("it imports the vocabulary from the contract leaf, not the ledger module", () => {
-    const page = readFileSync(repoPath("gui", "src", "pages", "Logs.tsx"), "utf8");
+    const page = readFileSync(repoPath("gui", "src", "pages", "logs-entry.ts"), "utf8");
     expect(page).toContain("src/usage/telemetry-contract");
     expect(page).not.toContain("src/usage/log");
   });
@@ -223,14 +223,14 @@ describe("the dashboard recovery roster cannot drift from the durable one", () =
    * than a type check, because the page is compiled by a different project.
    */
   test("every durable recovery kind has a dashboard label", () => {
-    const page = readFileSync(repoPath("gui", "src", "pages", "Logs.tsx"), "utf8");
+    const page = readFileSync(repoPath("gui", "src", "pages", "logs-entry.ts"), "utf8");
     const block = page.slice(page.indexOf("const RECOVERY_KIND_KEYS"), page.indexOf("} as const satisfies Record<AttemptRecoveryKind"));
     const missing = ATTEMPT_RECOVERY_KIND_ROSTER.filter(kind => !block.includes(`"${kind}":`));
     expect(missing).toEqual([]);
   });
 
   test("the page derives the union rather than restating it", () => {
-    const page = readFileSync(repoPath("gui", "src", "pages", "Logs.tsx"), "utf8");
+    const page = readFileSync(repoPath("gui", "src", "pages", "logs-entry.ts"), "utf8");
     // Matched without depending on how the import is wrapped: the property is that the name
     // arrives from the contract leaf, not that it sits first on a single line.
     expect(/import type \{[^}]*\bAttemptRecoveryKind\b[^}]*\}\s*from\s*"[^"]*usage\/telemetry-contract"/s.test(page)).toBe(true);
@@ -238,7 +238,7 @@ describe("the dashboard recovery roster cannot drift from the durable one", () =
   });
 
   test("every label key the page names exists in all eleven catalogs", () => {
-    const page = ["Logs.tsx", "logs-failure-summary.ts"]
+    const page = ["Logs.tsx", "logs-entry.ts", "logs-detail-sections.tsx", "logs-detail-dialog.tsx", "logs-failure-summary.ts"]
       .map(file => readFileSync(repoPath("gui", "src", "pages", file), "utf8")).join("\n");
     const keys = [...new Set([...page.matchAll(/"(logs\.detail\.(?:attempt\.recovery|outcome|sends|retries|cause|stage|resend)\.[a-zA-Z0-9]+)"/g)]
       .map(match => match[1]!))];

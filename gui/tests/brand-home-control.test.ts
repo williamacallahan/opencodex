@@ -18,14 +18,18 @@ const src = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 const css = await Bun.file(new URL("../src/styles.css", import.meta.url)).text();
 const en = await Bun.file(new URL("../src/i18n/en.ts", import.meta.url)).text();
 
-const brand = src.slice(src.indexOf("const brand = ("), src.indexOf("</button>", src.indexOf("const brand = (")));
+// The node App mounts twice, and the button it renders.
+const brand = src.slice(src.indexOf("const brand = ("), src.indexOf("/>", src.indexOf("const brand = (")));
+const brandSource = await Bun.file(new URL("../src/components/app-brand-button.tsx", import.meta.url)).text();
+const brandButton = brandSource.slice(brandSource.indexOf("<button"), brandSource.indexOf("</button>"));
 
 test("the brand is an interactive control, not an inert div", () => {
   // Bound to the brand NODE itself, not to "a button exists somewhere inside": a
   // regression that wrapped a button in <div className="brand brand-home"> would pass
   // a looser check while the brand stayed an inert div.
-  expect(brand).toMatch(/^const brand = \(\s*<button\b[^>]*\bclassName="brand brand-home"/);
-  expect(brand).toContain('type="button"');
+  expect(brand).toMatch(/^const brand = \(\s*<AppBrandButton\b/);
+  expect(brandButton).toMatch(/^<button\b[^>]*\bclassName=\{`brand brand-home/);
+  expect(brandButton).toContain('type="button"');
 });
 
 test("activating the brand navigates Home", () => {
@@ -42,9 +46,9 @@ test("using the brand inside the drawer closes the drawer", () => {
 
 test("the brand carries an accessible name and marks the current page", () => {
   // The visible text is the product name, which does not say what the control does.
-  expect(brand).toContain('aria-label={t("nav.goHome")}');
+  expect(brandButton).toContain('aria-label={t("nav.goHome")}');
   expect(brand).toContain('page === "home"');
-  expect(brand).toContain('"aria-current"');
+  expect(brandButton).toContain('"aria-current"');
 });
 
 test("the button reset exists, because this stylesheet has no global one", () => {
@@ -66,7 +70,7 @@ test("the class list still starts with .brand so every layout rule keeps applyin
   // .drawer-head .brand and .mobile-topbar .brand own the flex/min-width contract that
   // mobile-topbar-layout.test.ts asserts; dropping the base class would silently
   // detach the brand from all of it.
-  expect(brand).toContain('className="brand brand-home"');
+  expect(brandButton).toContain("className={`brand brand-home");
 });
 
 test("the home label exists in the English source", () => {

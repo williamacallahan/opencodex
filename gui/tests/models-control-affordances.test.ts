@@ -1,6 +1,7 @@
 import { loadCatalogFixtures } from "./helpers/locale-catalogs";
 import { expect, test } from "bun:test";
 import { effectiveDeclaration, withoutComments } from "./helpers/css-declarations";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
 /**
  * WP1 (devlog/_fin/260830_models_provider_header/020_control_affordances.md):
@@ -51,7 +52,7 @@ test("a labeled switch stays one atomic flex item", async () => {
 });
 
 test("the three opaque provider-header controls now carry visible meaning", async () => {
-  const page = await read("../src/pages/Models.tsx");
+  const page = await readModelsPageSource();
 
   // 1. alias-defaults switch: label was already correct, it was merely discarded.
   const aliasSwitch = page.slice(

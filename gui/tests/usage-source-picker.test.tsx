@@ -90,7 +90,7 @@ test("selects app and device independently, searches, and restores focus on Esca
   expect(host.textContent).toContain("2 older requests");
   expect(radio("Laptop").textContent).toContain("12");
   await click(radio("Grok"));
-  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(document.querySelector('dialog[open]')).not.toBeNull();
   expect(calls.some(call => call.url.includes("/api/usage?") && call.url.includes("client=grok&device=all"))).toBe(true);
   await click(radio("Laptop"));
   expect(calls.some(call => call.url.includes("/api/usage?") && call.url.includes("client=grok&device=key&apiKeyId=key-a"))).toBe(true);
@@ -101,7 +101,7 @@ test("selects app and device independently, searches, and restores focus on Esca
   expect(radio("Grok")).toBeTruthy();
   expect(radio("Laptop")).toBeUndefined();
   await act(async () => input.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(document.querySelector('dialog[open]')).toBeNull();
   expect(document.activeElement).toBe(trigger());
   expect(trigger().textContent).toContain("Laptop");
   expect(calls.filter(call => call.url.includes("source-facets")).every(call => { const params = new URL(call.url).searchParams; return !params.has("surface") && call.init?.cache === "no-store"; })).toBe(true);
@@ -242,7 +242,7 @@ test("unmount aborts a pending facet read and removes its refresh listeners", as
   const countBefore = calls.length;
   await act(async () => { resolveLate(response(facets(facetUrl))); win.dispatchEvent(new win.Event("focus")); });
   expect(calls).toHaveLength(countBefore);
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(document.querySelector('dialog[open]')).toBeNull();
 });
 
 test("unconfigured reports require no-store, clear on focus, and reject late responses", async () => {
@@ -352,13 +352,13 @@ test("no-key uses Mac, device, and connected Home context labels", async () => {
 
 test("shared popup has a valid dialog relationship and releases focus outside", async () => {
   await mount(); await click(trigger());
-  const popup = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  const popup = document.querySelector<HTMLElement>('dialog[open]')!;
   expect(trigger().getAttribute("aria-controls")).toBe(popup.id);
   expect(popup.classList.contains("select-dropdown-portal")).toBe(true);
   expect(popup.style.zIndex).toBe("var(--z-popover)");
   const outside = document.createElement("button"); outside.textContent = "Outside"; document.body.append(outside);
   await act(async () => outside.focus());
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(document.querySelector('dialog[open]')).toBeNull();
   expect(document.activeElement).toBe(outside);
 });
 

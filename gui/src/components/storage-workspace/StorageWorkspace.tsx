@@ -4,7 +4,6 @@
  * shows either the overview (totals + largest files across buckets) or a
  * per-bucket detail view.
  */
-/* eslint-disable react-refresh/only-export-components -- bucket label helper co-locates with the rail rows */
 import { useMemo, useState } from "react";
 import { IconChevron, IconHardDrive } from "../../icons";
 import { useT, type TFn, type TKey, type Locale } from "../../i18n/shared";
@@ -104,7 +103,7 @@ const BUCKET_TKEYS: Record<string, TKey> = {
   other: "storage.bucket.other",
 };
 
-export function bucketLabel(bucket: StorageBucket, t: TFn): string {
+function bucketLabel(bucket: StorageBucket, t: TFn): string {
   const tkey = BUCKET_TKEYS[bucket.key];
   return tkey ? t(tkey) : bucket.label;
 }

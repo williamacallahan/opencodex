@@ -316,8 +316,7 @@ export function applyActiveAccountReauth(
 ): WorkspaceSections {
   const demote = new Set(
     Object.entries(activeNeedsReauth)
-      .filter(([, needs]) => needs)
-      .map(([name]) => name),
+      .flatMap(([name, needs]) => (needs ? [name] : [])),
   );
   if (demote.size === 0) return sections;
 

@@ -100,7 +100,7 @@ export function roleListOrder<T extends RoleModel>(models: readonly T[], default
  * explicit action on these rows and never happens on its own.
  */
 export function removableUnavailableRoutes(models: readonly RoleModel[], profile: DesktopProfile): string[] {
-  return models.filter(model => !model.available && profile.assignments[model.route]).map(model => model.route);
+  return models.flatMap(model => !model.available && profile.assignments[model.route] ? [model.route] : []);
 }
 
 /**
@@ -111,7 +111,7 @@ export function removableUnavailableRoutes(models: readonly RoleModel[], profile
  * outcome can be saved (#8497 review).
  */
 export function removalRoutes(profile: DesktopProfile, routes: readonly string[], models: readonly RoleModel[]): string[] {
-  const available = new Set(models.filter(model => model.available).map(model => model.route));
+  const available = new Set(models.flatMap(model => model.available ? [model.route] : []));
   const dropped = new Set(routes.filter(route => profile.assignments[route] && !available.has(route)));
   for (const family of FAMILIES) {
     const current = profile.defaults[family];
@@ -131,7 +131,7 @@ export function removalRoutes(profile: DesktopProfile, routes: readonly string[]
  * server and the profile parser's rule that an empty family has no default.
  */
 export function removeAssignments(profile: DesktopProfile, routes: readonly string[], models?: readonly RoleModel[]): DesktopProfile {
-  const available = new Set((models ?? []).filter(model => model.available).map(model => model.route));
+  const available = new Set((models ?? []).flatMap(model => model.available ? [model.route] : []));
   const dropped = new Set(models ? removalRoutes(profile, routes, models) : routes.filter(route => profile.assignments[route]));
   if (dropped.size === 0) return profile;
   const assignments = Object.fromEntries(Object.entries(profile.assignments).filter(([route]) => !dropped.has(route)));

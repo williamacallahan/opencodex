@@ -13,15 +13,16 @@
  * concluded a key could not be removed. A hover-only control would repeat that on
  * touch screens, so it stays on screen.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
-import { IconTrash } from "../../icons";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { useT } from "../../i18n/shared";
-import { formatCreatedDate, type ApiKeyEntry, type RevealKeyResult } from "../../pages/api-keys-utils";
+import type { ApiKeyEntry, RevealKeyResult } from "../../pages/api-keys-utils";
 import type { UsageReadMetadata } from "../../usage-summary-resource";
 import { UsageIncompleteNotice } from "../usage-incomplete-notice";
 import { Notice } from "../../ui";
 import { isStandaloneRuntime, standaloneApiTargets } from "../../api-targets";
 import { ConnectPairingForm } from "../../connect-pairing";
+import { ApiKeysListRow } from "./ApiKeysListRow";
+import { INITIAL_KEY_REVEAL_STATE, keyRevealReducer } from "./api-key-reveal-state";
 import { useKeyDisclosure, type DisclosureResetReason } from "../../use-key-disclosure";
 
 export default function ApiKeysListPanel({
@@ -62,13 +63,7 @@ export default function ApiKeysListPanel({
   onReveal?: (id: string) => Promise<RevealKeyResult>;
 }) {
   const t = useT();
-  const [revealed, setRevealed] = useState<Record<string, string>>({});
-  const [revealPendingId, setRevealPendingId] = useState<string | null>(null);
-  const [revealFailedId, setRevealFailedId] = useState<string | null>(null);
-  /** A refused row offers pairing; success still needs a fresh reveal click. */
-  const [revealDeniedId, setRevealDeniedId] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [copyFailedId, setCopyFailedId] = useState<string | null>(null);
+  const [reveal, dispatch] = useReducer(keyRevealReducer, INITIAL_KEY_REVEAL_STATE);
   const copiedTimer = useRef<number | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [confirmArmed, setConfirmArmed] = useState(false);
@@ -78,12 +73,7 @@ export default function ApiKeysListPanel({
   const clearDisclosure = useCallback((reason: DisclosureResetReason) => {
     const interrupted = pendingReveal.current;
     pendingReveal.current = null;
-    setRevealed({});
-    setRevealPendingId(null);
-    setRevealFailedId(null);
-    setRevealDeniedId(current => reason === "session" ? interrupted ?? current : reason === "pairing" ? current : null);
-    setCopiedId(null);
-    setCopyFailedId(null);
+    dispatch({ type: "clear", reason, interrupted });
     if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
     copiedTimer.current = null;
   }, []);
@@ -103,7 +93,7 @@ export default function ApiKeysListPanel({
   // never gets its value back.
   const deletedIds = useRef(new Set<string>());
   const currentReveal = (k: ApiKeyEntry): string | undefined => {
-    const value = revealed[k.id];
+    const value = reveal.revealed[k.id];
     return value !== undefined && value.startsWith(k.prefix.replace(/\.\.\.$/, "")) ? value : undefined;
   };
 
@@ -123,44 +113,42 @@ export default function ApiKeysListPanel({
     const generation = disclosure.generation.current;
     if (!disclosure.current(generation)) return;
     const id = k.id;
-    setRevealFailedId(null);
-    setRevealDeniedId(null);
+    dispatch({ type: "revealRequested" });
     if (currentReveal(k) !== undefined) {
-      setRevealed(({ [id]: _hidden, ...rest }) => rest);
+      dispatch({ type: "hide", id });
       return;
     }
-    if (!onReveal || revealPendingId) return;
+    if (!onReveal || reveal.pendingId) return;
     pendingReveal.current = id;
-    setRevealPendingId(id);
+    dispatch({ type: "revealPending", id });
     try {
       const result = await onReveal(id);
       if (!disclosure.current(generation) || deletedIds.current.has(id)) return;
-      if (result.ok) setRevealed(prev => ({ ...prev, [id]: result.key }));
+      if (result.ok) dispatch({ type: "revealed", id, key: result.key });
       else if (result.kind === "denied") {
         disclosure.invalidate();
         onPairingStart?.();
-        setRevealDeniedId(id);
+        dispatch({ type: "denied", id });
       }
-      else setRevealFailedId(id);
+      else dispatch({ type: "failed", id });
     } catch {
-      if (disclosure.current(generation)) setRevealFailedId(id);
+      if (disclosure.current(generation)) dispatch({ type: "failed", id });
     } finally {
       if (disclosure.current(generation)) {
         pendingReveal.current = null;
-        setRevealPendingId(null);
+        dispatch({ type: "revealSettled" });
       }
     }
   };
 
   const copyFailed = (id: string) => {
-    setCopiedId(current => current === id ? null : current);
-    setCopyFailedId(id);
+    dispatch({ type: "copyFailed", id });
   };
 
   const copyKey = (id: string, value: string) => {
     const generation = disclosure.generation.current;
     if (!disclosure.current(generation)) return;
-    setCopyFailedId(null);
+    dispatch({ type: "copyRequested" });
     let write: Promise<void> | undefined;
     try {
       write = navigator.clipboard?.writeText?.(value);
@@ -173,10 +161,10 @@ export default function ApiKeysListPanel({
     }
     write.then(() => {
       if (!disclosure.current(generation) || deletedIds.current.has(id)) return;
-      setCopiedId(id);
+      dispatch({ type: "copied", id });
       if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
       copiedTimer.current = window.setTimeout(() => {
-        setCopiedId(current => current === id ? null : current);
+        dispatch({ type: "copyExpired", id });
         copiedTimer.current = null;
       }, 2000);
     }, () => { if (disclosure.current(generation)) copyFailed(id); });
@@ -195,7 +183,7 @@ export default function ApiKeysListPanel({
         deletedIds.current.add(id);
         setConfirmId(null);
         setConfirmArmed(false);
-        setRevealed(({ [id]: _gone, ...rest }) => rest);
+        dispatch({ type: "hide", id });
       } else {
         setDeleteFailedId(id);
       }
@@ -213,7 +201,7 @@ export default function ApiKeysListPanel({
       </div>
 
       <UsageIncompleteNotice data={usageMetadata} />
-      {revealDeniedId !== null && (
+      {reveal.deniedId !== null && (
         <>
           <Notice tone="warn">{t("api.key.revealDenied")}</Notice>
           {/* Pairing authorizes the browser, but never discloses a value itself. */}
@@ -228,7 +216,7 @@ export default function ApiKeysListPanel({
               onConnected={() => {
                 disclosure.invalidate();
                 onPairingStart?.();
-                setRevealDeniedId(null);
+                dispatch({ type: "denialCleared" });
               }}
             />
           )}
@@ -253,115 +241,34 @@ export default function ApiKeysListPanel({
             </thead>
             <tbody>
               {keys.map(k => {
-                const full = currentReveal(k);
-                const confirming = confirmId === k.id;
                 return (
-                  <tr key={k.id} className={confirming ? "awi-keylist-row is-confirming" : "awi-keylist-row"}>
-                    <td>
-                      {/* A real button, not a clickable row: a `<tr>` with onClick is
-                          unreachable by keyboard. */}
-                      <button
-                        type="button"
-                        className="awi-keylist-name"
-                        disabled={rowLocked}
-                        onClick={() => onSelect(k.id)}
-                      >
-                        {k.name}
-                      </button>
-                    </td>
-                    <td className="awi-keylist-keycell">
-                      {onReveal ? (
-                        <span className="awi-keylist-keywrap">
-                          <button
-                            type="button"
-                            className={full ? "awi-keylist-key is-revealed" : "awi-keylist-key"}
-                            aria-expanded={full !== undefined}
-                            aria-label={t(full ? "api.key.hideAria" : "api.key.revealAria", { name: k.name })}
-                            title={t(full ? "api.key.hideHint" : "api.key.revealHint")}
-                            disabled={revealPendingId === k.id}
-                            onClick={() => { void toggleReveal(k); }}
-                          >
-                            <code>{full ?? k.prefix}</code>
-                          </button>
-                          {full && (
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm awi-keylist-copy"
-                              onClick={() => copyKey(k.id, full)}
-                            >
-                              {copiedId === k.id ? t("api.copied") : t("api.copy")}
-                            </button>
-                          )}
-                          {copyFailedId === k.id && (
-                            <span className="awi-delete-error awi-keylist-inline-error" role="alert">{t("api.key.copyFailedShort")}</span>
-                          )}
-                          {revealFailedId === k.id && (
-                            <span className="awi-delete-error awi-keylist-inline-error" role="alert">{t("api.key.revealFailed")}</span>
-                          )}
-                        </span>
-                      ) : (
-                        <code>{k.prefix}</code>
-                      )}
-                    </td>
-                    <td>
-                      {!k.usage || !attributionSince
-                        ? t("api.attribution.unavailable")
-                        : k.usage.ambiguous
-                          ? t("api.attribution.railAmbiguous")
-                          : usageAsOf
-                            ? <span title={`${t("lab.col.asOf")} ${new Date(usageAsOf).toLocaleString(localeTag)}`}>
-                              {k.usage.requests7d.toLocaleString(localeTag)}{" "}
-                              <span className="awi-usage-as-of muted">({t("lab.col.asOf")} {new Date(usageAsOf).toLocaleString(localeTag)})</span>
-                            </span>
-                            : k.usage.requests7d.toLocaleString(localeTag)}
-                    </td>
-                    <td>
-                      {!k.usage || !attributionSince || k.usage.ambiguous
-                        ? "—"
-                        : k.usage.lastUsedAt
-                          ? formatCreatedDate(k.usage.lastUsedAt, localeTag)
-                          : t(usageMetadata?.usageIncomplete ? "api.attribution.noRecordedUse" : "api.attribution.neverUsed")}
-                    </td>
-                    {onDelete && (
-                      <td className="awi-keylist-actions">
-                        {confirming ? (
-                          <span className="awi-keylist-confirm">
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              aria-label={t("api.key.deleteRowAria", { name: k.name })}
-                              disabled={!confirmArmed || deletingId !== null}
-                              onClick={() => { void confirmDelete(k.id); }}
-                            >
-                              {deletingId === k.id ? t("api.key.deleting") : t("api.key.deleteShort")}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              disabled={deletingId !== null}
-                              onClick={() => { setConfirmId(null); setConfirmArmed(false); setDeleteFailedId(null); }}
-                            >
-                              {t("common.cancel")}
-                            </button>
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="awi-keylist-delete"
-                            aria-label={t("api.key.deleteRowAria", { name: k.name })}
-                            title={t("api.workspace.deleteKey")}
-                            disabled={rowLocked}
-                            onClick={() => { setDeleteFailedId(null); setConfirmArmed(false); setConfirmId(k.id); }}
-                          >
-                            <IconTrash width={16} height={16} aria-hidden="true" />
-                          </button>
-                        )}
-                        {deleteFailedId === k.id && (
-                          <span className="awi-delete-error awi-keylist-inline-error" role="alert">{t("api.deleteFailed")}</span>
-                        )}
-                      </td>
-                    )}
-                  </tr>
+                  <ApiKeysListRow
+                    key={k.id}
+                    k={k}
+                    full={currentReveal(k)}
+                    confirming={confirmId === k.id}
+                    rowLocked={rowLocked}
+                    canReveal={onReveal !== undefined}
+                    canDelete={onDelete !== undefined}
+                    revealPending={reveal.pendingId === k.id}
+                    revealFailed={reveal.failedId === k.id}
+                    copied={reveal.copiedId === k.id}
+                    copyFailed={reveal.copyFailedId === k.id}
+                    deleteFailed={deleteFailedId === k.id}
+                    confirmArmed={confirmArmed}
+                    deleting={deletingId === k.id}
+                    deleteBusy={deletingId !== null}
+                    attributionSince={attributionSince}
+                    usageAsOf={usageAsOf}
+                    usageMetadata={usageMetadata}
+                    localeTag={localeTag}
+                    onSelect={onSelect}
+                    onToggleReveal={k => { void toggleReveal(k); }}
+                    onCopy={copyKey}
+                    onConfirmDelete={id => { void confirmDelete(id); }}
+                    onCancelConfirm={() => { setConfirmId(null); setConfirmArmed(false); setDeleteFailedId(null); }}
+                    onStartConfirm={id => { setDeleteFailedId(null); setConfirmArmed(false); setConfirmId(id); }}
+                  />
                 );
               })}
             </tbody>

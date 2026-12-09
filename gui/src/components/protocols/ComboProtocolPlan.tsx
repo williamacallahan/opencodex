@@ -55,7 +55,7 @@ export function ComboProtocolPlan({ apiBase, model, dirty }: {
     } catch {
       // Aborted by a newer preview or by leaving the combo.
     } finally {
-      if (controllerRef.current === controller) setPending(false);
+      setPending(false);
     }
   };
 

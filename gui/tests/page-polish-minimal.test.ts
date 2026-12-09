@@ -9,7 +9,7 @@ const providers = read("../src/components/provider-workspace/ProviderOverviewDas
 const logs = read("../src/pages/Logs.tsx");
 const subagents = read("../src/components/subagents-workspace/SubagentsWorkspace.tsx");
 const delegation = read("../src/components/subagents-workspace/SubagentDelegationSection.tsx");
-const combos = read("../src/components/ComboWorkspace.tsx");
+const combos = read("../src/components/combo-workspace-rail.tsx");
 const routing = read("../src/pages/RoutingProfiles.tsx");
 
 /** devlog/_plan/260904_dashboard_minimal/080_page_polish.md — the small items on five pages. */
@@ -37,21 +37,24 @@ describe("page polish", () => {
     // The "?" beside the counter is a HelpTip: a focusable Tooltip trigger named by orderHintAria.
     expect(subagents).toContain('<HelpTip label={t("sub.orderHintAria")}><Trans k="sub.orderHint" cmd="spawn_agent" /></HelpTip>');
     expect(read("../src/components/v2-subagents/frame.tsx")).toContain("<Tooltip content={children}");
-    const at = delegation.indexOf('<details className="swi-advanced">');
-    expect(at).toBeGreaterThan(-1);
-    expect(delegation).not.toMatch(/<details className="swi-advanced"[^>]*\bopen\b/);
-    const inside = delegation.slice(at, delegation.indexOf("</details>", at));
+    const advanced = read("../src/components/subagents-workspace/SubagentAdvancedSettings.tsx");
+    const detailsAt = advanced.indexOf('<details className="swi-advanced">');
+    expect(detailsAt).toBeGreaterThan(-1);
+    expect(advanced).not.toMatch(/<details className="swi-advanced"[^>]*\bopen\b/);
+    const inside = advanced.slice(detailsAt, advanced.indexOf("</details>", detailsAt));
     expect(inside).toContain('{t("dash.multiAgentGuidance")}');
     expect(inside).toContain('{t("sub.ultraMode")}');
     // The v1/base/v2 surface switch (moved here in 030) is policy too and sits inside.
     expect(inside).toContain('role="radiogroup" aria-label={t("models.v2Label")}');
     // The two daily decisions stay above the disclosure.
+    const at = delegation.indexOf("<SubagentAdvancedSettings");
+    expect(at).toBeGreaterThan(-1);
     expect(delegation.indexOf('{t("sub.delegation.model")}')).toBeLessThan(at);
     expect(delegation.indexOf('{t("dash.syncCodexSubagentDefaults")}')).toBeLessThan(at);
   });
 
   test("Combos: search renders only when combos exist", () => {
-    expect(combos).toContain("{combos.length > 0 && (\n        <div className=\"cwi-search-row\">");
+    expect(combos).toContain("{combos.length > 0 && (\n      <div className=\"cwi-search-row\">");
   });
 
   test("Routing: dry-run only with a selected profile; analytics only with profiles", () => {

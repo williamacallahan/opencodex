@@ -151,7 +151,7 @@ export function applyPreview(
   const appliedNames = new Set(applied.map(model => model.name));
   const desiredNames = new Set(desired.map(model => model.name));
   return {
-    added: desired.filter(model => !appliedNames.has(model.name)).map(model => model.label),
-    removed: applied.filter(model => !desiredNames.has(model.name)).map(model => model.label),
+    added: desired.flatMap(model => appliedNames.has(model.name) ? [] : [model.label]),
+    removed: applied.flatMap(model => desiredNames.has(model.name) ? [] : [model.label]),
   };
 }

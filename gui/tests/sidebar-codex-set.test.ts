@@ -23,7 +23,8 @@ test("Codex Set is always present in the sidebar, never filtered by view mode", 
    * entry gained a field — a change it was never written to catch.
    */
   const nav = await Bun.file(new URL("../src/components/sidebar-nav.tsx", import.meta.url)).text();
-  expect(src).toContain("<SidebarNav");
+  const appSidebar = await Bun.file(new URL("../src/components/app-sidebar.tsx", import.meta.url)).text();
+  expect(appSidebar).toContain("<SidebarNav");
   expect(nav).toContain("NAV_GROUPS.filter(group => group.tier === tier)");
 
   /*

@@ -97,14 +97,16 @@ describe("safe OAuth account labels", () => {
 });
 
 async function providersPageSeam(): Promise<string> {
-  const [page, oauth, utils, modals, pools] = await Promise.all([
+  const [page, oauth, utils, modals, pools, detailSlot, modalActions] = await Promise.all([
     Bun.file("gui/src/pages/Providers.tsx").text(),
     Bun.file("gui/src/pages/use-providers-oauth.ts").text(),
     Bun.file("gui/src/pages/providers-page-utils.ts").text(),
     Bun.file("gui/src/pages/providers-page-modals.tsx").text(),
     Bun.file("gui/src/hooks/useProviderAccountPools.ts").text(),
+    Bun.file("gui/src/pages/providers-detail-slot.tsx").text(),
+    Bun.file("gui/src/pages/use-providers-modal-actions.ts").text(),
   ]);
-  return page + oauth + utils + modals + pools;
+  return page + oauth + utils + modals + pools + detailSlot + modalActions;
 }
 
 describe("workspace account integration seam", () => {
@@ -126,7 +128,9 @@ describe("workspace account integration seam", () => {
   });
 
   test("owns an accessible dynamic account panel instead of nesting auth in Settings", async () => {
-    const source = await Bun.file("gui/src/components/provider-workspace/ProviderDetails.tsx").text();
+    // The tab strip and the tab panels live in their own components under the detail shell.
+    const source = await Bun.file("gui/src/components/provider-workspace/ProviderDetailPanel.tsx").text()
+      + await Bun.file("gui/src/components/provider-workspace/ProviderDetailTabs.tsx").text();
     expect(source).toContain('id: "accounts" as const');
     expect(source).toContain('role="tabpanel"');
     expect(source).toContain('aria-controls={`pws-panel-${candidate.id}`}');
@@ -148,7 +152,7 @@ describe("workspace account integration seam", () => {
   test("keeps logout and delete failure states honest", async () => {
     const [page, codexPool, hook] = await Promise.all([
       providersPageSeam(),
-      Bun.file("gui/src/components/CodexAccountPool.tsx").text(),
+      Bun.file("gui/src/components/use-codex-account-pool-actions.ts").text(),
       Bun.file("gui/src/hooks/useCodexAccountPool.ts").text(),
     ]);
     expect(page).toContain('notify(t("prov.logoutFail"');
@@ -180,9 +184,20 @@ describe("workspace account integration seam", () => {
   test("wires OAuth re-authenticate handlers into the workspace detail", async () => {
     const [page, panel, details, overview, loginHint] = await Promise.all([
       providersPageSeam(),
-      Bun.file("gui/src/components/provider-workspace/ProviderAuthPanel.tsx").text(),
-      Bun.file("gui/src/components/provider-workspace/ProviderDetails.tsx").text(),
-      Bun.file("gui/src/components/provider-workspace/ProviderOverview.tsx").text(),
+      // The panel hands login to its waiting-for-browser child, which owns the pasted-code path.
+      Promise.all([
+        Bun.file("gui/src/components/provider-workspace/ProviderAuthPanel.tsx").text(),
+        Bun.file("gui/src/components/provider-workspace/ProviderLoginWait.tsx").text(),
+      ]).then(parts => parts.join("\n")),
+      Promise.all([
+        Bun.file("gui/src/components/provider-workspace/ProviderDetails.tsx").text(),
+        Bun.file("gui/src/components/provider-workspace/ProviderDetailPanel.tsx").text(),
+      ]).then(parts => parts.join("\n")),
+      // The overview's auth summary section is its own component.
+      Promise.all([
+        Bun.file("gui/src/components/provider-workspace/ProviderOverview.tsx").text(),
+        Bun.file("gui/src/components/provider-workspace/ProviderAuthSummary.tsx").text(),
+      ]).then(parts => parts.join("\n")),
       Bun.file("gui/src/components/login-url-block.tsx").text(),
     ]);
     expect(page).toContain("onReauth:");
@@ -208,7 +223,7 @@ describe("workspace account integration seam", () => {
     // The device-code widget is now owned by the shared login-hint component so
     // every login surface renders the same one. The panel's obligation is to
     // pass the code through; the widget itself lives with the component.
-    expect(panel).toContain("deviceCode: hintForThis.deviceCode");
+    expect(panel).toContain("deviceCode: hint.deviceCode");
     expect(loginHint).toContain("pwi-device-code");
     // The workspace can accept a pasted redirect URL — previously only the
     // add-provider modal could, which stranded remote/SSH re-authentication.
@@ -253,7 +268,7 @@ describe("workspace account integration seam", () => {
     expect(page).not.toContain("setCodexActiveNeedsReauth");
 
     // Health-only reauth_required must reach both aggregate surfaces.
-    expect(pool).toContain("onActiveNeedsReauthChange?.(activePoolNeedsReauth)");
+    expect(pool).not.toContain("onActiveNeedsReauthChange");
     expect(hook).toContain("accountNeedsReauth(activeAccount)");
     expect(hook).toContain("!activeAccount?.paused &&");
     expect(hook).toContain("activePoolAccount ?? mainAccount");
@@ -288,7 +303,7 @@ describe("workspace account integration seam", () => {
   test("keeps the doctor-copy affordance off the Providers account surfaces", async () => {
     const [panel, pool] = await Promise.all([
       Bun.file("gui/src/components/provider-workspace/ProviderAuthPanel.tsx").text(),
-      Bun.file("gui/src/components/CodexAccountPool.tsx").text(),
+      Bun.file("gui/src/components/codex-account-pool-sections.tsx").text(),
     ]);
     expect(panel).not.toContain("copyDoctor");
     expect(pool).toContain("const showDoctorCopy = !embedded;");

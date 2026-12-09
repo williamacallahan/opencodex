@@ -1,17 +1,16 @@
 import { putCodexPoolStrategy } from "../pool-settings";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef } from "react";
 import { useT } from "../i18n/shared";
 import {
-  DEFAULT_ACCOUNT_POOL_STRATEGY,
   DEFAULT_ACCOUNT_POOL_STICKY_LIMIT,
   normalizeAccountPoolStickyLimit,
   normalizeAccountPoolStrategy,
   parseAccountPoolStickyLimitDraft,
-  
   type AccountPoolStrategy,
 } from "../account-pool-strategy";
 import AccountPoolStrategyControls from "./AccountPoolStrategyControls";
 import type { CodexAccountLoadObserver } from "../hooks/useCodexAccountPool";
+import { INITIAL_POOL_STRATEGY_STATE, poolStrategyReducer } from "./codex-pool-strategy-state";
 
 /**
  * Extract normalized strategy, sticky limit, and optional autoSwitchThreshold from an active-response payload.
@@ -51,20 +50,15 @@ export default function CodexPoolStrategySetting({
   threshold?: number;
 }) {
   const t = useT();
-  // Seed defaults immediately — never gate the control chrome on a network round-trip.
-  const [strategy, setStrategy] = useState<AccountPoolStrategy>(DEFAULT_ACCOUNT_POOL_STRATEGY);
-  const [stickyLimit, setStickyLimit] = useState(DEFAULT_ACCOUNT_POOL_STICKY_LIMIT);
-  const [stickyDraft, setStickyDraft] = useState(String(DEFAULT_ACCOUNT_POOL_STICKY_LIMIT));
-  const [serverThreshold, setServerThreshold] = useState<number | undefined>(undefined);
-  const [hydrated, setHydrated] = useState(false);
+  const [{ strategy, stickyDraft, serverThreshold, hydrated, loadError, error, saving }, dispatch] = useReducer(
+    poolStrategyReducer, INITIAL_POOL_STRATEGY_STATE);
+  // The committed limit is read only by handlers; the draft is what the input shows.
+  const stickyLimitRef = useRef(DEFAULT_ACCOUNT_POOL_STICKY_LIMIT);
   const hydratedRef = useRef(false);
-  const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   /** Set when an /active read arrives mid-save; triggers one post-save refresh. */
   const deferredActiveRefreshRef = useRef(false);
   const revisionRef = useRef(0);
-  const [loadError, setLoadError] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   const applyServer = useCallback((json: {
     accountPoolStrategy?: unknown;
@@ -73,17 +67,15 @@ export default function CodexPoolStrategySetting({
   }) => {
     const nextStrategy = normalizeAccountPoolStrategy(json.accountPoolStrategy);
     const nextSticky = normalizeAccountPoolStickyLimit(json.accountPoolStickyLimit);
-    if (typeof json.autoSwitchThreshold === "number") {
-      setServerThreshold(json.autoSwitchThreshold);
-    }
-    setStrategy(nextStrategy);
     onStrategyResolved?.(nextStrategy);
-    setStickyLimit(nextSticky);
-    setStickyDraft(String(nextSticky));
+    stickyLimitRef.current = nextSticky;
     hydratedRef.current = true;
-    setHydrated(true);
-    setLoadError(false);
-    setError(null);
+    dispatch({
+      type: "serverApplied",
+      strategy: nextStrategy,
+      stickyLimit: nextSticky,
+      threshold: typeof json.autoSwitchThreshold === "number" ? json.autoSwitchThreshold : undefined,
+    });
   }, [onStrategyResolved]);
 
   const applyActivePayload = useCallback((value: unknown) => {
@@ -112,7 +104,7 @@ export default function CodexPoolStrategySetting({
       }
       applyServer(payload);
     } catch {
-      if (!savingRef.current) setLoadError(true);
+      if (!savingRef.current) dispatch({ type: "loadFailed" });
     }
   }, [apiBase, applyServer]);
 
@@ -132,25 +124,23 @@ export default function CodexPoolStrategySetting({
   // Ignore stale polls that started before a PUT bumped revision; mid-save reads
   // arm one post-save /active refresh instead of being dropped forever.
   // Replay readLastActive on subscribe so late mounts hydrate without waiting a poll.
+  useEffect(() => subscribeLoadObserver?.({
+    beginActiveRead: () => revisionRef.current,
+    acceptActiveRead: (value, startedRevision) => {
+      if (startedRevision !== revisionRef.current) return;
+      if (savingRef.current) {
+        deferredActiveRefreshRef.current = true;
+        return;
+      }
+      applyActivePayload(value);
+    },
+    rejectActiveRead: () => {
+      if (!hydratedRef.current) dispatch({ type: "loadFailed" });
+    },
+  }), [subscribeLoadObserver, applyActivePayload]);
   useEffect(() => {
-    if (!subscribeLoadObserver) return;
-    const observer: CodexAccountLoadObserver = {
-      beginActiveRead: () => revisionRef.current,
-      acceptActiveRead: (value, startedRevision) => {
-        if (startedRevision !== revisionRef.current) return;
-        if (savingRef.current) {
-          deferredActiveRefreshRef.current = true;
-          return;
-        }
-        applyActivePayload(value);
-      },
-      rejectActiveRead: () => {
-        if (!hydratedRef.current) setLoadError(true);
-      },
-    };
-    const unsubscribe = subscribeLoadObserver(observer);
-    if (!savingRef.current && readLastActive) applyActivePayload(readLastActive());
-    return unsubscribe;
+    if (!subscribeLoadObserver || savingRef.current || !readLastActive) return;
+    applyActivePayload(readLastActive());
   }, [subscribeLoadObserver, applyActivePayload, readLastActive]);
 
   useEffect(() => {
@@ -168,45 +158,42 @@ export default function CodexPoolStrategySetting({
     void load();
   }, [load, subscribeLoadObserver]);
 
-  const save = useCallback(async (next: {
+  const save = async (next: {
     strategy?: AccountPoolStrategy;
     stickyLimit?: number;
   }) => {
     if (savingRef.current) return;
     const previousStrategy = strategy;
-    const previousSticky = stickyLimit;
-    if (next.strategy !== undefined) {
-      setStrategy(next.strategy);
-      onStrategyResolved?.(next.strategy);
-    }
-    if (next.stickyLimit !== undefined) {
-      setStickyLimit(next.stickyLimit);
-      setStickyDraft(String(next.stickyLimit));
-    }
+    const previousSticky = stickyLimitRef.current;
+    if (next.strategy !== undefined) onStrategyResolved?.(next.strategy);
+    if (next.stickyLimit !== undefined) stickyLimitRef.current = next.stickyLimit;
     savingRef.current = true;
-    setSaving(true);
-    setError(null);
+    dispatch({ type: "saveStarted", strategy: next.strategy, stickyLimit: next.stickyLimit });
     revisionRef.current += 1;
-    const result = await putCodexPoolStrategy(apiBase, next);
-    revisionRef.current += 1;
-    if (result.ok) {
-      setStrategy(result.strategy);
-      onStrategyResolved?.(result.strategy);
-      setStickyLimit(result.stickyLimit);
-      setStickyDraft(String(result.stickyLimit));
-      hydratedRef.current = true;
-      setHydrated(true);
-    } else {
-      setError(t("accountPool.strategyUpdateFailed"));
-      setStrategy(previousStrategy);
-      onStrategyResolved?.(previousStrategy);
-      setStickyLimit(previousSticky);
-      setStickyDraft(String(previousSticky));
+    try {
+      const result = await putCodexPoolStrategy(apiBase, next);
+      revisionRef.current += 1;
+      if (result.ok) {
+        onStrategyResolved?.(result.strategy);
+        stickyLimitRef.current = result.stickyLimit;
+        hydratedRef.current = true;
+        dispatch({ type: "saveAcknowledged", strategy: result.strategy, stickyLimit: result.stickyLimit });
+      } else {
+        onStrategyResolved?.(previousStrategy);
+        stickyLimitRef.current = previousSticky;
+        dispatch({
+          type: "saveRejected",
+          message: t("accountPool.strategyUpdateFailed"),
+          strategy: previousStrategy,
+          stickyLimit: previousSticky,
+        });
+      }
+    } finally {
+      savingRef.current = false;
+      dispatch({ type: "saveSettled" });
+      scheduleDeferredActiveRefresh();
     }
-    savingRef.current = false;
-    setSaving(false);
-    scheduleDeferredActiveRefresh();
-  }, [apiBase, onStrategyResolved, scheduleDeferredActiveRefresh, stickyLimit, strategy, t]);
+  };
 
   // Block writes until /active confirms — defaults paint for CLS but must not overwrite server state.
   const controlsDisabled = saving || loadError || !hydrated;
@@ -239,17 +226,16 @@ export default function CodexPoolStrategySetting({
             if (controlsDisabled || next === strategy) return;
             void save({ strategy: next });
           }}
-          onStickyDraftChange={setStickyDraft}
+          onStickyDraftChange={draftValue => dispatch({ type: "stickyDraftEdited", draft: draftValue })}
           onStickyCommit={(nextDraft) => {
             if (controlsDisabled) return;
             const parsed = parseAccountPoolStickyLimitDraft(nextDraft ?? stickyDraft);
             if (parsed === null) {
-              setStickyDraft(String(stickyLimit));
-              setError(t("accountPool.stickyLimitInvalid"));
+              dispatch({ type: "stickyDraftInvalid", restored: stickyLimitRef.current, message: t("accountPool.stickyLimitInvalid") });
               return;
             }
-            if (parsed === stickyLimit) {
-              setStickyDraft(String(parsed));
+            if (parsed === stickyLimitRef.current) {
+              dispatch({ type: "stickyDraftUnchanged", parsed });
               return;
             }
             void save({ stickyLimit: parsed });

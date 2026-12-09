@@ -23,7 +23,7 @@ function appMark(client: SourceClient) {
   const mark = clientMarks[client];
   return mark ? <img className={clientIconClass(mark)} src={`/provider-icons/${mark}`} alt="" /> : <IconGlobe width={16} height={16} aria-hidden="true" />;
 }
-function onSourceKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+function onSourceKeyDown(event: KeyboardEvent<HTMLElement>) {
   if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
   const active = event.target as HTMLButtonElement;
   if (active.getAttribute("role") !== "radio") return;

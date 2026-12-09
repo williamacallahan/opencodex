@@ -190,8 +190,9 @@ export function useGrokResetCoupons({ apiBase, accountIds, enabled }: {
   const holds = useSyncExternalStore(subscribeHolds, holdSnapshot, holdSnapshot);
   const uncertain = useMemo(() => {
     const prefix = `${apiBase}\u0000`;
-    return Object.fromEntries([...holds].filter(([key]) => key.startsWith(prefix))
-      .map(([key, value]) => [key.slice(prefix.length), value]));
+    return Object.fromEntries([...holds].flatMap<[string, GrokCouponAttempt]>(([key, value]) => (
+      key.startsWith(prefix) ? [[key.slice(prefix.length), value]] : []
+    )));
   }, [apiBase, holds]);
   /** Roster epoch: bumped only by the effect and its cleanup. */
   const epoch = useRef(0);

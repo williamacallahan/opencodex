@@ -7,6 +7,7 @@ import { LanguageProvider } from "../src/i18n/provider";
 import { LOCALES } from "../src/i18n/shared";
 import SubagentSurfaceWarningModal from "../src/components/SubagentSurfaceWarningModal";
 import { SUBAGENT_SURFACE_GUIDE_URL, readSubagentSurfaceAdvisory, subagentSurfaceLabel } from "../src/subagent-surface";
+import { readModelsPageSource } from "./helpers/models-page-source";
 
 const DICTS = await loadCatalogFixtures();
 
@@ -76,7 +77,7 @@ test("the stored default mode is called base in the UI", () => {
  * v1 stays immediate: asking an operator to confirm a move toward the safe default is noise.
  */
 test("all three mode switches gate base and v2 but let v1 through", async () => {
-  const models = await Bun.file(new URL("../src/pages/Models.tsx", import.meta.url)).text();
+  const models = await readModelsPageSource();
   const gate = models.slice(models.indexOf("const setMultiAgentMode"));
   const body = gate.slice(0, gate.indexOf("};"));
 

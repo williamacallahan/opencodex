@@ -11,6 +11,7 @@ import { startupChecklistStep } from "../startup-health-ui";
 import { useStartupChecklist } from "../hooks/useStartupChecklist";
 import { PromptCacheBreakNotice } from "../components/prompt-cache-break-notice";
 import { readManagementHealth } from "../lib/proxy-health";
+import { cachedNumberFormat } from "../intl-formatters";
 
 /*
  * Design system v2 landing page. It answers the two questions people open the dashboard
@@ -41,8 +42,8 @@ async function getJson<T>(url: string, signal: AbortSignal): Promise<T | null> {
 
 export default function Home({ apiBase, targetKey, navigate, onReloadCodex, reloadingCodex }: HomeProps) {
   const { t, locale } = useI18n();
-  const number = new Intl.NumberFormat(locale);
-  const compact = new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 });
+  const number = cachedNumberFormat(locale);
+  const compact = cachedNumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 });
 
   // The authenticated management health route: a hub's management ingress denies /healthz (#8506).
   const health = useKeyedClientResource(`home-health:${apiBase}`, [apiBase],

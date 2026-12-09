@@ -127,12 +127,12 @@ describe("App proxy stop", () => {
   });
 
   test("App gates the stop on an in-page dialog and reports every rejected outcome", async () => {
-    const app = await Bun.file(new URL("../src/App.tsx", import.meta.url)).text();
-    const handleStopIdx = app.indexOf("const handleStop");
-    const brandIdx = app.indexOf("const brand");
+    const hook = await Bun.file(new URL("../src/use-proxy-stop.ts", import.meta.url)).text();
+    const handleStopIdx = hook.indexOf("const handleStop");
+    const returnIdx = hook.indexOf("return { stopping, handleStop }");
     expect(handleStopIdx).toBeGreaterThanOrEqual(0);
-    expect(brandIdx).toBeGreaterThan(handleStopIdx);
-    const handler = app.slice(handleStopIdx, brandIdx);
+    expect(returnIdx).toBeGreaterThan(handleStopIdx);
+    const handler = hook.slice(handleStopIdx, returnIdx);
 
     // The consent gate is awaited, and a refusal returns before the request. It used to
     // be `confirm()`, which the app's webview answers false without drawing, so this
@@ -140,7 +140,7 @@ describe("App proxy stop", () => {
     expect(handler).toContain("await confirmAction(");
     expect(handler).toContain("if (!consented) return;");
     expect(handler).toContain("await requestProxyStop(machineBase");
-    expect(handler).toContain('mode: targets.connected ? "client" : "standalone"');
+    expect(handler).toContain('mode: connected ? "client" : "standalone"');
     expect(handler).toContain('if (outcome.status !== "accepted")');
     expect(handler).toContain("setStopping(false)");
     // Reported in the page, not through a platform dialog that draws nothing — and a

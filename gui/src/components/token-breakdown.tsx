@@ -1,5 +1,6 @@
 import { formatTokenShare, tokenBreakdown, type TokenBreakdownSource } from "../../../src/usage/token-breakdown";
 import { formatTokens } from "../format-tokens";
+import { cachedNumberFormat } from "../intl-formatters";
 import { useT } from "../i18n/shared";
 
 export function TokenBreakdown({ source, variant, locale }: { source: TokenBreakdownSource; variant: "stack" | "card" | "detail"; locale: string }) {
@@ -7,7 +8,7 @@ export function TokenBreakdown({ source, variant, locale }: { source: TokenBreak
   const breakdown = tokenBreakdown(source);
   // A row with no measured usage shows its total alone; four em dashes would read as a measurement.
   if (breakdown.sent === undefined && breakdown.received === undefined && breakdown.cacheRead === undefined && breakdown.cacheWrite === undefined) return null;
-  const count = (value: number | undefined) => value === undefined ? "—" : variant === "detail" ? new Intl.NumberFormat(locale).format(value) : formatTokens(value, locale);
+  const count = (value: number | undefined) => value === undefined ? "—" : variant === "detail" ? cachedNumberFormat(locale).format(value) : formatTokens(value, locale);
   const sent = count(breakdown.sent);
   const received = count(breakdown.received);
   const read = count(breakdown.cacheRead);

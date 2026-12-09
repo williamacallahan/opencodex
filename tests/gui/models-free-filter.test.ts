@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { readModelsPageSource } from "../../gui/tests/helpers/models-page-source";
 import {
   filterFreeModelRows,
   freeOnlyInForce,
@@ -69,8 +70,10 @@ describe("Dashboard free-only model filter (#3666)", () => {
  * Both consumers are read as source because the ordering is a property of the pipeline, not of
  * any value either component returns.
  */
+const modelsPageSource = await readModelsPageSource();
+
 describe("free-only runs before the page slice (#3666)", () => {
-  const modelsPage = readFileSync(repoPath("gui", "src", "pages", "Models.tsx"), "utf8");
+  const modelsPage = modelsPageSource;
   const inventory = readFileSync(
     repoPath("gui", "src", "components", "provider-workspace", "ProviderModels.tsx"),
     "utf8",
@@ -104,15 +107,17 @@ describe("free-only runs before the page slice (#3666)", () => {
     // it shows. The bulk actions read the same set, so "All on" cannot reach rows the header is
     // not counting.
     //
-    // Scoped to the renderGroup body on purpose. The provider rail (its own component, mounted
+    // Scoped to the provider card on purpose. The provider rail (its own component, mounted
     // further down the file) renders the same models.active label from its own per-provider
     // counts, and it SHOULD keep reading the whole provider: it is a navigation index answering
     // "how big is this provider", not a description of the list the user is currently looking at.
-    const start = at(modelsPage, "const renderGroup = (group:");
-    const end = at(modelsPage, "<ModelsProviderRail");
-    expect(start).toBeLessThan(end);
-    const group = modelsPage.slice(start, end);
-    expect(group).toContain('t("models.active", { active: activeCount, total: scoped.length })');
+    // The card derives the scoped set and its counts; its header component prints them.
+    const group = [
+      readFileSync(repoPath("gui", "src", "components", "ModelProviderCard.tsx"), "utf8"),
+      readFileSync(repoPath("gui", "src", "components", "ModelProviderHead.tsx"), "utf8"),
+    ].join("\n");
+    expect(group).toContain('t("models.active", { active: activeCount, total: scopedCount })');
+    expect(group).toContain("scopedCount: scoped.length");
     expect(group).toContain("const activeCount = scoped.filter(isVisible).length");
     expect(group).toContain("scoped.map(m => ({ id: m.id, native: m.native === true }))");
     expect(group).not.toContain('total: rows.length })');

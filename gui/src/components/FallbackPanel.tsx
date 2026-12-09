@@ -67,9 +67,9 @@ export default function FallbackPanel({ apiBase, section, readOnly = false, embe
     } catch {
       setSaveFailed(true);
     } finally {
-      bounded.clear();
       savingRef.current = false;
       setSaving(false);
+      bounded.clear();
     }
   }, [apiBase, readOnly]);
 

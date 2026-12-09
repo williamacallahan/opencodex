@@ -88,10 +88,13 @@ export function jevDecisionModelOptions(
   combos: readonly { id: string; alias?: string | null; model: string; strategy: string }[],
   current?: { id: string; alias?: string | null; model?: string },
 ): string[] {
-  const enabled = new Set(providers.filter(row => !row.disabled && row.adapter !== "jev-decision").map(row => row.name));
-  const routes = models.filter(row => !row.disabled && row.provider !== "combo" && enabled.has(row.provider))
-    .map(row => row.namespaced?.trim() || `${row.provider}/${row.id}`);
-  routes.push(...combos.filter(combo => combo.strategy !== "jev").map(combo => combo.model));
+  const enabled = new Set<string>();
+  for (const row of providers) if (!row.disabled && row.adapter !== "jev-decision") enabled.add(row.name);
+  const routes: string[] = [];
+  for (const row of models) {
+    if (!row.disabled && row.provider !== "combo" && enabled.has(row.provider)) routes.push(row.namespaced?.trim() || `${row.provider}/${row.id}`);
+  }
+  for (const combo of combos) if (combo.strategy !== "jev") routes.push(combo.model);
   return [...new Set(routes)].filter(route => !jevDecisionModelForbidden(route, combos, current))
     .sort((a, b) => a.localeCompare(b));
 }

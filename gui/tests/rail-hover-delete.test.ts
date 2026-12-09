@@ -12,7 +12,7 @@ import { expect, test } from "bun:test";
 const read = (p: string) => Bun.file(new URL(p, import.meta.url)).text();
 
 test("the delete control is a sibling of the row, never a child", async () => {
-  const shell = await read("../src/components/provider-workspace/ProviderWorkspaceShell.tsx");
+  const shell = await read("../src/components/provider-workspace/ProviderRailList.tsx");
   const rail = await read("../src/components/provider-workspace/ProviderRail.tsx");
 
   // Wrapper exists and holds both the row and the control.
@@ -28,7 +28,7 @@ test("the delete control is a sibling of the row, never a child", async () => {
 });
 
 test("the accelerator stays out of the tab order and the accessibility tree", async () => {
-  const shell = await read("../src/components/provider-workspace/ProviderWorkspaceShell.tsx");
+  const shell = await read("../src/components/provider-workspace/ProviderRailList.tsx");
   const removeButton = shell.slice(
     shell.indexOf('className="pws-rail-row-remove"'),
     shell.indexOf("</button>", shell.indexOf('className="pws-rail-row-remove"')),
@@ -41,7 +41,7 @@ test("the accelerator stays out of the tab order and the accessibility tree", as
 });
 
 test("deleting routes through the existing confirmation dialog", async () => {
-  const shell = await read("../src/components/provider-workspace/ProviderWorkspaceShell.tsx");
+  const shell = await read("../src/components/provider-workspace/ProviderRailList.tsx");
   const providers = await read("../src/pages/Providers.tsx");
   const crud = await read("../src/pages/use-providers-crud.ts");
   const modals = await read("../src/pages/providers-page-modals.tsx");

@@ -78,9 +78,9 @@ export default function UltraFastTierSetting({ apiBase }: { apiBase: string }) {
       setEnabled(!requested);
       setFeedback({ tone: "err", message: t("codexAuth.ultraFastFailed") });
     } finally {
-      bounded.clear();
       savingRef.current = false;
       setSaving(false);
+      bounded.clear();
     }
   }, [apiBase, enabled, hydrated, loadError, t]);
 

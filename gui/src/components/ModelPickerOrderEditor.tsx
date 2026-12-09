@@ -29,7 +29,8 @@ export default function ModelPickerOrderEditor({ apiBase, active, identities, on
   const t = useT();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [draft, setDraft] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [flight, setFlight] = useState<BoundedFetch | null>(null);
+  const busy = flight !== null;
   const [blocked, setBlocked] = useState<TKey | null>(null);
   const [error, setError] = useState(false);
   const [announcement, setAnnouncement] = useState("");
@@ -52,7 +53,7 @@ export default function ModelPickerOrderEditor({ apiBase, active, identities, on
   // Reconcile before committing children, like the existing display-name dialog.
   if (activation.apiBase !== apiBase || activation.active !== active || activation.onBusyChange !== onBusyChange) {
     setActivation({ apiBase, active, onBusyChange });
-    setSnapshot(null); setDraft([]); setBlocked(null); setError(false); setBusy(false);
+    setSnapshot(null); setDraft([]); setBlocked(null); setError(false); setFlight(null);
   }
   const [dragContext, setDragContext] = useState({ disabled, snapshot, identitySignature });
   if (dragContext.disabled !== disabled || dragContext.snapshot !== snapshot || dragContext.identitySignature !== identitySignature) {
@@ -72,58 +73,78 @@ export default function ModelPickerOrderEditor({ apiBase, active, identities, on
   }, [apiBase, active, onBusyChange]);
   useLayoutEffect(() => { lifetime.current.drag = null; }, [disabled, snapshot, identitySignature]);
 
-  const run = async (save: boolean) => {
-    if (!active || lifetime.current.flight || (save && (disabled || !dirty))) return;
+  // Load and save are separate entry points: only `load` is reachable from the startup effect.
+  const begin = () => {
     const owner = lifetime.current.generation, bounded = createBoundedFetch(15_000);
-    lifetime.current.flight = bounded; setBusy(true); onBusyChange(true); setError(false); clearDrag();
+    lifetime.current.flight = bounded; setFlight(bounded); onBusyChange(true); setError(false); clearDrag();
     const owns = () => lifetime.current.generation === owner && lifetime.current.flight === bounded;
     const current = () => owns() && !bounded.signal.aborted
       && latestIdentitySignature.current === identitySignature;
+    return { owner, bounded, owns, current };
+  };
+  type Flight = ReturnType<typeof begin>;
+  const settle = ({ bounded, owns }: Flight) => {
+    bounded.clear();
+    if (owns()) { lifetime.current.flight = null; onBusyChange(false); }
+    setFlight(claim => claim === bounded ? null : claim);
+  };
+  const fail = ({ owns }: Flight) => {
+    // Current-identity timeouts surface an error; stale identities retain the draft silently.
+    if (owns() && latestIdentitySignature.current === identitySignature) setError(true);
+  };
+  /** Reads the stored order; null means stale, blocked, or superseded, with no snapshot to publish. */
+  const preflight = async (flight: Flight, verify: boolean) => {
+    const response = await fetch(`${apiBase}/api/subagent-models`, { signal: flight.bounded.signal });
+    if (!flight.current()) return null;
+    const settings = await readJsonOrThrow<unknown>(response);
+    if (!flight.current()) return null;
+    if (!isPickerOrderSettings(settings)) throw new Error("Invalid picker settings");
+    const signature = pickerSnapshotSignature(apiBase, flight.owner, settings);
+    if (verify && (!snapshot || signature !== snapshot.signature || identitySignature !== snapshot.identities)) {
+      setBlocked("models.pickerOrder.changed"); return null;
+    }
+    const rows = customPickerRows(settings, identities);
+    if (!rows) {
+      setBlocked(settings.pickerOrder.some(id => !id.includes("/"))
+        ? "models.pickerOrder.nativeLocked" : settings.chosen === undefined
+          ? "models.pickerOrder.unknownChosen" : "models.pickerOrder.catalogRequired");
+      return null;
+    }
+    return { rows, signature };
+  };
+  const load = async () => {
+    if (!active || lifetime.current.flight) return;
+    const flight = begin();
     try {
-      const response = await fetch(`${apiBase}/api/subagent-models`, { signal: bounded.signal });
-      if (!current()) return;
-      const settings = await readJsonOrThrow<unknown>(response);
-      if (!current()) return;
-      if (!isPickerOrderSettings(settings)) throw new Error("Invalid picker settings");
-      const signature = pickerSnapshotSignature(apiBase, owner, settings);
-      if (save && (!snapshot || signature !== snapshot.signature || identitySignature !== snapshot.identities)) {
-        setBlocked("models.pickerOrder.changed"); return;
-      }
-      const rows = customPickerRows(settings, identities);
-      if (!rows) {
-        setBlocked(settings.pickerOrder.some(id => !id.includes("/"))
-          ? "models.pickerOrder.nativeLocked" : settings.chosen === undefined
-            ? "models.pickerOrder.unknownChosen" : "models.pickerOrder.catalogRequired");
-        return;
-      }
-      if (!save) {
-        setSnapshot({ ...rows, signature, identities: identitySignature }); setDraft(rows.order);
-        setBlocked(null); setAnnouncement(""); return;
-      }
+      const read = await preflight(flight, false);
+      if (!read) return;
+      setSnapshot({ ...read.rows, signature: read.signature, identities: identitySignature }); setDraft(read.rows.order);
+      setBlocked(null); setAnnouncement("");
+    } catch { fail(flight); } finally { settle(flight); }
+  };
+  const save = async () => {
+    if (!active || lifetime.current.flight || disabled || !dirty) return;
+    const flight = begin();
+    try {
+      if (!await preflight(flight, true)) return;
       const result = await fetch(`${apiBase}/api/subagent-models`, {
-        method: "PUT", headers: { "Content-Type": "application/json" }, signal: bounded.signal,
+        method: "PUT", headers: { "Content-Type": "application/json" }, signal: flight.bounded.signal,
         body: JSON.stringify({ pickerOrder: draft, pickerOrderMode: null }),
       });
-      if (!current()) return;
+      if (!flight.current()) return;
       const receipt = await readJsonOrThrow<unknown>(result);
-      if (!current()) return;
+      if (!flight.current()) return;
       if (!isPickerOrderSaved(receipt) || !("ok" in receipt) || receipt.ok !== true) throw new Error("Invalid picker receipt");
       setDraft(receipt.pickerOrder); setBlocked("models.pickerOrder.savedReload");
       onAccepted({ pickerOrder: receipt.pickerOrder, pickerOrderMode: receipt.pickerOrderMode,
         catalogRefresh: "catalogRefresh" in receipt ? receipt.catalogRefresh : undefined });
-    } catch {
-      if (owns() && latestIdentitySignature.current === identitySignature) setError(true);
-      // Current-identity timeouts surface an error; stale identities retain the draft silently.
-    } finally {
-      bounded.clear();
-      if (owns()) { lifetime.current.flight = null; setBusy(false); onBusyChange(false); }
-    }
+    } catch { fail(flight); } finally { settle(flight); }
   };
   const enter = useEffectEvent(async () => {
     const holder = lifetime.current, owner = holder.generation;
     // Automatic startup is cancellable before issuing transport; event actions stay immediate.
     await Promise.resolve();
-    if (active && holder.generation === owner) void run(false);
+    if (active && holder.generation === owner) void load();
   });
   useEffect(() => { if (active) void enter(); }, [apiBase, active, onBusyChange]);
 
@@ -185,9 +206,9 @@ export default function ModelPickerOrderEditor({ apiBase, active, identities, on
     </ol>
     <p role="status" aria-live="polite">{announcement}</p>
     <div className="row">
-      <button type="button" className="btn btn-primary btn-sm" disabled={disabled || !dirty} onClick={() => void run(true)}>
+      <button type="button" className="btn btn-primary btn-sm" disabled={disabled || !dirty} onClick={() => void save()}>
         {t(busy ? "models.pickerOrder.applying" : "models.pickerOrder.saveDraft")}</button>
-      <button type="button" className="btn btn-ghost btn-sm" disabled={!active || busy} onClick={() => void run(false)}>
+      <button type="button" className="btn btn-ghost btn-sm" disabled={!active || busy} onClick={() => void load()}>
         {t("models.pickerOrder.reloadDraft")}</button>
     </div>
   </section>;

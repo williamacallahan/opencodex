@@ -9,14 +9,14 @@ import { buildActiveAccountNeedsReauthMap } from "../src/hooks/useProviderAccoun
  */
 
 describe("Codex callback aggregate path", () => {
-  test("activePoolNeedsReauth (health-aware) is what the callback propagates", async () => {
-    const pool = await Bun.file(new URL("../src/components/CodexAccountPool.tsx", import.meta.url)).text();
+  test("the pool card is health-aware and does not push reauth state to a parent", async () => {
+    const pool = (await Promise.all([
+      Bun.file(new URL("../src/components/CodexAccountPool.tsx", import.meta.url)).text(),
+      Bun.file(new URL("../src/components/codex-account-pool-sections.tsx", import.meta.url)).text(),
+    ])).join("\n");
     expect(pool).toContain("accountNeedsReauth(activePoolAccount)");
-    expect(pool).toContain("onActiveNeedsReauthChange?.(activePoolNeedsReauth)");
-    expect(pool).toContain("[activePoolNeedsReauth, onActiveNeedsReauthChange]");
-    // Legacy-only controller flag must not be the callback dependency.
-    expect(pool).not.toContain("onActiveNeedsReauthChange?.(activeNeedsReauth)");
-    expect(pool).not.toMatch(/\[activeNeedsReauth,\s*onActiveNeedsReauthChange\]/);
+    // Providers derives the aggregate from the shared controller, not from a callback.
+    expect(pool).not.toContain("onActiveNeedsReauthChange");
   });
 
   test("shared Codex controller derives activeNeedsReauth from health as well", async () => {

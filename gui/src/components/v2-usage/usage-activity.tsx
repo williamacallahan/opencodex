@@ -3,6 +3,7 @@ import { TokenBreakdown } from "../token-breakdown";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Locale, TFn } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
+import { cachedDateFormatter } from "../../intl-formatters";
 import { modelLabel } from "../../model-display";
 import { SegmentedControl } from "@/components/ui-v2/segmented-control";
 import { cn } from "@/lib/utils";
@@ -37,7 +38,7 @@ function DayBars({ bars, locale, t }: { bars: UsageDay[]; locale: Locale; t: TFn
   const showLabel = (index: number) => few || (bars.length - 1 - index) % every === 0;
   // On a narrow chart only every other label fits; the rest return once there is room.
   const coarse = (index: number) => few || (bars.length - 1 - index) % (every * 2) === 0;
-  const label = (date: string) => new Intl.DateTimeFormat(locale, few ? { weekday: "short" } : { month: "numeric", day: "numeric" })
+  const label = (date: string) => cachedDateFormatter(locale, few ? { weekday: "short" } : { month: "numeric", day: "numeric" })
     .format(new Date(`${date}T12:00:00`));
   const show = (day: UsageDay, element: HTMLElement) => setActive({ date: day.date, anchor: element.getBoundingClientRect() });
 
@@ -130,7 +131,7 @@ function DayBars({ bars, locale, t }: { bars: UsageDay[]; locale: Locale; t: TFn
 }
 
 /** Short month names in the viewer's language ("Jan", "1월", "janv.", …), not a fixed English list. */
-const monthFormat = (locale: Locale) => new Intl.DateTimeFormat(locale, { month: "short" });
+const monthFormat = (locale: Locale) => cachedDateFormatter(locale, { month: "short" });
 
 function CalendarHeatmap({ heatmap, locale, t }: { heatmap: Heatmap; locale: Locale; t: TFn }) {
   const heatmapRef = useRef<HTMLDivElement | null>(null);

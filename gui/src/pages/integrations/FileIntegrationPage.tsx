@@ -1,33 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { useDataSurface } from "../../data-surface";
-import { DataSurfaceSkeleton } from "../../components/data-surface";
 import { useT, type TKey } from "../../i18n/shared";
 import { Notice, Switch } from "../../ui";
 import ClientMark from "../../components/ClientMark";
 import { markFor } from "../../components/integration-marks";
 import IntegrationStateBadge from "./IntegrationStateBadge";
 import ConsequenceDialog, { type ConsequenceCopy } from "./ConsequenceDialog";
-import RestoreDialog from "./RestoreDialog";
+import FileIntegrationHistory from "./FileIntegrationHistory";
+import { useIntegrationMutationPreview } from "./useIntegrationMutationPreview";
 import RaycastPlanNotice from "./RaycastPlanNotice";
 import DroidReasoningDefaultsPanel from "./DroidReasoningDefaultsPanel";
-import { RollbackHistory } from "./RollbackHistory";
 import { describeRefusal } from "./refusal-copy";
-import { previewRecoveryFor, type PreviewRecovery } from "./preview-recovery";
 import {
   loadIntegrationJournal,
   loadIntegrationState,
-  previewIntegrationMutation,
   canDisableKiloWithCandidateIssue,
   toggleIntegration,
   bindingFor,
   IntegrationApiError,
-  deleteJournalEntry,
-  isMissingJournalEntry,
   type FileIntegrationClientId,
   type IntegrationJournalRow,
   type IntegrationStatus,
   type IntegrationMutationPlan,
-  type IntegrationPlanOperation,
 } from "./integration-api";
 
 export type { FileIntegrationClientId };
@@ -157,25 +151,6 @@ function FileIntegrationControls({
     values: Record<string, string>;
   } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
-  const [restoring, setRestoring] = useState<IntegrationJournalRow | null>(null);
-  /* The row awaiting delete confirmation. */
-  const [deleting, setDeleting] = useState<IntegrationJournalRow | null>(null);
-  const [plannedMutation, setPlannedMutation] = useState<{
-    operation: Exclude<IntegrationPlanOperation, "restore">;
-    plan: IntegrationMutationPlan | null;
-    loading: boolean;
-    failure: string | null;
-    recovery: PreviewRecovery | null;
-    droidReasoningDefaults?: Record<string, string>;
-  } | null>(null);
-  const previewAbortRef = useRef<AbortController | null>(null);
-  const previewGenerationRef = useRef(0);
-
-  useEffect(() => () => {
-    previewGenerationRef.current += 1;
-    previewAbortRef.current?.abort();
-  }, []);
-
   const fetchState = useCallback(
     (signal: AbortSignal) => loadIntegrationState(apiBase, client, signal, profileId, hermesProfile),
     [apiBase, client, profileId, hermesProfile],
@@ -210,7 +185,6 @@ function FileIntegrationControls({
   const status = candidate && (profileId === undefined
     || (candidate.profileId === profileId && typeof candidate.enabled === "boolean"))
     && candidate.hermesProfile === hermesProfile ? candidate : null;
-  const history = historyResource.state.data ?? [];
 
   const refresh = () => {
     void stateResource.refresh();
@@ -223,80 +197,12 @@ function FileIntegrationControls({
     refresh();
   };
 
-  const requestMutation = async (
-    operation: Exclude<IntegrationPlanOperation, "restore">,
-    reasoningDefaults = client === "droid" && operation !== "disable"
-      ? (droidReasoningDraft?.scopeKey === scopeKey
-        ? droidReasoningDraft.values
-        : undefined)
-      : undefined,
-    /** Recovery replaces the failed plan it is retrying; the first request never does. */
-    replacing = false,
-  ) => {
-    if (!status || pending || (plannedMutation && !replacing)) return;
-    const defaultsSnapshot = reasoningDefaults === undefined ? undefined : { ...reasoningDefaults };
-    const controller = new AbortController();
-    const generation = previewGenerationRef.current + 1;
-    previewGenerationRef.current = generation;
-    previewAbortRef.current?.abort();
-    previewAbortRef.current = controller;
-    setPlannedMutation({ operation, plan: null, loading: true, failure: null, recovery: null });
-    try {
-      const plan = await previewIntegrationMutation(apiBase, client, operation, controller.signal, profileId, defaultsSnapshot, hermesProfile);
-      if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
-      previewAbortRef.current = null;
-      setPlannedMutation({ operation, plan, loading: false, failure: null, recovery: null, droidReasoningDefaults: defaultsSnapshot });
-    } catch (error) {
-      if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
-      previewAbortRef.current = null;
-      // A missing retained roster is recoverable from this dialog. Closing it,
-      // as this used to, left the user with a button that appeared to do
-      // nothing at all; the preview itself never gathers models.
-      const recovery = previewRecoveryFor(error);
-      setPlannedMutation({
-        operation, plan: null, loading: false, recovery,
-        failure: recovery === null ? t("integrations.preview.failed") : null,
-      });
-    }
-  };
-
-  /*
-   * Re-read this surface's own data, then ask for the plan again.
-   *
-   * The state resource refreshes through the ordinary profile/client read, and the
-   * server's integration reads are the loads that retain an export roster. No new
-   * endpoint and no write: the preview stays a read, and the retry only repeats
-   * the question now that an answer exists.
-   */
-  const recoverPlannedMutation = async () => {
-    const pendingOperation = plannedMutation;
-    if (!pendingOperation) return;
-    // Close and any newer preview move the generation; a stale recovery must not revive it.
-    const generation = previewGenerationRef.current;
-    const defaults = pendingOperation.droidReasoningDefaults;
-    /*
-     * This read IS the recovery: the server retains its export roster from an
-     * ordinary integration load, so waiting for this one is what makes the
-     * next preview answerable. The resource refresh below only repaints the
-     * surface with the same data; it cannot be awaited for the answer.
-     */
-    try {
-      await loadIntegrationState(apiBase, client, undefined, profileId, hermesProfile);
-    } catch {
-      // A failed read is not a plan; fall through and let the preview say so
-      // again rather than reporting a second, unrelated error.
-    }
-    if (generation !== previewGenerationRef.current) return;
-    refresh();
-    await requestMutation(pendingOperation.operation, defaults, true);
-  };
-
-  const closePlannedMutation = () => {
-    previewGenerationRef.current += 1;
-    previewAbortRef.current?.abort();
-    previewAbortRef.current = null;
-    setPlannedMutation(null);
-  };
+  const { plannedMutation, setPlannedMutation, requestMutation, recoverPlannedMutation, closePlannedMutation } = useIntegrationMutationPreview({
+    apiBase, client, profileId, hermesProfile, t,
+    blocked: !status || pending,
+    droidDraftValues: droidReasoningDraft?.scopeKey === scopeKey ? droidReasoningDraft.values : undefined,
+    refresh,
+  });
 
   const mutate = async (plan: IntegrationMutationPlan) => {
     if (!status || pending) return;
@@ -320,8 +226,8 @@ function FileIntegrationControls({
       if (error instanceof IntegrationApiError && error.stalePlan) throw error;
       throw new Error(describeRefusal(t, error), { cause: error });
     } finally {
-      refresh();
       setPending(false);
+      refresh();
     }
   };
 
@@ -467,70 +373,14 @@ function FileIntegrationControls({
       )}
       {failure && <Notice tone="err">{failure}</Notice>}
 
-      <h4>{t("integrations.rollback.title")}</h4>
-      {/*
-        Cold, failed and empty used to render identically, because `data ?? []`
-        collapses all three into an empty array and the empty state followed. A
-        user whose journal request failed was told they had no history.
-      */}
-      {historyResource.state.showSkeleton ? (
-        <DataSurfaceSkeleton label={t("integrations.rollback.title")} rows={2} />
-      ) : historyResource.state.kind === "failed-cold" ? (
-        <Notice tone="err">
-          {t("integrations.rollback.failed")}{" "}
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void historyResource.refresh()}>
-            {t("common.retry")}
-          </button>
-        </Notice>
-      ) : history.length === 0 ? (
-        <p className="page-sub">{t("integrations.rollback.empty")}</p>
-      ) : (
-        <RollbackHistory rows={history} onRestore={setRestoring} onDelete={setDeleting} />
-      )}
-
-      {restoring && (
-        <RestoreDialog
-          apiBase={apiBase}
-          row={restoring}
-          profileId={profileId}
-          hermesProfile={hermesProfile}
-          onClose={() => setRestoring(null)}
-          onRestored={() => { if (client === "droid") resetDroidDraft(); else refresh(); }}
-          onReconcile={refresh}
-        />
-      )}
-      {deleting && (
-        <ConsequenceDialog
-          copy={{
-            titleKey: "integrations.dialog.deleteEntry.title",
-            changesKey: "integrations.dialog.deleteEntry.changes",
-            breakageKey: "integrations.dialog.deleteEntry.breakage",
-            undoKey: "integrations.dialog.deleteEntry.undo",
-            confirmKey: "integrations.dialog.deleteEntry.confirm",
-            vars: { path: deleting.configPath },
-          }}
-          onClose={() => setDeleting(null)}
-          onConfirm={async () => {
-            try {
-              await deleteJournalEntry(apiBase, deleting.opId, undefined, profileId, hermesProfile);
-            } catch (error) {
-              // The requested end state is already true when another tab
-              // removed this row. Reconcile the view instead of keeping a
-              // confirmation open whose only possible result is another 404.
-              if (isMissingJournalEntry(error)) {
-                setDeleting(null);
-                await historyResource.refresh();
-                return;
-              }
-              // Localized before it reaches the dialog, which renders
-              // `error.message` as-is; see the twin block in IntegrationsOverview.
-              throw new Error(describeRefusal(t, error), { cause: error });
-            }
-            setDeleting(null);
-            await historyResource.refresh();
-          }}
-        />
-      )}
+      <FileIntegrationHistory
+        apiBase={apiBase}
+        profileId={profileId}
+        hermesProfile={hermesProfile}
+        resource={historyResource}
+        onRestored={() => { if (client === "droid") resetDroidDraft(); else refresh(); }}
+        onReconcile={refresh}
+      />
       {plannedMutation && (
         <ConsequenceDialog
           copy={plannedMutation.operation === "overwrite"

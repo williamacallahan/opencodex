@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useReducer, useRef } from "react";
 import "./model-price-dialog.css";
 import { createBoundedFetch, type BoundedFetch } from "../bounded-fetch";
 import { readJsonOrThrow } from "../fetch-json";
@@ -6,9 +6,10 @@ import { useT, type TKey } from "../i18n/shared";
 import type { ModelRow } from "../pages/models-shared";
 import { Select } from "../ui";
 import {
-  CUSTOM_FIELD, EMPTY_CUSTOM, EMPTY_RATES, INVALID, RATE_FIELDS, buildDraftCost, isRecord, loadDraft, parseModelCost, receiptMatches,
-  type CustomDraft, type InvalidField, type ModelCost, type PricingMode, type RateDraft, type RateField,
+  CUSTOM_FIELD, INVALID, RATE_FIELDS, buildDraftCost, isRecord, loadDraft, parseModelCost, receiptMatches,
+  type InvalidField, type ModelCost, type RateField,
 } from "./model-price-cost";
+import { INITIAL_PRICE_DIALOG_STATE, priceDialogReducer } from "./model-price-dialog-state";
 
 const RATE_LABELS: Record<RateField, TKey> = {
   input: "pricing.override.input",
@@ -17,7 +18,6 @@ const RATE_LABELS: Record<RateField, TKey> = {
   cacheWrite: "pricing.override.cacheWrite",
 };
 const REQUEST_TIMEOUT_MS = 60_000;
-type Phase = "loading" | "loadFailed" | "ready" | "saving" | "unknown" | "refreshing" | "refreshFailed";
 
 interface ModelPriceDialogProps {
   model: ModelRow;
@@ -37,14 +37,8 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
   const submitRef = useRef<HTMLButtonElement>(null);
   const requestRef = useRef<BoundedFetch | null>(null);
   const mutationPendingRef = useRef(false);
-  const [phase, setPhase] = useState<Phase>("loading");
-  const [draft, setDraft] = useState<RateDraft>(EMPTY_RATES);
-  const [pricingMode, setPricingMode] = useState<PricingMode>("automatic");
-  const [customDraft, setCustomDraft] = useState<CustomDraft>(EMPTY_CUSTOM);
-  const [hasOverride, setHasOverride] = useState(false);
-  const [errorKey, setErrorKey] = useState<TKey | null>(null);
-  const [invalidField, setInvalidField] = useState<InvalidField | null>(null);
-  const [recovered, setRecovered] = useState(false);
+  const [{ phase, draft, pricingMode, customDraft, hasOverride, errorKey, invalidField, recovered }, dispatch] = useReducer(
+    priceDialogReducer, INITIAL_PRICE_DIALOG_STATE);
   const endpoint = `${apiBase}/api/providers/${encodeURIComponent(model.provider)}/model-costs`;
   const mutating = phase === "saving" || phase === "refreshing";
   const locked = phase !== "ready";
@@ -64,25 +58,15 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
       if (cost === INVALID) throw new Error("invalid model cost");
       if (requestRef.current !== bounded) return;
       const loaded = loadDraft(cost);
-      setDraft(loaded.rates);
-      setPricingMode(loaded.mode);
-      setCustomDraft(loaded.custom);
-      setHasOverride(cost !== undefined);
-      setErrorKey(null);
-      setInvalidField(null);
-      // This read recovers an editable snapshot, not ordering against an earlier
-      // request still running on the server or writes from another client.
-      setRecovered(recover);
-      setPhase("ready");
+      dispatch({ type: "loaded", rates: loaded.rates, mode: loaded.mode, custom: loaded.custom, hasOverride: cost !== undefined, recovered: recover });
     }).catch(() => {
       if (requestRef.current !== bounded) return;
-      setPhase(recover ? "unknown" : "loadFailed");
-      setErrorKey(recover ? "pricing.override.recoveryFailed" : "pricing.override.loadFailed");
+      dispatch({ type: "loadFailed", recover });
     }).finally(() => {
       bounded.clear();
       if (requestRef.current === bounded) requestRef.current = null;
     });
-  }, [endpoint, model.id, model.provider, setCustomDraft, setErrorKey, setInvalidField, setPricingMode]);
+  }, [endpoint, model.id, model.provider, dispatch]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -106,10 +90,8 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
     if (requestRef.current || (cost === undefined ? phase !== "refreshFailed" : phase !== "ready")) return;
     const bounded = createBoundedFetch(REQUEST_TIMEOUT_MS);
     requestRef.current = bounded;
-    setPhase(cost === undefined ? "refreshing" : "saving");
+    dispatch({ type: "mutationStarted", refreshing: cost === undefined });
     mutationPendingRef.current = true;
-    setErrorKey(null);
-    setInvalidField(null);
     let confirmed = cost === undefined;
     try {
       if (cost !== undefined) {
@@ -126,15 +108,14 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
         }
         if (requestRef.current !== bounded) return;
         confirmed = true;
-        setPhase("refreshing");
+        dispatch({ type: "receiptConfirmed" });
       }
       if (!await onRefresh(bounded.signal)) throw new Error("catalog refresh failed");
       bounded.signal.throwIfAborted();
       if (requestRef.current === bounded) onClose();
     } catch {
       if (requestRef.current !== bounded) return;
-      setPhase(confirmed ? "refreshFailed" : "unknown");
-      setErrorKey(confirmed ? "pricing.override.refreshFailed" : "pricing.override.outcomeUnknown");
+      dispatch({ type: "mutationFailed", confirmed });
     } finally {
       bounded.clear();
       if (requestRef.current === bounded) {
@@ -160,8 +141,7 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
           event.preventDefault();
           if (requestRef.current) return;
           if (phase === "unknown" || phase === "loadFailed") {
-            setPhase("loading");
-            setErrorKey(null);
+            dispatch({ type: "reloadStarted" });
             void readOverride(phase === "unknown");
             return;
           }
@@ -173,9 +153,12 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
             .find(([, input]) => input.validity.badInput)?.[0];
           const outcome = buildDraftCost(draft, pricingMode, customDraft, badField);
           if ("field" in outcome) {
-            setInvalidField(outcome.field);
-            setErrorKey(outcome.field === "threshold" || outcome.field.startsWith("custom")
-              ? "pricing.override.customInvalid" : "pricing.override.invalid");
+            dispatch({
+              type: "draftRejected",
+              field: outcome.field,
+              errorKey: outcome.field === "threshold" || outcome.field.startsWith("custom")
+                ? "pricing.override.customInvalid" : "pricing.override.invalid",
+            });
             const target = customFieldRefs.current[outcome.field];
             target?.focus();
             return;
@@ -212,15 +195,7 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
                 aria-invalid={invalidField === field ? true : undefined}
                 onChange={event => {
                   if (locked || requestRef.current) return;
-                  const value = event.target.value;
-                  setDraft(current => ({
-                    ...current,
-                    cacheRead: current.cacheRead || "0",
-                    cacheWrite: current.cacheWrite || "0",
-                    [field]: value,
-                  }));
-                  setErrorKey(null);
-                  setInvalidField(null);
+                  dispatch({ type: "rateEdited", field, value: event.target.value });
                 }} />
             </div>
           ))}
@@ -229,7 +204,7 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
           <legend className="field-label">{t("pricing.override.promptTitle")}</legend>
           {(["automatic", "flat", "custom"] as const).map(mode => <label className="model-price-mode-option" key={mode}>
             <input type="radio" name={`${id}-mode`} value={mode} checked={pricingMode === mode} disabled={locked}
-              onChange={() => { setPricingMode(mode); setErrorKey(null); setInvalidField(null); }} />
+              onChange={() => { dispatch({ type: "modeChosen", mode }); }} />
             <span><strong>{t(`pricing.override.mode${mode[0]!.toUpperCase()}${mode.slice(1)}` as TKey)}</strong>
               <small className="muted">{t(`pricing.override.mode${mode[0]!.toUpperCase()}${mode.slice(1)}Help` as TKey)}</small></span>
           </label>)}
@@ -242,13 +217,13 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
               <input ref={node => { if (node) customFieldRefs.current.threshold = node; else delete customFieldRefs.current.threshold; }} id={`${id}-threshold`} className="input" type="number" min={1} step={1} inputMode="numeric"
                 value={customDraft.threshold} disabled={locked} aria-describedby={`${helpId}${errorKey ? ` ${errorId}` : ""}`}
                 aria-invalid={invalidField === "threshold" ? true : undefined}
-                onChange={event => { setCustomDraft(current => ({ ...current, threshold: event.target.value })); setErrorKey(null); setInvalidField(null); }} />
+                onChange={event => { dispatch({ type: "thresholdEdited", value: event.target.value }); }} />
             </div>
             <div>
               <label className="field-label" htmlFor={`${id}-comparison`}>{t("pricing.override.comparison")}</label>
               <Select id={`${id}-comparison`} label={t("pricing.override.comparison")} value={customDraft.comparison} disabled={locked} portal={false}
                 describedBy={helpId} options={[{ value: "gt", label: t("pricing.override.comparisonGt") }, { value: "gte", label: t("pricing.override.comparisonGte") }]}
-                onChange={value => setCustomDraft(current => ({ ...current, comparison: value as "gt" | "gte" }))} />
+                onChange={value => dispatch({ type: "comparisonChosen", value: value as "gt" | "gte" })} />
             </div>
           </div>
           <p id={`${id}-custom-help`} className="muted small">{t("pricing.override.bandHelp")}</p>
@@ -261,7 +236,7 @@ export default function ModelPriceDialog({ model, apiBase, onRefresh, onClose }:
                   value={customDraft[field]} disabled={locked} required={field === "input" || field === "output"}
                   aria-describedby={`${helpId}${errorKey ? ` ${errorId}` : ""}`}
                   aria-invalid={invalidField === CUSTOM_FIELD[field] ? true : undefined}
-                  onChange={event => { const value = event.target.value; setCustomDraft(current => ({ ...current, [field]: value })); setErrorKey(null); setInvalidField(null); }} />
+                  onChange={event => { dispatch({ type: "customRateEdited", field, value: event.target.value }); }} />
               </div>
             ))}
           </div>

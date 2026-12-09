@@ -5,44 +5,32 @@ import type { AnthropicInstanceId } from "../../../../src/providers/anthropic-in
  * with the selection details behind a disclosure: the notice describes how to use the pool,
  * so it is not announced as a live alert. Load and save failures keep their own messages.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef } from "react";
 import { useT } from "../../i18n/shared";
 import { getPoolSettings, putPoolSettings, PoolSettingsSaveStateUnknownError } from "../../pool-settings";
 import { isApiTargetCaptureCurrent, targetFetch } from "../../api";
 import { useRenderTargetCapture } from "../../use-render-target-capture";
 import "../../styles/anthropic-native-messages.css";
 import {
-  ACCOUNT_POOL_QUOTA_WINDOWS,
   DEFAULT_ACCOUNT_POOL_QUOTA_WINDOW,
   DEFAULT_ACCOUNT_POOL_STICKY_LIMIT,
   DEFAULT_ACCOUNT_POOL_STRATEGY,
   normalizeAccountPoolQuotaWindow,
   normalizeAccountPoolStickyLimit,
   normalizeAccountPoolStrategy,
-  parseAccountPoolStickyLimitDraft,
   type AccountPoolQuotaWindow,
   type AccountPoolStrategy,
 } from "../../account-pool-strategy";
-import AccountPoolStrategyControls from "../AccountPoolStrategyControls";
-import { Select } from "../../ui";
+import {
+  INITIAL_POOL_CARD_STATE,
+  QUOTA_WINDOW_LABEL_KEYS,
+  poolCardReducer,
+  type PoolState,
+} from "./anthropic-pool-card-state";
+import AnthropicPoolTuning from "./AnthropicPoolTuning";
 
 /** The public guide section that explains pool selection, failover and its limits. */
 const ANTHROPIC_POOL_GUIDE_URL = "https://opencodex.me/guides/claude-code/#claude-oauth-account-pool-experimental";
-
-const QUOTA_WINDOW_LABEL_KEYS = {
-  "five-hour": "accountPool.quotaWindowFiveHour",
-  weekly: "accountPool.quotaWindowWeekly",
-  "max-utilization": "accountPool.quotaWindowMaxUtilization",
-} as const;
-
-type PoolState = {
-  enabled: boolean;
-  threshold: number;
-  strategy: AccountPoolStrategy;
-  stickyLimit: number;
-  quotaWindow: AccountPoolQuotaWindow;
-  nativeMessages: boolean;
-};
 
 /**
  * The enabled status line names only what the selected strategy actually reads
@@ -86,16 +74,8 @@ export default function AnthropicAccountPoolSettings({
   const t = useT();
   // The card's render owns the target for its save.
   const renderCapture = useRenderTargetCapture(apiBase, targetKey);
-  const [state, setState] = useState<PoolState | null>(null);
-  const [draft, setDraft] = useState("80");
-  const [stickyDraft, setStickyDraft] = useState(String(DEFAULT_ACCOUNT_POOL_STICKY_LIMIT));
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState(false);
-  const [warning, setWarning] = useState(false);
-  const [reloadRequired, setReloadRequired] = useState(false);
-  const [reloadVersion, setReloadVersion] = useState(0);
-  const [reloading, setReloading] = useState(false);
+  const [{ state, draft, stickyDraft, saving, error, loadError, warning, reloadRequired, reloadVersion, reloading }, dispatch] =
+    useReducer(poolCardReducer, INITIAL_POOL_CARD_STATE);
   const onThresholdChangeRef = useRef(onThresholdChange);
   const mountedRef = useRef(true);
   const apiBaseRef = useRef(apiBase);
@@ -139,27 +119,22 @@ export default function AnthropicAccountPoolSettings({
         if (cancelled) return;
         const nextThreshold = typeof json.autoSwitchThreshold === "number" ? json.autoSwitchThreshold : 80;
         const nextSticky = normalizeAccountPoolStickyLimit(json.stickyLimit);
-        setState({
-          enabled: json.enabled === true,
-          threshold: nextThreshold,
-          strategy: normalizeAccountPoolStrategy(json.strategy),
-          stickyLimit: nextSticky,
-          quotaWindow: normalizeAccountPoolQuotaWindow(json.quotaWindow),
-          nativeMessages: json.nativeMessages === true,
+        dispatch({
+          type: "loaded",
+          state: {
+            enabled: json.enabled === true,
+            threshold: nextThreshold,
+            strategy: normalizeAccountPoolStrategy(json.strategy),
+            stickyLimit: nextSticky,
+            quotaWindow: normalizeAccountPoolQuotaWindow(json.quotaWindow),
+            nativeMessages: json.nativeMessages === true,
+          },
         });
-        setDraft(String(nextThreshold));
         onThresholdChangeRef.current?.(nextThreshold);
-        setStickyDraft(String(nextSticky));
-        setLoadError(false);
-        setReloadRequired(false);
-        setError(null);
-        setWarning(false);
-        setReloading(false);
       })
       .catch(() => {
         if (cancelled || ac.signal.aborted) return;
-        setLoadError(true);
-        setReloading(false);
+        dispatch({ type: "loadFailed" });
       });
     return () => {
       cancelled = true;
@@ -167,14 +142,7 @@ export default function AnthropicAccountPoolSettings({
     };
   }, [apiBase, provider, reloadVersion]);
 
-  const save = useCallback(async (next: {
-    enabled: boolean;
-    threshold: number;
-    strategy: AccountPoolStrategy;
-    stickyLimit: number;
-    quotaWindow: AccountPoolQuotaWindow;
-    nativeMessages: boolean;
-  }) => {
+  const save = useCallback(async (next: PoolState) => {
     const requestApiBase = apiBase;
     const requestProvider = provider;
     const capture = renderCapture;
@@ -184,9 +152,7 @@ export default function AnthropicAccountPoolSettings({
     const currentRequest = () => mountedRef.current && apiBaseRef.current === requestApiBase && providerRef.current === requestProvider
       && saveAbortRef.current === controller && !controller.signal.aborted;
     const previousState = state;
-    setSaving(true);
-    setError(null);
-    setWarning(false);
+    dispatch({ type: "saveStarted" });
     try {
       // The client owns the field mapping: `threshold` becomes `autoSwitchThreshold` and the
       // provider is always sent, so no call site can forget either.
@@ -204,37 +170,33 @@ export default function AnthropicAccountPoolSettings({
       const savedStrategy = normalizeAccountPoolStrategy(json?.strategy ?? next.strategy);
       const savedSticky = normalizeAccountPoolStickyLimit(json?.stickyLimit ?? next.stickyLimit);
       const savedWindow = normalizeAccountPoolQuotaWindow(json?.quotaWindow ?? next.quotaWindow);
-      setState({
-        enabled: json.enabled ?? next.enabled,
-        threshold: savedThreshold,
-        strategy: savedStrategy,
-        stickyLimit: savedSticky,
-        quotaWindow: savedWindow,
-        nativeMessages: json.nativeMessages === true,
+      dispatch({
+        type: "saved",
+        state: {
+          enabled: json.enabled ?? next.enabled,
+          threshold: savedThreshold,
+          strategy: savedStrategy,
+          stickyLimit: savedSticky,
+          quotaWindow: savedWindow,
+          nativeMessages: json.nativeMessages === true,
+        },
+        warning: json.warning === "config_bookkeeping_failed",
       });
-      setDraft(String(savedThreshold));
       onThresholdChangeRef.current?.(savedThreshold);
-      setStickyDraft(String(savedSticky));
-      setWarning(json.warning === "config_bookkeeping_failed");
     } catch (failure) {
       if (!currentRequest()) return;
       if (failure instanceof PoolSettingsSaveStateUnknownError) {
-        setState(null);
-        setReloadRequired(true);
-        setLoadError(false);
-        setError(null);
+        dispatch({ type: "saveStateUnknown" });
         return;
       }
-      setError(t("anthropicPool.saveFailed"));
-      if (previousState) {
-        setState(previousState);
-        setDraft(String(previousState.threshold));
-        setStickyDraft(String(previousState.stickyLimit));
-      }
+      dispatch({ type: "saveFailed", message: t("anthropicPool.saveFailed"), previous: previousState });
     } finally {
-      const ownsSave = saveAbortRef.current === controller;
-      if (ownsSave) saveAbortRef.current = null;
-      if (ownsSave && mountedRef.current && apiBaseRef.current === requestApiBase && providerRef.current === requestProvider) setSaving(false);
+      // Unmount clears the ref and a newer save replaces it, so owning it implies this card still
+      // shows the request's target (the parent keys the card by target).
+      if (saveAbortRef.current === controller) {
+        saveAbortRef.current = null;
+        dispatch({ type: "saveSettled" });
+      }
     }
   }, [apiBase, provider, renderCapture, state, t]);
 
@@ -330,111 +292,15 @@ export default function AnthropicAccountPoolSettings({
       </details>
 
       {enabled && state && (
-        <>
-          <label className="field anthropic-pool-card__field">
-            <span className="field-label">{t("anthropicPool.threshold")}</span>
-            <input
-              className="input mono"
-              type="number"
-              min={0}
-              max={100}
-              step={1}
-              value={draft}
-              disabled={controlsDisabled}
-              aria-label={t("anthropicPool.thresholdAria")}
-              onChange={(event) => setDraft(event.target.value)}
-              onBlur={() => {
-                const parsed = Number(draft);
-                if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
-                  setDraft(String(threshold));
-                  setError(t("anthropicPool.thresholdInvalid"));
-                  return;
-                }
-                if (parsed !== threshold) {
-                  void save({
-                    enabled: true,
-                    threshold: parsed,
-                    strategy,
-                    stickyLimit,
-                    quotaWindow,
-                    nativeMessages,
-                  });
-                }
-              }}
-            />
-            <div className="card-sub" style={{ marginTop: 4 }}>{t("anthropicPool.thresholdHelp")}</div>
-          </label>
-
-          <AccountPoolStrategyControls
-            strategy={strategy}
-            stickyDraft={stickyDraft}
-            disabled={controlsDisabled}
-            strategySelectId="anthropic-pool-strategy"
-            stickyInputId="anthropic-pool-sticky-limit"
-            onStrategyChange={(next) => {
-              if (next === strategy) return;
-              void save({
-                enabled: true,
-                threshold,
-                strategy: next,
-                stickyLimit,
-                quotaWindow,
-                nativeMessages,
-              });
-            }}
-            onStickyDraftChange={setStickyDraft}
-            onStickyCommit={(nextDraft) => {
-              const parsed = parseAccountPoolStickyLimitDraft(nextDraft ?? stickyDraft);
-              if (parsed === null) {
-                setStickyDraft(String(stickyLimit));
-                setError(t("accountPool.stickyLimitInvalid"));
-                return;
-              }
-              if (parsed === stickyLimit) {
-                setStickyDraft(String(parsed));
-                return;
-              }
-              void save({
-                enabled: true,
-                threshold,
-                strategy,
-                stickyLimit: parsed,
-                quotaWindow,
-                nativeMessages,
-              });
-            }}
-          />
-
-          <div className="field anthropic-pool-card__field anthropic-pool-card__field--quota-window">
-            <span className="field-label">{t("accountPool.quotaWindow")}</span>
-            <Select
-              id="anthropic-pool-quota-window"
-              value={quotaWindow}
-              options={ACCOUNT_POOL_QUOTA_WINDOWS.map((value) => ({
-                value,
-                label: t(QUOTA_WINDOW_LABEL_KEYS[value]),
-              }))}
-              disabled={controlsDisabled || quotaWindowInert}
-              label={t("accountPool.quotaWindow")}
-              onChange={(next) => {
-                const parsed = normalizeAccountPoolQuotaWindow(next);
-                if (parsed === quotaWindow) return;
-                void save({
-                  enabled: true,
-                  threshold,
-                  strategy,
-                  stickyLimit,
-                  quotaWindow: parsed,
-                  nativeMessages,
-                });
-              }}
-            />
-            <div className="card-sub" style={{ marginTop: 4 }}>{t("accountPool.quotaWindowDesc")}</div>
-            <div className="card-sub" style={{ marginTop: 4 }}>
-              {quotaWindowInert ? t("accountPool.quotaWindowInert") : t("accountPool.quotaWindowHint")}
-            </div>
-          </div>
-        </>
+        <AnthropicPoolTuning
+          state={state}
+          draft={draft}
+          stickyDraft={stickyDraft}
+          controlsDisabled={controlsDisabled}
+          quotaWindowInert={quotaWindowInert}
+          save={save}
+          dispatch={dispatch}
+        />
       )}
 
       {reloadRequired && (
@@ -442,9 +308,7 @@ export default function AnthropicAccountPoolSettings({
           <p>{t("anthropicPool.saveStateUnknown")}</p>
           {loadError && <p>{t("anthropicPool.loadFailed")}</p>}
           <button type="button" className="btn btn-ghost btn-sm" disabled={reloading} onClick={() => {
-            setLoadError(false);
-            setReloading(true);
-            setReloadVersion(version => version + 1);
+            dispatch({ type: "reloadRequested" });
           }}>{t("anthropicPool.reloadSettings")}</button>
         </div>
       )}
