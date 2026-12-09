@@ -137,6 +137,8 @@ const MARK_MIGRATED_SQL = "INSERT OR REPLACE INTO meta(name, value) VALUES (?, ?
 export class SessionAffinitySqliteHandle {
   private db: Database | undefined;
   private file: FileIdentity | undefined;
+  private preparedForWrite = false;
+  private legacyJsonPath: string | undefined;
 
   constructor(private readonly dbPath: string, private readonly home: string) {}
 
@@ -167,12 +169,16 @@ export class SessionAffinitySqliteHandle {
 
   private openDatabase(create: boolean): Database {
     if (this.db) {
-      try {
-        this.assertOpenFileUnchanged();
-        return this.db;
-      } catch (error) {
+      if (create && !this.preparedForWrite) {
         this.close(false);
-        if (!create || error instanceof UnsafeSqlitePathError) throw error;
+      } else {
+        try {
+          this.assertOpenFileUnchanged();
+          return this.db;
+        } catch (error) {
+          this.close(false);
+          if (!create || error instanceof UnsafeSqlitePathError) throw error;
+        }
       }
     }
     let db: Database | undefined;
@@ -217,6 +223,7 @@ export class SessionAffinitySqliteHandle {
       if (!sameFileIdentity(before, after)) throw new Error("replaced");
       this.db = db;
       this.file = after;
+      this.preparedForWrite = create;
       return db;
     } catch (error) {
       if (inTx) { try { db?.exec("ROLLBACK"); } catch { /* rollback best-effort */ } }
@@ -243,9 +250,11 @@ export class SessionAffinitySqliteHandle {
     legacyJsonPath?: string;
     readLegacyJson?: () => LegacyAffinityLoadResult;
   }): SessionAffinityLoadResult {
+    if (options.legacyJsonPath) this.legacyJsonPath = options.legacyJsonPath;
     assertPrivateSqliteSidecars(this.dbPath);
     const dbExists = assertPrivateSqliteEntryOrMissing(this.dbPath);
-    if (dbExists) {
+    const dbSize = dbExists ? lstatSync(this.dbPath, { bigint: true }).size : 0n;
+    if (dbExists && dbSize > 0n) {
       const db = this.openDatabase(false);
       const migrated = db
         .query<{ value: string }, [string]>("SELECT value FROM meta WHERE name = ?")
@@ -259,22 +268,23 @@ export class SessionAffinitySqliteHandle {
           const startedAt = performance.now();
           let inTx = false;
           try {
+            const writeDb = this.openDatabase(true);
             this.assertOpenFileUnchanged();
-            const insertIgnore = db.query(INSERT_IGNORE_ENTRY_SQL);
-            db.exec("BEGIN IMMEDIATE");
+            const insertIgnore = writeDb.query(INSERT_IGNORE_ENTRY_SQL);
+            writeDb.exec("BEGIN IMMEDIATE");
             inTx = true;
             for (const row of legacy.rows) {
               insertIgnore.run(row.sessionDigest, row.accountId, row.loginFence, row.lastUsedAt);
             }
-            db.query(MARK_MIGRATED_SQL).run(MIGRATED_META_KEY, "1");
-            db.exec("COMMIT");
+            writeDb.query(MARK_MIGRATED_SQL).run(MIGRATED_META_KEY, "1");
+            writeDb.exec("COMMIT");
             inTx = false;
             recordStorageWrite("affinity", performance.now() - startedAt, false);
-            return { rows: this.readAllRows(db), migratedFromJson: true, legacyInvalid: false, migrationPersistFailed: false };
+            return { rows: this.readAllRows(writeDb), migratedFromJson: true, legacyInvalid: false, migrationPersistFailed: false };
           } catch {
-            if (inTx) { try { db.exec("ROLLBACK"); } catch { /* best-effort */ } }
+            if (inTx) { try { this.db?.exec("ROLLBACK"); } catch { /* best-effort */ } }
             recordStorageWrite("affinity", performance.now() - startedAt, true);
-            return { rows: this.readAllRows(db), migratedFromJson: false, legacyInvalid: false, migrationPersistFailed: true };
+            return { rows: this.db ? this.readAllRows(this.db) : legacy.rows, migratedFromJson: false, legacyInvalid: false, migrationPersistFailed: true };
           }
         }
       }
@@ -319,11 +329,16 @@ export class SessionAffinitySqliteHandle {
     try {
       const db = this.openDatabase(true);
       this.assertOpenFileUnchanged();
+      if (!recordOwnedConfigPath(this.home, this.dbPath) && initializeConfigOwnership(this.home)) {
+        throw new Error("ownership");
+      }
       const upsert = db.query(UPSERT_ENTRY_SQL);
       const remove = db.query(DELETE_ENTRY_SQL);
       db.exec("BEGIN IMMEDIATE");
       inTx = true;
-      db.query(MARK_MIGRATED_SQL).run(MIGRATED_META_KEY, "1");
+      if (delta.clearAll || !this.legacyJsonPath || !existsSync(this.legacyJsonPath)) {
+        db.query(MARK_MIGRATED_SQL).run(MIGRATED_META_KEY, "1");
+      }
       if (delta.clearAll) {
         db.exec("DELETE FROM entries");
       } else {
@@ -352,6 +367,7 @@ export class SessionAffinitySqliteHandle {
     const db = this.db;
     this.db = undefined;
     this.file = undefined;
+    this.preparedForWrite = false;
     if (!db) return;
     if (checkpoint) { try { db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch { /* best-effort */ } }
     try { db.close(); } catch { /* best-effort */ }

@@ -18,7 +18,7 @@ import {
   restoreCachedEncryptedAgentTasks,
   recoverEncryptedAgentTaskWithResult,
 } from "./agent-task-recovery";
-import { DecompressedBodyTooLargeError, readJsonRequestBody, resolveInboundBodyLimitBytes } from "../request-decompress";
+import { DecompressedBodyTooLargeError, readJsonRequestBody, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes } from "../request-decompress";
 import { updateInboundBodyReservation } from "../inbound-body-budget";
 import { serializedJsonByteLength } from "../json-serialized-bytes";
 import {
@@ -277,6 +277,7 @@ export async function prepareResponsesRequest(
       body = await readJsonRequestBody(req, translatorBudget, maxInboundBytes, options.inboundTransport !== "websocket" ? wireBytes => recordRequestBodyRead(logCtx, wireBytes) : undefined);
     }
   } catch (err) {
+    if (err instanceof RequestBodyUploadTimeoutError) return decodeRequestErrorResponse(err, "responses");
     if (options.abortSignal?.aborted || req.signal.aborted) {
       return clientCancelledResponse();
     }

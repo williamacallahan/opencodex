@@ -820,6 +820,46 @@ describe("agy pass-through public HTTP lane", () => {
     expect((await post("loadCodeAssist", "{}", { authorization: "Bearer next-run" }, hubKey, recheck("loadCodeAssist", "run-00000002"))).status).toBe(409);
   });
 
+  test("GET /agy/recheck/status reports due state without mutating runs, and enforces auth and GET-only", async () => {
+    await launch();
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const { extendAgyHold, releaseAgyHold } = await import("../../src/server/agy-passthrough-accounts");
+    const probeStatus = (headers: Record<string, string> = { "x-opencodex-api-key": hubKey }, method = "GET") =>
+      fetch(`http://127.0.0.1:${proxy!.port}/agy/recheck/status`, { method, headers });
+
+    // 1. Auth, origin, and method boundaries (zero upstream calls).
+    expect((await probeStatus({})).status).toBe(401);
+    expect((await probeStatus({ "x-opencodex-api-key": "ocx_wrong_key" })).status).toBe(401);
+    expect((await probeStatus({ "x-opencodex-api-key": hubKey, origin: "https://example.invalid" })).status).toBe(403);
+    expect((await probeStatus({ "x-opencodex-api-key": hubKey }, "POST")).status).toBe(405);
+    expect(calls).toHaveLength(0);
+
+    // 2. Healthy pool reports due=false with Cache-Control: no-store (no agy User-Agent or Google bearer needed).
+    const healthy = await probeStatus();
+    expect(healthy.status).toBe(200);
+    expect(healthy.headers.get("cache-control")).toBe("no-store");
+    expect(await healthy.json()).toEqual({ due: false });
+    expect(calls).toHaveLength(0);
+
+    // 3. Account held by 429 reports due=true repeatedly without consuming a recheck run.
+    const [acctA, acctB] = getAccountSet("google-antigravity")!.accounts;
+    extendAgyHold(acctA!.id, 3_600);
+    expect(await (await probeStatus()).json()).toEqual({ due: true });
+    expect(await (await probeStatus()).json()).toEqual({ due: true });
+    expect(calls).toHaveLength(0);
+    // Starting an actual recheck run still claims the due account.
+    reply = () => Response.json({});
+    expect((await post("loadCodeAssist", "{}", {}, hubKey, "/agy/recheck/run-00000010/v1internal:loadCodeAssist")).status).toBe(200);
+    releaseAgyHold(acctA!.id);
+
+    // 4. Account with 100% weekly quota past recheck window also reports due=true.
+    recordPassiveAccountQuota("google-antigravity", acctB!.id,
+      { customWindows: [{ label: "Gem (Weekly)", percent: 100, resetAt: Date.now() + 80 * 60 * 60_000 }], updatedAt: Date.now() - 9 * 60 * 60_000 },
+      Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(acctB!.id, acctB!.credential));
+    expect(await (await probeStatus()).json()).toEqual({ due: true });
+  });
+
   test("scheduled recheck runs on one sign-in read different held accounts, one each", async () => {
     await launch();
     const { chooseAgyRecheckAccount } = await import("../../src/server/agy-passthrough-accounts");

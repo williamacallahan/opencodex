@@ -412,8 +412,15 @@ class CodexHealthCooldownStore {
           }
           if (!committed || generation !== this.writeGeneration) return;
           this.recordPersistedSnapshot(out);
+          for (const key of deferredSnap) {
+            const parsed = parseStoreKey(key);
+            const liveAt = parsed?.kind === "scoped"
+              ? maps.scoped.get(parsed.accountId)?.get(parsed.scope)?.reserveSuccess?.at
+              : undefined;
+            if (liveAt === out[key]?.reserveSuccess?.at) this.deferredReserveTouches.delete(key);
+          }
           if (this.revision === snapshotRevision) {
-            this.dirty.clear(); this.tombstones.clear(); this.clearedAccounts.clear(); this.deferredReserveTouches.clear();
+            this.dirty.clear(); this.tombstones.clear(); this.clearedAccounts.clear();
             this.scheduledDir = undefined; this.delayMs = FLUSH_DELAY_MS;
           } else {
             this.delayMs = FLUSH_DELAY_MS;

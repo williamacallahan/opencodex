@@ -603,6 +603,27 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   return { kind: "account", accountId };
 }
 
+/** Held or spent accounts whose recheck interval has elapsed, oldest-read first. */
+function dueAgyRecheckAccounts(
+  roster: readonly ReturnType<typeof listAccounts>[number][],
+  rosterById: ReadonlyMap<string, ReturnType<typeof listAccounts>[number]>,
+  now: number,
+): ReturnType<typeof listAccounts>[number][] {
+  // Last read is the later of this process's last recheck and the account's saved reading, so the order survives a restart.
+  const lastRead = (id: string) => Math.max(lastRecheck.get(id) ?? 0, observedAntigravityAccountQuota(id)?.updatedAt ?? 0);
+  return roster.filter(row => row.paused !== true && row.needsReauth !== true
+    && (bindingUsage(row.id, now, rosterById) >= 100 || remainingAgyHoldSeconds(row.id, now) !== undefined)
+    && now - lastRead(row.id) >= SPENT_RECHECK_MS - recheckStaggerMs(row.id))
+    .sort((a, b) => lastRead(a.id) - lastRead(b.id));
+}
+
+/** Read-only check sharing `chooseAgyRecheckAccount`'s predicate without mutating recheck runs. */
+export function isAgyRecheckDue(now = Date.now()): boolean {
+  const roster = listAccounts(ANTIGRAVITY_OAUTH_STORE_KEY);
+  if (roster.length === 0) return false;
+  return dueAgyRecheckAccounts(roster, new Map(roster.map(row => [row.id, row])), now).length > 0;
+}
+
 /**
  * The account a recheck run reads: genuine `agy models` on the `/agy/recheck/<run id>` path, which sends agy's own
  * start-up calls and its quota read but no turn. The hub sends Google nothing of its own, so this is how a held or
@@ -622,12 +643,7 @@ export function chooseAgyRecheckAccount(request: { readonly project: string | un
   if (accountId === undefined) {
     // A run starts at agy's project-less first call; a call naming a project first must not spend an account's check.
     if (request.project !== undefined) return { kind: "project-unowned" };
-    // Last read is the later of this process's last recheck and the account's saved reading, so the order survives a restart.
-    const lastRead = (id: string) => Math.max(lastRecheck.get(id) ?? 0, observedAntigravityAccountQuota(id)?.updatedAt ?? 0);
-    const due = roster.filter(row => row.paused !== true && row.needsReauth !== true
-      && (bindingUsage(row.id, now, rosterById) >= 100 || remainingAgyHoldSeconds(row.id, now) !== undefined)
-      && now - lastRead(row.id) >= SPENT_RECHECK_MS - recheckStaggerMs(row.id))
-      .sort((a, b) => lastRead(a.id) - lastRead(b.id));
+    const due = dueAgyRecheckAccounts(roster, rosterById, now);
     if (due.length === 0) return { kind: "recheck-idle" };
     accountId = due[0]!.id;
     lastRecheck.set(accountId, now);

@@ -14,10 +14,13 @@ import {
 import {
   cancelPendingAccountQuotaPersist,
   flushAccountQuotaPersistence,
+  QUOTA_TIMESTAMP_ONLY_COALESCE_MS,
   readPersistedAccountQuotas,
   readPersistedKiroVerdicts,
   schedulePersistAccountQuotas,
 } from "../../src/providers/account-quota-disk";
+import { CONFIG_UNINSTALL_MANIFEST, ConfigUninstallInProgressError, recordOwnedConfigPath } from "../../src/lib/config-ownership";
+import { SessionAffinitySqliteHandle } from "../../src/lib/session-affinity-sqlite";
 import {
   AGY_AFFINITY_IDLE_TTL_MS,
   AgySessionAffinityStore,
@@ -179,6 +182,45 @@ describe("provider account quota disk semantic coalescing", () => {
     await flushAccountQuotaPersistence();
     expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(afterKiroFirst + 1);
     expect(readPersistedKiroVerdicts(now + 16_000).get(kiroKey)?.exhausted).toBe(true);
+
+    // Adding observedAt/passiveObservedAt presence flips semantic signature and writes immediately.
+    const countBeforePresence = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+    schedulePersistAccountQuotas(() => [
+      [anthKey, { fiveHourPercent: 26, fiveHourResetAt: future, customWindows: [{ label: "Opus", scope: "model", percent: 18, resetAt: future }], updatedAt: now + 20_000 }],
+      [cursorKey, { monthlyPercent: 40, updatedAt: now + 20_000 }],
+    ]);
+    await flushAccountQuotaPersistence();
+    const afterAbsent = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+    expect(afterAbsent).toBe(countBeforePresence + 1);
+
+    schedulePersistAccountQuotas(() => [
+      [anthKey, { fiveHourPercent: 26, fiveHourResetAt: future, customWindows: [{ label: "Opus", scope: "model", percent: 18, resetAt: future, observedAt: now + 21_000 }], updatedAt: now + 21_000 }],
+      [cursorKey, { monthlyPercent: 40, updatedAt: now + 21_000 }],
+    ]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(afterAbsent + 1);
+
+    // Per-row watermark: advancing row A past QUOTA_TIMESTAMP_ONLY_COALESCE_MS writes even if row B barely moved.
+    const countBeforePerRow = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+    schedulePersistAccountQuotas(() => [
+      [anthKey, { fiveHourPercent: 26, fiveHourResetAt: future, customWindows: [{ label: "Opus", scope: "model", percent: 18, resetAt: future, observedAt: now + 21_000 + QUOTA_TIMESTAMP_ONLY_COALESCE_MS + 1_000 }], updatedAt: now + 21_000 + QUOTA_TIMESTAMP_ONLY_COALESCE_MS + 1_000 }],
+      [cursorKey, { monthlyPercent: 40, updatedAt: now + 22_000 }],
+    ]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforePerRow + 1);
+
+    // A coalesced timestamp refresh is still flushed on shutdown when forceCoalesced=true.
+    const countBeforeShutdown = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+    const shutdownTs = now + 21_000 + QUOTA_TIMESTAMP_ONLY_COALESCE_MS + 6_000;
+    schedulePersistAccountQuotas(() => [
+      [anthKey, { fiveHourPercent: 26, fiveHourResetAt: future, customWindows: [{ label: "Opus", scope: "model", percent: 18, resetAt: future, observedAt: shutdownTs }], updatedAt: shutdownTs }],
+      [cursorKey, { monthlyPercent: 40, updatedAt: now + 23_000 }],
+    ]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeShutdown);
+    await flushAccountQuotaPersistence(500, true);
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeShutdown + 1);
+    expect(readPersistedAccountQuotas(shutdownTs + 1_000).get(anthKey)?.updatedAt).toBe(shutdownTs);
   });
 });
 
@@ -335,5 +377,72 @@ describe("SQLite WAL affinity storage and idempotent JSON migration", () => {
     expect(store.size).toBe(0);
     expect(store.get(dA)).toBeUndefined();
     expect(store.get(dB)).toBeUndefined();
+  });
+
+  test("recovers from a 0-byte interrupted SQLite file via legacy JSON migration and honors uninstall tombstones on open handles", async () => {
+    const now = Date.now();
+    recordOwnedConfigPath(home, join(home, "seed.json"));
+    const acctA = {
+      id: "agy-zero",
+      credential: { access: "fixture-agy-zero", refresh: "fixture-ref-zero", expires: now + 3_600_000, accountId: "login-agy-zero" },
+    };
+    const snapshot = { activeAccountId: acctA.id, accounts: [acctA] };
+    const fenceA = createHash("sha256")
+      .update("opencodex/agy-affinity/login/v1\0")
+      .update(antigravityLoginIdentity(acctA.id, acctA.credential))
+      .digest("hex");
+    const d1 = agySessionDigest("zero-byte-recovery-session");
+    const legacyPath = join(home, "agy-session-affinity.json");
+    const dbPath = agyAffinityPath(home);
+    writeFileSync(legacyPath, JSON.stringify({
+      version: 1,
+      entries: { [d1]: { accountId: acctA.id, lastUsedAt: now - 2_000, loginFence: fenceA } },
+    }));
+    // Simulate a crash right after creating the empty .sqlite file before schema init.
+    writeFileSync(dbPath, "");
+
+    const store = new AgySessionAffinityStore();
+    agyStores.push(store);
+    expect(store.get(d1, snapshot as never, now)?.accountId).toBe(acctA.id);
+    store.resetMemory();
+    expect(store.get(d1, snapshot as never, now + 1_000)?.accountId).toBe(acctA.id);
+
+    // An open handle (already preparedForWrite) stops writing immediately once an uninstall tombstone appears.
+    const handle = new SessionAffinitySqliteHandle(dbPath, home);
+    try {
+      handle.loadOrMigrate({});
+      handle.commitDelta({
+        clearAll: false,
+        upserts: [{ sessionDigest: agySessionDigest("pre-tombstone"), accountId: acctA.id, loginFence: fenceA, lastUsedAt: now + 1_500 }],
+        deletes: [],
+      });
+      const manifestPath = join(home, CONFIG_UNINSTALL_MANIFEST);
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+      writeFileSync(manifestPath, JSON.stringify({ ...manifest, uninstallStartedAt: now }));
+      expect(() => handle.commitDelta({
+        clearAll: false,
+        upserts: [{ sessionDigest: agySessionDigest("post-tombstone"), accountId: acctA.id, loginFence: fenceA, lastUsedAt: now + 2_000 }],
+        deletes: [],
+      })).toThrow(ConfigUninstallInProgressError);
+    } finally {
+      handle.close(false);
+    }
+  });
+
+  test("AnthropicSessionAffinityStore skips disk writes for loginId-less memory-only touches", async () => {
+    const now = Date.now();
+    const snapshot = {
+      activeAccountId: "legacy-no-login",
+      accounts: [{ id: "legacy-no-login", credential: { access: "tok", refresh: "ref", expires: now + 3_600_000 } }],
+    };
+    const store = new AnthropicSessionAffinityStore("anthropic");
+    anthropicStores.push(store);
+    const digestKey = anthropicAffinityDigest("anthropic", "memory-only-session");
+    resetRuntimeTelemetryForTests();
+    store.set(digestKey, { accountId: "legacy-no-login", lastUsedAt: now }, snapshot as never);
+    store.set(digestKey, { accountId: "legacy-no-login", lastUsedAt: now + 1_000 }, snapshot as never);
+    await store.flush();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.affinity.count).toBe(0);
+    expect(existsSync(anthropicAffinityPath(home, "anthropic"))).toBe(false);
   });
 });

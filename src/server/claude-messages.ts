@@ -646,11 +646,11 @@ export async function handleClaudeMessages(
 
 /** The client answer for a Messages body the translation (or the direct decode) refused. */
 function translationFailure(err: unknown, logCtx: RequestLogContext, logIds: { requestId: string; start: number } | undefined, aborted = false): Response {
+  if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"); }
   if (aborted) {
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
     return anthropicErrorResponse(499, "Client cancelled request", "api_error");
   }
-  if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"); }
   const overflow = isTranslatorBudgetExceededError(err);
   const unavailable = err instanceof DesktopModelMappingUnavailableError;
   const status = overflow ? 413 : unavailable ? 503 : err instanceof AnthropicRequestError ? 400 : 500;
@@ -765,13 +765,13 @@ async function handleClaudeMessagesWithBudget(
       hybridBody = body;
     } catch (error) {
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
+      if (error instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", error); const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"); if (logIds) { addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); response.headers.set("x-opencodex-request-id", logIds.requestId); } return response; }
       if (req.signal.aborted) {
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
         const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");
         if (logIds) response.headers.set("x-opencodex-request-id", logIds.requestId);
         return response;
       }
-      if (error instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", error); const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"); if (logIds) { addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); response.headers.set("x-opencodex-request-id", logIds.requestId); } return response; }
       const oversized = error instanceof DecompressedBodyTooLargeError || isTranslatorBudgetExceededError(error);
       const response = anthropicErrorResponse(oversized ? 413 : 400, oversized
         ? "Hybrid Messages request exceeds the body limit"
@@ -1926,8 +1926,8 @@ async function handleClaudeCountTokensInner(
   try {
     body = ingress.parsedBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
   } catch (err) {
-    if (req.signal.aborted) return anthropicErrorResponse(499, "Client cancelled request", "api_error");
     if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"); }
+    if (req.signal.aborted) return anthropicErrorResponse(499, "Client cancelled request", "api_error");
     if (err instanceof DesktopModelMappingUnavailableError) return desktopMappingUnavailableResponse(err);
     if (err instanceof AnthropicRequestError) return anthropicErrorResponse(400, isProxyError(err) ? err.message : "Invalid JSON body");
     const originalMessage = err instanceof Error ? err.message : String(err);

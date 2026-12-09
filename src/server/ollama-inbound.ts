@@ -20,7 +20,7 @@ import { handleChatCompletions } from "./chat-completions";
 import { VERSION } from "./management-api";
 import { createNativeFinalLog, type NativeFinalLog } from "./native-final-log";
 import { findOllamaRoute, linkRequestSessionLane, listOllamaRoutes, preflightOllamaRoute } from "./ollama-route-policy";
-import { DecompressedBodyTooLargeError, readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
+import { DecompressedBodyTooLargeError, logRequestBodyUploadTimeout, readJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes } from "./request-decompress";
 import { addFinalRequestLog, recordRequestBodyRead, type RequestLogContext } from "./request-log";
 
 const SHOW_BODY_LIMIT_BYTES = 64 * 1024;
@@ -103,7 +103,13 @@ export function handleOllamaTags(config: OcxConfig, req: Request, admission: Dat
 export async function handleOllamaShow(config: OcxConfig, req: Request, admission: DataPlaneAdmission): Promise<Response> {
   let body: unknown;
   try { body = await readJsonRequestBody(req, undefined, SHOW_BODY_LIMIT_BYTES); }
-  catch (error) { return ollamaError(error instanceof DecompressedBodyTooLargeError ? 413 : 400, "invalid request body"); }
+  catch (error) {
+    if (error instanceof RequestBodyUploadTimeoutError) {
+      logRequestBodyUploadTimeout("ollama", error);
+      return ollamaError(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE);
+    }
+    return ollamaError(error instanceof DecompressedBodyTooLargeError ? 413 : 400, "invalid request body");
+  }
   const record = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
   const model = record?.model;
   if (!record || Object.keys(record).some(key => key !== "model" && key !== "verbose") || typeof model !== "string" || !model.trim()) {
@@ -187,6 +193,10 @@ export async function handleOllamaGeneration(
   try {
     chat = ollamaToChat(kind, await readJsonRequestBody(req, budget, limit, wireBytes => recordRequestBodyRead(logCtx, wireBytes)));
   } catch (error) {
+    if (error instanceof RequestBodyUploadTimeoutError) {
+      logRequestBodyUploadTimeout("ollama", error);
+      return failBeforeInner(ids, logCtx, 408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE);
+    }
     if (req.signal.aborted) return failBeforeInner(ids, logCtx, 499, "request cancelled");
     if (error instanceof DecompressedBodyTooLargeError) return failBeforeInner(ids, logCtx, 413, "request body too large");
     if (isTranslatorBudgetExceededError(error)) return failBeforeInner(ids, logCtx, 502, "request translation buffer exceeded the safe limit");

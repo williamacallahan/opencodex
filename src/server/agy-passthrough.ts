@@ -37,7 +37,7 @@ import { attributePhysicalAttempt } from "./request-log-failure-attribution";
 import { decodeRequestBody } from "./request-decompress";
 import { noteAttemptProviderErrorType, recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import {
-  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, confirmAgyDetourHome, extendAgyHold, spentGeminiLabels, learnAgyAccountProject, noteAgyDetourForSession, noteAgySent, rebindAgyFallbackAccount, releaseAgyHold, remainingAgyHoldSeconds,
+  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, confirmAgyDetourHome, extendAgyHold, isAgyRecheckDue, spentGeminiLabels, learnAgyAccountProject, noteAgyDetourForSession, noteAgySent, rebindAgyFallbackAccount, releaseAgyHold, remainingAgyHoldSeconds,
   type AgyAccountChoice, type AgyAccountDecisionMeta,
 } from "./agy-passthrough-accounts";
 import {
@@ -970,7 +970,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   // Set once the turn lease is held, so a refusal after admission is labelled as such.
   let admitted = false;
   const url = new URL(req.url);
-  const parts = splitAgyPath(url.pathname);
+  const isRecheckStatus = url.pathname === "/agy/recheck/status";
+  const parts = isRecheckStatus ? undefined : splitAgyPath(url.pathname);
   const isGetPath = parts !== undefined && CLOUD_CODE_GET_PATH.test(parts.method);
   const rawContentLength = req.headers.get("content-length");
   let declaredBytes: number | undefined;
@@ -1019,7 +1020,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     // to this refusal line without guessing from the body or the timing.
     return withRequestLogId(refuse(status, message, headers), requestId);
   };
-  if (!parts || (!CLOUD_CODE_METHOD.test(parts.method) && !isGetPath)) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
+  if (!isRecheckStatus && (!parts || (!CLOUD_CODE_METHOD.test(parts.method) && !isGetPath))) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
   if (ctx.draining) return refuseLocal(503, "hub is restarting", "draining");
   const keySecret = req.headers.get("x-opencodex-api-key")?.trim() ?? "";
   const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(keySecret, config, "dedicated"));
@@ -1027,6 +1028,19 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   if (!scopeAllowsProvider(resolveAdmissionModelScope(config, admission), ANTIGRAVITY_OAUTH_STORE_KEY)) {
     return refuseLocal(403, "this opencodex key may not use the Antigravity pool", "key-providers");
   }
+  if (isRecheckStatus) {
+    if (req.headers.has("origin") || [...req.headers.keys()].some(name => name.startsWith("sec-fetch-"))) {
+      return refuseLocal(403, "the Antigravity pool serves only the agy harness", "harness-user-agent");
+    }
+    if (!nativeHarnessOnly()) return refuseLocal(503, "the agy pass-through requires nativeHarnessOnly on this hub", "harness-switch");
+    if (req.method !== "GET") return refuseLocal(405, "recheck status is GET", "method");
+    recordLocalMetric(200, "recheck-status");
+    return withRequestLogId(new Response(JSON.stringify({ due: isAgyRecheckDue(Date.now()) }), {
+      status: 200,
+      headers: { "content-type": "application/json; charset=UTF-8", "cache-control": "no-store" },
+    }), requestId);
+  }
+  if (!parts) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
   const authorization = req.headers.get("authorization") ?? "";
   if (!AGY_USER_AGENT.test(req.headers.get("user-agent") ?? "") || !/^Bearer \S+$/.test(authorization)
     || req.headers.has("origin") || [...req.headers.keys()].some(name => name.startsWith("sec-fetch-"))) {

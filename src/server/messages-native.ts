@@ -275,11 +275,11 @@ export async function handleStrictNativeMessages(
   } catch (error) {
     if (error instanceof AdmissionModelDeniedError) return refuse(admissionModelDeniedResponse(error));
     if (error instanceof DisabledModelError) return refuse(ownedDisabledModelResponse(error.message));
-    if (req.signal.aborted) return refuse(anthropicErrorResponse(499, "Client cancelled request", "api_error"));
     if (error instanceof RequestBodyUploadTimeoutError) {
       logRequestBodyUploadTimeout("messages-native", error);
       return refuse(anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"));
     }
+    if (req.signal.aborted) return refuse(anthropicErrorResponse(499, "Client cancelled request", "api_error"));
     const oversized = error instanceof DecompressedBodyTooLargeError || isTranslatorBudgetExceededError(error);
     return refuse(anthropicErrorResponse(oversized ? 413 : 400,
       oversized ? "Strict Messages request exceeds the body limit" : "Strict Messages request or route is incompatible; no transformation was sent",

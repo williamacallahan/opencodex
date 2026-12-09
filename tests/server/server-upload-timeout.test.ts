@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
-import { setRequestBodyUploadTimeoutsForTests } from "../../src/server/request-decompress";
+import { readJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, setRequestBodyUploadTimeoutsForTests } from "../../src/server/request-decompress";
 import * as timeouts from "../../src/server/responses/fetch-helpers";
 import type { OcxConfig } from "../../src/types";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
@@ -17,7 +17,7 @@ const hubKey = `ocx_data_${"r".repeat(40)}`;
 
 const logs = captureConsoleEachTest(["info", "warn", "error"]);
 const ALLOWED_LOGS = [
-  /^\[(?:responses|responses-compact|chat-completions|claude-messages|messages-native)\] request body upload timeout \{/,
+  /^\[(?:responses|responses-compact|chat-completions|claude-messages|messages-native|ollama)\] request body upload timeout \{/,
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
   /^\[opencodex\] level=warn upstream failure /,
   /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
@@ -187,5 +187,69 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
     for (let wait = 0; wait < 100 && getRequestLogEntries().length === 0; wait++) await Bun.sleep(10);
     expect(getRequestLogEntries()[0]?.status).toBe(499);
     expect(logs.lines("warn").filter(line => line.includes("request body upload timeout"))).toHaveLength(0);
+  });
+
+  for (const route of [
+    { path: "/api/chat", partial: '{"model":"openai/gpt-test","messages":[{"role":"user","content":"secret-ollama-upload' },
+    { path: "/api/show", partial: '{"model":"openai/gpt-test","extra":"secret-ollama-show' },
+  ] as const) {
+    test(`${route.path} returns logged 408 on stalled upload instead of 400`, async () => {
+      setRequestBodyUploadTimeoutsForTests(250, 70);
+      const answer = await new Promise<{ status: number; text: string }>((resolve) => {
+        const outgoing = request({
+          host: "127.0.0.1",
+          port: proxy!.port,
+          path: route.path,
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencodex-api-key": hubKey,
+            "transfer-encoding": "chunked",
+          },
+        }, message => {
+          let text = "";
+          message.setEncoding("utf8");
+          message.on("data", chunk => { text += chunk; });
+          message.on("end", () => resolve({ status: message.statusCode ?? 0, text }));
+        });
+        outgoing.on("error", () => {});
+        outgoing.write(route.partial);
+        setTimeout(() => outgoing.destroy(), 2_000).unref();
+      });
+      expect(answer.status).toBe(408);
+      expect(JSON.parse(answer.text)).toEqual({ error: REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE });
+      const warnLine = logs.lines("warn").find(line => line.startsWith("[ollama] request body upload timeout "));
+      expect(warnLine).toBeDefined();
+      expect(warnLine).not.toContain("secret-ollama");
+      expect(warnLine).not.toContain(hubKey);
+    });
+  }
+
+  test("readJsonRequestBody preserves RequestBodyUploadTimeoutError if abort fires right after timeout", async () => {
+    setRequestBodyUploadTimeoutsForTests(250, 50);
+    const controller = new AbortController();
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(new TextEncoder().encode('{"partial":'));
+      },
+      cancel() {
+        // Simulate Bun firing req.signal abort as soon as the timeout cancels the body stream.
+        controller.abort(new Error("late-abort-after-timeout"));
+      },
+    });
+    const req = new Request("http://127.0.0.1/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: stalledStream,
+      signal: controller.signal,
+    });
+    let caught: unknown;
+    try {
+      await readJsonRequestBody(req);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RequestBodyUploadTimeoutError);
+    expect(controller.signal.aborted).toBe(true);
   });
 });

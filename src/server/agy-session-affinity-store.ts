@@ -238,9 +238,10 @@ export class AgySessionAffinityStore {
   private entries = new Map<string, AgyAffinityEntry>();
   private readonly deltas = new SessionAffinityDeltaBuffer();
   private dirty = false;
+  private revision = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private scheduledDelay: number | null = null;
-  private writeChain: Promise<void> = Promise.resolve();
+  private pendingFlush: Promise<void> | undefined;
   private cachedFenceKey: string | null = null;
   private cachedFences = new Map<string, string>();
   private lastPruneAt = -Infinity;
@@ -273,6 +274,7 @@ export class AgySessionAffinityStore {
       this.backend?.close(false);
       this.scheduledDelay = null;
       this.dirty = false;
+      this.revision = 0;
       this.deltas.reset();
       this.loadedHome = home;
       this.lastPruneAt = now;
@@ -292,10 +294,13 @@ export class AgySessionAffinityStore {
         const { kept, droppedDigests } = filterValidRows(loaded.rows, fences, now, upperNow);
         for (const row of kept) {
           this.entries.set(row.sessionDigest, { accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence });
-          this.persistedTouchAt.set(row.sessionDigest, row.lastUsedAt);
+          if (!loaded.migrationPersistFailed) this.persistedTouchAt.set(row.sessionDigest, row.lastUsedAt);
           if (row.lastUsedAt > this.maxLastUsedAt) this.maxLastUsedAt = row.lastUsedAt;
         }
-        if (droppedDigests.length > 0 && !loaded.migratedFromJson) {
+        if (loaded.migrationPersistFailed) {
+          this.deltas.markClearAll();
+          this.scheduleWrite(WRITE_DELAY_MS);
+        } else if (droppedDigests.length > 0 && !loaded.migratedFromJson) {
           for (const digest of droppedDigests) this.deltas.queueDelete(digest);
           this.scheduleWrite(WRITE_DELAY_MS);
         }
@@ -320,8 +325,9 @@ export class AgySessionAffinityStore {
     return { home, fences, entries: this.entries };
   }
 
-  private scheduleWrite(delayMs: number): void {
+  private scheduleWrite(delayMs: number, bumpRevision = true): void {
     this.dirty = true;
+    if (bumpRevision) this.revision += 1;
     if (this.timer && this.scheduledDelay !== null && this.scheduledDelay <= delayMs) return;
     if (this.timer) clearTimeout(this.timer);
     this.scheduledDelay = delayMs;
@@ -397,6 +403,7 @@ export class AgySessionAffinityStore {
     this.backend = null;
     this.scheduledDelay = null;
     this.dirty = false;
+    this.revision = 0;
     this.deltas.reset();
     this.loadedHome = null;
     this.cachedFenceKey = null;
@@ -410,44 +417,66 @@ export class AgySessionAffinityStore {
 
   checkpoint(): void { this.backend?.checkpoint(); }
 
-  async flush(): Promise<void> {
-    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
-    this.scheduledDelay = null;
-    if (!this.dirty || !this.loadedHome || !this.backend) {
-      await this.writeChain;
-      return;
-    }
-    const home = this.loadedHome;
-    const handle = this.backend;
+  private async flushWrite(home: string, handle: SessionAffinitySqliteHandle): Promise<void> {
+    if (this.loadedHome !== home || this.backend !== handle || !this.dirty) return;
+    const snapshotRevision = this.revision;
     const delta = this.deltas.take(() =>
       [...this.entries].map(([sessionDigest, entry]) => ({
         sessionDigest, accountId: entry.accountId, loginFence: entry.loginFence, lastUsedAt: entry.lastUsedAt,
       })),
     );
-    this.dirty = false;
     if (!delta.clearAll && delta.upserts.length === 0 && delta.deletes.length === 0) {
-      await this.writeChain;
+      if (this.revision === snapshotRevision) this.dirty = false;
       return;
     }
-    for (const row of delta.upserts) this.persistedTouchAt.set(row.sessionDigest, row.lastUsedAt);
-    const targetPath = agyAffinityPath(home);
-    const write = this.writeChain.then(async () => {
+    try {
+      const targetPath = agyAffinityPath(home);
+      if (this.write) await this.write(targetPath, JSON.stringify({ version: 1, ...delta }));
       if (this.loadedHome !== home || this.backend !== handle) return;
-      await trackBackgroundWork(
-        "agy-session-affinity-flush",
-        withConfigDirHardeningSettled(home, () => undefined).then(async () => {
-          if (this.loadedHome !== home || this.backend !== handle) return;
-          if (this.write) await this.write(targetPath, JSON.stringify({ version: 1, ...delta }));
-          handle.commitDelta(delta);
-        }),
-      );
-    }).catch(() => {
-      if (this.loadedHome === home && this.backend === handle) {
-        this.dirty = true;
-        this.deltas.markClearAll();
+      handle.commitDelta(delta);
+      for (const row of delta.upserts) {
+        if (this.entries.has(row.sessionDigest)) {
+          this.persistedTouchAt.set(row.sessionDigest, Math.max(this.persistedTouchAt.get(row.sessionDigest) ?? -Infinity, row.lastUsedAt));
+        }
       }
-    });
-    this.writeChain = write;
-    await write;
+      if (this.revision === snapshotRevision) this.dirty = false;
+    } catch {
+      if (this.loadedHome === home && this.backend === handle) {
+        this.deltas.markClearAll();
+        this.scheduleWrite(WRITE_DELAY_MS, false);
+      }
+    }
+  }
+
+  async flush(): Promise<void> {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    this.scheduledDelay = null;
+    if (this.pendingFlush) return this.pendingFlush;
+    if (!this.dirty || !this.loadedHome || !this.backend) return;
+    const home = this.loadedHome;
+    const handle = this.backend;
+    let attemptedRevision = this.revision;
+    const run = trackBackgroundWork(
+      "agy-session-affinity-flush",
+      withConfigDirHardeningSettled(home, () => undefined)
+        .then(async () => {
+          attemptedRevision = this.revision;
+          await this.flushWrite(home, handle);
+        })
+        .catch(() => {
+          if (this.loadedHome === home && this.backend === handle) {
+            this.deltas.markClearAll();
+            this.scheduleWrite(WRITE_DELAY_MS, false);
+          }
+        })
+        .finally(() => {
+          if (this.pendingFlush === run) this.pendingFlush = undefined;
+          if (this.loadedHome === home && this.backend === handle && this.dirty && this.revision !== attemptedRevision) {
+            return this.flush();
+          }
+        }),
+    );
+    this.pendingFlush = run;
+    await run;
   }
 }

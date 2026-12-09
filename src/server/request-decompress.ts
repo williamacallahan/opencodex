@@ -269,6 +269,7 @@ async function readRequestBodyBytesCapped(
     idleTimer = setTimeout(() => triggerUploadTimeout("body-idle"), requestBodyChunkIdleTimeoutMs);
   };
   const onAbort = (): void => {
+    if (uploadTimeoutError !== undefined) return;
     aborted = true;
     abortReason = signal?.reason;
     cancel(abortReason);
@@ -282,15 +283,15 @@ async function readRequestBodyBytesCapped(
 
   try {
     while (true) {
-      if (aborted) throw abortReason;
       if (uploadTimeoutError !== undefined) throw uploadTimeoutError;
+      if (aborted) throw abortReason;
       armIdleTimer();
       const { value, done } = await reader.read();
       clearIdleTimer();
       // cancel() can resolve a pending read as EOF. Preserve the caller's
       // original abort reason or upload timeout instead of misclassifying that as a clean body.
-      if (aborted) throw abortReason;
       if (uploadTimeoutError !== undefined) throw uploadTimeoutError;
+      if (aborted) throw abortReason;
       if (done) {
         return retainedBytes === retained.byteLength
           ? retained
@@ -314,7 +315,7 @@ async function readRequestBodyBytesCapped(
       retainedBytes = required;
     }
   } catch (error) {
-    const failure = aborted ? abortReason : (uploadTimeoutError ?? error);
+    const failure = uploadTimeoutError ?? (aborted ? abortReason : error);
     cancel(failure);
     throw failure;
   } finally {

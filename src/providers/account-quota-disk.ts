@@ -62,24 +62,31 @@ type DiskFile = {
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 /** The scheduled timer's body, kept so a shutdown flush can run it now instead of losing it. */
-let pendingPersistFire: (() => void) | null = null;
+let pendingPersistFire: ((forceWrite?: boolean) => void) | null = null;
 let persistStartedAt: number | null = null;
 /** Bumped by cancellation so a fired callback still waiting for ACL admission writes nothing. */
 let persistGeneration = 0;
 let persistWrite: Promise<void> = Promise.resolve();
 let queuedPersist: (() => Promise<void>) | undefined;
+type QuotaRowsReader = () => Iterable<[string, ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota]>;
+type KiroVerdictsReader = () => Iterable<[string, KiroPersistedVerdict]>;
 let lastPersisted: {
   dir: string;
   content: string;
   semanticSignature: string;
-  persistedAt: number;
+  timestamps: ReadonlyMap<string, number>;
 } | null = null;
+let coalescedPending: { dir: string; rows: QuotaRowsReader; verdicts: KiroVerdictsReader } | null = null;
 /** Test seam: wait for a fired persistence callback's admitted write (as settleQuotaPersistenceForTests). */
 export function settleAccountQuotaPersistForTests(): Promise<void> { return persistWrite; }
 
 function normalizeWindowsForSignature(windows: readonly ProviderQuotaWindow[] | undefined): unknown {
   if (!windows) return null;
-  return windows.map(({ observedAt: _observedAt, passiveObservedAt: _passiveObservedAt, ...rest }) => rest);
+  return windows.map(({ observedAt, passiveObservedAt, ...rest }) => ({
+    ...rest,
+    hasObservedAt: observedAt !== undefined,
+    hasPassiveObservedAt: passiveObservedAt !== undefined,
+  }));
 }
 
 function normalizeQuotaForSignature(
@@ -94,8 +101,8 @@ function normalizeQuotaForSignature(
   } = quota;
   const normalizedGrant = resetGrant
     ? (() => {
-      const { observedAt: _observedAt, ...grantRest } = resetGrant;
-      return grantRest;
+      const { observedAt, ...grantRest } = resetGrant;
+      return { ...grantRest, hasObservedAt: observedAt !== undefined };
     })()
     : null;
   return [
@@ -118,6 +125,45 @@ function quotaSnapshotSemanticSignature(
     return [key, rest];
   });
   return JSON.stringify([normalizedRows, normalizedVerdicts]);
+}
+
+function collectSnapshotTimestamps(
+  rows: Record<string, ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota>,
+  kiroVerdicts: Record<string, KiroPersistedVerdict>,
+): Map<string, number> {
+  const timestamps = new Map<string, number>();
+  for (const [key, quota] of Object.entries(rows)) {
+    timestamps.set(`r\0${key}\0u`, quota.updatedAt);
+    quota.customWindows?.forEach((win, i) => {
+      if (win.observedAt !== undefined) timestamps.set(`r\0${key}\0cw\0${i}\0o`, win.observedAt);
+      if (win.passiveObservedAt !== undefined) timestamps.set(`r\0${key}\0cw\0${i}\0p`, win.passiveObservedAt);
+    });
+    quota.displayWindows?.forEach((win, i) => {
+      if (win.observedAt !== undefined) timestamps.set(`r\0${key}\0dw\0${i}\0o`, win.observedAt);
+      if (win.passiveObservedAt !== undefined) timestamps.set(`r\0${key}\0dw\0${i}\0p`, win.passiveObservedAt);
+    });
+    if (quota.resetGrant?.observedAt !== undefined) timestamps.set(`r\0${key}\0rg\0o`, quota.resetGrant.observedAt);
+  }
+  for (const [key, verdict] of Object.entries(kiroVerdicts)) {
+    timestamps.set(`v\0${key}\0o`, verdict.observedAt);
+  }
+  return timestamps;
+}
+
+function withinPerKeyCoalesceWindow(
+  previous: ReadonlyMap<string, number>,
+  next: ReadonlyMap<string, number>,
+): boolean {
+  if (previous.size !== next.size) return false;
+  for (const [tsKey, nextTs] of next) {
+    const prevTs = previous.get(tsKey);
+    if (prevTs === undefined) return false;
+    const budget = tsKey.startsWith("v\0") || tsKey.startsWith("r\0kiro\0")
+      ? KIRO_TIMESTAMP_ONLY_COALESCE_MS
+      : QUOTA_TIMESTAMP_ONLY_COALESCE_MS;
+    if (nextTs < prevTs || nextTs - prevTs >= budget) return false;
+  }
+  return true;
 }
 
 function futureReset(resetAt: unknown, now: number): boolean {
@@ -218,100 +264,105 @@ export function readPersistedKiroVerdicts(now = Date.now()): Map<string, KiroPer
   return result;
 }
 
+function enqueuePersistAccountQuotas(
+  rows: QuotaRowsReader,
+  verdicts: KiroVerdictsReader,
+  forceWrite: boolean,
+): void {
+  const dir = getConfigDir();
+  const generation = persistGeneration;
+  const alreadyQueued = queuedPersist !== undefined;
+  queuedPersist = () => withConfigDirHardeningSettled(dir, () => {
+    if (generation !== persistGeneration) return;
+    const out: Record<string, ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota> = {};
+    for (const [key, quota] of rows()) out[key] = quota;
+    const kiroVerdicts: Record<string, KiroPersistedVerdict> = {};
+    for (const [key, verdict] of verdicts()) {
+      if (key.startsWith("kiro\0") && /^[a-f0-9]{64}$/.test(verdict.identity)) {
+        kiroVerdicts[key] = verdict;
+      }
+    }
+    const body: DiskFile = { version: 1, rows: out, kiroVerdicts };
+    const path = join(dir, FILENAME);
+    const content = `${JSON.stringify(body)}\n`;
+    const semanticSignature = quotaSnapshotSemanticSignature(out, kiroVerdicts);
+    const timestamps = collectSnapshotTimestamps(out, kiroVerdicts);
+    if (lastPersisted?.dir === dir && existsSync(path)) {
+      if (lastPersisted.content === content) {
+        coalescedPending = null;
+        return;
+      }
+      if (!forceWrite && lastPersisted.semanticSignature === semanticSignature
+        && withinPerKeyCoalesceWindow(lastPersisted.timestamps, timestamps)) {
+        coalescedPending = { dir, rows, verdicts };
+        return;
+      }
+    }
+    // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
+    if (windowsHardeningApplies()) {
+      atomicWriteFile(path, content);
+      coalescedPending = null;
+      lastPersisted = { dir, content, semanticSignature, timestamps };
+      return;
+    }
+    let committed = false;
+    return atomicWriteFileAsync(path, content, undefined, undefined, {
+      atomicSyncRename: true,
+      ownershipRoot: dir,
+      shouldCommit: () => {
+        committed = generation === persistGeneration;
+        return committed;
+      },
+    }).then(() => {
+      if (committed && generation === persistGeneration) {
+        coalescedPending = null;
+        lastPersisted = { dir, content, semanticSignature, timestamps };
+      }
+    });
+  }).then(() => undefined);
+  if (!alreadyQueued) persistWrite = persistWrite.then(() => {
+    const write = queuedPersist;
+    queuedPersist = undefined;
+    return write?.();
+  }).catch((error) => {
+    const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
+    console.warn(`[quota-disk] provider quota snapshot persist failed: ${detail}`);
+  });
+}
+
 /** Debounce snapshots without starving writes under load. Failures remain best-effort. */
 export function schedulePersistAccountQuotas(
-  rows: () => Iterable<[string, ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota]>,
-  verdicts: () => Iterable<[string, KiroPersistedVerdict]> = () => [],
+  rows: QuotaRowsReader,
+  verdicts: KiroVerdictsReader = () => [],
 ): void {
   const now = performance.now();
   persistStartedAt ??= now;
   const delay = Math.max(0, Math.min(PERSIST_DEBOUNCE_MS,
     MAX_PERSIST_DEFERRAL_MS - (now - persistStartedAt)));
   if (persistTimer) clearTimeout(persistTimer);
-  const fire = () => {
+  const fire = (forceWrite = false) => {
     persistTimer = null;
     pendingPersistFire = null;
     persistStartedAt = null;
-    // Writes under the config root wait out an overlapping optional config-root ACL flight,
-    // whose inheritance can drop the fresh file's explicit grant (#7815). Rows are read inside
-    // the admitted callback so a late admission still writes the newest snapshot; a timeout
-    // skips this best-effort write.
-    const dir = getConfigDir();
-    const generation = persistGeneration;
-    const alreadyQueued = queuedPersist !== undefined;
-    queuedPersist = () => withConfigDirHardeningSettled(dir, () => {
-      if (generation !== persistGeneration) return;
-      const out: Record<string, ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota> = {};
-      let hasKiro = false;
-      for (const [key, quota] of rows()) {
-        out[key] = quota;
-        if (key.startsWith("kiro\0")) hasKiro = true;
-      }
-      const kiroVerdicts: Record<string, KiroPersistedVerdict> = {};
-      for (const [key, verdict] of verdicts()) {
-        if (key.startsWith("kiro\0") && /^[a-f0-9]{64}$/.test(verdict.identity)) {
-          kiroVerdicts[key] = verdict;
-          hasKiro = true;
-        }
-      }
-      const body: DiskFile = { version: 1, rows: out, kiroVerdicts };
-      const path = join(dir, FILENAME);
-      const content = `${JSON.stringify(body)}\n`;
-      const semanticSignature = quotaSnapshotSemanticSignature(out, kiroVerdicts);
-      const nowMono = performance.now();
-      const coalesceMs = hasKiro ? KIRO_TIMESTAMP_ONLY_COALESCE_MS : QUOTA_TIMESTAMP_ONLY_COALESCE_MS;
-      if (lastPersisted?.dir === dir && existsSync(path)) {
-        if (lastPersisted.content === content) return;
-        if (
-          lastPersisted.semanticSignature === semanticSignature
-          && nowMono >= lastPersisted.persistedAt
-          && nowMono - lastPersisted.persistedAt < coalesceMs
-        ) {
-          return;
-        }
-      }
-      // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
-      if (windowsHardeningApplies()) {
-        atomicWriteFile(path, content);
-        lastPersisted = { dir, content, semanticSignature, persistedAt: performance.now() };
-        return;
-      }
-      let committed = false;
-      return atomicWriteFileAsync(path, content, undefined, undefined, {
-        atomicSyncRename: true,
-        ownershipRoot: dir,
-        shouldCommit: () => {
-          committed = generation === persistGeneration;
-          return committed;
-        },
-      }).then(() => {
-        if (committed && generation === persistGeneration) {
-          lastPersisted = { dir, content, semanticSignature, persistedAt: performance.now() };
-        }
-      });
-    }).then(() => undefined);
-    if (!alreadyQueued) persistWrite = persistWrite.then(() => {
-      const write = queuedPersist;
-      queuedPersist = undefined;
-      return write?.();
-    }).catch((error) => {
-      const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
-      console.warn(`[quota-disk] provider quota snapshot persist failed: ${detail}`);
-    });
+    enqueuePersistAccountQuotas(rows, verdicts, forceWrite);
   };
   pendingPersistFire = fire;
-  persistTimer = setTimeout(fire, delay);
+  persistTimer = setTimeout(() => fire(false), delay);
 }
 
 /** Shutdown flush: fire a pending debounce now and wait for the write, bounded (see codex/quota.ts). */
-export function flushAccountQuotaPersistence(boundMs = FLUSH_BOUND_MS): Promise<void> {
+export function flushAccountQuotaPersistence(boundMs = FLUSH_BOUND_MS, forceCoalesced = false): Promise<void> {
   if (persistTimer) {
     clearTimeout(persistTimer);
-    pendingPersistFire?.();
+    pendingPersistFire?.(forceCoalesced);
+  } else if (forceCoalesced && coalescedPending && coalescedPending.dir === getConfigDir()) {
+    const pending = coalescedPending;
+    coalescedPending = null;
+    enqueuePersistAccountQuotas(pending.rows, pending.verdicts, true);
   }
   return boundedSettle(persistWrite, boundMs);
 }
-registerOptionalAsyncFlushHook("provider-account-quota-cache", () => flushAccountQuotaPersistence());
+registerOptionalAsyncFlushHook("provider-account-quota-cache", () => flushAccountQuotaPersistence(FLUSH_BOUND_MS, true));
 
 /** Test seam: drop any pending write so a suite cannot leak one into the next file. */
 export function cancelPendingAccountQuotaPersist(): void {
@@ -321,4 +372,5 @@ export function cancelPendingAccountQuotaPersist(): void {
   persistStartedAt = null;
   persistGeneration += 1;
   lastPersisted = null;
+  coalescedPending = null;
 }
