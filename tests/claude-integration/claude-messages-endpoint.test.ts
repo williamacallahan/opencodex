@@ -1,7 +1,8 @@
-import { expect } from "bun:test";
+import { afterEach, expect } from "bun:test";
 import { settledUsageResponse } from "../helpers/usage-cold-read";
 import { installEndpointHooks, test, fetch, startServer, serveUpstream, ownCleanup, caseSignal, testDir, isolatedCodexHome, originalFetch } from "../helpers/claude-endpoint-lifetime";
 import { logsFromApiBody } from "../helpers/logs-api";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { createHash } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -43,7 +44,19 @@ import {
   waitForNativeMainStartupGate,
 } from "../../src/codex/native-profile-startup";
 
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
 installEndpointHooks();
+afterEach(() => {
+  expect(unexpectedLines(consoleLogs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome /])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=ocx-\S+ caller=\S+ route=\/v1\/messages /,
+    /^\[openai-provider-migration\] Preserved rollback snapshot at /,
+    /^\[web-search-loop\] (done|cancelled) /,
+    /^native-main admission is fenced \(reason: manual-recovery\)/,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 function mockChatUpstream() {
   return mockChatUpstreamCapturing().server;
@@ -144,6 +157,7 @@ test("POST /v1/messages?beta=true streams an Anthropic-shaped turn end to end", 
     };
     expect(codexUsage.surface).toBe("codex");
     expect(codexUsage.summary.requests).toBe(0);
+    expect(consoleLogs.lines("info").some(line => line.includes("served_model=test-model") && line.includes("succeeded=true"))).toBe(true);
   } finally {
     await server.stop(true);
     upstream.stop(true);

@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   filterRequestLogs,
   addFinalRequestLog,
@@ -44,11 +44,18 @@ import { join } from "node:path";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { log } from "../helpers/request-log-entry";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { decodeRequestLogCursor, selectRequestLogPoll } from "../../src/server/request-log-cursor";
 
 async function* replayAdapterEvents(events: AdapterEvent[]): AsyncGenerator<AdapterEvent> {
   for (const event of events) yield event;
 }
+
+const captured = captureConsoleEachTest(["info", "warn", "error"]);
+afterEach(() => {
+  expect(unexpectedLines([...captured.lines("info"), ...captured.lines("warn"), ...captured.lines("error")],
+    [/^\[opencodex\] level=info event=prompt_cache\.outcome /, /^\[opencodex\] level=warn upstream failure /])).toEqual([]);
+});
 
 describe("request log metadata", () => {
   test("Claude evidence is normalized before direct ring ingress and cannot be mutated afterwards", () => {
@@ -836,6 +843,7 @@ describe("request log metadata", () => {
       status: 403,
       errorCode: "subscription_required",
     });
+    expect(captured.lines("warn").filter(line => /provider=ollama-cloud model=kimi-k2\.7-code status=403 .*cause=credential-rejected/.test(line))).toHaveLength(2);
   });
 
   test("maps Codex fast service tier spellings to a display speed label", () => {

@@ -21,12 +21,23 @@ import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { repoPath } from "../helpers/repo-root";
 import { classifyError, httpStatusFromTerminalError, SEND_BUDGET_EXHAUSTED_CODE } from "../../src/lib/errors";
 import { adapterFailureFromEvent } from "../../src/bridge/internal";
 import { SendBudgetExhaustedError, providerErrorDestinationLabel, UpstreamRetryEvidenceError } from "../../src/lib/upstream-retry";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Per-request telemetry plus the local refusals and 5xx failures these budget cases provoke.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure /,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 /**
  * A refusal this proxy made must not be reported as a provider failure (#4708).
@@ -227,6 +238,7 @@ describe("Responses spend-ledger storage refusals", () => {
       expect(result.status, result.text).toBe(502);
       expect(result.payload.error.code).not.toBe(code);
       expect(result.text).toContain("Provider unreachable");
+      expect(logs.lines("warn").filter(line => /level=warn upstream failure .*provider=fixture .*status=502 .*cause=upstream-fault /.test(line))).toHaveLength(1);
       if (adapter === "openai-responses") expect(result.health?.consecutiveFailures).toBe(1);
     });
   }

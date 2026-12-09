@@ -22,6 +22,19 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=(\/v1\/audio\/transcriptions|\/v1\/images\/generations) attempt=\d+ /,
+    /^\[codex\] native main refresh: codex-(ok|unavailable) code=none$/,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const KEY = "ocx_data_audio_test_client";
 const originalFetch = globalThis.fetch;
@@ -153,6 +166,7 @@ describe("standalone transcription API", () => {
     expect(data.get("prompt")).toBe("technical terms");
     expect(data.get("language")).toBe("ko");
     expect(Array.from(new Uint8Array(await (data.get("file") as File).arrayBuffer()))).toEqual([82, 73, 70, 70, 0, 0]);
+    expect(consoleLogs.lines("info").some(line => line.includes("served_model=gpt-4o-transcribe") && line.includes("succeeded=true"))).toBe(true);
   });
 
   test("text format is a text response while upstream uses JSON", async () => {

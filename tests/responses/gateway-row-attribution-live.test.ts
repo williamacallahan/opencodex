@@ -11,6 +11,7 @@ import { startServer } from "../../src/server";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { KEY_FAILOVER_LINE, PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 const originalFetch = globalThis.fetch;
 const SESSION = "6f1c2a4e-0b3d-4c5e-8f70-1a2b3c4d5e6f";
@@ -39,6 +40,9 @@ let configuredFetch: ReturnType<typeof spyOn> | undefined;
 let sent: Sent[];
 /** Per upstream request, in order: the status to answer with, or "empty" for a completion with no output. */
 let scripted: Array<number | "empty">;
+
+// Each gateway request logs its outcome; the key-rotation case adds a failover notice and the refused attempt.
+guardOperatorLogs({ info: [PROMPT_CACHE_OUTCOME_LINE], warn: [KEY_FAILOVER_LINE, UPSTREAM_FAILURE_LINE], error: [] });
 
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;

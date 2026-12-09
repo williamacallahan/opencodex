@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { saveConfig } from "../../src/config";
 import { codexWebSocketAdmissionMetrics, MAX_TRACKED_CODEX_WEBSOCKETS } from "../../src/codex/websocket-registry";
 import {
@@ -43,6 +44,7 @@ function sse(event: Frame): Uint8Array {
   return new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 }
 
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "ocx-ws-capacity-"));
   process.env.OPENCODEX_HOME = home;
@@ -138,6 +140,10 @@ afterEach(async () => {
     if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
     else process.env.OPENCODEX_HOME = previousHome;
   }
+  expect(unexpectedLines(consoleLogs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome /])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [/^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=ws:\/v1\/responses /])).toEqual([]);
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
 });
 
 async function connect(retriesRemaining = MAX_TRACKED_CODEX_WEBSOCKETS): Promise<Client> {
@@ -317,6 +323,7 @@ test.each([false, true])("stateless continuation after capacity reclamation pres
   if (expired) {
     expect(outcome).toMatchObject({ type: "error", status: 400, error: { code: "previous_response_not_found" } });
     expect(upstreamRequests).toBe(1); // Never forward the delta without its missing prefix.
+    expect(consoleLogs.lines("warn").filter(line => line.includes("status=400") && line.includes("cause=payload-rejected"))).toHaveLength(1);
     await exchange(reconnected, { input: [firstInput, ...first.response.output, delta], store: false });
   }
   expect(upstreamRequests).toBe(2); // One initial response and one complete continuation, without a duplicate execution.
@@ -324,5 +331,6 @@ test.each([false, true])("stateless continuation after capacity reclamation pres
   expect(upstreamBodies[1]!.input).toHaveLength(3);
   expect(upstreamBodies[1]!.input).toMatchObject([firstInput,
     { type: "message", role: "assistant", content: [{ type: "output_text", text: "capacity fixture completed" }] }, delta]);
+  expect(consoleLogs.lines("info").some(line => line.includes("served_model=capacity-model") && line.includes("succeeded=true"))).toBe(true);
   expectBounded();
 }, 15_000);

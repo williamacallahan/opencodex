@@ -19,6 +19,16 @@ import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// The prompt-cache outcome line each routed request prints; nothing else may be written.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 const originalFetch = globalThis.fetch;
 const SESSION = "user_abc123_account__session_11111111-2222-3333-4444-555555555555";
@@ -97,6 +107,7 @@ async function turn(options: {
 test("a request with an agent id and the main loop's first message is a fork: the parent's key and session_id", async () => {
   expect(await turn({ firstMessage: "the task" })).toEqual({ key: MAIN.key, sessionId: MAIN.sessionId, fork: "absent" });
   expect(await turn({ agentId: AGENT, firstMessage: "the task" })).toEqual({ key: MAIN.key, sessionId: MAIN.sessionId, fork: "true" });
+  expect(logs.lines("info").filter(line => /event=prompt_cache\.outcome provider_name=openai .*served_model=gpt-5\.4 /.test(line))).toHaveLength(2);
 });
 
 test("a fresh subagent (different first message) keeps its own key and session_id", async () => {

@@ -24,6 +24,19 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { INTERNAL_DEADLINE_MS, SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Per-request telemetry plus the 400 failures and continuation refusals these replay-state cases provoke.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure /,
+  /^\[opencodex\] refusing continuation because the client task scope does not match replay state$/,
+  /^\[responses\] previous_response_id \S+ not found in local replay state \(model \S+\); forwarding without it/,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 const originalFetch = globalThis.fetch;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -796,6 +809,7 @@ describe("Issue #702 expired forward replay state", () => {
     expect(scenario.secondStatus).toBe(400);
     expect(JSON.parse(scenario.secondResponseText)).toEqual({ error: LOCAL_REPLAY_UNAVAILABLE });
     expect(scenario.upstreamRequests).toHaveLength(1);
+    expect(logs.lines("warn")).toContain("[opencodex] refusing continuation because the client task scope does not match replay state");
   });
 
   test("missing, corrupt and mismatched local state answer identically on one route", async () => {

@@ -26,6 +26,7 @@ import * as configModule from "../../src/config";
 import { INTERNAL_DEADLINE_MS, STORE_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 import { repoRoot } from "../helpers/repo-root";
+import { ANTHROPIC_REFRESH_INTENT_CLEANUP_LINE, OAUTH_EVENT_LINE, XAI_STALE_CREDENTIAL_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 const origHome = process.env.HOME;
 const origLocalAppData = process.env.LOCALAPPDATA;
@@ -39,6 +40,13 @@ const origClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const origFetch = globalThis.fetch;
 const origWarn = console.warn;
 let tmp: string;
+
+// Every refresh attempt logs its outcome at info level; the failure paths the tests provoke add warnings.
+const logs = guardOperatorLogs({
+  info: [OAUTH_EVENT_LINE],
+  warn: [ANTHROPIC_REFRESH_INTENT_CLEANUP_LINE, XAI_STALE_CREDENTIAL_LINE],
+  error: [],
+});
 
 beforeEach(() => {
   tmp = join(tmpdir(), `oauth-refresh-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -539,14 +547,8 @@ describe("oauth refresh hardening", () => {
     const id = getAccountSet("anthropic")!.activeAccountId;
     const forged = "x\n[opencodex] level=warn OAuth refresh rejected; account needs reauth provider=anthropic account=account-…zzzz";
     const error = new AnthropicTokenError("server", 500, forged);
-    const lines: string[] = [];
-    const info = spyOn(console, "info").mockImplementation((line: unknown) => { lines.push(String(line)); });
-    try {
-      await expect(refreshAnthropicAccountWithLock("anthropic", id, { ...OAUTH_PROVIDERS.anthropic!, refresh: async () => { throw error; } }, getAccountCredential("anthropic", id)!)).rejects.toBe(error);
-    } finally {
-      info.mockRestore();
-    }
-    const warnings = lines.filter(line => line.includes("level=warn"));
+    await expect(refreshAnthropicAccountWithLock("anthropic", id, { ...OAUTH_PROVIDERS.anthropic!, refresh: async () => { throw error; } }, getAccountCredential("anthropic", id)!)).rejects.toBe(error);
+    const warnings = logs.lines("info").filter(line => line.includes("level=warn"));
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("OAuth refresh failed");
     expect(warnings[0]).not.toContain("\n");
@@ -557,18 +559,12 @@ describe("oauth refresh hardening", () => {
     await saveCredential("anthropic", { access: "old", refresh: "rt-old", expires: 1, accountId: "acct" });
     const id = getAccountSet("anthropic")!.activeAccountId;
     const credential = getAccountCredential("anthropic", id)!;
-    const lines: string[] = [];
-    const info = spyOn(console, "info").mockImplementation((line: unknown) => { lines.push(String(line)); });
-    try {
-      await expect(refreshAnthropicAccountWithLock("anthropic", id, { ...OAUTH_PROVIDERS.anthropic!, refresh: async () => { throw new AnthropicTokenError("bad grant", 400, "invalid_grant"); } }, credential)).rejects.toBeInstanceOf(OAuthLoginRequiredError);
-    } finally {
-      info.mockRestore();
-    }
+    await expect(refreshAnthropicAccountWithLock("anthropic", id, { ...OAUTH_PROVIDERS.anthropic!, refresh: async () => { throw new AnthropicTokenError("bad grant", 400, "invalid_grant"); } }, credential)).rejects.toBeInstanceOf(OAuthLoginRequiredError);
     expect(getAccountSet("anthropic")!.accounts[0]!.needsReauth).toBe(true);
-    expect(lines.filter(line => line.includes("level=warn"))).toEqual([
+    expect(logs.lines("info").filter(line => line.includes("level=warn"))).toEqual([
       expect.stringContaining("OAuth refresh rejected; account needs reauth provider=anthropic account=account-…"),
     ]);
-    expect(lines.join("\n")).toContain("cause=refresh_rejected httpStatus=400 oauthError=invalid_grant");
+    expect(logs.lines("info").join("\n")).toContain("cause=refresh_rejected httpStatus=400 oauthError=invalid_grant");
   });
 
   /**
@@ -795,7 +791,6 @@ describe("oauth refresh hardening", () => {
       if (clearCalls === 1) throw new Error("intent unlink failed");
       return realClear(...args);
     });
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       await expect(refreshAnthropicAccountWithLock("anthropic", id, {
         ...OAUTH_PROVIDERS.anthropic!,
@@ -814,7 +809,6 @@ describe("oauth refresh hardening", () => {
       expect(retryCalls).toBe(1);
       expect(readOAuthRefreshIntent("anthropic", id)).toBeUndefined();
     } finally {
-      warnSpy.mockRestore();
       clearSpy.mockRestore();
     }
   });
@@ -974,7 +968,6 @@ describe("oauth refresh hardening", () => {
       events.push(args[2].cleanupPending ? "clear-recovery" : "clear-success");
       return realClear(...args);
     });
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       await expect(refreshAnthropicAccountWithLock("anthropic", id, {
         ...OAUTH_PROVIDERS.anthropic!,
@@ -1010,7 +1003,6 @@ describe("oauth refresh hardening", () => {
       ]);
       expect(readOAuthRefreshIntent("anthropic", id)).toBeUndefined();
     } finally {
-      warnSpy.mockRestore();
       clearSpy.mockRestore();
     }
   });
@@ -1024,7 +1016,6 @@ describe("oauth refresh hardening", () => {
     const clearSpy = spyOn(storeModule, "clearOAuthRefreshIntentIfMatch").mockImplementation(() => {
       throw cleanupFailure;
     });
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       await expect(refreshAnthropicAccountWithLock("anthropic", id, {
         ...OAUTH_PROVIDERS.anthropic!,
@@ -1056,7 +1047,6 @@ describe("oauth refresh hardening", () => {
       expect(getAccountSet("anthropic")!.accounts.find(account => account.id === id)!.needsReauth).toBeUndefined();
       expect(readOAuthRefreshIntent("anthropic", id)?.cleanupPending).toBe("definitive-rejection");
     } finally {
-      warnSpy.mockRestore();
       clearSpy.mockRestore();
     }
   });
@@ -1110,7 +1100,6 @@ describe("oauth refresh hardening", () => {
     const clearSpy = spyOn(storeModule, "clearOAuthRefreshIntentIfMatch").mockImplementation(() => {
       throw new Error("intent unlink failed");
     });
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       await expect(refreshAnthropicAccountWithLock("anthropic", id, {
         ...OAUTH_PROVIDERS.anthropic!,
@@ -1124,7 +1113,6 @@ describe("oauth refresh hardening", () => {
       expect(getAccountCredential("anthropic", id)?.access).toBe("fresh");
       expect(readOAuthRefreshIntent("anthropic", id)).toMatchObject({ generation: oldGeneration });
     } finally {
-      warnSpy.mockRestore();
       clearSpy.mockRestore();
     }
   });

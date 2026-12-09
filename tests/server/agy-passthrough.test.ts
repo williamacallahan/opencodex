@@ -19,6 +19,7 @@ import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import { resetAgyAccountState } from "../../src/server/agy-passthrough-accounts";
 import { clearAccountQuotaCache } from "../../src/providers/quota";
 import type { OcxConfig } from "../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
@@ -30,6 +31,19 @@ const otherKey = `ocx_data_${"b".repeat(40)}`;
 const agyAgent = "antigravity/cli/1.5.12 (aidev_client; os_type=darwin; arch=arm64; cl=1; auth_method=consumer)";
 const generate = String.raw`{"project":"synthetic-project-two","requestId":"agent-x","request":{"contents":[{"role":"user","parts":[{"text":"café a"}]}],"sessionId":"s"},"model":"gemini-3.8-flash-low","userAgent":"antigravity","requestType":"agent","future":{"n":9007199254740993,"dup":1,"dup":2}}`;
 const sse = 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}}\r\n\r\n';
+
+// Per-request telemetry, the refusals and Google failures these cases provoke, and the shape log.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=info event=agy\.unlabelled_generate_shape /,
+  /^\[opencodex\] level=warn upstream failure /,
+  /^\[agy-passthrough\] local refusal \{/,
+  /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 describe("agy pass-through public HTTP lane", () => {
   let home: string;
@@ -228,20 +242,17 @@ describe("agy pass-through public HTTP lane", () => {
     test("a generate request with no session logs its shape once and Google receives the same bytes", async () => {
       await launch();
       resetUnlabelledShapeLogForTests();
-      const info = spyOn(console, "info").mockImplementation(() => {});
-      try {
+      {
         const body = generation({ extra: "zz-marker-77" });
         await recorded("streamGenerateContent?alt=sse", body);
         await recorded("streamGenerateContent?alt=sse", body);
         await recorded("streamGenerateContent?alt=sse", generation({ sessionId: "5" }));
-        const shapes = info.mock.calls.map(call => String(call[0])).filter(line => line.includes("agy.unlabelled_generate_shape"));
+        const shapes = logs.lines("info").filter(line => line.includes("agy.unlabelled_generate_shape"));
         expect(shapes).toHaveLength(1);
         // A field name outside the schema's own is never copied into the line.
         expect(shapes[0]).toContain("request_keys=\"contents,other\"");
         expect(shapes[0]).not.toContain("zz-marker-77");
         expect(shapes[0]).not.toContain("synthetic-project-two");
-      } finally {
-        info.mockRestore();
       }
     });
 
@@ -256,17 +267,14 @@ describe("agy pass-through public HTTP lane", () => {
       test("a monitoring call is antigravity:monitoring, with the harness and address of any other call, and logs no shape", async () => {
         await launch();
         resetUnlabelledShapeLogForTests();
-        const info = spyOn(console, "info").mockImplementation(() => {});
-        try {
+        {
           const generate = await recorded("streamGenerateContent?alt=sse", generation({ labels: { trajectory_id: trajectory } }));
           const row = await recorded("streamGenerateContent?alt=sse", monitoring());
           expect(row).toMatchObject({ client: "antigravity_cli", workload: "antigravity:monitoring", workloadSource: "hub" });
           expect(row).not.toHaveProperty("harnessSessionId");
           expect(row.clientAddress).toBe(generate.clientAddress);
           expect(row.userAgent).toBe(generate.userAgent);
-          expect(info.mock.calls.map(call => String(call[0])).join("\n")).not.toContain("agy.unlabelled_generate_shape");
-        } finally {
-          info.mockRestore();
+          expect(logs.lines("info").join("\n")).not.toContain("agy.unlabelled_generate_shape");
         }
       });
 
@@ -632,6 +640,7 @@ describe("agy pass-through public HTTP lane", () => {
     const limited = await post("loadCodeAssist", "{}");
     expect(limited.status).toBe(429);
     expect(limited.text).toBe('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}');
+    expect(logs.lines("warn").some(line => /level=warn upstream failure .*route=\/agy\/rpc .*model=loadCodeAssist status=429 type=RESOURCE_EXHAUSTED /.test(line))).toBe(true);
     const cooled = served;
     reply = captured => { served = captured.headers.get("authorization")!; return Response.json({}); };
     const before = calls.length;
@@ -1232,13 +1241,7 @@ describe("agy pass-through public HTTP lane", () => {
       request: { contents: [{ role: "user", parts: [{ text: "prompt" }] }], labels: { trajectory_id: s1 } },
     });
 
-    const outcomeLines: string[] = [];
-    const origInfo = console.info;
-    const infoSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
-      const line = args.map(String).join(" ");
-      if (line.includes("event=prompt_cache.outcome")) outcomeLines.push(line);
-      origInfo(...args);
-    });
+    const outcomeLines = { get length() { return this.all.length; }, get all() { return logs.lines("info").filter(line => line.includes("event=prompt_cache.outcome")); }, at: (index: number) => outcomeLines.all.at(index) };
     let rateLimit: { access: string; retryAfter: string } | undefined;
     reply = captured => {
       if (rateLimit && captured.headers.get("authorization") === `Bearer ${rateLimit.access}`) {
@@ -1288,7 +1291,6 @@ describe("agy pass-through public HTTP lane", () => {
       const unexpected = promptCacheOutcomeLine({ ...baseTurn, startedAt: now + 10_000, finishedAt: now + 10_010 }, { ...logContext, accountLogLabel: "o222222" });
       expect(unexpected).toContain("account_move_cause=credential_changed");
     } finally {
-      infoSpy.mockRestore();
       clearPoolSeatReleases();
       stopNativePromptCacheObservations();
     }

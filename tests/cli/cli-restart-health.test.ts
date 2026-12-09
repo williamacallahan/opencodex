@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { captureConsole } from "../helpers/captured-console";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -33,12 +34,13 @@ type CliSpawn = (argv: string[], options: {
 type CliState = {
   id: string; startedAt: number; pid: number | null; reaped: boolean;
   status: number | null; signal: NodeJS.Signals | null;
-  stdout: string; stderr: string; complete: boolean;
+  stdout: string; stderr: string; complete: boolean; trace: string[];
 };
 const cliHomes = new Map<string, CliState>();
 
+// The stage trace stays quiet on success and is printed only with a harness failure or a cleanup anomaly.
 function cliStage(state: CliState, stage: string): void {
-  console.warn(`[cli-probe:${state.id}] ${stage} elapsedMs=${Date.now() - state.startedAt} pid=${state.pid}`);
+  state.trace.push(`[cli-probe:${state.id}] ${stage} elapsedMs=${Date.now() - state.startedAt} pid=${state.pid}`);
 }
 
 function errorTag(error: unknown): string {
@@ -50,7 +52,7 @@ function errorTag(error: unknown): string {
 
 class CliHarnessError extends Error {
   constructor(readonly failures: string[], readonly outcome: CliState) {
-    super(`[cli-probe:${outcome.id}] ${failures.join(", ")} pid=${outcome.pid} status=${outcome.status} signal=${outcome.signal} reaped=${outcome.reaped} complete=${outcome.complete}`);
+    super(`[cli-probe:${outcome.id}] ${failures.join(", ")} pid=${outcome.pid} status=${outcome.status} signal=${outcome.signal} reaped=${outcome.reaped} complete=${outcome.complete}\n${outcome.trace.join("\n")}`);
     this.name = "CliHarnessError";
   }
 }
@@ -134,7 +136,7 @@ async function runCli(args: string[], env: Record<string, string> = {}, control?
 function isolatedHome(prefix: string): string {
   const state: CliState = {
     id: prefix, startedAt: Date.now(), pid: null, reaped: false,
-    status: null, signal: null, stdout: "", stderr: "", complete: false,
+    status: null, signal: null, stdout: "", stderr: "", complete: false, trace: [],
   };
   cliStage(state, "01 home setup");
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -147,6 +149,7 @@ function cleanupCliHome(dir: string, primaryFailed = false): void {
   if (!state) throw new Error("Cannot clean an unowned CLI home");
   if (state.pid !== null && !state.reaped) {
     cliStage(state, "10 home retained: child unreaped");
+    console.warn(state.trace.join("\n"));
     return;
   }
   try {
@@ -155,6 +158,7 @@ function cleanupCliHome(dir: string, primaryFailed = false): void {
     cliStage(state, "10 home removed");
   } catch (error) {
     cliStage(state, `10 cleanup error=${errorTag(error)}`);
+    console.warn(state.trace.join("\n"));
     if (!primaryFailed) throw error;
   }
 }
@@ -200,6 +204,7 @@ describe("CLI subprocess lifecycle", () => {
   for (const scenario of scenarios) test(scenario.name, async () => {
     const dir = isolatedHome(`ocx-cli-control-${scenario.name.replace(/[^a-z0-9]+/gi, "-")}-`);
     const state = cliHomes.get(dir)!;
+    const warnings = captureConsole(["warn"]);
     let resolveExit!: (status: number) => void;
     let rejectExit!: (error: Error) => void;
     const exited = new Promise<number>((resolve, reject) => { resolveExit = resolve; rejectExit = reject; });
@@ -252,7 +257,10 @@ describe("CLI subprocess lifecycle", () => {
       cleanupCliHome(dir, scenario.failures.length > 0);
       expect(existsSync(dir)).toBe(Boolean(scenario.retained));
       expect(cliHomes.has(dir)).toBe(Boolean(scenario.retained));
+      // A retained home prints its whole stage trace once; every other scenario stays silent.
+      expect(warnings.lines("warn").join("\n")).toBe(scenario.retained ? state.trace.join("\n") : "");
     } finally {
+      warnings.restore();
       // The seam never launched an OS process; only this test owns the retained fake home.
       cliHomes.delete(dir);
       removeTreeWithRetry(dir);

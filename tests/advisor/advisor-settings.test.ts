@@ -7,6 +7,13 @@ import {
   isValidAdvisorPolicy,
   resolveAdvisorSettings,
 } from "../../src/advisor/settings";
+import { guardOperatorLogs } from "../helpers/operator-log-guard";
+
+// The CLI prints its JSON result on stdout; errors, usage text, and the consent disclosure go to stderr.
+const logs = guardOperatorLogs({
+  log: [/^\{/],
+  error: [/^Error: /, /^Usage:/, /^(?:Advisor consultations may send|The consultation prompt can include|OpenCodex does not insert|Task content is not secret-redacted|Consent version v1)/],
+});
 
 describe("resolveAdvisorSettings", () => {
   test("question-only is opt-in and resolves independently from the policy", () => {
@@ -127,41 +134,28 @@ describe("ocx advisor consent", () => {
 
   test("on without consent prints the disclosure and does not enable", async () => {
     const requests: Array<{ path: string; method: string; body: unknown }> = [];
-    const errors: string[] = [];
-    const original = console.error;
-    console.error = (line?: unknown) => { errors.push(String(line)); };
-    try {
-      expect(await handleAdvisorCommand(["on", "--json"], depsWith(requests))).toBe(2);
-    } finally {
-      console.error = original;
-    }
+    expect(await handleAdvisorCommand(["on", "--json"], depsWith(requests))).toBe(2);
     expect(requests).toEqual([{ path: "/api/advisor/settings", method: "GET", body: null }]);
-    expect(errors.join("\n")).toContain("Task content is not secret-redacted");
-    expect(errors.join("\n")).toContain("--ack-context-sharing");
+    expect(logs.lines("error").join("\n")).toContain("Task content is not secret-redacted");
+    expect(logs.lines("error").join("\n")).toContain("--ack-context-sharing");
   });
 
   test("on --ack-context-sharing records v1 and enables, with disclosure on stderr", async () => {
     const requests: Array<{ path: string; method: string; body: unknown }> = [];
-    const errors: string[] = [];
-    const original = console.error;
-    console.error = (line?: unknown) => { errors.push(String(line)); };
-    try {
-      expect(await handleAdvisorCommand(["on", "--ack-context-sharing", "--json"], depsWith(requests))).toBe(0);
-    } finally {
-      console.error = original;
-    }
+    expect(await handleAdvisorCommand(["on", "--ack-context-sharing", "--json"], depsWith(requests))).toBe(0);
     expect(requests[1]).toEqual({
       path: "/api/advisor/settings",
       method: "PUT",
       body: { enabled: true, contextSharingConsent: "v1" },
     });
-    expect(errors.join("\n")).toContain("which may differ from the worker provider");
+    expect(logs.lines("error").join("\n")).toContain("which may differ from the worker provider");
   });
 
   test("off --ack-context-sharing is refused and does not PUT", async () => {
     const requests: Array<{ path: string; method: string; body: unknown }> = [];
     expect(await handleAdvisorCommand(["off", "--ack-context-sharing", "--json"], depsWith(requests))).toBe(2);
     expect(requests).toHaveLength(0);
+    expect(logs.lines("error")[0]).toContain("--ack-context-sharing has no effect with `ocx advisor off`");
   });
 
   test("on with existing consent enables without writing a new grant", async () => {
@@ -211,6 +205,9 @@ describe("ocx advisor set — clearing the model", () => {
     expect(await handleAdvisorCommand(["set", "--effort", "", "--json"], deps)).toBe(2);
     expect(await handleAdvisorCommand(["set", "--model"], deps)).toBe(2);
     expect(await handleAdvisorCommand(["set", "--timeout-ms", "", "--json"], deps)).toBe(2);
+    expect(logs.lines("error").filter(line => line.startsWith("Error: "))).toEqual([
+      "Error: --effort requires a value", "Error: --model requires a value", "Error: --timeout-ms requires a value",
+    ]);
     // Not one of them reached the settings route.
     expect(requests).toHaveLength(0);
   });

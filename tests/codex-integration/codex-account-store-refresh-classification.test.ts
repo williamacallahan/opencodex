@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,19 @@ import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { fallbackCodexAccountLogLabel } from "../../src/codex/account-label";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(consoleLogs.lines("info")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[codex\] pool refresh \S+: (transient|reauth) status=\d+ code=\S+$/,
+    /^\[codex-auth\] Codex pool account \S+ credential refresh failed \(/,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("error"), [
+    /^opencodex config at \S+config\.json: repaired missing field\(s\) \[defaultProvider\] with defaults\. /,
+  ])).toEqual([]);
+});
 
 /**
  * Refresh-failure classification: which upstream bodies are allowed to retire an account.
@@ -173,19 +186,16 @@ describe("codex refresh-failure classification", () => {
   });
 
   test("pool refresh logs only status and recognized codes, never provider text", async () => {
-    const lines: string[] = [];
-    const warn = spyOn(console, "warn").mockImplementation((...args) => { lines.push(args.join(" ")); });
-    try {
-      await classify("diagnostic-known", () => Response.json({ error: "invalid_grant", error_description: "private-body-marker" }, { status: 400 }));
-      await classify("diagnostic-unknown", () => Response.json({ error: "private-code-marker", error_description: "private-body-marker" }, { status: 400 }));
-      // The redacted pool label names the failing account (#7592); the raw id stays out.
-      expect(lines).toContain(`[codex] pool refresh ${fallbackCodexAccountLogLabel("diagnostic-known")}: reauth status=400 code=invalid_grant`);
-      expect(lines).toContain(`[codex] pool refresh ${fallbackCodexAccountLogLabel("diagnostic-unknown")}: transient status=400 code=none`);
-      expect(lines.join("\n")).not.toContain("diagnostic-known");
-      expect(lines.join("\n")).not.toContain("private-body-marker");
-      expect(lines.join("\n")).not.toContain("private-code-marker");
-      expect(lines.join("\n")).not.toContain("grant-diagnostic");
-    } finally { warn.mockRestore(); }
+    const lines = consoleLogs.lines("warn");
+    await classify("diagnostic-known", () => Response.json({ error: "invalid_grant", error_description: "private-body-marker" }, { status: 400 }));
+    await classify("diagnostic-unknown", () => Response.json({ error: "private-code-marker", error_description: "private-body-marker" }, { status: 400 }));
+    // The redacted pool label names the failing account (#7592); the raw id stays out.
+    expect(lines).toContain(`[codex] pool refresh ${fallbackCodexAccountLogLabel("diagnostic-known")}: reauth status=400 code=invalid_grant`);
+    expect(lines).toContain(`[codex] pool refresh ${fallbackCodexAccountLogLabel("diagnostic-unknown")}: transient status=400 code=none`);
+    expect(lines.join("\n")).not.toContain("diagnostic-known");
+    expect(lines.join("\n")).not.toContain("private-body-marker");
+    expect(lines.join("\n")).not.toContain("private-code-marker");
+    expect(lines.join("\n")).not.toContain("grant-diagnostic");
   });
 
   // #7592: a normally added account carries a random durable label, and that is what the
@@ -195,15 +205,14 @@ describe("codex refresh-failure classification", () => {
       port: 10100, defaultProvider: "openai", providers: {},
       codexAccounts: [{ id: "labelled-account", email: "", isMain: false, logLabel: "pa1b2c3" }],
     }));
-    const lines: string[] = [];
-    const warn = spyOn(console, "warn").mockImplementation((...args) => { lines.push(args.join(" ")); });
-    try {
-      await classify("labelled-account", () => Response.json({ error: "server_error" }, { status: 503 }));
-      expect(lines).toContain("[codex] pool refresh pa1b2c3: transient status=503 code=server_error");
-      expect(lines.some(line => line.startsWith("[codex-auth] Codex pool account pa1b2c3 credential refresh failed"))).toBe(true);
-      expect(lines.join("\n")).not.toContain(fallbackCodexAccountLogLabel("labelled-account"));
-      expect(lines.join("\n")).not.toContain("labelled-account");
-    } finally { warn.mockRestore(); }
+    const lines = consoleLogs.lines("warn");
+    await classify("labelled-account", () => Response.json({ error: "server_error" }, { status: 503 }));
+    expect(lines).toContain("[codex] pool refresh pa1b2c3: transient status=503 code=server_error");
+    expect(lines.some(line => line.startsWith("[codex-auth] Codex pool account pa1b2c3 credential refresh failed"))).toBe(true);
+    expect(lines.join("\n")).not.toContain(fallbackCodexAccountLogLabel("labelled-account"));
+    expect(lines.join("\n")).not.toContain("labelled-account");
+    // The fixture config names a default provider it does not define, so loading it repairs the field.
+    expect(consoleLogs.lines("error")).toHaveLength(1);
   });
 
 

@@ -44,6 +44,17 @@ import { providerManagementConfigError, safeConfigDTO } from "../../src/server/a
 import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { providerApiKeySelectionIsCurrent, resolveCurrentProviderApiKeyTransport } from "../../src/providers/api-key-selection";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// The rotation and cooldown warnings these cases provoke, plus the fixed-endpoint warning the xai fixture's baseUrl provokes.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[key-failover\] [\w-]+: (\d{3} on key \S+; rotating to key \S+|all \d+ keys in cooldown after \d{3}; returning the upstream status to the client)$/,
+  /^⚠️  config\.json provider "\w+": configured baseUrl \S+ is ignored because this provider.s endpoint is fixed at /,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 let home: string;
 const previousHome = process.env.OPENCODEX_HOME;
@@ -475,6 +486,7 @@ describe("rotateProviderTransportOn429", () => {
     expect(rotated?.headers?.["x-grok-client-version"]).toBeUndefined();
     expect(rotated?.headers?.["x-xai-token-auth"]).toBeUndefined();
     expect(JSON.stringify(rotated?.headers)).not.toContain(promptCacheKey);
+    expect(logs.lines("warn").filter(line => /^\[key-failover\] xai: 429 on key \S+; rotating to key \S+$/.test(line))).toHaveLength(1);
   });
 });
 

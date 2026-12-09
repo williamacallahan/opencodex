@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { afterEach, beforeEach, describe } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { beforeEach, describe } from "bun:test";
 import { mkdtempSync, statSync, utimesSync, writeFileSync, type Stats } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -24,6 +24,17 @@ import { classifyCodexUpstreamOutcome } from "../../src/codex/routing/cooldown-m
 import { httpStatusFromTerminalError } from "../../src/lib/errors";
 import { beginInferenceAttempt } from "../../src/server/inference/attempt";
 import { addFinalRequestLog, beginRequestAttempt, clearUpstreamRequestState, httpStatusForRequestLogTerminal, inspectResponseLogJson, noteAttemptSend, notePendingUpstreamResponseHeaders, noteProviderAttemptSend, noteUpstreamRequestId, transferUpstreamResponseContext, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Per-request telemetry plus the 5xx failures these diagnostics cases provoke.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure /,
+];
+afterEach(() => {
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+});
 
 function context(): RequestLogContext {
   return { model: "fixture-model", provider: "openai" };
@@ -307,6 +318,7 @@ test("final request rows expose original upstream error type, code, request id a
   expect(rows[0]!.upstreamErrorCode).toBe("overloaded_error");
   expect(rows[0]!.upstreamRequestId).toBe("req_diagnostic_fixture");
   expect(rows[0]!.upstreamCondition).toBe("upstream_unavailable");
+  expect(logs.lines("warn").filter(line => /level=warn upstream failure .*status=503 type=overloaded_error code=overloaded_error cause=upstream-declined .*upstream_request_id=req_diagnostic_fixture/.test(line))).toHaveLength(1);
 });
 
 // #6740: the Codex WebSocket wraps a backend failure as {type:"error", status|status_code, error}.

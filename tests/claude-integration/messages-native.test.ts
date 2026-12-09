@@ -18,6 +18,7 @@ import { estimateClaudeRequestTokens, handleClaudeCountTokens, handleClaudeMessa
 import { getRequestLogEntries } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import type { AdmissionLease } from "../../src/lib/admission";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { startTruncatedSseUpstream } from "../helpers/truncated-sse-upstream";
@@ -46,6 +47,17 @@ let releaseSpendHome: (() => void) | undefined;
 let testDir = "";
 let previousHome: string | undefined;
 
+// Operator telemetry the product prints per request, plus the failure warnings these tests provoke.
+const logs = captureConsoleEachTest(["info", "warn", "error"]);
+const ALLOWED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure /,
+  /^\[key-failover\] anth: (401|429) on key \S+; rotating to key \S+$/,
+  // Printed once per process for the first caller beta value outside the allowlist.
+  /^\[anthropic\] anthropic-beta-dropped=\S+( \(\+\d+ unnamed\))?$/,
+  /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+];
+
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
   testDir = mkdtempSync(join(tmpdir(), "ocx-messages-native-"));
@@ -66,6 +78,7 @@ afterEach(async () => {
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
   if (testDir) removeTreeWithRetry(testDir);
+  expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
 });
 
 const MESSAGE_JSON = {
@@ -371,6 +384,8 @@ describe("managed native Messages", () => {
     expect(response.status).toBe(200);
     expect(seen.map(entry => entry.headers.get("x-api-key"))).toEqual(["fixture-key-alpha", "fixture-key-beta"]);
     expect(seen[1]!.body).toEqual(seen[0]!.body);
+    expect(logs.lines("warn").filter(line => /^\[key-failover\] anth: 401 on key \S+; rotating to key \S+$/.test(line))).toHaveLength(1);
+    expect(logs.lines("warn").some(line => /level=warn upstream failure .*provider=anth .*status=401 .*cause=credential-rejected/.test(line))).toBe(true);
   });
 
   test("round-robin native sends preserve per-request keys and the saved active key", async () => {
@@ -405,6 +420,7 @@ describe("managed native Messages", () => {
     const { response } = await send(config, { ...SOURCE_BODY, stream: false });
     expect(response.status).toBe(200);
     expect(seen.map(entry => entry.headers.get("x-api-key"))).toEqual(["fixture-key-alpha", "fixture-key-beta"]);
+    expect(logs.lines("warn").filter(line => /^\[key-failover\] anth: 429 on key \S+; rotating to key \S+$/.test(line))).toHaveLength(1);
   });
 
   for (const retryDirective of ["false", "true", undefined]) test(`native usage limit forwards only the false retry directive (${retryDirective ?? "absent"})`, async () => {
@@ -417,6 +433,8 @@ describe("managed native Messages", () => {
     expect(response.headers.get("retry-after")).toBe("300");
     expect(response.headers.get("x-should-retry")).toBe(retryDirective === "false" ? "false" : null);
     expect(JSON.parse(text).error.type).toBe("rate_limit_error");
+    expect(logs.lines("warn").some(line => /level=warn upstream failure .*status=429 type=rate_limit_error code=usage_limit_reached /.test(line))).toBe(true);
+    expect(logs.lines("info").some(line => /event=prompt_cache\.outcome .*served_model=claude-x /.test(line))).toBe(true);
   });
 
   for (const { providerName, upstreamRetryAfter, expectedRetryAfter, upstreamMessage = "Rate limit exceeded", upstreamCode, expectedGuidance = providerName === "opencode-zen" } of [

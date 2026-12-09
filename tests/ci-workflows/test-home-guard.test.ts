@@ -9,7 +9,7 @@
  *
  * Incident: devlog/_fin/260730_codex_rs_upstream_v2_live_handoff/070.
  */
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -25,6 +25,7 @@ import { getConfigDir } from "../../src/config";
 import { findHomeRemovalViolations, homePathResolvers } from "../helpers/home-destruction-scan";
 import { createTempHome, ownedTempRootsForTests, removeOwnedTree } from "../helpers/temp-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest } from "../helpers/captured-console";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 import { watchdogMs } from "../helpers/ci-watchdog";
 import { captureTestOutput } from "../../scripts/test";
@@ -54,8 +55,19 @@ const PROBE_TERM_MS = 5_000;
 const PROBE_REAP_MS = 2_000;
 const PROBE_DRAIN_MS = 1_000;
 
+// The probe's stage trace stays out of the worker's output and rides in the failure message instead.
+const probeTrace = new Map<string, string[]>();
+const noteStage = (id: string, message: string) => { probeTrace.get(id)?.push(message); };
+
+const logs = captureConsoleEachTest(["warn", "error"]);
+afterEach(() => {
+  expect(logs.lines("warn")).toEqual([]);
+  expect(logs.lines("error")).toEqual([]);
+});
+
 function beginProbe(id: string): string {
-  console.warn(`[home-guard:${id}] 01 fixture setup`);
+  probeTrace.set(id, []);
+  noteStage(id, "01 fixture setup");
   return id;
 }
 
@@ -84,7 +96,7 @@ type ProbeOutcome = {
 
 class ProbeFailure extends Error {
   constructor(readonly id: string, readonly failures: string[], readonly outcome: ProbeOutcome) {
-    super(`[home-guard:${id}] ${failures.join(", ")}; pid=${outcome.pid} exit=${outcome.code} signal=${outcome.signal} reaped=${outcome.reaped} complete=${outcome.complete}`);
+    super(`[home-guard:${id}] ${failures.join(", ")}; pid=${outcome.pid} exit=${outcome.code} signal=${outcome.signal} reaped=${outcome.reaped} complete=${outcome.complete}; trace=${(probeTrace.get(id) ?? []).join(" | ")}`);
     this.name = "ProbeFailure";
   }
 }
@@ -99,7 +111,7 @@ async function runProbe(id: string, source: string, env: Record<string, string |
   let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
   let exited: Promise<void> | undefined;
   let capture: ReturnType<typeof captureTestOutput> | undefined;
-  const stage = (message: string) => console.warn(`[home-guard:${id}] ${message}`);
+  const stage = (message: string) => noteStage(id, message);
   try {
     stage("02 probe file setup");
     outcome.root = mkdtempSync(join(tmpdir(), "ocx-guard-probe-"));

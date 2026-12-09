@@ -13,6 +13,20 @@ import * as usageLedgerScannerModule from "../../src/usage/ledger-scanner";
 import { appendUsageEntry, normalizeUsageEntryForTest, usageLogPath, type PersistedUsageEntry } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=\S+ attempt=\d+ /,
+    /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+    /^\[api-keys\] key usage could not be read: usage log is not a regular file$/,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const ADMIN_TOKEN = "admin-secret-for-attribution";
 const previousHome = process.env.OPENCODEX_HOME;
@@ -171,6 +185,8 @@ describe("attribution reaches usage.jsonl", () => {
         });
       }
       expect(usageRows().slice(-3).map(row => row.client)).toEqual(["claude_code", "claude_desktop", "opencode"]);
+      expect(consoleLogs.lines("warn").filter(line => line.includes("upstream failure")).map(line => /caller=(\S+)/.exec(line)?.[1]))
+        .toEqual(["claude-code:via-opencodex", "claude-code:via-opencodex", "opencode:via-opencodex"]);
     } finally {
       await server.stop(true);
     }

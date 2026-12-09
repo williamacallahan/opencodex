@@ -18,10 +18,18 @@ import { tapAnthropicSseForLog } from "../../src/server/claude-messages";
 import type { RequestLogContext } from "../../src/server/request-log";
 import { CLAUDE_CONTEXT_OVERFLOW_MESSAGE } from "../../src/lib/client-error-body";
 import { TranslatorBudgetExceededError } from "../../src/lib/translator-budget";
+import { LOCAL_CONTROL_SOCKET_PATH_LINE, PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 let testDir = "";
 let previousHome: string | undefined;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
+
+// Every request finishes with its outcome line and, when the fixture upstream fails, an upstream failure warning.
+guardOperatorLogs({
+  info: [PROMPT_CACHE_OUTCOME_LINE],
+  warn: [UPSTREAM_FAILURE_LINE, LOCAL_CONTROL_SOCKET_PATH_LINE],
+  error: [],
+});
 
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;

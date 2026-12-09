@@ -16,6 +16,20 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
 import { withUpstreamHttpVersion } from "../../src/lib/upstream-http-version";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(consoleLogs.lines("info")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[web-search-loop\] (done|cancelled) — /,
+    /^\[web-search-loop\] unusable forced answer \{/,
+    /^\[web-search-loop\] empty forced answer — retrying once with tool calls disabled$/,
+    /^\[web-search\] sidecar (HTTP \d+|connect_error) for query "/,
+    /^\[upstream-retry\] connection reset \(web-search-(sidecar|loop)\) — retrying \(\d+\/\d+\)$/,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 /**
  * Wrap a fetch so it applies the provider's HTTP-version pin the way `providerFetch` does in
@@ -181,6 +195,7 @@ describe("issue #1001 — forced-answer passes must produce usable output", () =
       ]);
       expect(frames.some(frame => frame.event === "response.completed")).toBe(true);
       expect(frames.some(frame => frame.event === "response.failed")).toBe(false);
+      expect(consoleLogs.lines("warn")).toContain("[web-search-loop] empty forced answer — retrying once with tool calls disabled");
     });
 
     test("the recovery pass asks for text with every tool removed", async () => {

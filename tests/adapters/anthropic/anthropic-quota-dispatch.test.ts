@@ -13,6 +13,18 @@ import { handleResponses } from "../../../src/server/responses";
 import type { RequestLogContext } from "../../../src/server/request-log";
 import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
+const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+afterEach(() => {
+  expect(consoleLogs.lines("log")).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("info"), [
+    /^\[anthropic-pool\] route:#\d+ manual$/,
+  ])).toEqual([]);
+  expect(unexpectedLines(consoleLogs.lines("warn"), [
+    /^\[anthropic-pool\] /,
+  ])).toEqual([]);
+  expect(consoleLogs.lines("error")).toEqual([]);
+});
 
 const actualResolver = await import("../../../src/server/adapter-resolve");
 const actualResolveAdapter = actualResolver.resolveAdapter;
@@ -331,6 +343,7 @@ test("terminal 429 after both accounts are exhausted records both refused physic
   expect(sent.map(row => row.authorization)).toEqual([`Bearer ${credential(0).access}`, `Bearer ${credential(1).access}`]);
   expectQuota(a!, 100, 61);
   expectQuota(b!, 89, 100);
+  expect(consoleLogs.lines("warn")).toContain("[anthropic-pool] no eligible replacement; returning 429");
 });
 
 test("manual active switch while A is pending keeps A's measurement off B", async () => {
