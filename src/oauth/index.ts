@@ -63,6 +63,8 @@ import { providerModelsUrl, resolveProviderModelDiscoveryUrl } from "../provider
 import { resolveProviderTransport } from "../providers/xai-transport";
 import { detectGrokCliToken, hasComparableGrokIdentity, isSameGrokIdentity, shouldAdoptGrokGeneration } from "./local-token-detect";
 import { logOAuthEvent } from "./log";
+import { debugProviderDiagnostic } from "../lib/debug";
+import { maskAccountId } from "../lib/privacy";
 import { sanitizeLogMetadataString } from "../lib/redact";
 import { MAX_OAUTH_TOKEN_REFRESH_WAITERS, retireSettledOAuthRefreshFlight, tokenRefreshWaiters, type OAuthRefreshFlightEvidence } from "./refresh-flight-retirement";
 export { MAX_OAUTH_TOKEN_REFRESH_WAITERS };
@@ -640,7 +642,7 @@ async function resolveAccessSnapshotForAccount(
     }
     if (existing) {
       if (canServeStaleWhileRevalidating) return current;
-      logOAuthEvent("OAuth refresh joined existing operation", { provider, accountId });
+      debugProviderDiagnostic("oauth", "refresh-joined", { provider, account: maskAccountId(accountId) });
       const joined = await existing.promise;
       // The owner may not have required usability; a mark that landed meanwhile still rejects us.
       if (requireUsableAccount && getAccountCredentialWithStatus(provider, accountId)?.needsReauth) throw new OAuthAccountUnusableError(provider);
@@ -1079,7 +1081,7 @@ export async function refreshGenericAccountWithLock(
       credentialGeneration(stored) !== credentialGeneration(callerCredential)
       && stored.expires > Date.now() + REFRESH_SKEW_MS
     ) {
-      logOAuthEvent("OAuth refresh joined existing operation", { provider, accountId });
+      debugProviderDiagnostic("oauth", "refresh-joined", { provider, account: maskAccountId(accountId) });
       return stored.access;
     }
     let generation = credentialGeneration(stored);

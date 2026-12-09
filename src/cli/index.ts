@@ -623,6 +623,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   const { server, serverModule, port, readinessGate, config } = boundStart;
   const { drainAndShutdown, isRecyclingForExit, noteExplicitShutdownRequested } = serverModule;
   markDelegatedServiceReady();
+  (await import("../server/index/startup-warnings")).logProxyEndpoints(server.port ?? port);
   // Register the relaunch command the service-child deferral consults on a later takeover.
   recordServingRuntime({ command: currentServingCommand(), version: packageVersion(), servedAt: new Date().toISOString() });
   // Records are visible now; background work may observe this runtime without a gap.
