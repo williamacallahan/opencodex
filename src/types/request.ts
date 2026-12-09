@@ -87,6 +87,12 @@ export interface OcxParsedRequest {
    */
   _summaryProhibitsToolCalls?: boolean;
   /**
+   * The Anthropic adapter may opt into server-side refusal fallback: the client replays history
+   * through Responses reasoning envelopes, which carry the fallback boundary, and the operator's
+   * fallback policy allows the model hop. Absent means off.
+   */
+  _serverRefusalFallback?: true;
+  /**
    * Completed server-tool exchanges from the Claude client's history, keyed by the block that
    * followed them (`call:<tool_use id>` / `text:<text>`). Same audience as `_anthropicServerTools`.
    */
@@ -387,6 +393,8 @@ export interface OcxThinkingContent {
   itemId?: string;
   /** Raw Anthropic redacted_thinking block payloads to replay verbatim (order preserved). */
   redacted?: string[];
+  /** Anthropic `fallback` block that preceded this thinking block in the same response. */
+  fallback?: Record<string, unknown>;
 }
 
 export interface OcxToolCall {
@@ -507,6 +515,10 @@ export type AdapterEvent =
   // afterOutput marks a turn-level attestation emitted after text/tools, not a new thinking block.
   | { type: "thinking_signature"; signature: string; afterOutput?: true }
   | { type: "redacted_thinking"; data: string }
+  // Anthropic server-side refusal fallback: the verbatim `fallback` block marking where one model's
+  // output gives way to another's. The next thinking block's replay carries it, because the API
+  // validates thinking on both sides of the boundary by its position.
+  | { type: "anthropic_fallback"; block: Record<string, unknown> }
   // Kiro reasoning round-trip: the encrypted reasoning blob for the CURRENT assistant turn, tagged
   // with the wire field it arrived on. Never rendered — it only rides the reasoning item's envelope
   // so the next request can replay it verbatim.
@@ -533,6 +545,8 @@ export type AdapterEvent =
   | {
       type: "done";
       usage?: OcxUsage;
+      /** The model the upstream reports serving, set only when it differs from the requested one. */
+      servedModel?: string;
       /** Native opaque compaction ciphertext returned by a Responses backend. */
       compactionEncryptedContent?: string;
       stopReason?: string;
@@ -544,6 +558,7 @@ export type AdapterEvent =
       reason: string;
       message?: string;
       usage?: OcxUsage;
+      servedModel?: string;
       retryable?: boolean;
       endTurn?: boolean;
       providerState?: OcxProviderContinuationState;

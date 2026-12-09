@@ -86,6 +86,7 @@ export async function parseAnthropicVisionSSE(res: Response): Promise<DescribeOu
 
   let text = "";
   let terminalError = "";
+  let stopReason = "";
   const decoder = new TextDecoder();
   const reader = res.body.getReader();
   let buffer = "";
@@ -104,6 +105,9 @@ export async function parseAnthropicVisionSSE(res: Response): Promise<DescribeOu
     if (data.type === "content_block_delta") {
       const delta = isRecord(data.delta) ? data.delta : {};
       if (delta.type === "text_delta" && typeof delta.text === "string") text += delta.text;
+    } else if (data.type === "message_delta") {
+      const delta = isRecord(data.delta) ? data.delta : {};
+      if (typeof delta.stop_reason === "string") stopReason = delta.stop_reason;
     } else if (data.type === "error") {
       // Provider-authored stream errors can contain credentials, paths, or response bodies.
       terminalError = "anthropic vision sidecar stream error";
@@ -145,6 +149,10 @@ export async function parseAnthropicVisionSSE(res: Response): Promise<DescribeOu
   // A terminal error (an in-stream `error` frame OR an abnormal body failure) invalidates any partial
   // text: return an error outcome so vision/index.ts never caches an incomplete description (review F1).
   if (terminalError) return { text: "", error: terminalError };
+  // A refusal or truncation (`refusal`, `max_tokens`, ...) leaves partial text that is not a description.
+  if (stopReason && stopReason !== "end_turn" && stopReason !== "stop_sequence") {
+    return { text: "", error: "anthropic vision sidecar produced an incomplete description" };
+  }
   if (!trimmed) return { text: "", error: "anthropic vision sidecar produced no description" };
   return { text: trimmed };
 }

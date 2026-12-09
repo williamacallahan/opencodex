@@ -127,11 +127,13 @@ describe("anthropic extended-thinking gate", () => {
     const off = await bodyOf(parsed("none", { maxOutputTokens: 64 }, modelId), target);
     expect(off.thinking).toEqual(modelId === "claude-sonnet-5-5" ? { type: "between_tools" }
       : modelId === "claude-haiku-5-5" ? { type: "disabled" } : undefined);
-    expect(off.output_config).toBeUndefined();
+    // Fable has no off switch; low is the least thinking it accepts.
+    const offEffort = modelId === "claude-fable-5" ? { effort: "low" } : undefined;
+    expect(off.output_config).toEqual(offEffort);
     expect(off.max_tokens).toBe(64);
     const explicitOff = await bodyOf(parsed("high", { thinkingEnabled: false, maxOutputTokens: 64 }, modelId), target);
     expect(explicitOff.thinking).toEqual(off.thinking);
-    expect(explicitOff.output_config).toBeUndefined();
+    expect(explicitOff.output_config).toEqual(offEffort);
     expect(explicitOff.max_tokens).toBe(64);
     const explicitOn = await bodyOf(parsed(undefined, { thinkingEnabled: true }, modelId), target);
     expect(explicitOn.thinking).toEqual(on.thinking);
@@ -560,10 +562,12 @@ describe("anthropic extended-thinking gate", () => {
     expect(b.output_config).toEqual({ effort: "high" });
   });
 
-  test("adaptive-thinking model with reasoning 'none' sends no thinking config", async () => {
+  test("adaptive-thinking model with no off switch sends low effort for reasoning 'none'", async () => {
     const b = await bodyOf(parsed("none", { temperature: 0.3 }, "claude-fable-5"));
     expect(b.thinking).toBeUndefined();
-    expect(b.output_config).toBeUndefined();
+    // Fable rejects both thinking off switches (live 2026-09-29, #6217), so it would otherwise
+    // think at its API default of high.
+    expect(b.output_config).toEqual({ effort: "low" });
     // Fable rejects any non-default temperature (live 2026-09-29), so the adapter drops it.
     expect(b.temperature).toBeUndefined();
   });

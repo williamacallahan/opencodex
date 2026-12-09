@@ -8,6 +8,11 @@ export const CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27";
 export const COMPACT_BETA = "compact-2026-01-12";
 export const COMPACT_ON_DEMAND_BETA = "compact-2026-09-04";
 export const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
+/** Server-side refusal fallback, whose `fallbacks: "default"` form needs this exact date. It is the
+ * proxy's own opt-in on the translated lane, never a caller-forwarded beta: a fallback bills at the
+ * serving model's rates and keeps sticky-routing state, which the passthrough allowlist excludes.
+ * https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback */
+export const SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
 /** Claude Code auto mode: server-side review of tool calls; the review context rides in the
  * top-level `safeguards` field and the verdicts come back in `message_delta.delta.safeguard_results`. */
 export const DANGEROUS_TOOL_USE_BETA = "dangerous-tool-use-2026-09-03";

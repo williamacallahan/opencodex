@@ -28,6 +28,8 @@ export interface ReasoningEnvelope {
   upd?: string;
   /** Raw redacted_thinking block data payloads, order preserved. */
   red?: string[];
+  /** Anthropic `fallback` block that preceded this thinking block (server-side refusal fallback). */
+  fbk?: Record<string, unknown>;
   /**
    * Hidden thinking text (hideThinkingSummary providers): the signature signs this exact text,
    * so replay needs it even though the visible summary was suppressed.
@@ -263,6 +265,28 @@ export function nativeReasoningReplayPlan(
   return plan;
 }
 
+const MAX_FALLBACK_FIELD_CHARS = 128;
+
+/**
+ * The client hands envelopes back unauthenticated, so a boundary block is rebuilt from the fields
+ * Anthropic documents (`from.model`, `to.model`, `trigger.type`, `trigger.category`) before it can
+ * reach an upstream body. Anything else, or an oversized value, drops the boundary.
+ */
+function fallbackBoundary(value: unknown): Record<string, unknown> | undefined {
+  if (!isRec(value) || value.type !== "fallback") return undefined;
+  const text = (field: unknown) => typeof field === "string" && field.length > 0 && field.length <= MAX_FALLBACK_FIELD_CHARS ? field : undefined;
+  const from = isRec(value.from) ? text(value.from.model) : undefined;
+  const to = isRec(value.to) ? text(value.to.model) : undefined;
+  if (!from || !to) return undefined;
+  const trigger = isRec(value.trigger) ? value.trigger : undefined;
+  const triggerType = text(trigger?.type);
+  const category = text(trigger?.category);
+  return {
+    type: "fallback", from: { model: from }, to: { model: to },
+    ...(triggerType ? { trigger: { type: triggerType, ...(category ? { category } : {}) } } : {}),
+  };
+}
+
 /** Decode an ocxr1 envelope; returns null for native (OpenAI-encrypted) blobs or garbage. */
 export function decodeReasoningEnvelope(encryptedContent: string, budget?: TranslatorBudget): ReasoningEnvelope | null {
   if (!encryptedContent.startsWith(OCX_REASONING_PREFIX)) return null;
@@ -285,6 +309,8 @@ export function decodeReasoningEnvelope(encryptedContent: string, budget?: Trans
         const red = obj.red.filter((r): r is string => typeof r === "string");
         if (red.length > 0) envelope.red = red;
       }
+      const fbk = fallbackBoundary((parsed as { fbk?: unknown }).fbk);
+      if (fbk) envelope.fbk = fbk;
       const txt = (parsed as { txt?: unknown }).txt;
       const hasTxt = typeof txt === "string";
       if (hasTxt) envelope.txt = txt;
@@ -292,7 +318,7 @@ export function decodeReasoningEnvelope(encryptedContent: string, budget?: Trans
       if (typeof krc === "string" && krc.length > 0) envelope.krc = krc;
       const nat = decodeNativeReasoning((parsed as { nat?: unknown }).nat);
       if (nat) envelope.nat = nat;
-      return envelope.sig || envelope.red || hasTxt || envelope.krc || envelope.nat ? envelope : null;
+      return envelope.sig || envelope.red || hasTxt || envelope.krc || envelope.nat || envelope.fbk ? envelope : null;
     } catch {
       return null;
     } finally {

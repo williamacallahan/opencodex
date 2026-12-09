@@ -1,18 +1,17 @@
 import { captureAnthropicRejectionPayloads, keepAnthropicReplayBlock } from "./anthropic-rejection-memo";
 import { copyForwardedClientHeaders } from "../lib/provider-client-headers";
-import { anthropicDeclaredTools } from "./anthropic-tool-catalog";
+import { anthropicDeclaredServerTools, anthropicDeclaredTools } from "./anthropic-tool-catalog";
 import { anthropicReplayContent, createAnthropicReplayCapture } from "./anthropic-replay";
 import { withAnthropicProgressUpdates } from "./anthropic-progress";
 import type { IncomingMeta, ProviderAdapter } from "./base";
 import { createAdapterTierMetadata, type AdapterTierMetadata } from "../providers/fastwire";
 import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
-import { createToolCallIdAllocator, type ToolCallIdAllocator } from "./tool-call-id";
+import { createToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
 import type {
   AdapterEvent,
   OcxAssistantMessage,
   OcxContentPart,
-  OcxMessage,
   OcxParsedRequest,
   OcxProviderConfig,
   OcxTextContent,
@@ -44,7 +43,9 @@ import { declaresThinkingToggleWire, reasoningControlsAreUnsupported } from "./r
 import { applyAgentRouterLanguageFraming, isAgentRouterEndpoint } from "./agentrouter";
 import { anthropicCacheWrite1hTokens, resolveAnthropicCacheRetention, type AnthropicCacheRetention } from "./anthropic/cache-retention";
 import { advisorServerExchange, advisorServerToolDestination, planAnthropicServerTools } from "./anthropic/advisor-tool";
-import { claudeFamilyVersion, rejectsCombinedSampling, rejectsForcedToolChoice, rejectsSamplingParameters, supportsExplicitThinkingDisable, usesAdaptiveThinking, usesBetweenToolsFloor } from "./anthropic-model-contract";
+import { claudeFamilyVersion, hasNoThinkingOffSwitch, rejectsCombinedSampling, rejectsForcedToolChoice, rejectsSamplingParameters, supportsExplicitThinkingDisable, usesAdaptiveThinking, usesBetweenToolsFloor } from "./anthropic-model-contract";
+import { SERVER_SIDE_FALLBACK_BETA, THINKING_BINDING_BETA } from "./anthropic/beta-body-pairs";
+import { credentialDomainFor } from "../protocols/opaque-state";
 
 /** Map a user content part to an Anthropic content block (text or image source). */
 function toAnthropicContentPart(p: OcxContentPart): unknown {
@@ -309,7 +310,7 @@ export { isLikelyRealAnthropicThinkingSignature };
  * Anthropic JSON error envelope so `Provider error <status>` carries the upstream reason.
  * JSON-only extraction — HTML/non-JSON bodies yield "" so raw markup is never echoed.
  */
-export function formatAnthropicErrorBody(status: number, _headers: Headers, payloadText: string): string {
+export function formatAnthropicErrorBody(_status: number, _headers: Headers, payloadText: string): string {
   let parsed: unknown;
   try {
     parsed = JSON.parse(payloadText);
@@ -339,6 +340,7 @@ function isAnthropicContentFilterStopReason(
 function anthropicContentFilterIncomplete(
   stopReason: string,
   usage: OcxUsage | undefined,
+  servedModel: string | undefined,
 ): Extract<AdapterEvent, { type: "incomplete" }> {
   return {
     type: "incomplete",
@@ -346,6 +348,7 @@ function anthropicContentFilterIncomplete(
     retryable: false,
     message: `upstream ended the turn with stop_reason "${stopReason}"`,
     usage,
+    ...(servedModel ? { servedModel } : {}),
   };
 }
 
@@ -403,11 +406,9 @@ function extractAnthropicErrorDetail(parsed: unknown): string | undefined {
 }
 
 function usesNativeAnthropicEndpoint(provider: OcxProviderConfig): boolean {
-  try {
-    return new URL(provider.baseUrl).hostname === "api.anthropic.com";
-  } catch {
-    throw new Error(`anthropic provider has malformed baseUrl: ${provider.baseUrl}`);
-  }
+  const domain = credentialDomainFor(provider);
+  if (!domain) throw new Error(`anthropic provider has malformed baseUrl: ${provider.baseUrl}`);
+  return domain.firstPartyAnthropic;
 }
 
 /** Normalize provider baseUrl paths ending in `/`, `/v1`, or `/v1/messages` to `{origin}/v1/messages`. */
@@ -766,6 +767,7 @@ function messagesToAnthropicFormat(
   parsed: OcxParsedRequest,
   toolNames: { toWire: (name: string) => string },
   serverReplay?: ReadonlyMap<string, readonly Record<string, unknown>[]>,
+  replayFallbackBlocks = false,
 ): { system: string[]; messages: unknown[] } {
   // The client's server-tool exchanges go back ahead of the block they preceded. Their anchors are
   // unique in the caller's history (replayedAnthropicServerBlocks drops repeated ones); each is used once.
@@ -838,6 +840,26 @@ function messagesToAnthropicFormat(
             if (text) appendPreface({ type: "text", text });
           } else if (part.type === "thinking") {
             const t = part as OcxThinkingContent;
+            if (t.fallback) {
+              // A refusal-fallback boundary: thinking before it belongs to the model that declined
+              // and is dropped. The boundary block goes back only where this request opts into
+              // fallback, which it needs; without the earlier thinking the API has nothing to check
+              // against it (https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback).
+              for (const blocks of [preface, originalOrder]) {
+                const kept = blocks.filter(block => !isAnthropicThinkingBlock(block));
+                blocks.splice(0, blocks.length, ...kept);
+              }
+              // Earlier messages of the same turn too: the API merges consecutive assistant
+              // messages, Codex splits a reply by phase, and a tool loop continues one turn
+              // through tool_result-only user messages.
+              for (let k = messages.length - 1; k >= 0 && continuesAnthropicTurn(messages[k]); k--) {
+                const earlier = messages[k] as { role: string; content: unknown[] };
+                if (earlier.role !== "assistant") continue;
+                earlier.content = earlier.content.filter(block => !isAnthropicThinkingBlock(block));
+                if (earlier.content.length === 0) messages.splice(k, 1);
+              }
+              if (replayFallbackBlocks && parsed._stripReasoningEncryptedContent !== true) appendPreface(t.fallback);
+            }
             // Server blocks that preceded this reasoning keep their place, even when it is dropped below.
             for (const data of t.redacted ?? []) for (const b of replayed(`redacted:${data}`)) appendPreface(b);
             for (const b of replayed(`thinking:${t.signature}`)) appendPreface(b);
@@ -943,6 +965,17 @@ function messagesToAnthropicFormat(
   return { system, messages };
 }
 
+function continuesAnthropicTurn(message: unknown): boolean {
+  const { role, content } = message as { role?: string; content?: unknown };
+  return role === "assistant" || (role === "user" && Array.isArray(content) && content.length > 0
+    && content.every(block => (block as { type?: unknown } | null)?.type === "tool_result"));
+}
+
+function isAnthropicThinkingBlock(block: unknown): boolean {
+  const type = (block as { type?: unknown } | null)?.type;
+  return type === "thinking" || type === "redacted_thinking";
+}
+
 function toolsToAnthropicFormat(parsed: OcxParsedRequest, toolNames: { toWire: (name: string) => string }): unknown[] | undefined {
   if (!parsed.context.tools || parsed.context.tools.length === 0) return undefined;
   const tools = anthropicDeclaredTools(parsed);
@@ -1040,6 +1073,23 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
   const isOAuth = provider.authMode === "oauth";
   const toolNames = buildToolNameTransforms(provider);
   let progressUpdates = false;
+  // The requested model of a request that opted into server-side refusal fallback, for telling a
+  // fallback model's reply apart from its own.
+  let refusalFallbackModel: string | undefined;
+  const fallbackServedModel = (model: unknown): string | undefined => {
+    if (refusalFallbackModel === undefined || typeof model !== "string" || model === "" || model === refusalFallbackModel) return undefined;
+    const served = claudeFamilyVersion(model);
+    const requested = claudeFamilyVersion(refusalFallbackModel);
+    if (served && requested && served.family === requested.family && served.major === requested.major && served.minor === requested.minor) return undefined;
+    return model;
+  };
+  // A reply served by the fallback model from its first byte (a pre-output decline, or a sticky-routed
+  // later turn) has ordinary thinking: only the requested Opus 5.5 was asked for progress updates.
+  const fallbackServedFromStart = (model: unknown): string | undefined => {
+    const served = fallbackServedModel(model);
+    if (served) progressUpdates = false;
+    return served;
+  };
   return withAnthropicProgressUpdates({
     name: "anthropic",
 
@@ -1056,10 +1106,19 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
 
       // Only api.anthropic.com runs Anthropic's web tools, so only it gets their history back; the
       // Advisor also reaches a gateway that opted in with forwardAdvisorTool (advisor-tool.ts).
-      const serverToolPlan = planAnthropicServerTools(provider, parsed._anthropicServerTools, parsed._anthropicServerReplay,
+      const serverToolPlan = planAnthropicServerTools(provider, anthropicDeclaredServerTools(parsed), parsed._anthropicServerReplay,
         new Set(parsed.context.tools?.map(tool => tool.name)), usesNativeAnthropicEndpoint(provider));
+      const family = claudeFamilyVersion(parsed.modelId);
+      const nativeOpus55 = usesNativeAnthropicEndpoint(provider) && family?.family === "opus" && family.major === 5 && family.minor === 5;
+      // Opus 5.5 can decline with stop_reason "refusal"; opted in, Anthropic answers from its
+      // recommended fallback model in the same call instead (refusals-and-fallback docs).
+      // request-prepare.ts admits the request (fallback policy, combo and profile selection, a
+      // client that replays the boundary). Anthropic documents the field for the Claude API key
+      // lane only, and a subscription token cannot be probed outside the Claude Code harness.
+      const refusalFallback = nativeOpus55 && !isOAuth && parsed._serverRefusalFallback === true;
+      refusalFallbackModel = refusalFallback ? parsed.modelId : undefined;
       const { system, messages } = messagesToAnthropicFormat(parsed, toolNames,
-        serverToolPlan.replay);
+        serverToolPlan.replay, refusalFallback);
       // Before image normalization, so the framing block is present for every downstream pass.
       if (isAgentRouterEndpoint(provider.baseUrl)) applyAgentRouterLanguageFraming(messages);
       // Primary image layer: resize/re-encode to fit Anthropic limits without dropping
@@ -1113,8 +1172,6 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       // anyway, and thinking shares the caller's `max_tokens` — which truncates a small-budget
       // request before it can emit its stop sequence (#545). Say "disabled" out loud where the
         // model both defaults to thinking and accepts being told not to.
-      const family = claudeFamilyVersion(parsed.modelId);
-      const nativeOpus55 = usesNativeAnthropicEndpoint(provider) && family?.family === "opus" && family.major === 5 && family.minor === 5;
       const summary = (parsed._rawBody as { reasoning?: { summary?: unknown } } | undefined)?.reasoning?.summary;
       // Codex sends "auto" by default, so only an explicit concise/detailed request opts out of updates (#7728).
       const summaryRequested = summary === "concise" || summary === "detailed";
@@ -1156,6 +1213,10 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         body.thinking = { type: "between_tools" };
         delete body.temperature;
         delete body.top_p;
+      } else if (!reasoningControlsUnsupported && (thinkingEnabled === undefined || nativeThinkingContract) && effectiveReasoning === "none" && hasNoThinkingOffSwitch(parsed.modelId)) {
+        // Opus 5.5+ and Fable reject both off switches and would otherwise think at their API
+        // default (medium, or high on Fable). Low is the least thinking they accept.
+        body.output_config = { effort: "low" };
       } else if (!reasoningControlsUnsupported && thinkingEnabled !== false && (thinkingEnabled === undefined || supportsReasoningEffort || nativeThinkingContract) && typeof effectiveReasoning === "string" && effectiveReasoning !== "none") {
         if (usesAdaptiveThinking(parsed.modelId)) {
           // Adaptive-thinking models replace the token budget with an effort knob and reject
@@ -1224,12 +1285,17 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
 
       if (nativeOpus55 && !reasoningControlsUnsupported && thinkingEnabled !== false) {
         // An explicit per-request summary (concise/detailed) still forces summarized (#7881).
-        body.thinking = summaryRequested || thinkingDisplayPolicy === "summarized"
+        const displayed = summaryRequested || thinkingDisplayPolicy === "summarized"
           ? { type: "adaptive", display: "summarized" }
           : thinkingDisplayPolicy === "omitted"
             ? { type: "adaptive" }
             : { type: "adaptive", display: "updates" };
+        // Each replayed thinking block is bound to the exact history it was written after, and this
+        // lane rebuilds history from Codex's replay plus per-request additions (Advisor preflight,
+        // named tool narrowing). Drop a block whose history changed instead of failing the turn.
+        body.thinking = { ...displayed, block_binding: { prefix_mismatch_behavior: "drop_block" } };
       }
+      const thinkingBinding = (body.thinking as { block_binding?: unknown } | undefined)?.block_binding !== undefined;
       // One discriminator governs the display beta and response classification, including reuse.
       progressUpdates = (body.thinking as { display?: string } | undefined)?.display === "updates";
 
@@ -1275,13 +1341,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         // Claude Opus 5.5 and Sonnet 5.5 reject forced tool use regardless of whether adaptive thinking is
         // explicit. Anthropic's migration guidance recommends auto plus a prompt instruction;
         // this keeps the request usable but cannot preserve the caller's forced-tool guarantee.
-        if (selectedToolChoice.type === "tool" && Array.isArray(body.tools)) {
-          // A named choice still narrows the candidate set even though the upstream cannot
-          // enforce the forced call. Do not let the compatibility downgrade widen it to every
-          // declared tool.
-          body.tools = body.tools.filter(tool => tool && typeof tool === "object" && "name" in tool
-            && (tool as { name?: unknown }).name === selectedToolChoice.name);
-        }
+        // A named choice already narrowed the declared catalog (anthropic-tool-catalog.ts).
         body.tool_choice = { type: "auto" };
       }
       // disable_parallel_tool_use is nested in tool_choice and caps the model at one
@@ -1305,12 +1365,14 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       // any header override, so a request never carries one without the other.
       const fastSpeed = anthropicFastSpeed(parsed, provider);
       if (fastSpeed) body.speed = fastSpeed.value;
+      if (refusalFallback) body.fallbacks = "default";
       const headers = anthropicBaseRequestHeaders(parsed.stream);
       if (isOAuth) applyAnthropicOAuthAuth(headers, provider.apiKey, resolveTranslatedAnthropicSessionKey(parsed, incoming));
       else applyAnthropicKeyAuth(headers, provider);
       if (provider.headers) Object.assign(headers, provider.headers);
       copyForwardedClientHeaders(provider.forwardClientHeaders, headers, incoming?.headers, incoming?.attribution);
-      mergeAnthropicBetaHeader(headers, [...(fastSpeed?.betas ?? []), ...(progressUpdates ? ["thinking-display-updates-2026-08-18"] : []), ...serverToolPlan.betas]);
+      mergeAnthropicBetaHeader(headers, [...(fastSpeed?.betas ?? []), ...(progressUpdates ? ["thinking-display-updates-2026-08-18"] : []),
+        ...(thinkingBinding ? [THINKING_BINDING_BETA] : []), ...(refusalFallback ? [SERVER_SIDE_FALLBACK_BETA] : []), ...serverToolPlan.betas]);
 
       // Prompt caching: native Anthropic supports top-level automatic caching, which
       // follows the moving final block across turns. Keep one breakpoint slot free for it.
@@ -1364,6 +1426,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       let pendingStopReason: string | undefined;
       let emittedDone = false;
       let sawVisibleText = false;
+      let servedModel: string | undefined;
       /** The open server-side web_search / web_fetch / advisor call, until its result block. */
       let serverSearch: { id: string; name: string; json: string; streaming: boolean } | undefined;
 
@@ -1386,13 +1449,14 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         // stopReason carries no verdict, so the bridge could not tell it from a retryable
         // incomplete and Codex would re-send the same refusal (#4312).
         if (isAnthropicContentFilterStopReason(pendingStopReason)) {
-          yield anthropicContentFilterIncomplete(pendingStopReason, usageFromAnthropic(pendingUsage));
+          yield anthropicContentFilterIncomplete(pendingStopReason, usageFromAnthropic(pendingUsage), servedModel);
           return;
         }
         const done: AdapterEvent = {
           type: "done",
           usage: usageFromAnthropic(pendingUsage),
           ...(pendingStopReason ? { stopReason: pendingStopReason } : {}),
+          ...(servedModel ? { servedModel } : {}),
         };
         replayCapture?.finish(done);
         yield done;
@@ -1432,8 +1496,10 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
 
         switch (record.event || data.type) {
               case "message_start": {
-                const message = data.message as { usage?: unknown } | undefined;
+                const message = data.message as { usage?: unknown; model?: unknown } | undefined;
                 pendingUsage = mergeAnthropicUsage(pendingUsage, message?.usage);
+                // A pre-output fallback, or a sticky-routed later turn, names the fallback model here.
+                servedModel = fallbackServedFromStart(message?.model) ?? servedModel;
                 // Fast mode reports the speed actually served here (`usage.speed`).
                 observeAnthropicSpeed(message?.usage, tierMetadata);
                 break;
@@ -1445,6 +1511,11 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
                 // Fence replays before a later refusal; unknown blocks must not look like pings.
                 yield { type: "heartbeat", replayUnsafe: true };
                 currentBlockType = block.type;
+                if (block.type === "fallback") {
+                  // A start/stop pair with no deltas; `to.model` names the model that continues.
+                  servedModel = fallbackServedModel((block as { to?: { model?: unknown } }).to?.model) ?? servedModel;
+                  yield { type: "anthropic_fallback", block: { ...block } };
+                }
                 if (block.type === "thinking") {
                   // Preserve even a display:omitted block boundary. The bridge can then
                   // distinguish consecutive empty signed blocks from signature updates.
@@ -1643,7 +1714,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           // or the EOF route emits a verdict-less `done` the bridge cannot make terminal (#4312).
           if (isAnthropicContentFilterStopReason(pendingStopReason)) {
             emittedDone = true;
-            yield anthropicContentFilterIncomplete(pendingStopReason, usageFromAnthropic(pendingUsage));
+            yield anthropicContentFilterIncomplete(pendingStopReason, usageFromAnthropic(pendingUsage), servedModel);
             return;
           }
           emittedDone = true;
@@ -1651,6 +1722,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
             type: "done",
             usage: usageFromAnthropic(pendingUsage),
             ...(pendingStopReason ? { stopReason: pendingStopReason } : {}),
+            ...(servedModel ? { servedModel } : {}),
           };
         } else if (provider.anthropicEofTolerance === true) {
           // AgentRouter-style compatibility profile (#658): the upstream can close the stream
@@ -1745,6 +1817,8 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
             events.push({ type: "thinking_delta", thinking: block.reasoning });
           } else if (block.type === "redacted_thinking" && typeof block.data === "string") {
             events.push({ type: "redacted_thinking", data: block.data });
+          } else if (block.type === "fallback") {
+            events.push({ type: "anthropic_fallback", block: { ...block } });
           } else if (block.type === "tool_use") {
             const id = usableToolUseId(block.id);
             events.push({ type: "tool_call_start", id, name: toolNames.fromWire(typeof block.name === "string" ? block.name : "") });
@@ -1756,6 +1830,8 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       const usage = json.usage as Record<string, number> | undefined;
       observeAnthropicSpeed(json.usage, tierMetadata);
       const stopReason = typeof json.stop_reason === "string" ? json.stop_reason : undefined;
+      // Top-level `model` names the model that produced the message, a fallback model included.
+      const servedModel = fallbackServedFromStart(json.model);
       // An Anthropic-compatible upstream can forward an `error` stop reason verbatim. As a
       // `done` it reads as a clean completion, so the turn reports success and — on a compaction
       // turn — installs its partial summary as replacement history (#422). Usage is preserved:
@@ -1776,7 +1852,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       // turn as if the stream dropped (#4312). Partial content above is already in
       // `events`; the incomplete event carries usage the same way `done` did.
       if (isAnthropicContentFilterStopReason(stopReason)) {
-        events.push(anthropicContentFilterIncomplete(stopReason, usageFromAnthropic(usage)));
+        events.push(anthropicContentFilterIncomplete(stopReason, usageFromAnthropic(usage), servedModel));
         retainTranslatedEventBatch(events, budget);
         return events;
       }
@@ -1784,6 +1860,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         type: "done",
         usage: usageFromAnthropic(usage),
         ...(stopReason ? { stopReason } : {}),
+        ...(servedModel ? { servedModel } : {}),
       });
       retainTranslatedEventBatch(events, budget);
       return events;

@@ -8,6 +8,8 @@ const base = { adapter: "anthropic", baseUrl: "https://api.anthropic.com", apiKe
 const opus55 = "claude-opus-5-5";
 const sonnet5 = "claude-sonnet-5";
 const updatesBeta = "thinking-display-updates-2026-08-18";
+/** Native Opus 5.5 drops a replayed thinking block whose history changed instead of failing. */
+const bound = { block_binding: { prefix_mismatch_behavior: "drop_block" } };
 
 async function requestBody(
   provider: OcxProviderConfig,
@@ -28,13 +30,13 @@ async function requestBody(
 
 test("modelThinkingDisplay summarized sends summarized for native Opus 5.5 with bare effort", async () => {
   const { thinking, beta } = await requestBody({ ...base, modelThinkingDisplay: { "claude-opus-5-5": "summarized" } }, opus55, { effort: "high" });
-  expect(thinking).toEqual({ type: "adaptive", display: "summarized" });
+  expect(thinking).toEqual({ type: "adaptive", display: "summarized", ...bound });
   expect(beta ?? "").not.toContain(updatesBeta);
 });
 
 test("provider-level summarized applies when no model entry exists", async () => {
   const { thinking, beta } = await requestBody({ ...base, thinkingDisplay: "summarized" }, opus55);
-  expect(thinking).toEqual({ type: "adaptive", display: "summarized" });
+  expect(thinking).toEqual({ type: "adaptive", display: "summarized", ...bound });
   expect(beta ?? "").not.toContain(updatesBeta);
 });
 
@@ -44,7 +46,7 @@ test("model-level updates overrides provider summarized for Opus 5.5", async () 
     thinkingDisplay: "summarized",
     modelThinkingDisplay: { "claude-opus-5-5": "updates" },
   }, opus55, { effort: "high" });
-  expect(thinking).toEqual({ type: "adaptive", display: "updates" });
+  expect(thinking).toEqual({ type: "adaptive", display: "updates", ...bound });
   expect(beta).toContain(updatesBeta);
 });
 
@@ -62,7 +64,7 @@ test("model-level auto overrides a provider-level policy for that model", async 
     thinkingDisplay: "summarized",
     modelThinkingDisplay: { "claude-opus-5-5": "auto" },
   }, opus55, { effort: "high" });
-  expect(thinking).toEqual({ type: "adaptive", display: "updates" });
+  expect(thinking).toEqual({ type: "adaptive", display: "updates", ...bound });
   expect(beta).toContain(updatesBeta);
 
   // The provider value still applies to a model with no entry of its own.
@@ -76,7 +78,7 @@ test("explicit request summary detailed still wins over configured updates", asy
     thinkingDisplay: "updates",
     modelThinkingDisplay: { "claude-opus-5-5": "updates" },
   }, opus55, { effort: "high", summary: "detailed" });
-  expect(thinking).toEqual({ type: "adaptive", display: "summarized" });
+  expect(thinking).toEqual({ type: "adaptive", display: "summarized", ...bound });
   expect(beta ?? "").not.toContain(updatesBeta);
 });
 
@@ -84,7 +86,7 @@ test("explicit request summary wins over configured omitted on every adaptive mo
   for (const model of [opus55, sonnet5]) {
     for (const summary of ["concise", "detailed"] as const) {
       const { thinking, beta } = await requestBody({ ...base, thinkingDisplay: "omitted" }, model, { effort: "high", summary });
-      expect(thinking).toEqual({ type: "adaptive", display: "summarized" });
+      expect(thinking).toEqual({ type: "adaptive", display: "summarized", ...(model === opus55 ? bound : {}) });
       expect(beta ?? "").not.toContain(updatesBeta);
     }
   }
@@ -92,7 +94,7 @@ test("explicit request summary wins over configured omitted on every adaptive mo
 
 test("unset policy keeps Opus 5.5 updates and non-Opus summarized byte-identically", async () => {
   const opus = await requestBody({ ...base }, opus55, { effort: "high" });
-  expect(opus.thinking).toEqual({ type: "adaptive", display: "updates" });
+  expect(opus.thinking).toEqual({ type: "adaptive", display: "updates", ...bound });
   expect(opus.beta).toContain(updatesBeta);
   const sonnet = await requestBody({ ...base }, sonnet5, { effort: "high" });
   expect(sonnet.thinking).toEqual({ type: "adaptive", display: "summarized" });
@@ -112,14 +114,14 @@ test("configured summarized overrides local summary hiding on adaptive models", 
     const parsed = parseRequest({ model, input: "question", reasoning: { effort: "high" } });
     parsed.options.hideThinkingSummary = true;
     const request = await adapter.buildRequest(parsed);
-    expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: "summarized" });
+    expect(JSON.parse(request.body as string).thinking).toEqual({ type: "adaptive", display: "summarized", ...(model === opus55 ? bound : {}) });
   }
 });
 
 test("omitted policy sends adaptive thinking without a summarized display", async () => {
   for (const model of [opus55, sonnet5]) {
     const { thinking, beta } = await requestBody({ ...base, thinkingDisplay: "omitted" }, model, { effort: "high" });
-    expect(thinking).toEqual({ type: "adaptive" });
+    expect(thinking).toEqual({ type: "adaptive", ...(model === opus55 ? bound : {}) });
     expect(beta ?? "").not.toContain(updatesBeta);
   }
 });

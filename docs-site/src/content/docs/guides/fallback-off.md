@@ -20,6 +20,13 @@ A fallback is a hop to a **different model** or a **different provider**:
 | Model fallback | `anthropic/claude-opus` fails, `anthropic/claude-sonnet` would answer | `model` |
 | Provider fallback | `anthropic/claude-opus` fails, `openai/gpt-6-sol` would answer | `provider` |
 
+Anthropic can also hop on its own side. When Claude Opus 5.5 on `api.anthropic.com` with an API key
+declines a Codex request (its safety classifiers can refuse benign work too), OpenCodex asks Anthropic to
+answer from its recommended fallback model in the same call instead of ending the turn. That is a model
+fallback: turning model fallback off for the route, its provider or globally sends the request without that
+opt-in, and the refusal reaches the client. A combo or routing profile gets the refusal either way, so it can
+try its next target. The request log shows the model that actually answered.
+
 Rotation among the accounts or API keys of **one provider pool** for the same model is not a fallback.
 It is how a pool absorbs a rate-limited account, and it keeps working whatever you set here. Retrying
 the same target, and transport fallbacks that keep the same target, are not fallbacks either.

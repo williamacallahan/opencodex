@@ -7,7 +7,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createAnthropicAdapter } from "../../../src/adapters/anthropic";
-import { sidecarThinkingOff } from "../../../src/adapters/anthropic-model-contract";
+import { rejectsForcedToolChoice, sidecarThinkingOff } from "../../../src/adapters/anthropic-model-contract";
 import type { OcxParsedRequest, OcxProviderConfig, OcxTool } from "../../../src/types";
 
 const provider = { adapter: "anthropic", baseUrl: "https://api.anthropic.com", apiKey: "sk-x", authMode: "apiKey" } as unknown as OcxProviderConfig;
@@ -61,11 +61,19 @@ describe("Claude Sonnet 5.5 wire contract", () => {
     expect((await wireBody("claude-sonnet-5", { toolChoice: "required" }, [TOOL])).tool_choice).toEqual({ type: "any" });
   });
 
+  test("Opus 5.5 and later reject forced tool choice; Opus 5 keeps it", () => {
+    expect(rejectsForcedToolChoice("claude-opus-5-6")).toBe(true);
+    expect(rejectsForcedToolChoice("claude-opus-6")).toBe(true);
+    expect(rejectsForcedToolChoice("claude-opus-5")).toBe(false);
+  });
+
   test("sidecars pick the lowest thinking setting each family accepts", () => {
     expect(sidecarThinkingOff("claude-sonnet-5-5")).toEqual({ thinking: { type: "between_tools" } });
     expect(sidecarThinkingOff("claude-sonnet-5")).toEqual({ thinking: { type: "disabled" } });
     expect(sidecarThinkingOff("claude-haiku-4-5")).toEqual({ thinking: { type: "disabled" } });
     expect(sidecarThinkingOff("claude-opus-5")).toEqual({ thinking: { type: "disabled" } });
+    // A later Opus inherits the Opus 5.5 contract.
+    expect(sidecarThinkingOff("claude-opus-6")).toEqual({ output_config: { effort: "low" } });
     // Opus 5.5 and Fable reject both disabled and between_tools (live 2026-09-29).
     for (const modelId of ["claude-opus-5-5", "claude-fable-5-1", "claude-fable-5"]) {
       expect(sidecarThinkingOff(modelId), modelId).toEqual({ output_config: { effort: "low" } });

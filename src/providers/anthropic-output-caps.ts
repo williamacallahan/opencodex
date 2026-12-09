@@ -1,3 +1,4 @@
+import { credentialDomainFor } from "../protocols/opaque-state";
 import type { OcxProviderConfig } from "../types";
 import { mapFill } from "./resolved-model-policy-merge";
 import {
@@ -10,14 +11,6 @@ import {
 const CLAUDE_MODEL_OUTPUT_CAPS: Readonly<Record<string, number>> = Object.fromEntries(
   ANTHROPIC_MODELS.map(id => [id, ANTHROPIC_MODEL_MAX_OUTPUT_TOKENS[id] ?? ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS]),
 );
-
-function isDirectAnthropicDestination(baseUrl: string): boolean {
-  try {
-    return new URL(baseUrl).hostname === "api.anthropic.com";
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Output caps for an Anthropic-adapter row, keyed by the Claude model id rather than the row name
@@ -41,6 +34,6 @@ export function withAnthropicModelOutputCaps(provider: OcxProviderConfig): OcxPr
   return {
     ...provider,
     ...(modelMaxOutputTokens ? { modelMaxOutputTokens } : {}),
-    ...(isDirectAnthropicDestination(provider.baseUrl) ? { defaultMaxOutputTokens: ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS } : {}),
+    ...(credentialDomainFor(provider)?.firstPartyAnthropic === true ? { defaultMaxOutputTokens: ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS } : {}),
   };
 }

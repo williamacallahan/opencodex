@@ -191,7 +191,7 @@ import { callerMatchesObservedMain } from "../../codex/request-owned-main-pin";
 import { sameCodexUploadedFileAccount } from "../../codex/collision-identity";
 import { applyCompactionRoutingOverride, compactionRoutingKeepsProviderIdentity } from "./compaction-routing";
 import { applyMainHardLockFallbackOverride } from "./main-hard-lock-routing";
-import { FallbackRefusedError, guardFallbackHop } from "../../routing/fallback-policy";
+import { FallbackRefusedError, fallbackHopAllowed, guardFallbackHop } from "../../routing/fallback-policy";
 import { codexAuthContextLogLabel } from "../../codex/account-label";
 import {
   conversationStateBindingFromAuth,
@@ -1612,6 +1612,16 @@ export async function prepareResponsesRequest(
   if (!routeAllowedByScope(admissionScope, scopedDestination)) {
     return admissionModelDeniedResponse(projectAdmissionModelDeniedLog(new AdmissionModelDeniedError(inboundSelector, scopedDestination), logCtx));
   }
+  // Anthropic's server-side refusal fallback answers from another model of this provider, which is a
+  // model hop under the operator's fallback policy (structure/fallback-policy.md). The provider picks
+  // the model, so only the hop kind is decided here. Only a Responses client replays the boundary
+  // block it leaves in history (the reasoning envelope carries it); Claude clients run their own.
+  // A combo or routing-profile candidate keeps the refusal so its selector can try the next target.
+  if (inboundWire === "responses" && !options.comboAttempt && !options.policyFallbackCandidate && fallbackHopAllowed(config, {
+    site: "upstream-refusal", route: clientFacingModelText(inboundSelector), trigger: "refusal", admission: options.admission,
+    from: { provider: route.providerName, model: route.modelId },
+    to: { provider: route.providerName, model: `${route.modelId}#provider-selected` },
+  })) parsed._serverRefusalFallback = true;
   // A typed Advisor runs its own model server-side on this provider (#8448). The native lane refuses
   // a declaration outside the caller's scope; the Advisor is optional here, so it is not forwarded.
   const serverTools = parsed._anthropicServerTools;

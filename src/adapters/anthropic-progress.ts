@@ -6,7 +6,10 @@ import { releaseTranslatedEvent, retainTranslatedEvent, type TranslatorBudget } 
  * https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates
  * Buffer one signed block so the visible copy and its replay carrier are atomic.
  */
-async function* progressEvents(source: AsyncIterable<AdapterEvent>, budget: TranslatorBudget): AsyncGenerator<AdapterEvent> {
+async function* progressEvents(source: AsyncIterable<AdapterEvent>, budget: TranslatorBudget, enabled: () => boolean): AsyncGenerator<AdapterEvent> {
+  // A server-side refusal fallback hands the rest of the reply to a model that was not asked for
+  // progress updates: blocks before the boundary keep their mode, later ones are ordinary thinking.
+  let promoting = true;
   let thinking: string | undefined;
   let signature: string | undefined;
   let retainedBytes = 0;
@@ -21,7 +24,7 @@ async function* progressEvents(source: AsyncIterable<AdapterEvent>, budget: Tran
   };
   function* flush(): Generator<AdapterEvent> {
     if (thinking === undefined && signature === undefined) return;
-    if (thinking && signature) {
+    if (thinking && signature && promoting && enabled()) {
       yield { type: "text_delta", text: thinking, phase: "commentary", anthropicThinkingSignature: signature };
     } else {
       if (thinking !== undefined) yield { type: "thinking_delta", thinking };
@@ -32,6 +35,7 @@ async function* progressEvents(source: AsyncIterable<AdapterEvent>, budget: Tran
   try {
     for await (const event of source) {
       if (event.type === "heartbeat") { yield event; continue; }
+      if (event.type === "anthropic_fallback") { yield* flush(); promoting = false; yield event; continue; }
       if (signature !== undefined && event.type !== "thinking_signature") yield* flush();
       if (event.type === "thinking_delta") {
         const bytes = Buffer.byteLength(thinking ?? "") + Buffer.byteLength(event.thinking) + Buffer.byteLength(signature ?? "");
@@ -58,7 +62,7 @@ export function withAnthropicProgressUpdates(adapter: ProviderAdapter, enabled: 
     ...adapter,
     async *parseStream(response, budget, tier) {
       const source = adapter.parseStream(response, budget, tier);
-      if (enabled()) yield* progressEvents(source, budget);
+      if (enabled()) yield* progressEvents(source, budget, enabled);
       else yield* source;
     },
     async parseResponse(response, budget, tier) {
@@ -67,7 +71,7 @@ export function withAnthropicProgressUpdates(adapter: ProviderAdapter, enabled: 
       const result: AdapterEvent[] = [];
       try {
         async function* source() { yield* events; }
-        for await (const event of progressEvents(source(), budget)) {
+        for await (const event of progressEvents(source(), budget, enabled)) {
           const copy = { ...event };
           retainTranslatedEvent(copy, budget, result.at(-1));
           result.push(copy);
