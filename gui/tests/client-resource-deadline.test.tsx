@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test as bunTest } from "bun:test";
 import { Window } from "happy-dom";
-import { act, useState } from "react";
+import { act, useLayoutEffect, useState } from "react";
 import type { Root } from "react-dom/client";
 import {
   clearClientResourceStoresForTests,
@@ -68,7 +68,8 @@ async function mountResource(opts: {
   document.body.append(container);
   const probe: SnapshotProbe = { current: null };
   function Subscriber() {
-    probe.current = useClientResource(opts.key, opts.fetcher, { pollMs: opts.pollMs, deadlineMs: opts.deadlineMs });
+    const snapshot = useClientResource(opts.key, opts.fetcher, { pollMs: opts.pollMs, deadlineMs: opts.deadlineMs });
+    useLayoutEffect(() => { probe.current = snapshot; });
     return <span />;
   }
   let root!: Root;
@@ -174,8 +175,7 @@ test("owner abort after the deadline fired settles exactly once, as the timeout"
   const probe: SnapshotProbe = { current: null };
   function Harness() {
     const [gen, setGen] = useState(0);
-    replace = () => setGen(1);
-    probe.current = useClientResource(
+    const snapshot = useClientResource(
       `deadline-race-${gen}`,
       () => {
         attempts++;
@@ -183,6 +183,10 @@ test("owner abort after the deadline fired settles exactly once, as the timeout"
       },
       { deadlineMs: 50 },
     );
+    useLayoutEffect(() => {
+      replace = () => setGen(1);
+      probe.current = snapshot;
+    });
     return <span />;
   }
   let root!: Root;

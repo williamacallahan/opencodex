@@ -476,12 +476,19 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
   const unmeasuredAccount = selectedAccount?.quotaMode === "probe" && selectedAccount.quota === undefined
     && !selectedAccount.quotaPending && !selectedAccount.quotaUnavailable && !selectedAccount.paused
     && !selectedAccount.needsReauth ? selectedAccount.id : undefined;
-  useEffect(() => {
-    if (workspaceSelected && selectedProvider?.authMode === "oauth" && unmeasuredAccount
-      && anthropicInstanceRowShapeMatches(workspaceSelected, selectedProvider)) {
-      void fetchAccountSets([workspaceSelected]);
-    }
-  }, [fetchAccountSets, selectedProvider, unmeasuredAccount, workspaceSelected]);
+  const unmeasuredProvider = workspaceSelected && selectedProvider?.authMode === "oauth" && unmeasuredAccount
+    && anthropicInstanceRowShapeMatches(workspaceSelected, selectedProvider) ? workspaceSelected : undefined;
+  // An unmeasured account has no quota reading until its roster is read again; reading it is the
+  // load this resource owns, re-run whenever the row or the loader changes, as the effect it replaced did.
+  useKeyedClientResource(
+    `provider-unmeasured-account:${apiBase}:${unmeasuredProvider ?? ""}:${unmeasuredAccount ?? ""}`,
+    [fetchAccountSets, selectedProvider, unmeasuredAccount, unmeasuredProvider],
+    async () => {
+      if (unmeasuredProvider) await fetchAccountSets([unmeasuredProvider]);
+      return true;
+    },
+    { enabled: unmeasuredProvider !== undefined },
+  );
   const rosterKey = JSON.stringify([draftTargetKey, apiBase, oauthCardProviders.toSorted(), keyCardProviders.toSorted()]);
   const rosterRecoveryKeyRef = useRef<string | null>(null);
   useKeyedClientResource(`provider-rosters:${rosterKey}`, [rosterKey], async signal => {
@@ -612,6 +619,18 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
     void loginOAuth(provider, addAccount, accountId);
   };
 
+  const showCodexCredits = config?.showCodexCredits === true;
+  const codexCreditsVisibility = useMemo(() => ({
+    visible: showCodexCredits,
+    onConfirmed: (visible: boolean) => {
+      if (showCodexCredits === visible) return;
+      setConfig(current => current ? { ...current, showCodexCredits: visible } : current);
+      void refreshConfigResult();
+      void fetchProviderQuotas();
+      void fetchKeyPools(Object.keys(keyPools));
+    },
+  }), [showCodexCredits, setConfig, refreshConfigResult, fetchProviderQuotas, fetchKeyPools, keyPools]);
+
   if (!config) {
     return (
       <>
@@ -711,16 +730,7 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
       {status && (
         <ToastNotice tone={statusTone} onDismiss={clearStatus} dismissLabel={t("common.close")}>{status}</ToastNotice>
       )}
-      <CodexCreditsVisibilityContext.Provider value={{
-        visible: config.showCodexCredits === true,
-        onConfirmed: visible => {
-          if (config.showCodexCredits === visible) return;
-          setConfig(current => current ? { ...current, showCodexCredits: visible } : current);
-          void refreshConfigResult();
-          void fetchProviderQuotas();
-          void fetchKeyPools(Object.keys(keyPools));
-        },
-      }}>
+      <CodexCreditsVisibilityContext.Provider value={codexCreditsVisibility}>
       <ProviderWorkspaceShell
         key={draftTargetKey}
         onRemoveProvider={removeProvider}

@@ -47,7 +47,8 @@ test("model-edit activation provenance survives drafts but ends at a confirmed s
   const body = claudeCodeSaveBody(submitted.state, []);
   expect(body.visionSidecar).toEqual({ enabled: true, backend: "openai", model: "gpt-5.6-luna" });
   expect(Object.getOwnPropertySymbols(body.visionSidecar!)).toHaveLength(0);
-  expect(JSON.parse(JSON.stringify(body)).visionSidecar).toEqual(body.visionSidecar);
+  const wire = JSON.stringify(body);
+  expect(JSON.parse(wire).visionSidecar).toEqual(body.visionSidecar);
   const polled = applyServerRead({ draft: submitted, baseline: base, adoptNextRead: false }, base);
   expect(applySidecarModelChange(polled.draft.state.visionSidecar, "").enabled).toBe(false);
   expect(revertEditable(submitted.state, base.state).visionSidecar).toEqual({ enabled: false });

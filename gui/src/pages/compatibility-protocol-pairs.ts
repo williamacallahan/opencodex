@@ -23,11 +23,6 @@ function cacheKey(apiBase: string, subjectId: string): string {
   return JSON.stringify([apiBase, subjectId]);
 }
 
-/** Test seam. */
-export function clearSubjectProtocolPairCache(): void {
-  pairCache.clear();
-}
-
 function remember(key: string, value: SubjectProtocolPair | null): void {
   pairCache.set(key, value);
   while (pairCache.size > CACHE_LIMIT) {

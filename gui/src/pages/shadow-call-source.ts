@@ -52,11 +52,6 @@ export function shadowSourceOptionActive(optionId: string, sourceModels?: string
   return shadowSourceModelList(sourceModels).some(prefix => optionId.startsWith(prefix));
 }
 
-/** The configured prefix that covers this option, if any. */
-export function shadowSourceOptionCoveringPrefix(optionId: string, sourceModels?: string[]): string | undefined {
-  return shadowSourceModelList(sourceModels).find(prefix => optionId.startsWith(prefix));
-}
-
 export type ShadowCallSourceToggleResult =
   | { sourceModels: string[] }
   | { blocked: "last" }

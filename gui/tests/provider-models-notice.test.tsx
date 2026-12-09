@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act, useState, type ReactNode } from "react";
+import { act, useLayoutEffect, useState, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
 import ProviderModelsNotice, { type ProviderModelsNoticeProps } from "../src/components/ProviderModelsNotice";
 import { LanguageProvider } from "../src/i18n/provider";
@@ -55,9 +55,10 @@ test("a failed newer OAuth discovery does not discard an earlier success", async
   } });
   function Harness() {
     const [state, setProviders] = useState<string[]>([]);
-    providers = state;
-    loader = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: setProviders,
+    useLayoutEffect(() => { providers = state; });
+    const fetcher = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: setProviders,
       setOauthStatus: () => {}, notify: () => {}, invalidateProviderQuotas: () => {} });
+    useLayoutEffect(() => { loader = fetcher; });
     return null;
   }
   await render(<Harness />);
@@ -82,9 +83,10 @@ test("a failed newer OAuth status does not replace an earlier success", async ()
   } });
   function Harness() {
     const [state, setOauthStatus] = useState<Record<string, OAuthStatus>>({});
-    statuses = state;
-    loader = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {},
+    useLayoutEffect(() => { statuses = state; });
+    const fetcher = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {},
       setOauthStatus, notify: () => {}, invalidateProviderQuotas: () => {} });
+    useLayoutEffect(() => { loader = fetcher; });
     return null;
   }
   await render(<Harness />);
@@ -109,9 +111,10 @@ test("an older OAuth refresh cannot overwrite a newer status", async () => {
   } });
   function Harness() {
     const [state, setOauthStatus] = useState<Record<string, OAuthStatus>>({});
-    statuses = state;
-    loader = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {},
+    useLayoutEffect(() => { statuses = state; });
+    const fetcher = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {},
       setOauthStatus, notify: () => {}, invalidateProviderQuotas: () => {} });
+    useLayoutEffect(() => { loader = fetcher; });
     return null;
   }
   await render(<Harness />);
@@ -135,9 +138,11 @@ test("a login update cannot be overwritten by an older OAuth status", async () =
   } });
   function Harness() {
     const [state, setOauthStatus] = useState<Record<string, OAuthStatus>>({});
-    statuses = state; publish = setOauthStatus;
-    loader = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {},
+    useLayoutEffect(() => { statuses = state; });
+    useLayoutEffect(() => { publish = setOauthStatus; }, [setOauthStatus]);
+    const fetcher = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {},
       setOauthStatus, notify: () => {}, invalidateProviderQuotas: () => {} });
+    useLayoutEffect(() => { loader = fetcher; });
     return null;
   }
   await render(<Harness />);
@@ -160,9 +165,10 @@ test("a newer pending OAuth refresh does not starve another provider's earlier r
   } });
   function Harness() {
     const [state, setOauthStatus] = useState<Record<string, OAuthStatus>>({});
-    statuses = state;
-    loader = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {},
+    useLayoutEffect(() => { statuses = state; });
+    const fetcher = useProvidersFetch({ apiBase: "", t: key => key, setConfig: () => {}, setOauthProviders: () => {},
       setOauthStatus, notify: () => {}, invalidateProviderQuotas: () => {} });
+    useLayoutEffect(() => { loader = fetcher; });
     return null;
   }
   await render(<Harness />);
@@ -229,7 +235,11 @@ test("notice waits for post-discovery config refresh and ignores closed/supersed
   let controller: ReturnType<typeof useProviderModelsNotice>;
   const gates: Array<() => void> = [];
   const refresh = () => new Promise<"applied">(resolve => gates.push(() => resolve("applied")));
-  function Harness() { controller = useProviderModelsNotice("/notice", refresh); return null; }
+  function Harness() {
+    const notice = useProviderModelsNotice("/notice", refresh);
+    useLayoutEffect(() => { controller = notice; });
+    return null;
+  }
   await render(<Harness />);
   await act(async () => { controller!.open("one", true); });
   await act(async () => { controller!.modelsSettled(true); });
@@ -248,7 +258,11 @@ test("notice waits for post-discovery config refresh and ignores closed/supersed
 test("returning to an API target does not reopen its old notice", async () => {
   let controller: ReturnType<typeof useProviderModelsNotice>;
   const refresh = async () => "applied" as const;
-  function Harness({ base }: { base: string }) { controller = useProviderModelsNotice(base, refresh); return null; }
+  function Harness({ base }: { base: string }) {
+    const notice = useProviderModelsNotice(base, refresh);
+    useLayoutEffect(() => { controller = notice; });
+    return null;
+  }
   await render(<Harness base="/a" />);
   await act(async () => { controller!.open("old", true); });
   await render(<Harness base="/b" />);
@@ -259,7 +273,11 @@ test("returning to an API target does not reopen its old notice", async () => {
 
 test("failed config refresh is not announced as successful model setup", async () => {
   let controller: ReturnType<typeof useProviderModelsNotice>;
-  function Harness() { controller = useProviderModelsNotice("/failed", async () => "failed"); return null; }
+  function Harness() {
+    const notice = useProviderModelsNotice("/failed", async () => "failed");
+    useLayoutEffect(() => { controller = notice; });
+    return null;
+  }
   await render(<Harness />);
   await act(async () => { controller!.open("vendor", true); });
   await act(async () => { controller!.modelsSettled(true); await Promise.resolve(); });
@@ -274,8 +292,9 @@ test("an older pending config response cannot overwrite the newer completed snap
   Object.defineProperty(globalThis, "fetch", { configurable: true, value: () => new Promise<Response>(resolve => responses.push(resolve)) });
   function Harness() {
     const [config, setConfig] = useState<ProvidersConfig | null>(null);
-    observed.config = config;
-    loader = useProvidersFetch({ apiBase: "/fresh", t: key => key, setConfig, setOauthProviders: () => {}, setOauthStatus: () => {}, notify: () => {}, invalidateProviderQuotas: () => {} });
+    useLayoutEffect(() => { observed.config = config; });
+    const fetcher = useProvidersFetch({ apiBase: "/fresh", t: key => key, setConfig, setOauthProviders: () => {}, setOauthStatus: () => {}, notify: () => {}, invalidateProviderQuotas: () => {} });
+    useLayoutEffect(() => { loader = fetcher; });
     return null;
   }
   await render(<Harness />);

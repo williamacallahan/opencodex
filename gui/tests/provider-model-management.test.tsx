@@ -132,17 +132,14 @@ afterEach(async () => {
   expect(touched).toEqual([]);
 });
 
-// Observe DOM state, not elapsed time. Timeout is only a failing-test bound.
-function observed(predicate: () => boolean): Promise<void> {
-  if (predicate()) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const observer = new win.MutationObserver(() => {
-      if (!predicate()) return;
-      observer.disconnect(); clearTimeout(timeout); resolve();
-    });
-    const timeout = setTimeout(() => { observer.disconnect(); reject(new Error(`DOM condition not reached: ${host.textContent}`)); }, 3000);
-    observer.observe(host as never, { childList: true, subtree: true, attributes: true, characterData: true });
-  });
+// Poll in act-wrapped turns: React only flushes updates (fetch resolutions included) when an
+// act scope exits, so each turn lets pending work settle. Timeout is only a failing-test bound.
+async function observed(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`DOM condition not reached: ${host.textContent}`);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  }
 }
 const actionButtons = () => [...host.querySelectorAll<HTMLButtonElement>('.pws-model-chip button[aria-label^="Hide: "], .pws-model-chip button[aria-label^="Delete: "]')];
 const actionable = () => actionButtons().filter(button => !button.disabled);
@@ -163,6 +160,8 @@ async function waitFor(predicate: () => boolean) {
   await observed(predicate);
   await act(async () => {});
 }
+// Effects fire timers and fetches while a read is pending; await the read inside act so their updates are flushed.
+async function started(...reads: Array<Promise<void>>) { await act(async () => { await Promise.all(reads); }); }
 async function mount(name = "vendor") {
   function Harness() {
     const [epoch, setEpoch] = useState(0); const [provider, setProvider] = useState(name);
@@ -293,7 +292,7 @@ test("single flight blocks a second row until the first write and all reconcilia
   await act(async () => { acceptActionDialog(win.document as unknown as Document); await Promise.resolve(); });
   expect(requests).toHaveLength(1);
   const inventory = hold("/api/models"); const ownership = hold("/api/custom-models");
-  await act(async () => { releaseWrite(); }); await inventory.started; await ownership.started;
+  await act(async () => { releaseWrite(); }); await started(inventory.started, ownership.started);
   expect(actionable()).toEqual([]);
   await act(async () => { inventory.release(Response.json(rows)); }); await current(); expect(actionable()).toEqual([]);
   await act(async () => { ownership.release(Response.json(custom)); });
@@ -305,7 +304,7 @@ test("three-read revision: parent pair cannot certify actions while current cust
   const inventory = hold("/api/models"), selectionRead = hold("/api/selected-models"), ownership = hold("/api/custom-models");
   await act(async () => { refresh(); });
   expect(actionable()).toEqual([]);
-  await Promise.all([inventory.started, selectionRead.started, ownership.started]);
+  await started(inventory.started, selectionRead.started, ownership.started);
   await act(async () => { selectionRead.release(Response.json(selection())); }); expect(actionable()).toEqual([]);
   await act(async () => { inventory.release(Response.json(rows)); }); await current(); expect(actionable()).toEqual([]);
   await act(async () => { ownership.release(Response.json(custom)); }); await waitFor(() => actionable().length === 1);
@@ -315,7 +314,7 @@ test("three-read revision: parent pair cannot certify actions while current cust
 for (const failedPath of ["/api/models", "/api/selected-models"]) {
   test(`a failed half (${failedPath}) keeps the paired observation read-only until Retry`, async () => {
     rows = [row("live")]; await mount(); await waitFor(() => actionable().length === 1);
-    const bad = hold(failedPath); await act(async () => { refresh(); }); await bad.started;
+    const bad = hold(failedPath); await act(async () => { refresh(); }); await started(bad.started);
     await act(async () => { bad.release(Response.json({ error: "offline" }, { status: 503 })); });
     await waitFor(() => host.querySelector('[role="alert"]') !== null);
     expect(actionable()).toEqual([]); expect(requests).toEqual([]);
@@ -328,7 +327,7 @@ test("reversed parent and ownership responses cannot restore an older custom sta
   addCustom("old"); await mount(); await waitFor(() => actionable().length === 1);
   const oldRows = structuredClone(rows), oldCustom = structuredClone(custom);
   const staleRows = hold("/api/models"), staleSelection = hold("/api/selected-models"), staleCustom = hold("/api/custom-models");
-  await act(async () => { refresh(); }); await Promise.all([staleRows.started, staleSelection.started, staleCustom.started]);
+  await act(async () => { refresh(); }); await started(staleRows.started, staleSelection.started, staleCustom.started);
   custom[0]!.id = "replacement"; rows[0]!.customId = "replacement";
   await act(async () => { refresh(); }); await waitFor(() => actionable().length === 1);
   await act(async () => {
@@ -346,7 +345,7 @@ test("mismatched current custom ownership never falls back to Hide", async () =>
 
 test("provider switch rejects the previous provider's delayed ownership", async () => {
   addCustom("vendor-id"); addCustom("other-id", "other", "other-model");
-  const delayed = hold("/api/custom-models"); await mount(); await delayed.started;
+  const delayed = hold("/api/custom-models"); await mount(); await started(delayed.started);
   await act(async () => { choose("other"); }); await waitFor(() => actionable().length === 1);
   await act(async () => { delayed.release(Response.json([{ id: "vendor-id", provider: "vendor", modelId: "custom-model" }])); });
   expect(ids()).toEqual(["other-model"]); await click(action("other/other-model", "Delete"));
@@ -361,7 +360,7 @@ test("pending selection rows have no destructive action", async () => {
 });
 
 test("malformed DTO makes the parent unavailable, not an editable fallback inventory", async () => {
-  const invalid = hold("/api/models"); await mount(); await invalid.started;
+  const invalid = hold("/api/models"); await mount(); await started(invalid.started);
   await act(async () => { invalid.release(Response.json([{ provider: "vendor", id: "bad", disabled: false }])); });
   await waitFor(() => host.querySelector('[role="alert"]') !== null);
   expect(actionable()).toEqual([]);

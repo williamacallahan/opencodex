@@ -17,61 +17,8 @@ import type { TokenBreakdownSource } from "../../../src/usage/token-breakdown";
 export type ProviderModelCounts = Record<string, number>;
 export type ProviderAvailableModels = Record<string, string[]>;
 export type ProviderSelectedModels = Record<string, string[]>;
-
-/** Parse `/api/selected-models` available map into provider -> model id list. */
-export function parseAvailableModels(data: unknown): ProviderAvailableModels {
-  if (!data || typeof data !== "object") return {};
-  const available = (data as { available?: unknown }).available;
-  if (!available || typeof available !== "object" || Array.isArray(available)) return {};
-
-  const models: ProviderAvailableModels = {};
-  for (const [provider, ids] of Object.entries(available)) {
-    if (!Array.isArray(ids)) continue;
-    models[provider] = ids.filter((id): id is string => typeof id === "string");
-  }
-  return models;
-}
-
+/** Live-catalog provenance from `/api/selected-models`: models per provider the last discovery returned. */
 export type ProviderLiveModelCounts = Record<string, number>;
-
-/**
- * Live-catalog provenance from `/api/selected-models`. A provider missing from this map has never
- * completed a discovery, which is different from one that discovered zero models.
- */
-export function parseLiveModelCounts(data: unknown): ProviderLiveModelCounts {
-  if (!data || typeof data !== "object") return {};
-  const raw = (data as { liveModelCounts?: unknown }).liveModelCounts;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-
-  const counts: ProviderLiveModelCounts = {};
-  for (const [provider, value] of Object.entries(raw)) {
-    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) continue;
-    counts[provider] = Math.floor(value);
-  }
-  return counts;
-}
-
-/** Parse `/api/selected-models` selected allowlist map into provider -> model id list. */
-export function parseSelectedModels(data: unknown): ProviderSelectedModels {
-  if (!data || typeof data !== "object") return {};
-  const selected = (data as { selected?: unknown }).selected;
-  if (!selected || typeof selected !== "object" || Array.isArray(selected)) return {};
-
-  const models: ProviderSelectedModels = {};
-  for (const [provider, ids] of Object.entries(selected)) {
-    if (!Array.isArray(ids)) continue;
-    models[provider] = ids.filter((id): id is string => typeof id === "string");
-  }
-  return models;
-}
-
-export function countAvailableModels(data: unknown): ProviderModelCounts {
-  const counts: ProviderModelCounts = {};
-  for (const [provider, models] of Object.entries(parseAvailableModels(data))) {
-    counts[provider] = models.length;
-  }
-  return counts;
-}
 
 /**
  * Per-provider usage totals derived from /api/usage?range=30d.

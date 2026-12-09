@@ -441,7 +441,7 @@ test.each(discoveryBootstrapCases)("App discovery bootstrap pending at %s with %
   await act(async () => { logout!.click(); });
   expect(logoutPosts).toBe(1);
   expect(api.hasApiSession("shared")).toBe(false);
-  if (action === "new-login") api.installApiSessionFromHtml("shared", sessionHtml("replacement"));
+  if (action === "new-login") await act(async () => { api.installApiSessionFromHtml("shared", sessionHtml("replacement")); });
   await act(async () => { releaseInitial(); });
   const observed = await (await api.fetchApiSessionValidation("shared", "http://localhost/api/machine/hub-relay/api/observe", { method: "POST" })).json();
   expect(observed[action === "new-login" ? "replacement" : "missing"]).toBe(true);

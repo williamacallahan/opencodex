@@ -1,11 +1,8 @@
 import type { TKey } from "../i18n/shared";
 import type { ClaudeCodeState } from "./claude-code-types";
 
-export const FIRST_PARTY_PROXY_STATUSES = [
-  "none", "live", "stopped", "disabled", "broken", "foreign", "local", "unknown",
-] as const satisfies readonly ClaudeCodeState["sharedProxy"][];
-
-export const firstPartyProxyStatusCoverage: Record<ClaudeCodeState["sharedProxy"], true> = {
+/** Every shared-proxy status the dashboard can receive; a new status fails to compile until listed. */
+const SHARED_PROXY_STATUS_COVERAGE: Record<ClaudeCodeState["sharedProxy"], true> = {
   none: true,
   live: true,
   stopped: true,
@@ -15,6 +12,8 @@ export const firstPartyProxyStatusCoverage: Record<ClaudeCodeState["sharedProxy"
   local: true,
   unknown: true,
 };
+
+export const FIRST_PARTY_PROXY_STATUSES = Object.keys(SHARED_PROXY_STATUS_COVERAGE) as ClaudeCodeState["sharedProxy"][];
 
 export type FirstPartyNotice =
   | "unknown"

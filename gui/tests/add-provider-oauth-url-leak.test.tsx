@@ -185,7 +185,7 @@ function clickByText(fragment: string) {
     (node.textContent ?? "").includes(fragment),
   );
   expect(el).toBeTruthy();
-  (el as HTMLElement).dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+  act(() => { (el as HTMLElement).dispatchEvent(new win.MouseEvent("click", { bubbles: true })); });
 }
 
 test("an authorization URL arriving after a preset switch is never rendered", async () => {
@@ -524,7 +524,7 @@ for (const surface of ['providers', 'modal'] as const) {
    await act(async()=>{win.dispatchEvent(new win.Event('pagehide'));});
    expect(cancelRequests).toBe(1);
    await act(async()=>{clickByText(surface==='providers'?'Log in again':'Log in with Claude');});
-   console.log(JSON.stringify({surface,loginRequests,cancelRequests,cancellation:'STILL PENDING'}));
+   expect(cancelRequests).toBe(1);
    expect(loginRequests).toBe(1);
   } finally { await act(async()=>{cancelGate.resolve(Response.json({ok:true,cancelled:true}));}); }
  });

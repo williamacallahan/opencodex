@@ -7,6 +7,7 @@ import type { ProviderQuotaResetGrant } from "../../../../src/providers/quota-ty
 import { useI18n, type TFn } from "../../i18n/shared";
 import { formatQuotaDateTime } from "../../intl-formatters";
 import { IconTicket } from "../../icons";
+import { keyedByOccurrence } from "../../list-keys";
 
 function grantCountLabel(grant: ProviderQuotaResetGrant, t: TFn): string {
   if (typeof grant.remainingCount === "number" && typeof grant.totalCount === "number") {
@@ -135,8 +136,8 @@ export function AnthropicResetGrantModal({
         )}
         {grant.items && grant.items.length > 0 && (
           <div style={{ display: "grid", gap: 8, marginBottom: 12 }}>
-            {grant.items.map((item, index) => (
-              <div key={item.id ?? `item-${index}`} className="credit-item">
+            {keyedByOccurrence(grant.items, item => item.id ?? `${item.status ?? ""}|${item.expiresAt ?? ""}`).map(({ item, key }, index) => (
+              <div key={key} className="credit-item">
                 <div className="credit-item-head">
                   <IconTicket width={13} aria-hidden="true" />
                   <span className="credit-item-label">

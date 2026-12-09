@@ -31,6 +31,7 @@ import { freshQuotaReportsFromResponse, type ProviderQuotaReportView } from "../
 import { openProviderAccounts, providerAccountsHash } from "../../protocol-deep-links";
 import { buildQuotaSummary, formatQuotaPercent, type QuotaSummaryAccount, type QuotaSummaryRow, type QuotaSummarySeverity, type QuotaSummaryWindow } from "../../quota-summary";
 import { formatResetFuture } from "../QuotaBars";
+import { keyedByOccurrence } from "../../list-keys";
 import { publishStickyTop } from "./sticky-top";
 import "./quota-summary-bar.css";
 
@@ -109,8 +110,8 @@ function QuotaAccountsSection({
       <div className="quota-summary-accounts-head">{t("quotaSummary.accountsLeft")}</div>
       {accounts.length > 0 ? (
         <ul className="quota-summary-accounts-list">
-          {accounts.map((account, index) => (
-            <li key={`${account.label}#${index}`}>
+          {keyedByOccurrence(accounts, account => account.label).map(({ item: account, key }) => (
+            <li key={key}>
               <span className="quota-summary-account-name">{account.label}</span>
               <span className="quota-summary-account-left">
                 {t("quotaSummary.accountLeft", { percent: formatQuotaPercent(account.remainingPercent) })}

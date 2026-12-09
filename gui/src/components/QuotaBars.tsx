@@ -2,6 +2,7 @@ import { Fragment, type CSSProperties, type ReactNode } from "react";
 import type { Locale, TFn } from "../i18n/shared";
 import { useI18n } from "../i18n/shared";
 import { IconAlert } from "../icons";
+import { keyedByOccurrence } from "../list-keys";
 import { type AccountQuota, normalizeQuotaForPlan } from "../codex-quota-utils";
 import { isAntigravityClaudeWindow, isAntigravityGeminiWindow } from "../../../src/providers/antigravity-window-family";
 
@@ -313,8 +314,8 @@ export default function QuotaBars({
   const { locale } = useI18n();
   const rows = buildQuotaRows(quota, plan, t);
   const unknownWindows = quota?.unknownBudgetWindows ?? [];
-  const unknownRows = unknownWindows.map((window, index) => (
-    <div className="quota-stacked-row" key={`unknown-${window.label}-${index}`}>
+  const unknownRows = keyedByOccurrence(unknownWindows, w => `unknown-${w.label}-${w.resetAt ?? ""}`).map(({ item: window, key }) => (
+    <div className="quota-stacked-row" key={key}>
       <div className="quota-stacked-head">
         <span className="quota-stacked-limit">{window.label}</span>
         <span className="quota-stacked-reset muted">{formatResetFuture(window.resetAt, t, locale)}</span>

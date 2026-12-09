@@ -1,0 +1,11 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "entry": [
+    "tests/helpers/*.ts",
+    "tests/*-browser.{ts,tsx}",
+    "tests/*-fixture.tsx",
+    // The classic dashboard build (vite.classic.config.ts) resolves these through its overlay
+    // from classic/src/pages, which the analysis does not follow.
+    "src/pages/logs-surface-*.ts"
+  ]
+}

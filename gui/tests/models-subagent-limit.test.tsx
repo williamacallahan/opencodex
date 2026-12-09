@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
@@ -28,7 +28,13 @@ let pollTicks: Array<() => void>;
 let deferV2Gets: boolean;
 let pendingV2Gets: Array<{ resolve: (r: Response) => void; reject: (e: unknown) => void }>;
 
+// React reports a duplicate option key through console.error and keeps rendering, so a regression
+// that renders two options with one value (a saved limit outside the preset list beside "Custom")
+// would otherwise pass every assertion below.
+let reactErrors: ReturnType<typeof spyOn<typeof console, "error">>;
+
 beforeEach(() => {
+  reactErrors = spyOn(console, "error");
   previousGlobals = Object.fromEntries(
     globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
   ) as typeof previousGlobals;
@@ -102,11 +108,13 @@ beforeEach(() => {
 afterEach(async () => {
   clearClientResourceStoresForTests();
   try {
+    expect(reactErrors.mock.calls).toEqual([]);
     if (root) {
       const current = root;
       await act(async () => { current.unmount(); });
     }
   } finally {
+    reactErrors.mockRestore();
     root = null;
     testWindow.close();
     for (const key of globals) {

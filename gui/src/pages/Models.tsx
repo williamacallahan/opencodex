@@ -2031,14 +2031,12 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
           <Select
             value={showThreadsCustom
               ? CUSTOM_OPTION
-              : (v2ThreadsChildren !== null
-                ? (THREAD_OPTION_SET.has(v2ThreadsChildren) ? String(v2ThreadsChildren) : CUSTOM_OPTION)
-                : "")}
+              : (v2ThreadsChildren !== null ? String(v2ThreadsChildren) : "")}
             options={[
               ...(v2ThreadsChildren === null
                 ? [{ value: "", label: t("models.v2ThreadsDefault") }] : []),
               ...(v2ThreadsChildren !== null && !THREAD_OPTION_SET.has(v2ThreadsChildren) && !showThreadsCustom
-                ? [{ value: CUSTOM_OPTION, label: String(v2ThreadsChildren) }] : []),
+                ? [{ value: String(v2ThreadsChildren), label: String(v2ThreadsChildren) }] : []),
               ...THREAD_OPTIONS.map(v => ({ value: String(v), label: String(v) })),
               { value: CUSTOM_OPTION, label: t("models.custom") },
             ]}
