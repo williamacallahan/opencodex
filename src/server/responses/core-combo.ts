@@ -124,7 +124,7 @@ import {
 import type { CodexAuthContext } from "../../codex/auth-context";
 import type { ResponsesTerminalStatus } from "../../bridge";
 import { beginRequestAttempt, sealRequestAttemptIdentity, finishRequestAttempt, transferUpstreamResponseContext } from "../request-log";
-import { recallComboOwnerForLane, rememberComboForLane } from "./combo-session-recall";
+import { canRecordComboLaneTarget, recallComboOwnerForLane, rememberComboForLane, rememberComboReasoningForLane } from "./combo-session-recall";
 import { COMBO_CONVERSATION_PIN_REASON, conversationPinnedPick } from "./combo-conversation-pin";
 import { JEV_SESSION_PIN_ROUTE_REASON, jevSessionPinScope } from "./jev-session-pin";
 import { runTurnAdapterSseResponses } from "./core-lifetime";
@@ -720,8 +720,11 @@ export async function executeComboResponses(
   // Name recall for readable compaction grants no right to send bound input to a replacement store.
   const projectStore = lunaCandidate || (recorded?.store && isPlainObject(body) && Array.isArray(body.input)
     && body.input.some(entry => isPlainObject(entry) && entry.type === "compaction_trigger"));
+  const canDecodeUnreadableAssignment = unreadableEncryptedAgentTask
+    && (encryptedTaskRecoveryAdmitted
+      || combo.targets.some(target => canDecryptUnreadableAgentTask(target) && scopedRoute(target) !== undefined && recoveryEligible(target)));
   let lunaReplay = handleOwner || projectStore || unresolvedPrevious ? prepareLunaReplay(body, comboReplaySnapshot.previousResponseInputExpanded && !localExpansion,
-    req.headers, unreadableEncryptedAgentTask && encryptedTaskRecoveryAdmitted) : undefined;
+    req.headers, canDecodeUnreadableAssignment) : undefined;
   const ported = lunaCandidate && lunaReplay?.kind === "bound" && lunaReplay.reason === "encrypted-reasoning"
     ? portSpentLunaReasoning(body, comboReplaySnapshot.previousResponseInputExpanded && !localExpansion, req.headers) : undefined;
   const rebuildTurn = () => lunaCandidate && !unreadableEncryptedAgentTask && !localExpansion
@@ -1383,17 +1386,17 @@ export async function executeComboResponses(
     let preflightModelRefusal: CodexAccountModelRefusal | undefined;
     const callbackGate = createChildPassthroughCallbackGate({
       ...options,
+      onReasoningIssued: (store, proofs) => {
+        if (canRecordComboLaneTarget(config, comboId, completedTarget, options)) {
+          rememberComboReasoningForLane(comboLane, comboId, completedTarget, writerGeneration, store, proofs);
+        }
+      },
       onResponseComplete: (model, store, proofs, responseId) => {
         if (poolCooldownRevision !== undefined && attempt.sendCount > 0) {
           clearComboTargetCooldownIfUnchanged(comboId, completedTarget, poolCooldownRevision);
         }
         // The live config can change while the child is streaming. Never retain credentials.
-        const currentCombo = getCombo(config, comboId);
-        const provider = config.providers[completedTarget.provider];
-        if (!options.compactionRoutingOverride && !options.mainHardLockFallbackOverride
-          && Object.hasOwn(config.providers, completedTarget.provider)
-          && provider && provider.disabled !== true
-          && currentCombo?.targets.some(target => targetKey(target) === targetKey(completedTarget))) {
+        if (canRecordComboLaneTarget(config, comboId, completedTarget, options)) {
           rememberComboForLane(comboLane, comboId, completedTarget, model, writerGeneration, store, proofs, responseId);
           jevPin?.complete(targetKey(completedTarget), initialJevDecision, writerGeneration);
         }
@@ -1506,6 +1509,7 @@ export async function executeComboResponses(
         onStoredPool401ReplayDispatched: () => { storedPool401ReplayDispatched = true; },
         onNativePassthroughTerminal: callbackGate.onTerminal,
         onNativePassthroughCancel: callbackGate.onCancel,
+        onReasoningIssued: callbackGate.onReasoningIssued,
         onResponseComplete: callbackGate.onResponseComplete,
       })));
       // Both lanes applied the initial choice before provider pins/caps; retain those transitions.

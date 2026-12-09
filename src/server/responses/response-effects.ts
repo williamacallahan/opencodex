@@ -19,6 +19,8 @@ import { COMPACT_PROMPT } from "../../responses/compaction";
 import type { RoutedNamespaceToolAliases } from "../../responses/namespace-tool-compat";
 import type { MuseToolNameAliases } from "../../responses/muse-tool-name-alias";
 import type { AdapterRequest } from "../../adapters/base";
+import { sseDataPayload } from "../sse-payload-rewrite";
+import { isPlainObject } from "../../lib/plain-data";
 
 /** Owns completion callbacks, replay publication, and live tool aliases. */
 export function createResponsesEffects(
@@ -42,6 +44,33 @@ export function createResponsesEffects(
   let responseCompletionNotified = false;
   let responseCompletionCancelled = false;
   const cancelResponseCompletion = (): void => { responseCompletionCancelled = true; };
+  const rememberIssuedReasoningItems = (output: unknown): void => {
+    // Keep provenance idempotent across client 499 aborts and incomplete terminals: the
+    // upstream store already issued these reasoning items, even when turn-complete side effects do not commit.
+    const proofs = rememberIssuedReasoning(
+      parsed._reasoningReplayScope,
+      output,
+      options.comboAttempt && !!options.claudeBridgePoolSession,
+    );
+    if (proofs?.length && parsed._responsesStore) {
+      options.onReasoningIssued?.(parsed._responsesStore, proofs);
+    }
+  };
+  const rememberIssuedReasoningFromEvent = (payload: unknown, includeCompleted = false): void => {
+    if (!isPlainObject(payload)) return;
+    if (payload.type === "response.output_item.done"
+      && isPlainObject(payload.item) && payload.item.type === "reasoning") {
+      rememberIssuedReasoningItems([payload.item]);
+    } else if ((payload.type === "response.incomplete" || (includeCompleted && payload.type === "response.completed"))
+      && isPlainObject(payload.response) && Array.isArray(payload.response.output)) {
+      rememberIssuedReasoningItems(payload.response.output);
+    }
+  };
+  const rememberIssuedReasoningFromSseBlock = (block: string): void => {
+    const payload = sseDataPayload(block);
+    if (payload === null) return;
+    try { rememberIssuedReasoningFromEvent(JSON.parse(payload), true); } catch { /* ignore non-JSON SSE control frames */ }
+  };
   const notifyResponseComplete = (response: { id?: unknown; status?: unknown; model?: unknown; output?: unknown }): void => {
     if (responseCompletionNotified || responseCompletionCancelled
       || options.abortSignal?.aborted || req.signal.aborted
@@ -156,6 +185,9 @@ export function createResponsesEffects(
       responseCompletionCancelled = value;
     },
     cancelResponseCompletion,
+    rememberIssuedReasoningItems,
+    rememberIssuedReasoningFromEvent,
+    rememberIssuedReasoningFromSseBlock,
     notifyResponseComplete,
     continuationStateForResponse,
     commitReasoningReplayServingRoute,

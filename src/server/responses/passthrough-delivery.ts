@@ -419,6 +419,7 @@ export async function deliverPassthroughResponse(
     | "plaintextV2AgentMessageAliasedToolNames"
     | "recordTerminalOutcomes"
     | "responseCompletionCancelled"
+    | "rememberIssuedReasoningFromSseBlock"
   >,
   nativeExchange: Pick<
     PassthroughExchange,
@@ -718,7 +719,14 @@ export async function deliverPassthroughResponse(
       // contracts and would truncate it. Keep the bounded upstream as the sole reader.
       options.nativeControl.relayActive = true;
       commitReasoningReplayServingRoute(nativeExchange.request.headers);
-      const safeStream = relaySseWithBlockRewrite(upstreamResponse.body, createTerminalErrorRedactionBlockRewrite({}, maskCredential), translatorBudget);
+      const redactBlock = createTerminalErrorRedactionBlockRewrite({}, maskCredential);
+      const safeStream = relaySseWithBlockRewrite(upstreamResponse.body, Object.assign(
+        (block: string) => {
+          responseEffects.rememberIssuedReasoningFromSseBlock(block);
+          return redactBlock(block);
+        },
+        redactBlock.dispose ? { dispose: redactBlock.dispose } : {},
+      ), translatorBudget);
       const body = trackStreamLifetime(safeStream, upstream, undefined, options.turnAdmissionLease);
       return new Response(body, { status: upstreamResponse.status, headers });
     }

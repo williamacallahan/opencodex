@@ -81,6 +81,37 @@ function modelDigest(model: string): string | undefined {
   return createHash("sha256").update(model).digest("hex");
 }
 
+function mergeIssuedProofs(previous: string | undefined | null, issued: readonly IssuedReasoningProof[] | undefined): string | undefined {
+  return issued ? [...new Set([...(previous?.split(",") ?? []), ...issued.slice(-PIN_ITEM_PROOFS).map(proof => proof.owned)])].slice(-PIN_ITEM_PROOFS).join(",") : previous ?? undefined;
+}
+export function canRecordComboLaneTarget(
+  config: OcxConfig,
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  overrides?: { compactionRoutingOverride?: unknown; mainHardLockFallbackOverride?: unknown },
+): boolean {
+  const provider = config.providers[target.provider];
+  return !overrides?.compactionRoutingOverride && !overrides?.mainHardLockFallbackOverride
+    && Object.hasOwn(config.providers, target.provider)
+    && Boolean(provider && provider.disabled !== true)
+    && Boolean(getCombo(config, comboId)?.targets.some(member => targetKey(member) === targetKey(target)));
+}
+function storeLanePin(
+  key: string,
+  pin: ComboPin,
+  promoteLatest: boolean,
+  prior?: ComboPin,
+): boolean {
+  if (liveOwners && !ownsPin(liveOwners, pin)) return false;
+  pins.delete(key);
+  pins.set(key, pin);
+  if (promoteLatest || (prior && latest.get(pin.lane) === prior)) latest.set(pin.lane, pin);
+  if (pins.size > COMBO_PIN_LIMIT) {
+    const oldest = pins.entries().next().value;
+    if (oldest) remove(...oldest);
+  }
+  return true;
+}
 export function rememberComboForLane(
   lane: string | undefined, comboId: string, target: Pick<OcxComboTarget, "provider" | "model">,
   responseModel: string, writerGeneration: number, store?: string, issued?: readonly IssuedReasoningProof[], responseId?: string,
@@ -90,10 +121,9 @@ export function rememberComboForLane(
   if (!responseDigest) return;
   lane = affinityDigest("combo-lane", lane);
   const key = pinKey(lane, comboId);
-  const previous = pins.get(key)?.proofs;
-  const proofs = issued ? [...new Set([...(previous?.split(",") ?? []), ...issued.slice(-PIN_ITEM_PROOFS).map(proof => proof.owned)])].slice(-PIN_ITEM_PROOFS).join(",") : previous;
+  const proofs = mergeIssuedProofs(livePin(pins.get(key))?.proofs, issued);
   const pin = { lane, comboId, proofs, provider: target.provider, model: target.model, responseDigest, store, at: Date.now() };
-  if (liveOwners && !ownsPin(liveOwners, pin)) return;
+  if (!storeLanePin(key, pin, true)) return;
   if (store) {
     for (const proof of issued ?? []) rememberEvidence({ digest: `i:${proof.item}`, comboId, at: pin.at, provider: null, model: null, store });
     if (responseId) {
@@ -101,13 +131,19 @@ export function rememberComboForLane(
       rememberEvidence({ digest, comboId, at: pin.at, provider: target.provider, model: target.model, store });
     }
   }
-  pins.delete(key);
-  pins.set(key, pin);
-  latest.set(lane, pin);
-  if (pins.size > COMBO_PIN_LIMIT) {
-    const oldest = pins.entries().next().value;
-    if (oldest) remove(...oldest);
-  }
+}
+export function rememberComboReasoningForLane(
+  lane: string | undefined, comboId: string, target: Pick<OcxComboTarget, "provider" | "model">,
+  writerGeneration: number, store: string | undefined, issued: readonly IssuedReasoningProof[] | undefined,
+): void {
+  if (!lane || !comboId || !store || !issued?.length || writerGeneration < Math.max(lastReconciledGeneration, captureConfigGeneration())) return;
+  lane = affinityDigest("combo-lane", lane);
+  const key = pinKey(lane, comboId);
+  const prior = livePin(pins.get(key));
+  const proofs = mergeIssuedProofs(prior?.proofs, issued);
+  const pin: ComboPin = { lane, comboId, proofs, provider: target.provider, model: target.model, responseDigest: prior?.responseDigest ?? null, store, at: Date.now() };
+  if (!storeLanePin(key, pin, false, prior)) return;
+  for (const proof of issued) rememberEvidence({ digest: `i:${proof.item}`, comboId, at: pin.at, provider: null, model: null, store });
 }
 
 function livePin(pin: ComboPin | undefined): ComboPin | undefined {

@@ -211,6 +211,8 @@ export interface HandleResponsesOptions {
   resolveCodexModelEntitlements?: typeof resolveCodexModelEntitlements;
   /** Internal: validated final client-visible model, after completed terminal success only. */
   onResponseComplete?: (model: string, responsesStore?: string, proofs?: readonly IssuedReasoningProof[], responseId?: string) => void;
+  /** Internal: reasoning provenance emitted mid-stream or on incomplete terminals before completion. */
+  onReasoningIssued?: (responsesStore: string, proofs: readonly IssuedReasoningProof[]) => void;
   recordTerminalOutcomes?: boolean;
   setTerminalOutcomeRecorder?: (recorder: ((status: ResponsesTerminalStatus, httpStatusOverride?: number) => void) | undefined) => void;
   onNativePassthroughTerminal?: (status: ResponsesTerminalStatus, syntheticServerStatus?: number) => void;

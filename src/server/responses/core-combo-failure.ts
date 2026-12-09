@@ -17,6 +17,7 @@ import {
 } from "../../combos/failover";
 import { parseRetryAfterMs } from "../../combos";
 import type { ConsumedComboFailure, HandleResponsesOptions } from "./core-options";
+import type { IssuedReasoningProof } from "../../responses/reasoning-replay-cache";
 import type { OcxUsage } from "../../types";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
 import { carryAnthropicRefusalCredential } from "../../oauth/anthropic-account-refusal";
@@ -280,6 +281,7 @@ export function createChildPassthroughCallbackGate(options: HandleResponsesOptio
   let pending: Pending | undefined;
   let accepted = false;
   let pendingCompletion: Parameters<NonNullable<HandleResponsesOptions["onResponseComplete"]>> | undefined;
+  let pendingReasoning: Array<readonly [string, readonly IssuedReasoningProof[]]> = [];
   let completionAccepted = false;
   let completionRejected = false;
   const publish = (value: Pending): void => {
@@ -305,6 +307,11 @@ export function createChildPassthroughCallbackGate(options: HandleResponsesOptio
   return {
     onTerminal: (status: ResponsesTerminalStatus, syntheticServerStatus?: number) => receive({ kind: "terminal", status, syntheticServerStatus }),
     onCancel: () => receive({ kind: "cancel" }),
+    onReasoningIssued: (store: string, proofs: readonly IssuedReasoningProof[]) => {
+      if (state === "discarded" || !store || !proofs.length) return;
+      if (state === "committed") options.onReasoningIssued?.(store, proofs);
+      else pendingReasoning.push([store, proofs]);
+    },
     onResponseComplete: (...completion: Parameters<NonNullable<HandleResponsesOptions["onResponseComplete"]>>) => {
       if (state === "discarded" || completionRejected || completionAccepted || !completion[0].trim()) return;
       completionAccepted = true;
@@ -316,12 +323,14 @@ export function createChildPassthroughCallbackGate(options: HandleResponsesOptio
       state = "committed";
       if (pending) publish(pending);
       pending = undefined;
+      for (const [store, proofs] of pendingReasoning.splice(0)) options.onReasoningIssued?.(store, proofs);
       publishCompletion();
     },
     discard: () => {
       state = "discarded";
       pending = undefined;
       pendingCompletion = undefined;
+      pendingReasoning = [];
     },
   };
 }

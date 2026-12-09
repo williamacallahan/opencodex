@@ -240,6 +240,8 @@ export async function preparePassthroughExchange(
     | "routedNamespaceToolAliases"
     | "plaintextV2AgentMessageAliasedToolNames"
     | "notifyResponseComplete"
+    | "rememberIssuedReasoningItems"
+    | "rememberIssuedReasoningFromEvent"
   >,
   sendBudgetState: Pick<
     ResponsesSendBudget,
@@ -285,7 +287,12 @@ export async function preparePassthroughExchange(
     refreshResolvedOAuthSelection,
     applyFailoverSnapshot,
   } = transportState;
-  const { refreshRequestToolAliases, notifyResponseComplete } = responseEffects;
+  const {
+    refreshRequestToolAliases,
+    notifyResponseComplete,
+    rememberIssuedReasoningItems,
+    rememberIssuedReasoningFromEvent,
+  } = responseEffects;
   const {
     remainingTransientSendBudget,
     noteTransientSends,
@@ -629,6 +636,7 @@ export async function preparePassthroughExchange(
       ) !== undefined) {
         inspectionSawUndeclaredTool = true;
       }
+      if (!inspectionSawUndeclaredTool) rememberIssuedReasoningFromEvent(payload);
       // The snapshot callback opts the inspector into output reconstruction. Compaction
       // has no continuation cache, so use the parsed terminal here without adding retention.
       if (responseEffects.plaintextV2AgentMessageToolNames.size === 0 && !rememberPassthroughResponse && payload && typeof payload === "object"
@@ -683,6 +691,9 @@ export async function preparePassthroughExchange(
             declaredBareWireToolNames,
           ).value
         : replayResponse) as typeof replayResponse;
+      if (Array.isArray(normalizedReplayResponse.output)) {
+        rememberIssuedReasoningItems(normalizedReplayResponse.output);
+      }
       rememberPassthroughResponse?.(normalizedReplayResponse);
       const firstCompletion = !inspectedCompletionSeen;
       inspectedCompletionSeen = true;
