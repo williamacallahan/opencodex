@@ -6,7 +6,7 @@ import {
   observePromptCacheBreakStreak, PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, PROMPT_CACHE_BREAK_MIN_STREAK, recordPromptCacheBreak,
 } from "./prompt-cache-breaks";
 import type { RequestLogContext } from "./request-log";
-import { ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
+import { ACCOUNT_LOG_LABEL_RE, KEY_ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { baseProviderLabel } from "../providers/label";
 import { getProviderRegistryEntry } from "../providers/registry";
 import { classifyCacheTelemetryProvenance, type CacheTelemetryProvenance, type UsageStatus } from "../usage/log";
@@ -182,6 +182,10 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     || (logCtx?.affinity === "rebound" && logCtx.affinityReason === "transient_hold_expired")
     || logCtx?.returnedFromTransientDetourAccount === moveFrom;
   const servingAccount = accountLabel ?? input.provider;
+  // Round-robin key selection hands each request of a provider the next API key, so a conversation
+  // changes key without anyone replacing a credential. Only the serving key's own allocation
+  // says so; a saved active key that was replaced is allocated by no rotation and stays a credential change.
+  const keyRotationMove = logCtx?.apiKeyDistributed === true && KEY_ACCOUNT_LOG_LABEL_RE.test(servingAccount);
   // A pool decision counts only when the resolve that made it moved this conversation off the same seat onto the serving one.
   const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === servingAccount
     ? logCtx.poolMove.cause : undefined;
@@ -192,11 +196,12 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const reboundCause = logCtx?.affinity === "rebound" && logCtx?.affinityReason !== undefined
     && logCtx.affinityReason !== "quota_headroom"
     ? poolMoveCauseForRelease(logCtx.affinityReason, false) : undefined;
-  const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "pool_placement" | "pool_binding_moved" | "credential_changed" | undefined = moveFrom === undefined ? undefined
+  const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "pool_placement" | "pool_binding_moved" | "pool_key_rotation" | "credential_changed" | undefined = moveFrom === undefined ? undefined
     : logCtx?.affinityReason === "unusable"
       ? "credential_changed"
       : poolMove
-        ?? (transientDetourMove ? "pool_transient_detour"
+        ?? (keyRotationMove ? "pool_key_rotation"
+        : transientDetourMove ? "pool_transient_detour"
           : releasedAt !== undefined && moveSince !== undefined && releasedAt >= moveSince ? "pool_usage_limit"
           : reboundCause
             // A read-only request with no binding at all was placed fresh by the pool. One whose

@@ -15,10 +15,12 @@ export function usesApiKeyAccount(provider: Pick<OcxProviderConfig, "authMode" |
 
 /** Key identity comes from the captured selection, before env/keychain resolution. */
 export function stampApiKeyAccountLabel(
-  logCtx: { accountLogLabel?: string },
+  logCtx: { accountLogLabel?: string; apiKeyDistributed?: boolean },
   providerName: string,
   provider: Pick<OcxProviderConfig, "authMode" | "_apiKeyAttempt">,
 ): void {
+  if (provider._apiKeyAttempt?.distributed === true) logCtx.apiKeyDistributed = true;
+  else delete logCtx.apiKeyDistributed;
   if (usesApiKeyAccount(provider)) {
     logCtx.accountLogLabel = apiKeyAccountLogLabel(providerName, provider._apiKeyAttempt);
   } else if (KEY_ACCOUNT_LOG_LABEL_RE.test(logCtx.accountLogLabel ?? "")) {

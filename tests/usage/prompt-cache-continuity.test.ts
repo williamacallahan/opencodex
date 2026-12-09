@@ -293,6 +293,29 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(field(paused, "account_move_class")).toBe("credential");
   });
 
+  test("a conversation the pool rotates across API keys is a pool move, while an operator's key change stays a credential event", () => {
+    const keyA = `k${"a".repeat(32)}`;
+    const keyB = `k${"b".repeat(32)}`;
+    const kimi = (accountLogLabel: string, extra: Partial<RequestLogContext> = {}) => ({
+      model: "kimi-code/k3.1-pro", provider: "kimi-code", accountLogLabel, cacheHistoryModel: "k3.1-pro", ...extra,
+    }) as RequestLogContext;
+    const served = (startMinute: number, conversationId: string) => turn({
+      provider: "kimi-code", requestedModel: "kimi-code/k3.1-pro", servedModel: "k3.1-pro",
+      prompt: 60_000, cached: 0, startMinute, conversationId,
+    });
+    // Round-robin key selection hands each request the next key; the conversation did not choose it.
+    promptCacheOutcomeLine(served(0, "rotated"), kimi(keyA, { apiKeyDistributed: true }));
+    const rotated = promptCacheOutcomeLine(served(1, "rotated"), kimi(keyB, { apiKeyDistributed: true }));
+    expect(field(rotated, "account_move_cause")).toBe("pool_key_rotation");
+    expect(field(rotated, "account_move_class")).toBe("pool");
+
+    // Control: the same key change with no rotation behind it (the saved active key was replaced) still pages.
+    promptCacheOutcomeLine(served(0, "replaced"), kimi(keyA));
+    const replaced = promptCacheOutcomeLine(served(1, "replaced"), kimi(keyB));
+    expect(field(replaced, "account_move_cause")).toBe("credential_changed");
+    expect(field(replaced, "account_move_class")).toBe("credential");
+  });
+
   test("a pool move names its cause only when it matches the observed seats", () => {
     const seat = (accountLogLabel: string, poolMove?: RequestLogContext["poolMove"]) => ({
       model: "claude-sonnet-5-5", provider: "anthropic", accountLogLabel, claudeRequestShape: shape("a".repeat(16)), ...(poolMove ? { poolMove } : {}),

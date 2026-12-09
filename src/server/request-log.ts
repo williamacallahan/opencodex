@@ -215,6 +215,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   localTerminalReason?: string;
   /** Stable non-PII Codex Pool account identity for durable usage attribution. */
   accountLogLabel?: string;
+  /** The serving API key was handed out by the provider's round-robin key selection, not chosen by the conversation. */
+  apiKeyDistributed?: boolean;
   /** Hash-only prefix shape of a Claude Code Messages request (src/server/claude-request-shape.ts). */
   claudeRequestShape?: ClaudeRequestShape;
   /** True when the route's caching is optional and uncached turns before the first cache read should not count as breaks. */
