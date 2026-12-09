@@ -310,7 +310,7 @@ export async function prepareResponsesTransport(
       // An already-bound session uses its own account without becoming the default for new sessions,
       // as on native Messages. Committing it would replace the active account an operator selected.
       const bound = anthropicInstance !== undefined
-        ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true }) : null;
+        ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true, ignoreFamilyAffinity: true }) : null;
       const retainsAffinity = bound?.reason === "affinity" && bound.accountId === candidate.accountId;
       // A stale affinity proposal or same-account retry: the session moved while this request waited.
       // Committing the old candidate would replace both the active account and the newer binding.
@@ -560,7 +560,7 @@ export async function prepareResponsesTransport(
     applyAnthropicRecoveryAttribution(logCtx, anthropicInstance!, previousProvider, admitted.accountId, outcome);
     if (outcome.cause === "pool_transient_detour" && previousAccountId !== admitted.accountId && anthropicSessionKey) {
       const boundHome = anthropicRouting!.resolveAnthropicAccountForSession(
-        anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true },
+        anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true, ignoreFamilyAffinity: true },
       );
       const homeId = boundHome.reason === "affinity" && boundHome.accountId
         ? boundHome.accountId
@@ -699,7 +699,7 @@ export async function prepareResponsesTransport(
       // so a reset or a move of the session since admission withdraws it.
       if (binding.selection.accountId !== binding.snapshot.accountId) {
         if (anthropicManualSelectionGeneration !== anthropicRouting!.captureAnthropicManualSelectionGeneration()) return false;
-        const live = anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true });
+        const live = anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId, { readOnly: true, ignoreFamilyAffinity: true });
         if (live.reason !== "affinity" || live.accountId !== binding.snapshot.accountId) return false;
       }
     }

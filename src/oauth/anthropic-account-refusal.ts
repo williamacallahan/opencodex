@@ -227,8 +227,13 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     const decision = options.currentDecision ? options.currentDecision() : options.decision ?? null;
     const kind = classifyAnthropic429(response.headers);
     if (kind === "family-quota" && anthropicModelFamily(options.model) === "Fable") {
-      if (!options.canRetry || options.allow429Recovery === false) return null;
-      return pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), decision, options.model, options.excludedAccountIds);
+      if (!options.canRetry || options.allow429Recovery === false) {
+        if (options.sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, sent.accountId);
+        return null;
+      }
+      const alternate = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), decision, options.model, options.excludedAccountIds);
+      if (!alternate && options.sessionKey) routing.releaseUnconfirmedAnthropicSessionAffinity(options.sessionKey, sent.accountId);
+      return alternate;
     }
     if (kind !== "shared-quota") {
       if (!isAnthropicAccountPoolEnabled(options.config) && !hasAnthropicFailoverQuorum() && !current.paused) return null;

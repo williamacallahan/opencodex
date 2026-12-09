@@ -31,6 +31,7 @@ function windowProjection(value: unknown): ProviderQuotaWindow {
   if (displayLabel !== undefined) result.displayLabel = displayLabel;
   if (row.resetAt !== undefined) result.resetAt = finite(row.resetAt);
   if (row.passiveObservedAt !== undefined) result.passiveObservedAt = finite(row.passiveObservedAt);
+  if (row.observedAt !== undefined) result.observedAt = finite(row.observedAt);
   if (row.scope !== undefined) {
     if (row.scope !== "model") throw new Error("Malformed API-key quota response.");
     result.scope = row.scope;

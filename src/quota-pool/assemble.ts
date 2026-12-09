@@ -160,6 +160,7 @@ function customWindow(window: ProviderQuotaWindow, source: QuotaPoolSource, upda
   if (window.modelId !== undefined && window.scope !== "model") return null;
   const scoped = window.scope === "model";
   const passive = finite(window.passiveObservedAt);
+  const observedMs = passive ? window.passiveObservedAt! : (finite(window.observedAt) ? window.observedAt : updatedAt);
   return finish({
     id: scoped ? `family:${window.label.toLowerCase()}` : `custom:${window.label}`,
     kind: "custom",
@@ -169,7 +170,7 @@ function customWindow(window: ProviderQuotaWindow, source: QuotaPoolSource, upda
     ...(scoped ? { scopeModel: `family:${window.label.toLowerCase()}` } : {}),
     ...(window.rejected === true ? { exhausted: true } : {}),
     resetMs: resetMs(window.resetAt),
-  }, passive ? "header" : source, passive ? window.passiveObservedAt! : updatedAt, now);
+  }, passive ? "header" : source, observedMs, now);
 }
 
 /** A `ProviderQuota` (provider report or per-account cache row). */

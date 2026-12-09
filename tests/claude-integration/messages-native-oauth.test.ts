@@ -1844,7 +1844,7 @@ describe("strict Messages OAuth public HTTP transport", () => {
     } finally { restoreClaimed(); }
   });
 
-  test("strict OAuth subagent binds missing family affinity so parent and sibling subagents do not split seats", async () => {
+  test("strict OAuth subagent binds missing family affinity for siblings while parent Fable moves the whole session", async () => {
     const ids = await seed(3);
     const fableBody = raw.replace('"claude-sonnet-4-5"', '"claude-fable-5-2"');
     const sessionHeaders = { "x-claude-code-session-id": "strict-subagent-family-bind" };
@@ -1866,7 +1866,7 @@ describe("strict Messages OAuth public HTTP transport", () => {
       Date.now(),
     );
 
-    // Subagent arrives first on Fable -> picks account 1 and pins Fable family affinity to account 1.
+    // Subagent arrives first on Fable -> picks account 1 and pins Fable family affinity for subagents without moving parent Sonnet.
     const sub1 = await post("/v1/messages", fableBody, undefined, { ...sessionHeaders, "x-claude-code-agent-id": "sub-1" });
     expect(sub1.status).toBe(200); await sub1.arrayBuffer();
     const firstFableBearer = captured[1]!.headers.get("authorization");
@@ -1874,16 +1874,54 @@ describe("strict Messages OAuth public HTTP transport", () => {
     const boundFableIdx = firstFableBearer === `Bearer ${credential(1).access}` ? 1 : 2;
     const otherIdx = boundFableIdx === 1 ? 2 : 1;
 
-    // Even after the chosen Fable seat crosses 80% threshold while the third seat is lower,
-    // subsequent parent and subagent Fable turns stay on that bound seat while Sonnet stays on account 0.
+    // Even after the chosen Fable seat crosses 80% threshold while the third seat is lower, sibling subagent reuses
+    // it and parent Sonnet stays on seat 0; once the parent hits Fable, the whole session moves once to otherIdx.
     setCachedProviderAccountQuotaForTests("anthropic", ids[boundFableIdx]!, { fiveHourPercent: 88, weeklyPercent: 78 });
     setCachedProviderAccountQuotaForTests("anthropic", ids[otherIdx]!, { fiveHourPercent: 10, weeklyPercent: 10 });
+    const sub2 = await post("/v1/messages", fableBody, undefined, { ...sessionHeaders, "x-claude-code-agent-id": "sub-2" });
+    expect(sub2.status).toBe(200); await sub2.arrayBuffer();
+    expect(captured[2]!.headers.get("authorization")).toBe(firstFableBearer);
+
+    const parentSonnetBeforeFable = await post("/v1/messages", raw, undefined, sessionHeaders);
+    expect(parentSonnetBeforeFable.status).toBe(200); await parentSonnetBeforeFable.arrayBuffer();
+    expect(captured[3]!.headers.get("authorization")).toBe(`Bearer ${credential(0).access}`);
+
     const parentFable = await post("/v1/messages", fableBody, undefined, sessionHeaders);
     expect(parentFable.status).toBe(200); await parentFable.arrayBuffer();
-    expect(captured[2]!.headers.get("authorization")).toBe(firstFableBearer);
+    expect(captured[4]!.headers.get("authorization")).toBe(`Bearer ${credential(otherIdx).access}`);
 
     const parentSonnetAgain = await post("/v1/messages", raw, undefined, sessionHeaders);
     expect(parentSonnetAgain.status).toBe(200); await parentSonnetAgain.arrayBuffer();
-    expect(captured[3]!.headers.get("authorization")).toBe(`Bearer ${credential(0).access}`);
+    expect(captured[5]!.headers.get("authorization")).toBe(`Bearer ${credential(otherIdx).access}`);
+  });
+
+  test("strict OAuth quota strategy reroutes parent session once on Fable exhaustion to highest-headroom seat", async () => {
+    const ids = await seed(3);
+    const fableBody = raw.replace('"claude-sonnet-4-5"', '"claude-fable-5-2"');
+    const sessionHeaders = { "x-claude-code-session-id": "strict-quota-whole-reroute" };
+    await launch(() => new Response(answer, { headers: { "content-type": "application/json" } }), cfg => {
+      cfg.anthropicAccountPool = { enabled: true, strategy: "quota", autoSwitchThreshold: 80, quotaWindow: "max-utilization" };
+      cfg.providers.anthropic!.models = ["claude-sonnet-4-5", "claude-fable-5-2"];
+    });
+    const warm = await post("/v1/messages", raw, undefined, sessionHeaders);
+    expect(warm.status).toBe(200); await warm.arrayBuffer();
+    expect(captured[0]!.headers.get("authorization")).toBe(`Bearer ${credential(0).access}`);
+
+    setCachedProviderAccountQuotaForTests("anthropic", ids[0]!, { fiveHourPercent: 20, weeklyPercent: 30 });
+    setCachedProviderAccountQuotaForTests("anthropic", ids[1]!, { fiveHourPercent: 25, weeklyPercent: 75 });
+    setCachedProviderAccountQuotaForTests("anthropic", ids[2]!, { fiveHourPercent: 10, weeklyPercent: 15 });
+    familyQuota.observeAnthropicFamilyQuota(
+      ids[0]!,
+      [{ label: "Fable", scope: "model", percent: 100, rejected: true, resetAt: Date.now() + 3_600_000 }],
+      Date.now(),
+    );
+
+    const fableTurn = await post("/v1/messages", fableBody, undefined, sessionHeaders);
+    expect(fableTurn.status).toBe(200); await fableTurn.arrayBuffer();
+    expect(captured[1]!.headers.get("authorization")).toBe(`Bearer ${credential(2).access}`);
+
+    const sonnetFollow = await post("/v1/messages", raw, undefined, sessionHeaders);
+    expect(sonnetFollow.status).toBe(200); await sonnetFollow.arrayBuffer();
+    expect(captured[2]!.headers.get("authorization")).toBe(`Bearer ${credential(2).access}`);
   });
 });

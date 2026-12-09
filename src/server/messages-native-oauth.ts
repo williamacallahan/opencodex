@@ -55,6 +55,7 @@ export interface NativeOAuthBinding {
   readonly selection: Selection;
   readonly requiresAffinity?: true;
   readonly sameAccountRetry?: true;
+  readonly subagentFamily?: true;
   readonly snapshot: OAuthAccessSnapshot;
   /** Anthropic account UUID from the same stored generation, distinct from snapshot.accountId. */
   readonly providerAccountUuid?: string;
@@ -137,6 +138,8 @@ export interface NativeOAuthBindingOptions {
   readOnlyAffinity?: boolean;
   /** Allow binding/retiring per-family overrides even while `readOnlyAffinity` keeps parent base affinity read-only (real subagents, never count_tokens). */
   allowFamilyAffinityBind?: boolean;
+  /** Ignore subagent per-family overrides so parent requests and count_tokens read parent base affinity consistently. */
+  ignoreFamilyAffinity?: boolean;
   /** Keep per-subagent detour origins isolated from count_tokens while parent affinity stays read-only. */
   recordDetour?: boolean;
   detourAgentId?: string;
@@ -184,10 +187,11 @@ export async function resolveNativeOAuthBindingForInstance(
       ? {
           readOnly: true,
           ...(options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : {}),
+          ...(options.ignoreFamilyAffinity ? { ignoreFamilyAffinity: true } : {}),
           ...(options.recordDetour ? { recordDetour: true } : {}),
           ...(detourAgentId ? { detourAgentId } : {}),
         }
-      : undefined;
+      : options.ignoreFamilyAffinity ? { ignoreFamilyAffinity: true } : undefined;
     const dispatchSelection = recoveryAccountId
       ? undefined
       : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, routingOpts);
@@ -196,7 +200,7 @@ export async function resolveNativeOAuthBindingForInstance(
     const proposed: AnthropicAccountSelection = dispatchSelection
       ?? routing.resolveAnthropicAccountForSession(
         sessionKey, config, Date.now(), routeDecision, model,
-        { readOnly: true },
+        { readOnly: true, ...(options.readOnlyAffinity && options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : { ignoreFamilyAffinity: true }) },
       );
     const accountId = recoveryAccountId ?? dispatchSelection!.accountId;
     if (!selection) continue;
@@ -213,7 +217,9 @@ export async function resolveNativeOAuthBindingForInstance(
     // A recovery candidate other than the resolver's pick, or a pick that detours around a live binding,
     // is served without moving the session off its binding or fsyncing auth.json.
     const detours = routing.isAnthropicAccountPoolEnabled(config)
-      && (proposed.detour === true || (recoveryAccountId !== undefined && accountId !== proposed.accountId)
+      && (proposed.detour === true
+        || (recoveryAccountId !== undefined && accountId !== proposed.accountId
+          && (options.readOnlyAffinity === true || proposed.reason === "manual"))
         || (proposed.reason === "affinity" && proposed.accountId !== accountId));
     const skipStoreCommit = options.readOnlyAffinity === true || retainsAffinity || retriesSameAccount
       || (detours && proposed.reason !== "round-robin" && proposed.reason !== "manual");
@@ -284,7 +290,7 @@ export async function resolveNativeOAuthBindingForInstance(
             } else if (outcome.cause === "pool_usage_limit" && candidate.accountId === homeId) {
               allowFamilyBind = false;
             } else if (outcome.cause === "pool_usage_limit" && candidate.accountId !== homeId) {
-              if (!allowFamilyBind && isFamilyQuotaRefusal && options.allowFamilyAffinityBind) {
+              if (!allowFamilyBind && isFamilyQuotaRefusal && options.readOnlyAffinity && options.allowFamilyAffinityBind) {
                 allowFamilyBind = true;
               }
               if (options.readOnlyAffinity && options.recordDetour && !(allowFamilyBind && model && options.allowFamilyAffinityBind)) {
@@ -294,7 +300,7 @@ export async function resolveNativeOAuthBindingForInstance(
             }
           }
         }
-        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}) };
+        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}), ...(options.readOnlyAffinity && options.allowFamilyAffinityBind ? { subagentFamily: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
           if (sessionKey) {
             if (skipStoreCommit && allowFamilyBind && model && (!options.readOnlyAffinity || options.allowFamilyAffinityBind)) {
@@ -328,7 +334,7 @@ export function nativeOAuthBindingIsCurrent(binding: NativeOAuthBinding): boolea
   const selected = captureOAuthAccountSelection(instance);
   const row = getAccountCredentialWithStatus(instance, binding.snapshot.accountId);
   const sessionRoute = routing.isAnthropicAccountPoolEnabled(binding.config) && binding.sessionKey
-    ? routing.resolveAnthropicAccountForSession(binding.sessionKey, binding.config, Date.now(), binding.routeDecision, binding.model, { readOnly: true }) : null;
+    ? routing.resolveAnthropicAccountForSession(binding.sessionKey, binding.config, Date.now(), binding.routeDecision, binding.model, { readOnly: true, ...(!binding.subagentFamily ? { ignoreFamilyAffinity: true } : {}) }) : null;
   // Another conversation may move the automatic active pointer without revoking this
   // session's affinity. Manual selection clears affinity and precedes it in the selector.
   const selectionCurrent = sessionRoute?.reason === "affinity"

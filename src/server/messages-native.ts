@@ -637,13 +637,14 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   // Tell "never bound" apart from "binding dropped": only a session with no binding at all makes a
   // read-only placement the pool's own move, while a dropped binding may be a credential event.
   logCtx.affinityAbsent = readOnlyAffinity && nativeInstance !== undefined && sessionKey
-    ? !anthropicRoutingFor(nativeInstance).hasAnthropicSessionBinding(sessionKey, route.modelId)
+    ? !anthropicRoutingFor(nativeInstance).hasAnthropicSessionBinding(sessionKey, isSubagent ? route.modelId : undefined)
     : false;
-  const allowFamilyAffinityBind = !isCountTokens;
+  const allowFamilyAffinityBind = isSubagent && !isCountTokens;
   const recordDetour = isSubagent && !isCountTokens;
   const routingBindingOpts = {
     readOnlyAffinity,
     allowFamilyAffinityBind,
+    ...(isCountTokens && !isSubagent ? { ignoreFamilyAffinity: true } : {}),
     ...(recordDetour ? { recordDetour: true, detourAgentId: claudeAgentId } : {}),
   };
   let oauthBinding: NativeOAuthBinding | undefined;
@@ -997,6 +998,14 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   };
 
   const initialOAuthAccountId = oauthBinding?.snapshot.accountId;
+  const releaseUnconfirmedBinding = () => {
+    if (readOnlyAffinity || !oauthBinding?.sessionKey) return;
+    const routing = anthropicRoutingFor(oauthBinding.instance);
+    if (oauthBinding.snapshot.accountId !== initialOAuthAccountId) {
+      routing.releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, oauthBinding.snapshot.accountId);
+    }
+    if (initialOAuthAccountId) routing.releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
+  };
   let response: Response;
   try {
     response = await send();
@@ -1181,14 +1190,10 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       }
     }
     }
-    if (!response.ok && !readOnlyAffinity && initialOAuthAccountId && oauthBinding?.sessionKey) {
-      anthropicRoutingFor(oauthBinding.instance).releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
-    }
+    if (!response.ok) releaseUnconfirmedBinding();
   } catch (error) {
     notePendingUpstreamResponseHeaders(logCtx, undefined);
-    if (!readOnlyAffinity && initialOAuthAccountId && oauthBinding?.sessionKey) {
-      anthropicRoutingFor(oauthBinding.instance).releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
-    }
+    releaseUnconfirmedBinding();
     releaseRetainedRequest();
     cleanupAbort();
     upstream.abort();

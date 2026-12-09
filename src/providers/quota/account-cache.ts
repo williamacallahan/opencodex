@@ -2,7 +2,7 @@ import { rawAnthropicHeaderWindows } from "./anthropic-decision-windows";
 import { clearDecisionAccountQuotas, decisionQuotaSinkActive } from "../../lib/decision-quota-sink";
 import { bindRawDecisionWindows, publishAnthropicDecisionQuota } from "../quota-decision-publication";
 import { parseAnthropicFamilyHeaders, mergeAnthropicFamilyWindows } from "./anthropic-family-headers";
-import { anthropicModelQuotaFor, ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS } from "../../oauth/anthropic-model-quota";
+import { anthropicModelFamily, anthropicModelQuotaFor, ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS } from "../../oauth/anthropic-model-quota";
 import { createHash } from "node:crypto";
 import { getValidAccessTokenForAccount } from "../../oauth";
 import { credentialGeneration, getAccountCredential, getAccountCredentialWithStatus, getAccountSet } from "../../oauth/store";
@@ -72,11 +72,16 @@ function retainedQuotaWindows(value: unknown, now: number): ProviderQuotaWindow[
     }
     const normalized = { ...window };
     if (window.resetAt !== undefined && !validReset(window.resetAt)) delete normalized.resetAt;
+    if (window.observedAt !== undefined && !(typeof window.observedAt === "number"
+      && Number.isFinite(window.observedAt) && window.observedAt > 0 && window.observedAt <= now)) {
+      delete normalized.observedAt;
+    }
     // A hand-edited share outside (0, 100] is dropped; the measurement itself stays usable.
     if (window.weeklyAllowancePercent !== undefined && !isWeeklyAllowancePercent(window.weeklyAllowancePercent)) {
       delete normalized.weeklyAllowancePercent;
     }
     const rewritten = "resetAt" in window !== "resetAt" in normalized
+      || "observedAt" in window !== "observedAt" in normalized
       || "weeklyAllowancePercent" in window !== "weeklyAllowancePercent" in normalized;
     retained.push(rewritten ? normalized : window);
     if (rewritten) changed = true;
@@ -138,7 +143,7 @@ const lastPersistedAnthropicHeaderQuota = new Map<string, { signature: string; u
 function anthropicHeaderPersistSignature(quota: ProviderQuota | null, generation: string | null | undefined): string {
   if (!quota) return "";
   const { updatedAt: _updatedAt, customWindows, ...rest } = quota;
-  const normalizedWindows = customWindows?.map(({ passiveObservedAt: _passiveObservedAt, ...window }) => window);
+  const normalizedWindows = customWindows?.map(({ passiveObservedAt: _passiveObservedAt, observedAt: _observedAt, ...window }) => window);
   return JSON.stringify([generation ?? "", rest, normalizedWindows ?? null]);
 }
 /** Instance-owned cache clears do not revoke an unrelated account's probe. */
@@ -419,17 +424,21 @@ export function recordAnthropicAccountQuotaObservation(
 export function recordAnthropicFamilyQuotaObservation(
   instance: AnthropicInstanceId,
   accountId: string,
-  window: ProviderQuotaWindow & { passiveObservedAt: number },
+  window: ProviderQuotaWindow & { observedAt: number },
   writerGeneration: number,
 ): boolean {
   const key = accountCacheKey(instance, accountId);
   if (!mayCommitAccountQuotaKey(key, writerGeneration)) return false;
   const stored = getCachedProviderAccountQuota(instance, accountId);
   const prior = stored?.customWindows?.find(row => row.scope === "model" && row.label === window.label);
-  if (prior?.passiveObservedAt !== undefined && prior.passiveObservedAt >= window.passiveObservedAt) return false;
+  const priorAt = prior?.observedAt ?? prior?.passiveObservedAt ?? (prior ? stored?.updatedAt : undefined);
+  if ((priorAt !== undefined && priorAt >= window.observedAt)
+    || !anthropicModelQuotaFor(instance).isAnthropicFamilyObservationNewer(accountId, window.label, window.observedAt)) {
+    return false;
+  }
   // The row's clock never moves back: the window carries its own observation time.
   mergeAnthropicObservedQuota(instance, accountId, key, {
-    updatedAt: Math.max(stored?.updatedAt ?? 0, window.passiveObservedAt), customWindows: [window],
+    updatedAt: Math.max(stored?.updatedAt ?? 0, window.observedAt), customWindows: [window],
   });
   persistAccountQuotaCache();
   return true;
@@ -454,7 +463,24 @@ export function recordAnthropicAccountQuotaFromHeadersForInstance(
   const { observeAnthropicFamilyQuota, clearAnthropicRequestedFamilyQuota } = anthropicModelQuotaFor(instance);
   if (!mayCommitAccountQuotaKey(key, writerGeneration)) return;
   if (status !== undefined && status >= 200 && status < 300) clearAnthropicRequestedFamilyQuota(accountId, model);
+  const clearedFamily = status !== undefined && status >= 200 && status < 300 ? anthropicModelFamily(model) : undefined;
   const observed = parseAnthropicRateLimitHeaders(headers, status);
+  if (clearedFamily && !observed?.customWindows?.some(w => w.scope === "model" && w.label === clearedFamily)) {
+    hydrateAccountQuotaCache();
+    const candidate = accountQuotaCache.get(key);
+    const currentEntry = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
+    const oldWindows = currentEntry?.quota?.customWindows;
+    if (oldWindows?.some(w => w.scope === "model" && w.label === clearedFamily && (w.rejected === true || w.percent >= 100))) {
+      const remaining = oldWindows.filter(w => !(w.scope === "model" && w.label === clearedFamily));
+      const { customWindows: _drop, ...restQuota } = currentEntry!.quota!;
+      const nextQuota = normalizeAnthropicQuota(
+        remaining.length ? { ...restQuota, customWindows: remaining } : restQuota,
+        observed?.updatedAt ?? Date.now(),
+      );
+      accountQuotaCache.set(key, { ...currentEntry!, quota: nextQuota });
+      if (!observed) persistAccountQuotaCache();
+    }
+  }
   if (!observed) return;
   const { previous, nextQuota, generation } = mergeAnthropicObservedQuota(instance, accountId, key, observed);
   // After the merge: a family observation moves the generation a probe-written row is current under,
