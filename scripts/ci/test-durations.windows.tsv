@@ -275,8 +275,6 @@
 353	tests/ci-workflows/docs-readme-memory-inventory.test.ts
 246	tests/ci-workflows/docs-readme-translation-parity.test.ts
 88	tests/ci-workflows/docs-remote-hub-claims.test.ts
-219	tests/ci-workflows/docs-telemetry-dashboard.test.ts
-459	tests/ci-workflows/docs-telemetry-leaderboard.test.ts
 349	tests/ci-workflows/dsh-path-contract.test.ts
 738	tests/ci-workflows/dsh-rc6-compat-script.test.ts
 667	tests/ci-workflows/dsh-writer-lock.test.ts
@@ -655,8 +653,6 @@
 28793	tests/cli/cli-sync-expect-link.test.ts
 214	tests/cli/cli-system-health.test.ts
 158	tests/cli/cli-system-settings-parity.test.ts
-328	tests/cli/cli-telemetry-profile.test.ts
-2304	tests/cli/cli-telemetry.test.ts
 248	tests/cli/cli-transport-honesty.test.ts
 4048	tests/cli/cli-update-badge.test.ts
 1363	tests/cli/cli-update-restart-admission.test.ts
@@ -776,7 +772,6 @@
 205	tests/clients/desktop-start-at-login-default.test.ts
 73	tests/clients/desktop-startup-surface.test.ts
 1607	tests/clients/desktop-supervised-restart.test.ts
-2667	tests/clients/desktop-telemetry-installer.test.ts
 73	tests/clients/desktop-tray-availability.test.ts
 73	tests/clients/desktop-update-surface.test.ts
 73	tests/clients/desktop-widget-entry.test.ts
@@ -1414,7 +1409,6 @@
 779	tests/config/settings-reasoning-retention.test.ts
 269	tests/config/settings-startup-health-seam.test.ts
 25578	tests/config/settings-stream-mode.test.ts
-7006	tests/config/telemetry-live-save.test.ts
 65	tests/config/types-barrel-identity.test.ts
 214	tests/config/url-normalization.test.ts
 57	tests/config/yaml-fragment-source.test.ts
@@ -2823,8 +2817,6 @@
 2840	tests/server/server-startup-codex-off.test.ts
 12564	tests/server/server-startup-reconcile-resilience.test.ts
 9901	tests/server/server-stop-config-hardening.test.ts
-380	tests/server/server-telemetry-profile-routes.test.ts
-1326	tests/server/server-telemetry-routes.test.ts
 2805	tests/server/server-terminal-refusal-wiring.test.ts
 284	tests/server/server-workflow-budget-settings.test.ts
 3944	tests/server/server-xai-chat-reasoning-streaming.test.ts
@@ -3141,15 +3133,6 @@
 87	tests/usage/usage-spend-cache-provenance.test.ts
 168	tests/usage/usage-summary.test.ts
 95	tests/usage/usage-surfaces.test.ts
-3558	tests/usage/usage-telemetry-client.test.ts
-181	tests/usage/usage-telemetry-collector-privacy.test.ts
-261	tests/usage/usage-telemetry-collector-typecheck.test.ts
-140	tests/usage/usage-telemetry-collector-worker.test.ts
-466	tests/usage/usage-telemetry-core-boundary.test.ts
-176	tests/usage/usage-telemetry-profile-collector.test.ts
-95	tests/usage/usage-telemetry-profile-contract.test.ts
-1910	tests/usage/usage-telemetry-profile-lifecycle.test.ts
-895	tests/usage/usage-telemetry-profile-sync.test.ts
 81	tests/usage/usage-throughput.test.ts
 64	tests/usage/usage-time-range.test.ts
 2540	tests/usage/usage-timeline.test.ts

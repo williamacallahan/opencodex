@@ -101,7 +101,7 @@ function revisionFromStat(
 }
 
 /** The revision of the file at `path`, or null when it is missing; opened without reading a byte. */
-export function revisionAtPath(path: string): UsageLogRevision | null {
+function revisionAtPath(path: string): UsageLogRevision | null {
   let fd: number;
   try {
     fd = openSync(path, "r");

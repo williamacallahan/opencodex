@@ -152,4 +152,3 @@ export type {
   CodexAccountCredentialRecord,
 } from "./types/accounts";
 
-export type { OcxTelemetryConfig, OcxTelemetryDecision } from "./types/telemetry";

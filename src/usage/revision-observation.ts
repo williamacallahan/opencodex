@@ -97,15 +97,6 @@ export function observeUsageRevision(last: ObservedUsageRevision, current: Usage
   return "grown";
 }
 
-/** Advance `last` to a larger revision of the same file without recording an observation. */
-export function advanceObservedUsageRevision(last: ObservedUsageRevision, revision: UsageLogRevision | null): void {
-  const next = observedUsageRevision(revision, last.epoch);
-  if (next.identityKey === last.identityKey && next.size > last.size) {
-    last.size = next.size;
-    last.revisionKey = next.revisionKey;
-  }
-}
-
 export function resetUsageRevisionObservationsForTests(): void {
   highWater.clear();
 }
