@@ -1130,8 +1130,7 @@ weekly limit applies to every model. Legacy Pro/Max usage buckets remain support
 upstream may still identify it as `claude_max_20x` (shown as `max_20x`). Ultra accounts
 with no active five-hour limit show weekly usage only. Tier names are display
 metadata, including unknown future tiers, and never imply extra quota or API credit.
-Reset grants remain optional, explicit actions with their own eligibility and expiry;
-a usage read never consumes one. A quota read refused with `access_denied` can also
+A quota read refused with `access_denied` can also
 mean the account's access token expired; a plan rename does not repair credentials.
 
 Affinity is process-local
@@ -1219,8 +1218,6 @@ The two pools are isolated inside opencodex:
   pool.
 - **Quota and usage:** usage probes, quota caches and usage attribution are recorded per pool, so an
   account ID that exists in both pools still has two separate records.
-- **Reset grants:** Pool 2 keeps its own journal (`anthropic2-reset-grant-ledger.json`) next to the
-  primary pool's unchanged journal.
 - **Recovery:** a direct `anthropic2/<model>` request never falls back to the primary pool, and a
   Pool 2 rate limit or refusal never cools a primary-pool account. An explicit combo that names both
   pools keeps the targets you declared.
@@ -1234,8 +1231,7 @@ and a Pool 2 request with no usable Pool 2 account fails with an authentication 
 borrowing a primary-pool or Claude Code credential.
 
 Account commands and management APIs take the pool by name: `ocx account pool anthropic2 …`,
-`ocx account auto-switch anthropic2 …`, `ocx account routes anthropic2 …`, and
-`ocx account anthropic-reset-grants --provider anthropic2`. The pool settings and reset-grant
+`ocx account auto-switch anthropic2 …`, and `ocx account routes anthropic2 …`. The pool settings
 endpoints accept `provider: "anthropic2"`; omitting it keeps the primary pool.
 
 #### Helper pool selection (`anthropicInstance`)

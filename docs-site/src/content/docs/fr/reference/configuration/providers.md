@@ -320,14 +320,13 @@ Les deux pools sont isolés dans opencodex :
 - **Identifiants :** les comptes du Pool 2 sont stockés sous leur propre clé `anthropic2` dans le magasin d'identifiants protégé. Une connexion dont le jeton ou le compte Anthropic vérifié est déjà stocké dans l'autre pool est rejetée.
 - **Réglages et état d'exécution :** sélection, affinité de session, temporisations, pauses, routes de modèles et seuils par compte appartiennent à un seul pool. `fallback: true` sur une route n'élargit qu'au sein du même pool.
 - **Quota et utilisation :** sondes d'utilisation, caches de quota et attribution de l'utilisation sont enregistrés par pool ; un même ID de compte présent dans les deux pools a donc deux enregistrements distincts.
-- **Octrois de réinitialisation :** le Pool 2 tient son propre journal (`anthropic2-reset-grant-ledger.json`) à côté du journal inchangé du pool principal.
 - **Reprise :** une requête directe `anthropic2/<model>` ne bascule jamais vers le pool principal, et une limite de débit ou un refus du Pool 2 ne met jamais en temporisation un compte du pool principal. Un combo explicite qui nomme les deux pools conserve les cibles déclarées.
 
 Cette séparation est une frontière de routage interne à opencodex. Elle ne change ni la façon dont Anthropic traite vos comptes ni les risques liés aux règles de comptes décrits ci-dessus.
 
 Les comptes du Pool 2 s'ajoutent uniquement par OAuth dans le navigateur. Contrairement à `anthropic`, le Pool 2 n'importe, n'adopte et ne réécrit jamais de jeton de la CLI Claude Code ; cette différence est voulue. Le Pool 2 démarre vide, et une requête Pool 2 sans compte Pool 2 utilisable échoue avec une erreur d'authentification au lieu d'emprunter un identifiant du pool principal ou de Claude Code.
 
-Les commandes de compte et les API de gestion désignent le pool par son nom : `ocx account pool anthropic2 …`, `ocx account auto-switch anthropic2 …`, `ocx account routes anthropic2 …` et `ocx account anthropic-reset-grants --provider anthropic2`. Les points de terminaison des réglages de pool et des octrois de réinitialisation acceptent `provider: "anthropic2"` ; sans ce champ, le pool principal reste utilisé.
+Les commandes de compte et les API de gestion désignent le pool par son nom : `ocx account pool anthropic2 …`, `ocx account auto-switch anthropic2 …` et `ocx account routes anthropic2 …`. Les points de terminaison des réglages de pool acceptent `provider: "anthropic2"` ; sans ce champ, le pool principal reste utilisé.
 
 #### Choix du pool des assistants (`anthropicInstance`)
 

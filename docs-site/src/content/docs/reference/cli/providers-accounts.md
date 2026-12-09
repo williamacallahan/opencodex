@@ -406,26 +406,18 @@ actual returned IDs and read back `ocx account list openai --json`. Showing cred
 balances with `--show-codex-credits` does not enable this policy. Do not enable
 credits to recover from a failed login or quota read.
 
-### Quota activation and reset-grant observations
+### Quota activation
 
 ```bash
 ocx account quota-activation openai <id-or-alias-or-main> --window fiveHour off --json
 ocx account list openai --json
-ocx account anthropic-reset-grants --json
 ```
 
 Quota activation accepts `fiveHour` or `weekly`, deliberately different from
 Anthropic pool `five-hour`. It writes one account/window toggle; enabling can
 schedule quota refresh. `{ok, id, window, enabled, available}` reports policy and
 observed availability, not completed refresh. Unavailable enablement may return
-409; disabling is still allowed. It never consumes a reset grant.
-
-Anthropic reset-grants accepts an optional exact Anthropic account ID, not a
-Codex alias/main selector; omission uses the existing active/fallback choice.
-The GET may contact the upstream status service. It reports eligibility/reason,
-grant counts, nullable dates, cooldown, pending operation and journal availability.
-Empty grants are not the same as unavailable status. It never consumes a grant
-or resumes a pending spend. Consumption remains a human GUI operation.
+409; disabling is still allowed.
 
 ### Use remaining included quota
 

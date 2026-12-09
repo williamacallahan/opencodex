@@ -594,8 +594,7 @@ and use `ocx system settings --json` for settings read-back. A saved-but-pending
 unknown outcome does not prove rollback and is not permission to replay a write.
 See [v2 outcomes](/reference/cli/agents/#explicit-v2-target-and-outcome) and
 [account policy](/reference/cli/providers-accounts/#pool-policy-account-thresholds-and-paid-credit-intent)
-for target, scope and spending boundaries. A reset-grant status read can contact
-upstream status but never consumes or resumes a grant.
+for target, scope and spending boundaries.
 
 ### `ocx sync [--expect-link <linkId> | --expect-hub-key <apiKeyId>] [--local-only] [--json] [--restart-codex] [--restart-app-server-only] [--child <linkId>]... [--restart-children[=app-server] | --restart-children=codex --yes]` <span id="ocx-sync---restart-codex---restart-app-server-only"></span>
 
