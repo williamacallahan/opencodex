@@ -44,12 +44,15 @@ export async function handleResponsesInner(
   };
   let retention: ReturnType<typeof prepareCompactionRetention>;
   let releasePendingSend = () => {};
+  let releaseUnconfirmedAffinity = () => {};
+  let responseConfirmedOk = false;
   let passthroughOwnsTrial = false;
   try {
     const requestState = await prepareResponsesRequest(requestContext, admissionState, requestDispatchers);
     if (requestState instanceof Response) return requestState;
     const transportState = await prepareResponsesTransport(requestContext, admissionState, requestState);
     if (transportState instanceof Response) return markProxyError(transportState);
+    releaseUnconfirmedAffinity = () => transportState.releaseUnconfirmedAnthropicAffinity();
     if (transportState.runTurnAdapter.name === "claude-cli") {
       const instructionImage = options.chatInstructionImage || options.responsesInstructionImage
         || responsesHasInstructionImage(requestState.parsed._rawBody)
@@ -157,6 +160,7 @@ export async function handleResponsesInner(
       return delivered;
     };
     const response = await execute();
+    if (response.ok) responseConfirmedOk = true;
     return retention ? retention.deliver(response) : response;
   } catch (error) {
     retention?.dispose();
@@ -164,6 +168,7 @@ export async function handleResponsesInner(
     if (error instanceof InvalidRetainedCompactionSummary) return formatErrorResponse(502, "invalid_compaction_summary", error.message);
     throw error;
   } finally {
+    if (!responseConfirmedOk) releaseUnconfirmedAffinity();
     releasePendingSend();
     if (admissionState.pendingHostAdmissionLease) {
       releaseUpstreamHostAdmission(admissionState.pendingHostAdmissionLease);

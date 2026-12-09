@@ -69,6 +69,10 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   private valid(entry: Entry, fences: Fences): boolean {
     return fences.has(entry.accountId) && fences.get(entry.accountId) === entry.loginFence;
   }
+  matchesLoginFence(accountId: string, loginFence: string | undefined, snapshot: AccountSnapshot = getAccountSet(this.instance)): boolean {
+    const fences = this.fences(snapshot);
+    return fences.has(accountId) && fences.get(accountId) === loginFence;
+  }
   private current(fences?: Fences): Scope {
     const home = getConfigDir();
     if (this.scope?.home === home) return this.scope;
@@ -341,7 +345,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       if (dKey.startsWith(prefix) && origin.agentId === normalizedAgentId && origin.homeAccountId === accountId) this.detourOrigins.delete(dKey);
     }
   }
-  set(key: string, value: Entry, snapshot: AccountSnapshot = getAccountSet(this.instance)): void {
+  set(key: string, value: Entry, snapshot: AccountSnapshot = getAccountSet(this.instance), deferAuxClear = false): void {
     if (!/^[a-f0-9]{64}$/.test(key) || !Number.isFinite(value.lastUsedAt)) return;
     const fences = this.fences(snapshot);
     const scope = this.current(fences);
@@ -351,11 +355,13 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (previous && previous.accountId === value.accountId && previous.loginFence === loginFence && previous.lastUsedAt === value.lastUsedAt) {
       return;
     }
-    if (previous && (previous.accountId !== value.accountId || previous.loginFence !== loginFence)) {
-      this.clearFamilyForKey(key);
-      this.clearDetourForKey(key);
-    } else {
-      this.clearFamilyForKey(key, value.accountId);
+    if (!deferAuxClear) {
+      if (previous && (previous.accountId !== value.accountId || previous.loginFence !== loginFence)) {
+        this.clearFamilyForKey(key);
+        this.clearDetourForKey(key);
+      } else {
+        this.clearFamilyForKey(key, value.accountId);
+      }
     }
     const sizeBefore = scope.rows.size;
     this.knownKeys.add(key);

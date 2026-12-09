@@ -684,6 +684,15 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   if (oauthBinding) {
     applyNativeOAuthLogIdentity(logCtx, route.providerName, oauthBinding, config);
   }
+  const initialOAuthAccountId = oauthBinding?.snapshot.accountId;
+  const releaseUnconfirmedBinding = () => {
+    if (readOnlyAffinity || !oauthBinding?.sessionKey) return;
+    const routing = anthropicRoutingFor(oauthBinding.instance);
+    if (oauthBinding.snapshot.accountId !== initialOAuthAccountId) {
+      routing.releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, oauthBinding.snapshot.accountId);
+    }
+    if (initialOAuthAccountId) routing.releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
+  };
   const spendTracker = sendBudget ? undefined : attachRequestSpendTracker(req, logCtx);
   const physicalBudget = sendBudget ?? createInferenceSendBudget(req, logCtx);
   // Observe-only spend is already booked by the tracker; count billing sends without booking again.
@@ -752,6 +761,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
     retainedRequest.request = initialRequest;
     retainRequest(initialRequest);
   } catch (error) {
+    releaseUnconfirmedBinding();
     releaseRetainedRequest();
     cleanupAbort();
     upstream.abort();
@@ -960,7 +970,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
                   && credentialGeneration(current.credential) === snapshot.generation
                   && current.credential.accountId === providerAccountUuid) {
                   bindAnthropicRefusalCredentialForSend(dispatched, sendOwner, providerAccountUuid);
-                  recordAnthropicAccountQuotaFromHeadersForInstance(nativeInstance!, snapshot.accountId, dispatched.headers, writerGeneration, dispatched.status, route.modelId, snapshot.generation);
+                  recordAnthropicAccountQuotaFromHeadersForInstance(nativeInstance!, snapshot.accountId, dispatched.headers, writerGeneration, dispatched.status, route.modelId, snapshot.generation, !isCountTokens);
                   if (dispatched.ok && !current.paused && recordDetour && sessionKey) {
                     anthropicRoutingFor(sendingBinding.instance).confirmAnthropicSessionAffinity(sessionKey, snapshot.accountId, Date.now(), route.modelId, claudeAgentId);
                   }
@@ -997,15 +1007,6 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
     try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
   };
 
-  const initialOAuthAccountId = oauthBinding?.snapshot.accountId;
-  const releaseUnconfirmedBinding = () => {
-    if (readOnlyAffinity || !oauthBinding?.sessionKey) return;
-    const routing = anthropicRoutingFor(oauthBinding.instance);
-    if (oauthBinding.snapshot.accountId !== initialOAuthAccountId) {
-      routing.releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, oauthBinding.snapshot.accountId);
-    }
-    if (initialOAuthAccountId) routing.releaseUnconfirmedAnthropicSessionAffinity(oauthBinding.sessionKey, initialOAuthAccountId);
-  };
   let response: Response;
   try {
     response = await send();

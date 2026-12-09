@@ -27,6 +27,9 @@ import { clearComboRecallForTests } from "../../src/server/responses/combo-sessi
 import * as familyQuota from "../../src/oauth/anthropic-model-quota";
 import { anthropicRoutingFor, anthropicSessionAffinitySizeForTests, bindAnthropicSessionAffinity, resetAnthropicSessionAffinityConfirmed } from "../../src/oauth/anthropic-routing";
 import { NativeOAuthSelectionChangedError, nativeOAuthBindingIsCurrent, resolveNativeOAuthBinding } from "../../src/server/messages-native-oauth";
+import { handleNativeMessages } from "../../src/server/messages-native";
+import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { routeModel } from "../../src/router";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
 import { setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
@@ -1923,5 +1926,34 @@ describe("strict Messages OAuth public HTTP transport", () => {
     const sonnetFollow = await post("/v1/messages", raw, undefined, sessionHeaders);
     expect(sonnetFollow.status).toBe(200); await sonnetFollow.arrayBuffer();
     expect(captured[2]!.headers.get("authorization")).toBe(`Bearer ${credential(2).access}`);
+  });
+
+  test("strict OAuth rolls back unconfirmed whole-session Fable move when buildActiveRequest refuses pre-send", async () => {
+    const ids = await seed(2);
+    const sid = "pre-send-refusal-rollback";
+    bindAnthropicSessionAffinity(sid, ids[0]!, Date.now());
+    setCachedProviderAccountQuotaForTests("anthropic", ids[0]!, {
+      fiveHourPercent: 20, weeklyPercent: 30,
+      customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+    });
+    setCachedProviderAccountQuotaForTests("anthropic", ids[1]!, { fiveHourPercent: 10, weeklyPercent: 10 });
+    await launch(() => new Response(answer), cfg => {
+      cfg.anthropicAccountPool = { enabled: true, strategy: "quota", autoSwitchThreshold: 80 };
+      cfg.providers.anthropic!.models = ["claude-sonnet-4-5", "claude-fable-5-2"];
+    });
+    const refusal = await handleNativeMessages({
+      req: new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "content-type": "application/json", "x-claude-code-session-id": sid },
+      }),
+      config, logCtx: { model: "claude-fable-5-2", provider: "anthropic" },
+      route: routeModel(config, "claude-fable-5-2"),
+      body: { model: "claude-fable-5-2", max_tokens: 64, stream: false, messages: [{ role: "user", content: "hi" }] },
+      requestedModel: "claude-fable-5-2", translatorBudget: createTranslatorBudget({ maxTurnBytes: 64 }), sessionKey: sid,
+    });
+    expect(refusal.status).toBe(413);
+    expect(await refusal.text()).toContain("translation_buffer_limit");
+    expect(captured).toHaveLength(0);
+    expect(anthropicRoutingFor("anthropic").resolveAnthropicAccountForSession(sid, config, Date.now(), null, "claude-sonnet-4-5"))
+      .toMatchObject({ accountId: ids[0]!, reason: "affinity" });
   });
 });

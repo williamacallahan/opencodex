@@ -183,6 +183,7 @@ export async function resolveNativeOAuthBindingForInstance(
     const recoveryAccountId = attempt === 0 && options.candidateAccountId && recoverySelectionMatches && recoveryRouteMatches
       ? options.candidateAccountId : undefined;
     const detourAgentId = options.detourAgentId || undefined;
+    const useSubagentFamily = options.readOnlyAffinity === true && options.ignoreFamilyAffinity !== true;
     const routingOpts = options.readOnlyAffinity
       ? {
           readOnly: true,
@@ -200,7 +201,7 @@ export async function resolveNativeOAuthBindingForInstance(
     const proposed: AnthropicAccountSelection = dispatchSelection
       ?? routing.resolveAnthropicAccountForSession(
         sessionKey, config, Date.now(), routeDecision, model,
-        { readOnly: true, ...(options.readOnlyAffinity && options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : { ignoreFamilyAffinity: true }) },
+        { readOnly: true, ...(useSubagentFamily ? (options.allowFamilyAffinityBind ? { allowFamilyAffinityBind: true } : {}) : { ignoreFamilyAffinity: true }) },
       );
     const accountId = recoveryAccountId ?? dispatchSelection!.accountId;
     if (!selection) continue;
@@ -219,10 +220,9 @@ export async function resolveNativeOAuthBindingForInstance(
     const detours = routing.isAnthropicAccountPoolEnabled(config)
       && (proposed.detour === true
         || (recoveryAccountId !== undefined && accountId !== proposed.accountId
-          && (options.readOnlyAffinity === true || proposed.reason === "manual"))
+          && (options.readOnlyAffinity === true || (proposed.reason === "manual" && options.previousAccountId !== undefined)))
         || (proposed.reason === "affinity" && proposed.accountId !== accountId));
-    const skipStoreCommit = options.readOnlyAffinity === true || retainsAffinity || retriesSameAccount
-      || (detours && proposed.reason !== "round-robin" && proposed.reason !== "manual");
+    const skipStoreCommit = options.readOnlyAffinity === true || retainsAffinity || retriesSameAccount || detours;
     const committed = skipStoreCommit ? selection : await commitOAuthAccountSelection(instance, candidate.accountId, {
       expectedSelection: selection,
       expectedCredentialGeneration: candidate.generation,
@@ -241,6 +241,7 @@ export async function resolveNativeOAuthBindingForInstance(
         config, sessionKey, model, routeDecision,
         reason: accountId === proposed.accountId ? proposed.reason : undefined,
         intent: detours ? "serve" : "place",
+        ignoreFamilyAffinity: true,
         familyAffinityBind: proposed.familyAffinityBind === true,
         expectedCredentialGeneration: candidate.generation,
       })) continue;
@@ -300,7 +301,7 @@ export async function resolveNativeOAuthBindingForInstance(
             }
           }
         }
-        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}), ...(options.readOnlyAffinity && options.allowFamilyAffinityBind ? { subagentFamily: true } : {}) };
+        const binding: NativeOAuthBinding = { instance, routeTarget, selection: committed, snapshot: candidate, providerAccountUuid: row.credential.accountId, routeDecision, sessionKey, model, config, manualSelectionGeneration, affinityResetGeneration, affinityMove, affinityReason, ...(poolMove ? { poolMove } : {}), ...(requiresAffinity ? { requiresAffinity: true } : {}), ...(retriesSameAccount ? { sameAccountRetry: true } : {}), ...(useSubagentFamily ? { subagentFamily: true } : {}) };
         if (nativeOAuthBindingIsCurrent(binding)) {
           if (sessionKey) {
             if (skipStoreCommit && allowFamilyBind && model && (!options.readOnlyAffinity || options.allowFamilyAffinityBind)) {

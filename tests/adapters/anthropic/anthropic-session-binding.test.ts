@@ -8,11 +8,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
 import { resolveNativeOAuthBindingForInstance } from "../../../src/server/messages-native-oauth";
+import { handleResponses } from "../../../src/server/responses";
+import { clearResponseStateForTests, flushResponseState } from "../../../src/responses/state";
+import { saveConfig } from "../../../src/config";
+import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
 import { captureOAuthAccountSelection, getAccountCredential, getAccountSet, saveAccountCredential, saveCredential, setActiveAccount, upsertCredentialByEmailSlot, upsertCredentialByIdentity } from "../../../src/oauth/store";
 import {
   anthropicRoutingFor, bindAnthropicSessionAffinity, clearAnthropicAccountPoolState, promoteAnthropicActiveAccount,
-  recordAnthropicAccount429, resolveAnthropicAccountForSession, type AnthropicCommitIntent,
+  recordAnthropicAccount429, resetAnthropicRoutingForManualSelection, resolveAnthropicAccountForSession, type AnthropicCommitIntent,
 } from "../../../src/oauth/anthropic-routing";
+import { clearPoolRotationState } from "../../../src/codex/pool-rotation";
+import { rotateAnthropicAccountOn429 } from "../../helpers/anthropic-shared-quota";
 import { anthropicRatePauseUntil } from "../../../src/oauth/anthropic-rate-limit-policy";
 import { flushAnthropicSessionAffinity } from "../../../src/oauth/anthropic-session-affinity-store";
 import { resolveAnthropicModelRoute, type AnthropicRouteDecision } from "../../../src/oauth/anthropic-model-routes";
@@ -37,6 +43,7 @@ afterEach(async () => {
   clock = undefined;
   await flushAnthropicSessionAffinity();
   clearAnthropicAccountPoolState();
+  clearPoolRotationState();
   clearAccountQuotaCache();
   if (originalHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = originalHome;
@@ -697,4 +704,209 @@ test("strategy quota reroutes parent session off Fable-exhausted seat to highest
   expect(parentBinding.poolMove).toEqual({ fromAccountId: a!, cause: "pool_usage_limit" });
   expect(resolveAnthropicAccountForSession(SESSION, config, now + 4, null, "claude-sonnet-4-5"))
     .toMatchObject({ accountId: c!, reason: "affinity" });
+});
+
+test("strict subagent count_tokens preserves bound family seat without 409 while parent count_tokens ignores familyRows", async () => {
+  const [a, b, c] = await seed(3);
+  const config = poolConfig({ enabled: true, strategy: "quota", autoSwitchThreshold: 80, quotaWindow: "max-utilization" });
+  config.providers.anthropic!.models = ["claude-sonnet-4-5", "claude-fable-5-2"];
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(SESSION, a!, now);
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 30,
+    customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10, weeklyPercent: 20 });
+  setCachedProviderAccountQuotaForTests("anthropic", c!, { fiveHourPercent: 10, weeklyPercent: 10 });
+  routing.bindAnthropicFamilyAffinity(SESSION, "claude-fable-5-2", b!, now + 1);
+
+  const subCount = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-fable-5-2", readOnlyAffinity: true, allowFamilyAffinityBind: false,
+  });
+  expect(subCount.snapshot.accountId).toBe(b!);
+  expect(subCount.subagentFamily).toBe(true);
+  expect(subCount.requiresAffinity).toBe(true);
+
+  const parentCount = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-fable-5-2", readOnlyAffinity: true, allowFamilyAffinityBind: false, ignoreFamilyAffinity: true,
+  });
+  expect(parentCount.snapshot.accountId).toBe(c!);
+  expect(parentCount.subagentFamily).toBeUndefined();
+});
+
+test("clearAnthropicSessionAffinityForAccount restores valid prior base binding and blocks replaced loginFence or cleared A", async () => {
+  const [a, b] = await seed(2);
+  const config = poolConfig({ enabled: true, strategy: "quota", autoSwitchThreshold: 80 });
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+
+  // Case 1: B fails via clearAnthropicSessionAffinityForAccount(B) -> restores confirmed A.
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(SESSION, a!, now);
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 30,
+    customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "place" })).not.toBeNull();
+  routing.clearAnthropicSessionAffinityForAccount(b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 1, null, "claude-sonnet-4-5"))
+    .toMatchObject({ accountId: a!, reason: "affinity" });
+
+  // Case 2: Re-login of A updates A's loginFence, so clearing unconfirmed B does NOT reattach to A's new login.
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "place" })).not.toBeNull();
+  await saveCredential("anthropic", {
+    access: "binding-access-a-relogin", refresh: "binding-refresh-a-relogin",
+    expires: now + 3_600_000, accountId: "binding-account-0",
+  });
+  routing.clearAnthropicSessionAffinityForAccount(b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 2, null, "claude-sonnet-4-5").reason).not.toBe("affinity");
+
+  // Case 3: Clearing A while unconfirmed B is pending strips previousBinding so later failure on B cannot restore A.
+  const sess2 = `${SESSION}-cleared-a`;
+  expect(await promoteAnthropicActiveAccount(a!, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: sess2, model: "claude-sonnet-4-5", intent: "place",
+  })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(sess2, a!, now + 3);
+  expect(await promoteAnthropicActiveAccount(b!, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: sess2, model: "claude-fable-5-2", intent: "place",
+  })).not.toBeNull();
+  routing.clearAnthropicSessionAffinityForAccount(a!);
+  expect(routing.releaseUnconfirmedAnthropicSessionAffinity(sess2, b!)).toBe(true);
+  expect(resolveAnthropicAccountForSession(sess2, config, now + 4, null, "claude-sonnet-4-5").reason).not.toBe("affinity");
+});
+
+test("Responses non-2xx and thrown upstream errors roll back unconfirmed whole-session move back to prior confirmed account", async () => {
+  const releaseSpendHome = acquireOwnedSpendHome();
+  try {
+    const [a, b] = await seed(2);
+    const now = Date.now();
+    const routing = anthropicRoutingFor("anthropic");
+    let mode: "500" | "throw" = "500";
+    const config = poolConfig({ enabled: true, strategy: "quota", autoSwitchThreshold: 80 });
+    config.providers.anthropic = {
+      adapter: "anthropic", baseUrl: "https://anthropic-binding.test", authMode: "oauth",
+      models: ["claude-sonnet-4-5", "claude-fable-5-2"],
+      fetch: (async () => {
+        if (mode === "throw") throw new Error("synthetic network failure");
+        return Response.json({ type: "error", error: { type: "api_error", message: "boom" } }, { status: 500 });
+      }) as unknown as typeof fetch,
+    } as typeof config.providers.anthropic & { fetch: typeof fetch };
+    saveConfig(config);
+
+    expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+    routing.confirmAnthropicSessionAffinity(SESSION, a!, now);
+    setCachedProviderAccountQuotaForTests("anthropic", a!, {
+      fiveHourPercent: 20, weeklyPercent: 30,
+      customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+    });
+    setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 10, weeklyPercent: 10 });
+
+    const req = () => new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-claude-code-session-id": SESSION },
+      body: JSON.stringify({ model: "anthropic/claude-fable-5-2", input: "hi", stream: false }),
+    });
+    const res500 = await handleResponses(req(), config, { model: "claude-fable-5-2", provider: "anthropic" });
+    expect(res500.status).toBe(500);
+    expect(resolveAnthropicAccountForSession(SESSION, config, now + 1, null, "claude-sonnet-4-5"))
+      .toMatchObject({ accountId: a!, reason: "affinity" });
+
+    mode = "throw";
+    const resThrow = await handleResponses(req(), config, { model: "claude-fable-5-2", provider: "anthropic" });
+    expect(resThrow.ok).toBe(false);
+    expect(resThrow.status).toBeGreaterThanOrEqual(500);
+    expect(resolveAnthropicAccountForSession(SESSION, config, now + 2, null, "claude-sonnet-4-5"))
+      .toMatchObject({ accountId: a!, reason: "affinity" });
+  } finally {
+    await flushResponseState();
+    clearResponseStateForTests();
+    releaseSpendHome();
+  }
+});
+
+test("parent recovery honors eligible manualPreference, preserves fallback manualPreference, and skips RR detour store commit", async () => {
+  clearPoolRotationState();
+  const [a, b, c] = await seed(3);
+  const config = poolConfig({ enabled: true, strategy: "round-robin", autoSwitchThreshold: 80, stickyLimit: 1 });
+  const now = Date.now();
+  const routing = anthropicRoutingFor("anthropic");
+
+  // Confirm SESSION on `a`, then set manualPreference -> `c`.
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(SESSION, a!, now);
+  await setActiveAccount("anthropic", c!);
+  resetAnthropicRoutingForManualSelection(c!);
+
+  // 429 recovery picks eligible manualPreference `c` over sibling `b`, and non-manual fallback `b` skips store commit.
+  expect(rotateAnthropicAccountOn429(config, a!, "30", SESSION)).toBe(c!);
+  await setActiveAccount("anthropic", c!);
+  resetAnthropicRoutingForManualSelection(c!);
+  const binding = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: SESSION, model: "claude-sonnet-4-5", candidateAccountId: b!, previousAccountId: a!,
+    expectedRecoverySelection: captureOAuthAccountSelection("anthropic"), expectedRecoveryRouteDecision: null,
+  });
+  expect(binding.snapshot.accountId).toBe(b!);
+  expect(captureOAuthAccountSelection("anthropic")?.accountId).toBe(c!);
+  expect(resolveAnthropicAccountForSession("unbound-manual-check", config, now + 1)).toMatchObject({ accountId: c!, reason: "manual" });
+});
+
+test("round-robin transient detour skips store commit and does not advance the RR ring", async () => {
+  clearPoolRotationState();
+  const [a, , c] = await seed(3);
+  const config = poolConfig({ enabled: true, strategy: "round-robin", autoSwitchThreshold: 80, stickyLimit: 1 });
+  const now = Date.now();
+  expect(await promoteAnthropicActiveAccount(c!, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: "consume-manual", model: "claude-sonnet-4-5", intent: "place",
+  })).not.toBeNull();
+  expect(await promoteAnthropicActiveAccount(a!, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: "seed-rr-cursor", model: "claude-sonnet-4-5", reason: "round-robin", intent: "place",
+  })).not.toBeNull();
+  const expectedNext = resolveAnthropicAccountForSession("peek-next-rr", config, now + 1, null, "claude-sonnet-4-5", { readOnly: true }).accountId;
+  bindAnthropicSessionAffinity("rr-detour-session", a!, now + 1);
+  recordAnthropicAccount429(config, a!, "30", now + 1);
+  const detour = await resolveNativeOAuthBindingForInstance("anthropic", config, {
+    sessionKey: "rr-detour-session", model: "claude-sonnet-4-5",
+  });
+  expect(detour.snapshot.accountId).not.toBe(a!);
+  expect(captureOAuthAccountSelection("anthropic")?.accountId).toBe(a!);
+  expect(resolveAnthropicAccountForSession("peek-next-rr", config, now + 2, null, "claude-sonnet-4-5", { readOnly: true }).accountId).toBe(expectedNext);
+});
+
+test("parent intent serve recovery binds base past surviving subagent familyRows, and unconfirmed rollback preserves familyRows/detourOrigins", async () => {
+  const [a, b, c] = await seed(3);
+  const config = poolConfig({ enabled: true, strategy: "quota", autoSwitchThreshold: 80 });
+  const now = Date.now();
+  const routing = anthropicRoutingFor("anthropic");
+  expect(await commitFor(a!, config, { model: "claude-sonnet-4-5", intent: "place" })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(SESSION, a!, now);
+  routing.bindAnthropicFamilyAffinity(SESSION, "claude-fable-5-2", c!, now);
+  routing.recordAnthropicDetourOrigin(SESSION, a!, c!, "pool_transient_detour", "claude-sonnet-4-5", now, "agent-detour");
+
+  // Unconfirmed move `a -> b` then rollback preserves both subagent familyRows (`c`) and detourOrigins (`c -> a`) until 2xx confirmation.
+  setCachedProviderAccountQuotaForTests("anthropic", a!, {
+    fiveHourPercent: 20, weeklyPercent: 30, customWindows: [{ label: "Fable", scope: "model", percent: 100 }],
+  });
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "place" })).not.toBeNull();
+  expect(routing.releaseUnconfirmedAnthropicSessionAffinity(SESSION, b!)).toBe(true);
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 1, null, "claude-fable-5-2", { readOnly: true })).toMatchObject({ accountId: c!, reason: "affinity" });
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 1, null, "claude-sonnet-4-5", {
+    readOnly: true, recordDetour: true, detourAgentId: "agent-detour",
+  })).toMatchObject({ accountId: a!, poolMove: { fromAccountId: c!, cause: "pool_transient_detour" } });
+
+  // Confirmed 2xx clears stale familyRows/detourOrigins; afterwards clearAnthropicSessionAffinityForAccount(a) + ignoreFamilyAffinity binds serve recovery -> b.
+  expect(await commitFor(b!, config, { model: "claude-fable-5-2", intent: "place" })).not.toBeNull();
+  routing.confirmAnthropicSessionAffinity(SESSION, b!, now + 2, "claude-fable-5-2");
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 3, null, "claude-fable-5-2", { readOnly: true }).accountId).toBe(b!);
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 3, null, "claude-sonnet-4-5", {
+    readOnly: true, recordDetour: true, detourAgentId: "agent-detour",
+  }).poolMove).toBeUndefined();
+
+  routing.bindAnthropicFamilyAffinity(SESSION, "claude-fable-5-2", c!, now + 3);
+  routing.clearAnthropicSessionAffinityForAccount(b!);
+  expect(await promoteAnthropicActiveAccount(a!, captureOAuthAccountSelection("anthropic"), {
+    config, sessionKey: SESSION, model: "claude-fable-5-2", intent: "serve", ignoreFamilyAffinity: true,
+  })).not.toBeNull();
+  expect(resolveAnthropicAccountForSession(SESSION, config, now + 4, null, "claude-sonnet-4-5")).toMatchObject({ accountId: a!, reason: "affinity" });
 });

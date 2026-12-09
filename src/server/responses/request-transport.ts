@@ -241,6 +241,7 @@ export async function prepareResponsesTransport(
   let oauth401ReplayAttempted = false;
   let replayOAuthCredentialSnapshot: Pick<OAuthAccessSnapshot, "accountId" | "generation"> | undefined;
   let anthropicPoolAccountId: string | null = null;
+  let initialAnthropicPoolAccountId: string | null = null;
   let anthropicPoolFailovers = 0;
   let anthropicRouteDecision: AnthropicRouteDecision | null = null;
   let settledAnthropicSelection: AnthropicAccountSelection | undefined;
@@ -330,7 +331,7 @@ export async function prepareResponsesTransport(
         if (anthropicInstance) anthropicRouteDecision = currentAnthropicRouteDecision();
         if (anthropicInstance !== undefined && !retainsAffinity && !anthropicRouting!.commitAnthropicSelectionRouting(
           candidate.accountId, oauthSelection, committed,
-          { config, sessionKey: anthropicSessionKey, reason: anthropicReason, intent, familyAffinityBind: anthropicSelection?.familyAffinityBind === true, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId },
+          { config, sessionKey: anthropicSessionKey, reason: anthropicReason, intent, ignoreFamilyAffinity: true, familyAffinityBind: anthropicSelection?.familyAffinityBind === true, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId },
         )) return null;
         oauthSelection = committed;
         servingOAuthSnapshot = candidate;
@@ -1243,6 +1244,7 @@ export async function prepareResponsesTransport(
         const admitted = await commitResolvedOAuthSelection(await anthropicRouting!.getAnthropicPoolAccessSnapshot(selection.accountId), { proactive: true, anthropicReason: selection.reason, anthropicSelection: selection, intent: selection.detour ? "serve" : "place" });
         if (!admitted) return markProxyError(formatErrorResponse(409, "conflict_error", "OAuth account selection changed; retry the request"));
         anthropicPoolAccountId = admitted.accountId;
+        initialAnthropicPoolAccountId = admitted.accountId;
         if (anthropicRouteDecision) console.info(`[${anthropicInstance}-pool] route:#${anthropicRouteDecision.position} ${selection.reason}`);
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
         logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
@@ -1384,6 +1386,7 @@ export async function prepareResponsesTransport(
         // are proactive and stay behind anthropicAccountPool.enabled.
         if (anthropicInstance !== undefined && anthropicRouting!.hasAnthropicFailoverQuorum()) {
           anthropicPoolAccountId = resolved.accountId;
+          initialAnthropicPoolAccountId ??= resolved.accountId;
         }
         // Captured beside the account it fences, so the two can never disagree.
         if (hasPassiveAccountQuota(route.providerName)) {
@@ -1693,6 +1696,15 @@ export async function prepareResponsesTransport(
     recoverAutoPausedSelection,
     bindKeyUsageFromBridge,
     anthropicSessionKey,
+    releaseUnconfirmedAnthropicAffinity(): void {
+      if (!anthropicInstance || !anthropicSessionKey || !anthropicRouting) return;
+      if (anthropicPoolAccountId && anthropicPoolAccountId !== initialAnthropicPoolAccountId) {
+        anthropicRouting.releaseUnconfirmedAnthropicSessionAffinity(anthropicSessionKey, anthropicPoolAccountId);
+      }
+      if (initialAnthropicPoolAccountId) {
+        anthropicRouting.releaseUnconfirmedAnthropicSessionAffinity(anthropicSessionKey, initialAnthropicPoolAccountId);
+      }
+    },
     isPassthrough,
   };
 }
