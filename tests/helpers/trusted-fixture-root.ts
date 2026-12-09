@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { repoPath } from "./repo-root";
 
@@ -22,7 +23,7 @@ export const TRUSTED_FIXTURE_DIR_ENV = "OPENCODEX_TEST_TRUSTED_FIXTURE_DIR";
 /**
  * Ordered candidates, each a dedicated subdirectory: an explicit override, the temp dir
  * (a private per-user dir on macOS, but 1777 `/tmp` on most Linux hosts, which the rule
- * rejects), the per-user runtime dir when the host provides one, then the checkout's sibling `.tmp`.
+ * rejects), the per-user runtime dir when the host provides one (skipped when mounted noexec), the per-user cache dir, then the checkout's sibling `.tmp`.
  */
 export function fixtureBaseCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
   const candidates: string[] = [];
@@ -31,6 +32,7 @@ export function fixtureBaseCandidates(env: NodeJS.ProcessEnv = process.env): str
   candidates.push(join(tmpdir(), "opencodex-path-bun-fixtures"));
   const runtimeDir = env.XDG_RUNTIME_DIR;
   if (runtimeDir && isAbsolute(runtimeDir)) candidates.push(join(runtimeDir, "opencodex-path-bun-fixtures"));
+  candidates.push(join(env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME) ? env.XDG_CACHE_HOME : join(env.OCX_REAL_HOME ?? homedir(), ".cache"), "opencodex-path-bun-fixtures"));
   candidates.push(join(dirname(repoPath()), ".tmp", "path-bun-fixtures"));
   return candidates;
 }
@@ -59,6 +61,16 @@ export function untrustedFixtureAncestor(path: string, uid: number | undefined =
   return null;
 }
 
+/** Fixtures copy a real Bun into the root and run it, so a noexec mount (a tmpfs `$XDG_RUNTIME_DIR`) cannot host one. */
+function canExecuteFrom(root: string): boolean {
+  const probe = join(root, "exec-probe");
+  writeFileSync(probe, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  chmodSync(probe, 0o700);
+  const result = spawnSync(probe, { stdio: "ignore" });
+  rmSync(probe, { force: true });
+  return result.error === undefined && result.status === 0;
+}
+
 /**
  * A fresh private directory under the first usable trusted candidate. A candidate that passes
  * the walk but cannot be created (a read-only parent, say) is recorded and skipped.
@@ -77,7 +89,13 @@ export function trustedFixtureRoot(prefix: string, candidates: string[] = fixtur
       mkdirSync(base, { recursive: true, mode: 0o700 });
       const after = untrustedFixtureAncestor(base);
       if (after) { rejected.push(`${base}: ${after}`); continue; }
-      return realpathSync.native(mkdtempSync(join(base, prefix)));
+      const root = realpathSync.native(mkdtempSync(join(base, prefix)));
+      if (!canExecuteFrom(root)) {
+        rmSync(root, { recursive: true, force: true });
+        rejected.push(`${base}: mounted noexec`);
+        continue;
+      }
+      return root;
     } catch (error) {
       rejected.push(`${base}: cannot create (${(error as NodeJS.ErrnoException).code ?? String(error)})`);
     }

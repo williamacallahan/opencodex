@@ -32,6 +32,7 @@ mock.module("node:dns/promises", () => ({ lookup: lookupMock }));
 const { buildModelsRequest } = await import("../../src/oauth");
 const { providerOutboundGet, ProviderOutboundPolicyError } = await import("../../src/lib/provider-outbound");
 const { isRegistryModelDiscoveryUrl } = await import("../../src/providers/model-discovery");
+const { resetDestinationDnsCacheForTests } = await import("../../src/lib/destination-policy");
 const { PROXY_ENV_KEYS } = await import("../../src/lib/proxy-env");
 const { gatherRoutedModels, clearGatherRoutedModelsInflight } = await import("../../src/codex/catalog/provider-fetch");
 const { clearModelCache, clearProviderDiscoveryStatus, getProviderDiscoveryStatus } = await import("../../src/codex/model-cache");
@@ -77,6 +78,7 @@ afterEach(() => {
   }
   globalThis.fetch = originalFetch;
   lookupMock.mockReset();
+  resetDestinationDnsCacheForTests();
   clearModelCache("command-code");
   clearProviderDiscoveryStatus("command-code");
   clearModelCache("nebius");
@@ -204,6 +206,7 @@ describe("command-code OAuth discovery under Clash/Mihomo fake-IP DNS", () => {
   test("loopback / RFC1918 / metadata / link-local companions stay rejected", async () => {
     clearProxyEnv();
     for (const address of ["127.0.0.1", "10.0.0.5", "192.168.1.50", "169.254.169.254", "169.254.10.20"]) {
+      resetDestinationDnsCacheForTests();
       lookupMock.mockResolvedValueOnce([
         { address: "198.18.0.29", family: 4 },
         { address, family: 4 },
@@ -354,6 +357,7 @@ describe("command-code OAuth discovery under Clash/Mihomo fake-IP DNS", () => {
     );
     expect(accepted.status).toBe(200);
 
+    resetDestinationDnsCacheForTests();
     lookupMock.mockResolvedValueOnce([{ address: "::ffff:0:5db8:d822", family: 6 }]);
     await expect(providerOutboundGet(
       "command-code",
