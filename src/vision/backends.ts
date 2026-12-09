@@ -20,7 +20,7 @@
 import type { OcxConfig } from "../types";
 import type { SidecarAuthState } from "../sidecar/auth";
 import { listOpenAiForwardSidecarCandidates } from "../providers/openai-sidecar";
-import type { VisionCandidateModel, VisionSidecarBackend } from "./eligibility";
+import { BASELINE_VISION_MODELS, type VisionCandidateModel, type VisionSidecarBackend } from "./eligibility";
 
 export interface VisionBackendDescriptor {
   backend: VisionSidecarBackend;
@@ -48,7 +48,7 @@ export const VISION_BACKENDS: readonly VisionBackendDescriptor[] = [
     // the options list is a suggestion surface, not the write gate.
     isActive: (_auth, config) => listOpenAiForwardSidecarCandidates(config).length > 0,
     candidateMatch: candidate => candidate.native === true || candidate.provider === "openai",
-    baseline: "gpt-5.6-luna",
+    baseline: BASELINE_VISION_MODELS.openai,
     rank: 0,
   },
   {
@@ -58,7 +58,7 @@ export const VISION_BACKENDS: readonly VisionBackendDescriptor[] = [
     // resolved OAuth row. Same-adapter keyed rows are unreachable (see
     // visionBackendForCandidate's original stance).
     candidateMatch: (candidate, auth) => candidate.provider === auth.anthropicProviderName,
-    baseline: "claude-haiku-4-5",
+    baseline: BASELINE_VISION_MODELS.anthropic,
     rank: 1,
   },
   {

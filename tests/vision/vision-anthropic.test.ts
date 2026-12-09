@@ -255,6 +255,24 @@ describe("Anthropic vision executor", () => {
     expect(result).toEqual({ text: "first second" });
   });
 
+  test.each(["refusal", "max_tokens"])("a %s stop reason returns an error, never partial text", async (stop_reason) => {
+    const out = await parseAnthropicVisionSSE(sseResponse([
+      { type: "content_block_delta", delta: { type: "text_delta", text: "partial" } },
+      { type: "message_delta", delta: { stop_reason } },
+      { type: "message_stop" },
+    ]));
+    expect(out).toEqual({ text: "", error: "anthropic vision sidecar produced an incomplete description" });
+  });
+
+  test.each(["end_turn", "stop_sequence"])("a %s stop reason keeps the description", async (stop_reason) => {
+    const out = await parseAnthropicVisionSSE(sseResponse([
+      { type: "content_block_delta", delta: { type: "text_delta", text: "done" } },
+      { type: "message_delta", delta: { stop_reason } },
+      { type: "message_stop" },
+    ]));
+    expect(out).toEqual({ text: "done" });
+  });
+
   test("an unterminated frame cannot buffer the stream without bound", async () => {
     // A sidecar that never emits a frame separator: without a cap the parser accumulates the
     // whole response in memory before it can fold anything.
