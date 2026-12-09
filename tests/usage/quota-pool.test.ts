@@ -12,6 +12,9 @@ import type { OcxConfig } from "../../src/types";
 import type { StoredAccountQuota } from "../../src/codex/quota-types";
 import { codexQuotaWindows, providerQuotaWindows, readQuotaPool } from "../../src/quota-pool/assemble";
 import { pooledWindows, type PooledAccountInput } from "../../src/quota-pool/pooled";
+import { accountHeadroom, pooledFamilyHeadroom } from "../../src/quota-pool/headroom";
+import { reportHeadroom } from "../../src/quota-pool/report-headroom";
+import type { QuotaPool, QuotaPoolAccount } from "../../src/quota-pool/contract";
 import { aggregateCodexPoolCapacity, codexCapacityWeight } from "../../src/providers/codex-capacity";
 import {
   ensureQuotaPoolIdentity,
@@ -132,6 +135,9 @@ describe("ocx.quota-pool/1 producer", () => {
               { id: "family:opus", kind: "custom", label: "Opus", usedPercent: 100, scopeModel: "family:opus",
                 resetsAt: "2026-10-24T12:00:00.000Z", source: "measured", observedAt: "2026-10-21T11:59:30.000Z", exhausted: true },
             ],
+            // Its spent 5-hour window gates every model, so the Opus scope has nothing left either.
+            remainingPercent: 0,
+            familyRemainingPercent: { "family:opus": 0 },
           }],
           // The only account is blocked by its 5-hour window: the pool is unavailable until it
           // resets, while the weekly window itself still has room.
@@ -147,6 +153,7 @@ describe("ocx.quota-pool/1 producer", () => {
                 source: "estimated", observedAt: "2026-10-21T11:59:30.000Z", exhausted: true },
             ],
             nextResetAt: "2026-10-21T13:00:00.000Z",
+            familyRemainingPercent: { "family:opus": 0 },
           },
         },
         {
@@ -160,11 +167,13 @@ describe("ocx.quota-pool/1 producer", () => {
         {
           provider: "xai",
           accounts: [
-            { provider: "xai", accountRef: "<ref>", label: expect.stringMatching(/^o[0-9a-f]{6}$/), state: "available",
+            { provider: "xai", accountRef: "<ref>", label: expect.stringMatching(/^o[0-9a-f]{6}$/), displayLabel: "p***n@example.test",
+              state: "available", remainingPercent: 58,
               windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 42, resetsAt: "2026-10-23T12:00:00.000Z",
                 source: "measured", observedAt: "2026-10-21T11:59:00.000Z", exhausted: false }] },
             // Nothing observed: unknown with no windows, never a 0% bar.
-            { provider: "xai", accountRef: "<ref>", label: expect.stringMatching(/^o[0-9a-f]{6}$/), state: "unknown", windows: [] },
+            { provider: "xai", accountRef: "<ref>", label: expect.stringMatching(/^o[0-9a-f]{6}$/), displayLabel: "p***n@example.test",
+              state: "unknown", windows: [] },
           ],
           // No provider report is held for xai: the pool comes from the account rows, and the
           // unobserved account is left out instead of averaged in as 0%.
@@ -531,5 +540,50 @@ describe("pooled windows", () => {
         ["family:opus", "family:opus", false, "2026-10-24T12:00:00.000Z"],
         ["availability:family:opus", "family:opus", true, "2026-10-21T13:00:00.000Z"],
       ]);
+  });
+});
+
+describe("capacity left per account", () => {
+  const claude = (week: number, fable: number) => providerQuotaWindows({
+    weeklyPercent: week, weeklyResetAt: NOW + 48 * HOUR, updatedAt: NOW - 60_000,
+    customWindows: [{ label: "Fable", percent: fable, resetAt: NOW + 48 * HOUR, scope: "model" }],
+  }, "measured", NOW);
+
+  test("a model scope never has more left than the account's shared window", () => {
+    // Week spent: the Fable allowance it still shows cannot be used.
+    expect(accountHeadroom("anthropic", claude(100, 40))).toEqual({ remainingPercent: 0, familyRemainingPercent: { "family:fable": 0 } });
+    expect(accountHeadroom("anthropic", claude(40, 100))).toEqual({ remainingPercent: 60, familyRemainingPercent: { "family:fable": 0 } });
+    expect(accountHeadroom("anthropic", claude(60, 20))).toEqual({ remainingPercent: 40, familyRemainingPercent: { "family:fable": 40 } });
+  });
+
+  test("Antigravity is gated by its Gemini windows, not its Claude ones", () => {
+    const windows = providerQuotaWindows({
+      updatedAt: NOW - 60_000,
+      customWindows: [{ label: "Gem (Weekly)", percent: 75, resetAt: NOW + 48 * HOUR }, { label: "Cla (Weekly)", percent: 20, resetAt: NOW + 48 * HOUR }],
+    }, "measured", NOW);
+    expect(accountHeadroom("google-antigravity", windows).remainingPercent).toBe(25);
+  });
+
+  test("the pooled scope averages routable accounts only, and the report lists them by display name", () => {
+    const account = (label: string, state: QuotaPoolAccount["state"], week: number, fable: number): QuotaPoolAccount => {
+      const windows = claude(week, fable);
+      return { provider: "anthropic", accountRef: `acct_${label}`, label: `o${label}`, displayLabel: `${label}@example.test`, state, windows,
+        ...accountHeadroom("anthropic", windows) };
+    };
+    const rows = [account("a", "available", 10, 50), account("b", "exhausted", 100, 0), account("c", "paused", 0, 0)];
+    const familyRemainingPercent = pooledFamilyHeadroom(rows.map(row => ({ eligible: row.state !== "paused", account: row })));
+    expect(familyRemainingPercent).toEqual({ "family:fable": 25 });
+    const pool: QuotaPool = {
+      schema: "ocx.quota-pool/1", producer: { version: "0", role: "hub", homeId: "home_x" }, generatedAt: new Date(NOW).toISOString(),
+      providers: [{ provider: "anthropic", accounts: rows, pooled: { windows: claude(55, 25), familyRemainingPercent: familyRemainingPercent! } }],
+    };
+    expect(reportHeadroom(pool, "anthropic")).toEqual({
+      accounts: [
+        { label: "a@example.test", remainingPercent: 90, fableRemainingPercent: 50 },
+        { label: "b@example.test", remainingPercent: 0, fableRemainingPercent: 0 },
+      ],
+      fable: { usedPercent: 75, resetAt: NOW + 48 * HOUR },
+    });
+    expect(reportHeadroom(pool, "openai")).toEqual({});
   });
 });

@@ -32,9 +32,12 @@ export const QuotaAccountSchema = z.strictObject({
   driver: nonBlank.optional(),
   accountRef: z.string().min(1),
   label: nonBlank.optional(),
+  displayLabel: nonBlank.optional(),
   plan: nonBlank.optional(),
   state: z.enum(["available", "exhausted", "paused", "reauth", "unknown"]),
   windows: z.array(QuotaWindowSchema),
+  remainingPercent: z.number().min(0).max(100).optional(),
+  familyRemainingPercent: z.record(nonBlank, z.number().min(0).max(100)).optional(),
   failure: nonBlank.optional(),
 });
 
@@ -53,6 +56,7 @@ export const QuotaPoolSchema = z.strictObject({
       windows: z.array(QuotaWindowSchema),
       headroom: z.number().optional(),
       nextResetAt: isoDateTime.optional(),
+      familyRemainingPercent: z.record(nonBlank, z.number().min(0).max(100)).optional(),
     }),
   })),
 });

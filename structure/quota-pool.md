@@ -100,6 +100,24 @@ on the percentage windows. An eligible account with no fresh evidence is not kno
 keeps the pool open, because routing would still try it. GOAT's placement reads `exhausted: true`
 as 100% used. Priority tiers, pins, affinity and credits policy are not reflected in the estimate.
 
+## Capacity left
+
+`src/quota-pool/headroom.ts` adds three optional fields, each omitted when unknown. An account's
+`remainingPercent` is 100 minus its fullest current window that gates every model it serves (no
+`scopeModel`; for Antigravity, not a Claude-family window, because its headline is the Gemini pool),
+and 0 when such a window is exhausted. `familyRemainingPercent` gives each model scope
+(`family:fable`) the smaller of that scope's own capacity left and `remainingPercent`: a scope is a
+sub-limit of its account, so an account whose shared week is spent serves none of it, however much
+of the scope's allowance it shows. `pooled.familyRemainingPercent` is the mean of that value over
+the accounts automatic routing may pick that carry the scope's reading. Windows are already current
+when these are computed (an elapsed window is dropped above), so a reading taken after a usage-limit
+reset counts.
+
+`GET /api/provider-quotas` attaches the same figures to each report for the dashboard header
+(`src/quota-pool/report-headroom.ts`): `accounts` (routable accounts by `displayLabel`, else
+`label`) and, for Anthropic, `fable` (`usedPercent` and the pooled Fable window's reset). It reads
+the pool with `readQuotaPool`, a passive read, on the dashboard's existing quota request.
+
 ## Window mapping
 
 Kinds come from the fields the existing parsers stored (`parseUpstreamQuotaHeaders`,
@@ -142,5 +160,6 @@ and never contains an email, a raw account id or a token; without the secret a r
 confirm a guessed identity against it. Deleting the file rotates `homeId` and every reference
 together when the proxy next starts; a running proxy keeps the identity it already read (and keeps
 publishing that `homeId` as its instance id). `label` is the account's existing log label (`main`, `p<hex6>`, `o<hex6>`), never an
-email or alias. `producer.role` is `runtimeRole` (`standalone` when unset) and `producer.version`
+email or alias. `displayLabel` is for display: the alias when one is set, else the masked email the
+dashboard's Accounts page shows, never an unmasked address whatever `privacy.maskEmails` says. `producer.role` is `runtimeRole` (`standalone` when unset) and `producer.version`
 is the package version. `driver` and `pooled.headroom` are not produced yet.
