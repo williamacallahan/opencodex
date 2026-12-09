@@ -74,7 +74,6 @@ const fr = {
 	'Architecture': 'Architecture',
 	'Proxy API Formats': 'Formats de l’API proxy',
 	'Management API': 'API de gestion',
-	'Dashboard': 'Tableau de bord',
 	'Contributing': 'Contribuer',
 	'Explore guides': 'Explorer les guides',
 	'Main': 'Navigation principale',
@@ -174,11 +173,6 @@ const groups: NavGroup[] = [
 	},
 ];
 
-const dashboard: NavLink = {
-	label: t('Dashboard', '대시보드', '仪表盘', 'Дашборд', 'ダッシュボード', '儀表板', 'Panel'),
-	href: `${prefix}dashboard/`,
-};
-
 // Eleven guides made the Guides panel read like a sitemap. The panel keeps
 // the six people reach for first and ends in a row that jumps to the curated
 // docs map on the landing page. That band is a selection of guide pages, not
@@ -242,9 +236,6 @@ const contributing: NavLink = {
 					</li>
 				))
 			}
-			<li class="nav-item">
-				<a class="nav-link" href={dashboard.href}>{dashboard.label}</a>
-			</li>
 			<li class="nav-item">
 				<a class="nav-link" href={contributing.href}>{contributing.label}</a>
 			</li>
@@ -366,7 +357,6 @@ const contributing: NavLink = {
 						</div>
 					</details>
 				))}
-				<a class="lp-menu-contrib" href={dashboard.href}>{dashboard.label}</a>
 				<a class="lp-menu-contrib" href={contributing.href} style={`--i:${groups.length}`}>
 					{contributing.label}
 					<span aria-hidden="true">→</span>
@@ -646,7 +636,7 @@ const contributing: NavLink = {
 	}
 
 	@media (min-width: 72rem) {
-		/* Leave room for the dashboard link and longer translated labels. */
+		/* Leave room for longer translated labels. */
 		.gh-main { padding-inline: 0.5rem 0.5625rem; }
 		.gh-count { padding-inline: 0.4375rem; min-width: 4ch; }
 		.glass-nav {
