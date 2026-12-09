@@ -30,7 +30,8 @@ prefix on the public listener only, through one dynamic-import line in
   milliseconds; it never carries the path, the body or the account. The refusal response
   carries the same request id in `x-opencodex-request-id`, so an ingress access record that
   keeps that header joins its 503 to this line instead of inferring the hop from the body
-  size or the timing.
+  size or the timing. An upload deadline also records when body reading started (null if it
+  did not) and whether the byte-budget wait, the total deadline or the chunk-idle timer ended it.
 - **What changes.** The bearer becomes a pooled account's access token. The `/agy` prefix,
   hop-by-hop fields, Host, cookies, `x-opencodex-*` and the ingress forwarding headers
   (`messagesEndToEndHeaders(…, true)`) are removed. Everything else agy sent, its own `User-Agent`
@@ -74,7 +75,10 @@ Successful `streamGenerateContent` and `generateContent` answers expose the last
 to the request log through `src/server/agy-passthrough-usage.ts`, so the request's `prompt_cache.outcome` line
 carries its prompt and cached token counts. Cloud Code Assist's counters are proto3 JSON, which omits
 `cachedContentTokenCount` at its default, so this reader records an absent counter as a measured zero; only
-a usage block it could not read leaves the cache reading unknown. Successful generation replies without
+an unread usage block or a cache count larger than the inclusive prompt count leaves the cache reading
+unknown. Partial or zeroed trailing SSE updates keep the largest counts reported so far, and a cache count
+that contradicted its prompt stays unknown until a later update reports a cache count again. Successful
+generation replies without
 usable usage carry `agy_usage_observation` to distinguish unsupported encoding or media type, an
 incomplete observation, and supported responses where no usable usage was observed. The last case
 does not by itself prove that Google omitted usage. The lane logs the RPC method as its
@@ -277,15 +281,18 @@ for the one-pass body scan (`scanAgyBody` with SIMD `Buffer.indexOf` string skip
 answers decode asynchronously via promisified `node:zlib` helpers. Caught transport errors on send and mid-stream body reads emit a single-line JSON redacted
 `[agy-passthrough] upstream failure` warning (recording `phase`, `code`, `syscall`, sanitized
 `message`, `reusedSocket`, and `elapsedMs`, omitting clean client-aborted streams); non-cancelled pre-header
-send failures return HTTP 503 while client-cancelled ones return HTTP 499. Cooled-down project
+send failures return HTTP 503 while client-cancelled ones return HTTP 499. Once a response has
+started, a forced hub drain is recorded as a shutdown, not a Google failure or a caller cancellation;
+it does not rewrite headers already sent. Cooled-down project
 owners rotate onto another healthy owner of the same project in `src/server/agy-passthrough-accounts.ts`.
 Every address the destination policy validated for the host reaches the dial through `pinnedDialOptions`
 (`src/lib/pinned-dial.ts`, shared with devin, vibe and `src/lib/pinned-http.ts`): `lookup` answers with all of them and
 `autoSelectFamily` falls back to the next on a refused or unreachable connect, so one dead IPv6 route does not fail a
 request an IPv4 address serves (`tests/lib/pinned-dial.test.ts`). A 503 resend starts from the next address in the list.
 The response streams back through a wrapper that writes the request
-log and releases the active-turn lease when the body ends or the client cancels, so a hub drain waits
-for open streams; the lease it releases is the one taken at admission, and every refusal between
+log and releases the active-turn lease when the body ends or the client cancels. Cancellation aborts
+upstream without waiting for a response observer on a separate tee branch. A hub drain waits for open
+streams; the lease released is the one taken at admission, and every refusal between
 admission and the send releases that same turn itself. A 401 from Google forces a token refresh for the
 next request.
 

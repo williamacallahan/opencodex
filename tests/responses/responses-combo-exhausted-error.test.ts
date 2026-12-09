@@ -9,9 +9,10 @@ import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
 import { createProtocolEnvelope } from "../../src/protocols/envelope";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
-import { inspectResponseLogJson } from "../../src/server/request-log";
+import { addFinalRequestLog, inspectResponseLogJson } from "../../src/server/request-log";
 import type { RequestLogContext } from "../../src/server/request-log";
 import { comboUnavailableResponse } from "../../src/server/responses/core-errors";
+import { markProxyError } from "../../src/lib/client-error-body";
 import { normalizeMessagesProxyRefusal } from "../../src/lib/messages-error-body";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
@@ -168,8 +169,64 @@ describe("combo exhaustion reports the primary's quota refusal", () => {
       expect(logCtx.upstreamError).toContain("Please reduce the length");
       expect(logCtx.attempts).toMatchObject([{ provider: "primary", status: 400, sendCount: 1 }]);
       expect(logCtx.attempts).toHaveLength(1);
+      const warnings = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        addFinalRequestLog("req-combo-hop-blocked", Date.now(), logCtx, response.status, undefined, () => {});
+        const warning = warnings.mock.calls.flat().find(line => typeof line === "string" && line.includes("upstream failure"));
+        const blockedBy = exit === "send-budget" ? "total-exhausted" : exit === "fallback-off" ? "fallback-policy" : "no-selectable-target";
+        expect(warning).toContain(`combo_preflight=skipped combo_hop_blocked=${blockedBy}`);
+        expect(warning).not.toContain("Please reduce the length");
+      } finally {
+        warnings.mockRestore();
+      }
     });
   }
+
+  test("fallback policy attributes a blocked hop to the retained failure after a scoped spend refusal", async () => {
+    const cfg = {
+      ...config,
+      providers: { ...config.providers, primary: { ...config.providers.primary!, models: ["model-primary", "model-second"] } },
+      combos: { fan: { strategy: "failover", targets: [
+        { provider: "primary", model: "model-primary" },
+        { provider: "primary", model: "model-second" },
+        { provider: "fallback", model: "model-fallback" },
+      ] } },
+      fallback: { provider: false },
+    } as unknown as OcxConfig;
+    const hosts: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      hosts.push(new URL(input instanceof Request ? input.url : String(input)).host);
+      return Response.json({ error: { message: "unavailable" } }, { status: 503 });
+    }) as typeof fetch;
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const req = request();
+    const response = await executeComboResponses(req, await req.clone().json(), "fan", cfg, logCtx, {
+      translatorBudget: createTranslatorBudget(), sendBudget: createRequestExecutionBudget(),
+    }, {
+      handleComboResponses,
+      handleResponses: async (...args) => {
+        if ((args[3]?.preParsedBody as { model?: string })?.model === "primary/model-second") {
+          return markProxyError(Response.json({ error: { code: "workflow_spend_exhausted", message: "spend limit" } }, {
+            status: 429, headers: { "x-opencodex-local-refusal": "workflow_spend_exhausted" },
+          }));
+        }
+        return handleResponses(...args);
+      },
+    });
+    expect(response.status).toBe(503);
+    expect(hosts).toEqual(["primary.example"]);
+    expect(logCtx.attempts).toMatchObject([
+      { ordinal: 1, status: 503, sendCount: 1 },
+      { ordinal: 2, status: 429, sendCount: 0 },
+    ]);
+    const warnings = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      addFinalRequestLog("req-scoped-spend-hop", Date.now(), logCtx, response.status, undefined, () => {});
+      const lines = warnings.mock.calls.flat().filter(line => typeof line === "string" && line.includes("upstream failure"));
+      expect(lines.find(line => line.includes("attempt=1 "))).toContain("combo_preflight=skipped combo_hop_blocked=fallback-policy");
+      expect(lines.find(line => line.includes("attempt=2 "))).not.toContain("combo_hop_blocked=fallback-policy");
+    } finally { warnings.mockRestore(); }
+  });
 
   test("a later fatal validation refusal overrides a retained context refusal", async () => {
     const hosts: string[] = [];

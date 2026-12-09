@@ -1,5 +1,29 @@
+import type { BudgetDenial } from "../../lib/request-execution-budget";
 import type { RequestLogContext } from "../request-log";
+import type { ComboStreamPreflightResult } from "./combo-stream-preflight";
 import { codexWsWrapperStatus, type CodexWsStageRecord, type CodexWsTerminalEvent } from "./codex-ws-wire";
+
+interface ComboAttemptEvidence {
+  preflight: ComboStreamPreflightResult["kind"] | "skipped" | "not-applicable" | "threw" | "cancelled";
+  hopBlockedBy?: BudgetDenial | "caller-cancelled" | "fallback-policy" | "continuation-owner"
+    | "child-send-budget" | "cooldown-retry-withheld" | "hard-stop" | "non-replayable" | "replacement-spent"
+    | "stored-pool-replay-spent" | "failure-policy" | "replay-incompatible" | "no-selectable-target";
+}
+
+const byAttempt = new WeakMap<object, ComboAttemptEvidence>();
+
+/** Combo decisions are request-local evidence, not historical budget or replay authority. */
+export function beginComboAttemptEvidence(attempt: NonNullable<RequestLogContext["activeAttempt"]>): ComboAttemptEvidence {
+  const evidence: ComboAttemptEvidence = { preflight: "skipped" };
+  byAttempt.set(attempt, evidence);
+  return evidence;
+}
+
+export function comboAttemptWarningSuffix(attempt: object): string {
+  const evidence = byAttempt.get(attempt);
+  if (!evidence) return "";
+  return ` combo_preflight=${evidence.preflight}${evidence.hopBlockedBy ? ` combo_hop_blocked=${evidence.hopBlockedBy}` : ""}`;
+}
 
 export const PRE_OUTPUT_CONTROL_EVENTS = new Set([
   "response.created",

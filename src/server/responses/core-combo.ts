@@ -134,7 +134,8 @@ import {
   markNativePassthroughSseResponse,
   markEagerRelaySseResponse,
 } from "../relay";
-import { preflightComboStreamResponse } from "./combo-stream-preflight";
+import { beginComboAttemptEvidence } from "./combo-stream-evidence";
+import { preflightComboStreamResponse, type ComboStreamPreflightResult } from "./combo-stream-preflight";
 import { isOwnerCapacityRefusal } from "./owner-capacity-refusal";
 import { advanceLunaLegAfterFailure, hasCallerOrdinaryLunaAuth, hasOrdinaryLunaCapacity, isReserveSeatQuotaRefusal, nativeLunaTarget, onlyReplayIncompatibleTargetsRemain, planLunaReserveLegs, portCoolingLunaOwnerBeforeDispatch, portLunaConversationTarget, portSpentLunaReasoning, portUnavailableLunaTurn, prepareLunaReplay, relayProvedNotStarted, resolveEmptyLunaReserveStart } from "./combo-luna-legs";
 import { createPoolReserveWalk, modelHasPoolReserve, type PoolCapacityIntent } from "../../codex/pool-reserve";
@@ -1175,9 +1176,11 @@ export async function executeComboResponses(
   expandInferenceSendBudget(options.sendBudget, ladderPolicy.maxTotalModelSends, ladderPolicy.baseSendAllowance);
   let comboSendScope = isRequestExecutionBudget(options.sendBudget) ? deriveSendBudgetScope(options.sendBudget, ladderPolicy) : undefined;
   const anthropicStrikeKey = options.anthropicStrikeKey ?? {};
+  let priorAttemptEvidence: ReturnType<typeof beginComboAttemptEvidence> | undefined;
+  const blockPriorHop = (reason: NonNullable<typeof priorAttemptEvidence>["hopBlockedBy"]) => { if (priorAttemptEvidence) priorAttemptEvidence.hopBlockedBy = reason; };
   try {
   while (pick) {
-    if (options.abortSignal?.aborted) return clientCancelledResponse();
+    if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return clientCancelledResponse(); }
     const firstComboTarget = comboTargetsDispatched === 0;
     const legTargetKey = targetKey(pick.target);
     if (lunaLegs && !evaluatedStrictReserve) lunaStage = legTargetKey === lunaLegs.nativeKey ? "reserve" : legTargetKey === lunaLegs.relayKey ? "relay" : "off";
@@ -1225,6 +1228,7 @@ export async function executeComboResponses(
         retryAfter: lastFailedRetryAfter ?? null,
       });
       if (!hop.ok) {
+        blockPriorHop("fallback-policy");
         if (lastFailedChildLog) adoptFailedChildLog(lastFailedChildLog);
         return restoredRefusal?.deliver() ?? hop.response;
       }
@@ -1237,8 +1241,8 @@ export async function executeComboResponses(
     const spendProvider = resolveWireProtocolOverride(targetRoute.providerName, targetRoute.modelId,
       targetRoute.provider, options.inboundWire ?? "responses", targetRoute.staticPolicy);
     const responsesWire = spendProvider.adapter === "openai-responses";
-    if (recorded?.idIssuer && (!responsesWire || spendProvider.authMode === "forward" || spendProvider.statelessResponses)) return missingPrevious();
-    if (boundTargetKey && !localExpansion && recorded?.store && !responsesWire) return unavailableOwner();
+    if (recorded?.idIssuer && (!responsesWire || spendProvider.authMode === "forward" || spendProvider.statelessResponses)) { blockPriorHop("continuation-owner"); return missingPrevious(); }
+    if (boundTargetKey && !localExpansion && recorded?.store && !responsesWire) { blockPriorHop("continuation-owner"); return unavailableOwner(); }
     const outputBudget = effectiveAzureOutputBudget(spendProvider, callerBudget);
     if (outputBudget !== callerBudget && typeof outputBudget === "number" && outputBudget > 0) {
       logCtx.spendOutputCeilingTokens = Math.trunc(outputBudget);
@@ -1268,15 +1272,10 @@ export async function executeComboResponses(
       targetKey: `${pick.target.provider}/${pick.target.model}`,
       countedExternally: true,
     });
-    if (hopDecision && !hopDecision.allowed && firstComboTarget) {
-      // A refused initial reservation authorizes no child send and has no upstream failure to return.
-      return formatErrorResponse(429, SEND_BUDGET_EXHAUSTED_CODE, "request send budget exhausted before combo dispatch");
-    }
-    else if (hopDecision && !hopDecision.allowed) {
-      // Out of budget is not this target's failure. The established exhaustion contract is to
-      // return the last real upstream answer with its status, headers and any quota body
-      // intact rather than to mint a synthetic error, and a later target only exists because
-      // an earlier one already recorded one.
+    if (hopDecision && !hopDecision.allowed) {
+      if (firstComboTarget) return formatErrorResponse(429, SEND_BUDGET_EXHAUSTED_CODE, "request send budget exhausted before combo dispatch");
+      // Keep the prior failure; a denied booking is not a send by the selected target.
+      blockPriorHop(hopDecision.reason);
       return exhaustedFailure();
     }
     if (restoredRefusal) {
@@ -1289,14 +1288,9 @@ export async function executeComboResponses(
     const initialSend = hopDecision?.allowed ? { permit: hopDecision.permit, producerOwned: false } : undefined;
     try {
     comboTargetsDispatched += 1;
-    const targetReasoningEfforts = supportedLadderFor({
-      provider: targetRoute.provider,
-      modelId: targetRoute.modelId,
-    });
+    const targetReasoningEfforts = supportedLadderFor({ provider: targetRoute.provider, modelId: targetRoute.modelId });
     const initialJevDecision = firstComboTarget ? jevDecision : undefined;
-    // `client` keeps the decision's target but not its tier: the caller and the target ladder
-    // own the wire effort, so a provider whose effort swaps the upstream model id is never
-    // re-tiered mid-session and its prompt cache survives the turn.
+    // Caller-owned effort keeps the cache on the same upstream model mid-session.
     const jevEffortApplies = initialJevDecision !== undefined && combo.jevEffortMode !== "client";
     // Native Responses can decide from the final credential; other wires get only the proven cross-owner copy.
     const lateReasoningProjection = responsesWire && (((projectStore || recorded?.idIssuer) && lunaReplay?.kind === "bound") || (localExpansion && recorded?.store)) ? "owner"
@@ -1334,10 +1328,7 @@ export async function executeComboResponses(
     }
     const childHeaders = buildComboChildHeaders(req.headers);
     if (turnRebuilt) childHeaders.delete(TURN_STATE_HEADER);
-    const childRequest = new Request(req.url, {
-      method: req.method,
-      headers: childHeaders,
-    });
+    const childRequest = new Request(req.url, { method: req.method, headers: childHeaders });
     linkRequestSessionLane(req, childRequest);
     let resolvedAuth: CodexAuthContext | undefined;
     let terminalRecorder: ((status: ResponsesTerminalStatus, httpStatusOverride?: number) => void) | undefined;
@@ -1345,10 +1336,7 @@ export async function executeComboResponses(
     const attempt = beginRequestAttempt(
       (logCtx.attempts?.length ?? 0) + 1,
       pick.target.provider,
-      // The id the child wire will actually send, not the selector the combo named. A target may
-      // be an alias, and `routeConcreteModel` above is where it becomes the provider's native id;
-      // recording the alias here would describe a request that never left (the adapter resolves
-      // the id before it reads any per-model list).
+      // Record the resolved wire id rather than the combo's alias.
       targetRoute.modelId,
       config.providers[pick.target.provider]!.adapter,
     );
@@ -1360,6 +1348,8 @@ export async function executeComboResponses(
     childLog.activeAttemptStartedAt = started;
     childLog.attempts = logCtx.attempts ??= [];
     childLog.attempts.push(attempt);
+    const previousAttemptEvidence = priorAttemptEvidence;
+    const attemptEvidence = beginComboAttemptEvidence(attempt);
     let attemptRetained = false;
     const retainCancelledAttempt = (): void => {
       if (attemptRetained) return;
@@ -1389,7 +1379,6 @@ export async function executeComboResponses(
     const { poolCooldownRevision, writerGeneration } = pick;
     let consumedChildFailure: ConsumedComboFailure | undefined;
     let preflightModelRefusal: CodexAccountModelRefusal | undefined;
-    let failedInPreflight = false;
     const callbackGate = createChildPassthroughCallbackGate({
       ...options,
       onResponseComplete: (model, store, proofs, responseId) => {
@@ -1443,6 +1432,7 @@ export async function executeComboResponses(
       throw removedSlot ?? new Error("Combo target membership ended before the cooldown retry could send");
     };
     const withheldFailure = () => {
+      if (previousAttemptEvidence) previousAttemptEvidence.hopBlockedBy = "cooldown-retry-withheld";
       childLog.attempts?.splice(childLog.attempts.indexOf(attempt), 1);
       if (lastFailedChildLog) adoptFailedChildLog(lastFailedChildLog);
       return lastFailure!;
@@ -1549,12 +1539,11 @@ export async function executeComboResponses(
       response = consumedChildFailure.response;
       if (options.recordTerminalOutcomes === false) terminalRecorder?.("failed", response.status);
     }
-    // A native Chat child reports a pre-stream failure by status before any byte, so its body
-    // is never peeked; a non-OK one takes the ordinary failure path below.
+    // Native Chat and runTurn own pre-stream classification; non-OK children use the failure path below.
+    let preflight: ComboStreamPreflightResult | undefined;
     if (response.ok && !runTurnAdapterSseResponses.has(response) && clientWireOf(response) === undefined) {
       const nativePassthrough = isNativePassthroughSseResponse(response);
       const eagerRelay = isEagerRelaySseResponse(response);
-      let preflight;
       try {
         preflight = await preflightComboStreamResponse(response, childLog, undefined, {
           signal: options.abortSignal,
@@ -1563,19 +1552,21 @@ export async function executeComboResponses(
       } catch (error) {
         callbackGate.discard();
         if (options.abortSignal?.aborted) {
+          attemptEvidence.preflight = "cancelled";
           retainCancelledAttempt();
           return clientCancelledResponse();
         }
+        attemptEvidence.preflight = "threw";
         jevPin?.forget();
         finishRequestAttempt(attempt, 502, Date.now() - started, childLog.usage);
         throw error;
       }
+      attemptEvidence.preflight = preflight.kind === "accepted" && preflight.skipped ? "not-applicable" : preflight.kind;
       if (preflight.kind === "failed") {
         callbackGate.discard();
         terminalRecorder?.(preflight.terminalStatus ?? "failed", preflight.response.status);
         response = preflight.response;
         preflightModelRefusal = preflight.codexModelRefusal;
-        failedInPreflight = true;
       } else {
         response = preflight.response;
         if (nativePassthrough) markNativePassthroughSseResponse(response);
@@ -1687,47 +1678,46 @@ export async function executeComboResponses(
     const scopedDenial = attempt.sendCount === 0 && isProxyError(failure.response)
       && (localBudgetDenial ? restoreSpendStamp !== undefined : isScopedSpendRefusal(failure.response, inboundClientThreadId));
     if (scopedDenial) restoreSpendStamp?.();
-    if (localBudgetDenial && !scopedDenial && lastFailure) { attemptRetained = true; return exhaustedFailure(); }
+    if (localBudgetDenial && !scopedDenial && lastFailure) {
+      if (previousAttemptEvidence) previousAttemptEvidence.hopBlockedBy = "child-send-budget";
+      attemptRetained = true;
+      return exhaustedFailure();
+    }
     attemptRetained = true;
-    const keepsEarlierFailure = scopedDenial && lastFailure !== null;
     if (!(scopedDenial && lastFailure)) {
       lastFailure = failure.response;
       lastFailureUpstreamCode = failure.upstreamCode;
-    }
-    toolChoiceRefusalsOnly = (toolChoiceRefusalsOnly ?? true) && isMandatoryToolChoiceRefusal(failure.response);
-    // A real target failure ends the session pin; the next turn is decided afresh (#7525).
-    jevPin?.forget();
-    // A strict Reserve refusal is this leg's own typed answer, not the ladder's quota evidence.
-    if (!quotaFailure && !scopedDenial && legIntent !== "reserve-only" && (lastFailure.status === 429 || lastFailure.status === 402)) {
-      quotaFailure = lastFailure;
-      quotaFailedChildLog = childLog;
-    }
-    if (!keepsEarlierFailure) {
+      priorAttemptEvidence = attemptEvidence;
       lastFailedChildLog = childLog;
-      // The failed child's resolved destination, so the next hop compares physical targets.
       lastFailedTarget = { provider: targetRoute.providerName, model: targetRoute.modelId };
       lastFailedRetryAfter = failure.retryAfter;
     }
+    toolChoiceRefusalsOnly = (toolChoiceRefusalsOnly ?? true) && isMandatoryToolChoiceRefusal(failure.response);
+    jevPin?.forget();
+    // Strict Reserve refusal is not ladder-wide quota evidence.
+    if (!quotaFailure && !scopedDenial && legIntent !== "reserve-only" && (lastFailure?.status === 429 || lastFailure?.status === 402)) {
+      quotaFailure = lastFailure;
+      quotaFailedChildLog = childLog;
+    }
     const hardRefusal = failure.wsPreludeVerdict && failure.wsPreludeVerdict === "hard-stop";
     if (hardRefusal && restoredRefusal) {
+      attemptEvidence.hopBlockedBy = "hard-stop";
       adoptFailedChildLog(childLog);
       return restoredRefusal.deliver();
     }
-    // A replacement that answers 200 is unmarked, and its zero-output failure only exists once
-    // preflight has rebuilt the stream as a fresh Response. A spent grant never hops: a status the
-    // client would resend becomes the refusal, and anything else reaches the client as it is.
+    // A 200 replacement is unmarked. A spent grant still stops on a later preflight failure.
     const spentReplacement = !failure.nonReplayable && comboSendScope?.ambiguousResendSpent === true;
     if (spentReplacement) {
       const settled = settleOperatorReplacement(failure.response);
       if (settled !== failure.response) {
+        attemptEvidence.hopBlockedBy = "replacement-spent";
         adoptFailedChildLog(childLog);
         return settled;
       }
     }
-    // A non-replayable failure (the answer to a spent ambiguous-reset replacement) may follow a
-    // send that already ran the turn, so no later target may receive it, whatever its status says.
-    const failureDecision = scopedDenial ? "hop" : localBudgetDenial || boundTargetKey !== undefined || hardRefusal || failure.nonReplayable || spentReplacement
-      ? "stop"
+    const hopVeto = localBudgetDenial ? "child-send-budget" : boundTargetKey !== undefined ? "continuation-owner"
+      : hardRefusal ? "hard-stop" : failure.nonReplayable ? "non-replayable" : spentReplacement ? "replacement-spent" : undefined;
+    const failureDecision = scopedDenial ? "hop" : hopVeto !== undefined ? "stop"
       : isPolicyCandidateRefusal(failure.response) ? "hop"
       : comboFailureDecision(failure.response.status, failure.classificationText, {
         hardRefusal, cyberPolicy: failure.cyberPolicy,
@@ -1772,6 +1762,7 @@ export async function executeComboResponses(
       }
       // Keep the spent Pool budget sticky even after a recovered routed child:
       // no later failure may reopen ordinary combo/native account hopping.
+      attemptEvidence.hopBlockedBy = failureDecision === "hop" ? "stored-pool-replay-spent" : hopVeto ?? "failure-policy";
       adoptFailedChildLog(childLog);
       return classifyOverflow && failureDecision === "stop" ? contextOverflowResponse() : lastFailure;
     }
@@ -1808,6 +1799,7 @@ export async function executeComboResponses(
       replayEligibilityBody = body;
     }
     if (failureDecision === "stop") {
+      attemptEvidence.hopBlockedBy = hopVeto ?? "failure-policy";
       adoptFailedChildLog(childLog);
       return classifyOverflow ? contextOverflowResponse() : lastFailure;
     }
@@ -1863,7 +1855,7 @@ export async function executeComboResponses(
     const codexLocalRefusal = isCodexAccountCooldownResponse(failure.response);
     if (lunaLegs && lunaStage === "relay" && failedTargetKey === lunaLegs.relayKey
       && !relayProvedNotStarted(childLog, attempt.sendCount)
-      && (failedInPreflight || failure.origin === "sse-preflight" || ![401, 402, 403, 429].includes(failure.response.status))) {
+      && (preflight?.kind === "failed" || failure.origin === "sse-preflight" || ![401, 402, 403, 429].includes(failure.response.status))) {
       unavailableOrdinaryTarget = lunaLegs.nativeKey;
     }
     const activeLunaLegs = lunaLegs;
@@ -1944,8 +1936,9 @@ export async function executeComboResponses(
       if (prevLunaStage === "relay" && lunaStage === "reserve" && reserveWalk) reserveWalk = createPoolReserveWalk(config);
     }
     if (!pick) {
-      if (options.abortSignal?.aborted) return clientCancelledResponse();
+      if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return clientCancelledResponse(); }
       if (onlyReplayIncompatibleTargetsRemain(combo.targets, config, attemptedTargets, payloadEligible, reasoningReplayEligible)) {
+        attemptEvidence.hopBlockedBy = "replay-incompatible";
         if (contextFailure) return exhaustedFailure();
         adoptFailedChildLog(childLog);
         return targetIncompatibleResponse();
@@ -1963,7 +1956,8 @@ export async function executeComboResponses(
         }
       }
       // Waiting or recovery may have observed cancellation after the check above.
-      if (options.abortSignal?.aborted) return clientCancelledResponse();
+      if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return clientCancelledResponse(); }
+      blockPriorHop("no-selectable-target");
     }
     } finally {
       // External receipts make release a no-op after real work. runTurn owns its asynchronous

@@ -241,6 +241,31 @@ describe("agy generation usage", () => {
     expect(answer.line).toContain("cached_tokens=120000");
   });
 
+  test("does not turn cache reads larger than the whole Google prompt into an eligible denominator", async () => {
+    reply = () => new Response(event({ ...metadata, cachedContentTokenCount: 8192 }), { headers: { "content-type": "text/event-stream" } });
+    const answer = await send();
+    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123 });
+    expect(answer.row.usage?.cachedInputTokens).toBeUndefined();
+    expect(answer.line).toContain("telemetry=missing cache_eligible=false prompt_tokens=4096 cached_tokens=0");
+  });
+
+  test("does not retain an invalid cache count across partial SSE updates", async () => {
+    const invalid = event({ promptTokenCount: 4096, candidatesTokenCount: 1, cachedContentTokenCount: 8192 });
+    const partial = event({ promptTokenCount: 16384, candidatesTokenCount: 42 });
+    reply = () => new Response(invalid + partial, { headers: { "content-type": "text/event-stream" } });
+    const missing = await send();
+    expect(missing.row.usage).toMatchObject({ inputTokens: 16384, outputTokens: 42 });
+    expect(missing.row.usage?.cachedInputTokens).toBeUndefined();
+    expect(missing.line).toContain("telemetry=missing cache_eligible=false prompt_tokens=16384 cached_tokens=0");
+
+    clearRequestLogsForTests();
+    info.mockClear();
+    reply = () => new Response(invalid + partial + event({ cachedContentTokenCount: 8192 }), { headers: { "content-type": "text/event-stream" } });
+    const valid = await send();
+    expect(valid.row.usage?.cachedInputTokens).toBe(8192);
+    expect(valid.line).toContain("telemetry=reported cache_eligible=true prompt_tokens=16384 cached_tokens=8192");
+  });
+
   test("preserves modelVersion and trailing usageMetadata across hundreds of skipped delta chunks", async () => {
     const modelChunk = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash", candidates: [{ content: { parts: [{ text: "start" }] } }] } })}\n\n`;
     const deltas = Array.from({ length: 300 }, (_, i) =>

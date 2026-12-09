@@ -14,7 +14,7 @@ import { configuredCredentials, type ConfiguredCredentials } from "./configured-
 import { codexWsWrapperStatus } from "./responses/codex-ws-wire";
 import { REQUEST_FAILURE_CAUSES, type RequestFailureCause } from "../usage/telemetry-contract";
 import type { CodexLocalRefusalNote } from "../codex/local-refusal";
-import { comboWsWarningSuffix } from "./responses/combo-stream-evidence";
+import { comboAttemptWarningSuffix, comboWsWarningSuffix } from "./responses/combo-stream-evidence";
 import type { PersistedUsageAttempt } from "../usage/log";
 import { recordUpstreamFailure } from "../lib/runtime-telemetry-store";
 
@@ -352,7 +352,7 @@ export function warnUpstreamFailures(input: {
     const refusal = input.localRefusals?.[index];
     const validCause = FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : undefined;
     recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
-    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) + comboWsWarningSuffix(attempt.codexWsStage) : ""}`);
+    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) + comboWsWarningSuffix(attempt.codexWsStage) : ""}`);
   });
 }
 

@@ -208,14 +208,14 @@ export interface SettledPassthroughBodyOptions {
   readonly source: ReadableStream<Uint8Array>;
   readonly settle: (status: number | "complete") => void;
   readonly abort: () => void;
-  readonly isAborted: () => boolean;
+  readonly abortStatus: () => 499 | 503 | undefined;
   readonly onError?: (error: unknown) => void;
   readonly onChunk?: (chunk: Uint8Array) => void;
 }
 
 /** Stream an upstream body with WHATWG pull/cancel serialization and guaranteed single settlement. */
 export function createSettledPassthroughBody(options: SettledPassthroughBodyOptions): ReadableStream<Uint8Array> {
-  const { source, settle, abort, isAborted, onError } = options;
+  const { source, settle, abort, abortStatus, onError } = options;
   const reader = source.getReader();
   let cancelled = false;
   return new ReadableStream<Uint8Array>({
@@ -224,7 +224,7 @@ export function createSettledPassthroughBody(options: SettledPassthroughBodyOpti
         const { done, value } = await reader.read();
         if (cancelled) return;
         if (done) {
-          settle("complete");
+          settle(abortStatus() ?? "complete");
           controller.close();
           return;
         }
@@ -232,9 +232,9 @@ export function createSettledPassthroughBody(options: SettledPassthroughBodyOpti
         options.onChunk?.(value);
       } catch (error) {
         if (cancelled) return;
-        const aborted = isAborted();
-        settle(aborted ? 499 : 502);
-        if (!aborted) {
+        const status = abortStatus();
+        settle(status ?? 502);
+        if (status === undefined) {
           try {
             onError?.(error);
           } catch {
@@ -244,11 +244,12 @@ export function createSettledPassthroughBody(options: SettledPassthroughBodyOpti
         controller.error(error);
       }
     },
-    async cancel(reason) {
+    cancel(reason) {
       cancelled = true;
-      settle(499);
+      settle(abortStatus() ?? 499);
       abort();
-      await reader.cancel(reason).catch(() => {});
+      // A tee waits for both branches to close. A detached observer must not hold the client open.
+      void reader.cancel(reason).catch(() => {});
     },
   });
 }

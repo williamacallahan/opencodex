@@ -376,7 +376,25 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     expect(logCtx.attempts).toHaveLength(2);
     expect(logCtx.attempts?.[0]?.status).toBe(503);
     expect(logCtx.attempts?.[1]?.provider).toBe("fallback");
-    expect(commitWarning(logCtx, response.status, "completed")).not.toContain("ws_commit_event=");
+    const warning = commitWarning(logCtx, response.status, "completed");
+    expect(warning).toContain("combo_preflight=failed");
+    expect(warning).not.toContain("combo_hop_blocked=");
+    expect(warning).not.toContain("ws_commit_event=");
+  });
+
+  test("an initially eligible fallback can become unselectable during a native WebSocket leg", async () => {
+    const cfg = comboConfig();
+    const fallback = cfg.combos!.overload!.targets[1]!;
+    FakeWebSocket.plan = [{ afterCreated: true,
+      beforeError: () => { coolComboTarget("overload", fallback, { status: 429, retryAfter: "120" }); },
+      status: 503, error: { code: "server_is_overloaded", message: "Fixture capacity notice" } }];
+    const { response, body, logCtx } = await send(cfg);
+    expect(logCtx.routeDecision?.candidates.find(candidate => candidate.provider === "fallback")?.eligible).toBe(true);
+    expect(response.status).toBe(503);
+    expect(body).toContain("server_is_overloaded");
+    expect(FakeWebSocket.instances.flatMap(socket => socket.sent)).toHaveLength(1);
+    expect(fallbackSends).toBe(0);
+    expect(commitWarning(logCtx, response.status, "failed")).toContain("combo_preflight=failed combo_hop_blocked=no-selectable-target");
   });
 
   test("Reserve accepted before an empty quota terminal does not replay through the combo", async () => {
@@ -829,6 +847,8 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     expect(FakeWebSocket.instances.flatMap(ws => ws.sent)).toHaveLength(1);
     expect(fallbackSends).toBe(0);
     const warning = commitWarning(logCtx, response.status, outcome);
+    expect(warning).toContain("combo_preflight=accepted");
+    expect(warning).not.toContain("combo_hop_blocked=");
     expect(warning).toContain(`ws_commit_event=${opener.type} ws_commit_item=${item} ws_commit_reason=${reason} ws_terminal_event=${terminal.type}`);
     expect(warning).not.toContain(commitError.error.message);
     expect(warning).not.toContain(commitResponseId);

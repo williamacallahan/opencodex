@@ -11,8 +11,10 @@ import { clearGenericFailoverHealth, rotateGenericOAuthAccountOn429 } from "../.
 import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
+import { inboundBodyBudget } from "../../src/server/inbound-body-budget";
 import { extractTopLevelJsonStringField, handleAgyPassthrough, scanAgyBody, setAgyMaxConcurrentUploadsForTests, setAgyUploadDeadlineMsForTests } from "../../src/server/agy-passthrough";
 import {
+  abortAndReleaseAllTurns,
   beginShutdownDrain,
   getActiveTurnCount,
   isDraining,
@@ -366,7 +368,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       source: lateEofSource,
       settle: status => { settleCalls.push(status); },
       abort: () => { abortCalls += 1; },
-      isAborted: () => false,
+      abortStatus: () => undefined,
       onError: () => { onErrorCalls += 1; },
     });
     const eofReader = lateEofBody.getReader();
@@ -393,7 +395,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       source: fakeAbortSource,
       settle: status => { settleCalls.push(status); },
       abort: () => { abortCalls += 1; rejectPendingRead?.(new Error("aborted upstream")); },
-      isAborted: () => true,
+      abortStatus: () => 499,
       onError: () => { onErrorCalls += 1; },
     });
     const abortReader = abortErrBody.getReader();
@@ -418,11 +420,27 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       source: errSource,
       settle: status => { settleCalls.push(status); },
       abort: () => { abortCalls += 1; },
-      isAborted: () => false,
+      abortStatus: () => undefined,
       onError: () => { throw new Error("logger blew up"); },
     });
     await expect(errBody.getReader().read()).rejects.toThrow("boom");
     expect(settleCalls).toEqual([502]);
+  });
+
+  test("downstream cancellation completes without waiting for a response observer", async () => {
+    const [delivery, observation] = new ReadableStream<Uint8Array>().tee();
+    const upstream = new AbortController();
+    const relay = createSettledPassthroughBody({
+      source: delivery, settle: () => {}, abort: () => upstream.abort(), abortStatus: () => upstream.signal.aborted ? 499 : undefined,
+    });
+    const cancelled = relay.cancel();
+    try {
+      expect(await Promise.race([cancelled.then(() => true), Bun.sleep(50).then(() => false)])).toBe(true);
+      expect(upstream.signal.aborted).toBe(true);
+    } finally {
+      await observation.cancel();
+      await cancelled;
+    }
   });
 
   test("handleAgyPassthrough logs single-line body-phase failure on premature close and nothing on clean client cancel", async () => {
@@ -496,7 +514,20 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       const serialized = String(bodyCall![0]);
       expect(serialized).not.toContain("synthetic-a-access");
       expect(serialized).not.toContain("client-body-fail-secret");
+
+      const shutdownReq = new Request(cancelReq.url, {
+        method: "POST", headers: cancelReq.headers, body: '{"project":"proj-shared"}',
+      });
+      const shutdownRes = await handleAgyPassthrough(shutdownReq, { config, draining: false });
+      const shutdownReader = shutdownRes.body!.getReader();
+      expect((await shutdownReader.read()).done).toBe(false);
+      beginShutdownDrain();
+      abortAndReleaseAllTurns();
+      await shutdownReader.read().catch(() => {});
+      await Bun.sleep(0); // The usage observer settles on the next microtask.
+      expect(getRequestLogEntries()).toContainEqual(expect.objectContaining({ status: 503, errorCode: "server_shutdown" }));
     } finally {
+      resetLifecycleDrainStateForTests();
       warnSpy.mockRestore();
       server.closeAllConnections?.();
       await new Promise<void>(resolve => server.close(() => resolve()));
@@ -982,11 +1013,29 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       const marker = "[agy-passthrough] local refusal ";
       const line = warnSpy.mock.calls.map(call => String(call[0])).find(entry => entry.startsWith(marker));
       expect(line).toBeDefined();
-      const detail = JSON.parse(line!.slice(marker.length)) as { request?: unknown; reason?: unknown; stage?: unknown };
+      const detail = JSON.parse(line!.slice(marker.length)) as {
+        request?: unknown; reason?: unknown; stage?: unknown; bodyReadStartMs?: number | null; timeoutCause?: string;
+      };
       expect(detail.reason).toBe("upload-timeout");
       // The turn was admitted before the body stalled, so the stage separates this from a drain refusal.
       expect(detail.stage).toBe("post-admission");
       expect(res.headers.get("x-opencodex-request-id")).toBe(String(detail.request));
+      expect(detail.bodyReadStartMs).toEqual(expect.any(Number));
+      expect(detail.timeoutCause).toBe("total");
+
+      const occupied = await inboundBodyBudget.acquire(inboundBodyBudget.capacity(), new AbortController().signal);
+      if (!occupied) throw new Error("could not reserve the body budget for the queue case");
+      try {
+        const queued = new Request(req.url, { method: "POST", headers: req.headers, body: '{"project":"proj-shared"}' });
+        expect((await handleAgyPassthrough(queued, { config, draining: false })).status).toBe(408);
+        const queuedLine = warnSpy.mock.calls.map(call => String(call[0])).findLast(entry => entry.startsWith(marker));
+        expect(JSON.parse(queuedLine!.slice(marker.length))).toMatchObject({
+          reason: "upload-timeout", bodyReadStartMs: null, timeoutCause: "queue",
+        });
+        expect(getActiveTurnCount()).toBe(0);
+      } finally {
+        occupied.release();
+      }
 
       // The turn capacity is reusable right after the deadline refusal.
       const ok = new Request(`http://localhost/agy/v1internal:generateContent`, {

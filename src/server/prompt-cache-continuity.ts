@@ -135,23 +135,26 @@ export class PromptCacheContinuity {
     // A lane without a Claude request shape names its subagent on the harness attribution instead.
     const key = `${turn.conversation}\0${turn.model}\0${turn.shape?.agentId ?? turn.harnessAgentId ?? ""}`;
     const previous = this.#previous.get(key);
+    const sameProvider = previous?.provider === turn.provider;
+    const sameSeat = sameProvider && previous?.account === turn.account;
+    const horizon = previous !== undefined && CHATGPT_PROVIDERS.has(previous.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
     const overlapped = previous !== undefined && turn.startedAt < previous.finishedAt;
-    const warm = previous === undefined ? 0
-      : Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
+    const expired = previous !== undefined && turn.startedAt - previous.finishedAt > horizon;
+    const rewritten = previous !== undefined && turn.promptTokens < previous.promptTokens * REWRITTEN_SHARE;
+    // Use the same eligible predecessor and held test for the verdict and for arming future losses.
+    const warm = previous && sameSeat && !overlapped && !expired && !rewritten
+      ? Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS : 0;
     const held = warm > 0 && turn.cachedTokens >= warm * HELD_SHARE;
     // Turns finish out of order: one that arrived before the remembered turn must not replace it.
     if (!previous || turn.startedAt >= previous.startedAt) {
       // Re-inserting keeps the map in recency order, so the first key is always the oldest.
-      // A cache proved on one seat does not carry to another, so only the same seat inherits it.
-      const inherited = previous !== undefined && previous.provider === turn.provider && previous.account === turn.account
-        ? previous.hasHeldCache : false;
       this.#previous.delete(key);
       this.#previous.set(key, {
         provider: turn.provider, account: turn.account, promptTokens: turn.promptTokens,
         // Both Anthropic pools cache only up to the client's breakpoints and report what they wrote,
         // so a turn leaves its reads plus its writes cached. Every other provider caches the whole prompt.
         warmTokens: turn.anthropicInstance !== undefined ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
-        hasHeldCache: inherited || held,
+        hasHeldCache: held || (sameSeat && !rewritten && previous?.hasHeldCache === true),
         startedAt: turn.startedAt, finishedAt: turn.finishedAt,
         ...(turn.shape ? { tools: turn.shape.tools, system: turn.shape.system, firstMessage: turn.shape.firstMessage } : {}),
       });
@@ -164,14 +167,11 @@ export class PromptCacheContinuity {
     // expired cache and a rewritten prompt win the race below, and both still moved the conversation
     // onto another account. The outcome line labels the move the pool itself caused. A change of
     // provider family is not an account move; its own verdict (`cache_domain_changed`) reports it.
-    const move = previous.provider === turn.provider && previous.account !== turn.account
-      ? { account_move_from: previous.account, account_move_since: previous.startedAt }
-      : {};
-    const horizon = CHATGPT_PROVIDERS.has(previous.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
-    if (turn.startedAt - previous.finishedAt > horizon) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move };
-    if (previous.provider !== turn.provider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...move };
-    if (previous.account !== turn.account) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };
-    if (turn.promptTokens < previous.promptTokens * REWRITTEN_SHARE) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
+    const move = sameProvider && !sameSeat ? { account_move_from: previous.account, account_move_since: previous.startedAt } : {};
+    if (expired) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move };
+    if (!sameProvider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed" };
+    if (!sameSeat) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };
+    if (rewritten) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
 
     // The previous turn left nothing cached (an explicit-cache turn with no breakpoint).
     if (warm === 0) return { reuse_expectation: "fill", reuse_reason: "no_observed_predecessor" };

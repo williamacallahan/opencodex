@@ -596,7 +596,7 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
             }
           },
           abort: () => controller.abort(),
-          isAborted: () => req.signal.aborted,
+          abortStatus: () => req.signal.aborted ? 499 : undefined,
           onError: error => failLog("body", error, upstream.reusedSocket),
         }),
         { status: upstream.status, statusText: upstream.statusText, headers: respHeaders },

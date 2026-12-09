@@ -235,9 +235,10 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(outcome(moved)).toBe("moved/credential_changed");
     expect(field(moved, "account_move_cause")).toBe("pool_usage_limit");
 
-    // A conversation that moved without any release on record keeps the account change as its cause.
-    promptCacheOutcomeLine(served("anthropic-pf7a8b9", 0, "manual"), anthropic("anthropic-pf7a8b9"));
-    const manual = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "manual"), anthropic("anthropic-pd4e5f6"));
+    // This conversation was served successfully on the old seat after the release; its later move
+    // must not inherit that stale evidence.
+    promptCacheOutcomeLine(served("anthropic-pa1b2c3", 1, "manual"), anthropic("anthropic-pa1b2c3"));
+    const manual = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 2, "manual"), anthropic("anthropic-pd4e5f6"));
     expect(field(manual, "account_move_cause")).toBe("credential_changed");
 
     // A held turn on the same account names no cause.
@@ -400,6 +401,14 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(field(loss, "break_cause")).toBe("opening_unknown");
     expect(field(loss, "break_streak")).toBe("1");
 
+    // A rewritten prompt cannot inherit evidence that its predecessor held a different prefix.
+    promptCacheOutcomeLine(agyTurn(200_000, 0, 0, "agy-rewritten"), agy());
+    promptCacheOutcomeLine(agyTurn(201_000, 200_000, 1, "agy-rewritten"), agy());
+    expect(outcome(promptCacheOutcomeLine(agyTurn(40_000, 0, 2, "agy-rewritten"), agy()))).toBe("fill/prefix_changed");
+    const afterRewrite = promptCacheOutcomeLine(agyTurn(41_000, 0, 3, "agy-rewritten"), agy());
+    expect(outcome(afterRewrite)).toBe("unknown/no_observed_cache_read");
+    expect(afterRewrite).not.toContain("lost_cached_tokens=");
+
     // A partial read (1,024 of 200,000) does not show the route caches the whole prompt, so the
     // cold turns after it are not whole-prompt losses and start no streak.
     promptCacheOutcomeLine(agyTurn(200_000, 0, 0, "agy-partial"), agy());
@@ -410,12 +419,14 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(outcome(afterPartial)).toBe("unknown/no_observed_cache_read");
     expect(afterPartial).not.toContain("break_streak=");
 
-    // A held turn on one seat does not arm another seat's history: the cache it proved stayed there.
+    // A partial read on the new seat matches the old seat's much smaller prompt. It is a real read
+    // but is not evidence to report the new seat's entire prompt as lost on the next turn.
     promptCacheOutcomeLine(agyTurn(200_000, 0, 0, "agy-move"), agy("o111111"));
     promptCacheOutcomeLine(agyTurn(201_000, 200_000, 1, "agy-move"), agy("o111111"));
-    const moved = promptCacheOutcomeLine(agyTurn(202_000, 0, 2, "agy-move"), agy("o222222"));
+    const moved = promptCacheOutcomeLine(agyTurn(800_000, 200_000, 2, "agy-move"), agy("o222222"));
     expect(outcome(moved)).toBe("moved/credential_changed");
-    const coldOnNewSeat = promptCacheOutcomeLine(agyTurn(203_000, 0, 3, "agy-move"), agy("o222222"));
+    expect(field(moved, "cached_tokens")).toBe("200000");
+    const coldOnNewSeat = promptCacheOutcomeLine(agyTurn(801_000, 0, 3, "agy-move"), agy("o222222"));
     expect(outcome(coldOnNewSeat)).toBe("unknown/no_observed_cache_read");
     expect(coldOnNewSeat).not.toContain("lost_cached_tokens=");
   });
