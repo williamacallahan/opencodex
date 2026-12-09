@@ -153,7 +153,8 @@ native("Windows plan sharing refusals retain bounded gate and reason diagnostics
       } finally { expect(kernel.symbols.CloseHandle(handle)).not.toBe(0); }
     }
     const recovered = await inspectCodexCliInstall(f.deps);
-    expect(recovered.managed).toBe(true);
+    expect(recovered.managed, recovered.managed ? undefined :
+      `Plan recovery after write-handle close refused: ${recovered.reason}; ${JSON.stringify(windowsCodexCliPlanRefusalForTests(recovered))}`).toBe(true);
     expect(windowsCodexCliPlanRefusalForTests(recovered)).toBeNull();
   } finally { kernel.close(); }
 });
