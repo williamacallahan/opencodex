@@ -503,6 +503,7 @@
  "cli-message-mcp.test.ts": "cli",
     "coding-agent-tool-result-images.test.ts": "adapters",
     "cold-spawn-warmup.test.ts": "ci-workflows",
+    "operator-log-default.test.ts": "ci-workflows",
     "combo-child-headers.test.ts": "routing",
     "combo-management-api.test.ts": "routing",
     "combo-vision-enrollment.test.ts": "routing",
