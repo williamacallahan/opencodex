@@ -48,7 +48,8 @@ function startProcess(preamble = "") {
 import { getFilteredUsageAggregate, getUsageAggregate } from ${JSON.stringify(repoPath("src/server/management/usage-aggregate-cache.ts"))};
 import { getUsageSourceFacets } from ${JSON.stringify(repoPath("src/server/management/usage-source-facets.ts"))};
 import { settleUsageColdRebuildForTests, UsageColdReadPendingError } from ${JSON.stringify(repoPath("src/usage/cold-rebuild-slot.ts"))};
-import { readUsageFilterCandidates, readUsageFilterCandidatesPassive, settleUsageFilterIndexReclaimForTests } from ${JSON.stringify(repoPath("src/usage/filter-index.ts"))};
+import { readUsageFilterCandidates, readUsageFilterCandidatesPassive, settleUsageFilterIndexReclaimForTests, UsageFilterIndexPageError } from ${JSON.stringify(repoPath("src/usage/filter-index.ts"))};
+import { isBusyError } from ${JSON.stringify(repoPath("src/usage/filter-index-schema.ts"))};
 ${preamble}
 async function settled(read) {
   for (let attempt = 0; ; attempt += 1) {
@@ -70,9 +71,17 @@ const ops = {
     return Object.fromEntries(facets.devices.filter(entry => entry.device.kind === "key").map(entry => [entry.device.id, entry.requests]));
   },
   indexB: async () => {
-    const read = await readUsageFilterCandidates({ provider: null, model: null, apiKeyId: "key-b" });
-    if (!read) return { declined: true };
-    try { return { generation: read.snapshot.generation, offsets: read.nextPage() }; } finally { read.close(); }
+    // Production streams the ledger when a page meets another process's WAL recovery (SQLITE_BUSY_RECOVERY on
+    // Windows); this direct page read has no such fallback, so it retries a busy page instead of failing the probe.
+    for (let attempt = 0; ; attempt += 1) {
+      const read = await readUsageFilterCandidates({ provider: null, model: null, apiKeyId: "key-b" });
+      if (!read) return { declined: true };
+      try { return { generation: read.snapshot.generation, offsets: read.nextPage() }; }
+      catch (error) {
+        if (attempt >= 4 || !(error instanceof UsageFilterIndexPageError) || !isBusyError(error.pageError)) throw error;
+      } finally { read.close(); }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
   },
   passive: async () => {
     const read = await readUsageFilterCandidatesPassive({ provider: null, model: null, apiKeyId: "key-b" });
