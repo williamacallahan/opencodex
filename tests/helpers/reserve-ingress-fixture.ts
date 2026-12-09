@@ -183,6 +183,8 @@ export async function reserveIngressFixture(options: {
       openaiProviderTierVersion: 2, codexDesktopAuthless: true, codexMainAccountHardLock: false,
       websockets: true, subagentModels: [], codexAccounts: [], codexAccountNamespaces: { main: MAIN_CODEX_ACCOUNT_NAMESPACE_TARGET },
       unauthenticatedLoopbackListener: { enabled: true, port: localPort },
+      // Not under test here, and its proxy binds publicPort + 100, which a parallel suite can already hold.
+      claudeCode: { intercept: { enabled: false } },
       providers: {
         openai: { adapter: "openai-responses", authMode: "forward", codexAccountMode: "direct", upstreamWebsocket: false,
           baseUrl: "https://chatgpt.com/backend-api/codex" },
