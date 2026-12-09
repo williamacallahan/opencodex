@@ -87,7 +87,6 @@ export default function Tray({ resolveApiBase = resolveTrayApiBase }: TrayProps 
   };
 
   // Every post-await state write checks both effect disposal and the request's AbortSignal.
-  // react-doctor-disable-next-line react-doctor/no-set-state-after-await-in-effect
   useEffect(() => {
     if (apiBase === null) return;
     let controller: AbortController | null = null;
@@ -104,6 +103,9 @@ export default function Tray({ resolveApiBase = resolveTrayApiBase }: TrayProps 
       controller = current;
       const json = <T,>(path: string) => fetchTrayJson<T>(`${apiBase}${path}`, current.signal);
       const active = () => !disposed && !current.signal.aborted;
+      // Every write that lands after an await goes through here, so a load that was cancelled
+      // (hidden, or the effect torn down) never touches state.
+      const commit = (write: () => void) => { if (active()) write(); };
       try {
         // Quotas load independently: usage/settings failures must not hide account limits.
         const quotas = (async () => {
@@ -123,44 +125,44 @@ export default function Tray({ resolveApiBase = resolveTrayApiBase }: TrayProps 
               }
               catch { return { name: source.name, switchKind: source.switchKind, accounts: [], unavailable: true }; }
             }));
-            if (active()) { setProviders(rows); setQuotaError(false); hadSuccess = true; }
-          } catch { if (active()) { setProviders([]); setQuotaError(true); } }
+            commit(() => { setProviders(rows); setQuotaError(false); hadSuccess = true; });
+          } catch { commit(() => { setProviders([]); setQuotaError(true); }); }
         })();
         const metrics = (async () => {
           let config: CompanionSettings;
           try {
             config = (await json<CompanionSettingsResponse>('/api/companion/settings')).settings;
             if (!config || !Array.isArray(config.hiddenProviders) || !(config.models === null || Array.isArray(config.models))) throw new Error('Invalid settings');
-            if (active()) { setSettings(config); setSettingsError(false); }
-          } catch { if (active()) setSettingsError(true); return; }
+            commit(() => { setSettings(config); setSettingsError(false); });
+          } catch { commit(() => setSettingsError(true)); return; }
           const totals = Promise.allSettled(['/api/usage?range=today', '/api/usage?range=30d'].map(async path => {
             const data = parseTrayUsage(await json<unknown>(path));
             return filterUsage(data, config);
           })).then(results => {
-            if (active()) {
+            commit(() => {
               hadSuccess ||= results.some(result => result.status === 'fulfilled');
               setUsage(results.map(result => result.status === 'fulfilled' ? result.value : null));
               setUsageError(results.some(result => result.status === 'rejected'));
-            }
+            });
           });
           const chart = (async () => {
             if (!config.showChart) return;
             const query = companionTimelineQuery(config);
             try {
               const data = await json<UsageTimeline>(`/api/usage/timeline?${query}`);
-              if (active()) { setTimeline(companionTimelineProjection(data, config)); setChartError(false); }
-            } catch { if (active()) { setTimeline(null); setChartError(true); } }
+              commit(() => { setTimeline(companionTimelineProjection(data, config)); setChartError(false); });
+            } catch { commit(() => { setTimeline(null); setChartError(true); }); }
           })();
           await Promise.allSettled([totals, chart]);
         })();
         await Promise.allSettled([quotas, metrics]);
       } finally {
         busy = false;
-        if (active()) {
+        commit(() => {
           setRefreshing(false);
           if (hadSuccess) setUpdatedAt(Date.now());
           if (awaitingRefresh.current) { awaitingRefresh.current = false; setSwitching(null); }
-        }
+        });
         if (!disposed && current.signal.aborted && visible()) void load();
       }
     };

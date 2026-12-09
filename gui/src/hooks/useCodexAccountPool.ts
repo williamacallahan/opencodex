@@ -10,6 +10,7 @@ import { extractAutoSwitchThresholdPayload } from "../codex-auto-switch";
 import { quotaAutoRefreshAvailability, type AccountQuota } from "../codex-quota-utils";
 import type { CodexCredits } from "../../../src/codex/quota-types";
 import { accountNeedsReauth } from "../oauth-health-display";
+import { runThenRelease } from "../run-then-release";
 import {
   codexAccountMutationCompletion,
   type CodexAccountMutationCompletion,
@@ -438,7 +439,7 @@ export function useCodexAccountPool(
     setInflightCount(count => count + 1);
     // The try opens immediately after the increment so even a synchronous throw in the
     // observer snapshot below cannot leave the counter stuck above zero.
-    try {
+    return runThenRelease(async () => {
       // Snapshot subscribers so an unsubscribe mid-flight cannot desync begin/accept pairs.
       const observers = [...observersRef.current!];
       const revisions = new Map<CodexAccountLoadObserver, number>();
@@ -447,7 +448,7 @@ export function useCodexAccountPool(
       if (!refreshQuota && !hasLoadedRef.current) setLoadState("loading");
 
       let nextAccounts: CodexAccountEntry[] | null = null;
-      let nextActiveId: string | null | undefined;
+      let nextActiveId: string | null | undefined = undefined;
       let fallbackActiveOk = true;
       const skipSeparateActive = accountsCarriesActiveRef.current;
 
@@ -564,7 +565,7 @@ export function useCodexAccountPool(
       if (!hasLoadedRef.current) setLoadState("error");
       setRefreshFailed(true);
       return false;
-    } finally {
+    }, () => {
       bounded.clear();
       if (validationLease) {
         pauseTokensRef.current!.delete(validationLease);
@@ -576,8 +577,7 @@ export function useCodexAccountPool(
       // belongs to the newest read only.
       if (targetEpochRef.current === epoch) setInflightCount(count => Math.max(0, count - 1));
       if (loadIsCurrent()) setFirstAttemptSettled(true);
-    }
-  // oxlint-disable-next-line react/react-compiler -- preserve existing callback dependency semantics during Oxlint migration
+    });
   }, [apiBase, seedKey, targetEpoch, renderCapture, captureIsCurrent]);
 
   // Initial load plus background refresh. Owned here so mounting or unmounting a surface

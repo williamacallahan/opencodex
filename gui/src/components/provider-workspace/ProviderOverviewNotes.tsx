@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { runThenRelease } from "../../run-then-release";
 import { useT } from "../../i18n/shared";
 import type { WorkspaceItem } from "../../provider-workspace/catalog";
 import type { ProviderUpdateCallback } from "./types";
@@ -27,7 +28,7 @@ export default function ProviderOverviewNotes({ item, onUpdateProvider }: {
       return;
     }
     setSaving(true);
-    try {
+    await runThenRelease(async () => {
       const result = await onUpdateProvider(item.name, { note: trimmed || undefined });
       if (!result.ok) {
         setError(result.error || t("prov.saveFailed"));
@@ -35,10 +36,7 @@ export default function ProviderOverviewNotes({ item, onUpdateProvider }: {
       }
       setError("");
       setEditing(false);
-    } finally {
-      setSaving(false);
-    }
-  // oxlint-disable-next-line react/react-compiler -- preserve existing callback dependency semantics during Oxlint migration
+    }, () => setSaving(false));
   }, [draft, item.name, item.note, onUpdateProvider, saving, t]);
 
   if (!editing) {

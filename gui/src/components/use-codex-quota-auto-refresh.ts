@@ -1,3 +1,4 @@
+import { runSerially, STOP_SERIAL_RUN } from "../run-serially";
 import { useEffect, useRef, useState } from "react";
 import { createBoundedFetch, type BoundedFetch } from "../bounded-fetch";
 import { isApiTargetCaptureCurrent, targetFetch, type ApiTargetCapture } from "../api";
@@ -67,26 +68,25 @@ export function useCodexQuotaAutoRefresh({ apiBase, targetIdentity, accounts, lo
     setQuotaFeedback(null);
     let failed = false;
     try {
-      for (const target of windows) {
+      await runSerially(windows, async target => {
         // Missing quota can be transient. ON must not revoke an existing opt-in;
         // only an explicit OFF action clears flags for unavailable windows.
-        if (enabled && !target.available) continue;
+        if (enabled && !target.available) return;
         const requested = enabled;
-        if (target.enabled === requested) continue;
-        if (!current()) return;
-        if (pending.signal.aborted) { failed = true; break; }
+        if (target.enabled === requested) return;
+        if (!current()) return STOP_SERIAL_RUN;
+        if (pending.signal.aborted) { failed = true; return STOP_SERIAL_RUN; }
         try {
           // Ordered field-patches to shared settings; stop unsent writes on proxy
           // changes. Parallel dispatch would spend the rest of the batch before
           // cancellation can take effect (covered by the deferred-write test).
-          // react-doctor-disable-next-line react-doctor/async-await-in-loop -- intentional sequential settings mutations
           const response = await targetFetch(capture, `${capture.apiBase}/api/settings`, {
             method: "PUT", headers: { "content-type": "application/json" }, signal: pending.signal,
             body: JSON.stringify({ codexQuotaAutoRefresh: { id: target.id, window: target.window, enabled: requested } }),
           });
           if (!response.ok) throw new Error("save");
         } catch { failed = true; }
-      }
+      });
       if (!current()) return;
       // Granular writes can partially commit (including a lost response). Read back
       // the authoritative map; never claim that a failed batch rolled back.

@@ -10,6 +10,7 @@ import {
 } from "../codex-auto-switch";
 import type { AutoSwitchFeedback } from "../components/CodexAutoSwitchSetting";
 import { isApiTargetCaptureCurrent, targetFetch } from "../api";
+import { runThenRelease } from "../run-then-release";
 import { useRenderTargetCapture } from "../use-render-target-capture";
 
 export interface CodexAutoSwitchController {
@@ -160,7 +161,7 @@ export function useCodexAutoSwitch(
     setSaving(true);
     revisionRef.current += 1;
     const capture = renderCapture;
-    try {
+    return runThenRelease(async () => {
       const ok = await putAutoSwitchThreshold(apiBase, next, (input, init) => targetFetch(capture, input, init));
       revisionRef.current += 1;
       // The accepted write belongs to the target that started it; a switch must not
@@ -175,11 +176,10 @@ export function useCodexAutoSwitch(
         showFeedback(messages.updateFailed, true);
       }
       return ok;
-    } finally {
+    }, () => {
       savingRef.current = false;
       setSaving(false);
-    }
-  // oxlint-disable-next-line react/react-compiler -- preserve existing callback dependency semantics during Oxlint migration
+    });
   }, [apiBase, apply, clearFeedback, messages.updateFailed, messages.updated, reconcileDeferred, renderCapture, showFeedback]);
 
   const rejectDraft = useCallback(() => {
