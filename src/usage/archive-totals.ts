@@ -272,7 +272,7 @@ export async function buildArchiveTotals(segmentPath: string, options: ArchiveTo
   const totals: ArchiveTotalsFile = {
     version: ARCHIVE_TOTALS_FORMAT_VERSION,
     segment: basename(segmentPath),
-    bytes: scan.revision.size,
+    bytes: scan.uncompressedBytes,
     rows,
     unparsableRows: scan.invalidRows + scan.oversizedRows + uncounted.rows,
     firstRowAt,

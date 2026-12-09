@@ -19,7 +19,7 @@ import { HOME_MOUNT, TrimHome } from "../helpers/trim-home";
 import { archiveRows, jsonl, writeArchiveTotals, writeSegment } from "../helpers/usage-archive-rows";
 import {
   FIRST_AT, HOUR, WINDOW, appendRows, archiveGet, attachTotals, attempt, catalogRows, expectByHour, expectFigures, oracle, prefixOf, rowsGet, segmentName,
-  stageCatalogLedger, trimOnce,
+  stageCatalogLedger, trimOnce, trimmedSegmentName,
 } from "../helpers/usage-catalog-http";
 
 const fixture = new TrimHome();
@@ -45,7 +45,7 @@ trimDescribe("archive reads of a trimmed home", () => {
     const id = await trimOnce(fixture);
     fixture.lease!.release();
     const pending = await archiveGet();
-    expect(pending.body).toMatchObject({ complete: false, summary: null, coverage: { pending: true, pendingSegments: [segmentName(id)], failed: [] } });
+    expect(pending.body).toMatchObject({ complete: false, summary: null, coverage: { pending: true, pendingSegments: [trimmedSegmentName(id)], failed: [] } });
     expect((await rowsGet(FIRST_AT, FIRST_AT + 5 * HOUR)).body).toMatchObject({ entries: [], incomplete: true, coverage: { pending: true } });
 
     await attachTotals(fixture, id);

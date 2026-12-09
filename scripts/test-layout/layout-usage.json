@@ -42,6 +42,7 @@
   "cli-telemetry.test.ts": "cli",
   "docs-telemetry-dashboard.test.ts": "ci-workflows",
   "usage-archive-totals.test.ts": "usage",
+  "usage-archive-compression.test.ts": "usage",
   "usage-archive-route.test.ts": "usage",
   "usage-archive-rows.test.ts": "usage",
   "usage-archive-totals-bounds.test.ts": "usage",

@@ -236,7 +236,7 @@ export function rollBackHotJournal(binding: HotJournalTarget, lease?: LeaseAutho
 
 /**
  * The entry names the store directory may hold: published segments and the live operation's prefix
- * (`segment-<uuid>.jsonl`), and every totals object a reservation or attachment authorizes (`totals-<uuid>.json`).
+ * (`segment-<uuid>.jsonl` or `segment-<uuid>.jsonl.gz`), and every totals object a reservation or attachment authorizes (`totals-<uuid>.json`).
  */
 export function accountedObjectNames(catalogPath: string): ReadonlySet<string> {
   let db: Database | undefined;
@@ -245,10 +245,14 @@ export function accountedObjectNames(catalogPath: string): ReadonlySet<string> {
     // Published prefixes, and the prefix of an operation whose objects may still exist: unresolved, or aborted and not yet cleaned up.
     return new Set(db.query<{ name: string }, []>(
       `SELECT 'segment-' || id || '.jsonl' AS name FROM segments UNION
+       SELECT 'segment-' || id || '.jsonl.gz' AS name FROM segments UNION
        SELECT 'segment-' || t.object_id || '.jsonl' AS name FROM trim_object t JOIN trim_operation o ON o.op_id = t.op_id
+       WHERE t.role = 'prefix' AND (o.phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY') OR (o.phase = 'ABORTED' AND o.cleanup_confirmed = 0)) UNION
+       SELECT 'segment-' || t.object_id || '.jsonl.gz' AS name FROM trim_object t JOIN trim_operation o ON o.op_id = t.op_id
        WHERE t.role = 'prefix' AND (o.phase IN ('PREPARING', 'PREFIX_SEALED', 'CUTOVER_READY') OR (o.phase = 'ABORTED' AND o.cleanup_confirmed = 0)) UNION
        SELECT 'totals-' || segment_id || '.json' AS name FROM totals UNION
        SELECT 'segment-' || segment_id || '.jsonl' AS name FROM pending_deletion UNION
+       SELECT 'segment-' || segment_id || '.jsonl.gz' AS name FROM pending_deletion UNION
        SELECT 'totals-' || segment_id || '.json' AS name FROM pending_deletion WHERE totals IS NOT NULL`,
     ).all().map(row => row.name));
   } catch (error) {

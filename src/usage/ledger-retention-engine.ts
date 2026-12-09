@@ -10,7 +10,9 @@
  * never an abort. Nothing here touches the appender or schedules a retry.
  */
 import { fdatasyncSync, fstatSync, fsyncSync, renameSync, statfsSync } from "node:fs";
-import { identityOf, syncDirectory, type FileIdentity } from "./archive-binding";
+import { join } from "node:path";
+import { archiveSegmentFileName, identityOf, syncDirectory, type FileIdentity } from "./archive-binding";
+import { hashAndMeasureGunzipFd, writeGzipRangeFromFd } from "./archive-gzip";
 import type { ArchiveCatalog, BoundArchiveBinding } from "./archive-catalog";
 import {
   ArchiveTrimError, type CutoverReady, type LiveIdentity, type PendingTrim, type PublishedCutover, type SealedPrefix,
@@ -190,10 +192,11 @@ interface Attempt {
   readonly deadline: number;
   successor: { readonly file: OwnedFd; readonly target: CopyTarget } | undefined;
   sealed: SealedPrefix | undefined;
+  prefixCompressedBytes: number | undefined;
   /** What `recordOwnedTrimObject` was given for P, read from the descriptor that created it. */
   prefixFile: FileIdentity | undefined;
   /** The descriptor whose hash was checked, kept open with its revision so the last look can tell a later rewrite. */
-  prefixChecked: { readonly file: OwnedFd; readonly revision: string } | undefined;
+  prefixChecked: { readonly file: OwnedFd; readonly revision: string; readonly compressedBytes: number } | undefined;
   /** Source bytes `[cut, stagedEof)` are in S. */
   stagedEof: number;
 }
@@ -228,20 +231,31 @@ async function stagePrefix(attempt: Attempt): Promise<void> {
   const { binding, catalog, checkpoint } = input;
   // A lease lost before the file exists leaves nothing for the next start to explain.
   ensureAlive(attempt);
+  if (lstatOrUndefined(join(binding.storeDir, archiveSegmentFileName(operation.prefixObjectId))) !== undefined) {
+    throw new Deferred("object-exists");
+  }
   const file = new OwnedFd(openExclusive(prefixPathOf(binding, operation.prefixObjectId)));
   try {
     attempt.prefixFile = identityOf(fstatSync(file.fd, { bigint: true }));
     recordCreated(prefixPathOf(binding, operation.prefixObjectId), file.fd, binding.storeDir, () => catalog.recordOwnedTrimObject(operation.opId, { objectId: operation.prefixObjectId, ...attempt.prefixFile! }));
     checkpoint?.("prefix-recorded");
-    const target = newCopyTarget(file.fd);
     const times = new RowTimeBounds();
-    await copyRange(source.file.fd, 0, source.cut, target, () => ensureAlive(attempt), chunk => {
-      times.push(chunk);
-      checkpoint?.("prefix-chunk");
+    const written = await writeGzipRangeFromFd({
+      sourceFd: source.file.fd,
+      destFd: file.fd,
+      startOffset: 0,
+      endOffset: source.cut,
+      shouldContinue: () => ensureAlive(attempt),
+      onSourceChunk: chunk => {
+        times.push(chunk);
+        checkpoint?.("prefix-chunk");
+      },
     });
+    if (written.uncompressedBytes !== source.cut) throw new Deferred("source-changed");
     fsyncSync(file.fd);
     syncDirectory(binding.storeDir);
-    attempt.sealed = { objectId: operation.prefixObjectId, bytes: target.length, sha256: target.hash.digest("hex"), rows: times.result() };
+    attempt.prefixCompressedBytes = written.compressedBytes;
+    attempt.sealed = { objectId: operation.prefixObjectId, bytes: written.uncompressedBytes, sha256: written.uncompressedSha256, rows: times.result() };
   } finally {
     file.close();
   }
@@ -271,19 +285,28 @@ async function stageSuccessor(attempt: Attempt): Promise<void> {
 
 /** Prefix and successor must equal the source bytes they were copied from, read back from disk. */
 async function verifyStaged(attempt: Attempt): Promise<void> {
-  const { input, source, successor, sealed, prefixFile } = attempt;
-  if (!successor || !sealed || !prefixFile) throw new Deferred("verification-failed");
+  const { input, source, successor, sealed, prefixFile, prefixCompressedBytes } = attempt;
+  if (!successor || !sealed || !prefixFile || prefixCompressedBytes === undefined) throw new Deferred("verification-failed");
   const check = (): void => ensureAlive(attempt);
   const prefix = new OwnedFd(openReadOnly(prefixPathOf(input.binding, attempt.operation.prefixObjectId)));
   try {
     const stat = fstatSync(prefix.fd, { bigint: true });
     // The descriptor must be the recorded object itself, alone: a second link means something else can still change it.
-    if (!stat.isFile() || stat.nlink !== 1n || identityOf(stat).ino !== prefixFile.ino || identityOf(stat).birthNs !== prefixFile.birthNs || Number(stat.size) !== sealed.bytes
-      || await hashRange(prefix.fd, 0, sealed.bytes, check) !== sealed.sha256) throw new Deferred("verification-failed");
+    if (!stat.isFile() || stat.nlink !== 1n || identityOf(stat).ino !== prefixFile.ino || identityOf(stat).birthNs !== prefixFile.birthNs || Number(stat.size) !== prefixCompressedBytes) {
+      throw new Deferred("verification-failed");
+    }
+    let decompressed: { bytes: number; sha256: string };
+    try {
+      decompressed = await hashAndMeasureGunzipFd(prefix.fd, prefixCompressedBytes, { shouldContinue: check });
+    } catch (error) {
+      if (error instanceof Deferred) throw error;
+      throw new Deferred("verification-failed");
+    }
+    if (decompressed.bytes !== sealed.bytes || decompressed.sha256 !== sealed.sha256) throw new Deferred("verification-failed");
     // Taken after the hash, from the same descriptor: a write between the two would be hashed unseen and published under this hash.
     const hashed = fstatSync(prefix.fd, { bigint: true });
     if (revisionOf(hashed) !== revisionOf(stat)) throw new Deferred("verification-failed");
-    attempt.prefixChecked = { file: prefix, revision: revisionOf(hashed) };
+    attempt.prefixChecked = { file: prefix, revision: revisionOf(hashed), compressedBytes: prefixCompressedBytes };
   } catch (error) {
     prefix.close();
     throw error;
@@ -359,7 +382,7 @@ export async function prepareTrim(input: TrimInput): Promise<PrepareOutcome> {
   }
   const attempt: Attempt = {
     input, operation, source: captured, deadline,
-    successor: undefined, sealed: undefined, prefixFile: undefined, prefixChecked: undefined, stagedEof: captured.size,
+    successor: undefined, sealed: undefined, prefixCompressedBytes: undefined, prefixFile: undefined, prefixChecked: undefined, stagedEof: captured.size,
   };
   try {
     input.checkpoint?.("preparing");
@@ -474,7 +497,7 @@ function finalizeTrim(attempt: Attempt, detachedFd: number | undefined): Finaliz
       throw new Deferred("source-changed");
     }
     if (revisionOf(fstatSync(checked.file.fd, { bigint: true })) !== checked.revision
-      || !prefixIsRecorded(binding, operation.prefixObjectId, attempt.prefixFile, attempt.sealed.bytes)) throw new Deferred("verification-failed");
+      || !prefixIsRecorded(binding, operation.prefixObjectId, attempt.prefixFile, checked.compressedBytes)) throw new Deferred("verification-failed");
     // A cancellation that arrives after the fence still stops the rename.
     if (!input.lease.held()) throw new Deferred("lease-lost");
     checkpoint?.("before-rename");

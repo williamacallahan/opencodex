@@ -5,7 +5,8 @@
  */
 import { catalogTotalsAdmitted } from "./ledger-admission";
 import { join } from "node:path";
-import { archiveSegmentFileName } from "./archive-binding";
+import { resolveStoreSegmentFileName } from "./archive-binding";
+import { isCompressedArchivePath } from "./archive-gzip";
 import { archiveLabelTime } from "./archive-segments";
 import type { BoundArchiveBinding } from "./archive-catalog";
 import {
@@ -25,10 +26,11 @@ export interface ArchiveCatalogEntry {
 }
 
 function catalogSegmentEntry(binding: BoundArchiveBinding, raw: PublishedSegment, totals: AttachedTotals | undefined): ArchiveSegmentEntry {
-  const name = archiveSegmentFileName(raw.segmentId);
+  const name = resolveStoreSegmentFileName(binding.storeDir, raw.segmentId);
   const first = raw.rows.known && isArchiveTimestamp(raw.rows.firstMs) ? raw.rows.firstMs : undefined;
   return {
     name, ino: raw.identity.ino, bytes: raw.bytes, path: join(binding.storeDir, name),
+    compressed: isCompressedArchivePath(name),
     label: first === undefined ? "untimed-catalog" : new Date(first).toISOString().replaceAll(":", "-"),
     mtimeMs: raw.rows.known ? raw.rows.lastMs : 0,
     segmentRevision: raw.revision ?? "", totalsRevision: totals?.revision,

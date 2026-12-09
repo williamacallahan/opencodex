@@ -18,7 +18,7 @@ import { workerLease } from "./archive-worker-lease";
 import { installUserCostSnapshot } from "./user-cost-overlays";
 import { buildArchiveTotals, type ArchiveBuildFailure } from "./archive-totals";
 import { OwnedFd, openExclusive, revisionOf, writeFully } from "./ledger-retention-files";
-import { lstatOrUndefined, prefixPathOf, removeIfOwned } from "./ledger-retention-objects";
+import { lstatOrUndefined, removeIfOwned } from "./ledger-retention-objects";
 import type { RetentionRequest } from "./ledger-retention-protocol";
 
 export type CatalogTotalsOutcome =
@@ -70,7 +70,7 @@ async function build(
   const watch = setInterval(() => { if (!lease.held()) abort.abort(); }, SCAN_WATCH_MS);
   let totals;
   try {
-    totals = await withVerifiedArchiveObject(binding, raw, fd => buildArchiveTotals(prefixPathOf(binding, segmentId), { borrowedFd: fd, catalog: true, signal: abort.signal }));
+    totals = await withVerifiedArchiveObject(binding, raw, (fd, segmentPath) => buildArchiveTotals(segmentPath, { borrowedFd: fd, catalog: true, signal: abort.signal }));
   } catch (error) {
     // Expiry holds the segment: nothing was built, and the next request asks again.
     if (error instanceof ArchiveCatalogViewError && error.kind === "changed") return { kind: "pending" };

@@ -222,7 +222,7 @@ export async function readArchivedRows(
     // The limit is decided in onEntry; only a thrown scan can mean the deadline.
     read.endedBy = full.signal.aborted ? "limit" : stopped && deadline.aborted ? "deadline" : "segment-end";
     if (read.endedBy === "segment-end"
-      && (scan?.revision?.size !== state.bytes || (!state.catalog && await archiveFileRevision(state.path) !== state.segmentRevision))) {
+      && (scan?.uncompressedBytes !== state.bytes || (!state.catalog && await archiveFileRevision(state.path) !== state.segmentRevision))) {
       read.endedBy = "segment-changed";
       changed = true;
       continue;

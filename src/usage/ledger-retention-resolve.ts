@@ -8,13 +8,14 @@
  * serving thread asks for it through `runLedgerTrimResolution` and never hashes a ledger file.
  */
 import { fstatSync } from "node:fs";
-import { identityOf, syncDirectory } from "./archive-binding";
+import { identityOf, resolveStoreSegmentPath, syncDirectory } from "./archive-binding";
+import { hashAndMeasureGunzipFd, isCompressedArchivePath } from "./archive-gzip";
 import { ArchiveCatalogError, openArchiveCatalog, type ArchiveCatalog, type BoundArchiveBinding } from "./archive-catalog";
 import { ArchiveTrimError, type LiveIdentity, type LiveState, type PendingTrim, type PublishedCutover } from "./archive-catalog-trim";
 import type { LeaseAuthority } from "./archive-lease";
 import { OwnedFd, hashRange, openReadOnly } from "./ledger-retention-files";
 import {
-  abortAndClean, cleanAborted, lstatOrUndefined, livePathOf, observeLive, onHomeMount, prefixPathOf, sameLiveIdentity, successorPathOf,
+  abortAndClean, cleanAborted, lstatOrUndefined, livePathOf, observeLive, onHomeMount, sameLiveIdentity, successorPathOf,
   type AbortOutcome, type CleanupContext,
 } from "./ledger-retention-objects";
 
@@ -65,7 +66,7 @@ function proveEpochZeroLive(catalog: ArchiveCatalog, binding: BoundArchiveBindin
 
 interface Hashed { readonly ino: string; readonly birthNs: string; readonly bytes: number; readonly revision: string }
 
-/** The regular single-link file at `path` as recorded, hashed over its recorded length; its identity and revision as hashed, or undefined. */
+/** The regular single-link file at `path` as recorded, hashed over its recorded uncompressed length; its identity and revision as hashed, or undefined. */
 async function hashedFile(path: string, recorded: { ino: string; birthNs: string } | null, bytes: number, sha256: string, lease: LeaseAuthority): Promise<Hashed | undefined> {
   if (!recorded) return undefined;
   let file: OwnedFd;
@@ -77,8 +78,22 @@ async function hashedFile(path: string, recorded: { ino: string; birthNs: string
   try {
     const stat = fstatSync(file.fd, { bigint: true });
     const actual = identityOf(stat);
-    if (!stat.isFile() || stat.nlink !== 1n || actual.ino !== recorded.ino || actual.birthNs !== recorded.birthNs || Number(stat.size) !== bytes) return undefined;
-    const digest = await hashRange(file.fd, 0, bytes, () => { if (!lease.held()) throw new Error("the lease was released while hashing"); });
+    if (!stat.isFile() || stat.nlink !== 1n || actual.ino !== recorded.ino || actual.birthNs !== recorded.birthNs) return undefined;
+    const check = (): void => { if (!lease.held()) throw new Error("the lease was released while hashing"); };
+    const size = Number(stat.size);
+    if (isCompressedArchivePath(path)) {
+      let decompressed: { bytes: number; sha256: string };
+      try {
+        decompressed = await hashAndMeasureGunzipFd(file.fd, size, { shouldContinue: check });
+      } catch (error) {
+        if (!lease.held()) throw error;
+        return undefined;
+      }
+      if (decompressed.bytes !== bytes || decompressed.sha256 !== sha256) return undefined;
+      return { ...actual, bytes: size, revision: `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` };
+    }
+    if (size !== bytes) return undefined;
+    const digest = await hashRange(file.fd, 0, bytes, check);
     return digest === sha256 ? { ...actual, bytes, revision: `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` } : undefined;
   } finally {
     file.close();
@@ -114,7 +129,7 @@ async function resolveCutoverReady(
   }
   const { lease } = cleanup;
   const successor = await hashedFile(livePathOf(binding), ready.successor.identity, ready.successor.bytes, ready.successor.sha256, lease);
-  const prefixPath = prefixPathOf(binding, operation.prefixObjectId);
+  const prefixPath = resolveStoreSegmentPath(binding.storeDir, operation.prefixObjectId);
   const prefix = await hashedFile(prefixPath, operation.prefixObject, ready.prefix.bytes, ready.prefix.sha256, lease);
   if (!successor || !prefix) return { kind: "cutover-uncertain", detail: "the successor or the prefix does not match its recorded identity, length and hash" };
   // The revision recorded at the hash is what the published segment is later opened against.

@@ -6,6 +6,9 @@
  * outcomes, never a stat per append. An unknown result is resolved in this process before another trim starts; a confirmed
  * journal loss or a contradictory identity fences the ledger instead of retrying.
  */
+import {
+  DEFAULT_ARCHIVE_COMPRESS_FIRST_MS, DEFAULT_ARCHIVE_COMPRESS_INTERVAL_MS, migrateNextLegacyArchiveSegment,
+} from "../usage/archive-compress";
 import { heldLedgerAppends, heldLedgerAppendsDrained, setLedgerAppenderListener } from "../usage/ledger-append";
 import {
   cancelLedgerTrim, runArchiveExpiry, runLedgerTrim, runLedgerTrimResolution, usageLedgerLimitApplies, withdrawArchiveExpiry,
@@ -38,6 +41,10 @@ export interface SchedulerTiming {
   readonly expiryRetryMs: readonly number[];
   /** No timer sleeps longer than this: Bun fires a delay past its 32-bit limit after 1 ms, so a longer wait is taken in slices that recheck the due time. */
   readonly maxSleepMs: number;
+  /** Delay after startup proof before checking for uncompressed legacy archive segments. */
+  readonly compressFirstMs?: number;
+  /** Delay between compressing individual legacy archive segments. */
+  readonly compressIntervalMs?: number;
 }
 
 const MINUTE_MS = 60_000;
@@ -88,6 +95,9 @@ interface Running {
   expiryRunning: boolean;
   /** The limit was set again while a pass ran: the normal first pass follows it. */
   expiryFirstPending: boolean;
+  compressionRunning: boolean;
+  compressionAbort: AbortController | undefined;
+  failedCompressions: Set<string>;
   reconcileStep: number;
   expiry: { nextAtMs?: number; deferredReason?: UsageLedgerStartupReason };
 }
@@ -96,6 +106,7 @@ let limit: number | undefined;
 let running: Running | undefined;
 let trimTimer: ReturnType<typeof setTimeout> | null = null;
 let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+let compressTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const configuredUsageLedgerMaxBytes = (): number | undefined => limit;
 
@@ -120,11 +131,13 @@ function rearmSlice(expired: ReturnType<typeof setTimeout>, due: number, fire: (
   const next = sleepUntil(due, fire);
   if (trimTimer === expired) trimTimer = next;
   else if (expiryTimer === expired) expiryTimer = next;
+  else if (compressTimer === expired) compressTimer = next;
   else clearTimeout(next);
 }
 
 function fence(s: Running, reason: UsageLedgerStartupReason): void {
   s.fenced = true;
+  s.compressionAbort?.abort();
   clearTimers();
   withdrawArchiveExpiry();
   s.fence(reason);
@@ -386,11 +399,49 @@ async function reconcile(): Promise<void> {
   if (usageLedgerLimitApplies(limit)) { s.expiryFirstPending = false; armExpiry(timing.expiryFirstMs); } else if (again) armSlot(jittered(stepDelay(timing.expiryRetryMs, s.reconcileStep++)), reconcile);
 }
 
-function clearTimers(): void {
+function armCompression(delayMs: number): void {
+  const s = running;
+  if (!s || s.fenced || s.compressionRunning || compressTimer) return;
+  compressTimer = sleepUntil(timing.nowMs() + delayMs, () => { compressTimer = null; void compressLegacyStep(); });
+}
+
+/** Progressively compress one uncompressed legacy `usage-archive/` segment per tick, keeping the event loop responsive. */
+async function compressLegacyStep(): Promise<void> {
+  const s = running;
+  if (!s || s.fenced || s.compressionRunning) return;
+  const stepDelayMs = timing.compressIntervalMs ?? DEFAULT_ARCHIVE_COMPRESS_INTERVAL_MS;
+  if (s.unresolved || s.activity !== "idle" || s.expiryRunning) { armCompression(stepDelayMs); return; }
+  const abort = new AbortController();
+  s.compressionAbort = abort;
+  s.compressionRunning = true;
+  let remaining = 0;
+  try {
+    const outcome = await migrateNextLegacyArchiveSegment(s.home, { signal: abort.signal, skip: s.failedCompressions });
+    remaining = outcome.remaining;
+    if (outcome.kind === "failed") {
+      s.failedCompressions.add(outcome.segment);
+      console.warn(`[usage-archive] skipping compression of ${outcome.segment}: ${outcome.error}`);
+    }
+  } catch (error) {
+    if (!abort.signal.aborted) console.warn(`[usage-archive] archive compression pass failed (${error instanceof Error ? error.message : String(error)})`);
+  } finally {
+    s.compressionAbort = undefined;
+    s.compressionRunning = false;
+  }
+  if (running === s && !s.fenced && remaining > 0) armCompression(stepDelayMs);
+}
+
+function clearTrimAndExpiryTimers(): void {
   if (trimTimer) clearTimeout(trimTimer);
   if (expiryTimer) clearTimeout(expiryTimer);
   trimTimer = null;
   expiryTimer = null;
+}
+
+function clearTimers(): void {
+  clearTrimAndExpiryTimers();
+  if (compressTimer) clearTimeout(compressTimer);
+  compressTimer = null;
 }
 
 /** A row landed at `endOffset` in the live file: the ledger is that long. Called on the append's turn, so it only records and arms. */
@@ -405,7 +456,7 @@ export function startUsageLedgerScheduler(home: string, proved: { bytes: number;
   stopUsageLedgerScheduler();
   const s: Running = {
     home, fence: fenceLedger, bytes: proved.bytes, epoch: proved.epoch, activity: "idle", inFlight: false, unresolved: false,
-    retryStep: 0, notBefore: 0, deferral: undefined, fenced: false, lastTrim: undefined, expiryStep: 0, expiryOwed: false, frozenOwed: false, refreezes: 0, drainWait: undefined, drainStop: undefined, proofDueAt: 0, expiryRunning: false, expiryFirstPending: false, reconcileStep: 0, expiry: {},
+    retryStep: 0, notBefore: 0, deferral: undefined, fenced: false, lastTrim: undefined, expiryStep: 0, expiryOwed: false, frozenOwed: false, refreezes: 0, drainWait: undefined, drainStop: undefined, proofDueAt: 0, expiryRunning: false, expiryFirstPending: false, compressionRunning: false, compressionAbort: undefined, failedCompressions: new Set(), reconcileStep: 0, expiry: {},
   };
   running = s;
   setUsageLedgerAppendHook(noteLanded);
@@ -424,11 +475,13 @@ export function startUsageLedgerScheduler(home: string, proved: { bytes: number;
   if (usageLedgerLimitApplies(limit)) armExpiry(timing.expiryFirstMs);
   // A deletion the catalog already recorded is finished even with no limit; the pass is given no permission to retire anything new.
   else void reconcile();
+  armCompression(timing.compressFirstMs ?? DEFAULT_ARCHIVE_COMPRESS_FIRST_MS);
 }
 
 /** The only place a running trim is cancelled: the owner's last stop. */
 export function stopUsageLedgerScheduler(): void {
   const wasRunning = running !== undefined;
+  running?.compressionAbort?.abort();
   running?.drainStop?.();
   running = undefined;
   clearTimers();
@@ -450,7 +503,7 @@ export function setUsageLedgerSchedulerLimit(maxBytes: number | undefined): void
   if (!s || s.fenced) return;
   if (changed) recovered(s);
   if (!usageLedgerLimitApplies(limit)) {
-    clearTimers();
+    clearTrimAndExpiryTimers();
     s.expiry = {};
     s.expiryOwed = false;
     s.expiryFirstPending = false;

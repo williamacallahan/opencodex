@@ -10,18 +10,19 @@
  * Reading never builds: a segment without current totals is queued, and one whose build failed is left.
  */
 import { closeSync, fstatSync, openSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { getConfigDir } from "../config";
 import {
   archiveChangeGeneration,
   archiveLabelTime,
+  archiveSegmentStem,
   archiveTotalsName,
   countedArchiveSegments,
-  segmentNameOfTotals,
   firstTimedRow,
   ledgerHeadLabel,
   parseArchiveSegmentName,
+  segmentCandidateNamesOfTotals,
   usageArchiveDirectory,
   type ArchiveSegmentName,
   type LiveLedgerHead,
@@ -156,34 +157,80 @@ function invalidateListing(): void {
   listingCache = null;
 }
 
+async function readPreferredCollisionSegment(
+  directory: string,
+  totalsName: string,
+  compressed: ArchiveSegmentName,
+  uncompressed: ArchiveSegmentName,
+  signal?: AbortSignal,
+): Promise<[ArchiveSegmentName, ArchiveSegmentName]> {
+  try {
+    const raw = await readFile(join(directory, totalsName), { encoding: "utf8", ...(signal ? { signal } : {}) });
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === "object" && parsed !== null && "segment" in parsed && parsed.segment === uncompressed.name) {
+      return [uncompressed, compressed];
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+  }
+  return [compressed, uncompressed];
+}
+
 async function listDirectory(directory: string, directoryMtimeMs: number, now: number, signal?: AbortSignal): Promise<ListingCache> {
   const generation = archiveChangeGeneration();
   const names = await readdir(directory);
   const present = new Set(names);
+  const byStem = new Map<string, { compressed?: ArchiveSegmentName; uncompressed?: ArchiveSegmentName }>();
+  for (const name of names) {
+    const segment = parseArchiveSegmentName(name);
+    if (!segment) continue;
+    const stem = archiveSegmentStem(segment.name);
+    if (stem === undefined) continue;
+    const pair = byStem.get(stem) ?? {};
+    if (segment.compressed) pair.compressed = segment;
+    else pair.uncompressed = segment;
+    byStem.set(stem, pair);
+  }
   const entries: ListingCache["entries"] = [];
-  for (const segment of names.flatMap(name => parseArchiveSegmentName(name) ?? [])) {
+  for (const pair of byStem.values()) {
     // A caller past its deadline starts no further I/O; the partial listing is discarded, never cached.
     signal?.throwIfAborted();
-    const path = join(directory, segment.name);
-    try {
-      const segmentStat = await stat(path, { bigint: true });
+    const candidates: ArchiveSegmentName[] = pair.compressed && pair.uncompressed
+      ? (present.has(archiveTotalsName(pair.compressed.name))
+        ? await readPreferredCollisionSegment(directory, archiveTotalsName(pair.compressed.name), pair.compressed, pair.uncompressed, signal)
+        : [pair.compressed, pair.uncompressed])
+      : pair.compressed
+        ? [pair.compressed]
+        : pair.uncompressed
+          ? [pair.uncompressed]
+          : [];
+    for (const segment of candidates) {
       signal?.throwIfAborted();
-      const totalsName = archiveTotalsName(segment.name);
-      const totalsRevisionNow = present.has(totalsName) ? await totalsRevision(join(directory, totalsName)) : undefined;
-      entries.push({
-        ...segment, bytes: Number(segmentStat.size), path, mtimeMs: Number(segmentStat.mtimeMs),
-        segmentRevision: `${segmentStat.dev}:${segmentStat.ino}:${segmentStat.size}:${segmentStat.mtimeNs}:${segmentStat.ctimeNs}`,
-        totalsRevision: totalsRevisionNow,
-      });
-    } catch (error) {
-      // Pruned between the listing and its stat: it holds nothing to count any more.
-      if (!isMissing(error)) throw error;
+      const path = join(directory, segment.name);
+      try {
+        const segmentStat = await stat(path, { bigint: true });
+        signal?.throwIfAborted();
+        const totalsName = archiveTotalsName(segment.name);
+        const totalsRevisionNow = present.has(totalsName) ? await totalsRevision(join(directory, totalsName)) : undefined;
+        entries.push({
+          ...segment, bytes: segment.compressed ? segment.bytes : Number(segmentStat.size), path, mtimeMs: Number(segmentStat.mtimeMs),
+          segmentRevision: `${segmentStat.dev}:${segmentStat.ino}:${segmentStat.size}:${segmentStat.mtimeNs}:${segmentStat.ctimeNs}`,
+          totalsRevision: totalsRevisionNow,
+        });
+        break;
+      } catch (error) {
+        // Pruned between the listing and its stat: try fallback candidate if any, otherwise it holds nothing to count.
+        if (!isMissing(error)) throw error;
+      }
     }
   }
   const listed = new Set(entries.map(entry => entry.name));
   const missing = names.flatMap(name => {
-    const segment = segmentNameOfTotals(name);
-    return segment !== undefined && parseArchiveSegmentName(segment) && !listed.has(segment) ? [{ segment, totalsPath: join(directory, name) }] : [];
+    const candidates = segmentCandidateNamesOfTotals(name);
+    if (!candidates) return [];
+    const [compressed, uncompressed] = candidates;
+    if (listed.has(compressed) || listed.has(uncompressed) || !parseArchiveSegmentName(uncompressed)) return [];
+    return [{ segment: uncompressed, totalsPath: join(directory, name) }];
   });
   // Forget parsed totals and spans of files that are gone, so neither cache outlives the archive.
   const totalsPaths = new Set(entries.map(entry => totalsPathOf(entry)));
@@ -406,7 +453,7 @@ export async function loadTotals(entry: ArchiveSegmentEntry, signal?: AbortSigna
     invalidateListing();
     entry.segmentRevision = segmentNow;
     entry.totalsRevision = totalsNow;
-    entry.bytes = Number(segmentNow.split(":")[2]);
+    if (!entry.compressed) entry.bytes = Number(segmentNow.split(":")[2]);
   }
   const key = totalsPathOf(entry);
   const cached = totalsCache.get(key);
@@ -511,9 +558,14 @@ export async function missingWindowSegments(listing: ArchiveListing, since: numb
     // Only a sidecar that validates as its own segment's totals (its name, a supported version, the
     // length its name records) with known coverage may rule a window out; any other reaches them all.
     let span: { firstRowAt: number | null; lastRowAt: number | null } | null = null;
+    const candidates = segmentCandidateNamesOfTotals(basename(missing.totalsPath));
     const named = parseArchiveSegmentName(missing.segment);
     try {
-      const totals = named ? await readArchiveTotals(join(dirname(missing.totalsPath), missing.segment), named.bytes, signal) : undefined;
+      const directory = dirname(missing.totalsPath);
+      let totals = named ? await readArchiveTotals(join(directory, missing.segment), named.bytes, signal) : undefined;
+      if (!totals && named && candidates) {
+        totals = await readArchiveTotals(join(directory, candidates[0]), named.bytes, signal);
+      }
       if (totals) span = rowCoverage({ ...totals, uncounted: uncountedCoverage(totals) });
     } catch {
       // Unreadable: it cannot say where its rows were.

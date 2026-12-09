@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { noteArchiveChanged } from "../../src/usage/archive-segments";
 import { archiveTotalsPath, buildArchiveTotals, type ArchiveTotalsFile } from "../../src/usage/archive-totals";
 
@@ -76,10 +77,17 @@ export async function writeArchiveTotals(segmentPath: string): Promise<ArchiveTo
 }
 
 /** Write a segment the way a trim names it and return its path. */
-export function writeSegment(directory: string, ino: string, content: string, label = "2026-11-01T08-30-00.000Z"): string {
+export function writeSegment(
+  directory: string,
+  ino: string,
+  content: string,
+  label = "2026-11-01T08-30-00.000Z",
+  options: { compressed?: boolean } = {},
+): string {
   mkdirSync(directory, { recursive: true });
-  const path = join(directory, `${label}_${ino}-${Buffer.byteLength(content)}.jsonl`);
-  writeFileSync(path, content);
+  const suffix = options.compressed ? ".jsonl.gz" : ".jsonl";
+  const path = join(directory, `${label}_${ino}-${Buffer.byteLength(content)}${suffix}`);
+  writeFileSync(path, options.compressed ? gzipSync(Buffer.from(content)) : content);
   return path;
 }
 

@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { acquireSpendLedgerOwner } from "../../src/lib/spend-ledger-owner";
 import { inspectArchiveBinding } from "../../src/usage/archive-catalog";
 import { servingThreadLease } from "../../src/usage/archive-lease";
@@ -44,7 +45,7 @@ const outcome = await engine.prepareTrim({
   binding: bound, catalog, lease: lease.servingThreadLease(c.home), maxBytes: c.maxBytes, bootNonce: "child",
   checkpoint: name => {
     if (c.corrupt && name === "prefix-sealed") {
-      const fd = fs.openSync(bound.storeDir + "/segment-" + catalog.pendingTrim().prefixObjectId + ".jsonl", "r+");
+      const fd = fs.openSync(bound.storeDir + "/segment-" + catalog.pendingTrim().prefixObjectId + ".jsonl.gz", "r+");
       fs.writeSync(fd, "X", 100);
       fs.closeSync(fd);
     }
@@ -142,7 +143,7 @@ trimDescribe("a process killed at each durable boundary", () => {
       expect(last).toMatchObject({ phase: "ABORTED", cleanupConfirmed: true });
     } else {
       expect(segments).toHaveLength(1);
-      const prefix = readFileSync(join(fixture.storeDir, `segment-${segments[0]!.segmentId}.jsonl`));
+      const prefix = gunzipSync(readFileSync(join(fixture.storeDir, `segment-${segments[0]!.segmentId}.jsonl.gz`)));
       expect(Buffer.concat([prefix, readFileSync(fixture.ledger)]).equals(original)).toBe(true);
       expect(epoch).toBe(1);
       expect(pending).toBeUndefined();
