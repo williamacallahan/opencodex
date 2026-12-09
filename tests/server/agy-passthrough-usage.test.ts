@@ -10,7 +10,8 @@ import { clearGenericFailoverHealth } from "../../src/oauth/generic-account-fail
 import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import { clearAccountQuotaCache } from "../../src/providers/quota";
 import { resetAgyAccountState } from "../../src/server/agy-passthrough-accounts";
-import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
+import { observeAgyUsage, setAgyUsageDrainGraceMsForTests } from "../../src/server/agy-passthrough-usage";
+import { clearRequestLogsForTests, getRequestLogEntries, type RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
@@ -210,7 +211,7 @@ describe("agy generation usage", () => {
     expect(oversized.headers["content-encoding"]).toBe(encoding);
     expect(oversized.bytes).toEqual(body);
     expect(oversized.row.usage).toBeUndefined();
-    expect(oversized.line).toContain("agy_usage_observation=observation_incomplete");
+    expect(oversized.line).toContain("agy_usage_observation=json_body_too_large");
   });
 
   test("does not observe a response that is neither SSE nor JSON", async () => {
@@ -221,12 +222,80 @@ describe("agy generation usage", () => {
     expect(plain.row.usage).toBeUndefined();
   });
 
-  test("drops usage when an unterminated SSE line outgrows what the reader may retain", async () => {
-    const body = event(metadata) + `data: ${"x".repeat(200_000)}`;
+  test.each(["identity", "gzip"] as const)("skips >64 KiB SSE lines in O(1) memory and still captures trailing usageMetadata (%s)", async encoding => {
+    const oversizedToolChunk = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash", candidates: [{ content: { parts: [{ text: "x".repeat(120_000) }] } }] } })}\r\n\r\n`;
+    const trailingUsage = `data: ${JSON.stringify({ response: { modelVersion: "gemini-3.8-flash", usageMetadata: metadata } })}\r\n\r\n`;
+    const raw = Buffer.from(oversizedToolChunk + trailingUsage);
+    const wire = encoding === "gzip" ? gzipSync(raw) : raw;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        // Irregular slices guarantee the >64 KiB line and its terminating LF cross chunk boundaries.
+        for (let offset = 0; offset < wire.byteLength; offset += 16_381) {
+          controller.enqueue(wire.subarray(offset, Math.min(offset + 16_381, wire.byteLength)));
+        }
+        controller.close();
+      },
+    });
+    reply = () => new Response(stream, {
+      headers: { "content-type": "text/event-stream", ...(encoding === "gzip" ? { "content-encoding": "gzip" } : {}) },
+    });
+    const answer = await send();
+    expect(answer.status).toBe(200);
+    expect(answer.bytes).toEqual(wire);
+    expect(answer.row.usage).toMatchObject({ inputTokens: 4096, outputTokens: 123, cachedInputTokens: 2048 });
+    expect(answer.line).toContain("telemetry=reported cache_eligible=true prompt_tokens=4096 cached_tokens=2048");
+    expect(answer.line).toContain("served_model=gemini-3.8-flash");
+    expect(answer.line).not.toContain("agy_usage_observation=");
+  });
+
+  test("reports sse_line_too_large when an oversized SSE line leaves no usage observed", async () => {
+    const body = `data: ${JSON.stringify({ response: { candidates: [{ text: "x".repeat(100_000) }], usageMetadata: metadata } })}\r\n\r\n`;
     reply = () => new Response(body, { headers: { "content-type": "text/event-stream" } });
     const answer = await send();
     expect(answer.bytes).toEqual(Buffer.from(body));
     expect(answer.row.usage).toBeUndefined();
+    expect(answer.line).toContain("agy_usage_observation=sse_line_too_large");
+  });
+
+  test("reports distinct typed causes for decoder_error, backpressure, drain_timeout, and stream_incomplete", async () => {
+    // 1. Corrupt gzip payload triggers decoder_error while relaying raw bytes untouched.
+    const corruptGzip = Buffer.from("not-valid-gzip-bytes");
+    reply = () => new Response(corruptGzip, { headers: { "content-type": "text/event-stream", "content-encoding": "gzip" } });
+    const decodedFail = await send();
+    expect(decodedFail.status).toBe(200);
+    expect(decodedFail.bytes).toEqual(corruptGzip);
+    expect(decodedFail.row.usage).toBeUndefined();
+    expect(decodedFail.line).toContain("agy_usage_observation=decoder_error");
+
+    const baseCtx = (): RequestLogContext => ({ model: "streamGenerateContent", provider: "google-antigravity" });
+
+    // 2. Flooded gzip decoder queue records backpressure.
+    const backpressureCtx = baseCtx();
+    const backpressureObserver = observeAgyUsage("text/event-stream", "gzip", backpressureCtx)!;
+    const smallPart = gzipSync(Buffer.from(event(metadata)));
+    for (let i = 0; i < 300; i++) backpressureObserver.observe(smallPart);
+    await backpressureObserver.finish(true);
+    expect(backpressureCtx.agyUsageObservation).toBe("backpressure");
+
+    // 3. Unfinished stream records stream_incomplete without emitting usage.
+    const incompleteCtx = baseCtx();
+    const incompleteObserver = observeAgyUsage("text/event-stream", null, incompleteCtx)!;
+    incompleteObserver.observe(Buffer.from(event(metadata)));
+    await incompleteObserver.finish(false);
+    expect(incompleteCtx.agyUsageObservation).toBe("stream_incomplete");
+    expect(incompleteCtx.usage).toBeUndefined();
+
+    // 4. Slow gzip drain exceeding drain grace window records drain_timeout.
+    const drainCtx = baseCtx();
+    setAgyUsageDrainGraceMsForTests(0);
+    try {
+      const drainObserver = observeAgyUsage("text/event-stream", "gzip", drainCtx)!;
+      drainObserver.observe(gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x61)));
+      await drainObserver.finish(true);
+      expect(drainCtx.agyUsageObservation).toBe("drain_timeout");
+    } finally {
+      setAgyUsageDrainGraceMsForTests(undefined);
+    }
   });
 
   test("preserves an earlier cached token count when a trailing SSE chunk omits cachedContentTokenCount", async () => {

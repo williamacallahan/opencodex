@@ -120,6 +120,12 @@ function agyLogin(accountId: string): string | undefined {
   return credential ? antigravityLoginIdentity(accountId, credential) : undefined;
 }
 const CLOUD_CODE_METHOD = /^\/v1internal:[A-Za-z]+$/;
+/**
+ * Read-only Cloud Code REST endpoints (`JetskiService`) that `agy` calls with HTTP GET rather than
+ * `POST /v1internal:<rpc>`. Kept as a closed allowlist so unknown paths (including stale keyed URLs)
+ * still fail closed with a local 404.
+ */
+const CLOUD_CODE_GET_PATH = /^\/v1internal\/(?:cascadeNuxes|buildWithGooglePlugins|webDocsOptions|agentPlugins(?:\/[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)?)$/;
 /** Generation calls always carry their account's project; refusing a project-less one keeps them off rotation. */
 const PROJECT_REQUIRED = /^\/v1internal:(?:streamGenerateContent|generateContent|countTokens)$/;
 /** The generation calls whose body should name an agy session. */
@@ -170,19 +176,66 @@ function refuse(status: number, message: string, headers: Record<string, string>
 }
 
 type AgyUploadTimeoutCause = "queue" | "total" | "body-idle";
+export type AgyRelayEncodingLabel = "gzip" | "zstd" | "identity" | "other";
+export type AgyContentEncodingLabel = "gzip" | "deflate" | "br" | "zstd" | "identity" | "other";
+
+export interface AgyRelayUploadTelemetry {
+  readonly relayDecoded: boolean;
+  readonly relayEncoding: AgyRelayEncodingLabel | "none";
+  readonly contentEncoding?: AgyContentEncodingLabel;
+  readonly wireBytes: number;
+  readonly decodedBytes: number;
+}
+
+interface AgyRefusalUploadMetadata {
+  readonly relayEncoding: AgyRelayEncodingLabel | null;
+  readonly relayDecoded: boolean;
+  readonly contentEncoding: AgyContentEncodingLabel | null;
+  readonly declaredBytes: number | null;
+  readonly wireBytes: number | null;
+  readonly decodedBytes: number | null;
+}
+
+function classifyRelayEncoding(raw: string | null): AgyRelayEncodingLabel | null {
+  const coding = raw?.trim().toLowerCase();
+  if (!coding) return null;
+  if (coding === "gzip" || coding === "x-gzip") return "gzip";
+  if (coding === "zstd") return "zstd";
+  if (coding === "identity") return "identity";
+  return "other";
+}
+
+function classifyContentEncoding(raw: string | null): AgyContentEncodingLabel | null {
+  const coding = raw?.trim().toLowerCase();
+  if (!coding) return null;
+  if (coding === "gzip" || coding === "x-gzip") return "gzip";
+  if (coding === "deflate") return "deflate";
+  if (coding === "br") return "br";
+  if (coding === "zstd") return "zstd";
+  if (coding === "identity") return "identity";
+  return "other";
+}
+
+function agyOperationName(methodPath: string): string {
+  if (methodPath.startsWith("/v1internal:")) return methodPath.slice("/v1internal:".length);
+  if (methodPath.startsWith("/v1internal/agentPlugins/")) return "agentPlugins";
+  return methodPath.slice("/v1internal/".length);
+}
 
 /**
  * One line per refusal this lane decides before sending Google anything, so an episode can be
  * attributed from the record instead of from a response body's byte count. It carries no request
  * path, no body, and no account. `stage` separates a refusal that never admitted a turn from one
- * that fails after admission, because both can report `reason: "draining"`. An upload deadline
- * also names when body reading started and which timer ended the upload.
+ * that fails after admission, because both can report `reason: "draining"`. Closed-enum encoding
+ * state and byte counts make relay compression observable without echoing raw headers. An upload
+ * deadline also names when body reading started and which timer ended the upload.
  */
 function logLocalRefusal(
   requestId: string, status: number, reason: string, arrivedAt: number, stage: "admission" | "post-admission",
+  uploadMeta: AgyRefusalUploadMetadata,
   upload?: { bodyReadStartMs: number | null; timeoutCause: AgyUploadTimeoutCause },
 ): void {
-  console.warn(`[agy-passthrough] local refusal ${JSON.stringify({ request: requestId, status, reason, stage, elapsedMs: Date.now() - arrivedAt, ...upload })}`);
+  console.warn(`[agy-passthrough] local refusal ${JSON.stringify({ request: requestId, status, reason, stage, elapsedMs: Date.now() - arrivedAt, ...uploadMeta, ...upload })}`);
 }
 
 function choiceRefusal(choice: Exclude<AgyAccountChoice, { kind: "account" }>): Response {
@@ -210,17 +263,18 @@ const RECHECK_PATH = /^\/recheck\/([A-Za-z0-9-]{8,64})(\/.*)$/;
  * The only calls a recheck run may send: what `agy models` was seen sending live (start-up, account and quota reads).
  * Anything else, including agy's other inference and quota-changing calls, is refused before an account is chosen.
  */
-const RECHECK_METHOD = /^\/v1internal:(?:loadCodeAssist|fetchAdminControls|fetchUserInfo|retrieveUserQuotaSummary|fetchAvailableModels|listExperiments)$/;
+const RECHECK_METHOD = /^\/v1internal:(?:loadCodeAssist|fetchAdminControls|fetchUserInfo|retrieveUserQuotaSummary|fetchAvailableModels|listExperiments)$|^\/v1internal\/cascadeNuxes$/;
 
 /**
- * The Cloud Code method (and recheck run id) after `/agy/`: `/agy/v1internal:<method>` or
- * `/agy/recheck/<run id>/v1internal:<method>`. Any other first segment, a key included, is no agy path, so a
- * credential placed in the URL is refused locally and never examined.
+ * The Cloud Code method (and recheck run id) after `/agy/`: `/agy/v1internal:<method>`, an
+ * allowlisted read-only `/agy/v1internal/<resource>`, or `/agy/recheck/<run id>/v1internal...`.
+ * Any other first segment, a key included, is no agy path, so a credential placed in the URL is
+ * refused locally and never examined.
  */
 function splitAgyPath(pathname: string): { method: string; recheckRun: string | undefined } | undefined {
   if (!pathname.startsWith("/agy/")) return undefined;
   const rest = pathname.slice("/agy/".length);
-  if (rest.startsWith("v1internal:")) return { method: `/${rest}`, recheckRun: undefined };
+  if (rest.startsWith("v1internal:") || rest.startsWith("v1internal/")) return { method: `/${rest}`, recheckRun: undefined };
   const recheck = RECHECK_PATH.exec(`/${rest}`);
   return recheck ? { method: recheck[2]!, recheckRun: recheck[1] } : undefined;
 }
@@ -917,6 +971,30 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
   let admitted = false;
   const url = new URL(req.url);
   const parts = splitAgyPath(url.pathname);
+  const isGetPath = parts !== undefined && CLOUD_CODE_GET_PATH.test(parts.method);
+  const rawContentLength = req.headers.get("content-length");
+  let declaredBytes: number | undefined;
+  if (rawContentLength !== null) {
+    const trimmedLength = rawContentLength.trim();
+    if (/^\d+$/.test(trimmedLength)) {
+      const parsedLength = Number(trimmedLength);
+      if (Number.isSafeInteger(parsedLength)) declaredBytes = parsedLength;
+    }
+  }
+  const relayEncoding = classifyRelayEncoding(req.headers.get(RELAY_BODY_ENCODING_HEADER));
+  const contentEncoding = classifyContentEncoding(req.headers.get("content-encoding"));
+  const hasRelayEncoding = relayEncoding !== null && relayEncoding !== "identity";
+  let wireBytes: number | null = null;
+  let decodedBytes: number | null = null;
+  let wasRelayDecoded = false;
+  const refusalUploadMeta = (): AgyRefusalUploadMetadata => ({
+    relayEncoding,
+    relayDecoded: wasRelayDecoded,
+    contentEncoding,
+    declaredBytes: declaredBytes ?? null,
+    wireBytes,
+    decodedBytes,
+  });
   const metricsProtocol: "agy" | "agy_rpc" = parts && PROJECT_REQUIRED.test(parts.method) ? "agy" : "agy_rpc";
   const recordLocalMetric = (status: number, reason: string): void => {
     if (!ctx.requestMetrics) return;
@@ -935,13 +1013,13 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     });
   };
   const refuseLocal = (status: number, message: string, reason: string, headers: Record<string, string> = {}, skipMetric = false): Response => {
-    logLocalRefusal(requestId, status, reason, arrivedAt, admitted ? "post-admission" : "admission");
+    logLocalRefusal(requestId, status, reason, arrivedAt, admitted ? "post-admission" : "admission", refusalUploadMeta());
     if (!skipMetric) recordLocalMetric(status, reason);
     // The id rides the response so an ingress access record that keeps this header can be joined
     // to this refusal line without guessing from the body or the timing.
     return withRequestLogId(refuse(status, message, headers), requestId);
   };
-  if (!parts || !CLOUD_CODE_METHOD.test(parts.method)) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
+  if (!parts || (!CLOUD_CODE_METHOD.test(parts.method) && !isGetPath)) return refuseLocal(404, "unknown Antigravity pass-through path", "unknown-path");
   if (ctx.draining) return refuseLocal(503, "hub is restarting", "draining");
   const keySecret = req.headers.get("x-opencodex-api-key")?.trim() ?? "";
   const admission = withRequestAttribution(req, resolveDataPlaneAdmissionSecret(keySecret, config, "dedicated"));
@@ -955,24 +1033,19 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     return refuseLocal(403, "the Antigravity pool serves only the agy harness", "harness-user-agent");
   }
   if (!nativeHarnessOnly()) return refuseLocal(503, "the agy pass-through requires nativeHarnessOnly on this hub", "harness-switch");
-  if (req.method !== "POST") return refuseLocal(405, "Cloud Code calls are POST", "method");
-
-  const rawContentLength = req.headers.get("content-length");
-  let declaredBytes: number | undefined;
-  if (rawContentLength !== null) {
-    const trimmedLength = rawContentLength.trim();
-    if (/^\d+$/.test(trimmedLength)) {
-      const parsedLength = Number(trimmedLength);
-      if (Number.isSafeInteger(parsedLength)) declaredBytes = parsedLength;
-    }
+  if (isGetPath) {
+    if (req.method !== "GET") return refuseLocal(405, "Cloud Code resource reads are GET", "method");
+  } else if (req.method !== "POST") {
+    return refuseLocal(405, "Cloud Code calls are POST", "method");
   }
-  const relayEncoding = (req.headers.get(RELAY_BODY_ENCODING_HEADER) ?? "").trim().toLowerCase();
-  const hasRelayEncoding = relayEncoding.length > 0 && relayEncoding !== "identity";
+
+  const effectiveDeclaredBytes = isGetPath && declaredBytes === undefined && !hasRelayEncoding && !req.headers.has("transfer-encoding")
+    ? 0 : declaredBytes;
   const bulkUpload = PROJECT_REQUIRED.test(parts.method)
     || hasRelayEncoding
-    || declaredBytes === undefined
-    || declaredBytes > AGY_CONTROL_RPC_MAX_DECLARED_BYTES;
-  const withinMaxBodyLimit = declaredBytes === undefined || declaredBytes <= MAX_AGY_REQUEST_BYTES;
+    || effectiveDeclaredBytes === undefined
+    || effectiveDeclaredBytes > AGY_CONTROL_RPC_MAX_DECLARED_BYTES;
+  const withinMaxBodyLimit = effectiveDeclaredBytes === undefined || effectiveDeclaredBytes <= MAX_AGY_REQUEST_BYTES;
   if (bulkUpload && withinMaxBodyLimit && agyUploadsInFlight >= agyMaxConcurrentUploads) {
     return refuseLocal(503, "too many Antigravity uploads are in flight; retry", "upload-capacity");
   }
@@ -1009,7 +1082,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     const abandonLocal = (response: Response, reason: string): Response => {
       const timeout = reason === "upload-timeout" && uploadTerminal !== undefined && uploadTerminal !== "client-abort"
         ? { bodyReadStartMs, timeoutCause: uploadTerminal } : undefined;
-      logLocalRefusal(requestId, response.status, reason, arrivedAt, "post-admission", timeout);
+      logLocalRefusal(requestId, response.status, reason, arrivedAt, "post-admission", refusalUploadMeta(), timeout);
       recordLocalMetric(response.status, reason);
       return withRequestLogId(response, requestId);
     };
@@ -1059,6 +1132,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       releaseUploadSlot();
     }
     if (bytes === null) return refusedUpload() ?? abandon(413, "request body exceeds the pass-through limit", "body-too-large");
+    wireBytes = bytes.byteLength;
     if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
     let relayDecoded: Awaited<ReturnType<typeof decodeRelayTransportBody>> | undefined =
       await decodeRelayTransportBody(req, bytes, MAX_AGY_REQUEST_BYTES);
@@ -1068,8 +1142,9 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       bodyLease = null;
       return abandon(relayDecoded.status, relayDecoded.message, relayDecoded.reason);
     }
-    const wasRelayDecoded = relayDecoded.decoded;
+    wasRelayDecoded = relayDecoded.decoded;
     let sendBytes: Uint8Array<ArrayBuffer> | null = relayDecoded.bytes;
+    decodedBytes = sendBytes.byteLength;
     relayDecoded = undefined;
     const caller = callerKey(admission, authorization);
     const body = await agyBodyView(sendBytes, req.headers.get("content-encoding"), parts.method);
@@ -1163,11 +1238,19 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
 
     const start = Date.now();
     const accountLogLabel = oauthAccountLogLabel(activeAccountId, ANTIGRAVITY_OAUTH_STORE_KEY);
+    const method = agyOperationName(parts.method);
     const logCtx: RequestLogContext = {
-      model: parts.method.slice("/v1internal:".length),
+      model: method,
       provider: ANTIGRAVITY_OAUTH_STORE_KEY,
       cacheHistoryModel: null,
       accountLogLabel,
+      agyRelayUpload: {
+        relayDecoded: wasRelayDecoded,
+        relayEncoding: relayEncoding ?? "none",
+        ...(contentEncoding ? { contentEncoding } : {}),
+        wireBytes,
+        decodedBytes,
+      },
       ...(body.openingShape ? { claudeRequestShape: body.openingShape, observeCacheBeforeJudge: true as const } : {}),
       ...((agyDecision.detour || coldFallbackDetour) ? { affinity: "detour" as const, affinityReason: "transient" as const }
         : agyDecision.warmPinned ? { affinity: "reused" as const, affinityReason: "healthy" as const }
@@ -1258,7 +1341,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       settle(502);
       return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
     }
-    const method = parts.method.slice("/v1internal:".length);
+    const upstreamMethod: "GET" | "POST" = isGetPath ? "GET" : "POST";
     let upstream: ExactResponse | undefined;
     for (let attempt = 0; attempt < MAX_AGY_503_SENDS; attempt += 1) {
       if (abortStatus() !== undefined) return refuseAbortedOrUnreachable();
@@ -1283,7 +1366,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
           controller.signal,
           GENERATE_METHOD.test(parts.method) ? undefined : DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
           undefined,
-          "POST",
+          upstreamMethod,
           () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
           pinnedAddresses,
         );
@@ -1346,7 +1429,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
                 quotaLogin = agyLogin(activeAccountId);
                 snapshot = altSnapshot;
                 headers.set("authorization", `Bearer ${snapshot.accessToken}`);
-    if (wasRelayDecoded) headers.set("content-length", String(sendBytes.byteLength));
+                if (wasRelayDecoded) headers.set("content-length", String(sendBytes.byteLength));
                 responseMask = createPassthroughMask(headers, snapshot.accessToken);
                 const fromLabel = logCtx.poolMove?.from ?? logCtx.returnedFromTransientDetourAccount ?? previousLabel;
                 const preserveCause = logCtx.poolMove?.cause ?? "pool_transient_detour";

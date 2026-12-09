@@ -24,7 +24,7 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 
-type Captured = { path: string; query: string; headers: Headers; bytes: Uint8Array };
+type Captured = { method: string; path: string; query: string; headers: Headers; bytes: Uint8Array };
 type Answer = { status: number; headers: Record<string, string | string[] | undefined>; text: string };
 const hubKey = `ocx_data_${"a".repeat(40)}`;
 const otherKey = `ocx_data_${"b".repeat(40)}`;
@@ -76,7 +76,7 @@ describe("agy pass-through public HTTP lane", () => {
     tokens = Object.fromEntries(getAccountSet("google-antigravity")!.accounts.map(row => [row.credential.projectId!, `Bearer ${row.credential.access}`]));
     upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
       const url = new URL(req.url);
-      const captured = { path: url.pathname, query: url.search, headers: req.headers, bytes: new Uint8Array(await req.arrayBuffer()) };
+      const captured = { method: req.method, path: url.pathname, query: url.search, headers: req.headers, bytes: new Uint8Array(await req.arrayBuffer()) };
       calls.push(captured);
       return reply(captured);
     } });
@@ -136,6 +136,23 @@ describe("agy pass-through public HTTP lane", () => {
       });
       outgoing.on("error", reject);
       outgoing.end(body);
+    });
+  }
+
+  function get(path: string, headers: Record<string, string> = {}, key = hubKey): Promise<Answer> {
+    return new Promise((resolve, reject) => {
+      const outgoing = request({ host: "127.0.0.1", port: proxy!.port, path, method: "GET", headers: {
+        "accept-encoding": "gzip", "user-agent": agyAgent, authorization: "Bearer caller-own-token",
+        "x-forwarded-for": "203.0.113.9", "x-request-id": "envoy-generated", "x-envoy-attempt-count": "1",
+        "x-opencodex-api-key": key, cookie: "c=1", "x-future-client": "opaque", ...headers,
+      } }, message => {
+        let text = "";
+        message.setEncoding("utf8");
+        message.on("data", chunk => { text += chunk; });
+        message.on("end", () => resolve({ status: message.statusCode ?? 0, headers: message.headers, text }));
+      });
+      outgoing.on("error", reject);
+      outgoing.end();
     });
   }
 
@@ -1454,6 +1471,109 @@ describe("agy pass-through public HTTP lane", () => {
     } finally {
       clearPoolSeatReleases();
     }
+  });
+
+  test("forwards read-only GET /v1internal REST endpoints and enforces method and path boundaries", async () => {
+    await launch();
+    reply = () => Response.json({ cascadeNuxes: [] });
+    const allowedGets = [
+      { reqPath: "/agy/v1internal/cascadeNuxes?pageSize=50", upstreamPath: "/v1internal/cascadeNuxes", query: "?pageSize=50", model: "cascadeNuxes" },
+      { reqPath: "/agy/v1internal/buildWithGooglePlugins", upstreamPath: "/v1internal/buildWithGooglePlugins", query: "", model: "buildWithGooglePlugins" },
+      { reqPath: "/agy/v1internal/webDocsOptions", upstreamPath: "/v1internal/webDocsOptions", query: "", model: "webDocsOptions" },
+      { reqPath: "/agy/v1internal/agentPlugins", upstreamPath: "/v1internal/agentPlugins", query: "", model: "agentPlugins" },
+      { reqPath: "/agy/v1internal/agentPlugins/google.plugin-1", upstreamPath: "/v1internal/agentPlugins/google.plugin-1", query: "", model: "agentPlugins" },
+    ];
+    for (const entry of allowedGets) {
+      clearRequestLogsForTests();
+      const res = await get(entry.reqPath);
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.text)).toEqual({ cascadeNuxes: [] });
+      const sent = calls.at(-1)!;
+      expect(sent.method).toBe("GET");
+      expect(sent.path).toBe(entry.upstreamPath);
+      expect(sent.query).toBe(entry.query);
+      expect(sent.bytes.byteLength).toBe(0);
+      expect(sent.headers.get("content-length")).toBeNull();
+      expect(sent.headers.get("user-agent")).toBe(agyAgent);
+      expect(sent.headers.get("x-future-client")).toBe("opaque");
+      expect(Object.values(tokens)).toContain(sent.headers.get("authorization")!);
+      for (let wait = 0; wait < 100 && getRequestLogEntries().length === 0; wait++) await Bun.sleep(10);
+      expect(getRequestLogEntries()[0]?.model).toBe(entry.model);
+    }
+    expect(logs.lines("warn").filter(line => line.includes('"reason":"unknown-path"'))).toHaveLength(0);
+    expect(logs.lines("info").filter(line => line.includes("event=prompt_cache.outcome"))).toHaveLength(0);
+
+    const callsBeforeRefusals = calls.length;
+    const postToGetPath = await post("cascadeNuxes", "{}", {}, hubKey, "/agy/v1internal/cascadeNuxes");
+    expect(postToGetPath.status).toBe(405);
+    const getToPostPath = await get("/agy/v1internal:loadCodeAssist");
+    expect(getToPostPath.status).toBe(405);
+    for (const badPath of [
+      "/agy/v1internal/unknownResource",
+      "/agy/v1internal/agentPlugins/..",
+      "/agy/v1internal/agentPlugins/a/b",
+      `/agy/${hubKey}/v1internal/cascadeNuxes`,
+    ]) {
+      const bad = await get(badPath);
+      expect(bad.status).toBe(404);
+      expect(JSON.parse(bad.text).error.message).toStartWith("opencodex: ");
+    }
+    expect(calls).toHaveLength(callsBeforeRefusals);
+  });
+
+  test("logs relay compression state and wire-vs-decoded byte counts on /agy requests and refusals without leaking secrets", async () => {
+    await launch();
+    const rawBytes = new TextEncoder().encode(generate);
+    const gzippedBytes = gzipSync(rawBytes);
+
+    // 1. Relay-compressed generation request logs relay_decoded=true and both wire_bytes and decoded_bytes.
+    const compressedRes = await post("streamGenerateContent?alt=sse", gzippedBytes, {
+      "x-opencodex-relay-encoding": "gzip",
+    });
+    expect(compressedRes.status).toBe(200);
+    for (let wait = 0; wait < 100 && !logs.lines("info").some(line => line.includes("event=prompt_cache.outcome")); wait++) await Bun.sleep(10);
+    const compressedOutcome = logs.lines("info").findLast(line => line.includes("event=prompt_cache.outcome"))!;
+    expect(compressedOutcome).toContain(`relay_decoded=true relay_encoding=gzip wire_bytes=${gzippedBytes.byteLength} decoded_bytes=${rawBytes.byteLength}`);
+
+    // 2. Uncompressed generation request logs relay_decoded=false relay_encoding=none and equal byte counts.
+    const prevOutcomeCount = logs.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).length;
+    const plainRes = await post("streamGenerateContent?alt=sse", rawBytes);
+    expect(plainRes.status).toBe(200);
+    for (let wait = 0; wait < 100 && logs.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).length === prevOutcomeCount; wait++) await Bun.sleep(10);
+    const plainOutcome = logs.lines("info").findLast(line => line.includes("event=prompt_cache.outcome"))!;
+    expect(plainOutcome).toContain(`relay_decoded=false relay_encoding=none wire_bytes=${rawBytes.byteLength} decoded_bytes=${rawBytes.byteLength}`);
+
+    // 2b. Client-compressed Content-Encoding: gzip (without relay header) logs content_encoding=gzip alongside relay_decoded=false.
+    const beforeCeCount = logs.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).length;
+    const ceRes = await post("streamGenerateContent?alt=sse", gzippedBytes, { "content-encoding": "gzip" });
+    expect(ceRes.status).toBe(200);
+    for (let wait = 0; wait < 100 && logs.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).length === beforeCeCount; wait++) await Bun.sleep(10);
+    const ceOutcome = logs.lines("info").findLast(line => line.includes("event=prompt_cache.outcome"))!;
+    expect(ceOutcome).toContain(`relay_decoded=false relay_encoding=none content_encoding=gzip wire_bytes=${gzippedBytes.byteLength} decoded_bytes=${gzippedBytes.byteLength}`);
+
+    // 3. Local refusal after relay decode logs relayEncoding, relayDecoded, declaredBytes, wireBytes, and decodedBytes.
+    const missingProject = new TextEncoder().encode('{"request":{"contents":[{"role":"user","parts":[{"text":"secret-prompt-text"}]}]}}');
+    const missingProjectGzip = gzipSync(missingProject);
+    const refused = await post("streamGenerateContent", missingProjectGzip, {
+      "x-opencodex-relay-encoding": "gzip",
+    });
+    expect(refused.status).toBe(400);
+    const refusalLine = logs.lines("warn").findLast(line => line.startsWith("[agy-passthrough] local refusal "))!;
+    const detail = JSON.parse(refusalLine.slice("[agy-passthrough] local refusal ".length)) as Record<string, unknown>;
+    expect(detail).toMatchObject({
+      status: 400,
+      reason: "project-required",
+      stage: "post-admission",
+      relayEncoding: "gzip",
+      relayDecoded: true,
+      contentEncoding: null,
+      declaredBytes: missingProjectGzip.byteLength,
+      wireBytes: missingProjectGzip.byteLength,
+      decodedBytes: missingProject.byteLength,
+    });
+    expect(refusalLine).not.toContain(hubKey);
+    expect(refusalLine).not.toContain("secret-prompt-text");
+    expect(refusalLine).not.toContain("synthetic-pool-");
   });
 
   test("releases decoded request bytes as soon as upstream headers commit while SSE stays open", async () => {

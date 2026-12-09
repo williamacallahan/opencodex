@@ -10,24 +10,30 @@ prefix on the public listener only, through one dynamic-import line in
 
 - **Admission.** The `X-OpenCodex-API-Key` header is the data-plane key, resolved by
   `resolveDataPlaneAdmissionSecret`; a missing or wrong key is 401. A key in the URL path is never read: the
-  first segment after `/agy/` must be `v1internal:<method>` or `recheck/<run id>`, so a keyed URL is a local 404
+  first segment after `/agy/` must be `v1internal:<method>`, an allowlisted read-only `v1internal/<resource>`, or `recheck/<run id>`, so a keyed URL is a local 404
   that reaches no account. A reverse proxy still logs a stale client's request path, so a client that places a
   key in a URL discloses it to that log even though the hub refuses the request. A key whose `allowedProviders` omits
   `google-antigravity` is refused. The inbound `User-Agent` must start with `antigravity/`. Only
-  `POST /v1internal:<method>` paths exist; anything else is a local 404. The active-turn lease is taken
+  `POST /v1internal:<method>` RPC paths and the closed allowlist of read-only `GET /v1internal/<resource>` paths
+  (`cascadeNuxes`, `buildWithGooglePlugins`, `webDocsOptions`, `agentPlugins`, and `agentPlugins/<id>`) exist;
+  mismatched HTTP methods return local 405 and anything else returns local 404. The active-turn lease is taken
   after those checks and before the request body is read, so a request already uploading when a hub drain
   starts is a turn the drain waits for instead of a 503 refused at the end of its upload. At most 192
   bulk or unbounded uploads (`streamGenerateContent`, `generateContent`, `countTokens`, or `Content-Length > 16 KiB`)
   hold a turn at once under the shared `inboundBodyBudget`, kept well below the 1,024-turn gate so a burst
   of slow uploads cannot occupy every slot and refuse unrelated inference, while tiny `<= 16 KiB` non-generation
-  control RPCs bypass that upload cap so control traffic never starves. Upload reads enforce a 120-second
+  control RPCs and bodyless read-only `GET` calls bypass that upload cap so control traffic never starves. Upload reads enforce a 120-second
   total deadline and a 60-second chunk-idle timeout (`408`), release buffered request bytes immediately after
   upstream send completes so SSE streams never retain multi-MB uploads, and decode optional hop-by-hop relay
   compression (`X-OpenCodex-Relay-Encoding: gzip|zstd`, advertised on `/readyz` as `relay-body-encoding/1`)
   before forwarding uncompressed bytes with an updated `Content-Length`. Every refusal the
   lane decides logs one `[agy-passthrough] local refusal` line carrying the request id,
-  status, a reason slug, the decision stage (`admission` or `post-admission`) and elapsed
-  milliseconds; it never carries the path, the body or the account. The refusal response
+  status, a reason slug, the decision stage (`admission` or `post-admission`), elapsed
+  milliseconds, closed-enum encoding state (`relayEncoding`, `relayDecoded`, `contentEncoding`) and
+  byte counts (`declaredBytes`, `wireBytes`, `decodedBytes`); it never carries raw header values, the path,
+  the body or the account. Forwarded generation turns record the same relay upload summary
+  (`relay_decoded`, `relay_encoding`, optional `content_encoding`, `wire_bytes`, `decoded_bytes`) on
+  `event=prompt_cache.outcome`. The refusal response
   carries the same request id in `x-opencodex-request-id`, so an ingress access record that
   keeps that header joins its 503 to this line instead of inferring the hop from the body
   size or the timing. An upload deadline also records when body reading started (null if it
@@ -79,8 +85,10 @@ an unread usage block or a cache count larger than the inclusive prompt count le
 unknown. Partial or zeroed trailing SSE updates keep the largest counts reported so far, and a cache count
 that contradicted its prompt stays unknown until a later update reports a cache count again. Successful
 generation replies without
-usable usage carry `agy_usage_observation` to distinguish unsupported encoding or media type, an
-incomplete observation, and supported responses where no usable usage was observed. The last case
+usable usage carry `agy_usage_observation` with one typed cause: `unsupported_media_type`,
+`unsupported_encoding`, `sse_line_too_large` (at least one SSE line exceeded 64 KiB and no
+normal-sized line supplied `usageMetadata`), `json_body_too_large` (non-SSE JSON exceeded 512 KiB),
+`backpressure`, `drain_timeout`, `decoder_error`, `stream_incomplete`, or `no_usage_observed`. The last case
 does not by itself prove that Google omitted usage. The lane logs the RPC method as its
 request-log model, so its prompt-cache history is kept per the `modelVersion` the response names, and the
 cache line reports that model as the served model so the model's own minimum cacheable prompt applies; a
@@ -88,12 +96,16 @@ response that names none is not judged for cache reuse, because two models' turn
 history. Each subagent cascade keeps its own history too, keyed by the cascade id the body's labels name, so
 a cold subagent turn is not judged against its parent's prompt. The reader sees each chunk after the relay has
 enqueued it for the client and never changes, delays or fails the relayed bytes: every fault and every bound
-gives the usage up instead. It reads SSE and JSON through the bounded payload observer, and gzip and deflate
+gives the usage up instead. It reads SSE and JSON through the bounded payload observer
+(`createPassthroughPayloadObserver` in `src/server/agy-passthrough-send.ts`), and gzip and deflate
 through a decoder with 16 KiB output blocks fed without awaiting; brotli, zstd and stacked codings are not
-read, and a body that is neither SSE nor JSON is not read at all. Usage is dropped, and a compressed
-body is no longer inflated, when decoded JSON passes 512 KiB; usage is also dropped when an SSE line passes 64 KiB, when 256 writes or 1 MiB wait on the decoder, when the
-decoder errors, and when a finished response's compressed copy has not drained within 100 ms, which bounds how
-long the request log and the turn lease wait on the reader. A cancelled or failed relay records no usage. The
+read, and a body that is neither SSE nor JSON is not read at all. An SSE line exceeding 64 KiB
+(`MAX_PASSTHROUGH_SSE_LINE_BYTES`) is skipped in O(1) memory until the next newline without abandoning the
+turn, so trailing `usageMetadata` on large tool-call turns is still captured. Usage is dropped, and a compressed
+body is no longer inflated, when decoded non-SSE JSON passes 512 KiB (`json_body_too_large`), when 256 writes
+or 1 MiB wait on the decoder (`backpressure`), when the decoder errors (`decoder_error`), when the stream does
+not complete (`stream_incomplete`), and when a finished response's compressed copy has not drained within 100 ms
+(`drain_timeout`), which bounds how long the request log and the turn lease wait on the reader. A cancelled or failed relay records no usage. The
 reader adds about 1 microsecond per SSE event (measured on a 2,000-event stream), independent of chunking
 (`tests/server/agy-passthrough-usage.test.ts`).
 
@@ -176,7 +188,7 @@ fallback. `tests/server/agy-passthrough.test.ts` and
 - A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/recheck/<run id>`, scheduled outside the
   hub (`agy-recheck`, which gives each invocation its own id). The path admits only the calls `agy models` was seen
   sending (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `fetchAvailableModels`,
-  `listExperiments`) and refuses every other method, model turns and quota-changing calls included, with 403 before an
+  `listExperiments`, and `GET /v1internal/cascadeNuxes`) and refuses every other method, model turns and quota-changing calls included, with 403 before an
   account is chosen. `chooseAgyRecheckAccount` starts a run only at a project-less first call and gives it the held or
   spent account read longest ago (the later of this process's last recheck and the saved reading, so the order survives
   a restart), once per `SPENT_RECHECK_MS` less that account's stagger. One run reads one account, and runs with

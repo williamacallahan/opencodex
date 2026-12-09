@@ -13,6 +13,8 @@ import { pinnedDialOptions, type PinnedAddress } from "../lib/pinned-dial";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { sseFieldValue } from "../lib/sse-decoder";
 
+export const MAX_PASSTHROUGH_SSE_LINE_BYTES = 64 * 1024;
+
 /** Passively inspect bounded JSON or SSE payloads without changing relayed bytes. */
 export function createPassthroughPayloadObserver(
   contentType: string | null,
@@ -20,13 +22,15 @@ export function createPassthroughPayloadObserver(
   maxJsonBytes: number,
   onPayload: (payload: unknown) => void,
   shouldParse?: (payload: string) => boolean,
+  onOversizedSseLine?: () => void,
 ): { observe(chunk: Uint8Array): void; finish(): void } {
   const ct = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
   const unencoded = !contentEncoding || contentEncoding.trim().toLowerCase() === "identity";
-  const decoder = unencoded && ct === "text/event-stream" ? new TextDecoder() : null;
+  let decoder = unencoded && ct === "text/event-stream" ? new TextDecoder() : null;
   let chunks: Uint8Array[] | null = unencoded && ct === "application/json" ? [] : null;
   let bytes = 0;
   let line = "";
+  let lineBytes = 0;
   let dropping = false;
   const inspect = (text: string) => {
     try { onPayload(JSON.parse(text)); } catch { /* Invalid payloads are not usage. */ }
@@ -37,43 +41,54 @@ export function createPassthroughPayloadObserver(
       if (payload && (!shouldParse || shouldParse(payload))) inspect(payload);
     }
     line = "";
+    lineBytes = 0;
     dropping = false;
   };
-  const accept = (text: string) => {
+  const dropLine = () => {
+    if (dropping) return;
+    dropping = true;
+    line = "";
+    // Reset UTF-8 decoder state so a split multibyte sequence in the dropped line cannot corrupt the next line.
+    decoder = new TextDecoder();
+    onOversizedSseLine?.();
+  };
+  const acceptBytes = (chunk: Uint8Array) => {
     let start = 0;
-    while (start < text.length) {
-      const nl = text.indexOf("\n", start);
-      if (nl === -1) {
-        const contentLen = text.length - start;
-        if (!dropping && line.length + contentLen <= 64 * 1024) {
-          line += start === 0 ? text : text.slice(start);
+    while (start < chunk.byteLength) {
+      const lf = chunk.indexOf(10, start);
+      if (lf === -1) {
+        const len = chunk.byteLength - start;
+        if (!dropping && lineBytes + len <= MAX_PASSTHROUGH_SSE_LINE_BYTES) {
+          line += decoder!.decode(start === 0 ? chunk : chunk.subarray(start), { stream: true });
+          lineBytes += len;
         } else {
-          line = "";
-          dropping = true;
+          dropLine();
         }
         break;
       }
-      const contentLen = nl - start;
-      if (!dropping && line.length + contentLen <= 64 * 1024) {
-        line += text.slice(start, nl);
+      const len = lf - start;
+      if (!dropping && lineBytes + len <= MAX_PASSTHROUGH_SSE_LINE_BYTES) {
+        line += decoder!.decode(chunk.subarray(start, lf));
       } else {
-        line = "";
-        dropping = true;
+        dropLine();
       }
       flush();
-      start = nl + 1;
+      start = lf + 1;
     }
   };
   return {
     observe(chunk) {
-      if (decoder) accept(decoder.decode(chunk, { stream: true }));
+      if (decoder) acceptBytes(chunk);
       if (!chunks) return;
       bytes += chunk.byteLength;
       if (bytes > maxJsonBytes) chunks = null;
       else chunks.push(chunk);
     },
     finish() {
-      if (decoder) { accept(decoder.decode()); flush(); }
+      if (decoder) {
+        if (!dropping) line += decoder.decode();
+        flush();
+      }
       if (chunks && bytes > 0) inspect(new TextDecoder().decode(Buffer.concat(chunks)));
       chunks = null;
     },

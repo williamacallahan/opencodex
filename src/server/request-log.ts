@@ -43,6 +43,8 @@ import type { AttemptTierOutcome, OcxConfig, OcxProviderConfig, OcxUsage } from 
 import { normalizeRouteDecisionTrace, type RouteDecisionTraceV1 } from "../routing/trace";
 import { parseProtocolTraceV1, type ProtocolTraceV1 } from "../protocols/dto";
 import { protocolTraceForRequest } from "../protocols/trace";
+import type { AgyRelayUploadTelemetry } from "./agy-passthrough";
+import type { AgyUsageObservation } from "./agy-passthrough-usage";
 import type { ClaudeRequestShape } from "./claude-request-shape";
 import type { AdapterRequest } from "../adapters/base";
 import type { RequestSpendSettlement } from "./responses/request-spend";
@@ -229,7 +231,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
    * key alone can span parallel transcripts.
    */
   cacheHistoryModel?: string | null;
-  agyUsageObservation?: "unsupported_media_type" | "unsupported_encoding" | "observation_incomplete" | "no_usage_observed";
+  agyUsageObservation?: AgyUsageObservation;
+  agyRelayUpload?: AgyRelayUploadTelemetry;
   requestedModel?: string;
   /** User-facing alias selector when routing resolved one; native model remains `model`. */
   requestedAlias?: string;

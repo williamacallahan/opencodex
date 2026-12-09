@@ -6,11 +6,34 @@ import { recordKeyAttemptUsage, type RequestLogContext } from "./request-log";
 
 /** How long a finished response waits for its compressed copy to drain before the usage is given up. */
 const DRAIN_GRACE_MS = 100;
+let agyUsageDrainGraceMs = DRAIN_GRACE_MS;
 const MAX_PENDING_WRITES = 256;
 const MAX_PENDING_BYTES = 1024 * 1024;
-const MAX_SSE_LINE_BYTES = 64 * 1024;
 /** A model id as Gemini writes `modelVersion`; anything else is not kept. */
 const SERVING_MODEL = /^[A-Za-z0-9][A-Za-z0-9._\-/]{0,95}$/;
+
+export type AgyUsageObservation =
+  | "unsupported_media_type"
+  | "unsupported_encoding"
+  | "sse_line_too_large"
+  | "json_body_too_large"
+  | "backpressure"
+  | "drain_timeout"
+  | "decoder_error"
+  | "stream_incomplete"
+  | "no_usage_observed";
+
+type AgyUsageFailureReason =
+  | "json_body_too_large"
+  | "backpressure"
+  | "drain_timeout"
+  | "decoder_error"
+  | "stream_incomplete";
+
+/** Test-only: shrink the compressed-copy drain grace window so drain timeouts are deterministic. */
+export function setAgyUsageDrainGraceMsForTests(value: number | undefined): void {
+  agyUsageDrainGraceMs = value ?? DRAIN_GRACE_MS;
+}
 
 /**
  * Reads token usage from a relayed Cloud Code response without making the reader part of the
@@ -21,8 +44,8 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
   let latest: OcxUsage | undefined;
   let invalidCache = false;
   let servingModel: string | undefined;
-  let failed = false;
-  let lineBytes = 0;
+  let failureReason: AgyUsageFailureReason | undefined;
+  let sawOversizedSseLine = false;
   const mediaType = contentType?.split(";")[0]?.trim().toLowerCase();
   const sse = mediaType === "text/event-stream";
   // Nothing else carries usage, so such a body is not copied or inflated at all.
@@ -74,64 +97,63 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
       // An omitted counter cannot repair a previously contradictory observation.
       if (invalidCache) delete latest.cachedInputTokens;
     }
-  }, payload => payload.includes("usageMetadata") || (!servingModel && payload.includes("modelVersion")));
+  }, payload => payload.includes("usageMetadata") || (!servingModel && payload.includes("modelVersion")), () => {
+    sawOversizedSseLine = true;
+  });
   // Fixed-size output blocks, so a highly compressible body cannot expand into one large buffer.
   const decoder = format === "gzip" ? createGunzip({ chunkSize: 16_384 })
     : format === "deflate" ? createInflate({ chunkSize: 16_384 }) : undefined;
   const drained = decoder && Promise.withResolvers<void>();
   let pending = 0;
   // Wakes settlement itself rather than waiting for the decoder's native teardown.
-  const abandon = () => { failed = true; drained?.resolve(); decoder?.destroy(); };
+  const abandon = (reason: AgyUsageFailureReason) => {
+    failureReason ??= reason;
+    drained?.resolve();
+    decoder?.destroy();
+  };
   const accept = (chunk: Uint8Array) => {
-    if (failed) return;
-    if (sse) {
-      // Scans only the new bytes, so the same stream gives the same verdict however it is chunked.
-      for (let start = 0; start < chunk.length;) {
-        const lf = chunk.indexOf(10, start);
-        lineBytes += (lf < 0 ? chunk.length : lf) - start;
-        if (lineBytes > MAX_SSE_LINE_BYTES) { abandon(); return; }
-        if (lf < 0) break;
-        lineBytes = 0;
-        start = lf + 1;
-      }
-    }
+    if (failureReason) return;
     observer.observe(chunk);
     // Identity and decoded bytes hit the same bound. The observer releases its buffer on overflow.
-    if (!sse && (remainingJsonBytes -= chunk.byteLength) < 0) abandon();
+    if (!sse && (remainingJsonBytes -= chunk.byteLength) < 0) abandon("json_body_too_large");
   };
   decoder?.on("data", (part: Buffer) => {
-    try { accept(part); } catch { abandon(); }
+    try { accept(part); } catch { abandon("decoder_error"); }
   });
   decoder?.once("end", () => drained?.resolve());
-  decoder?.once("error", abandon);
-  decoder?.once("close", () => { if (!decoder.readableEnded) abandon(); });
+  decoder?.once("error", () => abandon("decoder_error"));
+  decoder?.once("close", () => { if (!decoder.readableEnded) abandon("decoder_error"); });
   return {
     /** Never throws: it runs inside the relay's pump, where a throw would read as a transport failure. */
     observe(chunk: Uint8Array) {
-      if (failed || chunk.byteLength === 0) return;
+      if (failureReason || chunk.byteLength === 0) return;
       try {
         if (!decoder) { accept(chunk); return; }
         if (pending >= MAX_PENDING_WRITES || decoder.writableLength + chunk.byteLength > MAX_PENDING_BYTES) {
-          abandon(); return;
+          abandon("backpressure"); return;
         }
         pending++;
         decoder.write(new Uint8Array(chunk), () => { pending--; });
-      } catch { abandon(); }
+      } catch { abandon("decoder_error"); }
     },
     async finish(complete: boolean) {
-      if (!complete) { abandon(); return; }
-      if (!failed && decoder && drained) {
-        const timer = setTimeout(abandon, DRAIN_GRACE_MS);
+      if (!complete) {
+        abandon("stream_incomplete");
+        logCtx.agyUsageObservation = failureReason;
+        return;
+      }
+      if (!failureReason && decoder && drained) {
+        const timer = setTimeout(() => abandon("drain_timeout"), agyUsageDrainGraceMs);
         try { decoder.end(); await drained.promise; }
-        catch { abandon(); }
+        catch { abandon("decoder_error"); }
         finally { clearTimeout(timer); }
       }
-      if (failed) {
-        logCtx.agyUsageObservation = "observation_incomplete";
+      if (failureReason) {
+        logCtx.agyUsageObservation = failureReason;
         return;
       }
       observer.finish();
-      if (!latest) logCtx.agyUsageObservation = "no_usage_observed";
+      if (!latest) logCtx.agyUsageObservation = sawOversizedSseLine ? "sse_line_too_large" : "no_usage_observed";
       // The lane logs the RPC method as its model, so only a response that names one gets a cache history.
       if (servingModel) logCtx.cacheHistoryModel = servingModel;
       if (latest) {

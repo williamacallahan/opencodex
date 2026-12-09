@@ -424,7 +424,10 @@ Per-account summaries still key on `accountLogLabel` and ignore the tag
 
 `src/server/prompt-cache-outcome.ts` emits `reuse_schema=1` with a process epoch, expectation,
 reason and coverage alongside the usage fields. `succeeded` reports the finalized request outcome;
-`usage_status` reports the usage status of the answering attempt when known. This distinguishes a
+`usage_status` reports the usage status of the answering attempt when known. On Antigravity pass-through
+generation turns, the line also emits typed `agy_usage_observation` when a succeeded reply yields no usable
+usage and closed-enum relay upload telemetry (`relay_decoded`, `relay_encoding`, optional `content_encoding`,
+`wire_bytes`, `decoded_bytes`). This distinguishes a
 successful request with missing usage from a failed request or a short measured prompt. The line also carries `account`, the
 serving account's digest log label when `ACCOUNT_LOG_LABEL_RE` accepts it (never on a combo parent's
 line, which stands for every leg), and derives `key_hash`

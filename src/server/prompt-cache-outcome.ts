@@ -279,6 +279,11 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     // A combo parent's line stands for every leg, so it names no account.
     ["account", !input.comboParent && ACCOUNT_LOG_LABEL_RE.test(accountLabel ?? "") ? accountLabel : undefined],
     ["key_hash", keyHash],
+    ["relay_decoded", logCtx?.agyRelayUpload?.relayDecoded],
+    ["relay_encoding", logCtx?.agyRelayUpload?.relayEncoding],
+    ["content_encoding", logCtx?.agyRelayUpload?.contentEncoding],
+    ["wire_bytes", logCtx?.agyRelayUpload?.wireBytes],
+    ["decoded_bytes", logCtx?.agyRelayUpload?.decodedBytes],
   ];
   return `[opencodex] level=info ${fields.filter(([, value]) => value !== undefined)
     .map(([name, value]) => `${name}=${logfmtValue(value!)}`).join(" ")}`;
