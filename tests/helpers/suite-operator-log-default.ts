@@ -35,8 +35,7 @@ const allowlist: Readonly<Record<string, readonly string[]>> = allowlistData;
 
 /** The repository-relative path of the running test file, with forward slashes on every platform. */
 function runningTestFile(): string | undefined {
-  const path = expect.getState().testPath;
-  if (!path) return undefined;
+  const path = Bun.main;
   const marker = "/tests/";
   const normalized = path.replaceAll("\\", "/");
   const at = normalized.lastIndexOf(marker);
