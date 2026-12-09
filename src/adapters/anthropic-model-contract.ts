@@ -106,7 +106,7 @@ export function supportsExplicitThinkingDisable(modelId: string): boolean {
  */
 export function rejectsForcedToolChoice(modelId: string): boolean {
   const parsed = claudeFamilyVersion(modelId);
-  if (parsed?.family === "opus") return parsed.major === 5 && parsed.minor === 5;
+  if (parsed?.family === "opus") return atLeast(parsed, [5, 5]);
   if (parsed?.family === "fable") return atLeast(parsed, [5, 1]);
   return parsed?.family === "sonnet" && atLeast(parsed, [5, 5]);
 }
@@ -143,12 +143,12 @@ export function rejectsCombinedSampling(modelId: string): boolean {
 
 /**
  * Families that reject both `thinking: disabled` and `thinking: between_tools` (live 2026-09-29):
- * Opus 5.5 and every Fable. They think by default, so the lowest a request can ask for is a low effort.
+ * Opus 5.5 and later and every Fable. They think by default, so the lowest a request can ask for is a low effort.
  */
-function hasNoThinkingOffSwitch(modelId: string): boolean {
+export function hasNoThinkingOffSwitch(modelId: string): boolean {
   const parsed = claudeFamilyVersion(modelId);
   if (parsed?.family === "fable") return true;
-  return parsed?.family === "opus" && parsed.major === 5 && parsed.minor === 5;
+  return parsed?.family === "opus" && atLeast(parsed, [5, 5]);
 }
 
 export type SidecarThinkingFields =

@@ -82,6 +82,11 @@ describe("Anthropic omitted-output cap by model id (#8525)", () => {
     expect(await maxTokens("cloudflare-ai-gateway", cloudflare, "gateway-model-x")).toBe(8192);
   });
 
+  test("a plain-http api.anthropic.com row is not first-party and gets no default cap", () => {
+    expect(routedProviderConfig("Plain", row("http://api.anthropic.com")).defaultMaxOutputTokens).toBeUndefined();
+    expect(routedProviderConfig("Direct", row(DIRECT)).defaultMaxOutputTokens).toBe(64_000);
+  });
+
   test("the routed copy is filled without mutating the operator row", () => {
     const provider = row(GATEWAY);
     const routed = routedProviderConfig("Gateway", provider);
