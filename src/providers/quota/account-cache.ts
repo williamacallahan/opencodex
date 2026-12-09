@@ -18,7 +18,8 @@ import { replaceCachedProviderQuotas } from "../quota-routing-cache";
 import { getProviderRegistryEntry } from "../registry";
 import { getProviderQuotaReportCache, hasQuotaRows, routingEvidence, setProviderQuotaReportCache } from "./report-cache";
 import { isCanonicalCommandCodeBaseUrl, isCanonicalKimiCodeBaseUrl } from "./vendor-probes-key";
-import { isWeeklyAllowancePercent, type AccountQuotaMode, type ProviderQuota, type ProviderQuotaWindow, type QuotaFailureCode } from "../quota-types";
+import { isWeeklyAllowancePercent, type AccountQuotaMode, type ProviderQuota, type ProviderQuotaResetGrant, type ProviderQuotaWindow, type QuotaFailureCode } from "../quota-types";
+import { isProviderQuotaResetGrantCurrent, normalizeProviderQuotaResetGrant, pickNewerResetGrant } from "./anthropic-cedar-ember-parse";
 import type { OcxProviderConfig } from "../../types";
 import { nativeHarnessOnly } from "../../lib/native-harness";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../antigravity-quota-identity";
@@ -124,7 +125,16 @@ export function normalizeAnthropicQuota(quota: ProviderQuota | null | undefined,
       delete result[field];
     }
   }
-  return hasQuotaRows(result) ? result : null;
+  if (quota.resetGrant !== undefined) {
+    const normalizedGrant = normalizeProviderQuotaResetGrant(quota.resetGrant);
+    const validGrant = normalizedGrant && isProviderQuotaResetGrantCurrent(normalizedGrant, now) ? normalizedGrant : undefined;
+    if (validGrant !== quota.resetGrant) {
+      if (result === quota) result = { ...quota };
+      if (validGrant) result.resetGrant = validGrant;
+      else delete result.resetGrant;
+    }
+  }
+  return result.resetGrant !== undefined || hasQuotaRows(result) ? result : null;
 }
 
 function isAnthropicAccountCacheKey(key: string): boolean {
@@ -402,8 +412,11 @@ function mergeAnthropicObservedQuota(instance: AnthropicInstanceId, accountId: s
   const credential = getAccountCredential(instance, accountId);
   const generation = credential && credentialGeneration(credential);
   const previous = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
+  const previousNormalized = normalizeAnthropicQuota(previous?.quota, observed.updatedAt);
+  const resetGrant = pickNewerResetGrant(previousNormalized?.resetGrant, observed.resetGrant);
   const nextQuota = normalizeAnthropicQuota({
-    ...normalizeAnthropicQuota(previous?.quota, observed.updatedAt), ...observed,
+    ...previousNormalized, ...observed,
+    ...(resetGrant ? { resetGrant } : {}),
     ...(observed.customWindows ? { customWindows: mergeAnthropicFamilyWindows(previous?.quota?.customWindows, observed.customWindows) } : {}),
   }, observed.updatedAt);
   accountQuotaCache.set(key, {
@@ -461,6 +474,34 @@ export function recordAnthropicFamilyQuotaObservation(
   // The row's clock never moves back: the window carries its own observation time.
   mergeAnthropicObservedQuota(instance, accountId, key, {
     updatedAt: Math.max(stored?.updatedAt ?? 0, window.observedAt), customWindows: [window],
+  });
+  lastPersistedAnthropicHeaderQuota.delete(key);
+  persistAccountQuotaCache();
+  return true;
+}
+
+/**
+ * Record passively observed Claude Code reset-grant status (`cedar_ember`) for an account.
+ * Keeps its own observation clock (`resetGrant.observedAt`) independent of shared bar probes.
+ */
+export function recordAnthropicAccountResetGrantObservation(
+  instance: AnthropicInstanceId,
+  accountId: string,
+  resetGrant: ProviderQuotaResetGrant,
+  writerGeneration: number,
+): boolean {
+  const normalized = normalizeProviderQuotaResetGrant(resetGrant);
+  if (!normalized || !accountId) return false;
+  const key = accountCacheKey(instance, accountId);
+  if (!mayCommitAccountQuotaKey(key, writerGeneration)) return false;
+  hydrateAccountQuotaCache();
+  const candidate = accountQuotaCache.get(key);
+  const previous = anthropicQuotaEntryIsCurrent(instance, accountId, candidate) ? candidate : undefined;
+  const stored = normalizeAnthropicQuota(previous?.quota, normalized.observedAt);
+  if (stored?.resetGrant && stored.resetGrant.observedAt >= normalized.observedAt) return false;
+  mergeAnthropicObservedQuota(instance, accountId, key, {
+    updatedAt: Math.max(stored?.updatedAt ?? 0, normalized.observedAt),
+    resetGrant: normalized,
   });
   lastPersistedAnthropicHeaderQuota.delete(key);
   persistAccountQuotaCache();

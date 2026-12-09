@@ -92,12 +92,19 @@ async function scrollMetrics(list: HTMLElement, metrics: { scrollWidth: number; 
   await act(async () => { list.dispatchEvent(new testWindow.Event("scroll") as unknown as Event); });
 }
 
-test("every chip is a link to its provider's Accounts tab, and a click follows it", async () => {
+test("clicking a chip opens its quota modal with calendar timestamp and keeps the accounts href", async () => {
   const view = await mount();
   expect(view.chip("xAI Grok").getAttribute("href")).toBe("#providers?provider=xai&tab=accounts");
   await click(view.chip("xAI Grok"));
-  expect(testWindow.location.hash).toBe("#providers?provider=xai&tab=accounts");
+  const modal = view.container.querySelector("dialog.quota-summary-modal, dialog.modal-overlay")!;
+  expect(modal).not.toBeNull();
+  expect(modal.textContent).toContain("xAI Grok");
+  expect(modal.textContent).toContain("74%");
+  expect(modal.textContent).toContain("quotaSummary.dataAt");
+  expect(testWindow.location.hash).toBe("#dashboard");
   expect(view.container.querySelector(".quota-summary-popover")).toBeNull();
+  await click(modal.querySelector(".modal-actions, .quota-summary-modal-actions button")!);
+  expect(view.container.querySelector("dialog.modal-overlay")).toBeNull();
   await view.unmount();
 });
 
@@ -150,17 +157,23 @@ test("the hover bridge spans chip edges beyond a narrower popover and follows re
   await view.unmount();
 });
 
-test("following the link that is already current re-announces it", async () => {
+test("following the modal accounts link that is already current re-announces it", async () => {
   const view = await mount();
+  const followModalAccounts = async () => {
+    await click(view.chip("Kimi"));
+    const link = view.container.querySelector("dialog.modal-overlay a[href='#providers?provider=kimi&tab=accounts']")!;
+    await click(link);
+  };
   // The first navigation's own hashchange may arrive asynchronously; let it land before counting.
   const navigated = new Promise<void>(resolve => testWindow.addEventListener("hashchange", () => resolve(), { once: true }));
-  await click(view.chip("Kimi"));
+  await followModalAccounts();
   await act(async () => { await navigated; });
   let announced = 0;
   testWindow.addEventListener("hashchange", () => { announced += 1; });
-  await click(view.chip("Kimi"));
+  await followModalAccounts();
   expect(testWindow.location.hash).toBe("#providers?provider=kimi&tab=accounts");
   expect(announced).toBe(1);
+  expect(view.container.querySelector("dialog.modal-overlay")).toBeNull();
   await view.unmount();
 });
 
@@ -263,7 +276,7 @@ test("the scroll buttons appear only when the chips overflow, and page the one r
   await view.unmount();
 });
 
-test("on touch the first tap shows the detail, the second follows the link, and the chip stays usable", async () => {
+test("on touch the first tap shows the detail, the second opens the modal, and the chip stays usable", async () => {
   const view = await mount();
   const tap = async (label: string) => {
     const chip = view.chip(label);
@@ -273,13 +286,19 @@ test("on touch the first tap shows the detail, the second follows the link, and 
     await click(chip);
   };
   const tooltip = () => view.container.querySelector(".quota-summary-popover");
+  const modal = () => view.container.querySelector("dialog.modal-overlay");
+  const closeModal = async () => {
+    const closeBtn = modal()?.querySelector(".quota-summary-modal-actions button");
+    if (closeBtn) await click(closeBtn);
+  };
 
   await tap("Kimi");
   expect(tooltip()?.textContent).toContain("Kimi");
   expect(testWindow.location.hash).toBe("#dashboard");
   await tap("Kimi");
   expect(tooltip()).toBeNull();
-  expect(testWindow.location.hash).toBe("#providers?provider=kimi&tab=accounts");
+  expect(modal()?.textContent).toContain("Kimi");
+  await closeModal();
 
   // Another round on another chip, and back on the first: nothing is left inert.
   await tap("xAI Grok");
@@ -288,9 +307,11 @@ test("on touch the first tap shows the detail, the second follows the link, and 
   expect(tooltip()?.textContent).toContain("Kimi");
   await tap("Kimi");
   expect(tooltip()).toBeNull();
+  expect(modal()?.textContent).toContain("Kimi");
+  await closeModal();
 
-  // A keyboard Enter on a chip that was just tapped (detail dismissed with Escape) follows the
-  // link instead of being read as a second tap that only reopens the detail.
+  // A keyboard Enter on a chip that was just tapped (detail dismissed with Escape) opens the
+  // modal instead of being read as a second tap that only reopens the detail.
   await tap("xAI Grok");
   expect(tooltip()?.textContent).toContain("xAI Grok");
   await act(async () => {
@@ -298,7 +319,8 @@ test("on touch the first tap shows the detail, the second follows the link, and 
   });
   expect(tooltip()).toBeNull();
   await click(view.chip("xAI Grok"));
-  expect(testWindow.location.hash).toBe("#providers?provider=xai&tab=accounts");
+  expect(modal()?.textContent).toContain("xAI Grok");
+  await closeModal();
   await view.unmount();
 });
 
@@ -386,3 +408,89 @@ function rawReportsForMock() {
     { provider: "kimi", label: "Kimi", updatedAt: now, quota: { weeklyPercent: 31, updatedAt: now } },
   ];
 }
+
+test("Claude and Fable chips open modals listing >10% accounts without extra fetches and display calendar dates", async () => {
+  const prevFetch = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+  const prevLocalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const prevSessionStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const { createRoot } = await import("react-dom/client");
+  const { default: QuotaSummaryBar } = await import("../src/components/quota-summary-bar/QuotaSummaryBar");
+  const { LanguageProvider } = await import("../src/i18n/provider");
+  const { clearClientResourceStoresForTests } = await import("../src/client-resource");
+  const { formatQuotaDateTime } = await import("../src/intl-formatters");
+  clearClientResourceStoresForTests();
+  const urls: string[] = [];
+  const stampedAt = Date.now() - 60_000;
+  const expectedStamp = formatQuotaDateTime(stampedAt, "en");
+  expect(formatQuotaDateTime(Date.UTC(2025, 11, 8, 19, 52), "en", Date.UTC(2026, 11, 8))).toMatch(/2025/);
+  Object.defineProperties(globalThis, {
+    localStorage: { configurable: true, value: testWindow.localStorage },
+    sessionStorage: { configurable: true, value: testWindow.sessionStorage },
+  });
+  Object.defineProperty(globalThis, "fetch", {
+    configurable: true,
+    value: async (input: string) => {
+      urls.push(input);
+      if (input.endsWith("/api/provider-quotas")) {
+        return new Response(JSON.stringify({
+          museOAuthConfigured: false,
+          reports: [
+            {
+              provider: "anthropic",
+              label: "Anthropic Claude",
+              updatedAt: stampedAt,
+              quota: { weeklyPercent: 60, weeklyResetAt: now + 3_600_000, updatedAt: stampedAt },
+              fable: { usedPercent: 95, resetAt: now + 7_200_000 },
+              accounts: [
+                { label: "alpha@example.test", remainingPercent: 45, fableRemainingPercent: 0 },
+                { label: "beta@example.test", remainingPercent: 10, fableRemainingPercent: 0 },
+                { label: "gamma@example.test", remainingPercent: 72, fableRemainingPercent: 5 },
+              ],
+            },
+          ],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      throw new Error(`unexpected fetch: ${input}`);
+    },
+  });
+  const container = testWindow.document.createElement("div") as unknown as HTMLElement;
+  testWindow.document.body.appendChild(container as never);
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(<LanguageProvider><QuotaSummaryBar apiBase="" /></LanguageProvider>); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
+    const chips = [...container.querySelectorAll("a.quota-summary-chip")];
+    const claudeChip = chips.find(el => el.textContent?.includes("Anthropic Claude"))!;
+    const fableChip = chips.find(el => el.textContent?.includes("Fable"))!;
+    expect(claudeChip).toBeDefined();
+    expect(fableChip).toBeDefined();
+    expect(container.querySelector(".quota-summary-updated")?.textContent).toMatch(/[A-Za-z]+\s+\d+|[0-9]{1,2}\s+\p{L}+/u);
+
+    await click(claudeChip);
+    const claudeModal = container.querySelector("dialog.modal-overlay")!;
+    expect(claudeModal).not.toBeNull();
+    expect(claudeModal.textContent).toContain("gamma@example.test");
+    expect(claudeModal.textContent).toContain("72% left");
+    expect(claudeModal.textContent).toContain("alpha@example.test");
+    expect(claudeModal.textContent).toContain("45% left");
+    expect(claudeModal.textContent).not.toContain("beta@example.test");
+    expect(claudeModal.textContent).toContain(expectedStamp);
+    await click(claudeModal.querySelector(".quota-summary-modal-actions button")!);
+    expect(container.querySelector("dialog.modal-overlay")).toBeNull();
+
+    await click(fableChip);
+    const fableModal = container.querySelector("dialog.modal-overlay")!;
+    expect(fableModal).not.toBeNull();
+    expect(fableModal.textContent).toContain("Fable");
+    expect(fableModal.textContent).toContain("No accounts have more than 10% capacity left.");
+    expect(urls).toEqual(["/api/provider-quotas"]);
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    clearClientResourceStoresForTests();
+    for (const [k, d] of [["fetch", prevFetch], ["localStorage", prevLocalStorage], ["sessionStorage", prevSessionStorage]] as const) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else Reflect.deleteProperty(globalThis, k);
+    }
+  }
+});

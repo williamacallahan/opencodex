@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { dirname, basename, join } from "node:path";
 import { getTestRunnerBun } from "./lib/test-runner-bun";
+import { CHANGED_COMPARISON_REFS, resolveChangedBaseRef } from "./lib/changed-base";
 import {
   acquireTestRunLock,
+  resolveDefaultTestRunLockPath,
+  resolveDefaultTestRunSlotCount,
+  resolveInheritedTestRunLock,
   resolveWrappedTestRunLockPath,
   TEST_RUN_ID_ENV,
   TEST_RUN_LOCK_PATH_ENV,
@@ -40,7 +44,8 @@ export function createIsolatedTestEnvironment(
   baseEnv: Record<string, string | undefined> = process.env,
 ): IsolatedTestEnvironment {
   const hostTemp = tmpdir();
-  const recovery = recoverStaleTestTempArtifactsOnce({ tempRoot: hostTemp });
+  const skipRecovery = baseEnv.OCX_TEST_SKIP_STALE_RECOVERY === "1";
+  const recovery = skipRecovery ? null : recoverStaleTestTempArtifactsOnce({ tempRoot: hostTemp });
   if (recovery && (recovery.removed > 0 || recovery.errors > 0 || recovery.truncated)) {
     console.warn(
       `[test] stale TEMP recovery removed ${recovery.removed} OpenCodex test root(s)`
@@ -134,6 +139,18 @@ export function createIsolatedTestEnvironment(
   };
 }
 
+export function resolveSharedTranspilerCacheDir(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (env.BUN_RUNTIME_TRANSPILER_CACHE_PATH !== undefined) return undefined;
+  try {
+    const lockPath = resolveWrappedTestRunLockPath({ env }) ?? resolveDefaultTestRunLockPath({ env });
+    const cacheDir = join(dirname(lockPath), "bun-transpiler-cache.noindex", Bun.version);
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    return cacheDir;
+  } catch {
+    return undefined;
+  }
+}
+
 function hasCliFlag(requested: string[], name: string): boolean {
   const delimiterIndex = requested.indexOf("--");
   const wrapperArgs = delimiterIndex === -1 ? requested : requested.slice(0, delimiterIndex);
@@ -223,9 +240,9 @@ export interface ChangedRunPreflight {
   changedFiles: string[];
 }
 
-const changedComparisonRefs = ["upstream/dev", "origin/dev", "dev"] as const;
+const changedComparisonRefs = CHANGED_COMPARISON_REFS;
 
-/** Choose the highest-priority conventional dev ref without assuming which remote is canonical. */
+/** Choose the highest-priority conventional trunk ref without assuming which remote is canonical. */
 export function selectChangedComparisonRef(refExists: (ref: string) => boolean): string | null {
   return changedComparisonRefs.find(refExists) ?? null;
 }
@@ -294,7 +311,7 @@ export function inspectChangedRun(
   }
 
   const comparisonRef = requestedComparisonRef === "dev"
-    ? selectChangedComparisonRef(ref => gitRefExists(ref, cwd, env))
+    ? resolveChangedBaseRef({ cwd, env, hasRef: ref => gitRefExists(ref, cwd, env) })
     : requestedComparisonRef;
   if (!comparisonRef) {
     throw new Error(
@@ -450,6 +467,32 @@ export interface BunTestLane {
   label: string;
   args: string[];
   timeoutMs: number;
+  isAlso?: boolean;
+}
+
+export function extractWrapperAlsoTargets(requested: string[]): { forwarded: string[]; alsoTargets: string[] } {
+  const delimiterIndex = requested.indexOf("--");
+  const wrapperArgs = delimiterIndex === -1 ? requested : requested.slice(0, delimiterIndex);
+  const tail = delimiterIndex === -1 ? [] : requested.slice(delimiterIndex);
+  const forwarded: string[] = [];
+  const alsoTargets: string[] = [];
+  for (let i = 0; i < wrapperArgs.length; i++) {
+    const arg = wrapperArgs[i]!;
+    if (arg === "--also") {
+      const next = wrapperArgs[++i];
+      if (!next || next.startsWith("-")) throw new Error("[test] --also requires a test path or filter.");
+      alsoTargets.push(next);
+      continue;
+    }
+    if (arg.startsWith("--also=")) {
+      const value = arg.slice("--also=".length).trim();
+      if (!value) throw new Error("[test] --also= requires a non-empty test path or filter.");
+      alsoTargets.push(value);
+      continue;
+    }
+    forwarded.push(arg);
+  }
+  return { forwarded: [...forwarded, ...tail], alsoTargets };
 }
 
 function withoutParallelOverride(requested: string[]): string[] {
@@ -461,26 +504,33 @@ function canUseSerialLanes(requested: string[]): boolean {
   return !["--changed", "--shard", "--reporter-outfile", "--update-timings"].some(flag => hasCliFlag(requested, flag));
 }
 
-/** Build the default full-suite plan: one bounded main lane plus isolated risky files. */
+/** Build the default full-suite plan: one bounded main lane plus isolated risky files and any `--also` lanes. */
 export function resolveBunTestPlan(
   requested: string[], comparisonCommit?: string,
   env: Record<string, string | undefined> = process.env,
 ): BunTestLane[] {
+  const { forwarded, alsoTargets } = extractWrapperAlsoTargets(requested);
   const rawTimeout = env.OCX_TEST_MAIN_TIMEOUT_MS;
   const mainTimeout = rawTimeout === undefined ? 900_000 : Number(rawTimeout);
   if (rawTimeout !== undefined && (!/^\d+$/.test(rawTimeout)
     || !Number.isSafeInteger(mainTimeout) || mainTimeout < 60_000 || mainTimeout > 3_600_000)) {
     throw new Error("OCX_TEST_MAIN_TIMEOUT_MS must be an integer between 60000 and 3600000");
   }
-  if (!canUseSerialLanes(requested)) {
-    return [{ label: "suite", args: resolveBunTestArgs(requested, comparisonCommit), timeoutMs: mainTimeout }];
+  const alsoLanes: BunTestLane[] = alsoTargets.map(target => ({
+    label: basename(target) || target,
+    args: resolveBunTestArgs(["--parallel=1", target]),
+    timeoutMs: 3 * 60 * 1000,
+    isAlso: true,
+  }));
+  if (!canUseSerialLanes(forwarded)) {
+    return [{ label: "suite", args: resolveBunTestArgs(forwarded, comparisonCommit), timeoutMs: mainTimeout }, ...alsoLanes];
   }
 
-  const mainArgs = resolveBunTestArgs(requested, comparisonCommit);
+  const mainArgs = resolveBunTestArgs(forwarded, comparisonCommit);
   const rootIndex = mainArgs.lastIndexOf("./tests/");
   const ignores = SERIAL_FULL_SUITE_FILES.flatMap(file => ["--path-ignore-patterns", `**/${basename(file)}`]);
   mainArgs.splice(rootIndex === -1 ? mainArgs.length : rootIndex, 0, ...ignores);
-  const serialRequested = withoutParallelOverride(requested);
+  const serialRequested = withoutParallelOverride(forwarded);
   return [
     { label: "parallel suite", args: mainArgs, timeoutMs: mainTimeout },
     ...SERIAL_FULL_SUITE_FILES.map(file => ({
@@ -488,6 +538,7 @@ export function resolveBunTestPlan(
       args: resolveBunTestArgs(["--parallel=1", ...serialRequested, `./tests/${file}`]),
       timeoutMs: SERIAL_LANE_TIMEOUT_MS[basename(file) as SerialLaneBasename] ?? 3 * 60 * 1000,
     })),
+    ...alsoLanes,
   ];
 }
 
@@ -616,12 +667,16 @@ export async function runTestLane(
     stderr: (value: string) => { process.stderr.write(value); },
   },
   testRunner = getTestRunnerBun(),
+  extraEnv: Record<string, string | undefined> = {},
 ): Promise<{ exitCode: number; output: string }> {
   const isolated = createIsolatedTestEnvironment({
     ...process.env,
+    ...extraEnv,
     [TEST_RUN_ID_ENV]: runId,
     [TEST_RUN_LOCK_PATH_ENV]: inheritedLock?.lockPath,
     [TEST_RUN_LOCK_TOKEN_ENV]: inheritedLock?.ownerToken,
+    // Wrapper already ran stale-temp recovery if needed; skip duplicate per-lane scans.
+    OCX_TEST_SKIP_STALE_RECOVERY: "1",
     // Lanes run many files in parallel, so a test that shortened a PRODUCT timing budget
     // (not its own test timeout) needs headroom for process startup on a busy machine.
     // See tests/helpers/ci-watchdog.ts `isolationBudgetMs`.
@@ -768,12 +823,17 @@ if (import.meta.main) {
         `[test] changed mode comparison ref: ${changedRun.comparisonRef}; merge base: ${changedRun.comparisonCommit}`,
       );
     }
-    const runId = randomUUID();
-    const lockPath = resolveWrappedTestRunLockPath({ env: process.env });
+    const existingWrappedRunId = process.env[TEST_RUN_ID_ENV]?.trim();
+    const existingInherited = resolveInheritedTestRunLock({ wrappedRunId: existingWrappedRunId, env: process.env });
+    const runId = existingInherited && existingWrappedRunId ? existingWrappedRunId : randomUUID();
+    const resolvedLockPath = existingInherited?.lockPath ?? resolveWrappedTestRunLockPath({ env: process.env });
     const lock = await acquireTestRunLock({
       runId,
-      lockPath,
-      validatedRuntimePath: lockPath !== undefined,
+      lockPath: resolvedLockPath,
+      validatedRuntimePath: resolvedLockPath !== undefined,
+      ...(existingInherited
+        ? { joinExistingOwnerToken: existingInherited.ownerToken }
+        : { maxSlots: resolveDefaultTestRunSlotCount(process.env) }),
       onWait: owner => console.warn(
         `[test] another Bun test run${owner ? ` (pid ${owner.pid})` : ""} holds the user lock; waiting. `
         + "Set OCX_TEST_NO_QUEUE=1 only for intentional overlap.",
@@ -782,18 +842,31 @@ if (import.meta.main) {
     });
     const startedAt = Date.now();
     try {
-      const inheritedLock = process.platform === "win32" && lockPath && lock.owner
-        ? { lockPath, ownerToken: lock.owner.token }
-        : undefined;
+      const childInherited = lock.lockPath && lock.owner
+        ? { lockPath: lock.lockPath, ownerToken: lock.owner.token }
+        : existingInherited;
+      const sharedCache = resolveSharedTranspilerCacheDir(process.env);
+      const laneEnv = sharedCache ? { BUN_RUNTIME_TRANSPILER_CACHE_PATH: sharedCache } : {};
       let exitCode = 0;
       let captured = "";
-      for (const lane of resolveBunTestPlan(requestedTests, changedRun?.comparisonCommit)) {
-        const result = await runTestLane(lane, runId, inheritedLock, Boolean(changedRun), undefined, testRunner);
-        captured += result.output;
+      let mainChangedExit = 0;
+      let alsoFailed = false;
+      const lanes = resolveBunTestPlan(requestedTests, changedRun?.comparisonCommit);
+      for (let i = 0; i < lanes.length; i++) {
+        const lane = lanes[i]!;
+        const isChangedMainLane = Boolean(changedRun) && i === 0 && !lane.isAlso;
+        const result = await runTestLane(lane, runId, childInherited, isChangedMainLane, undefined, testRunner, laneEnv);
+        if (isChangedMainLane) {
+          captured += result.output;
+          mainChangedExit = result.exitCode;
+        } else if (lane.isAlso && result.exitCode !== 0) {
+          alsoFailed = true;
+          console.error(`[test] also-lane ${lane.label} failed (exit ${result.exitCode}).`);
+        }
         if (result.exitCode !== 0 && exitCode === 0) exitCode = result.exitCode;
         if ([124, 130, 143].includes(result.exitCode)) break;
       }
-      if (exitCode === 0 && changedRun) {
+      if (mainChangedExit === 0 && !alsoFailed && changedRun) {
         const selectionFailure = changedSelectionFailure(changedRun, captured);
         if (selectionFailure) {
           console.error(selectionFailure);

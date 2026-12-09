@@ -33,11 +33,14 @@ import { createIsolatedTestEnvironment, LIVE_INSTALL_CREDENTIAL_ENV } from "../s
 import {
   acquireTestRunLock,
   resolveBareTestRunIdentity,
+  resolveDefaultTestRunSlotCount,
   resolveInheritedTestRunLock,
   resolveWrappedTestRunLockPath,
   TEST_RUN_ID_ENV,
+  TEST_RUN_JOINED_MEMBER_ENV,
   TEST_RUN_LOCK_PATH_ENV,
   TEST_RUN_LOCK_TOKEN_ENV,
+  tryReuseJoinedTestRunLock,
 } from "../scripts/test-run-lock";
 
 // Under `bun run test` the wrapper already handed us a sandbox (and OCX_REAL_HOME so the
@@ -104,20 +107,40 @@ process.env[TEST_RUN_ID_ENV] = runId;
 // once, then pass the complete capability to descendants just as the wrapper does.
 const lockPath = inheritedLock?.lockPath
   ?? (process.platform === "win32" ? resolveWrappedTestRunLockPath() : undefined);
-const runLock = await acquireTestRunLock({
+const reusedLock = inheritedLock
+  ? tryReuseJoinedTestRunLock({
+    runId,
+    lockPath: inheritedLock.lockPath,
+    ownerToken: inheritedLock.ownerToken,
+    env: process.env,
+  })
+  : null;
+const runLock = reusedLock ?? await acquireTestRunLock({
   runId,
   ownerPid: bareIdentity.ownerPid,
   lockPath,
   validatedRuntimePath: lockPath !== undefined,
   joinExistingOwnerToken: inheritedLock?.ownerToken,
+  ...(inheritedLock?.ownerToken ? {} : { maxSlots: resolveDefaultTestRunSlotCount(process.env) }),
   onWait: owner => console.warn(
     `[test] bare Bun worker ${process.pid} is waiting for test run${owner ? ` pid ${owner.pid}` : ""} to release the user lock.`,
   ),
 });
 
-if (process.platform === "win32" && lockPath && runLock.owner) {
-  process.env[TEST_RUN_LOCK_PATH_ENV] = lockPath;
+if (runLock.lockPath && runLock.owner) {
+  process.env[TEST_RUN_LOCK_PATH_ENV] = runLock.lockPath;
   process.env[TEST_RUN_LOCK_TOKEN_ENV] = runLock.owner.token;
+  if (inheritedLock) {
+    process.env[TEST_RUN_JOINED_MEMBER_ENV] = `${process.pid}:${runId}:${runLock.lockPath}:${runLock.owner.token}`;
+  }
+}
+
+const isSingleProcessBareRun = !wrappedRunId && !process.env.BUN_TEST_WORKER_ID && runLock.acquired;
+let bareRunLockReleased = false;
+function releaseSingleProcessBareRunLock(): void {
+  if (!isSingleProcessBareRun || bareRunLockReleased) return;
+  bareRunLockReleased = true;
+  try { runLock.release(); } catch { /* best-effort bare shutdown release */ }
 }
 
 // Clean up only the root this preload created. The `bun run test` wrapper owns its own.
@@ -146,8 +169,14 @@ const cleanup = createTestSandboxCleanup({
   hasPendingReaps: () => windowsSecretAclReapPendingAtOrBelow(isolated.root),
   remove: () => isolated.cleanup(),
 });
-afterAll(cleanup.afterAll);
-process.on("exit", cleanup.onExit);
+afterAll(async () => {
+  await cleanup.afterAll();
+  releaseSingleProcessBareRunLock();
+});
+process.on("exit", () => {
+  cleanup.onExit();
+  releaseSingleProcessBareRunLock();
+});
 // Work a case started without awaiting (a lazy quota prime) settles inside that case. Left
 // running, it writes the next case's state and holds files the next teardown has to remove.
 // Bounded and non-fatal: a case that leaks work pays at most this wait and is named.

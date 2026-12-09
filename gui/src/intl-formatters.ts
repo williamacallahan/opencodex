@@ -33,6 +33,19 @@ const CREDIT_DATE_TIME_OPTIONS: Intl.DateTimeFormatOptions = {
   minute: "2-digit",
 };
 
+const QUOTA_DATE_TIME_OPTIONS: Intl.DateTimeFormatOptions = {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+};
+
+const QUOTA_DATE_TIME_WITH_YEAR_OPTIONS: Intl.DateTimeFormatOptions = {
+  ...QUOTA_DATE_TIME_OPTIONS,
+  year: "numeric",
+};
+
 const dateFormatters = new Map<string, Intl.DateTimeFormat>();
 
 function cachedDateFormatter(locale: string | undefined, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
@@ -55,6 +68,21 @@ export function formatCreditDateTime(iso: string, locale?: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "\u2014";
   return cachedDateFormatter(locale, CREDIT_DATE_TIME_OPTIONS).format(date);
+}
+
+/** Calendar date + 24-hour time for quota refresh and reset timestamps. */
+export function formatQuotaDateTime(ms: number, locale?: string, nowMs = Date.now()): string {
+  if (!Number.isFinite(ms)) return "\u2014";
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "\u2014";
+  const options = date.getFullYear() === new Date(nowMs).getFullYear()
+    ? QUOTA_DATE_TIME_OPTIONS
+    : QUOTA_DATE_TIME_WITH_YEAR_OPTIONS;
+  try {
+    return cachedDateFormatter(locale, options).format(date);
+  } catch {
+    return date.toISOString().slice(0, 16).replace("T", " ");
+  }
 }
 
 const USD_ESTIMATE_FORMAT = new Intl.NumberFormat("en-US", {

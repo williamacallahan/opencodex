@@ -8,7 +8,12 @@ import type { ClaudeFirstPartyDesired } from "../first-party-settings";
 import { classifyInterceptClient, interceptRouteFor } from "./client-class";
 import { createCliCatalogProvider } from "./cli-picker";
 import { CLAUDE_INTERCEPT_HOSTS, isBrowserConnect, startConnectProxy, type ConnectProxyHandle } from "./connect-proxy";
-import { isClaudeInterceptedPath, startClaudeInterceptListener } from "./listener";
+import { isClaudeInterceptedPath, startClaudeInterceptListener, type ClaudeRelayedResponseEvent } from "./listener";
+import { captureConfigGeneration } from "../../lib/state-store-sweeper";
+import { getAccountSet } from "../../oauth/store";
+import { ANTHROPIC_INSTANCE_IDS } from "../../providers/anthropic-instance-id";
+import { recordAnthropicAccountResetGrantObservation } from "../../providers/quota/account-cache";
+import { parseAnthropicCedarEmberPayload, parseAnthropicResetLimitResponse } from "../../providers/quota/anthropic-cedar-ember-parse";
 import { claudeInterceptCaCertPath, ensureLocalInterceptCaForStartup, issueLocalInterceptLeaf } from "./local-ca";
 import { discardPickerCaKey } from "./picker-ca";
 import { preparePersistentPickerAuthority } from "./picker-ca-startup";
@@ -135,6 +140,35 @@ export interface StartClaudeInterceptOptions<T> {
   pickerPlatform?: NodeJS.Platform;
 }
 
+export function observeRelayedClaudeUsageResponse(event: ClaudeRelayedResponseEvent, now = Date.now()): boolean {
+  const token = event.authorization?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  if (!token) return false;
+  let body: unknown;
+  try {
+    body = JSON.parse(event.bodyText);
+  } catch {
+    return false;
+  }
+  const grant = event.method === "POST"
+    ? parseAnthropicResetLimitResponse(body, now)
+    : parseAnthropicCedarEmberPayload(body, now, "intercept");
+  if (!grant) return false;
+  const generation = captureConfigGeneration();
+  let recorded = false;
+  for (const instance of ANTHROPIC_INSTANCE_IDS) {
+    const accounts = getAccountSet(instance)?.accounts;
+    if (!accounts) continue;
+    for (const account of accounts) {
+      if (account.credential.access && account.credential.access === token) {
+        if (recordAnthropicAccountResetGrantObservation(instance, account.id, grant, generation)) {
+          recorded = true;
+        }
+      }
+    }
+  }
+  return recorded;
+}
+
 /**
  * Bind both halves. Resolves `null` when intercept is disabled. A bind failure is reported by
  * rejecting; callers treat it as a degraded optional integration, never as a startup failure.
@@ -166,6 +200,7 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
     ...(options.loadPickerRoutes && options.desiredClients ? { cliCatalog: createCliCatalogProvider({
       configDir, loadRoutes: options.loadPickerRoutes, desiredClients: options.desiredClients,
     }) } : {}),
+    onRelayedResponse: observeRelayedClaudeUsageResponse,
     upstreamBase: options.config.claudeCode?.anthropicBaseUrl,
     ...(options.maxRequestBodySize !== undefined ? { maxRequestBodySize: options.maxRequestBodySize } : {}),
   });

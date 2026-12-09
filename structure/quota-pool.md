@@ -117,7 +117,7 @@ reset counts.
 
 `GET /api/provider-quotas` attaches the same figures to each report for the dashboard header
 (`src/quota-pool/report-headroom.ts`): `accounts` (routable accounts by `displayLabel`, else
-`label`) and, for Anthropic, `fable` (`usedPercent` and the pooled Fable window's reset). It reads
+`label`) and, for Anthropic, `fable` (`usedPercent` and the pooled Fable reset preferring `availability:family:fable`, then `family:fable`, then the earliest future eligible account `family:fable` reset). It reads
 the pool with `readQuotaPool`, a passive read, on the dashboard's existing quota request.
 
 ## Window mapping

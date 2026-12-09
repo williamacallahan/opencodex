@@ -300,3 +300,65 @@ test("count_tokens 2xx (allowFamilyClear=false) leaves Fable 100% hold intact wi
   expect(anthropicFamilyQuotaGeneration("spent-seat")).toBeGreaterThan(beforeGen);
   expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.customWindows?.some(w => w.label === "Fable")).toBeFalsy();
 });
+
+test("relayed resetGrant status persists across header updates and cold restart until expiry", async () => {
+  const now = Date.now();
+  const validUntil = now + 12 * HOUR;
+  expect((await relay([
+    {
+      email: SPENT,
+      observedAt: now - 30_000,
+      resetGrant: {
+        eligible: true,
+        remaining_count: 2,
+        total_count: 3,
+        valid_until: new Date(validUntil).toISOString(),
+        grants: [{ id: "g-1", expires_at: new Date(validUntil).toISOString(), status: "available" }],
+      },
+    },
+  ])).statuses).toEqual(["recorded"]);
+
+  // Stale resetGrant observation is ignored without overwriting newer count.
+  expect((await relay([
+    { email: SPENT, observedAt: now - 60_000, resetGrant: { eligible: false, remaining_count: 0 } },
+  ])).statuses).toEqual(["stale"]);
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.resetGrant).toMatchObject({
+    eligible: true,
+    remainingCount: 2,
+    totalCount: 3,
+    validUntil,
+    source: "relay",
+  });
+
+  // Subsequent /v1/messages headers without resetGrant preserve the recorded grant.
+  const fiveHourReset = String(Math.floor((now + 2 * HOUR) / 1000));
+  const weeklyReset = String(Math.floor((now + 20 * HOUR) / 1000));
+  recordAnthropicAccountQuotaFromHeaders("spent-seat", new Headers({
+    "anthropic-ratelimit-unified-5h-utilization": "0.15",
+    "anthropic-ratelimit-unified-5h-reset": fiveHourReset,
+    "anthropic-ratelimit-unified-7d-utilization": "0.25",
+    "anthropic-ratelimit-unified-7d-reset": weeklyReset,
+  }), captureConfigGeneration(), 200, "claude-sonnet-4-5");
+  await flushAccountQuotaPersistence();
+
+  clearAnthropicAccountPoolState();
+  clearAccountQuotaCache();
+
+  const hydrated = getCachedProviderAccountQuota("anthropic", "spent-seat");
+  expect(hydrated?.fiveHourPercent).toBe(15);
+  expect(hydrated?.resetGrant).toMatchObject({
+    eligible: true,
+    remainingCount: 2,
+    totalCount: 3,
+    validUntil,
+  });
+
+  // Expired validUntil strips resetGrant automatically while leaving valid bars intact.
+  setCachedProviderAccountQuotaForTests("anthropic", "spent-seat", {
+    fiveHourPercent: 15,
+    fiveHourResetAt: now + 2 * HOUR,
+    resetGrant: { eligible: true, remainingCount: 1, observedAt: now - 2 * HOUR, validUntil: now - 1_000, source: "intercept" },
+    updatedAt: now - 1_000,
+  });
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.resetGrant).toBeUndefined();
+});

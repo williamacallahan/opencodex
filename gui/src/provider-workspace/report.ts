@@ -4,6 +4,7 @@
  * and the models-tab filter. No React, no fetch.
  */
 import { normalizeWorkBuddyCredits } from "../../../src/providers/workbuddy-credit-balance";
+import { normalizeProviderQuotaResetGrant } from "../../../src/providers/quota/anthropic-cedar-ember-parse";
 import type { AccountQuota } from "../codex-quota-utils";
 
 /** Wire shape of one /api/provider-quotas report row as the workspace consumes it. */
@@ -253,9 +254,11 @@ function quotaFromUnknown(quota: unknown, fallbackUpdatedAt?: number): AccountQu
     ...(typeof codexCreditsRaw.balance === "string" && /^-?\d+(\.\d+)?$/.test(codexCreditsRaw.balance) ? { balance: codexCreditsRaw.balance } : {}),
     ...(typeof codexCreditsRaw.unlimited === "boolean" ? { unlimited: codexCreditsRaw.unlimited } : {}),
   } : undefined;
+  const resetGrant = normalizeProviderQuotaResetGrant(q.resetGrant);
   const out: AccountQuota = {
     ...(workbuddyCredits ? { workbuddyCredits } : {}),
     ...(codexCredits && Object.keys(codexCredits).length > 0 ? { codexCredits } : {}),
+    ...(resetGrant ? { resetGrant } : {}),
     ...(finite(q.fiveHourPercent) !== undefined ? { fiveHourPercent: q.fiveHourPercent as number } : {}),
     ...(finite(q.fiveHourResetAt) !== undefined ? { fiveHourResetAt: q.fiveHourResetAt as number } : {}),
     ...(finite(q.weeklyPercent) !== undefined ? { weeklyPercent: q.weeklyPercent as number } : {}),
@@ -277,6 +280,7 @@ function quotaFromUnknown(quota: unknown, fallbackUpdatedAt?: number): AccountQu
     || out.creditsUsd !== undefined
     || out.workbuddyCredits !== undefined
     || out.codexCredits !== undefined
+    || out.resetGrant !== undefined
     ? out
     : null;
 }

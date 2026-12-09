@@ -113,8 +113,9 @@ describe("gui typecheck if-changed gate", () => {
       git("init", "-q", "-b", "dev");
       // git's default; pinned so a global core.quotePath=false cannot hide the quoting case.
       git("config", "core.quotePath", "true");
-      mkdirSync(join(dir, "scripts"));
+      mkdirSync(join(dir, "scripts", "lib"), { recursive: true });
       copyFileSync(typecheckGuiIfChangedScript, join(dir, "scripts", "typecheck-gui-if-changed.ts"));
+      copyFileSync(join(dirname(typecheckGuiIfChangedScript), "lib", "changed-base.ts"), join(dir, "scripts", "lib", "changed-base.ts"));
       commit("README.md");
       const decide = (): string => {
         const env = { ...gitEnv(), TYPECHECK_DRY_RUN: "1" };

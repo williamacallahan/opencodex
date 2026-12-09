@@ -10,14 +10,26 @@
  * (`#providers?provider=<name>&tab=accounts`); hovering or keyboard-focusing it shows the
  * per-window detail, and on touch the first tap shows the detail and the second one navigates.
  */
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+  type SyntheticEvent,
+} from "react";
 import { useDataSurface } from "../../data-surface";
 import { formatMuseResetCountdown, museObservationResetAt, withMuseLimitObservation, withoutExpiredMuseObservation } from "../../muse-limit-observation";
 import { useI18n, type Locale, type TFn } from "../../i18n/shared";
+import { formatQuotaDateTime } from "../../intl-formatters";
 import { formatProviderDisplayName } from "../../provider-icons";
 import { freshQuotaReportsFromResponse, type ProviderQuotaReportView } from "../../provider-workspace/report";
 import { openProviderAccounts, providerAccountsHash } from "../../protocol-deep-links";
-import { buildQuotaSummary, formatQuotaPercent, type QuotaSummaryRow, type QuotaSummarySeverity, type QuotaSummaryWindow } from "../../quota-summary";
+import { buildQuotaSummary, formatQuotaPercent, type QuotaSummaryAccount, type QuotaSummaryRow, type QuotaSummarySeverity, type QuotaSummaryWindow } from "../../quota-summary";
 import { formatResetFuture } from "../QuotaBars";
 import { publishStickyTop } from "./sticky-top";
 import "./quota-summary-bar.css";
@@ -34,12 +46,164 @@ const VIEWPORT_MARGIN = 8;
 /** A « / » press pages the strip by this share of its visible width. */
 const PAGE_FRACTION = 0.8;
 
-function formatClock(ms: number, locale: Locale): string {
-  try {
-    return new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hour12: false }).format(ms);
-  } catch {
-    return new Date(ms).toTimeString().slice(0, 5);
+function formatRefreshStamp(
+  updatedAt: number | undefined,
+  fetchedAt: number | undefined,
+  observed: boolean,
+  t: TFn,
+  locale: Locale,
+): string | null {
+  if (updatedAt !== undefined) {
+    return t(observed ? "quotaSummary.observedAt" : "quotaSummary.dataAt", {
+      time: formatQuotaDateTime(updatedAt, locale),
+    });
   }
+  if (fetchedAt !== undefined) {
+    return t("quotaSummary.updated", { time: formatQuotaDateTime(fetchedAt, locale) });
+  }
+  return null;
+}
+
+function QuotaWindowTable({
+  id,
+  windows,
+  t,
+  locale,
+}: {
+  id?: string;
+  windows: QuotaSummaryWindow[];
+  t: TFn;
+  locale: Locale;
+}) {
+  return (
+    <table id={id} className="quota-summary-table">
+      <tbody>
+        {windows.map(window => (
+          <tr key={window.id} className={`quota-summary-row--${window.severity}`}>
+            <th scope="row">{windowLabel(window, t)}</th>
+            <td className="quota-summary-row-pct">
+              {window.unknownBudget === true ? t("cws.quota.unknown") : formatQuotaPercent(window.percent)}
+            </td>
+            <td className="quota-summary-row-reset">
+              {window.resetAt !== undefined ? formatResetFuture(window.resetAt, t, locale) : "-"}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function QuotaAccountsSection({
+  accounts,
+  showEmpty,
+  t,
+}: {
+  accounts: QuotaSummaryAccount[];
+  showEmpty: boolean;
+  t: TFn;
+}) {
+  if (accounts.length === 0 && !showEmpty) return null;
+  return (
+    <div className="quota-summary-accounts">
+      <div className="quota-summary-accounts-head">{t("quotaSummary.accountsLeft")}</div>
+      {accounts.length > 0 ? (
+        <ul className="quota-summary-accounts-list">
+          {accounts.map((account, index) => (
+            <li key={`${account.label}#${index}`}>
+              <span className="quota-summary-account-name">{account.label}</span>
+              <span className="quota-summary-account-left">
+                {t("quotaSummary.accountLeft", { percent: formatQuotaPercent(account.remainingPercent) })}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="quota-summary-accounts-empty">{t("quotaSummary.noAccountsLeft")}</p>
+      )}
+    </div>
+  );
+}
+
+function QuotaSummaryModal({
+  row,
+  fetchedAt,
+  onClose,
+  onNavigate,
+  t,
+  locale,
+}: {
+  row: QuotaSummaryRow;
+  fetchedAt?: number;
+  onClose: () => void;
+  onNavigate: (provider: string) => void;
+  t: TFn;
+  locale: Locale;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const accountsProvider = row.subsetOf ?? row.provider;
+  const warning = severityText(row.severity, t);
+  const stamp = formatRefreshStamp(row.updatedAt, fetchedAt, row.observed, t, locale);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || dialog.open) return;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+  }, []);
+
+  const handleCancel = (event: SyntheticEvent) => {
+    event.preventDefault();
+    onClose();
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="modal-overlay"
+      aria-labelledby={titleId}
+      onCancel={handleCancel}
+    >
+      <button
+        type="button"
+        className="modal-backdrop-dismiss"
+        aria-label={t("common.close")}
+        tabIndex={-1}
+        onClick={onClose}
+      />
+      <div className="modal-card quota-summary-modal" onClick={event => event.stopPropagation()} role="document">
+        <div className="modal-head">
+          <h3 id={titleId}>{row.label}</h3>
+          <div className="quota-summary-modal-head-right">
+            {warning && <span className={`quota-summary-badge quota-summary-badge--${row.severity}`}>{warning}</span>}
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+              {t("common.close")}
+            </button>
+          </div>
+        </div>
+        {stamp && <p className="quota-summary-modal-meta">{stamp}</p>}
+        <QuotaWindowTable windows={row.windows} t={t} locale={locale} />
+        {row.accounts !== undefined && <QuotaAccountsSection accounts={row.accounts} showEmpty t={t} />}
+        <div className="quota-summary-modal-actions">
+          <a
+            href={`#${providerAccountsHash(accountsProvider)}`}
+            className="btn btn-ghost btn-sm"
+            onClick={event => {
+              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              onNavigate(accountsProvider);
+            }}
+          >
+            {t("quotaSummary.openAccounts")}
+          </a>
+          <button type="button" className="btn btn-primary btn-sm" onClick={onClose}>
+            {t("common.close")}
+          </button>
+        </div>
+      </div>
+    </dialog>
+  );
 }
 
 function windowLabel(window: QuotaSummaryWindow, t: TFn): string {
@@ -102,7 +266,19 @@ function usePopoverPlacement(open: boolean, anchorRef: RefObject<HTMLElement | n
   }, [open, anchorRef, popoverRef]);
 }
 
-function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; locale: Locale }) {
+function QuotaSummaryItem({
+  row,
+  onSelect,
+  shouldIgnoreFocus,
+  t,
+  locale,
+}: {
+  row: QuotaSummaryRow;
+  onSelect: (row: QuotaSummaryRow, trigger: HTMLAnchorElement | null) => void;
+  shouldIgnoreFocus: (trigger: HTMLAnchorElement | null) => boolean;
+  t: TFn;
+  locale: Locale;
+}) {
   const [clock, setClock] = useState(Date.now);
   useEffect(() => {
     if (row.provider !== "meta-muse" || row.headline.resetAt === undefined) return;
@@ -181,11 +357,21 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
     // Only a resting mouse pointer needs the detail held shut; a finger has already lifted, and
     // suppressing there would leave nothing to lift it, making the chip inert to later taps.
     if (!viaTouch) setSuppressed(true);
+    onSelect(row, chipRef.current);
+  };
+  const onOpenAccounts = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const viaTouch = pointerTypeRef.current === "touch";
+    pointerTypeRef.current = "";
+    close();
+    if (!viaTouch) setSuppressed(true);
     openProviderAccounts(accountsProvider);
   };
 
   const { headline } = row;
   const warning = severityText(row.severity, t);
+  const stamp = formatRefreshStamp(row.updatedAt, undefined, row.observed, t, locale);
   return (
     <li
       ref={rootRef}
@@ -193,6 +379,7 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       onFocus={event => {
+        if (shouldIgnoreFocus(chipRef.current)) return;
         if (!isKeyboardFocus(event.target)) return;
         setSuppressed(false);
         setFocused(true);
@@ -225,7 +412,7 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
         )}
         {warning && <span className="quota-summary-flag" aria-hidden="true">!</span>}
         {warning && <span className="sr-only">{warning}</span>}
-        <span className="sr-only">{t("quotaSummary.openAccounts")}</span>
+        <span className="sr-only">{t("quotaSummary.clickDetails")}</span>
       </a>
       {open && (
         <div ref={popoverRef} id={popoverId} className="quota-summary-popover" role="group" aria-label={row.label}>
@@ -233,45 +420,15 @@ function QuotaSummaryItem({ row, t, locale }: { row: QuotaSummaryRow; t: TFn; lo
             <strong>{row.label}</strong>
             {warning && <span className={`quota-summary-badge quota-summary-badge--${row.severity}`}>{warning}</span>}
           </div>
-          <table id={`${popoverId}-table`} className="quota-summary-table">
-            <tbody>
-              {row.windows.map(window => (
-                <tr key={window.id} className={`quota-summary-row--${window.severity}`}>
-                  <th scope="row">{windowLabel(window, t)}</th>
-                  <td className="quota-summary-row-pct">
-                    {window.unknownBudget === true ? t("cws.quota.unknown") : formatQuotaPercent(window.percent)}
-                  </td>
-                  <td className="quota-summary-row-reset">
-                    {window.resetAt !== undefined ? formatResetFuture(window.resetAt, t, locale) : "-"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {row.accounts && row.accounts.length > 0 && (
-            <div className="quota-summary-accounts">
-              <div className="quota-summary-accounts-head">{t("quotaSummary.accountsLeft")}</div>
-              <ul className="quota-summary-accounts-list">
-                  {row.accounts.map((account, index) => (
-                    <li key={`${account.label}#${index}`}>
-                      <span className="quota-summary-account-name">{account.label}</span>
-                      <span className="quota-summary-account-left">
-                        {t("quotaSummary.accountLeft", { percent: formatQuotaPercent(account.remainingPercent) })}
-                      </span>
-                    </li>
-                  ))}
-              </ul>
-            </div>
-          )}
+          <QuotaWindowTable id={`${popoverId}-table`} windows={row.windows} t={t} locale={locale} />
+          {row.accounts && <QuotaAccountsSection accounts={row.accounts} showEmpty={false} t={t} />}
           <div className="quota-summary-popover-foot">
-            {row.updatedAt !== undefined && (
-              <span>{t(row.observed ? "quotaSummary.observedAt" : "quotaSummary.dataAt", { time: formatClock(row.updatedAt, locale) })}</span>
-            )}
+            {stamp && <span>{stamp}</span>}
             <a
               href={`#${providerAccountsHash(accountsProvider)}`}
               className="quota-summary-popover-link"
               onPointerDown={event => { pointerTypeRef.current = event.pointerType; }}
-              onClick={onClick}
+              onClick={onOpenAccounts}
             >
               {t("quotaSummary.openAccounts")}
             </a>
@@ -294,9 +451,50 @@ const NO_OVERFLOW: ScrollEdges = { overflow: false, atStart: true, atEnd: true }
  * The provider chips on one scrolling row with « / » paging. Exported for tests; the bar
  * supplies the rows it derived from `/api/provider-quotas`.
  */
-export function QuotaSummaryChips({ rows, t, locale }: { rows: QuotaSummaryRow[]; t: TFn; locale: Locale }) {
+export function QuotaSummaryChips({
+  rows,
+  fetchedAt,
+  t,
+  locale,
+}: {
+  rows: QuotaSummaryRow[];
+  fetchedAt?: number;
+  t: TFn;
+  locale: Locale;
+}) {
   const listRef = useRef<HTMLUListElement>(null);
+  const modalTriggerRef = useRef<HTMLAnchorElement | null>(null);
+  const ignoredFocusRef = useRef<HTMLAnchorElement | null>(null);
   const [edges, setEdges] = useState<ScrollEdges>(NO_OVERFLOW);
+  const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
+  const selectedRow = selectedProvider ? rows.find(row => row.provider === selectedProvider) ?? null : null;
+
+  const openModal = useCallback((row: QuotaSummaryRow, trigger: HTMLAnchorElement | null) => {
+    modalTriggerRef.current = trigger;
+    setSelectedProvider(row.provider);
+  }, []);
+
+  const closeModal = useCallback(() => {
+    setSelectedProvider(null);
+    const trigger = modalTriggerRef.current;
+    queueMicrotask(() => {
+      if (!trigger?.isConnected) return;
+      ignoredFocusRef.current = trigger;
+      trigger.focus();
+      if (ignoredFocusRef.current === trigger) ignoredFocusRef.current = null;
+    });
+  }, []);
+
+  const shouldIgnoreFocus = useCallback((trigger: HTMLAnchorElement | null): boolean => {
+    if (!trigger || ignoredFocusRef.current !== trigger) return false;
+    ignoredFocusRef.current = null;
+    return true;
+  }, []);
+
+  const navigateFromModal = useCallback((provider: string) => {
+    setSelectedProvider(null);
+    openProviderAccounts(provider);
+  }, []);
 
   const measure = useCallback(() => {
     const list = listRef.current;
@@ -359,7 +557,16 @@ export function QuotaSummaryChips({ rows, t, locale }: { rows: QuotaSummaryRow[]
         </button>
       )}
       <ul ref={listRef} className="quota-summary-list" onScroll={measure}>
-        {rows.map(row => <QuotaSummaryItem key={row.provider} row={row} t={t} locale={locale} />)}
+        {rows.map(row => (
+          <QuotaSummaryItem
+            key={row.provider}
+            row={row}
+            onSelect={openModal}
+            shouldIgnoreFocus={shouldIgnoreFocus}
+            t={t}
+            locale={locale}
+          />
+        ))}
       </ul>
       {edges.overflow && (
         <button
@@ -372,6 +579,16 @@ export function QuotaSummaryChips({ rows, t, locale }: { rows: QuotaSummaryRow[]
         >
           <span aria-hidden="true">»</span>
         </button>
+      )}
+      {selectedRow && (
+        <QuotaSummaryModal
+          row={selectedRow}
+          fetchedAt={fetchedAt}
+          onClose={closeModal}
+          onNavigate={navigateFromModal}
+          t={t}
+          locale={locale}
+        />
       )}
     </div>
   );
@@ -413,12 +630,12 @@ export default function QuotaSummaryBar({ apiBase }: { apiBase: string }) {
 
   return (
     <section className="quota-summary-bar" aria-label={t("quotaSummary.aria")} ref={publishStickyTop}>
-      <QuotaSummaryChips rows={rows} t={t} locale={locale} />
+      <QuotaSummaryChips rows={rows} fetchedAt={data.fetchedAt} t={t} locale={locale} />
       <span
         className={`quota-summary-updated${stale ? " quota-summary-updated--stale" : ""}`}
         title={stale ? t("quotaSummary.refreshFailed") : undefined}
       >
-        {t("quotaSummary.updated", { time: formatClock(data.fetchedAt, locale) })}
+        {t("quotaSummary.updated", { time: formatQuotaDateTime(data.fetchedAt, locale) })}
       </span>
       {/*
         Always mounted so the announcement survives the transition: an element that is

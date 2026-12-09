@@ -15,8 +15,13 @@ import { anthropicModelQuotaFor } from "../../oauth/anthropic-model-quota";
 import { anthropicRoutingFor, type AnthropicQuotaWindow } from "../../oauth/anthropic-routing";
 import { getAccountSet } from "../../oauth/store";
 import type { AnthropicInstanceId } from "../anthropic-instance-id";
-import type { ProviderQuota, ProviderQuotaWindow } from "../quota-types";
-import { recordAnthropicAccountQuotaObservation, recordAnthropicFamilyQuotaObservation } from "./account-cache";
+import type { ProviderQuota, ProviderQuotaResetGrant, ProviderQuotaWindow } from "../quota-types";
+import { parseAnthropicCedarEmberPayload } from "./anthropic-cedar-ember-parse";
+import {
+  recordAnthropicAccountQuotaObservation,
+  recordAnthropicAccountResetGrantObservation,
+  recordAnthropicFamilyQuotaObservation,
+} from "./account-cache";
 
 /**
  * `recorded`: the reading replaced the stored one. `stale`: the stored reading is as new or newer.
@@ -32,7 +37,13 @@ const SHARED_WINDOWS = [
 ] as const satisfies readonly { window: AnthropicQuotaWindow; percent: keyof ProviderQuota; resetAt: keyof ProviderQuota; spanMs: number }[];
 
 type FableWindow = ProviderQuotaWindow & { observedAt: number };
-type ParsedObservation = { email: string; quota: ProviderQuota; open: Set<AnthropicQuotaWindow>; fable?: FableWindow };
+type ParsedObservation = {
+  email: string;
+  quota: ProviderQuota;
+  open: Set<AnthropicQuotaWindow>;
+  fable?: FableWindow;
+  resetGrant?: ProviderQuotaResetGrant;
+};
 
 function parseObservation(raw: unknown, now: number): ParsedObservation | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -63,7 +74,16 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
     fable = { label: "Fable", scope: "model", percent: fablePercent, observedAt,
       resetAt: fableResetAt, ...(fablePercent >= 100 ? { rejected: true as const } : {}) };
   }
-  return quota.weeklyPercent === undefined && quota.fiveHourPercent === undefined ? null : { email, quota, open, ...(fable ? { fable } : {}) };
+  let resetGrant: ProviderQuotaResetGrant | undefined;
+  const rawResetGrant = entry.resetGrant ?? entry.cedarEmber ?? entry.cedar_ember ?? entry.unusedLimitResetStatusCache;
+  if (rawResetGrant !== undefined) {
+    const parsedGrant = parseAnthropicCedarEmberPayload({ unusedLimitResetStatusCache: rawResetGrant }, observedAt, "relay");
+    if (!parsedGrant) return null;
+    resetGrant = parsedGrant;
+  }
+  return quota.weeklyPercent === undefined && quota.fiveHourPercent === undefined && resetGrant === undefined
+    ? null
+    : { email, quota, open, ...(fable ? { fable } : {}), ...(resetGrant ? { resetGrant } : {}) };
 }
 
 /**
@@ -83,11 +103,14 @@ export function recordAnthropicQuotaObservations(
     const holders = accounts.filter(account => account.credential.email?.trim().toLowerCase() === parsed.email);
     if (holders.length !== 1) return "unknown_account";
     const accountId = holders[0]!.id;
-    const shared = recordAnthropicAccountQuotaObservation(instance, accountId, parsed.quota, writerGeneration);
+    const hasShared = parsed.quota.weeklyPercent !== undefined || parsed.quota.fiveHourPercent !== undefined;
+    const shared = hasShared && recordAnthropicAccountQuotaObservation(instance, accountId, parsed.quota, writerGeneration);
     // The family window has its own clock: an account serving other models keeps advancing the shared row.
     const family = parsed.fable !== undefined && recordAnthropicFamilyQuotaObservation(instance, accountId, parsed.fable, writerGeneration);
     if (family) anthropicModelQuotaFor(instance).observeAnthropicFamilyQuota(accountId, [parsed.fable!], parsed.fable!.observedAt);
+    const resetGrant = parsed.resetGrant !== undefined
+      && recordAnthropicAccountResetGrantObservation(instance, accountId, parsed.resetGrant, writerGeneration);
     if (shared) anthropicRoutingFor(instance).clearAnthropicAccountCooldownForReading(accountId, parsed.quota.updatedAt, parsed.open);
-    return shared || family ? "recorded" : "stale";
+    return shared || family || resetGrant ? "recorded" : "stale";
   });
 }

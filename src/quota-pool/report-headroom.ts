@@ -21,9 +21,30 @@ export interface ReportHeadroom {
   fable?: { usedPercent: number; resetAt?: number };
 }
 
+function fableResetMs(entry: QuotaPool["providers"][number], generatedAt: string): number | undefined {
+  const fromAvailability = entry.pooled.windows.find(window => window.id === `availability:${FABLE_SCOPE}`)?.resetsAt;
+  const fromPooled = entry.pooled.windows.find(window => window.id === FABLE_SCOPE)?.resetsAt;
+  const pooledMs = [fromAvailability, fromPooled]
+    .map(value => (value === undefined ? Number.NaN : Date.parse(value)))
+    .find(Number.isFinite);
+  if (pooledMs !== undefined) return pooledMs;
+  const parsedGenerated = Date.parse(generatedAt);
+  const now = Number.isFinite(parsedGenerated) ? parsedGenerated : Date.now();
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const account of entry.accounts) {
+    if (account.state !== "available" && account.state !== "exhausted") continue;
+    for (const window of account.windows) {
+      if (window.id !== FABLE_SCOPE || window.resetsAt === undefined) continue;
+      const ms = Date.parse(window.resetsAt);
+      if (Number.isFinite(ms) && ms > now && ms < earliest) earliest = ms;
+    }
+  }
+  return Number.isFinite(earliest) ? earliest : undefined;
+}
+
 export function reportHeadroom(pool: QuotaPool | undefined, provider: string): ReportHeadroom {
   const entry = pool?.providers.find(candidate => candidate.provider === provider);
-  if (!entry) return {};
+  if (!entry || !pool) return {};
   const accounts = entry.accounts.flatMap(account => {
     const label = account.displayLabel ?? account.label;
     if (!label || (account.state !== "available" && account.state !== "exhausted")) return [];
@@ -37,12 +58,11 @@ export function reportHeadroom(pool: QuotaPool | undefined, provider: string): R
     }];
   });
   const fableLeft = entry.pooled.familyRemainingPercent?.[FABLE_SCOPE];
-  const fableReset = entry.pooled.windows.find(window => window.id === FABLE_SCOPE)?.resetsAt;
-  const fableResetMs = fableReset === undefined ? undefined : Date.parse(fableReset);
+  const resetAt = fableResetMs(entry, pool.generatedAt);
   return {
     ...(accounts.length > 0 ? { accounts } : {}),
     ...(fableLeft !== undefined ? {
-      fable: { usedPercent: 100 - fableLeft, ...(Number.isFinite(fableResetMs) ? { resetAt: fableResetMs } : {}) },
+      fable: { usedPercent: 100 - fableLeft, ...(resetAt !== undefined ? { resetAt } : {}) },
     } : {}),
   };
 }

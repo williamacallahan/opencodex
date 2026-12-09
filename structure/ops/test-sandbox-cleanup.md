@@ -23,10 +23,7 @@ and the Bun test lock's required ACL hardening remain separate admission checks.
 
 ## Bun test lock generations
 
-`scripts/test-run-lock.ts` serializes updated runners' authoritative acquire, stale
-retirement, same-run/inherited member registration and owner release through
-`scripts/test-run-lock-gate.ts`. A synchronous `BEGIN IMMEDIATE` holds the gate
-through liveness checks and filesystem changes; polling and callbacks run outside.
+`scripts/test-run-lock.ts` coordinates a bounded worker semaphore (`W = clamp(4, 8, cores)` or `OCX_TEST_MAX_CONCURRENCY`, single-slot for explicit `lockPath`) across slots `0..W-1` through the shared `${lockPath}.gate.sqlite` sibling via `scripts/test-run-lock-gate.ts`. A synchronous `BEGIN IMMEDIATE` holds the gate only for lightweight generation/liveness checks and directory creation or quarantine rename; `ownProcessStart` reads, recursive deletion (`cleanupRetiredPaths`), `fs.watch` + FIFO `.waiters` backoff sleeps, and callbacks run outside. Shared global resources such as port `54545` serialize separately via `withExclusiveTestResourceLock`. POSIX and Windows wrapped lanes inherit their slot capability (`resolveInheritedTestRunLock`), bare single-process runs release their slot at teardown, and `darwinSysctlProcessStart` (via `libSystem.B.dylib` `sysctl`) / cached Linux `boot_id` eliminate `/bin/ps` spawns on dead PIDs. `recoverStaleTestTempArtifacts` reclaims dead owned roots past 48 hours on both POSIX and Windows while `OCX_TEST_SKIP_STALE_RECOVERY=1` skips duplicate scans in wrapped child lanes (`tests/ci-workflows/test-lock-dsa.test.ts`).
 The gate is the permanent `${lockPath}.gate.sqlite` sibling. It is never renamed,
 unlinked or PID/mtime-reclaimed. The existing effective-user runtime/ACL boundary
 protects it; redirected and hardlinked gate paths are refused. SQLite owns its

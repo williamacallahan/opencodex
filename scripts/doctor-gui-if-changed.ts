@@ -13,6 +13,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
+import { resolveChangedBaseRef } from "./lib/changed-base";
 
 /** True when any changed path is the gui directory or inside it (slash-guarded). */
 export function guiPathsChanged(files: string[]): boolean {
@@ -46,18 +47,6 @@ if (import.meta.main) {
   const repoRoot = resolve(import.meta.dirname, "..");
   const guiDir = join(repoRoot, "gui");
 
-  const hasRef = (ref: string): boolean => {
-    try {
-      const probe = spawnSync("git", ["rev-parse", "--verify", ref], {
-        cwd: repoRoot,
-        stdio: "ignore",
-      });
-      return probe.status === 0;
-    } catch {
-      return false;
-    }
-  };
-
   const diffNames = (range: string): string[] => {
     try {
       const diff = spawnSync("git", ["diff", "--name-only", range], {
@@ -79,12 +68,9 @@ if (import.meta.main) {
   if (process.env.DOCTOR_FILES !== undefined) {
     files = process.env.DOCTOR_FILES.split(/\r?\n/).map(f => f.trim()).filter(Boolean);
   } else {
-    let range: string | null = null;
-    if (hasRef("@{u}")) range = "@{u}...HEAD";
-    else if (hasRef("origin/dev")) range = "origin/dev...HEAD";
-    else if (hasRef("dev")) range = "dev...HEAD";
-    hadBase = range !== null;
-    files = range ? diffNames(range) : [];
+    const base = resolveChangedBaseRef({ cwd: repoRoot, includeUpstreamTracking: true });
+    hadBase = base !== null;
+    files = base ? diffNames(`${base}...HEAD`) : [];
   }
 
   // No usable base — run doctor so GUI pushes still get a check.

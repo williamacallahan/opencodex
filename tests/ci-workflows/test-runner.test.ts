@@ -820,7 +820,7 @@ describe("bun test argv", () => {
     expect(resolveBunTestPlan(["--changed=dev"])).toHaveLength(1);
   });
 
-  test("changed-mode prefers the first existing conventional dev ref", () => {
+  test("changed-mode prefers the first existing conventional trunk ref", () => {
     const selectFrom = (...existing: string[]) => {
       const probed: string[] = [];
       const selected = selectChangedComparisonRef(ref => {
@@ -830,21 +830,25 @@ describe("bun test argv", () => {
       return { selected, probed };
     };
 
+    expect(selectFrom("origin/main", "upstream/dev", "origin/dev", "dev")).toEqual({
+      selected: "origin/main",
+      probed: ["origin/main"],
+    });
     expect(selectFrom("upstream/dev", "origin/dev", "dev")).toEqual({
       selected: "upstream/dev",
-      probed: ["upstream/dev"],
+      probed: ["origin/main", "main", "upstream/dev"],
     });
     expect(selectFrom("origin/dev", "dev")).toEqual({
       selected: "origin/dev",
-      probed: ["upstream/dev", "origin/dev"],
+      probed: ["origin/main", "main", "upstream/dev", "origin/dev"],
     });
     expect(selectFrom("dev")).toEqual({
       selected: "dev",
-      probed: ["upstream/dev", "origin/dev", "dev"],
+      probed: ["origin/main", "main", "upstream/dev", "origin/dev", "dev"],
     });
     expect(selectFrom()).toEqual({
       selected: null,
-      probed: ["upstream/dev", "origin/dev", "dev"],
+      probed: ["origin/main", "main", "upstream/dev", "origin/dev", "dev"],
     });
   });
 
@@ -1225,12 +1229,28 @@ describe("bun test user lock", () => {
       platform: "win32",
       hostName: "desktop-1",
     })).toBeUndefined();
+    const posixLockPath = `/run/user/1001/opencodex-bun-test-${createHash("sha256").update("desktop-1").digest("hex").slice(0, 16)}.lock.slot-2`;
     expect(resolveInheritedTestRunLock({
+      wrappedRunId: "wrapped",
+      env: {
+        [TEST_RUN_LOCK_PATH_ENV]: posixLockPath,
+        [TEST_RUN_LOCK_TOKEN_ENV]: ownerToken,
+      },
+      platform: "linux",
+      hostName: "desktop-1",
+    })).toEqual({ lockPath: posixLockPath, ownerToken });
+    expect(resolveInheritedTestRunLock({
+      wrappedRunId: "wrapped",
+      env: {},
+      platform: "linux",
+      hostName: "desktop-1",
+    })).toBeUndefined();
+    expect(() => resolveInheritedTestRunLock({
       wrappedRunId: "wrapped",
       env,
       platform: "linux",
       hostName: "desktop-1",
-    })).toBeUndefined();
+    })).toThrow("inherited lock access");
     expect(() => resolveInheritedTestRunLock({
       wrappedRunId: "wrapped",
       env: {

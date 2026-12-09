@@ -23,6 +23,7 @@ import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
+import { withExclusiveTestResourceLock } from "../../scripts/test-run-lock";
 
 // Same scratch-home + icacls stubbing as tests/oauth/oauth-manual-code.test.ts: this file tests
 // the code-display flow, not Windows ACLs, and a real icacls makes the credential persist fail.
@@ -198,26 +199,28 @@ describe("OAuth code-display login", () => {
   // Spec test 2. Bun.serve is the ONLY way this process can open a listener, so counting its
   // calls across the whole login is the property itself, not a proxy for it.
   test("code mode opens no listening socket, while the default mode does", async () => {
-    const serve = spyOn(Bun, "serve");
-    try {
-      await startCodeLogin();
-      expect(serve.mock.calls.length).toBe(0);
-      // The port the callback flow would have taken is still free, from outside the process.
-      const probe = Bun.serve({ hostname: "127.0.0.1", port: 54545, reusePort: false, fetch: () => new Response("") });
-      probe.stop(true);
-      cancelLoginFlow("anthropic");
-      clearLoginState("anthropic");
+    await withExclusiveTestResourceLock("oauth-callback-54545", async () => {
+      const serve = spyOn(Bun, "serve");
+      try {
+        await startCodeLogin();
+        expect(serve.mock.calls.length).toBe(0);
+        // The port the callback flow would have taken is still free, from outside the process.
+        const probe = Bun.serve({ hostname: "127.0.0.1", port: 54545, reusePort: false, fetch: () => new Response("") });
+        probe.stop(true);
+        cancelLoginFlow("anthropic");
+        clearLoginState("anthropic");
 
-      // Contrast: the default flow DOES bind, so the assertion above is not vacuous.
-      serve.mockClear();
-      const callback = await startLoginFlow("anthropic", { forceLogin: true });
-      expect(serve.mock.calls.length).toBeGreaterThan(0);
-      expect(new URL(callback.url).searchParams.get("redirect_uri")).toBe("http://localhost:54545/callback");
-    } finally {
-      serve.mockRestore();
-      cancelLoginFlow("anthropic");
-      clearLoginState("anthropic");
-    }
+        // Contrast: the default flow DOES bind, so the assertion above is not vacuous.
+        serve.mockClear();
+        const callback = await startLoginFlow("anthropic", { forceLogin: true });
+        expect(serve.mock.calls.length).toBeGreaterThan(0);
+        expect(new URL(callback.url).searchParams.get("redirect_uri")).toBe("http://localhost:54545/callback");
+      } finally {
+        serve.mockRestore();
+        cancelLoginFlow("anthropic");
+        clearLoginState("anthropic");
+      }
+    });
   });
 
   // Spec test 3.
@@ -427,27 +430,31 @@ describe("OAuth code-display login", () => {
   });
 
   test("a flow id is only usable with its own provider and only for a code flow", async () => {
-    const server = startServer(0);
-    try {
-      const { state } = await startCodeLogin();
-      const flowId = getLoginStatus("anthropic").flowId!;
-      const foreign = getLoginStatus("xai", true, flowId);
-      expect(foreign.status).toBe("idle");
-      expect(foreign.hint).toBeUndefined();
-      expect(foreign).not.toHaveProperty("flowId");
-      const crossed = await postCode({ provider: "xai", flowId, input: `code#${state}` }, server);
-      expect(crossed.status).toBe(409);
-      expect(await crossed.json()).toEqual({ ok: false, error: "no_pending_login" });
-      clearLoginState("anthropic");
-      // A callback flow has a flow id too, but no outcome-waiting paste contract.
-      await startLoginFlow("anthropic", { forceLogin: true }, { flowId: "callback-flow" });
-      const callback = await postCode({ provider: "anthropic", flowId: "callback-flow", input: "code" }, server);
-      expect(callback.status).toBe(409);
-      expect(await callback.json()).toEqual({ ok: false, error: "no_pending_login" });
-      expect(getLoginStatus("anthropic", true, "callback-flow").status).toBe("pending");
-    } finally {
-      await server.stop(true);
-    }
+    await withExclusiveTestResourceLock("oauth-callback-54545", async () => {
+      const server = startServer(0);
+      try {
+        const { state } = await startCodeLogin();
+        const flowId = getLoginStatus("anthropic").flowId!;
+        const foreign = getLoginStatus("xai", true, flowId);
+        expect(foreign.status).toBe("idle");
+        expect(foreign.hint).toBeUndefined();
+        expect(foreign).not.toHaveProperty("flowId");
+        const crossed = await postCode({ provider: "xai", flowId, input: `code#${state}` }, server);
+        expect(crossed.status).toBe(409);
+        expect(await crossed.json()).toEqual({ ok: false, error: "no_pending_login" });
+        clearLoginState("anthropic");
+        // A callback flow has a flow id too, but no outcome-waiting paste contract.
+        await startLoginFlow("anthropic", { forceLogin: true }, { flowId: "callback-flow" });
+        const callback = await postCode({ provider: "anthropic", flowId: "callback-flow", input: "code" }, server);
+        expect(callback.status).toBe(409);
+        expect(await callback.json()).toEqual({ ok: false, error: "no_pending_login" });
+        expect(getLoginStatus("anthropic", true, "callback-flow").status).toBe("pending");
+      } finally {
+        cancelLoginFlow("anthropic");
+        clearLoginState("anthropic");
+        await server.stop(true);
+      }
+    });
   });
 
   test("a failed headless CLI login prints only the fixed reason, never the provider body", async () => {
@@ -599,24 +606,28 @@ describe("OAuth code-display login", () => {
 
   // Spec test 8.
   test("omitting mode keeps the callback response shape and the localhost redirect", async () => {
-    const server = startServer(0);
-    try {
-      const response = await fetch(new URL("/api/oauth/login", server.url), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: "anthropic", addAccount: true, openBrowser: false }),
-      });
-      expect(response.status).toBe(200);
-      const body = await response.json() as Record<string, unknown>;
-      expect(new URL(String(body.url)).searchParams.get("redirect_uri")).toBe("http://localhost:54545/callback");
-      // The code-mode fields are absent, not null: an old caller sees exactly today's keys.
-      expect(body).not.toHaveProperty("mode");
-      expect(body).not.toHaveProperty("flowId");
-      expect(body).not.toHaveProperty("expiresAt");
-      expect(getLoginStatus("anthropic").mode).toBeUndefined();
-    } finally {
-      await server.stop(true);
-    }
+    await withExclusiveTestResourceLock("oauth-callback-54545", async () => {
+      const server = startServer(0);
+      try {
+        const response = await fetch(new URL("/api/oauth/login", server.url), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider: "anthropic", addAccount: true, openBrowser: false }),
+        });
+        expect(response.status).toBe(200);
+        const body = await response.json() as Record<string, unknown>;
+        expect(new URL(String(body.url)).searchParams.get("redirect_uri")).toBe("http://localhost:54545/callback");
+        // The code-mode fields are absent, not null: an old caller sees exactly today's keys.
+        expect(body).not.toHaveProperty("mode");
+        expect(body).not.toHaveProperty("flowId");
+        expect(body).not.toHaveProperty("expiresAt");
+        expect(getLoginStatus("anthropic").mode).toBeUndefined();
+      } finally {
+        cancelLoginFlow("anthropic");
+        clearLoginState("anthropic");
+        await server.stop(true);
+      }
+    });
   });
 
   // Spec test 9.
