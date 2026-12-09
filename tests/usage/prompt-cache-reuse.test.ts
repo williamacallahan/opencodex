@@ -453,9 +453,17 @@ describe("prompt cache reuse evidence", () => {
     const { ledger, send, ready, fill, time } = fixture();
     const prefix = (await prompt());
     const captured = send();
-    for (let index = 0; index <= promptCacheReuseLimits.records; index++) {
+    // Two refresh versions of one prefix, then distinct prefixes up to one record past the cap: the
+    // versions count toward the cap exactly when the oldest of them is what the overflow evicts.
+    // Refreshing a single prefix cap-many times would make every send scan all of its versions.
+    const versions = 2;
+    for (let index = 0; index < versions; index++) {
       time(index);
       (await fill(prefix));
+    }
+    for (let index = versions; index <= promptCacheReuseLimits.records; index++) {
+      time(index);
+      (await fill(await prompt(`filler-${index}`)));
     }
     expect(ledger.coverage()).toMatchObject({ records: 16384, evictions: 1, reason: "capacity_evicted", complete: false });
     (await ready(captured, prefix, 0, 0));
@@ -470,8 +478,7 @@ describe("prompt cache reuse evidence", () => {
 
   test.each([true, false])("capacity must not hide a current warm-prefix loss (healthy read: %s)", async healthy => {
     const { ledger, fill, send, ready } = fixture();
-    const other = (await prompt("other"));
-    for (let index = 1; index < promptCacheReuseLimits.records; index++) (await fill(other));
+    for (let index = 1; index < promptCacheReuseLimits.records; index++) (await fill(await prompt(`other-${index}`)));
     (await fill());
     const current = send();
     (await ready(current, (await prompt()), healthy ? 1000 : 0, healthy ? 0 : 1000));
