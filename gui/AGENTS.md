@@ -69,3 +69,5 @@ bun run lint:i18n
 ```
 
 Do not rerun an already-passing check on unchanged code unless a later change can affect what that check proved.
+
+The `lint`, `lint:i18n`, and `build` scripts call `bunx --no-install oxlint` and `bunx --no-install tsc` instead of a bare `oxlint` or `tsc`. A bare name resolves through `PATH`, and a host that puts a different global `oxlint` or `tsc` ahead of `gui/node_modules/.bin` (one build host does, for `(bun run lint)` inside a Bash subshell) runs a version the pinned `.oxlintrc.json` does not accept (`Rule 'react-compiler' not found in plugin 'react'`). `bunx --no-install` always takes the binary from this package's `node_modules`.
