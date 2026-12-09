@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import { workflowRefusalResponse } from "../../src/server/workflow-refusal";
 import type { OcxConfig } from "../../src/types";
 import { usageLogPath } from "../../src/usage/log";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 // A provider key with no recognizable prefix: pattern-based redaction cannot spot it.
 const PROVIDER_KEY = "zq7Vb2LmN4pX9tR1sK8wD3fH6jY0cA5e";
@@ -20,6 +21,14 @@ const saved = process.env.OPENCODEX_HOME;
 let home = "";
 let mode: "status400" | "status401" | "status500" | "frame" | "retryAfter429" | "retryAfter400" = "status400";
 let upstream: ReturnType<typeof Bun.serve>;
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
+  /^\[openai-provider-migration\] Preserved rollback snapshot at /,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("log"), ...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]); });
 
 beforeAll(() => {
   home = mkdtempSync(join(tmpdir(), "ocx-ollama-errors-"));

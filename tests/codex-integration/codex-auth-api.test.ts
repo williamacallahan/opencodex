@@ -2,8 +2,9 @@ import { registerMainCollisionCases } from "../helpers/codex-main-collision";
 import { registerReloginPauseCases, registerWarmupRateLimitCases } from "../helpers/codex-warmup-rate-limit";
 import { registerResetCreditConsumeValidationTests } from "../helpers/reset-credit-consume-validation";
 import { registerPoolReauthCauseCases } from "../helpers/pool-reauth-cause";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import * as usageHistoryModule from "../../src/usage/log";
-import { getAccountQuotaHistory } from "../../src/codex/quota";
+import { getAccountQuotaHistory, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { Database } from "bun:sqlite";
@@ -535,6 +536,13 @@ describe("main quota refresh diagnostics", () => {
   });
 });
 
+// Provoked refusals, pool probes and fixture config repairs print operator lines; anything else fails.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [/^\[codex\] pool (validation account=…\w+ (completed|failed|skipped|unrecorded)|refresh \w+: (reauth|transient) status=\d+) ?/,
+  /^\[opencodex\] (level=warn codex login failed provider=chatgpt cause=(claim-busy|other)|Reset-credit operation ledger is unavailable\.)$/,
+  /^opencodex config at .+config\.json: repaired missing field\(s\) \[defaultProvider\] with defaults\./];
+afterEach(() => expect(unexpectedLines((["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level)), OPERATOR_LINES)).toEqual([]));
+
 beforeEach(() => {
   resetLifecycleDrainStateForTests();
   previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -583,6 +591,7 @@ afterEach(async () => {
   else process.env.CODEX_HOME = previousCodexHome;
   if (previousManualImportEnv === undefined) delete process.env[MANUAL_IMPORT_ENV];
   else process.env[MANUAL_IMPORT_ENV] = previousManualImportEnv;
+  await settleQuotaPersistenceForTests();
   await flushConfigDirHardeningForTests();
   setIcaclsRunnerForTests(null);
   setAsyncIcaclsRunnerForTests(null);

@@ -14,6 +14,7 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { setSyntheticWindowsPrincipalForTests } from "../../src/lib/windows-user-principal";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const creditMessage = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
 const refusal = (status = 400, message = creditMessage, type = "invalid_request_error") => Response.json({ type: "error", error: { type, message } }, { status });
@@ -36,6 +37,14 @@ let home = "";
 let releaseSpend: (() => void) | undefined;
 let upstream: ReturnType<typeof Bun.serve> | undefined;
 let seen: { key: string | null; authorization: string | null; apiKey: string | null; body: unknown }[];
+const logs = captureConsoleEachTest(["info", "warn"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[key-failover\] anth: (credit-balance refusal|\d+) on key k\d+; rotating to key k\d+$/,
+  /^\[key-failover\] anth: all \d+ keys in cooldown after credit-balance refusal; returning the upstream status to the client$/,
+  /^\[upstream-retry\] connection reset \([\d.]+:\d+\) — replacing \(\d+\/\d+\)$/,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], EXPECTED_LOGS)).toEqual([]); });
 const aclSuccess = () => ({ success: true, exitCode: 0, timedOut: false, stdout: "" });
 
 beforeEach(() => {
@@ -382,6 +391,9 @@ for (const lane of ["native", "translated"] as const) describe(`${lane} Anthropi
     expect(seen.map(entry => entry.key)).toEqual(["fixture-key-0", "fixture-key-1"]);
     expect(getKeyCooldownUntil("anth", "k0")).not.toBeNull();
     expect(getKeyCooldownUntil("anth", "k1")).not.toBeNull();
+    const failover = [...logs.lines("info"), ...logs.lines("warn")];
+    expect(failover).toContain("[key-failover] anth: credit-balance refusal on key k0; rotating to key k1");
+    expect(failover.some(line => line.startsWith("[key-failover] anth: all 2 keys in cooldown after credit-balance refusal"))).toBe(true);
   });
 
   for (const keys of [0, 1]) test(`${keys === 0 ? "an empty pool" : "a single key"} does not rotate or cool on billing`, async () => {

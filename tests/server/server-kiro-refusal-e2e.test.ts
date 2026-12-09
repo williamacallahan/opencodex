@@ -17,6 +17,7 @@ import { kiroAccountEvidence, noteKiroMonthlyRefusal } from "../../src/providers
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const realFetch = globalThis.fetch;
 const oldHome = process.env.OPENCODEX_HOME;
@@ -25,6 +26,15 @@ let home: string;
 let isolated: IsolatedCodexHome;
 const aProfile = "arn:aws:codewhisperer:us-east-1:123456789012:profile/a";
 const bProfile = "arn:aws:codewhisperer:eu-west-1:123456789012:profile/b";
+const logs = captureConsoleEachTest(["info", "warn"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[opencodex\] OAuth refresh started provider=kiro account=\S+$/,
+  /^\[combo\] [^:]+: target \d+ \(kiro\) failed with \d+ after \d+ms: request_rejected$/,
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], EXPECTED_LOGS)).toEqual([]); });
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "ocx-kiro-refusal-server-"));
@@ -251,6 +261,7 @@ describe("Kiro refusal recovery through Responses", () => {
       expect(response.status).toBe(200);
       expect(await response.text()).toContain("served by b");
       expect(auths).toEqual(["Bearer access-a", "Bearer access-b"]);
+      expect(logs.lines("warn").filter(line => line.includes("provider=kiro") && line.includes("status=429") && line.includes("cause=rate-limit") && line.includes("final=200"))).toHaveLength(1);
     } finally { await server.stop(true); }
   });
 

@@ -14,6 +14,7 @@ import { getRequestLogEntries } from "../../src/server/request-log";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const NAME = "native-key-selection";
 const KEYS = ["fixture-key-alpha", "fixture-key-beta", "fixture-key-gamma"];
@@ -25,6 +26,13 @@ let previousHome: string | undefined;
 let releaseOwner: () => void;
 let upstream: ReturnType<typeof Bun.serve> | undefined;
 let seen: { key: string | null; authorization?: string | null; path: string; body: unknown }[];
+const logs = captureConsoleEachTest(["info", "warn"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=\S+ /,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], EXPECTED_LOGS)).toEqual([]); });
 
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
@@ -221,6 +229,8 @@ describe("native Messages distributed key selection", () => {
       expect(seen.map(entry => entry.key)).toEqual(KEYS.slice(0, 2));
       expect(seen[1]!.body).toEqual(seen[0]!.body);
       unchanged(config); noLeaks(config);
+      expect(logs.lines("warn").filter(line => line.includes("status=401") && line.includes("cause=credential-rejected"))).toHaveLength(1);
+      expect(logs.lines("info").filter(line => line.includes("event=prompt_cache.outcome") && line.includes("succeeded=true"))).toHaveLength(1);
     } finally { abort.abort(); await pending.catch(() => undefined); }
   });
 

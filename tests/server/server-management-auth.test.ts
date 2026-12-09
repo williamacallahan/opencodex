@@ -5,6 +5,7 @@ import { getActiveTurnCount } from "../../src/server/lifecycle";
 // Holds INV-AUTH-01 from structure/overview.md; keep the id here if this file is split or renamed.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,10 +48,8 @@ import {
   LOCAL_MANAGEMENT_READ_PATHS,
   createLocalManagementReadCapability,
 } from "../../src/lib/local-management-capability";
-import {
-  CODEX_APP_SERVER_STATE_PATH,
-  CODEX_RESTART_PATH,
-} from "../../src/lib/codex-restart-contract";
+import { CODEX_APP_SERVER_STATE_PATH, CODEX_RESTART_PATH } from "../../src/lib/codex-restart-contract";
+import { settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import {
   SYSTEM_RESTART_CAPABILITY_HEADER,
   SYSTEM_RESTART_EXPECTED_PID_HEADER,
@@ -99,6 +98,14 @@ import {
 } from "../helpers/management-auth-fixture";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 
+// Ingress banners, refused reads, ACL-hardening timeouts and pool-validation notes are the operator lines these cases provoke.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [/^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/, /^\[codex\] pool validation account=…\w+ completed$/,
+  /^🔒 Hub management ingress active on http:\/\/(127\.0\.0\.1|0\.0\.0\.0):\d+$/, /^ {3}GUI and \/api\/\*; opted-in Remote Workspace pairing\/agent only; data, health, and readiness are disabled\.$/,
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /, /^\[opencodex\] level=warn upstream failure .* route=\/v1\/alpha\/notes\/v2\/read_file .* status=(400|409) /,
+  /^\[opencodex\] ACL hardening timed out \(ETIMEDOUT\) — transient icacls stall; /, /^\[subagent-models-migration\] Persistence unavailable \(invalid\); using the upgraded roster in memory only\.$/];
+afterEach(() => expect(unexpectedLines((["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level)), OPERATOR_LINES)).toEqual([]));
+
 const previousHome = process.env.OPENCODEX_HOME;
 const previousCodexHome = process.env.CODEX_HOME;
 const previousDataToken = process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -127,6 +134,7 @@ afterEach(async () => {
   const root = testHome;
   testHome = "";
   resetContextRelayActivationForTests();
+  await settleQuotaPersistenceForTests();
   await drainAndRemoveFixtureRoots({
     roots: root ? [{ path: root }] : [],
     restoreEnvironment: () => {
@@ -540,6 +548,7 @@ describe("management and data-plane credential separation", () => {
       expect(hardenSecretPath(stable, { required: false }).ok).toBe(false);
       expect(hardenSecretPath(temp, { required: false }).ok).toBe(false);
       expect(timedOutSecretPathCountForTests()).toBe(2);
+      expect(captured.lines("warn").filter(line => line.startsWith("[opencodex] ACL hardening timed out (ETIMEDOUT)"))).toHaveLength(2);
       // Stable cleanup: success memo gone, timeout memos UNTOUCHED (anti-restall).
       removeManagementTokenPathBestEffort(stable);
       expect(timedOutSecretPathCountForTests()).toBe(2);

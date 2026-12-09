@@ -24,8 +24,27 @@ import {
   setEphemeralPortAllocatorForTests,
 } from "../../src/server/ports";
 import type { OcxConfig } from "../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+
+// Real listeners start in every test, so the product prints its startup banners, one prompt-cache
+// line per request and one warning per refused (credential-less or malformed) upstream attempt.
+// Anything outside this list, an error included, fails the test that printed it.
+const captured = captureConsoleEachTest(["log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+  /^⚠️  Unauthenticated loopback listener active on http:\/\/127\.0\.0\.1:\d+$/,
+  /^ {3}(Any local process can use it|quota and paid provider credentials|remote clients\. Not for)/,
+  /^🔁 Loopback companion active on http:\/\/127\.0\.0\.1:\d+ /,
+  /^🔒 Hub management ingress active on http:\/\/127\.0\.0\.1:\d+$/,
+  /^ {3}GUI and \/api\/\*; opted-in Remote Workspace pairing/,
+  /^🔐 Claude intercept proxy active on http:\/\/127\.0\.0\.1:\d+ /,
+  /^\[loopback-companion\] no non-loopback IPv4 interface/,
+  /^⚠ Claude intercept proxy could not start: listen EADDRINUSE: address already in use 127\.0\.0\.1:\d+$/,
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure .* status=(400|401|503) /,
+];
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
@@ -142,6 +161,11 @@ beforeEach(() => {
   process.env.OPENCODEX_HOME = testDir;
   process.env.OPENCODEX_API_AUTH_TOKEN = "public-secret";
   process.env.OPENCODEX_ADMIN_AUTH_TOKEN = "admin-secret";
+});
+
+afterEach(() => {
+  const lines = (["log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(lines, OPERATOR_LINES)).toEqual([]);
 });
 
 afterEach(() => {
@@ -313,6 +337,7 @@ describe("unauthenticated loopback listener", () => {
 
       const viaLoopback = await fetch(`http://127.0.0.1:${loopbackPort}/v1/models`);
       expect(viaLoopback.status).toBe(200);
+      expect(captured.lines("warn")).toContain(`⚠️  Unauthenticated loopback listener active on http://127.0.0.1:${loopbackPort}`);
     } finally {
       await server.stop(true);
     }
@@ -1068,32 +1093,21 @@ describe("loopback companion listener", () => {
     }
     const port = await freePort();
     saveConfig(companionConfig(address));
-    const logs: string[] = [];
-    const log = console.log;
-    const warn = console.warn;
-    console.log = (...values: unknown[]) => { logs.push(values.join(" ")); };
-    console.warn = (...values: unknown[]) => { logs.push(values.join(" ")); };
-    let server: ReturnType<typeof startServer> | null = null;
+    const server = startServer(port);
     try {
-      server = startServer(port);
-    } finally {
-      console.log = log;
-      console.warn = warn;
-    }
-    try {
-      expect(server!.port).toBe(port);
+      expect(server.port).toBe(port);
       // The same port, two answers: that is the whole feature.
       expect((await fetch(`http://127.0.0.1:${port}/v1/models`)).status).toBe(200);
       expect((await fetch(`http://${address}:${port}/v1/models`)).status).toBe(401);
 
       // The startup line has to say "companion" rather than warn about a surprise second
       // port: the operator chose this topology, and the ported form's warning misdescribes it.
-      const startup = logs.join("\n");
+      const startup = [...captured.lines("log"), ...captured.lines("warn")].join("\n");
       expect(startup).toContain(`Loopback companion active on http://127.0.0.1:${port}`);
       expect(startup).toContain("same port as the public listener; local processes need no credential");
       expect(startup).not.toContain("Unauthenticated loopback listener active");
     } finally {
-      await server!.stop(true);
+      await server.stop(true);
     }
   }, SERVER_BUDGET_MS);
 

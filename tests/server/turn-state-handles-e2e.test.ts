@@ -22,6 +22,7 @@ import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const inspectNativeCodexOwnership = ownedServiceHomeInspection("turn-state handle e2e fixture");
 
@@ -107,6 +108,18 @@ const savedEnv: Record<string, string | undefined> = {};
 let home = "";
 
 const KEYS = { a: "ocx_data_turn_state_caller_a", b: "ocx_data_turn_state_caller_b" } as const;
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
+  /^\[local-control\] socket path is too long; /,
+  /^\[upstream-retry\] transient \d+ \(chatgpt\.com\) — retrying \(\d+\/\d+\)$/,
+  /^\[opencodex\] turn_state_binding_mismatch: a turn-state handle was not forwarded$/,
+  /^\[openai-provider-migration\] Preserved rollback snapshot at /,
+  /^Codex affinity persistence unavailable; continuing in memory\.$/,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("log"), ...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]); });
 const bearer = `Bearer ${fakeChatGptJwt({ chatgpt_account_id: "turn-state-fixture", exp: Math.floor(Date.now() / 1000) + 3600 })}`;
 
 beforeEach(() => {
@@ -331,6 +344,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       expect(byInput.get("next-b")).toBe("upstream-turn-turn-b");
       expect(byInput.has("foreign-handle")).toBe(direct);
       expect(byInput.get("foreign-handle")).toBeUndefined();
+      expect(logs.lines("warn").filter(line => line === TURN_STATE_MISMATCH_NOTICE)).toHaveLength(direct ? 1 : 0);
     } finally {
       await server.stop(true);
     }
@@ -355,7 +369,6 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       accessToken: fakeChatGptJwt({ chatgpt_account_id: "acct-b", exp }), refreshToken: "rb", expiresAt: exp * 1000, chatgptAccountId: "acct-b",
     });
     clearThreadAccountMap();
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
     const prevAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
     process.env.OPENCODEX_ADMIN_AUTH_TOKEN = "turn-state-test-admin";
     const originalFetch = globalThis.fetch;
@@ -430,7 +443,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       expect(moved.status).toBe(200);
       await moved.text();
       expect(forwardedTurnState(6)).toBeUndefined();
-      expect(warn.mock.calls.some(call => String(call[0]).includes(TURN_STATE_MISMATCH_NOTICE))).toBe(false);
+      expect(logs.lines("warn")).not.toContain(TURN_STATE_MISMATCH_NOTICE);
 
       // Internal decision calls never inherit a parent translated session's advisory key.
       let seenInsideDecision: string | undefined = "not-cleared";
@@ -451,7 +464,6 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       if (prevAdminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
       else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = prevAdminToken;
       clearThreadAccountMap();
-      warn.mockRestore();
       await server.stop(true);
       await settleBackgroundWork();
       clearCodexQuotaPrimeState();

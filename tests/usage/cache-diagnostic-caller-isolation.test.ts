@@ -16,6 +16,17 @@ import { responsesSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Each served request prints one prompt-cache line; any other warning or error fails the test.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 
 type Protocol = "responses" | "chat" | "messages";
 type CredentialHeader = "authorization" | "x-opencodex-api-key" | "x-api-key";
@@ -199,6 +210,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
           ]);
         }
         expect(rows().map(row => row.protocol)).toEqual(Array(5).fill(protocol));
+        expect(captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome"))).toHaveLength(5);
         if (protocol !== "responses") {
           expect(inboundHeaders).toHaveLength(5);
           for (const headers of inboundHeaders) expect(headers.has("authorization")).toBe(false);

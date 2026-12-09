@@ -6,6 +6,7 @@ import { registerComboContextHeadroomCases } from "../helpers/combo-context-head
 import { admittedLane, loopbackAdmission } from "../helpers/combo-recall-admission";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, setDefaultTimeout, test } from "bun:test";
 import { INTERNAL_DEADLINE_MS } from "../helpers/test-budget";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { logsFromApiBody } from "../helpers/logs-api";
 import { managementFetch as fetch, ManagementRequest as Request } from "../helpers/management-auth";
 import { mkdtempSync } from "node:fs";
@@ -164,6 +165,19 @@ const takeSpendHome = (): void => { releaseSpendHome ??= acquireOwnedSpendHome()
 const pendingTurns: Response[] = [];
 function trackTurn(response: Response): Response { pendingTurns.push(response); return response; }
 
+// The product logs every combo target it fails over from, each served request and the continuation
+// refusals these cases provoke. Any other line, an error included, fails the test that printed it.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[combo\] combo \d+: (target \d+ \(.+\) failed with \d{3} after \d+ms: [a-z_]+|all targets cooling, waiting \d+ms for target \d+ \(.+\)|reserving all-cooled targets )/,
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=\S+ attempt=\d+ provider=\S+ model=\S+ status=\d{3} /,
+  /^\[opencodex\] (slug alias collision on |combo alias collision on )"[^"]+": /,
+  /^\[key-failover\] \w+: 429 on key \w+; rotating to key \w+$/,
+  /^\[opencodex\] (refusing continuation because the client task scope does not match replay state|combo default effort omitted \{)/,
+  /^\[web-search-loop\] (done|cancelled) — /,
+];
+
 beforeEach(() => {
   originalFetch = globalThis.fetch;
   originalNow = Date.now;
@@ -186,6 +200,11 @@ beforeEach(() => {
   clearRequestLogsForTests();
   clearResponseStateForTests();
   clearCursorThreadContinuityForTests();
+});
+
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
 });
 
 afterEach(async () => {
@@ -2164,25 +2183,16 @@ describe("server combo failover 030 activation matrix", () => {
     await prior.text();
     expect([aHits, bHits, cHits]).toEqual([0, 1, 1]);
 
-    const warnings: unknown[][] = [];
-    const originalWarn = console.warn;
-    console.warn = (...args: unknown[]) => { warnings.push(args); };
-    try {
-      const fresh = await post(comboConfig(providers, [
-        { provider: "a", model: "m1" },
-        { provider: "b", model: "m2" },
-        { provider: "c", model: "m3" },
-      ], cooldown));
-      expect(fresh.status).toBe(200);
-      expect(await fresh.text()).toContain("first cooled target recovered");
-    } finally {
-      console.warn = originalWarn;
-    }
+    const fresh = await post(comboConfig(providers, [
+      { provider: "a", model: "m1" },
+      { provider: "b", model: "m2" },
+      { provider: "c", model: "m3" },
+    ], cooldown));
+    expect(fresh.status).toBe(200);
+    expect(await fresh.text()).toContain("first cooled target recovered");
 
     expect([aHits, bHits, cHits]).toEqual([1, 2, 1]);
-    expect(warnings
-      .filter(args => String(args[0]).includes("all targets cooling, waiting"))
-      .map(args => args[0]))
+    expect(captured.lines("warn").filter(line => line.includes("all targets cooling, waiting")))
       .toEqual(["[combo] combo 1: all targets cooling, waiting 200ms for target 2 (b)"]);
   });
 
@@ -3492,9 +3502,6 @@ describe("server combo failover 030 activation matrix", () => {
       b: provider("openai-chat", baseUrl(b), "key-b"),
     });
     const abort = new AbortController();
-    const warnings: unknown[][] = [];
-    const originalWarn = console.warn;
-    console.warn = (...args: unknown[]) => { warnings.push(args); };
     try {
       const pending = postLogged(config, {}, { abortSignal: abort.signal });
       await within(a.started, 10_000);
@@ -3504,12 +3511,11 @@ describe("server combo failover 030 activation matrix", () => {
       expect(await response.json()).toMatchObject({ error: { code: "client_cancelled" } });
       await expectCancelledAttemptReceipt(config, { provider: "a", model: "m1", adapter: "openai-chat" });
       expect(bHits).toBe(0);
-      expect(warnings.some(row => String(row[0]).includes("[combo]"))).toBe(false);
+      expect(captured.lines("warn").some(line => line.includes("[combo]"))).toBe(false);
       expect(isComboTargetInCooldown("free", { provider: "a", model: "m1" })).toBe(false);
     } finally {
       abort.abort();
       a.release();
-      console.warn = originalWarn;
     }
   });
 

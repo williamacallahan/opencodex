@@ -22,6 +22,19 @@ import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Served requests print a prompt-cache line, a pool failover prints the 429 it rotated past; anything else fails.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=fixture .* status=429 .* cause=rate-limit final=200$/,
+  /^\[codex\] native main refresh: ok status=200 code=none$/,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 
 const originalFetch = globalThis.fetch;
 const local: DataPlaneAdmission = { kind: "loopback", source: "loopback" };
@@ -383,6 +396,7 @@ test("alternate-account retry preserves append-only tool loading", async () => {
     expect(response.status, await response.text()).toBe(200);
   } finally { lease?.release(); }
   expect(bodies).toHaveLength(2);
+  expect(captured.lines("warn").filter(line => /level=warn upstream failure .*status=429 .*final=200$/.test(line))).toHaveLength(1);
   expect(account(wires[1])).not.toBe(account(wires[0]));
   for (const body of bodies) {
     expect(body.tools.map(tool => tool.name)).toEqual(["ToolSearch"]);

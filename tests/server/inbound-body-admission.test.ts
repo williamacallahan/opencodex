@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +26,19 @@ import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 import { saturateInboundBodyBudget } from "../helpers/inbound-body-budget";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { repoPath } from "../helpers/repo-root";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Refused oversized or admitted bodies print a warning and a prompt-cache line; fixture configs without a default provider are repaired with a notice; anything else fails.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure .* status=(400|503) .* cause=(payload-rejected|local-refusal) /,
+  /^opencodex config at .+config\.json: repaired missing field\(s\) \[defaultProvider\] with defaults\./,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 
 let testBudget: ReturnType<typeof createInboundBodyBudget>;
 /** Use the per-test budget with immediate refusal instead of the shared FIFO queue. */
@@ -864,6 +877,7 @@ describe("raised inbound body admission at the real HTTP boundary", () => {
       // Invalid input reaches the original parser again; no provider is configured or contacted.
       assert.equal(recovered.status, 400);
       await recovered.text();
+      assert.ok(captured.lines("warn").filter(line => /upstream failure .*status=503 .*cause=local-refusal/.test(line)).length >= raisedBodyPaths.length);
     } finally {
       await restoreCapacity?.();
       await server.stop(true);

@@ -1,3 +1,4 @@
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { stubFixtureDirectoryAcl } from "../helpers/windows-directory-acl-fixture";
 import { clearResponseStateForTests } from "../../src/responses/state";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
@@ -124,6 +125,21 @@ async function post(cfg: OcxConfig, extra: Record<string, unknown> = {}, headers
   return { status: response.status, headers: response.headers, text: await response.text() };
 }
 
+// Every operator log line a test provokes is captured; only these templates may appear.
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+const operatorLines = () => (["log", "info", "warn", "error"] as const).flatMap(level => logs.lines(level));
+const EXPECTED_OPERATOR_LOGS = [
+  /^\[combo\] [^:]+: target \d+ \(\w+\) failed with \d+ after \d+ms: (rate_limited|upstream_failed|upstream_unavailable|billing_exhausted)$/,
+  /^\[combo\] [^:]+: all targets cooling, waiting \d+ms for target \d+ \(\w+\)$/,
+  /^\[upstream-retry\] transient \d+( \([^)]+\))? — retrying \(\d+\/\d+\)$/,
+  /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] dropped continuation state after a Codex pool account change; continuing fresh$/,
+  /^\[local-control\] socket path is too long; /,
+  /^\[combo\] [^:]+: reserving all-cooled targets for one request; minimum reprobe interval \d+ms$/,
+  /^\[responses\] previous_response_id \S+ not found in local replay state \(model [^)]+\); forwarding without it — earlier turns may be missing from this request$/,
+];
+afterEach(() => { expect(unexpectedLines(operatorLines(), EXPECTED_OPERATOR_LOGS)).toEqual([]); });
 let restoreDirectoryAcl: () => void;
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME; previousCodexHome = process.env.CODEX_HOME;
@@ -1769,44 +1785,40 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
     updateAccountQuota(B, 40, now + 86_400_000);
     setAccountQuotaFromParsed(A, { customWindows: [{ label: "Luna Reserve", percent: 100, resetAt: now + 604_800_000, observedAt: now }] });
     setAccountQuotaFromParsed(B, { customWindows: [{ label: "Luna Reserve", percent: 100, resetAt: now + 604_800_000, observedAt: now }] });
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const ok = await post(cfg);
-      expect(ok.status).toBe(200);
-      expect(calls).toEqual(["relay:gpt-6-luna"]);
-      expect(warn.mock.calls.flat().join("\n")).not.toContain("failed with 429");
+    const ok = await post(cfg);
+    expect(ok.status).toBe(200);
+    expect(calls).toEqual(["relay:gpt-6-luna"]);
+    expect(logs.lines("warn").join("\n")).not.toContain("failed with 429");
 
-      calls.length = 0;
-      relay = refusedConnect;
-      const fallback = await post(cfg);
-      expect(fallback.status).toBe(200);
-      expect(calls).toEqual(["relay:gpt-6-luna", "native:gpt-6-luna"]);
+    calls.length = 0;
+    relay = refusedConnect;
+    const fallback = await post(cfg);
+    expect(fallback.status).toBe(200);
+    expect(calls).toEqual(["relay:gpt-6-luna", "native:gpt-6-luna"]);
+    expect(operatorLines().filter(line => /^\[combo\] [^:]+: target \d+ \(relay\) failed with \d+ after \d+ms: /.test(line))).toHaveLength(1);
 
-      // A healthy non-Luna primary target ahead of native Luna must never be hijacked to relay when Reserve is empty.
-      calls.length = 0;
-      relay = (_req, body) => sse(body.model, "ok");
-      const cfgWithPrimary = config(
-        { other: { adapter: "openai-responses", authMode: "key", apiKey: "other-key", baseUrl: "https://other.example.test/v1" } },
-        [
-          { provider: "other", model: "gpt-5" },
-          { provider: "openai", model: "gpt-6-luna" },
-          { provider: "relay", model: "gpt-6-luna" },
-        ],
-      );
-      globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-        const request = input instanceof Request ? input : new Request(input, init);
-        if (request.url.startsWith("https://other.example.test/")) {
-          calls.push("other:gpt-5");
-          return sse("gpt-5", "ok");
-        }
-        throw new Error("Unexpected Luna request");
-      }, { preconnect() {} });
-      const primaryOk = await post(cfgWithPrimary);
-      expect(primaryOk.status).toBe(200);
-      expect(calls).toEqual(["other:gpt-5"]);
-    } finally {
-      warn.mockRestore();
-    }
+    // A healthy non-Luna primary target ahead of native Luna must never be hijacked to relay when Reserve is empty.
+    calls.length = 0;
+    relay = (_req, body) => sse(body.model, "ok");
+    const cfgWithPrimary = config(
+      { other: { adapter: "openai-responses", authMode: "key", apiKey: "other-key", baseUrl: "https://other.example.test/v1" } },
+      [
+        { provider: "other", model: "gpt-5" },
+        { provider: "openai", model: "gpt-6-luna" },
+        { provider: "relay", model: "gpt-6-luna" },
+      ],
+    );
+    globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (request.url.startsWith("https://other.example.test/")) {
+        calls.push("other:gpt-5");
+        return sse("gpt-5", "ok");
+      }
+      throw new Error("Unexpected Luna request");
+    }, { preconnect() {} });
+    const primaryOk = await post(cfgWithPrimary);
+    expect(primaryOk.status).toBe(200);
+    expect(calls).toEqual(["other:gpt-5"]);
   });
 
   test("a cooled Reserve probe followed by a relay 429 does not wake native ordinary-only with zero pool capacity", async () => {
@@ -1853,6 +1865,7 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
     cfg.combos!.luna!.targets = cfg.combos!.luna!.targets.slice(0, 2);
     expect((await post(cfg, { store: false })).text).toContain("response.completed");
     expect(calls).toEqual(["relay:gpt-6-luna"]);
+    expect(operatorLines().some(line => /^\[combo\] [^:]+: reserving all-cooled targets for one request; minimum reprobe interval \d+ms$/.test(line))).toBe(true);
   });
 
   test("skipped empty Reserve with uncooled openai never wakes zero-send ordinary-only on relay refusal or non-Codex bearer, and reports reserve reason when all targets are unavailable", async () => {

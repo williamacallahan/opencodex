@@ -1,10 +1,28 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { isCodexReserveRequestEligible } from "../../src/codex/loopback-target";
 import type { DataPlaneAdmission } from "../../src/server/auth-cors";
 import { captureMainQuotaWriter } from "../../src/codex/main-account-cache";
 import { getMainReserveAuthorization, isMainReserveAuthorizationLive } from "../../src/codex/reserve-availability";
 import { ACCESS, ACCOUNT, EXTERNAL, PROXY_KEY, reserveIngressFixture, type Counters } from "../helpers/reserve-ingress-fixture";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
+
+// Every fixture starts real listeners, so the product prints its startup banner, one prompt-cache
+// line per served request and one warning per refused upstream attempt. Anything else (an error,
+// or a warning for another status) is a defect and fails the test that printed it.
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+  /^⚠️  Unauthenticated loopback listener active on http:\/\/127\.0\.0\.1:\d+$/,
+  /^ {3}(Any local process can use it|quota and paid provider credentials|remote clients\. Not for)/,
+  /^🔐 Claude intercept proxy active on http:\/\/127\.0\.0\.1:\d+ /,
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure .* status=(400|401|429) /,
+];
+afterEach(() => {
+  const lines = ["log", "info", "warn", "error"].flatMap(level => logs.lines(level as "log"));
+  expect(unexpectedLines(lines, OPERATOR_LINES)).toEqual([]);
+});
 
 type Credential = "dedicated" | "bearer" | "external";
 function headers(credential: Credential): Record<string, string> {
@@ -84,6 +102,7 @@ describe("Reserve eligibility trusts receiving-listener admission", () => {
       let before = snapshot(fixture.counters);
       const denied = await fixture.request("local", "responses", "gpt-reserve");
       expect(denied.status).toBe(429);
+      expect(logs.lines("warn").some(line => /upstream failure .*route=\/v1\/responses .*status=429 .*cause=rate-limit/.test(line))).toBe(true);
       expect(delta(fixture.counters, before)).toMatchObject({ wham: 1, inference: 0 });
       expect(delta(fixture.counters, before).credential).toBeGreaterThan(0);
       before = snapshot(fixture.counters);
@@ -108,6 +127,8 @@ describe("Reserve eligibility trusts receiving-listener admission", () => {
         if (transport === "ws") expect(result.opened).toBe(true);
       }
       expect(fixture.counters.wham).toBe(1);
+      expect(logs.lines("info").filter(line => /event=prompt_cache\.outcome .*requested_model=main\/gpt-reserve served_model=gpt-reserve /.test(line)).length).toBeGreaterThanOrEqual(3);
+      expect(logs.lines("warn").filter(line => line.includes("upstream failure"))).toEqual([]);
       fixture.assertConfigUnchanged();
     } finally { await fixture.close(); }
   }, SERVER_BUDGET_MS);

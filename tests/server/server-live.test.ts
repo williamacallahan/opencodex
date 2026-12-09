@@ -9,33 +9,19 @@ import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
 import { saveConfig } from "../../src/config";
+import { createReadinessGate, runStartupReadinessSync, type ReadinessGate } from "../../src/server/readiness";
 import {
-  createReadinessGate,
-  runStartupReadinessSync,
-  type ReadinessGate,
-} from "../../src/server/readiness";
-import {
-  attachLiveSidebandUpstream,
-  enqueueLiveSidebandPendingFrame,
-  exceedsLiveSidebandFrameByteLimit,
-  exceedsLiveSidebandPendingByteLimit,
-  MAX_WS_FRAME_BYTES,
-  openLiveSidebandUpstream,
-  startServer,
-  type StartServerDeps,
+  attachLiveSidebandUpstream, enqueueLiveSidebandPendingFrame, exceedsLiveSidebandFrameByteLimit,
+  exceedsLiveSidebandPendingByteLimit, MAX_WS_FRAME_BYTES, openLiveSidebandUpstream, startServer, type StartServerDeps,
 } from "../../src/server";
-import {
-  activeRegistryMetrics,
-  beginShutdownDrain,
-  isDraining,
-  resetLifecycleDrainStateForTests,
-} from "../../src/server/lifecycle";
+import { activeRegistryMetrics, beginShutdownDrain, isDraining, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { phaseTimer } from "../helpers/phase-timing";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { expectSidebandUpgrade, openSidebandClient, redirectSidebandWebSocket, sidebandRelayUpstream } from "../helpers/sideband-relay-probe";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -48,6 +34,13 @@ let isolatedCodexHome: IsolatedCodexHome | null = null;
 // `onTestFinished` hooks, and Windows refuses to remove a directory holding open files).
 let caseTeardown: (() => Promise<void>) | undefined;
 const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
+
+// Relay refusals, rejected sideband joins and per-request prompt-cache lines are what these cases provoke.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [/^\[opencodex\] level=info event=prompt_cache\.outcome /, /^\[test-phase\] /,
+  /^\[opencodex\] level=warn upstream failure .* route=(ws:)?\/v1\/live .* status=(400|401|502) /, /^\[live\] standalone realtime relay dropping credential-shaped query param: \w+$/,
+  /^\[live\] sideband upstream handshake failed: voice upstream rejected the sideband join$/];
+afterEach(() => expect(unexpectedLines((["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level)), OPERATOR_LINES)).toEqual([]));
 
 beforeEach(() => {
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
@@ -813,6 +806,7 @@ test("standalone GET /v1/realtime?intent=quicksilver&model= upgrades and relays 
       });
     });
     client.close();
+    expect(captured.lines("warn")).toContain("[live] standalone realtime relay dropping credential-shaped query param: access_token");
   } finally {
     globalThis.WebSocket = RealWebSocket;
     await server.stop(true);

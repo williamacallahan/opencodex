@@ -37,6 +37,20 @@ import {
 } from "../../src/lib/local-internal-call-capability";
 import type { DataPlaneAdmission } from "../../src/server/auth-cors";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Combo failovers, transient-retry notes, prompt-cache outcomes and the refusals these cases provoke print operator lines; anything else fails.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[combo\] combo \d+: target \d+ \(\w+\) failed with \d{3} after \d+ms: [a-z_]+$/,
+  /^\[upstream-retry\] transient 503 \(127\.0\.0\.1:\d+\) — retrying \([23]\/3\)$/,
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=pf07-[0-9a-f-]+ .* status=(400|401|403|502|503) /,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 
 type Rec = Record<string, unknown>;
 
@@ -190,6 +204,7 @@ describe("native Chat candidates in a combo", () => {
     expect(second.response.status).toBe(200);
     expect(a.bodies).toHaveLength(3);
     expect(keys).toEqual(["Bearer synthetic-first", "Bearer synthetic-second", "Bearer synthetic-second"]);
+    expect(captured.lines("warn").filter(line => /upstream failure .*status=401 .*cause=credential-rejected final=200/.test(line))).toHaveLength(1);
     expect(config.providers.a!.apiKey).toBe("synthetic-first");
   });
   test("a native candidate receives the caller's own Chat body, n and logprobs included", async () => {

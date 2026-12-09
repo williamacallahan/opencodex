@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import * as fs from "node:fs";
@@ -19,6 +19,7 @@ import {
 } from "../../src/cli/launcher-context";
 import type { CodexCliInstallProvenanceDeps, CodexCliInstallReport } from "../../src/codex/cli-install-provenance";
 import type { CodexCliInstallationIdentityInput, CodexCliInstallationIdentityReport } from "../../src/codex/cli-installation-identity";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const report: CodexCliInstallReport = {
   schemaVersion: 1,
@@ -414,6 +415,14 @@ describe("Codex CLI job persistence failures", () => {
 });
 
 describe("Codex CLI update CLI", () => {
+  const logs = captureConsoleEachTest(["log", "error"]);
+  // Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+  const EXPECTED_LOGS = [
+    /^\{\n  "schemaVersion"/,
+    /^Error: apply requires --plan-id <32 lowercase hex> and --yes$/,
+    /^Usage:\n/,
+  ];
+  afterEach(() => { expect(unexpectedLines([...logs.lines("log"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]); });
   test.skipIf(process.platform === "win32" || process.geteuid?.() === undefined)("confirmed admission creates one missing config root without making reads write", async () => {
     const { outer, parent } = privateStoreParent("ocx-cli-update-missing-parent-");
     const configDir = join(parent, "ocx");
@@ -888,6 +897,9 @@ describe("Codex CLI update CLI", () => {
     });
     expect(code).toBe(2);
     expect(inspectedCalls).toBe(0);
+    expect(logs.lines("error")).toHaveLength(2);
+    expect(logs.lines("error")[0]).toBe("Error: apply requires --plan-id <32 lowercase hex> and --yes");
+    expect(logs.lines("error")[1]).toStartWith("Usage:\n");
   });
 
   test("check inspects exactly once", async () => {
@@ -897,6 +909,7 @@ describe("Codex CLI update CLI", () => {
       inspectInstall: async deps => { inspectedCalls += 1; received = deps; return report; },
     })).toBe(0);
     expect(inspectedCalls).toBe(1);
+    expect(JSON.parse(logs.lines("log").join("\n"))).toMatchObject({ schemaVersion: 1, managed: false, reason: "candidate_unavailable" });
     // A bare check answers ownership only; the bounded content read is reserved
     // for the plan path whose planId binds the digest.
     expect(received?.observeInstallContent).not.toBe(true);
@@ -945,6 +958,7 @@ describe("Codex CLI update CLI", () => {
         NODE_PATH: "C:\\managed-modules",
       });
       expect(received?.configDir).toBe(configDir);
+      expect(logs.lines("log")).toHaveLength(1);
       expect(received?.selectedCommand).toBe(process.platform === "win32" ? null : "C:\\managed\\codex.cmd");
     } finally {
       initializeNodeLauncherContext(["bun", "cli"], {});
@@ -963,6 +977,7 @@ describe("Codex CLI update CLI", () => {
       })).toBe(0);
       expect(received?.env).toEqual({ PATH: "" });
       expect(received?.configDir).toBe(".");
+      expect(logs.lines("log")).toHaveLength(1);
     } finally {
       initializeNodeLauncherContext(["bun", "cli"], {});
     }
@@ -1053,6 +1068,8 @@ describe("Codex CLI update CLI", () => {
  * registry target and reports the decision, and this slice deliberately adds no apply.
  */
 describe("Codex CLI update plan grammar", () => {
+  const logs = captureConsoleEachTest(["log", "error"]);
+  afterEach(() => { expect([...unexpectedLines(logs.lines("log"), [/^\{\n  "schemaVersion"/]), ...logs.lines("error")]).toEqual([]); });
   test("plan defaults to the stable channel and accepts both option spellings", () => {
     expect(parseCodexCliUpdateArgs(["plan"])).toEqual({ action: "plan", json: false, channel: "latest" });
     expect(parseCodexCliUpdateArgs(["plan", "--channel", "latest"])).toEqual({ action: "plan", json: false, channel: "latest" });
@@ -1082,6 +1099,7 @@ describe("Codex CLI update plan grammar", () => {
       }),
     });
     expect(code).toBe(0);
+    expect(JSON.parse(logs.lines("log").join("\n"))).toMatchObject({ applicable: false, refusal: "not_managed" });
     // The plan engine owns inspection; the command must not run a second one.
     expect(inspected).toBe(0);
   });

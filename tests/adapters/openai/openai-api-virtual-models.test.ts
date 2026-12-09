@@ -20,6 +20,20 @@ import { usageLogPath } from "../../../src/usage/log";
 
 import { watchdogMs } from "../../helpers/ci-watchdog";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
+
+// Served requests print a prompt-cache line; the 4xx/5xx upstream answers these cases provoke print a warning; anything else fails.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure .* status=(400|500|502) /,
+  /^\[key-failover\] openai-apikey: 429 on key \w+; rotating to key \w+$/,
+  /^\[upstream-retry\] transient 500 \(api\.openai\.com\) — retrying \([23]\/3\)$/,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 const moduleOriginalFetch = globalThis.fetch;
 const moduleOriginalHome = process.env.OPENCODEX_HOME;
 afterEach(() => {

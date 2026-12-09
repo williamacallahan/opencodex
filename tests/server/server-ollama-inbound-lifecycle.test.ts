@@ -13,6 +13,7 @@ import { getRequestLogEntries } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { usageLogPath } from "../../src/usage/log";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 // Dispatcher ownership: which refusals expose a request id, the timeout override, drain.
 describe("Ollama dispatcher arm", () => {
@@ -167,6 +168,15 @@ let home = "";
 let mode: "text" | "hang" | "flaky" = "text";
 let sends = 0;
 let upstreamAborted = false;
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
+  /^\[openai-provider-migration\] Preserved rollback snapshot at /,
+  /^\[key-failover\] fx: \d+ on key a; rotating to key b$/,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("log"), ...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]); });
 let upstream: ReturnType<typeof Bun.serve>;
 const chunk = (choices: unknown[], extra: Record<string, unknown> = {}) =>
   "data: " + JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: "m1", choices, ...extra }) + "\n\n";

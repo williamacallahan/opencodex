@@ -57,6 +57,21 @@ import { resolveWireProtocolOverride } from "../../src/server/adapter-resolve";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { clearProviderQuotaCache, fetchProviderQuotaReports, setProviderQuotaBeforePublishForTests } from "../../src/providers/quota";
 import { setCachedProviderQuotaForTests } from "../../src/providers/quota-routing-cache";
+import { settleAccountQuotaPersistForTests } from "../../src/providers/account-quota-disk";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Model discovery that fails over to the configured catalog, registry metadata replacements and a fixed-endpoint
+// notice are the operator lines these cases provoke; anything else, an error included, fails the test.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[opencodex\] Provider model discovery for "[\w-]+" ((failed with HTTP 401|threw DestinationDnsResolutionError) \[urlClass=provider-models, fallback=configured\]|returned an authoritative empty catalog; no models will be exposed)\.$/,
+  /^\[opencodex\] replacing conflicting live OpenAI API metadata for openai-apikey\/[\w.-]+ with trusted registry metadata$/,
+  /^⚠️  config\.json provider "deepseek": configured baseUrl .* is ignored because this provider\'s endpoint is fixed at /,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 
 // Full-suite Windows load: startServer + multi-step provider PATCH/GET flows exceed the
 // default 5s per-test budget (same flake class as 810fa115 / claude-management-api).
@@ -121,7 +136,7 @@ beforeEach(() => {
   isolatedCodexHome = installIsolatedCodexHome("ocx-server-auth-codex-");
 });
 
-afterEach(() => {
+afterEach(async () => {
   discoverySpy?.mockRestore();
   discoverySpy = undefined;
   globalThis.fetch = originalGlobalFetch;
@@ -134,6 +149,7 @@ afterEach(() => {
   clearCodexUpstreamHealth();
   clearThreadAccountMap();
   clearAccountNeedsReauth("pool-a");
+  await settleAccountQuotaPersistForTests();
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
 });
 

@@ -10,6 +10,7 @@ import { nativeMessagesToolScopeDenial } from "../../src/server/messages-native-
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 type Rec = Record<string, unknown>;
 // This pair supports both Advisor and inline system-message tool changes.
@@ -27,6 +28,14 @@ let oldHome: string | undefined;
 let originalFetch: typeof fetch;
 let release: (() => void) | undefined;
 let sent: Rec[];
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=\S+ /,
+  /^\[anthropic\] anthropic-beta-dropped=[a-z0-9,-]+$/,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("log"), ...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]); });
 
 beforeEach(() => {
   oldHome = process.env.OPENCODEX_HOME;

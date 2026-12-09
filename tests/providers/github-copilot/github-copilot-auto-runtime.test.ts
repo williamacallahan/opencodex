@@ -28,6 +28,20 @@ import { closeRequestHistoryIndex } from "../../../src/routing/history/indexer";
 import { clearResponseStateForTests, flushResponseState } from "../../../src/responses/state";
 import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
 import { removeTreeAfterBackgroundWork } from "../../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
+
+// Token refreshes, key rotations, combo failovers and auto-pauses are the operator lines these cases provoke; anything else fails.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[opencodex\] OAuth (refresh started|credentials rotated and persisted) provider=github-copilot account=account-…\w+$/,
+  /^\[key-failover\] github-copilot: (401|429) on key a; rotating to key b$/,
+  /^\[combo\] combo \d+: target \d+ \((github-copilot|fallback)\) failed with \d{3} after \d+ms: [a-z_]+$/,
+  /^\[account-auto-pause\] paused after 1 consecutive permanent account refusals$/,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 
 const previousFetch = globalThis.fetch;
 const previousHome = process.env.OPENCODEX_HOME;
@@ -417,6 +431,7 @@ describe("Copilot Auto through the Responses pipeline", () => {
     expect(log.providerAdapter).toBe(sentIdentity?.providerAdapter);
     expect(log.activeAttempt?.model).toBe(sentAttemptModel);
     expect(getAccountSet("github-copilot")!.activeAccountId).toBe(b);
+    expect(captured.lines("warn")).toContain("[account-auto-pause] paused after 1 consecutive permanent account refusals");
   });
   test.each([false, true])("Copilot funds only ingress-owned roster budgets before sending (ingress=%s)", async ingress => {
     await accounts();

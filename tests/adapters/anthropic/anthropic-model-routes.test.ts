@@ -19,12 +19,20 @@ import { handleResponses } from "../../../src/server/responses";
 import { describeImagesInPlace, planVisionSidecar, resetVisionDescriptionCache } from "../../../src/vision";
 import { runAnthropicWebSearch } from "../../../src/web-search/anthropic-executor";
 import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
 
 const originalHome = process.env.OPENCODEX_HOME;
 let home: string;
 let releaseSpend: () => void;
 let originalFetch: typeof fetch;
 let sends: string[];
+const logs = captureConsoleEachTest(["info", "warn"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[anthropic-pool\] (route:#\d+ )?(\d+ on \S+; failing over to \S+|usage limit \(\d+\) on \S+; held \d+s, its sessions move on their next turn)$/,
+  /^\[anthropic-pool\] route:#\d+ (manual|round-robin|active|lowest-usage|none; answering locally|all-cooled; answering locally|no eligible replacement; returning \d+)$/,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], EXPECTED_LOGS)).toEqual([]); });
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "ocx-model-routes-"));
@@ -642,21 +650,12 @@ test("selection, refusal and 429 rotation logs use the rule position, never its 
     { name: "other", match: "claude-haiku-*", accounts: [ids[0]!] },
     { name: ACCOUNT_LIKE_ROUTE, match: "claude-*", accounts: [ids[1]!, ids[2]!] },
   ];
-  const originalInfo = console.info;
-  const originalWarn = console.warn;
-  const lines: string[] = [];
-  console.info = (...parts: unknown[]) => { lines.push(parts.map(String).join(" ")); };
-  console.warn = (...parts: unknown[]) => { lines.push(parts.map(String).join(" ")); };
-  try {
-    expect((await post(cfg)).status).toBe(200);
-    const decision = resolveAnthropicModelRoute(cfg, "claude-sonnet-4-5").decision!;
-    rotateAnthropicAccountOn429(cfg, ids[1]!, "30", null, Date.now(), null, decision);
-    cfg.anthropicAccountPool!.routes[1]!.accounts = ["removed-account"];
-    expect((await post(cfg)).status).toBe(401);
-  } finally {
-    console.info = originalInfo;
-    console.warn = originalWarn;
-  }
+  expect((await post(cfg)).status).toBe(200);
+  const decision = resolveAnthropicModelRoute(cfg, "claude-sonnet-4-5").decision!;
+  rotateAnthropicAccountOn429(cfg, ids[1]!, "30", null, Date.now(), null, decision);
+  cfg.anthropicAccountPool!.routes[1]!.accounts = ["removed-account"];
+  expect((await post(cfg)).status).toBe(401);
+  const lines = [...logs.lines("info"), ...logs.lines("warn")];
   const routeLines = lines.filter(line => line.includes("[anthropic-pool] route:"));
   expect(routeLines.some(line => line.includes("route:#2") && line.includes("answering locally"))).toBe(true);
   expect(routeLines.some(line => line.includes("route:#2") && line.includes("429 on"))).toBe(true);

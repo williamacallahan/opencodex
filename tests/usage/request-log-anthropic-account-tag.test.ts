@@ -4,7 +4,7 @@
  * attempt and on the row. `accountLogLabel` and the per-account summaries stay exactly as before.
  * Every credential is synthetic and any real network call fails the case.
  */
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +27,7 @@ import { summarizeUsage } from "../../src/usage/summary";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 let home = "";
 let previousHome: string | undefined;
@@ -34,6 +35,14 @@ let originalFetch: typeof globalThis.fetch;
 let unexpectedFetches = 0;
 let releaseSpendHome: (() => void) | undefined;
 let sent: string[] = [];
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=\S+ /,
+  /^\[anthropic-pool\] (\d+ on \S+; failing over to \S+|usage limit \(\d+\) on \S+; held \d+s, its sessions move on their next turn|account unavailable \(\d+\)( on \S+; held \d+s, its sessions move on their next turn|; failing over)|Fable usage limit on \S+; requests for Fable models go to another account until it resets)$/,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("log"), ...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]); });
 
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
@@ -264,13 +273,9 @@ describe("Anthropic account-move prompt_cache.outcome attribution", () => {
     usage: { input_tokens: 2_048, cache_creation_input_tokens: 1_500, cache_read_input_tokens: 500, output_tokens: 8 },
   };
   const outcomeLinesFor = async (run: () => Promise<void>): Promise<string[]> => {
-    const captured: string[] = [];
-    const spy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
-      const text = args.map(String).join(" ");
-      if (text.includes("event=prompt_cache.outcome")) captured.push(text);
-    });
-    try { await run(); } finally { spy.mockRestore(); }
-    return captured;
+    const seen = logs.lines("info").length;
+    await run();
+    return logs.lines("info").slice(seen).filter(text => text.includes("event=prompt_cache.outcome"));
   };
 
   for (const [path, native] of [["native Messages", true], ["translated Responses", false]] as const) {

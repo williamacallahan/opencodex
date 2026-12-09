@@ -8,6 +8,7 @@ import { clearReasoningReplayCacheForTests } from "../../src/responses/reasoning
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 type Rec = Record<string, any>;
 const REASONING = "Inspect the fixture before answering.";
@@ -24,6 +25,13 @@ let home: string;
 let proxy: ReturnType<typeof startServer> | undefined;
 let upstream: ReturnType<typeof Bun.serve> | undefined;
 let captured: Rec[];
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("log"), ...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]); });
 
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;

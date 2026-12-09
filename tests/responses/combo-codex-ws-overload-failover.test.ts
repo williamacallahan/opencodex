@@ -22,6 +22,21 @@ import type { OcxConfig } from "../../src/types";
 import { BOUNDED_WS_RUNTIME } from "../helpers/ws-upstream-fixtures";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Combo failovers, pool reauth notes, retries and the refusals these cases provoke print operator lines; anything else fails.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[combo\] combo \d+: target \d+ \(\w+\) failed with \d{3} after \d+ms: [a-z_]+$/,
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure .* status=(403|429|503) /,
+  /^\[codex\] pool refresh \w+: reauth status=400 code=invalid_grant$/,
+  /^\[upstream-retry\] transient 503 \(chatgpt\.com\) — retrying \([23]\/3\)$/,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 
 /**
  * #8107 end to end: a failover combo whose native Codex target declines with a zero-output

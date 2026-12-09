@@ -27,6 +27,7 @@ import {
 } from "../../src/responses/thought-signature-replay";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { captureConsoleEachTest, unexpectedLines, type ConsoleLevel } from "../helpers/captured-console";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
@@ -36,6 +37,18 @@ const PUBLIC_OAUTH_AUTHENTICATION_ERROR = "OAuth authentication failed. Check th
 const WINDOWS_PATH_CANARY = "C:\\Users\\Alice\\.opencodex\\auth.json.ocx-tmp";
 const UNC_PATH_CANARY = "\\\\server\\share\\opencodex\\auth.json.ocx-tmp";
 const POSIX_PATH_CANARY = "/home/alice/.opencodex/auth.json.ocx-tmp";
+
+// The product logs each refused upstream attempt (the 401/403 these tests provoke), each OAuth
+// refresh and each prompt-cache outcome. Any other line, an error included, fails the test.
+const captured = captureConsoleEachTest(["log", "info", "warn", "error"]);
+const CONSOLE_LEVELS: readonly ConsoleLevel[] = ["log", "info", "warn", "error"];
+const operatorLines = () => CONSOLE_LEVELS.flatMap(level => captured.lines(level));
+const OPERATOR_LINES = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] OAuth refresh started provider=google-antigravity account=/,
+  /^\[opencodex\] OAuth credentials rotated and persisted provider=google-antigravity account=/,
+  /^\[opencodex\] level=warn upstream failure .* status=(401|403) .* cause=credential-rejected /,
+];
 
 let testDir = "";
 let previousHome: string | undefined;
@@ -52,6 +65,10 @@ beforeEach(() => {
   isolatedCodexHome = installIsolatedCodexHome("ocx-google-401-codex-");
   testDir = mkdtempSync(join(tmpdir(), "ocx-google-401-"));
   process.env.OPENCODEX_HOME = testDir;
+});
+
+afterEach(() => {
+  expect(unexpectedLines(operatorLines(), OPERATOR_LINES)).toEqual([]);
 });
 
 afterEach(() => {
@@ -1104,6 +1121,7 @@ describe("Google Antigravity OAuth upstream 401 replay", () => {
       expect(observed.counts.refresh).toBe(1);
       expect(observed.chatAuth).toEqual(["Bearer rejected-access", "Bearer fresh-access"]);
       expect(observed.chatProjects).toEqual(["initial-project-id", "new-project-456"]);
+      expect(operatorLines().filter(line => line.startsWith("[opencodex] OAuth refresh started provider=google-antigravity"))).toHaveLength(1);
     } finally {
       await server.stop(true);
     }
@@ -1137,6 +1155,7 @@ describe("Google Antigravity OAuth upstream 401 replay", () => {
       expect(response.status).toBe(401);
       expect(observed.counts.refresh).toBe(1);
       expect(observed.chatAuth).toEqual(["Bearer rejected-access", "Bearer fresh-access"]);
+      expect(operatorLines().filter(line => /level=warn upstream failure .*status=401 .*final=401/.test(line)).length).toBeGreaterThan(0);
     } finally {
       await server.stop(true);
     }

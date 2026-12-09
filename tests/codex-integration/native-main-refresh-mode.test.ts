@@ -39,6 +39,7 @@ import type { ResolveCodexRuntimeResult } from "../../src/codex/runtime";
 import type { CodexExecBoundaryAsyncDeps } from "../../src/codex/exec-boundary";
 import { fakeChatGptJwt } from "../helpers/agent-task-recovery";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const CODEX_MODE: NativeMainRefreshResolution = {
   mode: "codex", configured: "auto", reason: "codex-compatible", command: "/fake/codex", version: "0.162.1",
@@ -153,6 +154,12 @@ function seedAuth(accessToken: string, refreshToken = "codex-owned-grant"): stri
 }
 
 const expired = () => fakeChatGptJwt("acct-main", { exp: Math.floor(Date.now() / 1000) - 60 });
+const logs = captureConsoleEachTest(["warn"]);
+// Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const EXPECTED_LOGS = [
+  /^\[codex\] native main refresh: [a-z-]+( status=\d+)? code=none$/,
+];
+afterEach(() => { expect(unexpectedLines([...logs.lines("warn")], EXPECTED_LOGS)).toEqual([]); });
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "ocx-native-refresh-mode-"));
@@ -298,6 +305,7 @@ describe("main account in codex refresh mode (#2999)", () => {
     expect(readFileSync(join(home, "auth.json"), "utf8")).toBe(original);
     expect(readdirSync(home).filter(name => name.startsWith("auth.json"))).toEqual(["auth.json"]);
     expect(codexCredentialMutationEpoch()).toBe(epochBefore);
+    expect(logs.lines("warn")).toEqual(["[codex] native main refresh: codex-ok code=none"]);
   });
 
   test("the RPC answer is used even when Codex moved the login to its keyring", async () => {

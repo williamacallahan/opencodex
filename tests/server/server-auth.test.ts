@@ -4,9 +4,10 @@ import { rememberComboForLane } from "../../src/server/responses/combo-session-r
 import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
 import { createPoolRetryHarness, POOL_RETRY_MODEL } from "../helpers/codex-pool-retry";
 import { waitForNativeMainStartupGate } from "../../src/codex/native-profile-startup";
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { logsFromApiBody } from "../helpers/logs-api";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { timeoutGatedErrorBody } from "../helpers/timeout-gated-error-body";
 import { abortableSseUpstream } from "../helpers/abortable-sse-upstream";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -152,6 +153,23 @@ afterEach(async () => {
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
   if (existsSync(POOL_RETRY_TEST_DIR)) removeTreeWithRetry(POOL_RETRY_TEST_DIR);
 });
+
+// Every operator log line a test provokes is captured; only these templates may appear.
+const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+const operatorLines = () => (["log", "info", "warn", "error"] as const).flatMap(level => logs.lines(level));
+const EXPECTED_OPERATOR_LOGS = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
+  /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
+  /^\[upstream-retry\] transient \d+ \(chatgpt\.com\) — retrying \(\d+\/\d+\)$/,
+  /^\[codex\] Pool used caller-owned main credential: no selectable stored account\.$/,
+  /^\[ocx:codex:affinity\] \{/,
+  /^\[combo\] combo \d+: target \d+ \(\w+\) failed with \d+ after \d+ms: rate_limited$/,
+  /^\[codex-auth\] Pool account \S+ token failed; reauthentication required$/,
+  /^\[responses-compact\] request body decode\/parse failed: /,
+  /^\[remote-catalog\] /,
+];
+afterEach(() => { expect(unexpectedLines(operatorLines(), EXPECTED_OPERATOR_LOGS)).toEqual([]); });
 
 const { startPoolRetryHarness, stopPoolRetryHarness, rejectionResponse, expectOriginal400, unsupportedModelBody } =
   createPoolRetryHarness({ testDir: POOL_RETRY_TEST_DIR, originalFetch: originalGlobalFetch,
@@ -414,6 +432,7 @@ describe("server local API auth", () => {
       });
       expect(response.status).toBe(400);
       expect(accepted).toBe(false);
+      expect(operatorLines().some(line => line.startsWith("[responses-compact] request body decode/parse failed"))).toBe(body === "{");
     });
   }
 
@@ -3262,6 +3281,7 @@ describe("server local API auth", () => {
       const followup = await harness.request({ model: "combo/quota" });
       expect(followup.status).toBe(200);
       expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b", "acct-pool-b"]);
+      expect(operatorLines().some(line => line.includes("event=prompt_cache.outcome") && line.includes("requested_model=combo/quota"))).toBe(true);
     } finally {
       await stopPoolRetryHarness(harness);
     }
@@ -4352,7 +4372,6 @@ describe("GET /v1/catalog remote data plane", () => {
     const unsafeId = "unsafe key id";
     saveConfig(remoteCatalogConfig(unsafeId));
     writeRemoteCatalog();
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     const server = startServer(0);
     try {
       const response = await fetch(new URL("/v1/catalog", server.url), {
@@ -4363,15 +4382,12 @@ describe("GET /v1/catalog remote data plane", () => {
       // Other subsystems (config repair, provider migration) may warn during startup;
       // this contract is about the remote-catalog warning specifically: exactly one,
       // and it never echoes the unsafe id.
-      const remoteCatalogWarns = warnSpy.mock.calls
-        .map(call => call.map(String).join(" "))
-        .filter(line => line.includes("[remote-catalog]"));
+      const remoteCatalogWarns = logs.lines("warn").filter(line => line.includes("[remote-catalog]"));
       expect(remoteCatalogWarns).toHaveLength(1);
       expect(remoteCatalogWarns[0]).not.toContain(unsafeId);
-      expect(warnSpy.mock.calls.flat().map(String).join(" ")).not.toContain(unsafeId);
+      expect(operatorLines().join(" ")).not.toContain(unsafeId);
     } finally {
       await server.stop(true);
-      warnSpy.mockRestore();
     }
   });
 

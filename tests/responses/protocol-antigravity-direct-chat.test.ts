@@ -20,6 +20,18 @@ import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+
+// Served requests print a prompt-cache line; the 413/502 upstream answers these cases provoke print a warning; anything else fails.
+const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
+const OPERATOR_LINES = [
+  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=warn upstream failure request=agy-direct-\w+-\w+-[0-9a-f-]+ .* provider=google-antigravity .* status=(413|502) /,
+];
+afterEach(() => {
+  const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
+  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+});
 
 const DAILY_API_BASE = "https://daily-cloudcode-pa.googleapis.com";
 const GENERATE_PATHS = ["/v1internal:streamGenerateContent", "/v1internal:generateContent"];
@@ -240,5 +252,6 @@ describe("Antigravity direct lane through the Chat ingress", () => {
     expect(result.status).toBe(413);
     expect(result.text).toContain('"code":"translation_buffer_limit"');
     expect(upstreamBodies).toHaveLength(0);
+    expect(captured.lines("warn").some(line => /upstream failure .*status=413 .*cause=payload-too-large/.test(line))).toBe(true);
   });
 });

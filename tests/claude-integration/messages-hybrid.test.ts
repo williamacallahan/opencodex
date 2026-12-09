@@ -16,6 +16,7 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 import { saveMessagesListenerConfig } from "../helpers/messages-listener-config";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 type Captured = { path: string; query: string; headers: Headers; bytes: Uint8Array };
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -37,6 +38,14 @@ const raw = String.raw`{
 const nativeReply = '{ "id":"msg_hybrid", "type":"message", "role":"assistant", "model":"claude-sonnet-4-5", "content":[{"type":"text","text":"native reply"}], "stop_reason":"end_turn", "usage":{"input_tokens":9,"output_tokens":4} }';
 
 describe("hybrid Messages public HTTP transport", () => {
+  const logs = captureConsoleEachTest(["info", "warn"]);
+  // Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+  const EXPECTED_LOGS = [
+    /^\[local-control\] socket path is too long; /,
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+    /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
+  ];
+  afterEach(() => { expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], EXPECTED_LOGS)).toEqual([]); });
   let home: string;
   let savedHome: string | undefined;
   let savedClaudeHome: string | undefined;
@@ -273,6 +282,7 @@ describe("hybrid Messages public HTTP transport", () => {
         headers: [...captured.headers], body: new TextDecoder().decode(captured.bytes) });
       for (const credential of [callerToken, callerApiKey, callerCookie]) expect(upstreamRequest).not.toContain(credential);
       expect(response.headers.get("x-opencodex-request-id")).toBeTruthy();
+      expect(logs.lines("info").some(line => line.includes("event=prompt_cache.outcome") && line.includes("served_model=") && line.includes("succeeded=true"))).toBe(true);
     });
   }
 
@@ -383,6 +393,7 @@ describe("hybrid Messages public HTTP transport", () => {
     expect(refusal.error.message).not.toContain(model.slice(0, 201));
     expect(nativeCalls).toHaveLength(0);
     expect(bridgeCalls).toHaveLength(0);
+    expect(logs.lines("warn").filter(line => line.includes("route=/hybrid/v1/messages ") && line.includes("status=400") && line.includes("cause=payload-rejected"))).toHaveLength(1);
   });
 
   test("a routed selector stays authoritative over an embedded Anthropic route directive", async () => {
