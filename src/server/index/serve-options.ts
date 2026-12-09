@@ -1331,11 +1331,11 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         };
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
+          disableResponsesRequestTimeout(req, requestServer);
           let response: Response;
           try {
             response = await handleResponsesCompact(req, config, logCtx, turnAdmissionLease, admission, {
               advisorAdmissionPolicy,
-              onRequestBodyRead: () => disableResponsesRequestTimeout(req, requestServer),
             });
           } catch (error) {
             response = reasoningArchiveErrorResponse(error)
@@ -1493,13 +1493,13 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // Capture at authentication: runAdmittedHttpTurn can wait for body capacity first (#7859).
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         return runAdmittedHttpTurn(sessionReq, policy, async turnAdmissionLease => {
+          disableResponsesRequestTimeout(req, requestServer);
           let response: Response;
           try {
             response = await handleResponses(sessionReq, config, logCtx, {
               turnAdmissionLease,
               admission,
               advisorAdmissionPolicy,
-              onRequestBodyRead: () => disableResponsesRequestTimeout(req, requestServer),
               abortSignal: req.signal,
               onFirstOutput: () => recordFirstOutput(logCtx, start),
               onNativePassthroughTerminal: status => {
@@ -1557,11 +1557,11 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           return withCors(anthropicErrorResponse(403, "cross-origin data-plane request blocked", "permission_error"), req, policy);
         }
         const start = Date.now(), requestId = nextRequestLogId(start), logCtx: RequestLogContext = { model: "unknown", provider: "unknown", ...requestMetricsLogContext, ...admissionFields(admission), inboundProtocol: "messages", route: `${strictMessagesPath ? "/strict" : hybridMessagesPath ? "/hybrid" : ingress === "claude-intercept" ? "/claude" : ""}/v1/messages/count_tokens` };
-        return runAdmittedHttpTurn(messagesReq, policy, async (turnAdmissionLease) => withCors(
+        return runAdmittedHttpTurn(messagesReq, policy, async (turnAdmissionLease) => { disableResponsesRequestTimeout(req, requestServer); return withCors(
           await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, strictMessages: strictMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext }),
           req,
           policy,
-        ), { requestId, start, logCtx });
+        ); }, { requestId, start, logCtx });
       }
 
       if (messagesPath === "/v1/messages" && req.method === "POST") {

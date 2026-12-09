@@ -65,7 +65,7 @@ import {
   linkRequestSessionLane,
 } from "./request-log-conversation";
 import type { OcxConfig } from "../types";
-import { DecompressedBodyTooLargeError, UnsupportedContentEncodingError, readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
+import { DecompressedBodyTooLargeError, logRequestBodyUploadTimeout, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, UnsupportedContentEncodingError, readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
 import { jsonUtf8Bytes } from "../lib/json-byte-size";
 import {
   addFinalRequestLog,
@@ -135,7 +135,7 @@ async function readChatBody(req: Request, budget: TranslatorBudget, maxBytes: nu
   try {
     return await readJsonRequestBody(req, budget, maxBytes, onRead);
   } catch (err) {
-    if (isTranslatorBudgetExceededError(err)) throw err;
+    if (isTranslatorBudgetExceededError(err) || err instanceof RequestBodyUploadTimeoutError) throw err;
     throw new ChatCompletionsRequestError(err instanceof DecompressedBodyTooLargeError || err instanceof UnsupportedContentEncodingError ? err.message : "Invalid JSON body");
   }
 }
@@ -222,6 +222,11 @@ async function handleChatCompletionsWithBudget(
     // foreign image part is returned by reference and stays byte-identical.
     chatBody = normalizeChatImageParts(rawBody);
   } catch (err) {
+    if (err instanceof RequestBodyUploadTimeoutError) {
+      logRequestBodyUploadTimeout("chat-completions", err);
+      if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" });
+      return chatCompletionsErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout", "request_timeout");
+    }
     const overflow = isTranslatorBudgetExceededError(err);
     const status = overflow ? 413 : err instanceof ChatCompletionsRequestError ? 400 : 500;
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, status, { closeReason: "non_stream" });

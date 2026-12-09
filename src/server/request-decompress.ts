@@ -94,6 +94,47 @@ export class UnsupportedContentEncodingError extends Error {
   }
 }
 
+/**
+ * Bounds how long a JSON data-plane request may spend uploading its body once Bun's raw socket
+ * idleTimeout is disabled, keeping uploads inside the 240 s hub shutdown drain budget (matching
+ * `/agy`'s 120 s total / 60 s chunk-idle limits).
+ */
+export const DEFAULT_REQUEST_BODY_UPLOAD_TIMEOUT_MS = 120_000;
+export const DEFAULT_REQUEST_BODY_CHUNK_IDLE_TIMEOUT_MS = 60_000;
+export const REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE = "The request body did not finish uploading before the proxy deadline";
+let requestBodyUploadTimeoutMs = DEFAULT_REQUEST_BODY_UPLOAD_TIMEOUT_MS;
+let requestBodyChunkIdleTimeoutMs = DEFAULT_REQUEST_BODY_CHUNK_IDLE_TIMEOUT_MS;
+
+/** Test-only: shrink upload deadlines so slow-upload cases complete in milliseconds. */
+export function setRequestBodyUploadTimeoutsForTests(totalMs: number | undefined, chunkIdleMs?: number | undefined): void {
+  requestBodyUploadTimeoutMs = totalMs ?? DEFAULT_REQUEST_BODY_UPLOAD_TIMEOUT_MS;
+  requestBodyChunkIdleTimeoutMs = chunkIdleMs ?? (totalMs !== undefined
+    ? Math.min(DEFAULT_REQUEST_BODY_CHUNK_IDLE_TIMEOUT_MS, totalMs)
+    : DEFAULT_REQUEST_BODY_CHUNK_IDLE_TIMEOUT_MS);
+}
+
+export type RequestBodyUploadTimeoutCause = "total" | "body-idle";
+
+export class RequestBodyUploadTimeoutError extends Error {
+  constructor(
+    readonly causeKind: RequestBodyUploadTimeoutCause,
+    readonly elapsedMs: number,
+    readonly wireBytes: number,
+  ) {
+    super(`Request body upload timed out (${causeKind}) after ${elapsedMs}ms`);
+    this.name = "RequestBodyUploadTimeoutError";
+  }
+}
+
+/** Emit one single-line redacted warning for a data-plane JSON upload deadline refusal. */
+export function logRequestBodyUploadTimeout(label: string, error: RequestBodyUploadTimeoutError): void {
+  console.warn(`[${label}] request body upload timeout ${JSON.stringify({
+    timeoutCause: error.causeKind,
+    elapsedMs: error.elapsedMs,
+    wireBytes: error.wireBytes,
+  })}`);
+}
+
 export type BodySizeMeasurement =
   | "declared_wire"
   | "observed_wire_lower_bound"
@@ -201,11 +242,31 @@ async function readRequestBodyBytesCapped(
   let retainedBytes = 0;
   let aborted = false;
   let abortReason: unknown;
+  let uploadTimeoutError: RequestBodyUploadTimeoutError | undefined;
   let cancellationStarted = false;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const startedAt = Date.now();
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
   const cancel = (reason: unknown): void => {
     if (cancellationStarted) return;
     cancellationStarted = true;
     cancelReaderWithoutWaiting(reader, reason);
+  };
+  const triggerUploadTimeout = (causeKind: RequestBodyUploadTimeoutCause): void => {
+    if (aborted || uploadTimeoutError !== undefined) return;
+    uploadTimeoutError = new RequestBodyUploadTimeoutError(causeKind, Math.max(0, Date.now() - startedAt), retainedBytes);
+    cancel(uploadTimeoutError);
+  };
+  const armIdleTimer = (): void => {
+    clearIdleTimer();
+    if (requestBodyChunkIdleTimeoutMs <= 0) return;
+    idleTimer = setTimeout(() => triggerUploadTimeout("body-idle"), requestBodyChunkIdleTimeoutMs);
   };
   const onAbort = (): void => {
     aborted = true;
@@ -215,14 +276,21 @@ async function readRequestBodyBytesCapped(
   signal?.addEventListener("abort", onAbort, { once: true });
   // Close the narrow race between the preflight check and listener install.
   if (signal?.aborted) onAbort();
+  if (!aborted && requestBodyUploadTimeoutMs > 0) {
+    totalTimer = setTimeout(() => triggerUploadTimeout("total"), requestBodyUploadTimeoutMs);
+  }
 
   try {
     while (true) {
       if (aborted) throw abortReason;
+      if (uploadTimeoutError !== undefined) throw uploadTimeoutError;
+      armIdleTimer();
       const { value, done } = await reader.read();
+      clearIdleTimer();
       // cancel() can resolve a pending read as EOF. Preserve the caller's
-      // original abort reason instead of misclassifying that as a clean body.
+      // original abort reason or upload timeout instead of misclassifying that as a clean body.
       if (aborted) throw abortReason;
+      if (uploadTimeoutError !== undefined) throw uploadTimeoutError;
       if (done) {
         return retainedBytes === retained.byteLength
           ? retained
@@ -246,10 +314,12 @@ async function readRequestBodyBytesCapped(
       retainedBytes = required;
     }
   } catch (error) {
-    const failure = aborted ? abortReason : error;
+    const failure = aborted ? abortReason : (uploadTimeoutError ?? error);
     cancel(failure);
     throw failure;
   } finally {
+    if (totalTimer !== undefined) clearTimeout(totalTimer);
+    clearIdleTimer();
     signal?.removeEventListener("abort", onAbort);
     try {
       reader.releaseLock();

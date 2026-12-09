@@ -97,7 +97,7 @@ import { captureRouteStaticPolicy, NoEligiblePolicyCandidateError, previewRouteM
 import { evidenceFromBody } from "../routing/request-evidence";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import type { OcxConfig } from "../types";
-import { readBoundedJsonRequestBody, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
+import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
 import { addFinalRequestLog, clearUpstreamRequestState, httpStatusForRequestLogTerminal, nextRequestLogId, notePendingUpstreamResponseHeaders, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
@@ -246,7 +246,7 @@ async function readAnthropicBody(req: Request, budget: TranslatorBudget, maxByte
   try {
     return await readBoundedJsonRequestBody(req, maxBytes, budget, { sizes, onRead, offThread: true });
   } catch (err) {
-    if (isTranslatorBudgetExceededError(err)) throw err;
+    if (isTranslatorBudgetExceededError(err) || err instanceof RequestBodyUploadTimeoutError) throw err;
     throw markProxyError(new AnthropicRequestError(err instanceof Error && messagesOverflowPresentation(err.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : "Invalid JSON body"));
   }
 }
@@ -650,6 +650,7 @@ function translationFailure(err: unknown, logCtx: RequestLogContext, logIds: { r
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
     return anthropicErrorResponse(499, "Client cancelled request", "api_error");
   }
+  if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"); }
   const overflow = isTranslatorBudgetExceededError(err);
   const unavailable = err instanceof DesktopModelMappingUnavailableError;
   const status = overflow ? 413 : unavailable ? 503 : err instanceof AnthropicRequestError ? 400 : 500;
@@ -770,6 +771,7 @@ async function handleClaudeMessagesWithBudget(
         if (logIds) response.headers.set("x-opencodex-request-id", logIds.requestId);
         return response;
       }
+      if (error instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", error); const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"); if (logIds) { addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); response.headers.set("x-opencodex-request-id", logIds.requestId); } return response; }
       const oversized = error instanceof DecompressedBodyTooLargeError || isTranslatorBudgetExceededError(error);
       const response = anthropicErrorResponse(oversized ? 413 : 400, oversized
         ? "Hybrid Messages request exceeds the body limit"
@@ -1925,6 +1927,7 @@ async function handleClaudeCountTokensInner(
     body = ingress.parsedBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
   } catch (err) {
     if (req.signal.aborted) return anthropicErrorResponse(499, "Client cancelled request", "api_error");
+    if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout"); }
     if (err instanceof DesktopModelMappingUnavailableError) return desktopMappingUnavailableResponse(err);
     if (err instanceof AnthropicRequestError) return anthropicErrorResponse(400, isProxyError(err) ? err.message : "Invalid JSON body");
     const originalMessage = err instanceof Error ? err.message : String(err);

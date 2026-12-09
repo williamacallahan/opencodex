@@ -15,6 +15,9 @@ import {
   UnsupportedContentEncodingError,
   DecompressedBodyTooLargeError,
   describeInboundBodyRefusal,
+  logRequestBodyUploadTimeout,
+  REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE,
+  RequestBodyUploadTimeoutError,
 } from "../request-decompress";
 import { comboCooldownRetryAfterSeconds, NoAvailableComboTargetsError } from "../../combos";
 import type { AgentTaskRecoveryFailureReason } from "./agent-task-recovery";
@@ -99,6 +102,10 @@ export function decodeRequestErrorResponse(err: unknown, label: string): Respons
     return markProxyError(formatErrorResponse(413, "request_too_large", "request translation buffer exceeded the safe limit", {
       code: "translation_buffer_limit",
     }));
+  }
+  if (err instanceof RequestBodyUploadTimeoutError) {
+    logRequestBodyUploadTimeout(label, err);
+    return markProxyError(formatErrorResponse(408, "request_timeout", REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE));
   }
   if (err instanceof UnsupportedContentEncodingError) {
     return markProxyError(formatErrorResponse(415, "invalid_request_error", err.message));

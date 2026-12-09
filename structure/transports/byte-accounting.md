@@ -93,7 +93,14 @@ allocation and `enforcement.runs` increments whenever `totalRetainedBytes()` is 
 combo headroom preservation.
 
 `src/server/request-decompress.ts` observes the UTF-8 sizes of decoded text and reserialized JSON
-without allocating encoded byte arrays solely to count them. Parsed-body accounting still uses
+without allocating encoded byte arrays solely to count them. Its streaming body reader also enforces
+bounded upload deadlines (`DEFAULT_REQUEST_BODY_UPLOAD_TIMEOUT_MS` 120 s total and
+`DEFAULT_REQUEST_BODY_CHUNK_IDLE_TIMEOUT_MS` 60 s between chunks, matching `/agy` and staying inside
+the 240 s hub shutdown drain), raising `RequestBodyUploadTimeoutError` (logged once without body
+bytes and mapped to HTTP 408 `request_timeout` while keeping client aborts as 499) so admitted
+data-plane routes (`/v1/responses`, `/v1/responses/compact`, `/v1/messages`, `/v1/messages/count_tokens`,
+`/v1/chat/completions`) disable Bun's raw `idleTimeout` before body reads without risking unbounded
+turn-slot occupancy or unlogged socket kills (`tests/server/server-upload-timeout.test.ts`). Parsed-body accounting still uses
 the byte length of `JSON.stringify(parsed)`: numeric normalization can make it larger than the input
 text. `src/server/json-serialized-bytes.ts` computes that length with an iterative walk, so a valid
 body nested deeper than the call stack is measured instead of throwing during accounting. These

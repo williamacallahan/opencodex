@@ -1765,5 +1765,6 @@
   "server-pool-refused-seat-reselect.test.ts": "server",
   "event-loop-stall.test.ts": "server",
   "security-hardening.test.ts": "server",
-  "luna-subagent-and-abort-replay.test.ts": "responses"
+  "luna-subagent-and-abort-replay.test.ts": "responses",
+  "server-upload-timeout.test.ts": "server"
 }
