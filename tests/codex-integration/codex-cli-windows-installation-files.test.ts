@@ -108,7 +108,7 @@ describe("explicit Windows installation file snapshot", () => {
     const writer = openSync(path, "r+");
     try {
       expect(await inspectWindowsInstallationFiles([{ path, maxBytes: 1024 }]))
-        .toEqual({ kind: "refused", reason: "open-refused" });
+        .toEqual({ kind: "refused", reason: "open-refused", ntStatus: 0xc0000043 }); // STATUS_SHARING_VIOLATION
     } finally { closeSync(writer); }
     expect((await inspectWindowsInstallationFiles([{ path, maxBytes: 1024 }])).kind).toBe("observed");
   });

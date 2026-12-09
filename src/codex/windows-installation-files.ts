@@ -45,7 +45,9 @@ export type WindowsInstallationFilesResult =
   }[] }
   | { kind: "refused"; reason: "unsupported-platform" | "invalid-request" | "native-api-unavailable"
     | "volume-unavailable" | "not-found" | "open-refused" | "reparse-point" | "not-regular-file"
-    | "size-limit" | "read-failed" | "identity-changed" | "inspection-failed" };
+    | "size-limit" | "read-failed" | "identity-changed" | "inspection-failed";
+    /** NTSTATUS behind an "open-refused" NtCreateFile result: a fixed code for diagnostics, never a path. */
+    ntStatus?: number };
 
 type Refusal = Extract<WindowsInstallationFilesResult, { kind: "refused" }>["reason"];
 /** Only these two NTSTATUS values prove that a candidate or its ancestor is absent. */
@@ -59,7 +61,7 @@ export function ntCreateFileRefusal(status: number): Refusal {
   }
 }
 class InspectionRefusal extends Error {
-  constructor(readonly reason: Refusal) { super(reason); }
+  constructor(readonly reason: Refusal, readonly ntStatus?: number) { super(reason); }
 }
 const MIB = 1024 * 1024;
 // One native backing, the unchanged production Node bound, and at most twelve
@@ -206,7 +208,10 @@ export async function inspectWindowsInstallationFiles(
       // Share READ only: while held, writes/reparse edits and delete/rename opens are refused.
       const result = nt!.symbols.NtCreateFile!(ffi.ptr(output), 0x100081, ffi.ptr(attributes),
         ffi.ptr(status), null, 0, 1, 1, 0x200020 | (directory ? 1 : 0), null, 0);
-      if (result < 0) throw new InspectionRefusal(ntCreateFileRefusal(result));
+      if (result < 0) {
+        const refusal = ntCreateFileRefusal(result);
+        throw new InspectionRefusal(refusal, refusal === "open-refused" ? result >>> 0 : undefined);
+      }
       const handle = keep(output.readBigUInt64LE(0));
       inspect(handle, directory);
       return handle;
@@ -283,7 +288,9 @@ export async function inspectWindowsInstallationFiles(
     }
     return { kind: "observed", files: observed };
   } catch (error) {
-    return { kind: "refused", reason: error instanceof InspectionRefusal ? error.reason : "inspection-failed" };
+    if (!(error instanceof InspectionRefusal)) return { kind: "refused", reason: "inspection-failed" };
+    return error.ntStatus === undefined ? { kind: "refused", reason: error.reason }
+      : { kind: "refused", reason: error.reason, ntStatus: error.ntStatus };
   } finally {
     for (const handle of handles.reverse()) kernel?.symbols.CloseHandle?.(handle);
     nt?.close();

@@ -13,7 +13,7 @@ const inspectWindowsInstallationFiles: typeof inspectFiles = (requests, finalize
   inspectFiles(requests.map(request => ({ ...request, requireCanonicalPath: true })), finalize);
 
 async function withCanonicalExclusionRoots<R>(roots: readonly string[], run: () => Promise<R>,
-  onRefusal?: (reason: Extract<WindowsInstallationFilesResult, { kind: "refused" }>["reason"]) => void): Promise<R | null> {
+  onRefusal?: (refused: WindowsInstallationRefused) => void): Promise<R | null> {
   if (!roots.length) return run();
   let result: R | null = null;
   // Keep every exclusion open across the observation/query; validate each batch
@@ -23,7 +23,7 @@ async function withCanonicalExclusionRoots<R>(roots: readonly string[], run: () 
   })), async () => {
     result = await withCanonicalExclusionRoots(roots.slice(12), run, onRefusal); return result !== null;
   });
-  if (observed.kind === "refused") onRefusal?.(observed.reason);
+  if (observed.kind === "refused") onRefusal?.(observed);
   return observed.kind === "observed" ? result : null;
 }
 
@@ -40,9 +40,11 @@ type WindowsPlanRefusalGate = "selection" | "exclusion-roots" | "local-node" | "
   | "launcher-arch" | "excluded-layout" | "initial-observation" | "initial-content"
   | "backing-selection" | "final-observation" | "shim-content" | "manifest-identity"
   | "node-identity" | "backing-content" | "exception";
-type WindowsPlanRefusalReason = Extract<WindowsInstallationFilesResult, { kind: "refused" }>["reason"]
+type WindowsInstallationRefused = Extract<WindowsInstallationFilesResult, { kind: "refused" }>;
+type WindowsPlanRefusalReason = WindowsInstallationRefused["reason"]
   | Extract<Awaited<ReturnType<typeof deriveCodexCliInstallationInput>>, { kind: "unavailable" }>["reason"];
-interface WindowsPlanRefusal { readonly gate: WindowsPlanRefusalGate; readonly reason?: WindowsPlanRefusalReason }
+interface WindowsPlanRefusal { readonly gate: WindowsPlanRefusalGate; readonly reason?: WindowsPlanRefusalReason;
+  readonly ntStatus?: number }
 const refusals = new WeakMap<CodexCliInstallReport, WindowsPlanRefusal>();
 /** Test diagnostics only: fixed codes, never paths, exception messages or public report fields. */
 export const windowsCodexCliPlanRefusalForTests = (report: CodexCliInstallReport): WindowsPlanRefusal | null => refusals.get(report) ?? null;
@@ -141,8 +143,9 @@ export async function inspectWindowsCodexCliPlanInstall(
   deps: CodexCliInstallProvenanceDeps, fallback: CodexCliInstallReport, excluded: (path: string) => boolean,
   exclusionRoots: readonly string[] = [],
 ): Promise<CodexCliInstallReport> {
-  const refuse = (gate: WindowsPlanRefusalGate, reason?: WindowsPlanRefusalReason): CodexCliInstallReport => {
-    refusals.set(fallback, Object.freeze(reason === undefined ? { gate } : { gate, reason }));
+  const refuse = (gate: WindowsPlanRefusalGate, reason?: WindowsPlanRefusalReason, ntStatus?: number): CodexCliInstallReport => {
+    refusals.set(fallback, Object.freeze({ gate, ...reason === undefined ? {} : { reason },
+      ...ntStatus === undefined ? {} : { ntStatus } }));
     return fallback;
   };
   const env = deps.env ?? {};
@@ -152,14 +155,14 @@ export async function inspectWindowsCodexCliPlanInstall(
     || (deps.selectedCommand != null && deps.selectedCommand !== candidate)) return refuse("selection");
   if (exclusionRoots.length) {
     const roots = Object.freeze([...exclusionRoots]);
-    let reason: WindowsPlanRefusalReason | undefined;
+    let refused: WindowsInstallationRefused | undefined;
     const report = await withCanonicalExclusionRoots(roots,
-      () => inspectWindowsCodexCliPlanInstall(deps, fallback, excluded), value => { reason ??= value; });
+      () => inspectWindowsCodexCliPlanInstall(deps, fallback, excluded), value => { refused ??= value; });
     if (report) {
       const toolchain = evidence.get(report);
       if (toolchain) evidence.set(report, Object.freeze({ ...toolchain, exclusionRoots: roots }));
     }
-    return report ?? refuse("exclusion-roots", reason);
+    return report ?? refuse("exclusion-roots", refused?.reason, refused?.ntStatus);
   }
   // The bounded content read is opt-in: a bare ownership check holds the same
   // reparse-refusing handles; only bounded ownership/header reads remain.
@@ -167,7 +170,7 @@ export async function inspectWindowsCodexCliPlanInstall(
   const prefix = win32.dirname(candidate);
   const localNodePath = win32.join(prefix, "node.exe");
   const localNode = await inspectWindowsInstallationFiles([{ path: localNodePath, maxBytes: 0, metadataOnly: true }]);
-  if (localNode.kind === "refused" && localNode.reason !== "not-found") return refuse("local-node", localNode.reason);
+  if (localNode.kind === "refused" && localNode.reason !== "not-found") return refuse("local-node", localNode.reason, localNode.ntStatus);
   const selectedPath = env.PATH;
   const selectedPathExt = env.PATHEXT;
   const derivation = await deriveCodexCliInstallationInput({
@@ -198,7 +201,7 @@ export async function inspectWindowsCodexCliPlanInstall(
       { path: manifest, maxBytes: 256 * 1024 }, { path: npmManifest, maxBytes: 256 * 1024 },
       { path: node, maxBytes: 4096, prefixOnly: true },
     ]);
-    if (first.kind !== "observed") return refuse("initial-observation", first.reason);
+    if (first.kind !== "observed") return refuse("initial-observation", first.reason, first.ntStatus);
     const initial = new Map(first.files.map(file => [file.path, file]));
     const main = json(initial.get(manifest)!); const npm = json(initial.get(npmManifest)!);
     const arch = peArch(initial.get(node)!.bytes);
@@ -211,18 +214,18 @@ export async function inspectWindowsCodexCliPlanInstall(
     // Node's nearest-first package lookup, bounded to this independent prefix.
     const lanes = [win32.join(root, "bin", "node_modules"), win32.join(root, "node_modules"),
       win32.join(prefix, "node_modules", "@openai", "node_modules"), win32.join(prefix, "node_modules")];
-    let backingRefusal: WindowsPlanRefusalReason | undefined;
+    let backingRefusal: WindowsInstallationRefused | undefined;
     const backingSelection = async (): Promise<string | null> => {
       for (const lane of lanes) {
         const path = win32.join(lane, pkg, "package.json");
         const probe = await inspectWindowsInstallationFiles([{ path, maxBytes: 0, metadataOnly: true }]);
         if (probe.kind === "observed") return path;
-        if (probe.reason !== "not-found") { backingRefusal = probe.reason; return null; }
+        if (probe.reason !== "not-found") { backingRefusal = probe; return null; }
       }
       return null; // No global module lookup or vendor fallback adoption.
     };
     const backingManifest = await backingSelection();
-    if (!backingManifest) return refuse("backing-selection", backingRefusal ?? "not-found");
+    if (!backingManifest) return refuse("backing-selection", backingRefusal?.reason ?? "not-found", backingRefusal?.ntStatus);
     const native = win32.join(win32.dirname(backingManifest), "vendor", triple, "bin", "codex.exe");
     // Ownership requires the manifests, shim and backing manifest bytes plus the
     // bounded Node header read above; entrypoint, npm CLI, Node and native
@@ -243,7 +246,10 @@ export async function inspectWindowsCodexCliPlanInstall(
         .then(current => current.kind === "derived" && current.input.candidate === candidate
           && current.input.npmPrefix === prefix && current.input.node === node && current.input.npmCli === npmCli)
       && await backingSelection() === backingManifest);
-    if (final.kind !== "observed") return refuse("final-observation", backingRefusal ?? final.reason);
+    if (final.kind !== "observed") {
+      const cause = backingRefusal ?? final;
+      return refuse("final-observation", cause.reason, cause.ntStatus);
+    }
     const files = new Map(final.files.map(file => [file.path, file]));
     if (!npmCodexCommandShim(files.get(candidate)!.bytes)) return refuse("shim-content");
     for (const path of [manifest, npmManifest]) if (id(initial.get(path)!) !== id(files.get(path)!)) return refuse("manifest-identity");
