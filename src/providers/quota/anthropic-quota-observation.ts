@@ -6,14 +6,16 @@
  * (a reset grant spent elsewhere, a limit reset), and a setup token admits no usage probe. A
  * reader that still sends that account's own requests is then the only source of a newer reading.
  *
- * Only the shared five-hour and weekly windows are accepted. A model family's window keeps its
- * own request-driven revalidation.
+ * The Fable window is accepted too, and recorded exactly as a refused request's headers record it:
+ * without it the pool learns a seat's Fable is spent only by sending to it, so one Fable turn walked
+ * fifteen spent seats in three minutes (2026-12-08) while cswap already read every one at 100%.
  */
 import { captureConfigGeneration } from "../../lib/state-store-sweeper";
+import { anthropicModelQuotaFor } from "../../oauth/anthropic-model-quota";
 import { anthropicRoutingFor, type AnthropicQuotaWindow } from "../../oauth/anthropic-routing";
 import { getAccountSet } from "../../oauth/store";
 import type { AnthropicInstanceId } from "../anthropic-instance-id";
-import type { ProviderQuota } from "../quota-types";
+import type { ProviderQuota, ProviderQuotaWindow } from "../quota-types";
 import { recordAnthropicAccountQuotaObservation } from "./account-cache";
 
 /**
@@ -50,6 +52,16 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
     quota[shared.resetAt] = resetAt;
     if (percent < 100) open.add(shared.window);
   }
+  const fablePercent = entry.fablePercent;
+  const fableResetAt = entry.fableResetAt;
+  if (fablePercent !== undefined || fableResetAt !== undefined) {
+    if (typeof fablePercent !== "number" || !Number.isFinite(fablePercent) || fablePercent < 0 || fablePercent > 100
+      || typeof fableResetAt !== "number" || !(fableResetAt > observedAt && fableResetAt <= observedAt + 7 * 24 * HOUR_MS)) return null;
+    // A spent window holds the seat for Fable as a 429's `7d_oi` rejection does; an open one lifts that hold.
+    const fable: ProviderQuotaWindow = { label: "Fable", scope: "model", percent: fablePercent, passiveObservedAt: observedAt,
+      resetAt: fableResetAt, ...(fablePercent >= 100 ? { rejected: true as const } : {}) };
+    quota.customWindows = [fable];
+  }
   return quota.weeklyPercent === undefined && quota.fiveHourPercent === undefined ? null : { email, quota, open };
 }
 
@@ -71,6 +83,7 @@ export function recordAnthropicQuotaObservations(
     if (holders.length !== 1) return "unknown_account";
     const accountId = holders[0]!.id;
     if (!recordAnthropicAccountQuotaObservation(instance, accountId, parsed.quota, writerGeneration)) return "stale";
+    if (parsed.quota.customWindows) anthropicModelQuotaFor(instance).observeAnthropicFamilyQuota(accountId, parsed.quota.customWindows, parsed.quota.updatedAt);
     anthropicRoutingFor(instance).clearAnthropicAccountCooldownForReading(accountId, parsed.quota.updatedAt, parsed.open);
     return "recorded";
   });

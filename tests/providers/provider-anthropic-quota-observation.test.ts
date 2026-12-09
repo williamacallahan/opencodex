@@ -107,6 +107,27 @@ test("no reading lifts a refusal that named no window", async () => {
   expect(routing.getEligibleAnthropicAccounts()).not.toContain("spent-seat");
 });
 
+test("a relayed Fable reading holds a spent seat for Fable only, and a newer open reading lifts the hold", async () => {
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  const weeklyResetAt = now + 20 * HOUR;
+  const fableResetAt = now + 30 * HOUR;
+  const reading = (email: string, observedAt: number, fablePercent: number) =>
+    ({ email, observedAt, weeklyPercent: 50, weeklyResetAt, fablePercent, fableResetAt });
+
+  expect((await relay([reading(SPENT, now - 120_000, 100), reading("other@example.com", now - 120_000, 30)])).statuses)
+    .toEqual(["recorded", "recorded"]);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual(["other-seat"]);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-opus-5-5")).toEqual(["spent-seat", "other-seat"]);
+
+  await relay([reading("other@example.com", now - 60_000, 100)]);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual([]);
+  expect(routing.anthropicPoolCooldownError(now, null, "claude-fable-5-2").usageLimit).toEqual({ resetsAt: fableResetAt });
+
+  await relay([reading(SPENT, now - 30_000, 20)]);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual(["spent-seat"]);
+});
+
 test("malformed, future-dated and unmatched entries change nothing", async () => {
   const now = Date.now();
   const weeklyResetAt = now + 20 * HOUR;
@@ -120,10 +141,12 @@ test("malformed, future-dated and unmatched entries change nothing", async () =>
     // A reset further away than the window is long would keep the percent past its window.
     { email: SPENT, observedAt: now - 60_000, weeklyPercent: 100, weeklyResetAt: now + 30 * 24 * HOUR },
     { email: SPENT, observedAt: now - 60_000, fiveHourPercent: 100, fiveHourResetAt: 9e15 },
+    { email: SPENT, observedAt: now - 60_000, weeklyPercent: 0, weeklyResetAt, fablePercent: 100 },
+    { email: SPENT, observedAt: now - 60_000, weeklyPercent: 0, weeklyResetAt, fablePercent: 101, fableResetAt: weeklyResetAt },
     { email: "absent@example.com", observedAt: now - 60_000, weeklyPercent: 0, weeklyResetAt },
   ]);
 
-  expect(relayed.statuses).toEqual(["invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "unknown_account"]);
+  expect(relayed.statuses).toEqual(["invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "unknown_account"]);
   expect(getCachedProviderAccountQuota("anthropic", "spent-seat")).toBeNull();
   expect((await relay([], "openai")).status).toBe(400);
   expect((await relay("not-a-list")).status).toBe(400);
