@@ -329,10 +329,17 @@ export function TargetEditor({
               }}
               options={[
                 { value: "", label: t("cws.target.pickProvider") },
-                ...providerOptions.map((p) => ({
-                  value: p.name,
-                  label: p.disabled ? t("cws.target.disabled", { name: formatProviderDisplayName(p.name, t) }) : formatProviderDisplayName(p.name, t),
-                })),
+                ...providerOptions.map((p) => {
+                  const display = formatProviderDisplayName(p.name, t);
+                  return {
+                    value: p.name,
+                    label: p.disabled
+                      ? t("cws.target.disabled", { name: display })
+                      : p.autoRollover === false
+                        ? t("cws.target.autoRolloverOff", { name: display })
+                        : display,
+                  };
+                }),
               ]}
             />
             <Select

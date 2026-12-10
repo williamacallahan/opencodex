@@ -7,6 +7,7 @@ import { DECLARABLE_HOSTED_TOOL_TYPES } from "../../responses/hosted-tool-policy
 import { randomUUID } from "node:crypto";
 import { cleanupRemovedGcpCredentials, providerGcpCredentialMarkers, snapshotProviderGcpCredentialMarkers } from "../../providers/gcp-credential-cleanup";
 import { providerHasStoredApiKey } from "../../providers/api-keys";
+import { applyAutoRolloverPatch } from "../../providers/auto-rollover";
 import { providerGcpCredentialInputResponse, removeProviderWithGcpCredentials } from "./provider-gcp-credential-routes";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
@@ -355,6 +356,9 @@ function applyProviderPatchFields(
     next.disabled = rawBody.disabled;
     touched = true;
   }
+  const autoRolloverPatch = applyAutoRolloverPatch(rawBody, next);
+  if (autoRolloverPatch.error) return { error: autoRolloverPatch.error };
+  if (autoRolloverPatch.touched) touched = true;
   if (Object.hasOwn(rawBody, "adapter")) {
     if (typeof rawBody.adapter !== "string" || !rawBody.adapter.trim()) return { error: "adapter must be a non-empty string" };
     next.adapter = rawBody.adapter.trim();
@@ -783,7 +787,7 @@ function applyProviderPatchFields(
   // routing eligibility, not the provider shape. Re-enabling `openai` is different — a
   // malformed disabled row must not come back online unchanged, so canonicalize/reject
   // against the same built-in gate used by mode PATCH and POST.
-  const editorTouched = keys.some(key => key !== "disabled");
+  const editorTouched = keys.some(key => key !== "disabled" && key !== "autoRollover");
   const enablingOpenAi = name === "openai"
     && Object.hasOwn(rawBody, "disabled")
     && rawBody.disabled === false
@@ -932,6 +936,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       authMode: p.authMode,
       apiKeyTransport: p.apiKeyTransport,
       disabled: p.disabled === true,
+      autoRollover: p.autoRollover !== false,
       codexAccountMode: providerCodexAccountMode(name, p),
       // Undefined when the row is not reserved to one client; JSON omits it.
       nativeHarness: nativeHarnessFor(p, effectiveGoogleMode(name, p), name),
@@ -1616,6 +1621,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       success: true,
       name,
       disabled: config.providers[name]!.disabled === true,
+      autoRollover: config.providers[name]!.autoRollover !== false,
       hasApiKey: providerHasStoredApiKey(config.providers[name]!),
       ...(shadowDependency ? { dependentShadowIntercept: shadowDependency } : {}),
       ...(name === "xai"

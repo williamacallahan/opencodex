@@ -1,6 +1,7 @@
 import { errorDestinationText, providerErrorDestinationLabel } from "../lib/error-destination";
 import type { OcxComboTarget, OcxConfig } from "../types";
 import { getCachedProviderRoutingQuota } from "../providers/quota-routing-cache";
+import { providerAllowsAutoRollover } from "../providers/auto-rollover";
 import type { ProviderQuota, ProviderQuotaWindow } from "../providers/quota-types";
 import { sleepWithAbort } from "../lib/upstream-retry";
 import {
@@ -87,6 +88,7 @@ export class NoAvailableComboTargetsError extends Error {
 type ComboExclusionReason =
   | "provider missing"
   | "provider disabled"
+  | "provider auto-rollover disabled"
   | "quota exhausted"
   | "cooldown"
   | "ineligible for this request"
@@ -97,6 +99,7 @@ function providerExclusionReason(config: OcxConfig, target: OcxComboTarget, now:
   const provider = Object.hasOwn(config.providers, target.provider) ? config.providers[target.provider] : undefined;
   if (!provider) return "provider missing";
   if (provider.disabled === true) return "provider disabled";
+  if (!providerAllowsAutoRollover(provider)) return "provider auto-rollover disabled";
   return cachedProviderQuotaIsExhausted(getCachedProviderRoutingQuota(target.provider, provider, now), now, target.model)
     ? "quota exhausted"
     : undefined;
@@ -106,10 +109,10 @@ function targetProviderIsUsable(config: OcxConfig, target: OcxComboTarget, now: 
   return providerExclusionReason(config, target, now) === undefined;
 }
 
-/** True when the picker can never select this target because its provider is missing or disabled in config. */
+/** True when the picker can never select this target because its provider is missing, disabled, or opted out of auto rollover. */
 export function comboTargetProviderUnconfigured(config: OcxConfig, target: OcxComboTarget): boolean {
   const reason = providerExclusionReason(config, target, Date.now());
-  return reason === "provider missing" || reason === "provider disabled";
+  return reason === "provider missing" || reason === "provider disabled" || reason === "provider auto-rollover disabled";
 }
 
 /**
@@ -255,7 +258,7 @@ export function quotaInactiveReason(
   const usable = targets.filter(target => {
     if (!Object.hasOwn(config.providers, target.provider)) return false;
     const provider = config.providers[target.provider];
-    return !!provider && provider.disabled !== true;
+    return !!provider && provider.disabled !== true && providerAllowsAutoRollover(provider);
   });
   if (usable.length === 0) return undefined;
   for (const target of usable) {

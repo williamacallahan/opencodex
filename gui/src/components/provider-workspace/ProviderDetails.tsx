@@ -64,6 +64,7 @@ export default function ProviderDetails({
   isDefault,
   onRemoveProvider,
   onSetDisabled,
+  onSetAutoRollover,
   onSetDefault,
   onRefreshQuota,
 }: {
@@ -119,6 +120,7 @@ export default function ProviderDetails({
   isDefault?: boolean;
   onRemoveProvider?: (name: string) => void;
   onSetDisabled?: (name: string, disabled: boolean) => void;
+  onSetAutoRollover?: (name: string, autoRollover: boolean) => void;
   onSetDefault?: (name: string) => void;
   /** Force a fresh quota read for this provider; resolves with whether it succeeded. */
   onRefreshQuota?: () => Promise<boolean>;
@@ -221,6 +223,7 @@ export default function ProviderDetails({
         onSetDefault={onSetDefault}
         onRemoveProvider={onRemoveProvider}
         onSetDisabled={onSetDisabled}
+        onSetAutoRollover={onSetAutoRollover}
       />
       <ProviderDetailTabs tab={tab} authSurface={authSurface} onSelect={switchTab} />
       <ProviderDetailPanel

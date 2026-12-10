@@ -21,7 +21,7 @@ type AccountPools = ReturnType<typeof useProviderAccountPools>;
 /** One selected provider's detail pane, fed from the page's account, quota, and login state. */
 export function ProviderDetailSlot({
   item, data, presets, pools, accountsFocus, settingsFocus, accountLoginStatus, oauthStatus, apiBase, busy, loginInfo,
-  loginCapture, authHandlers, defaultProvider, onDeselect, onRefreshQuota, onRemoveProvider, onSetDisabled, onSetDefault,
+  loginCapture, authHandlers, defaultProvider, onDeselect, onRefreshQuota, onRemoveProvider, onSetDisabled, onSetAutoRollover, onSetDefault,
   onUpdateProvider, targetKey, targetLabel, draftStore, codexController,
 }: {
   item: WorkspaceItem;
@@ -42,6 +42,7 @@ export function ProviderDetailSlot({
   onRefreshQuota: (provider: string) => Promise<boolean>;
   onRemoveProvider: (name: string) => void;
   onSetDisabled: (name: string, disabled: boolean) => void;
+  onSetAutoRollover: (name: string, autoRollover: boolean) => void;
   onSetDefault: (name: string) => unknown;
   onUpdateProvider: ProviderUpdateCallback;
   targetKey: string;
@@ -95,6 +96,7 @@ export function ProviderDetailSlot({
       isDefault={item.name === defaultProvider}
       onRemoveProvider={onRemoveProvider}
       onSetDisabled={onSetDisabled}
+      onSetAutoRollover={onSetAutoRollover}
       onSetDefault={name => { void onSetDefault(name); }}
       onUpdateProvider={onUpdateProvider}
       targetKey={targetKey}

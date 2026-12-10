@@ -3,6 +3,7 @@ import type { ComboItem, ProviderQuotaStates } from "../combo-workspace-data";
 export type ProviderOption = {
   name: string;
   disabled?: boolean;
+  autoRollover?: boolean;
   hiddenFromPicker?: boolean;
   authMode?: string;
   adapter?: string;

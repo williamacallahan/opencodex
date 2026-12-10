@@ -177,7 +177,7 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
   });
   useKiroDeviceFinalSettlement(apiBase, onNativeLoginSettled);
 
-  const { removeProvider, confirmRemoveProvider, setProviderDisabled, setDefaultProvider, updateProvider } = useProvidersCrud({
+  const { removeProvider, confirmRemoveProvider, setProviderDisabled, setProviderAutoRollover, setDefaultProvider, updateProvider } = useProvidersCrud({
     apiBase, targetKey: draftTargetKey, t, removeBusyRef, workspaceSelected, setWorkspaceSelected, setRemoveConfirmName,
     notify, fetchConfig, fetchOauth, fetchProviderQuotas,
     onProviderRemoved: name => draftStore.clear(draftTargetKey, name),
@@ -301,6 +301,7 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
             onRefreshQuota={refreshProviderQuota}
             onRemoveProvider={removeProvider}
             onSetDisabled={setProviderDisabled}
+            onSetAutoRollover={setProviderAutoRollover}
             onSetDefault={setDefaultProvider}
             onUpdateProvider={updateProvider}
             targetKey={draftTargetKey}

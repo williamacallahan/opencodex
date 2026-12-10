@@ -6,6 +6,7 @@ import { policyCandidateHealthEvidence } from "../health";
 import type { NormalizedRoutingProfile } from "../profile";
 import { quotaEvidenceForCandidate } from "../quota";
 import { resolveCompatibilityEvidenceProvider, type CoreEvidenceOptions } from "./provider-slot";
+import { providerAllowsAutoRollover } from "../../providers/auto-rollover";
 
 export type RoutedProviderResolver = (
   providerName: string,
@@ -54,8 +55,8 @@ export function assemblePolicyCandidateEvidence(
     const compatibility = compatibilityByCandidate?.get(key);
     const provider = config.providers[candidate.provider];
     let routed: OcxProviderConfig | undefined;
-    let routeResolutionFailed = !provider || provider.disabled === true;
-    if (provider && provider.disabled !== true) {
+    let routeResolutionFailed = !provider || provider.disabled === true || !providerAllowsAutoRollover(provider);
+    if (provider && provider.disabled !== true && providerAllowsAutoRollover(provider)) {
       try {
         routed = options.routedProviderConfig(candidate.provider, provider);
       } catch {

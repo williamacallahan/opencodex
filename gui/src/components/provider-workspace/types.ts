@@ -146,6 +146,7 @@ export type ProviderUpdatePatch = {
   authMode?: string;
   note?: string;
   disabled?: boolean;
+  autoRollover?: boolean;
   allowPrivateNetwork?: boolean;
   preserveResponsesReasoningContent?: boolean;
   liveModels?: boolean;
