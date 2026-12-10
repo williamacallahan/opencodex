@@ -202,6 +202,7 @@ export function TargetEditor({
           && !!target.model.trim()
           && provider !== undefined
           && provider.disabled !== true
+          && provider.autoRollover !== false
           && provider.adapter !== "jev-decision"
           && providerQuotaStates[target.provider.trim()] !== "exhausted";
       })

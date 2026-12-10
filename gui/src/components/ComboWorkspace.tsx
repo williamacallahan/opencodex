@@ -40,6 +40,7 @@ export default function ComboWorkspace({
   const providerMap = useMemo(
     () => Object.fromEntries(providers.map((provider) => [provider.name, {
       disabled: provider.disabled,
+      autoRollover: provider.autoRollover,
       adapter: provider.adapter,
       baseUrl: provider.baseUrl,
       defaultModel: provider.defaultModel,
@@ -59,6 +60,7 @@ export default function ComboWorkspace({
   );
   const jevTargetProviders = useMemo(
     () => new Set(providers.flatMap(provider => !provider.disabled
+      && provider.autoRollover !== false
       && !provider.hiddenFromPicker
       && provider.adapter !== "jev-decision" ? [provider.name] : [])),
     [providers],

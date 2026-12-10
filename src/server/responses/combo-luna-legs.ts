@@ -12,6 +12,7 @@ import { getEligiblePoolAccounts } from "../../codex/routing/selection";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../codex/account-id";
 import { codexPoolOnlyExcludesMain } from "../../codex/account-usability";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import { isAutoRolloverProviderEnabled } from "../../providers/auto-rollover";
 import { isCodexLbProvider } from "../../providers/quota/codex-lb-url";
 import type { RouteResult } from "../../router";
 
@@ -309,7 +310,7 @@ export function coolingLunaOwnerTarget(
 ): ComboTarget | undefined {
   if (!ownerKey) return undefined;
   const owner = getCombo(config, comboId)?.targets.find(target => targetKey(target) === ownerKey);
-  if (!owner || config.providers[owner.provider]?.disabled) return undefined;
+  if (!owner || !isAutoRolloverProviderEnabled(config.providers[owner.provider])) return undefined;
   return earliestComboCooldownExpiry(comboId, [owner], now) !== undefined ? owner : undefined;
 }
 
@@ -443,7 +444,7 @@ export function onlyReplayIncompatibleTargetsRemain(
 ): boolean {
   const excludedKeys = new Set(excluded);
   const remaining = targets.filter(target =>
-    config.providers[target.provider]?.disabled !== true
+    isAutoRolloverProviderEnabled(config.providers[target.provider])
     && !excludedKeys.has(targetKey(target))
     && payloadEligible(target),
   );
@@ -467,7 +468,7 @@ export async function portCoolingLunaOwnerBeforeDispatch(args: {
 }): Promise<{ pick: ComboPick; plan: LunaReserveLegPlan | undefined; reserveOnly: boolean; includedOnly?: boolean; retryReserve: boolean; lunaStage: "off" | "reserve" | "relay" | "done" } | null> {
   const targetOwner = args.owner ?? args.combo.targets.find(target => targetKey(target) === args.ownerKey);
   const coolingOwner = coolingLunaOwnerTarget(args.config, args.comboId, args.ownerKey, args.now)
-    ?? (targetOwner && !args.config.providers[targetOwner.provider]?.disabled && args.ownerKey === targetKey(targetOwner)
+    ?? (targetOwner && isAutoRolloverProviderEnabled(args.config.providers[targetOwner.provider]) && args.ownerKey === targetKey(targetOwner)
       && (isComboTargetInCooldown(args.comboId, targetOwner) || comboTargetSkipTrigger(args.config, targetOwner) === "quota_exhausted")
       ? targetOwner : undefined);
   if (!coolingOwner) return null;

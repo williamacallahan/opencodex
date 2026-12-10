@@ -3,6 +3,7 @@ import { Window } from "happy-dom";
 import { act, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
 import ProviderDetailHeader from "../src/components/provider-workspace/ProviderDetailHeader";
+import { comboQuotaState } from "../src/combo-workspace-data";
 import { en } from "../src/i18n/en";
 import { LanguageProvider } from "../src/i18n/provider";
 import type { WorkspaceItem } from "../src/provider-workspace/catalog";
@@ -89,4 +90,34 @@ test("ProviderDetailHeader renders separate Auto rollover and Enabled switches",
 
   await act(async () => { enabledSwitch!.click(); });
   expect(disabledCalls).toEqual([["openai-apikey", false]]);
+});
+
+test("ProviderDetailHeader keeps Auto rollover interactive when isDefault is true and comboQuotaState skips autoRollover=false targets", async () => {
+  const rolloverCalls: Array<[string, boolean]> = [];
+  await mount(
+    <ProviderDetailHeader
+      item={makeItem({ disabled: false, autoRollover: false })}
+      isDefault={true}
+      onBack={() => {}}
+      onSetDisabled={() => {}}
+      onSetAutoRollover={(name, autoRollover) => rolloverCalls.push([name, autoRollover])}
+    />,
+  );
+
+  const rolloverSwitch = host.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="${en["pws.autoRolloverLabel"]}"]`);
+  const enabledSwitch = host.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="${en["pws.enabledLabel"]}"]`);
+  expect(enabledSwitch!.disabled).toBe(true);
+  expect(rolloverSwitch!.disabled).toBe(false);
+  expect(rolloverSwitch!.getAttribute("aria-checked")).toBe("false");
+  await act(async () => { rolloverSwitch!.click(); });
+  expect(rolloverCalls).toEqual([["openai-apikey", true]]);
+
+  expect(comboQuotaState(
+    [
+      { provider: "openai", model: "gpt-6.1-terra", weight: 1 },
+      { provider: "openai-apikey", model: "gpt-6.1-terra", weight: 1 },
+    ],
+    { openai: "exhausted", "openai-apikey": "available" },
+    { openai: { disabled: false }, "openai-apikey": { disabled: false, autoRollover: false } },
+  )).toBe("exhausted");
 });

@@ -377,8 +377,15 @@ function routeResult(
     const targetRoute = routeModelInternal(config, crossTarget, true, undefined, false, false, redirectState);
     return { ...targetRoute, routeReason: "blocked-model-redirect", credentialDomainRewrite: true };
   }
-  // Existing bare mappings remain one post-resolution, same-provider substitution.
-  const redirected = bare;
+  // Existing bare mappings remain one post-resolution, same-provider substitution; cross-provider
+  // redirects skipped because their target disables autoRollover never leak as literal model ids.
+  const bareTargetProv = bare && bare.includes("/") ? bare.slice(0, bare.indexOf("/")) : undefined;
+  const bareBlockedByRollover = !!bareTargetProv
+    && bareTargetProv !== providerName
+    && !!config
+    && hasOwnProvider(config.providers, bareTargetProv)
+    && !providerAllowsAutoRollover(config.providers[bareTargetProv]);
+  const redirected = bare && !bareBlockedByRollover ? bare : undefined;
   const effectiveModelId = redirected ?? modelId;
   const effectiveRouteReason = redirected ? "blocked-model-redirect" : routeReason;
   const codexAccountMode = providerCodexAccountMode(providerName, provider);
@@ -413,6 +420,7 @@ function comboRouteCandidates(
     const provider = config.providers[target.provider];
     const configured = provider !== undefined;
     const enabled = configured && provider.disabled !== true;
+    const autoRolloverAllowed = configured && providerAllowsAutoRollover(provider);
     const inCooldown = isComboTargetInCooldown(pick.comboId, target, now);
     const isSelected = index === pick.targetIndex;
     // The pick's `attempted` list includes the winner itself; only non-selected
@@ -421,6 +429,7 @@ function comboRouteCandidates(
     const exclusions: TraceCandidateInput["exclusions"] = [];
     if (!configured) exclusions.push({ code: "unconfigured" });
     if (configured && !enabled) exclusions.push({ code: "disabled" });
+    if (configured && enabled && !autoRolloverAllowed) exclusions.push({ code: "auto-rollover-disabled" });
     if (inCooldown) exclusions.push({ code: "cooldown" });
     if (isSelected && inCooldown) exclusions.push({ code: "selected-despite-cooldown" });
     if (!isSelected && alreadyAttempted && exclusions.length === 0) {
@@ -430,7 +439,7 @@ function comboRouteCandidates(
     return {
       provider: target.provider,
       model: target.model,
-      eligible: enabled && !inCooldown && !alreadyAttempted,
+      eligible: enabled && autoRolloverAllowed && !inCooldown && !alreadyAttempted,
       exclusions,
     };
   });

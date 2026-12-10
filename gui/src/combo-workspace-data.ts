@@ -420,12 +420,13 @@ export function providerQuotaStatesFromReports(
 export function comboQuotaState(
   targets: readonly ComboTarget[],
   providerQuotaStates: ProviderQuotaStates,
-  providers: Readonly<Record<string, { disabled?: boolean }>>,
+  providers: Readonly<Record<string, { disabled?: boolean; autoRollover?: boolean }>>,
 ): ComboQuotaState {
   const usableProviders = targets.flatMap((target) => {
     const provider = target.provider.trim();
     if (!provider || !target.model.trim()) return [];
-    if (!Object.hasOwn(providers, provider) || providers[provider]?.disabled === true) return [];
+    const entry = providers[provider];
+    if (!Object.hasOwn(providers, provider) || entry?.disabled === true || entry?.autoRollover === false) return [];
     return [provider];
   });
   if (usableProviders.length === 0) return "unknown";
@@ -444,7 +445,7 @@ export function buildComboAttention(
   options: {
     cataloguedComboIds?: ReadonlySet<string>;
     providerQuotaStates?: ProviderQuotaStates;
-    providers?: Readonly<Record<string, { disabled?: boolean }>>;
+    providers?: Readonly<Record<string, { disabled?: boolean; autoRollover?: boolean }>>;
   } = {},
 ): ComboAttentionItem[] {
   const out: ComboAttentionItem[] = [];

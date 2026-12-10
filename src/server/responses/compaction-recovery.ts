@@ -11,6 +11,7 @@ import { isRequestExecutionBudget, type RequestExecutionBudget, type SingleUseDi
 import { isNonReplayableResponse, isNonReplayableUpstreamCode, markResponseNonReplayable, TRANSIENT_RETRY_MAX_ATTEMPTS } from "../../lib/upstream-retry";
 import { isCyberPolicyCode, isTerminalRefusalCode } from "../../lib/errors";
 import { isCanonicalOpenAiForwardProvider, supportsNativeResponsesCompactEndpoint, supportsNativeResponsesCompactionTrigger } from "../../providers/openai-tiers";
+import { providerAllowsAutoRollover } from "../../providers/auto-rollover";
 import { bridgeToResponsesSSE, formatErrorResponse } from "../../bridge";
 import { buildCompactV1Output, decodeCompactionSummary, encodeCompactionSummary, extractCompactUserMessages } from "../../responses/compaction";
 import { decodeRetainedCompaction, encodeRetainedCompaction } from "../../responses/retained-compaction";
@@ -175,7 +176,7 @@ export async function runWithCompactionRecovery(
     if (!snapshot || !sourceRoute || signal.aborted || req.signal.aborted || isNonReplayableResponse(response)) return keep(response);
     let target: RouteResult;
     try { target = routeConcreteModel(config, recovery.model); } catch { return keep(response); }
-    if (!routed(target, kind) || identity(sourceRoute) === identity(target)) return keep(response);
+    if (!routed(target, kind) || !providerAllowsAutoRollover(target.provider) || identity(sourceRoute) === identity(target)) return keep(response);
     const originalModel = firstOptions.clientModelLabel ? clientFacingModelText(firstOptions.clientModelLabel)
       : firstOptions.compactionRoutingOverride?.sourceModel ?? String(snapshot.model);
     // Use the established protocol commit boundary. For runTurn streams the direct event

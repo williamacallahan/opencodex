@@ -654,7 +654,7 @@ export async function executeComboResponses(
   let boundTargetKey: string | undefined;
   let unavailableOrdinaryTarget: string | undefined;
   const targetEligible = (target: (typeof combo.targets)[number]): boolean =>
-    (!boundTargetKey || boundTargetKey === targetKey(target)) && unavailableOrdinaryTarget !== targetKey(target)
+    isAutoRolloverProviderEnabled(config.providers[target.provider]) && (!boundTargetKey || boundTargetKey === targetKey(target)) && unavailableOrdinaryTarget !== targetKey(target)
     && (!turnRebuilt || scopedRoute(target) !== undefined
       && (!rebuiltFromTarget || comboHopAllowed(rebuiltFromTarget, target))) && payloadEligible(target) && recoveryEligible(target);
   const initialNow = Date.now();
@@ -674,8 +674,8 @@ export async function executeComboResponses(
   // target must still be reachable from the primary under the current fallback policy.
   const failoverOrder = (combo.strategy ?? "failover") === "failover";
   // A target's concrete route when this caller's key may reach it; an unresolvable target is unreachable.
-  const scopedRoute = (target: (typeof combo.targets)[number]) =>
-    scopedComboTargetRoute(admissionScope, target, selector => routeConcreteModel(config, selector));
+  const scopedRoute = (target: (typeof combo.targets)[number]) => isAutoRolloverProviderEnabled(config.providers[target.provider])
+    ? scopedComboTargetRoute(admissionScope, target, selector => routeConcreteModel(config, selector)) : undefined;
   let handleOwner = comboTurnStateOwner(req.headers, body);
   let turnRebuilt = false;
   let rebuiltFromTarget: (typeof combo.targets)[number] | undefined;
@@ -716,7 +716,7 @@ export async function executeComboResponses(
   const native = nativeLunaTarget(combo, scopedRoute);
   const nativeKey = native && targetKey(native);
   const lunaCandidate = native !== undefined || combo.strategy === "failover" && combo.targets.some(target =>
-    modelHasPoolReserve(target.model) && config.providers[target.provider] && isCanonicalOpenAiForwardProvider(config.providers[target.provider]!));
+    modelHasPoolReserve(target.model) && isAutoRolloverProviderEnabled(config.providers[target.provider]) && isCanonicalOpenAiForwardProvider(config.providers[target.provider]!));
   // Name recall for readable compaction grants no right to send bound input to a replacement store.
   const projectStore = lunaCandidate || (recorded?.store && isPlainObject(body) && Array.isArray(body.input)
     && body.input.some(entry => isPlainObject(entry) && entry.type === "compaction_trigger"));

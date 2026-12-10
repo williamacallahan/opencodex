@@ -17,6 +17,7 @@ import { clientFacingModelLabel } from "../../lib/error-destination";
  * into the owner graph would close a cycle.
  */
 import type { OcxConfig } from "../../types";
+import { isAutoRolloverProviderEnabled } from "../../providers/auto-rollover";
 import type { RouteResult } from "../../router";
 import type { AdmissionModelScope } from "../admission-model-scope";
 import type { AdmissionLease } from "../../lib/admission";
@@ -272,10 +273,7 @@ export function createComboProtocolLanes(input: {
     },
     refusal: () => {
       if (!reject) return undefined;
-      const enabled = targets.filter(target => {
-        const provider = config.providers[target.provider];
-        return provider !== undefined && provider.disabled !== true;
-      });
+      const enabled = targets.filter(target => isAutoRolloverProviderEnabled(config.providers[target.provider]));
       if (enabled.length === 0) return undefined;
       const skipped = enabled.map(judge);
       if (skipped.some(verdict => verdict.skip === undefined)) return undefined;

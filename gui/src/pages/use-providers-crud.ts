@@ -2,6 +2,7 @@ import { useCallback, useRef } from "react";
 import type { TFn } from "../i18n/shared";
 import type { ProviderUpdatePatch, ProviderUpdateResult } from "../components/provider-workspace/types";
 import { apiErrorMessage, errorMessageFrom } from "../api-error";
+import { invalidateClientResource } from "../client-resource";
 import { isApiTargetCaptureCurrent, targetFetch, type ApiTargetCapture } from "../api";
 import { useRenderTargetCapture } from "../use-render-target-capture";
 
@@ -158,6 +159,7 @@ export function useProvidersCrud({
     if (!isApiTargetCaptureCurrent(capture)) return;
     notify(autoRollover ? t("prov.autoRolloverEnabled", { name }) : t("prov.autoRolloverDisabled", { name }), true);
     fetchConfig();
+    invalidateClientResource(`ocx.combos.workspace.v2:${apiBase}`);
   }, [apiBase, fetchConfig, notify, renderCapture, t]);
 
   const updateProvider = useCallback(async (
