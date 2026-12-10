@@ -62,10 +62,17 @@ export type OperatorLineVerdict =
 
 /** The prefix of the CI timing record a test prints on purpose; it must reach the job log. */
 const DELIBERATE_RECORD = /^\[test-phase\] /;
+/**
+ * The always-on stall monitor warns whenever the serving thread is held for 1 s or more. Whether a case does
+ * that depends on runner load, so neither the suite default gate nor per-file console capture fails on it;
+ * tests of the monitor itself assert the line directly.
+ */
+export const EVENT_LOOP_STALL = /^\[opencodex\] level=warn event=event_loop\.stall stall_ms=\d+ /;
 
 /** Decide whether a console line stays out of the run output (`quiet`) or prints, and whether it fails the case. */
 export function judgeOperatorLine(firstLine: string, running: RunningCase, callerPath?: string): OperatorLineVerdict {
   if (DELIBERATE_RECORD.test(firstLine)) return { kind: "print", refusal: undefined };
+  if (EVENT_LOOP_STALL.test(firstLine)) return { kind: "quiet" };
   const family = operatorLogFamilyOf(firstLine) ?? productCallerFamily(callerPath);
   if (family === undefined) {
     return { kind: "print", refusal: running.inCase ? `no operator-log family names this line: ${firstLine}` : undefined };

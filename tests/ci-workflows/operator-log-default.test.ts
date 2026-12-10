@@ -59,6 +59,13 @@ describe("operator-log default verdicts", () => {
   test("the deliberate CI timing record always reaches the job log", () => {
     expect(judgeOperatorLine("[test-phase] case=x", inCase("tests/a.test.ts"))).toEqual({ kind: "print", refusal: undefined });
   });
+
+  test("load-dependent event-loop stall warnings stay quiet even when a file has no allow-list entry", () => {
+    expect(judgeOperatorLine(
+      "[opencodex] level=warn event=event_loop.stall stall_ms=1120 max_ms=1120",
+      inCase("tests/b.test.ts"),
+    )).toEqual({ kind: "quiet" });
+  });
 });
 
 describe("operator-log allow-list fixture", () => {

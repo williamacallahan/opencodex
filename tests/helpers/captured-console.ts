@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, spyOn } from "bun:test";
 import { format } from "node:util";
+import { EVENT_LOOP_STALL } from "./operator-log-families";
 
 export type ConsoleLevel = "debug" | "log" | "info" | "warn" | "error";
 
@@ -41,12 +42,6 @@ export function captureConsoleEachTest(levels: readonly ConsoleLevel[]): Pick<Ca
   return { lines: level => current?.lines(level) ?? [] };
 }
 
-/**
- * The always-on stall monitor warns whenever the serving thread is held for 1 s or more. Whether a case does
- * that depends on the runner's load (a 50 MiB relay on Linux, real-server startup on Windows CI), so no case can
- * assert its absence; tests of the monitor itself assert the line directly.
- */
-const EVENT_LOOP_STALL = /^\[opencodex\] level=warn event=event_loop\.stall stall_ms=\d+ /;
 /** The test harness's own Windows temp-removal holder report (scripts/test-temp-lock.ts), not product output. */
 const TEST_TEMP_EBUSY = /^\[test-temp\] first EBUSY on /;
 
