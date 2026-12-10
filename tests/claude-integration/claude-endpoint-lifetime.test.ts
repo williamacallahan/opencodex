@@ -9,6 +9,11 @@ import { createEndpointCase, installEndpointHooks, ownCleanup, test, testDir } f
 
 const consoleWarnings = captureConsoleEachTest(["warn"]);
 installEndpointHooks();
+/** The rejection message, or "resolved"; bun types `.rejects.toThrow` as void, so awaiting it is flagged. */
+async function rejectionMessage(settling: Promise<unknown>): Promise<string> {
+  try { await settling; } catch (error) { return error instanceof Error ? error.message : String(error); }
+  return "resolved";
+}
 let postTeardownAssert: (() => void | Promise<void>) | undefined;
 afterEach(async () => {
   const check = postTeardownAssert;
@@ -49,7 +54,7 @@ test("endpoint stop failure attempts every owner and keeps the next-case fence c
   const owner = createEndpointCase(async () => { restored = true; });
   owner.ownServer({ stop() { throw new Error("fixture stop failed"); } });
   owner.ownServer({ stop() { secondStopped = true; } });
-  await expect(owner.close()).rejects.toThrow("endpoint shutdown failed");
+  expect(await rejectionMessage(owner.close())).toContain("endpoint shutdown failed");
   expect(secondStopped).toBe(true);
   expect(restored).toBe(false);
   expect(() => owner.assertClosed()).toThrow("did not settle");
@@ -61,7 +66,7 @@ test("endpoint drain deadline never restores a home while the body remains live"
   const owner = createEndpointCase(async () => { restored = true; }, 5);
   const body = owner.run(() => held);
   try {
-    await expect(owner.close()).rejects.toThrow("endpoint case drain timed out");
+    expect(await rejectionMessage(owner.close())).toContain("endpoint case drain timed out");
     expect(restored).toBe(false);
     expect(() => owner.assertClosed()).toThrow("did not settle");
   } finally { releaseBody(); await body; }
@@ -93,7 +98,7 @@ test("endpoint teardown joins a handle constructed after the body was aborted", 
   });
   const closing = owner.close();
   construct.resolve();
-  await expect(body).rejects.toThrow("endpoint case is closing");
+  expect(await rejectionMessage(body)).toContain("endpoint case is closing");
   expect(stops).toBe(1);
   expect(restored).toBe(false);
   stop.resolve(); await closing;
@@ -110,7 +115,7 @@ test("endpoint teardown releases a lease acquired after the body was aborted", a
     finally { bodySettled = true; }
   });
   const closing = owner.close(); acquire.resolve();
-  await expect(body).rejects.toThrow("endpoint case is closing");
+  expect(await rejectionMessage(body)).toContain("endpoint case is closing");
   await closing;
   expect(released).toBe(1);
   owner.assertClosed();
