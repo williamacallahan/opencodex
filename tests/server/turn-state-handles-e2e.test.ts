@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { codexPoolAffinityKey } from "../../src/codex/auth-context";
 import { isPlainObject } from "../../src/lib/plain-data";
@@ -270,6 +270,99 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
     try { expect(native.query("SELECT value FROM meta WHERE name='clean'").get()).toEqual({ value: 1 }); }
     finally { native.close(); }
     expect(existsSync(join(home, "codex-combo-affinity.sqlite"))).toBe(durable);
+    expect(existsSync(join(home, "codex-turn-state.sqlite"))).toBe(durable);
+  });
+
+  test("clean restart persists HTTP and WebSocket handles encrypted at rest, consumes once, and isolates callers", async () => {
+    saveFixtureConfig("0.0.0.0");
+    const server1 = startServer(0, { inspectNativeCodexOwnership });
+    let httpHandle: string | null = null;
+    let wsHandle: string | undefined;
+    try {
+      httpHandle = await httpTurn(server1, "a", "http-first");
+      expect(httpHandle).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
+      [wsHandle] = await wsTurns(server1, "a", [{ input: "ws-first" }]);
+      expect(wsHandle).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
+    } finally {
+      await server1.stop(true);
+    }
+
+    const turnStateDbPath = join(home, "codex-turn-state.sqlite");
+    expect(existsSync(turnStateDbPath)).toBe(true);
+    const rawSnapshotBytes = Buffer.concat([
+      readFileSync(turnStateDbPath),
+      ...(existsSync(`${turnStateDbPath}-wal`) ? [readFileSync(`${turnStateDbPath}-wal`)] : []),
+    ]);
+    expect(rawSnapshotBytes.includes(Buffer.from("upstream-turn-http-first"))).toBe(false);
+    expect(rawSnapshotBytes.includes(Buffer.from("upstream-turn-ws-first"))).toBe(false);
+    const snapshotDb = new Database(turnStateDbPath, { readonly: true });
+    try {
+      expect(snapshotDb.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM turn_state_handles").get()?.n).toBe(2);
+    } finally {
+      snapshotDb.close();
+    }
+
+    resetTurnStateHandlesForTests();
+    const server2 = startServer(0, { inspectNativeCodexOwnership });
+    try {
+      const afterStartDb = new Database(turnStateDbPath, { readonly: true });
+      try {
+        expect(afterStartDb.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM turn_state_handles").get()?.n).toBe(0);
+      } finally {
+        afterStartDb.close();
+      }
+      await httpTurn(server2, "a", "http-second", httpHandle!);
+      expect(forwardedTurnState(2)).toBe("upstream-turn-http-first");
+      await wsTurns(server2, "a", [{ input: "ws-second", turnState: wsHandle }]);
+      expect(forwardedTurnState(3)).toBe("upstream-turn-ws-first");
+      await httpTurn(server2, "b", "cross-caller", httpHandle!, { expectedStatus: 409 });
+      expect(sentFrames).toHaveLength(4);
+      expect(forwardedTurnState(4)).toBeUndefined();
+    } finally {
+      await server2.stop(true);
+    }
+  });
+
+  test.each(["unclean", "v1-rollback"] as const)("turn-state snapshot is discarded on %s without breaking v1 affinity schema", async scenario => {
+    saveFixtureConfig("0.0.0.0");
+    const server1 = startServer(0, { inspectNativeCodexOwnership });
+    let handle: string | null = null;
+    try {
+      handle = await httpTurn(server1, "a", "crash-first");
+      expect(handle).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
+    } finally {
+      await server1.stop(true);
+    }
+
+    const affinityDb = new Database(join(home, "codex-affinity.sqlite"));
+    try {
+      expect(affinityDb.query("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(affinityDb.query("SELECT name FROM sqlite_master ORDER BY name").values().flat()).toEqual([
+        "issuers", "meta", "sqlite_autoindex_issuers_1", "sqlite_autoindex_meta_1", "sqlite_autoindex_threads_1", "threads",
+      ]);
+      affinityDb.exec("BEGIN IMMEDIATE; UPDATE meta SET value=0 WHERE name='clean'; COMMIT");
+      if (scenario === "v1-rollback") {
+        affinityDb.exec("BEGIN IMMEDIATE; UPDATE meta SET value=1 WHERE name='clean'; COMMIT");
+      }
+    } finally {
+      affinityDb.close();
+    }
+
+    resetTurnStateHandlesForTests();
+    const server2 = startServer(0, { inspectNativeCodexOwnership });
+    try {
+      const turnStateDb = new Database(join(home, "codex-turn-state.sqlite"), { readonly: true });
+      try {
+        expect(turnStateDb.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM turn_state_handles").get()?.n).toBe(0);
+      } finally {
+        turnStateDb.close();
+      }
+      await httpTurn(server2, "a", "after-crash", handle!, { expectedStatus: 409 });
+      expect(sentFrames).toHaveLength(1);
+      expect(forwardedTurnState(1)).toBeUndefined();
+    } finally {
+      await server2.stop(true);
+    }
   });
 
   test("a native-issued handle reaches neither carrier on a keyed relay send", async () => {
@@ -530,6 +623,94 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       clearThreadAccountMap();
       await httpServer.stop(true);
       await settleBackgroundWork();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("clean restart preserves advisory turn-state tokens encrypted at rest", async () => {
+    saveFixtureConfig();
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const httpCfg = loadConfig();
+    httpCfg.websockets = false;
+    httpCfg.codexRoutingStrategy = "manual";
+    httpCfg.activeCodexAccountId = "seat-a";
+    httpCfg.codexAccounts = [
+      { id: "seat-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
+    ];
+    httpCfg.claudeCode = { ...(httpCfg.claudeCode ?? {}), modelMap: { "claude-sonnet-4-6": "openai/gpt-5.5" } };
+    httpCfg.providers.openai = {
+      adapter: "openai-responses",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      authMode: "forward",
+      codexAccountMode: "pool",
+      models: ["gpt-5.5"],
+      upstreamWebsocket: false,
+    };
+    saveConfig(httpCfg);
+    saveCodexAccountCredential("seat-a", {
+      accessToken: fakeChatGptJwt({ chatgpt_account_id: "acct-a", exp }),
+      refreshToken: "ra",
+      expiresAt: exp * 1000,
+      chatgptAccountId: "acct-a",
+    });
+    clearThreadAccountMap();
+    globalThis.WebSocket = RealWebSocket;
+    const originalFetch = globalThis.fetch;
+    const seenHeaders: Array<{ url: string; turnState: string | null }> = [];
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(input instanceof Request ? input.url : input);
+      if (target.startsWith("http://")) return originalFetch(input, init);
+      if (target !== "https://chatgpt.com/backend-api/codex/responses") {
+        return new Response("unexpected external fetch in advisory restart fixture", { status: 503 });
+      }
+      const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+      seenHeaders.push({ url: target, turnState: headers.get("x-codex-turn-state") });
+      const sse = [
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_adv","object":"response","status":"in_progress","output":[]}}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_adv","object":"response","model":"gpt-5.5","status":"completed","output":[]}}\n\n',
+      ].join("");
+      return new Response(sse, { headers: { "content-type": "text/event-stream", "x-codex-turn-state": `advisory-secret-${seenHeaders.length}` } });
+    }, { preconnect() {} });
+    const postHttp = async (server: { url: URL }, content: string) => {
+      const res = await originalFetch(new URL("/v1/messages", server.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": KEYS.a, "x-opencodex-api-key": KEYS.a, "session-id": "claude-restart-1" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 64, stream: true, messages: [{ role: "user", content }] }),
+      });
+      expect(res.status).toBe(200);
+      await res.text();
+    };
+    try {
+      const server1 = startServer(0, { inspectNativeCodexOwnership });
+      try {
+        await postHttp(server1, "first");
+      } finally {
+        await server1.stop(true);
+      }
+      const turnStateDbPath = join(home, "codex-turn-state.sqlite");
+      expect(existsSync(turnStateDbPath)).toBe(true);
+      const rawBytes = Buffer.concat([
+        readFileSync(turnStateDbPath),
+        ...(existsSync(`${turnStateDbPath}-wal`) ? [readFileSync(`${turnStateDbPath}-wal`)] : []),
+      ]);
+      expect(rawBytes.includes(Buffer.from("advisory-secret-1"))).toBe(false);
+      resetTurnStateHandlesForTests();
+      const server2 = startServer(0, { inspectNativeCodexOwnership });
+      try {
+        await postHttp(server2, "second");
+      } finally {
+        await server2.stop(true);
+      }
+      expect(seenHeaders).toEqual([
+        { url: "https://chatgpt.com/backend-api/codex/responses", turnState: null },
+        { url: "https://chatgpt.com/backend-api/codex/responses", turnState: "advisory-secret-1" },
+      ]);
+    } finally {
+      clearThreadAccountMap();
+      await settleBackgroundWork();
+      clearCodexQuotaPrimeState();
+      resetPoolQuotaAttemptsForTests();
+      clearAccountQuota();
       globalThis.fetch = originalFetch;
     }
   });

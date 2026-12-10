@@ -1,4 +1,6 @@
-import { requiredTurnStateOwner } from "../turn-state-handles";
+import { requiredTurnStateOwner, TURN_STATE_HEADER } from "../turn-state-handles";
+import { isUnavailableTurnOwner } from "../../codex/account-cooldown-response";
+import { portUnavailableLunaTurn } from "./combo-luna-legs";
 import { markResponseNonReplayable } from "../../lib/upstream-retry";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
 import { inputAdmissionRefusalMessage } from "./input-admission";
@@ -44,6 +46,7 @@ import {
   conversationIdFromResponsesRequest,
   assignNativeLogConversationId,
   fillHermesLogConversationFallback,
+  linkRequestSessionLane,
   nativeLogConversationIdFromHeaders,
   sessionIdHeaderFromRequest,
   reasoningReplayConversationIdFromResponsesRequest,
@@ -251,7 +254,8 @@ export async function prepareResponsesRequest(
   admissionState: ResponsesAdmissionState,
   requestDispatchers: ResponsesDispatchers,
 ) {
-  const { options, config, req, logCtx } = requestContext;
+  let { req } = requestContext;
+  const { options, config, logCtx } = requestContext;
   const policyScope = options.policyRequestScope ?? { triedDestinations: new Set<string>() };
   const concreteSelection = options.comboAttempt || options.policyFallbackCandidate !== undefined;
 
@@ -1715,6 +1719,7 @@ export async function prepareResponsesRequest(
   let callerAuthHeaders: Headers;
   const owner = route.codexAccountMode === "pool" && isCanonicalOpenAiForwardProvider(route.provider)
     ? requiredTurnStateOwner(route.providerName, req.headers, parsed._rawBody) : undefined;
+  let activeOwner = owner;
   {
     // #4778: uploaded files are scoped to the account that issued them, so a conversation
     // carrying live references must retain its binding across a voluntary quota move. Answered
@@ -1727,17 +1732,52 @@ export async function prepareResponsesRequest(
       options,
       credentialDomainWasRewritten,
       conversationCarriesUploadedFiles(parsed._rawBody),
-      owner,
+      activeOwner,
       carriesAccountBoundTurnState(req.headers, parsed._rawBody),
     );
-    if (!finalAuth.ok) {
-      if (owner) markResponseNonReplayable(finalAuth.response);
-      return finalAuth.response;
+    let resolvedAuth = finalAuth;
+    if (!resolvedAuth.ok && activeOwner && isUnavailableTurnOwner(resolvedAuth.response)
+      && !options.comboAttempt && (options.sendBudget?.used ?? 0) === 0
+      && (options.inboundWire ?? "responses") === "responses"
+      && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride
+      && !parsed._previousResponseInputExpanded
+      && (!activeOwner.hasLiveHandle() || activeOwner.permitsCallerProvider())
+      && !hasUnreadableEncryptedAgentTask((parsed._rawBody as { input?: unknown } | undefined)?.input)) {
+      const fresh = portUnavailableLunaTurn(parsed._rawBody, req.headers);
+      if (fresh !== undefined) {
+        const freshHeaders = new Headers(req.headers);
+        freshHeaders.delete(TURN_STATE_HEADER);
+        const rebuiltReq = new Request(req.url, { method: req.method, headers: freshHeaders, signal: req.signal });
+        linkRequestSessionLane(req, rebuiltReq);
+        const retryAuth = await resolveResponsesCodexAuth(
+          rebuiltReq,
+          config,
+          route,
+          options,
+          credentialDomainWasRewritten,
+          conversationCarriesUploadedFiles(fresh),
+          undefined,
+          false,
+        );
+        if (!retryAuth.ok) return retryAuth.response;
+        resolvedAuth = retryAuth;
+        activeOwner = undefined;
+        requestContext.req = rebuiltReq;
+        req = rebuiltReq;
+        parsed._rawBody = fresh;
+        parsed._stripReasoningEncryptedContent = true;
+        delete parsed._ownedNativeReasoningBlobs;
+        parsed._dropForeignReasoningItemIds = true;
+      }
     }
-    admissionState.authCtx = finalAuth.authCtx;
-    selectedForwardHeaders = withClaudeNativeSession(finalAuth.headers, route.provider, options.claudeNativeSessionId);
-    callerAuthHeaders = withClaudeNativeSession(finalAuth.callerAuthHeaders, route.provider, options.claudeNativeSessionId);
-    substituteMainCredential = finalAuth.substituteMainCredential;
+    if (!resolvedAuth.ok) {
+      if (activeOwner) markResponseNonReplayable(resolvedAuth.response);
+      return resolvedAuth.response;
+    }
+    admissionState.authCtx = resolvedAuth.authCtx;
+    selectedForwardHeaders = withClaudeNativeSession(resolvedAuth.headers, route.provider, options.claudeNativeSessionId);
+    callerAuthHeaders = withClaudeNativeSession(resolvedAuth.callerAuthHeaders, route.provider, options.claudeNativeSessionId);
+    substituteMainCredential = resolvedAuth.substituteMainCredential;
   }
 
   try {
@@ -1782,7 +1822,7 @@ export async function prepareResponsesRequest(
       applyAccountChangeConversationStateScrub({
         body: parsed._rawBody,
         headers: selectedForwardHeaders,
-        verifiedTurnStateHandles: owner?.handles,
+        verifiedTurnStateHandles: activeOwner?.handles,
         parsed,
         preserveReasoningEncryptedContent: isCanonicalOpenAiForwardProvider(route.provider)
           && parsed._nativeReasoningRetention?.accountSwitch === true,

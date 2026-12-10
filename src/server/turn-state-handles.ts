@@ -1,4 +1,5 @@
 import { decodeJwtPayload } from "../oauth/chatgpt-shared";
+import { registerTurnStateSnapshot } from "../codex/routing/thread-affinity-store";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -36,6 +37,61 @@ const byHandle = new Map<string, Entry>();
 const byBoundValue = new Map<string, string>();
 const byAdvisoryKey = new Map<string, Entry>();
 
+function setHandleEntry(handle: string, entry: Entry): void {
+  byHandle.delete(handle);
+  byHandle.set(handle, entry);
+  byBoundValue.set(boundKey(entry), handle);
+  while (byHandle.size > MAX_HANDLES) {
+    const [oldest, evicted] = byHandle.entries().next().value as [string, Entry];
+    byHandle.delete(oldest);
+    if (byBoundValue.get(boundKey(evicted)) === oldest) byBoundValue.delete(boundKey(evicted));
+  }
+}
+
+function setAdvisoryEntry(key: string, entry: Entry): void {
+  byAdvisoryKey.delete(key);
+  byAdvisoryKey.set(key, entry);
+  while (byAdvisoryKey.size > MAX_HANDLES) {
+    const oldest = byAdvisoryKey.keys().next().value;
+    if (oldest === undefined) break;
+    byAdvisoryKey.delete(oldest);
+  }
+}
+
+registerTurnStateSnapshot({
+  *handles() {
+    const now = Date.now();
+    for (const [key, entry] of byHandle) {
+      if (entry.expiresAt > now) yield { key, value: entry.value, binding: entry.binding, expiresAt: entry.expiresAt };
+    }
+  },
+  *advisory() {
+    const now = Date.now();
+    for (const [key, entry] of byAdvisoryKey) {
+      if (entry.expiresAt > now) yield { key, value: entry.value, binding: entry.binding, expiresAt: entry.expiresAt };
+    }
+  },
+  restore({ handles, advisory }) {
+    const now = Date.now();
+    for (const row of handles) {
+      if (!HANDLE.test(row.key) || !row.binding || row.value.startsWith(HANDLE_PREFIX)
+        || !TURN_STATE_VALUE.test(row.value) || !Number.isSafeInteger(row.expiresAt)
+        || row.expiresAt <= now || row.expiresAt > now + HANDLE_TTL_MS) continue;
+      if (live(row.key, now)) continue;
+      setHandleEntry(row.key, { value: row.value, binding: row.binding, expiresAt: row.expiresAt });
+    }
+    for (const row of advisory) {
+      if (!row.key || !row.binding || !row.key.endsWith(`\0${row.binding}`)
+        || row.key.length <= row.binding.length + 1 || row.value.startsWith(HANDLE_PREFIX)
+        || !TURN_STATE_VALUE.test(row.value) || !Number.isSafeInteger(row.expiresAt)
+        || row.expiresAt <= now || row.expiresAt > now + HANDLE_TTL_MS) continue;
+      const existing = byAdvisoryKey.get(row.key);
+      if (existing && existing.expiresAt > now) continue;
+      setAdvisoryEntry(row.key, { value: row.value, binding: row.binding, expiresAt: row.expiresAt });
+    }
+  },
+});
+
 // The admitted caller of the request being served. Admission records it; the provider fetch reads it.
 type CallerScope = { caller?: string; owner?: ComboTurnStateOwner; advisoryTurnStateKey?: string };
 const callerScope = new AsyncLocalStorage<CallerScope>();
@@ -62,14 +118,7 @@ export function rememberAdvisoryTurnState(
   now = Date.now(),
 ): void {
   if (!advisoryKey || !binding || value.startsWith(HANDLE_PREFIX) || !TURN_STATE_VALUE.test(value)) return;
-  const key = advisoryCompoundKey(advisoryKey, binding);
-  byAdvisoryKey.delete(key);
-  byAdvisoryKey.set(key, { value, binding, expiresAt: now + HANDLE_TTL_MS });
-  while (byAdvisoryKey.size > MAX_HANDLES) {
-    const oldest = byAdvisoryKey.keys().next().value;
-    if (oldest === undefined) break;
-    byAdvisoryKey.delete(oldest);
-  }
+  setAdvisoryEntry(advisoryCompoundKey(advisoryKey, binding), { value, binding, expiresAt: now + HANDLE_TTL_MS });
 }
 
 /** Look up a remembered advisory turn-state token; mismatches and expirations miss silently. */
@@ -182,6 +231,14 @@ export function requiredTurnStateOwner(providerName: string, headers: Headers, b
 function ownerForHandles(providerName: string, handles: string[], caller: string) {
   const matches = (binding: string) => handles.every(handle => live(handle, Date.now())?.binding === binding);
   return {
+    hasLiveHandle: () => handles.some(handle => live(handle, Date.now()) !== undefined),
+    permitsCallerProvider: () => {
+      const now = Date.now();
+      const binding = live(handles[0]!, now)?.binding;
+      return binding !== undefined
+        && binding.startsWith(routePrefix(caller, providerName))
+        && handles.every(handle => live(handle, now)?.binding === binding);
+    },
     matchesCredential: (credential: { chatgptAccountId: string; accessToken: string }) =>
       matches(accountBinding(caller, providerName, credential.chatgptAccountId, `Bearer ${credential.accessToken}`)),
     assertHeaders(selected: Headers): void {
@@ -221,13 +278,7 @@ export function issueTurnStateHandle(value: string, binding: string, now = Date.
   const existing = byBoundValue.get(key);
   if (existing && live(existing, now)) return existing;
   const handle = randomHandle();
-  byHandle.set(handle, { value, binding, expiresAt: now + HANDLE_TTL_MS });
-  byBoundValue.set(key, handle);
-  while (byHandle.size > MAX_HANDLES) {
-    const [oldest, entry] = byHandle.entries().next().value as [string, Entry];
-    byHandle.delete(oldest);
-    if (byBoundValue.get(boundKey(entry)) === oldest) byBoundValue.delete(boundKey(entry));
-  }
+  setHandleEntry(handle, { value, binding, expiresAt: now + HANDLE_TTL_MS });
   return handle;
 }
 

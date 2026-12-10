@@ -155,18 +155,20 @@ later requests of the turn, and on the WebSocket upgrade, to keep the turn on on
 `src/server/turn-state-handles.ts` issues a random handle (`ocx-ts-` and 32 hex digits) per token and
 binds it to the send that received the token: a digest of the admitted caller (configured key id,
 environment principal or loopback), the provider name and the outbound account (the ChatGPT account id,
-or the outbound credential when there is none). The mapping lives in process memory (bounded to 4096
-entries, six-hour expiry). Each request and each WebSocket `response.create` frame runs in its own caller
-scope (`runTurnStateCallerScope`, opened by the server's `fetch` wrapper and the frame handler), which
-`admissionFields` in `src/server/auth-cors.ts` fills. A handle is redeemed only at the physical send in
-`src/server/responses/fetch-helpers.ts`, after admission and routing: the outbound header and
-`client_metadata["x-codex-turn-state"]` map back to the token when the send's binding matches, and are
-removed otherwise, with the fixed service-log flag `turn_state_binding_mismatch` for a mismatch. The WS
-upstream receives the same binding on its init, and the exchange issues handles with it; without a
-binding a token is dropped. Handles, tokens and bindings are never logged; a value that is not a handle
-passes unchanged.
+or the outbound credential when there is none). The mapping stays bounded in process memory (4096
+entries, six-hour expiry) and snapshots across clean proxy restarts into `codex-turn-state.sqlite`
+encrypted at rest under `meta.secret` (AES-256-GCM with per-row generation/binding AAD, consumed once on
+startup and discarded on crash or v1 rollback). Each request and each WebSocket `response.create` frame
+runs in its own caller scope (`runTurnStateCallerScope`, opened by the server's `fetch` wrapper and the
+frame handler), which `admissionFields` in `src/server/auth-cors.ts` fills. A handle is redeemed only
+at the physical send in `src/server/responses/fetch-helpers.ts`, after admission and routing: the
+outbound header and `client_metadata["x-codex-turn-state"]` map back to the token when the send's binding
+matches, and are removed otherwise, with the fixed service-log flag `turn_state_binding_mismatch` for a
+mismatch. The WS upstream receives the same binding on its init, and the exchange issues handles with it;
+without a binding a token is dropped. Handles, tokens and bindings are never logged; a value that is not
+a handle passes unchanged.
 
-Non-Responses routes (`/v1/messages`, `/v1/chat/completions`, etc., when `(options.inboundWire ?? "responses") !== "responses"` and `!options.internalDecisionCall`) cannot rely on client-side echo of `x-codex-turn-state`. `handleResponses` binds the translated transcript key in `withAdvisoryTurnStateKey` (`byAdvisoryKey` in `src/server/turn-state-handles.ts`), `fetch-helpers.ts` / `codex-ws-exchange.ts` record the token only after a committed `200` exchange completes cleanly, and `withAdvisoryTurnState` injects it onto canonical Codex upstream requests only when `(caller, provider, account)` still matches and misses silently otherwise. Native `/v1/responses` keeps `advisoryTurnStateKey` unset.
+Non-Responses routes (`/v1/messages`, `/v1/chat/completions`, etc., when `(options.inboundWire ?? "responses") !== "responses"` and `!options.internalDecisionCall`) cannot rely on client-side echo of `x-codex-turn-state`. `handleResponses` binds the translated transcript key in `withAdvisoryTurnStateKey` (`byAdvisoryKey` in `src/server/turn-state-handles.ts`, also included in the encrypted clean-restart snapshot), `fetch-helpers.ts` / `codex-ws-exchange.ts` record the token only after a committed `200` exchange completes cleanly, and `withAdvisoryTurnState` injects it onto canonical Codex upstream requests only when `(caller, provider, account)` still matches and misses silently otherwise. Native `/v1/responses` keeps `advisoryTurnStateKey` unset.
 
 `codex-ws-metadata.ts` checks the raw byte budget first, then keeps only normalized values. It rebuilds
 the native `codex.rate_limits` frame field by field: known limit ids (`codex`, `codex_bengalfox`), a

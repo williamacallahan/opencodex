@@ -126,6 +126,39 @@ describe("turn-state handles", () => {
     expect(lookupAdvisoryTurnState("thread-shared", "binding-b", now + 100)).toBe("state-beta");
     expect(lookupAdvisoryTurnState("thread-shared", "binding-c", now + 100)).toBeUndefined();
   });
+
+  test("requiredTurnStateOwner distinguishes live same-caller handles from cross-caller, wrong-provider, and expired handles", () => {
+    const ownedHeaders = new Headers({ "chatgpt-account-id": "acct-a", authorization: "Bearer token-a" });
+    const liveHandle = runTurnStateCallerScope(() => {
+      noteTurnStateCaller({ kind: "configured", contextPrincipalId: "principal-a" });
+      return issueTurnStateHandle(UPSTREAM_TOKEN, turnStateBinding("openai", ownedHeaders));
+    });
+    const staleHandle = issueTurnStateHandle("expired-upstream-token", "expired-binding", Date.now() - 7 * 60 * 60 * 1000);
+    const sameCaller = runTurnStateCallerScope(() => {
+      noteTurnStateCaller({ kind: "configured", contextPrincipalId: "principal-a" });
+      return requiredTurnStateOwner("openai", new Headers({ [TURN_STATE_HEADER]: liveHandle }), {});
+    })!;
+    expect(sameCaller.hasLiveHandle()).toBe(true);
+    expect(sameCaller.permitsCallerProvider()).toBe(true);
+
+    const wrongProvider = runTurnStateCallerScope(() => {
+      noteTurnStateCaller({ kind: "configured", contextPrincipalId: "principal-a" });
+      return requiredTurnStateOwner("other", new Headers({ [TURN_STATE_HEADER]: liveHandle }), {});
+    })!;
+    expect(wrongProvider.hasLiveHandle()).toBe(true);
+    expect(wrongProvider.permitsCallerProvider()).toBe(false);
+
+    const crossCaller = runTurnStateCallerScope(() => {
+      noteTurnStateCaller({ kind: "configured", contextPrincipalId: "principal-b" });
+      return requiredTurnStateOwner("openai", new Headers({ [TURN_STATE_HEADER]: liveHandle }), {});
+    })!;
+    expect(crossCaller.hasLiveHandle()).toBe(true);
+    expect(crossCaller.permitsCallerProvider()).toBe(false);
+
+    const expiredOwner = requiredTurnStateOwner("openai", new Headers({ [TURN_STATE_HEADER]: staleHandle }), {})!;
+    expect(expiredOwner.hasLiveHandle()).toBe(false);
+    expect(expiredOwner.permitsCallerProvider()).toBe(false);
+  });
 });
 
 describe("the server redeems a handle only for the same caller, provider and account", () => {

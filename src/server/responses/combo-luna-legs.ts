@@ -21,7 +21,9 @@ import { sanitizeReasoningInputContent } from "../../adapters/openai-responses/r
 import { CODEX_TURN_STATE_HEADER } from "../../codex/forward-transport-headers";
 import { isPlainObject } from "../../lib/plain-data";
 import { canPortConversationState, collectConversationStateCarriers, type PortabilityDenial } from "./account-change-state";
-import { tailAgentMessageIndex } from "./encrypted-payload";
+import { hasUnreadableEncryptedAgentTask, stripAgentMessageCiphertextCopyOnWrite, tailAgentMessageIndex } from "./encrypted-payload";
+import { decodeCompactionSummary, encodeCompactionSummary, isCompactionItemType } from "../../responses/compaction";
+import { decodeRetainedCompaction } from "../../responses/retained-compaction";
 
 type Combo = NonNullable<ReturnType<typeof getCombo>>;
 type ComboTarget = Combo["targets"][number];
@@ -106,9 +108,11 @@ export function hasOrphanToolResult(input: unknown[]): boolean {
   const calls = new Set<string>();
   for (const item of input) {
     if (!isPlainObject(item)) continue;
-    if (item.type === "function_call" || item.type === "custom_tool_call" || item.type === "local_shell_call") {
+    if (item.type === "function_call" || item.type === "custom_tool_call"
+      || item.type === "local_shell_call" || item.type === "tool_search_call") {
       if (typeof item.call_id === "string") calls.add(item.call_id);
-    } else if ((item.type === "function_call_output" || item.type === "custom_tool_call_output")
+    } else if ((item.type === "function_call_output" || item.type === "custom_tool_call_output"
+      || item.type === "local_shell_call_output" || item.type === "tool_search_output")
       && typeof item.call_id === "string" && !calls.has(item.call_id)) return true;
   }
   return false;
@@ -134,37 +138,120 @@ export function portSpentLunaReasoning(body: unknown, expanded: boolean, headers
   return replay.kind === "portable" ? replay.body : undefined;
 }
 
+const MAX_STATELESS_TOOLS = 4096;
+const MAX_STATELESS_TOOL_DEPTH = 4;
+const STATELESS_BUILTIN_TOOLS = new Set(["tool_search", "web_search", "web_search_preview", "local_shell", "shell", "apply_patch"]);
+const CALL_EXPECTED_OUTPUTS = new Map<string, readonly string[]>([
+  ["function_call", ["function_call_output"]],
+  ["custom_tool_call", ["custom_tool_call_output"]],
+  ["local_shell_call", ["local_shell_call_output", "function_call_output"]],
+  ["tool_search_call", ["tool_search_output"]],
+]);
+const OUTPUT_ITEM_TYPES = new Set(["function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_output"]);
+
+function portableStatelessTools(tools: unknown, budget = { remaining: MAX_STATELESS_TOOLS }, depth = 0): boolean {
+  if (!Array.isArray(tools) || depth > MAX_STATELESS_TOOL_DEPTH) return false;
+  return tools.every(tool => {
+    budget.remaining -= 1;
+    if (budget.remaining < 0 || !isPlainObject(tool) || typeof tool.type !== "string") return false;
+    if (tool.type === "function" || tool.type === "custom") {
+      return typeof tool.name === "string" && tool.name.trim().length > 0 && tool.file_id == null;
+    }
+    if (tool.type === "namespace") {
+      return typeof tool.name === "string" && tool.name.trim().length > 0
+        && portableStatelessTools(tool.tools, budget, depth + 1);
+    }
+    if (!STATELESS_BUILTIN_TOOLS.has(tool.type)) return false;
+    if (tool.file_id != null || tool.vector_store_ids != null || tool.container != null) return false;
+    return tool.type !== "tool_search" || tool.execution === undefined || tool.execution === "client";
+  });
+}
+
+function inlineStatelessParts(parts: unknown): boolean {
+  return Array.isArray(parts) && parts.every(part => isPlainObject(part)
+    && (((part.type === "input_text" || part.type === "output_text" || part.type === "text")
+        && typeof part.text === "string" && part.encrypted_content == null)
+      || (part.type === "refusal" && typeof part.refusal === "string")
+      || (part.type === "input_image" && typeof part.image_url === "string"
+        && part.image_url.startsWith("data:image/") && part.file_id == null)));
+}
+
+function hasInlinePromptText(content: unknown): boolean {
+  return typeof content === "string" ? content.trim().length > 0
+    : Array.isArray(content) && content.some(part => isPlainObject(part)
+      && (part.type === "input_text" || part.type === "text")
+      && typeof part.text === "string" && part.text.trim().length > 0);
+}
+
+function isPortableStatelessCompaction(item: Record<string, unknown>): boolean {
+  const encrypted = item.encrypted_content;
+  if (typeof encrypted !== "string" || !encrypted) return false;
+  if (decodeRetainedCompaction(encrypted)) return true;
+  const summary = decodeCompactionSummary(encrypted);
+  return summary !== null && summary.length > 0 && encodeCompactionSummary(summary) === encrypted;
+}
+
 /** Only a self-contained, non-storing transcript can replace an unavailable turn owner. */
 export function portUnavailableLunaTurn(body: unknown, headers: Headers): unknown | undefined {
-  if (!isPlainObject(body) || body.store !== false || body.previous_response_id != null || body.background === true
+  if (!isPlainObject(body) || body.store !== false || body.previous_response_id != null
+    || body.conversation != null || body.prompt != null || body.background === true
     || Object.hasOwn(body, "stream_id") || !Array.isArray(body.input)) return;
-  const clientTools = (tools: unknown) => Array.isArray(tools) && tools.every(tool => isPlainObject(tool)
-    && (tool.type === "function" || tool.type === "custom") && typeof tool.name === "string" && tool.name.trim());
-  if (body.tools != null && !clientTools(body.tools)) return;
-  const inlineParts = (parts: unknown) => Array.isArray(parts) && parts.every(part => isPlainObject(part)
-    && ((part.type === "input_text" || part.type === "output_text") && typeof part.text === "string"
-      || part.type === "refusal" && typeof part.refusal === "string"
-      || part.type === "input_image" && typeof part.image_url === "string" && part.image_url.startsWith("data:image/")));
-  const calls = new Map<string, string>();
+  const toolBudget = { remaining: MAX_STATELESS_TOOLS };
+  if (body.tools != null && !portableStatelessTools(body.tools, toolBudget)) return;
+  const calls = new Map<string, readonly string[] | "completed">();
   let hasUserInput = false;
   for (const item of body.input) {
-    if (!isPlainObject(item)) return;
-    if (item.type === "function_call" || item.type === "custom_tool_call") {
-      if (typeof item.call_id !== "string" || !item.call_id.trim() || calls.has(item.call_id) || typeof item.name !== "string"
-        || !item.name.trim() || typeof (item.type === "function_call" ? item.arguments : item.input) !== "string") return;
-      calls.set(item.call_id, `${item.type}_output`);
-    } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
-      if (typeof item.call_id !== "string" || calls.get(item.call_id) !== item.type
-        || (typeof item.output !== "string" && !inlineParts(item.output))) return;
+    if (!isPlainObject(item) || item.file_id != null || Array.isArray(item.file_ids)) return;
+    const expectedOutputs = typeof item.type === "string" ? CALL_EXPECTED_OUTPUTS.get(item.type) : undefined;
+    if (expectedOutputs) {
+      if (item.type === "tool_search_call") {
+        if (item.encrypted_content != null || (item.execution !== undefined && item.execution !== "client")) return;
+        if (typeof item.call_id !== "string" || !item.call_id.trim() || calls.has(item.call_id)) return;
+        calls.set(item.call_id, expectedOutputs);
+        continue;
+      }
+      if (typeof item.call_id !== "string" || !item.call_id.trim() || calls.has(item.call_id)) return;
+      if (item.type === "local_shell_call") {
+        if (!isPlainObject(item.action)) return;
+      } else {
+        const payload = item.type === "function_call" ? item.arguments : item.input;
+        if (typeof item.name !== "string" || !item.name.trim() || typeof payload !== "string") return;
+      }
+      calls.set(item.call_id, expectedOutputs);
+    } else if (typeof item.type === "string" && OUTPUT_ITEM_TYPES.has(item.type)) {
+      if (item.type === "tool_search_output") {
+        if (item.encrypted_content != null || (item.execution !== undefined && item.execution !== "client")) return;
+        if (item.tools != null && !portableStatelessTools(item.tools, toolBudget)) return;
+        if (item.output != null && typeof item.output !== "string" && !inlineStatelessParts(item.output)) return;
+        if (item.tools == null && item.output == null) return;
+        if (typeof item.call_id !== "string") return;
+        const expected = calls.get(item.call_id);
+        if (!Array.isArray(expected) || !expected.includes(item.type)) return;
+        calls.set(item.call_id, "completed");
+        continue;
+      }
+      if (typeof item.call_id !== "string") return;
+      const expected = calls.get(item.call_id);
+      if (!Array.isArray(expected) || !expected.includes(item.type)
+        || (typeof item.output !== "string" && !inlineStatelessParts(item.output))) return;
       calls.set(item.call_id, "completed");
     } else if (item.type === undefined || item.type === "message") {
-      if (typeof item.content !== "string" && !inlineParts(item.content)) return;
-      if (item.role === "user" && (typeof item.content === "string" ? item.content.trim()
-        : Array.isArray(item.content) && item.content.some(part => isPlainObject(part) && part.type === "input_text"
-          && typeof part.text === "string" && part.text.trim()))) hasUserInput = true;
+      if (item.encrypted_content != null || (typeof item.content !== "string" && !inlineStatelessParts(item.content))) return;
+      if (item.role === "user" && hasInlinePromptText(item.content)) hasUserInput = true;
+    } else if (item.type === "agent_message") {
+      if (item.encrypted_content != null
+        || (typeof item.content !== "string" && !inlineStatelessParts(item.content))
+        || (Array.isArray(item.content) && item.content.some(part => isPlainObject(part) && part.type === "output_text"))
+        || hasUnreadableEncryptedAgentTask([item])
+        || stripAgentMessageCiphertextCopyOnWrite([item]).count > 0) return;
+      if (hasInlinePromptText(item.content)) hasUserInput = true;
     } else if (item.type === "additional_tools") {
       // Append-only tool loading declares client tools inside `input`; a bundle holds no server state.
-      if (item.role !== "developer" || !clientTools(item.tools)) return;
+      if (item.role !== "developer" || !portableStatelessTools(item.tools, toolBudget)) return;
+    } else if (item.type === "web_search_call") {
+      if (item.status === "in_progress" || item.encrypted_content != null) return;
+    } else if (isCompactionItemType(item.type)) {
+      if (!isPortableStatelessCompaction(item)) return;
     } else if (item.type !== "reasoning") return;
   }
   if (!hasUserInput || [...calls.values()].some(state => state !== "completed")) return;
@@ -303,6 +390,19 @@ export async function portLunaConversationTarget(args: {
       includedOnly: !reserveSeatOffered && hasIncludedPoolSeat(args.config, at), retryReserve: true, lunaStage: "done" };
   }
 
+  const fromRoute = nativeKey === undefined && args.noOwnerSend && !args.forbidSameTarget && !args.isPreDispatch
+    ? args.scopedRoute(args.fromTarget) : undefined;
+  if (fromRoute?.codexAccountMode === "pool" && !fromRoute.codexAccountId && isCanonicalOpenAiForwardProvider(fromRoute.provider)
+    && !isComboTargetInCooldown(args.comboId, args.fromTarget, args.now)
+    && getEligiblePoolAccounts(args.config, undefined, Date.now(), "shared").length > 0) {
+    const poolRetry = await args.pickTarget({
+      allowCooldownReprobe: false,
+      eligible: target => targetKey(target) === fromKey && args.eligible(target),
+    });
+    if (args.aborted?.()) return null;
+    if (poolRetry) return { pick: poolRetry, plan: undefined, reserveOnly: false, retryReserve: true, lunaStage: "off" };
+  }
+
   const relayKey = plan?.relayKey;
   const relayTarget = relayKey ? args.combo.targets.find(target => targetKey(target) === relayKey) : undefined;
   const canUseRelay = relayTarget !== undefined
@@ -364,11 +464,12 @@ export async function portCoolingLunaOwnerBeforeDispatch(args: {
   prepareReplayEligibility: () => void;
   aborted: () => boolean;
   now: number;
-}): Promise<{ pick: ComboPick; plan: LunaReserveLegPlan | undefined; reserveOnly: boolean; lunaStage: "off" | "reserve" | "relay" | "done" } | null> {
+}): Promise<{ pick: ComboPick; plan: LunaReserveLegPlan | undefined; reserveOnly: boolean; includedOnly?: boolean; retryReserve: boolean; lunaStage: "off" | "reserve" | "relay" | "done" } | null> {
+  const targetOwner = args.owner ?? args.combo.targets.find(target => targetKey(target) === args.ownerKey);
   const coolingOwner = coolingLunaOwnerTarget(args.config, args.comboId, args.ownerKey, args.now)
-    ?? (args.owner && !args.config.providers[args.owner.provider]?.disabled && args.ownerKey === targetKey(args.owner)
-      && (isComboTargetInCooldown(args.comboId, args.owner) || comboTargetSkipTrigger(args.config, args.owner) === "quota_exhausted")
-      ? args.owner : undefined);
+    ?? (targetOwner && !args.config.providers[targetOwner.provider]?.disabled && args.ownerKey === targetKey(targetOwner)
+      && (isComboTargetInCooldown(args.comboId, targetOwner) || comboTargetSkipTrigger(args.config, targetOwner) === "quota_exhausted")
+      ? targetOwner : undefined);
   if (!coolingOwner) return null;
   args.prepareReplayEligibility();
   return portLunaConversationTarget({

@@ -663,10 +663,10 @@ export async function executeComboResponses(
   // is still selectable (#7298). Override routes never record a lane target, so they never pin either.
   const comboHopAllowed = (from: (typeof combo.targets)[number], to: (typeof combo.targets)[number]): boolean => {
     try {
-      const [source, destination] = [from, to].map(target => routeConcreteModel(config, `${target.provider}/${target.model}`));
+      const destination = routeConcreteModel(config, `${to.provider}/${to.model}`);
       return fallbackHopAllowed(config, {
         site: "combo", route: `combo/${comboId}`, aliases: [requestedModel], trigger: "unavailable", admission: options.admission,
-        from: { provider: source!.providerName, model: source!.modelId }, to: { provider: destination!.providerName, model: destination!.modelId },
+        from: resolvedComboDestination(config, from), to: { provider: destination.providerName, model: destination.modelId },
       });
     } catch { return false; }
   };
@@ -727,7 +727,7 @@ export async function executeComboResponses(
     req.headers, canDecodeUnreadableAssignment) : undefined;
   const ported = lunaCandidate && lunaReplay?.kind === "bound" && lunaReplay.reason === "encrypted-reasoning"
     ? portSpentLunaReasoning(body, comboReplaySnapshot.previousResponseInputExpanded && !localExpansion, req.headers) : undefined;
-  const rebuildTurn = () => lunaCandidate && !unreadableEncryptedAgentTask && !localExpansion
+  const rebuildTurn = () => !unreadableEncryptedAgentTask && !localExpansion
     && (options.sendBudget?.used ?? 0) === 0 && (options.inboundWire ?? "responses") === "responses"
     && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride
     ? portUnavailableLunaTurn(body, req.headers) : undefined;
@@ -752,11 +752,12 @@ export async function executeComboResponses(
     if (!boundTargetKey) {
       if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
       if (lunaReplay.reason === "previous-response-id") return missingPrevious();
-      const fresh = handleOwner ? (!handleOwner.hasLiveHandle() ? rebuildTurn() : undefined)
-        : lunaReplay.reason === "encrypted-reasoning" ? rebuildTurn() : undefined;
+      const handleTarget = handleOwner ? (owner && handleOwner.permitsProvider(resolvedComboDestination(config, owner).provider) ? owner : combo.targets.find(t => handleOwner!.permitsProvider(resolvedComboDestination(config, t).provider))) : undefined;
+      const fresh = handleOwner ? (!handleOwner.hasLiveHandle() || handleTarget !== undefined ? rebuildTurn() : undefined)
+        : lunaCandidate && lunaReplay.reason === "encrypted-reasoning" ? rebuildTurn() : undefined;
       if (fresh === undefined) return !owner && !handleOwner && lunaCandidate && lunaReplay.reason === "encrypted-reasoning"
         ? unavailableCodexTurnOwnerResponse() : unavailableOwner(!handleOwner && lunaReplay.reason !== "turn-state");
-      rebuiltFromTarget = owner;
+      rebuiltFromTarget = handleTarget ?? owner;
       handleOwner = undefined;
       turnRebuilt = true;
       dispatchBody = replayEligibilityBody = fresh;
@@ -841,24 +842,22 @@ export async function executeComboResponses(
     ? undefined
     : jevSessionPinScope({ combo, comboId, admission: options.admission, lane: comboLane });
 
-  let portedBeforeDispatch = false;
-  let portedReserveOnly = false;
-  let portedIncludedOnly = false;
-  if (!pick && !handleOwner && boundTargetKey && ported !== undefined && !unreadableEncryptedAgentTask) {
+  let portedBeforeDispatch = false, portedReserveOnly = false, portedIncludedOnly = false;
+  const preDispatchPort = !pick && boundTargetKey && !unreadableEncryptedAgentTask ? (handleOwner ? rebuildTurn() : ported) : undefined;
+  if (preDispatchPort !== undefined && boundTargetKey) {
     const savedBoundKey = boundTargetKey;
     const selected = await portCoolingLunaOwnerBeforeDispatch({
       config, comboId, combo, owner: recorded?.target, ownerKey: savedBoundKey, native, scopedRoute,
-      eligible: targetEligible, hopAllowed: comboHopAllowed, pickTarget: pickWithWait,
-      prepareReplayEligibility: () => { replayEligibilityBody = ported; boundTargetKey = undefined; },
+      eligible: target => (!handleOwner || scopedRoute(target) !== undefined) && targetEligible(target), hopAllowed: comboHopAllowed, pickTarget: pickWithWait,
+      prepareReplayEligibility: () => { replayEligibilityBody = preDispatchPort; boundTargetKey = undefined; },
       aborted: () => Boolean(options.abortSignal?.aborted || req.signal.aborted), now: initialNow,
     });
     if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
     if (selected) {
-      pick = selected.pick; dispatchBody = ported; lunaReplay = { kind: "portable", body: ported };
-      lunaLegs = selected.plan; portedBeforeDispatch = true; portedReserveOnly = selected.reserveOnly;
-    } else {
-      boundTargetKey = savedBoundKey; replayEligibilityBody = body;
-    }
+      if (handleOwner) { handleOwner = undefined; turnRebuilt = true; rebuiltFromTarget = combo.targets.find(t => targetKey(t) === savedBoundKey); }
+      pick = selected.pick; dispatchBody = preDispatchPort; lunaReplay = { kind: "portable", body: preDispatchPort };
+      lunaLegs = selected.plan; portedBeforeDispatch = true; portedReserveOnly = selected.reserveOnly; portedIncludedOnly = selected.includedOnly === true;
+    } else { boundTargetKey = savedBoundKey; replayEligibilityBody = body; }
   }
   if (!pick && (handleOwner || boundTargetKey && !unreadableEncryptedAgentTask)) return unavailableOwner();
   const unavailableFor = (eligible: Parameters<typeof comboExclusionReasons>[2], extra?: Parameters<typeof comboExclusionReasons>[4]) =>
@@ -1170,7 +1169,7 @@ export async function executeComboResponses(
     ?? (typeof callerBudget === "number" && Number.isFinite(callerBudget) && callerBudget > 0
       ? Math.trunc(callerBudget) : undefined);
   const mayRebuildBoundLuna = boundTargetKey !== undefined && lunaCandidate;
-  const comboLegCount = mayRebuildBoundLuna && lunaPair ? lunaPair.legCount + 1 : lunaLegs?.legCount ?? combo.targets.length;
+  const comboLegCount = (mayRebuildBoundLuna && lunaPair ? lunaPair.legCount : lunaLegs?.legCount ?? combo.targets.length) + ((mayRebuildBoundLuna && lunaPair) || (boundTargetKey && handleOwner) ? 1 : 0);
   let reserveWalk = isRequestExecutionBudget(options.sendBudget)
     && (lunaLegs || portedBeforeDispatch || mayRebuildBoundLuna)
     ? createPoolReserveWalk(config) : undefined;
@@ -1792,7 +1791,7 @@ export async function executeComboResponses(
       if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
       if (selected) {
         if (reserveWalk) reserveWalk = createPoolReserveWalk(config);
-        if (fresh !== undefined) { handleOwner = undefined; turnRebuilt = true; }
+        if (fresh !== undefined) { handleOwner = undefined; turnRebuilt = true; rebuiltFromTarget = failedPick.target; }
         dispatchBody = replacement; lunaReplay = { kind: "portable", body: replacement };
         lunaLegs = selected.plan; portedReserveOnly = selected.reserveOnly; portedIncludedOnly = selected.includedOnly === true;
         lunaStage = selected.lunaStage;

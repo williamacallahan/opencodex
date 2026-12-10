@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -49,21 +49,44 @@ export const COMBO_EVIDENCE_LIMIT = 4096;
 export type StoredComboEvidence = {
   digest: string; comboId: string; at: number; provider: string | null; model: string | null; store: string | null;
 };
+export const TURN_STATE_SNAPSHOT_LIMIT = 4096;
+export const TURN_STATE_SNAPSHOT_MAX_TTL_MS = 6 * 60 * 60_000;
+export type StoredTurnStateEntry = { key: string; value: string; binding: string; expiresAt: number };
+export type StoredTurnStateRows = { handles: StoredTurnStateEntry[]; advisory: StoredTurnStateEntry[] };
 type ComboRows = { pins: StoredComboPin[]; evidence: StoredComboEvidence[] };
 type ComboSnapshot = {
   restore(rows: ComboRows): void;
   rows(): Iterable<StoredComboPin>;
   evidence(): Iterable<StoredComboEvidence>;
 };
+type TurnStateSnapshot = {
+  restore(rows: StoredTurnStateRows): void;
+  handles(): Iterable<StoredTurnStateEntry>;
+  advisory(): Iterable<StoredTurnStateEntry>;
+};
 let comboSnapshot: ComboSnapshot | undefined;
+let turnStateSnapshot: TurnStateSnapshot | undefined;
 /** Admission belongs to the serving lease, not the SQLite handle that may close and reopen under it. */
-let servingIdentity: { home: string; durableKey?: Uint8Array; unclaimedComboPins?: ComboRows } | undefined;
+let servingIdentity: {
+  home: string;
+  durableKey?: Uint8Array;
+  unclaimedComboPins?: ComboRows;
+  unclaimedTurnState?: StoredTurnStateRows;
+} | undefined;
 
 export function registerComboPinSnapshot(snapshot: ComboSnapshot): void {
   comboSnapshot = snapshot;
   if (servingIdentity?.unclaimedComboPins) {
     snapshot.restore(servingIdentity.unclaimedComboPins);
     servingIdentity.unclaimedComboPins = undefined;
+  }
+}
+
+export function registerTurnStateSnapshot(snapshot: TurnStateSnapshot): void {
+  turnStateSnapshot = snapshot;
+  if (servingIdentity?.unclaimedTurnState) {
+    snapshot.restore(servingIdentity.unclaimedTurnState);
+    servingIdentity.unclaimedTurnState = undefined;
   }
 }
 
@@ -96,6 +119,7 @@ type Scope = {
   generation: number;
   token: SpendLedgerStorage;
   comboToken: SpendLedgerStorage;
+  turnStateToken: SpendLedgerStorage;
   db?: Database;
   /** The database file the handle was opened on; every write transaction re-checks the path against it. */
   file?: FileIdentity;
@@ -217,27 +241,27 @@ const comboSchema = oldComboSchema.replace("responseDigest TEXT)", "responseDige
 
 const evidenceSchema = "CREATE TABLE combo_evidence(generation TEXT, digest TEXT, comboId TEXT, at INTEGER, provider TEXT, model TEXT, store TEXT)";
 
-/** v1 rejects extra tables in the native database. The companion has the same lease and file protections. */
-function withComboTable<T>(
+const turnStateSchema = "CREATE TABLE turn_state_handles(generation TEXT, kind TEXT, entryKey TEXT, binding TEXT, expiresAt INTEGER, iv BLOB, ciphertext BLOB, tag BLOB)";
+
+/** v1 rejects extra tables in the native database. Companion stores use the same lease and file protections. */
+function withCompanionDb<T>(
   s: Scope,
+  token: SpendLedgerStorage,
+  label: string,
   create: boolean,
+  ensureSchema: (db: Database) => void,
   work: (db: Database) => T,
   compactIfOversized = false,
 ): T | undefined {
-  const path = spendLedgerStoragePath(s.comboToken);
+  const path = spendLedgerStoragePath(token);
   let db: Database | undefined;
   try {
     if (!create && !assertPrivateSqliteEntryOrMissing(path)) return;
-    const before = prepareAffinityFile(s.home, s.comboToken);
+    const before = prepareAffinityFile(s.home, token);
     db = new Database(path);
-    assertWritableFile(s.comboToken, before);
+    assertWritableFile(token, before);
     db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000; PRAGMA secure_delete=ON; BEGIN IMMEDIATE");
-    const schema = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master ORDER BY name LIMIT 3").all().map(row => row.sql);
-    if (!schema.length) db.exec(comboSchema);
-    else if (schema.length === 1 && schema[0] === oldComboSchema) db.exec("ALTER TABLE combo_pins ADD COLUMN store TEXT; ALTER TABLE combo_pins ADD COLUMN proofs TEXT");
-    else if (!(schema.length === 1 && schema[0] === comboSchema)
-      && !(schema.length === 2 && schema[0] === evidenceSchema && schema[1] === comboSchema)) throw new Error("shape");
-    if (schema.length < 2) db.exec(evidenceSchema);
+    ensureSchema(db);
     limitDatabaseSize(db);
     const result = work(db);
     db.exec("COMMIT");
@@ -250,10 +274,68 @@ function withComboTable<T>(
     }
     return result;
   } catch {
-    console.warn("Combo snapshot unavailable; native affinity is unaffected.");
+    console.warn(`${label} unavailable; native affinity is unaffected.`);
   } finally {
     // SQLite rolls back an unfinished transaction on close. A companion failure must never disable the native store.
-    try { db?.close(); } catch { console.warn("Combo snapshot could not close."); }
+    try { db?.close(); } catch { console.warn(`${label} could not close.`); }
+  }
+}
+
+function withComboTable<T>(
+  s: Scope,
+  create: boolean,
+  work: (db: Database) => T,
+  compactIfOversized = false,
+): T | undefined {
+  return withCompanionDb(s, s.comboToken, "Combo snapshot", create, db => {
+    const schema = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master ORDER BY name LIMIT 3").all().map(row => row.sql);
+    if (!schema.length) db.exec(comboSchema);
+    else if (schema.length === 1 && schema[0] === oldComboSchema) db.exec("ALTER TABLE combo_pins ADD COLUMN store TEXT; ALTER TABLE combo_pins ADD COLUMN proofs TEXT");
+    else if (!(schema.length === 1 && schema[0] === comboSchema)
+      && !(schema.length === 2 && schema[0] === evidenceSchema && schema[1] === comboSchema)) throw new Error("shape");
+    if (schema.length < 2) db.exec(evidenceSchema);
+  }, work, compactIfOversized);
+}
+
+function withTurnStateTable<T>(
+  s: Scope,
+  create: boolean,
+  work: (db: Database) => T,
+  compactIfOversized = false,
+): T | undefined {
+  return withCompanionDb(s, s.turnStateToken, "Turn-state snapshot", create, db => {
+    const schema = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master ORDER BY name LIMIT 2").all().map(row => row.sql);
+    if (!schema.length) db.exec(turnStateSchema);
+    else if (!(schema.length === 1 && schema[0] === turnStateSchema)) throw new Error("shape");
+  }, work, compactIfOversized);
+}
+
+function turnStateSnapshotKey(secret: Uint8Array): Buffer {
+  return createHmac("sha256", secret).update("opencodex/turn-state-snapshot/v1").digest();
+}
+
+function turnStateAad(generation: string, kind: "h" | "a", entryKey: string, binding: string, expiresAt: number): Buffer {
+  return Buffer.from(`${generation}\0${kind}\0${entryKey}\0${binding}\0${expiresAt}`, "utf8");
+}
+
+function encryptTurnStateValue(key: Buffer, aad: Buffer, plaintext: string): { iv: Buffer; ciphertext: Buffer; tag: Buffer } {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(aad);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  return { iv, ciphertext, tag: cipher.getAuthTag() };
+}
+
+function decryptTurnStateValue(key: Buffer, aad: Buffer, iv: unknown, ciphertext: unknown, tag: unknown): string | undefined {
+  if (!(iv instanceof Uint8Array) || !(ciphertext instanceof Uint8Array) || !(tag instanceof Uint8Array)) return undefined;
+  if (iv.length !== 12 || tag.length !== 16) return undefined;
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+  } catch {
+    return undefined;
   }
 }
 
@@ -453,6 +535,7 @@ function scope(acquiredHome?: string): Scope | undefined {
     generation,
     token,
     comboToken: mintSpendLedgerStorage("codex-combo-affinity.sqlite"),
+    turnStateToken: mintSpendLedgerStorage("codex-turn-state.sqlite"),
     disabled: false,
     poisoned: false,
     failures: 0,
@@ -699,6 +782,29 @@ function flush(s: Scope, clean: boolean): boolean {
         for (const row of evidence)
           issued.run(shutdown.generation, row.digest, row.comboId, row.at, row.provider, row.model, row.store);
       });
+      const tsHandles = Array.from(turnStateSnapshot?.handles() ?? servingIdentity.unclaimedTurnState?.handles ?? [])
+        .filter(row => Number.isSafeInteger(row.expiresAt) && row.expiresAt > now && row.expiresAt <= now + TURN_STATE_SNAPSHOT_MAX_TTL_MS)
+        .slice(-TURN_STATE_SNAPSHOT_LIMIT);
+      const tsAdvisory = Array.from(turnStateSnapshot?.advisory() ?? servingIdentity.unclaimedTurnState?.advisory ?? [])
+        .filter(row => Number.isSafeInteger(row.expiresAt) && row.expiresAt > now && row.expiresAt <= now + TURN_STATE_SNAPSHOT_MAX_TTL_MS)
+        .slice(-TURN_STATE_SNAPSHOT_LIMIT);
+      if (tsHandles.length || tsAdvisory.length) withTurnStateTable(s, true, table => {
+        table.exec("DELETE FROM turn_state_handles");
+        const encKey = turnStateSnapshotKey(s.secret!);
+        const insert = table.query("INSERT INTO turn_state_handles VALUES (?,?,?,?,?,?,?,?)");
+        const writeRows = (kind: "h" | "a", list: StoredTurnStateEntry[]) => {
+          for (const row of list) {
+            const { iv, ciphertext, tag } = encryptTurnStateValue(
+              encKey,
+              turnStateAad(shutdown.generation, kind, row.key, row.binding, row.expiresAt),
+              row.value,
+            );
+            insert.run(shutdown.generation, kind, row.key, row.binding, row.expiresAt, iv, ciphertext, tag);
+          }
+        };
+        writeRows("h", tsHandles);
+        writeRows("a", tsAdvisory);
+      });
     }
     s.log = [];
     s.threads.clear();
@@ -743,6 +849,37 @@ onSpendLedgerOwnerAcquired(home => {
   const rows = snapshot ?? { pins: [], evidence: [] };
   if (comboSnapshot) comboSnapshot.restore(rows);
   else servingIdentity.unclaimedComboPins = rows;
+  const turnStateRows = s?.db ? withTurnStateTable(s, false, table => {
+    const now = Date.now();
+    const readKind = (kind: "h" | "a"): StoredTurnStateEntry[] => {
+      if (s.snapshotGeneration === undefined || !s.secret) return [];
+      const encKey = turnStateSnapshotKey(s.secret);
+      const raw = table.query<{ entryKey: string; binding: string; expiresAt: number; iv: unknown; ciphertext: unknown; tag: unknown }, [string, string, number, number]>(
+        `SELECT entryKey, binding, expiresAt, iv, ciphertext, tag FROM turn_state_handles WHERE generation=? AND kind=? AND expiresAt>? AND expiresAt<=? ORDER BY rowid DESC LIMIT ${TURN_STATE_SNAPSHOT_LIMIT}`,
+      ).all(s.snapshotGeneration, kind, now, now + TURN_STATE_SNAPSHOT_MAX_TTL_MS).reverse();
+      const decoded: StoredTurnStateEntry[] = [];
+      for (const row of raw) {
+        if (typeof row.entryKey !== "string" || typeof row.binding !== "string" || !Number.isSafeInteger(row.expiresAt)) continue;
+        const value = decryptTurnStateValue(
+          encKey,
+          turnStateAad(s.snapshotGeneration, kind, row.entryKey, row.binding, row.expiresAt),
+          row.iv,
+          row.ciphertext,
+          row.tag,
+        );
+        if (value !== undefined) decoded.push({ key: row.entryKey, value, binding: row.binding, expiresAt: row.expiresAt });
+      }
+      return decoded;
+    };
+    const handles = readKind("h");
+    const advisory = readKind("a");
+    table.exec("DELETE FROM turn_state_handles");
+    return { handles, advisory };
+  }, true) : undefined;
+  if (turnStateRows !== undefined && (turnStateRows.handles.length > 0 || turnStateRows.advisory.length > 0)) {
+    if (turnStateSnapshot) turnStateSnapshot.restore(turnStateRows);
+    else servingIdentity.unclaimedTurnState = turnStateRows;
+  }
 });
 // Commit clean before closing; a later close failure cannot undo that commit.
 onSpendLedgerOwnerReleasing(() => {
