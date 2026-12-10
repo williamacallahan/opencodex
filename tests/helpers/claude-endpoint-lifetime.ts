@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer as startRealServer } from "../../src/server";
 import { flushConfigDirHardeningAndReaps } from "../../src/config/paths";
+import { runOptionalAsyncFlushHooks } from "../../src/lib/optional-shutdown-hooks";
 import { managementFetch } from "./management-auth";
 import { ownedServiceHomeInspection } from "./owned-service-home-inspection";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "./isolated-codex-home";
@@ -98,6 +99,7 @@ beforeEach(() => {
   process.env.OPENCODEX_CLAUDE_DESKTOP_CONFIG_DIR = join(home, "claude-desktop");
   globalThis.fetch = originalFetch;
   currentCase = createEndpointCase(async () => {
+    await runOptionalAsyncFlushHooks();
     await flushConfigDirHardeningAndReaps(home);
     lifecycleLock.restore();
     await flushConfigDirHardeningAndReaps(codexHome.path);

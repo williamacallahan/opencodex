@@ -1,10 +1,17 @@
-import { expect } from "bun:test";
-import { mkdirSync } from "node:fs";
+import { afterEach, expect } from "bun:test";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { registerOptionalAsyncFlushHook } from "../../src/lib/optional-shutdown-hooks";
 import { acquireSpendLedgerOwner } from "../../src/lib/spend-ledger-owner";
 import { createEndpointCase, installEndpointHooks, ownCleanup, test, testDir } from "../helpers/claude-endpoint-lifetime";
 
 installEndpointHooks();
+let postTeardownAssert: (() => void) | undefined;
+afterEach(() => {
+  const check = postTeardownAssert;
+  postTeardownAssert = undefined;
+  check?.();
+});
 
 test("endpoint teardown aborts and joins the expired body before restoring its home", async () => {
   let restored = false, finalized = false, stops = 0, releases = 0;
@@ -104,4 +111,32 @@ test("endpoint teardown releases a lease acquired after the body was aborted", a
   await closing;
   expect(released).toBe(1);
   owner.assertClosed();
+});
+
+test("endpoint teardown flushes optional async persistence hooks while OPENCODEX_HOME still exists", async () => {
+  const homeDuringTest = testDir;
+  let flushed = false;
+  let homeExistedDuringFlush = false;
+  let flushErr: unknown;
+  const detach = registerOptionalAsyncFlushHook("claude-endpoint-lifetime-test-flush", async () => {
+    flushed = true;
+    try {
+      homeExistedDuringFlush = process.env.OPENCODEX_HOME === homeDuringTest && existsSync(homeDuringTest);
+      writeFileSync(join(homeDuringTest, "flushed-before-remove.tmp"), "ok\n");
+    } catch (error) {
+      flushErr = error;
+    } finally {
+      detach();
+    }
+  });
+  ownCleanup(() => {
+    expect(flushed).toBe(false);
+  });
+  postTeardownAssert = () => {
+    detach();
+    expect(flushed).toBe(true);
+    expect(homeExistedDuringFlush).toBe(true);
+    expect(flushErr).toBeUndefined();
+    expect(existsSync(homeDuringTest)).toBe(false);
+  };
 });
