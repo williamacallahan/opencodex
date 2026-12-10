@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { startServer as startRealServer } from "../../src/server";
 import { flushConfigDirHardeningAndReaps } from "../../src/config/paths";
 import { runOptionalAsyncFlushHooks } from "../../src/lib/optional-shutdown-hooks";
+import { settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import { settleAccountQuotaPersistForTests } from "../../src/providers/account-quota-disk";
 import { managementFetch } from "./management-auth";
 import { ownedServiceHomeInspection } from "./owned-service-home-inspection";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "./isolated-codex-home";
@@ -100,6 +102,9 @@ beforeEach(() => {
   globalThis.fetch = originalFetch;
   currentCase = createEndpointCase(async () => {
     await runOptionalAsyncFlushHooks();
+    // The shutdown flush hooks give up after a bound; a snapshot write still in flight would
+    // otherwise hit the removed home and log a persist failure into the next case.
+    await Promise.all([settleQuotaPersistenceForTests(), settleAccountQuotaPersistForTests()]);
     await flushConfigDirHardeningAndReaps(home);
     lifecycleLock.restore();
     await flushConfigDirHardeningAndReaps(codexHome.path);

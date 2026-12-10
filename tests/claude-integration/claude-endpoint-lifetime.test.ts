@@ -1,16 +1,19 @@
 import { afterEach, expect } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { flushQuotaPersistence, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { registerOptionalAsyncFlushHook } from "../../src/lib/optional-shutdown-hooks";
 import { acquireSpendLedgerOwner } from "../../src/lib/spend-ledger-owner";
+import { captureConsoleEachTest } from "../helpers/captured-console";
 import { createEndpointCase, installEndpointHooks, ownCleanup, test, testDir } from "../helpers/claude-endpoint-lifetime";
 
+const consoleWarnings = captureConsoleEachTest(["warn"]);
 installEndpointHooks();
-let postTeardownAssert: (() => void) | undefined;
-afterEach(() => {
+let postTeardownAssert: (() => void | Promise<void>) | undefined;
+afterEach(async () => {
   const check = postTeardownAssert;
   postTeardownAssert = undefined;
-  check?.();
+  await check?.();
 });
 
 test("endpoint teardown aborts and joins the expired body before restoring its home", async () => {
@@ -138,5 +141,21 @@ test("endpoint teardown flushes optional async persistence hooks while OPENCODEX
     expect(homeExistedDuringFlush).toBe(true);
     expect(flushErr).toBeUndefined();
     expect(existsSync(homeDuringTest)).toBe(false);
+  };
+});
+
+test("endpoint teardown outwaits quota snapshot writes that the bounded shutdown flush gave up on", async () => {
+  // Each round queues one more snapshot write behind the previous, so writes are still in
+  // flight when teardown reaches home removal, as on a slow disk against the 500 ms flush bound.
+  const detach = registerOptionalAsyncFlushHook("claude-endpoint-lifetime-test-abandoned-flush", async () => {
+    for (let round = 0; round < 25; round += 1) {
+      setAccountQuotaFromParsed("pool-teardown", { weeklyPercent: round });
+      void flushQuotaPersistence();
+    }
+  });
+  postTeardownAssert = async () => {
+    detach();
+    await settleQuotaPersistenceForTests();
+    expect(consoleWarnings.lines("warn")).toEqual([]);
   };
 });
