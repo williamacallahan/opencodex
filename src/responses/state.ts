@@ -103,12 +103,17 @@ export interface ResidentResponseState {
   createdAt: number;
   clientThreadId?: string;
   clientPrincipalId?: string;
-  items: unknown[];
+  /** Unpacked items; stored entries hold `compressedItems` instead (read via readResidentItems). */
+  items?: unknown[];
+  compressedItems?: Uint8Array;
+  compressedItemsBytes?: number;
+  itemCount?: number;
   /** Index in `items` where provider output begins; see clientCarriedPrefixLength. */
   providerOutputStart?: number;
   providers?: OcxProviderContinuationState;
   selfContained?: boolean;
   unforcedStoreFalse?: boolean;
+  /** Logical serialized JSON bytes, never the compressed size: every byte budget charges this. */
   sizeBytes: number;
 }
 
@@ -133,7 +138,7 @@ export interface SpillFailedResponseState {
 }
 
 export type StoredResponseState = ResidentResponseState | SpilledResponseState | SpillFailedResponseState;
-export type ResidentInput = Omit<ResidentResponseState, "kind" | "sizeBytes">;
+export type ResidentInput = Omit<ResidentResponseState, "kind" | "sizeBytes" | "items" | "compressedItems" | "compressedItemsBytes" | "itemCount"> & { items: unknown[] };
 
 export type PreviousResponseReplayFailure = {
   code: "previous_response_not_found";
@@ -309,9 +314,9 @@ export function getAccountedResponseSpillBytesForTests(): number {
   return accountedResponseSpillBytes();
 }
 
-import { measureResidentItemsBytes, serializedJsonBytes } from "./state/item-size";
+import { encodeResidentItemsFrame, measureResidentItemsBytes, readResidentItems, serializedJsonBytes } from "./state/item-size";
 
-function measureResidentEntry(id: string, entry: ResidentInput): ResidentResponseState | null {
+function measureResidentEntry(id: string, entry: ResidentInput, ephemeral = false): ResidentResponseState | null {
   const envelopeBytes = serializedJsonBytes({
     responseId: id,
     createdAt: entry.createdAt,
@@ -324,10 +329,21 @@ function measureResidentEntry(id: string, entry: ResidentInput): ResidentRespons
     ...(entry.unforcedStoreFalse ? { unforcedStoreFalse: entry.unforcedStoreFalse } : {}),
   });
   if (envelopeBytes === null) return null;
-  const itemsBytes = measureResidentItemsBytes(entry.items);
-  if (itemsBytes === null) return null;
-  const sizeBytes = envelopeBytes - 2 + itemsBytes;
-  return { kind: "resident", ...entry, sizeBytes };
+  if (ephemeral) {
+    const itemsBytes = measureResidentItemsBytes(entry.items);
+    return itemsBytes === null ? null : { kind: "resident", ...entry, sizeBytes: envelopeBytes - 2 + itemsBytes };
+  }
+  const frame = encodeResidentItemsFrame(entry.items);
+  if (frame === null) return null;
+  const { items: _items, ...metadata } = entry;
+  return {
+    kind: "resident",
+    ...metadata,
+    compressedItems: frame.compressedItems,
+    compressedItemsBytes: frame.compressedItems.byteLength,
+    itemCount: frame.itemCount,
+    sizeBytes: envelopeBytes - 2 + frame.itemsBytes,
+  };
 }
 
 function recomputeOldestResident(): void {
@@ -457,7 +473,7 @@ function swapResidentForSpill(id: string, expected: ResidentResponseState, ref: 
 function exceedsSpillCap(id: string, candidate: ResidentResponseState, cap: number): boolean {
   // selfContained is snapshot metadata, not part of the versioned spill envelope.
   const payloadBase = candidate.sizeBytes - (candidate.selfContained === undefined ? 0 : Buffer.byteLength(`,"selfContained":${candidate.selfContained}`));
-  return payloadBase > cap || (payloadBase + 16 > cap && (prospectiveResponseSpillBytes(id, candidate) ?? Infinity) > cap);
+  return payloadBase > cap || (payloadBase + 16 > cap && (prospectiveResponseSpillBytes(id, { ...candidate, items: readResidentItems(candidate) }) ?? Infinity) > cap);
 }
 
 function setResidentEntry(id: string, entry: ResidentInput): void {
@@ -992,7 +1008,7 @@ function finalizeMaterializedSpill(
     ...(result.payload.providerOutputStart !== undefined ? { providerOutputStart: result.payload.providerOutputStart } : {}),
     ...(result.payload.providers ? { providers: result.payload.providers } : {}),
     ...(result.payload.unforcedStoreFalse ? { unforcedStoreFalse: result.payload.unforcedStoreFalse } : {}),
-  });
+  }, true);
   if (!state) {
     spillCounters.readFailures += 1;
     replaceWithSpillFailure(id, entry);
@@ -1060,7 +1076,7 @@ function applyMaterializedExpansion(
     }
   }
   const clientInput = inputItems(request.input);
-  const stored = materialized.state.items;
+  const stored = readResidentItems(materialized.state);
   const carried = clientCarriedPrefixLength(stored, clientInput);
   if (
     materialized.state.unforcedStoreFalse

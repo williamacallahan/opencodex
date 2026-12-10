@@ -18,7 +18,6 @@ import {
   getAccountSet,
   getCredential,
   markAccountNeedsReauthIfGeneration, accountNeedsReauthForStatus, markAccountRefreshAttentionIfGeneration,
-  markOAuthRefreshIntentStaleOwner,
   mergeAccountCredential,
   normalizeAuthStoreBuffer,
   readOAuthRefreshIntent,
@@ -26,11 +25,11 @@ import {
   saveAccountCredential,
   saveCredential,
   saveCredentialWithReceipt,
-  writeOAuthRefreshIntent,
   type OAuthCredentialWriteReceipt,
   type OAuthRefreshIntent,
   type AuthStore,
 } from "./store";
+import { markOAuthRefreshIntentStaleOwnerAsync, writeOAuthRefreshIntentAsync } from "./refresh-intent-async";
 import { loginXai, refreshXaiToken, XAI_LOCAL_CLI_DETACH_WARNING, XaiTokenRequestError } from "./xai";
 import { ANTHROPIC_OAUTH_BETA, AnthropicTokenError } from "./anthropic";
 import { isAnthropicOAuthInstance, anthropicInstanceRowShapeMatches } from "../providers/anthropic-instance";
@@ -961,7 +960,7 @@ export async function refreshAnthropicAccountWithLock(
       if (pendingIntent.staleOwner) throw new OAuthTokenRefreshStaleError();
       if (deps.replacedStaleFlight && pendingIntent.flightId === deps.replacedStaleFlight.flightId) {
         if (deps.replacedStaleFlight.dispatched) {
-          markOAuthRefreshIntentStaleOwner(provider, accountId, generation, deps.replacedStaleFlight.flightId);
+          await markOAuthRefreshIntentStaleOwnerAsync(provider, accountId, generation, deps.replacedStaleFlight.flightId);
           throw new OAuthTokenRefreshStaleError();
         }
         if (!clearObservedAnthropicRefreshIntent(provider, accountId, pendingIntent)) {
@@ -996,7 +995,7 @@ export async function refreshAnthropicAccountWithLock(
     let refreshMayHaveReachedProvider = false;
     let attemptIntent: OAuthRefreshIntent | undefined;
     try {
-      attemptIntent = writeOAuthRefreshIntent(provider, accountId, generation, now(), deps.flight?.flightId);
+      attemptIntent = await writeOAuthRefreshIntentAsync(provider, accountId, generation, now(), deps.flight?.flightId);
       if (deps.signal?.aborted) throw deps.signal.reason;
       // From this point on, even a synchronous client error is conservatively post-dispatch:
       // the provider may have received and rotated the refresh token before the caller learned

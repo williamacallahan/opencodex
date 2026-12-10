@@ -22,6 +22,7 @@ import {
 } from "../../src/oauth/store";
 import { subscribeOAuthCredentialRotations } from "../../src/lib/account-selection-events";
 import * as storeModule from "../../src/oauth/store";
+import * as refreshIntentAsyncModule from "../../src/oauth/refresh-intent-async";
 import * as configModule from "../../src/config";
 import { INTERNAL_DEADLINE_MS, STORE_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
@@ -825,7 +826,7 @@ describe("oauth refresh hardening", () => {
       { cause: Object.assign(new Error("intent marker write failed"), { code: "EACCES" }) },
     );
     let markerCalls = 0;
-    const markerSpy = spyOn(storeModule, "markOAuthRefreshIntentCleanupPending").mockImplementation(() => {
+    const markerSpy = spyOn(refreshIntentAsyncModule, "markOAuthRefreshIntentCleanupPendingAsync").mockImplementation(async () => {
       markerCalls += 1;
       throw markerFailure;
     });
@@ -860,9 +861,9 @@ describe("oauth refresh hardening", () => {
     const id = getAccountSet("anthropic")!.activeAccountId;
     const credential = getAccountCredential("anthropic", id)!;
     const transient = new AnthropicTokenError("server", 503, undefined);
-    const realMark = storeModule.markOAuthRefreshIntentCleanupPending;
+    const realMark = refreshIntentAsyncModule.markOAuthRefreshIntentCleanupPendingAsync;
     let markerCalls = 0;
-    const markerSpy = spyOn(storeModule, "markOAuthRefreshIntentCleanupPending").mockImplementation((...args) => {
+    const markerSpy = spyOn(refreshIntentAsyncModule, "markOAuthRefreshIntentCleanupPendingAsync").mockImplementation(async (...args) => {
       markerCalls += 1;
       if (markerCalls <= 2) {
         throw new configModule.ConfigMutationLockError(
@@ -870,7 +871,7 @@ describe("oauth refresh hardening", () => {
           { cause: Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }) },
         );
       }
-      return realMark(...args);
+      return await realMark(...args);
     });
     try {
       let providerCalls = 0;
@@ -910,7 +911,7 @@ describe("oauth refresh hardening", () => {
     const transient = new AnthropicTokenError("server", 503, undefined);
     let markerCalls = 0;
     let lastBusy: configModule.ConfigMutationLockError | undefined;
-    const markerSpy = spyOn(storeModule, "markOAuthRefreshIntentCleanupPending").mockImplementation(() => {
+    const markerSpy = spyOn(refreshIntentAsyncModule, "markOAuthRefreshIntentCleanupPendingAsync").mockImplementation(async () => {
       markerCalls += 1;
       lastBusy = new configModule.ConfigMutationLockError(
         "Config mutation already in progress",
@@ -1540,12 +1541,12 @@ describe("oauth refresh hardening", () => {
       return new Response("{}", { status: 200 });
     }) as typeof fetch;
 
-    // Force the durable intent write (atomicWriteFile) to fail, deterministically
+    // Force the durable intent write (atomicWriteFileAsync) to fail, deterministically
     // on every platform. The write happens BEFORE dispatch, so the coordinator
     // must surface a non-terminal operational error (not OAuthLoginRequiredError),
     // never call fetch, and NOT mark the account needsReauth — local persistence
     // breakage is not credential death.
-    const writeSpy = spyOn(configModule, "atomicWriteFile").mockImplementation(() => {
+    const writeSpy = spyOn(configModule, "atomicWriteFileAsync").mockImplementation(async () => {
       throw new Error("forced durable write failure (disk full)");
     });
     try {

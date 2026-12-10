@@ -4,9 +4,10 @@ import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { ANTHROPIC_CODE_REDIRECT_URI, loginAnthropic, refreshAnthropicToken } from "./anthropic";
 import type { OAuthProviderDef } from "./index";
 import {
-  clearOAuthRefreshIntent, clearOAuthRefreshIntentIfMatch, markOAuthRefreshIntentCleanupPending,
+  clearOAuthRefreshIntent, clearOAuthRefreshIntentIfMatch,
   OAuthRefreshIntentIOError, type OAuthRefreshIntent, type OAuthRefreshIntentCleanupPending,
 } from "./store";
+import { markOAuthRefreshIntentCleanupPendingAsync } from "./refresh-intent-async";
 
 /** Both pools use the same flow; only A may import the local Claude credential. */
 export function anthropicOAuthDefinition(instance: AnthropicInstanceId): OAuthProviderDef {
@@ -57,7 +58,7 @@ export async function clearAnthropicRefreshIntentForKnownFailure(
   let marked: OAuthRefreshIntent | undefined;
   for (let attempt = 0; attempt <= ANTHROPIC_INTENT_MARK_RETRY_DELAYS_MS.length; attempt += 1) {
     try {
-      marked = markOAuthRefreshIntentCleanupPending(provider, accountId, expected, cleanupPending);
+      marked = await markOAuthRefreshIntentCleanupPendingAsync(provider, accountId, expected, cleanupPending);
       break;
     } catch (cause) {
       const retryDelay = ANTHROPIC_INTENT_MARK_RETRY_DELAYS_MS[attempt];

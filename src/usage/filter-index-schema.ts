@@ -23,8 +23,12 @@ import type { UsageLogRevision } from "./log";
  * deletes the file a previous version used; leaving it is the operator's to clean up.
  * Version 8 builds the timestamp index during ordinary ingest rather than blocking on a populated v7 file.
  * Version 9 adds `client_address` and `idx_usage_rows_client_address` for indexed client-IP filtering.
+ * Version 10 makes the three sparse indexes partial (`idx_usage_rows_admission`,
+ * `idx_usage_rows_client_address`, `idx_usage_rows_unattributable`): each stores only the rows its
+ * one candidate predicate can match. `idx_usage_rows_key` and `idx_usage_rows_client` stay full
+ * because candidate reads seek them for `IS NULL` rows.
  */
-export const USAGE_FILTER_INDEX_SCHEMA_VERSION = 9;
+export const USAGE_FILTER_INDEX_SCHEMA_VERSION = 10;
 /** The stamp is compared as the exact string: "09" or "9.0" is not the current stamp. */
 export const USAGE_FILTER_INDEX_SCHEMA_STAMP = String(USAGE_FILTER_INDEX_SCHEMA_VERSION);
 export const META_TABLE = "usage_filter_index_meta";
@@ -79,9 +83,9 @@ CREATE INDEX IF NOT EXISTS idx_usage_rows_window ON usage_rows(generation_id, by
 CREATE INDEX IF NOT EXISTS idx_usage_rows_timestamp ON usage_rows(generation_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_usage_rows_key ON usage_rows(generation_id, api_key_id, byte_offset);
 CREATE INDEX IF NOT EXISTS idx_usage_rows_client ON usage_rows(generation_id, client, byte_offset, surface);
-CREATE INDEX IF NOT EXISTS idx_usage_rows_admission ON usage_rows(generation_id, admission_kind, byte_offset, api_key_id);
-CREATE INDEX IF NOT EXISTS idx_usage_rows_client_address ON usage_rows(generation_id, client_address, byte_offset);
-CREATE INDEX IF NOT EXISTS idx_usage_rows_unattributable ON usage_rows(generation_id, unattributable, byte_offset);
+CREATE INDEX IF NOT EXISTS idx_usage_rows_admission ON usage_rows(generation_id, admission_kind, byte_offset, api_key_id) WHERE admission_kind = 'configured' AND api_key_id IS NOT NULL AND api_key_id <> '';
+CREATE INDEX IF NOT EXISTS idx_usage_rows_client_address ON usage_rows(generation_id, client_address, byte_offset) WHERE client_address IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_usage_rows_unattributable ON usage_rows(generation_id, unattributable, byte_offset) WHERE unattributable = 1;
 
 CREATE TABLE IF NOT EXISTS usage_attributions (
   generation_id INTEGER NOT NULL,

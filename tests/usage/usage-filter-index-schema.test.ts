@@ -232,6 +232,43 @@ describe("usage filter index schema version", () => {
     }
   });
 
+  test("the sparse candidate indexes hold only the rows their branch can select and still serve it", async () => {
+    const base = { timestamp: Date.now() - 60_000, provider: "anthropic", status: 200, durationMs: 1, usageStatus: "reported", usage: { inputTokens: 1, outputTokens: 1 } };
+    writeFileSync(join(testDir, "usage.jsonl"), [
+      { ...base, requestId: "configured", model: "m", admissionKind: "configured", apiKeyId: "key-a", clientAddress: "192.0.2.10" },
+      { ...base, requestId: "anonymous", model: "m" },
+      { ...base, requestId: "no-model" },
+    ].map(row => `${JSON.stringify(row)}\n`).join(""));
+    const [configured, anonymous, noModel] = ledgerOffsets();
+    const read = async (query: Partial<UsageFilterIndexQuery>) =>
+      candidateOffsets((await readUsageFilterCandidates({ provider: null, model: null, apiKeyId: null, ...query }))!);
+
+    const branches: Array<[string, Partial<UsageFilterIndexQuery>, number[]]> = [
+      ["idx_usage_rows_client_address", { clientAddress: "192.0.2.10" }, [configured!]],
+      ["idx_usage_rows_admission", { sourceFilter: { client: "all", device: { kind: "unconfigured" } }, configuredApiKeyIds: [] }, [configured!]],
+      ["idx_usage_rows_unattributable", { provider: "anthropic" }, [configured!, anonymous!, noModel!]],
+    ];
+    for (const [index, query, offsets] of branches) {
+      expect(await read(query), index).toEqual(offsets);
+      expect(usageFilterCandidatePlan({ provider: null, model: null, apiKeyId: null, ...query }).join("\n"), index).toContain(index);
+    }
+
+    // ANALYZE records each index's entry count as the first number of its stat row.
+    const db = new Database(currentPath());
+    try {
+      db.run("ANALYZE");
+      const entries = new Map((db.query("SELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'usage_rows'").all() as Array<{ idx: string; stat: string }>)
+        .map(row => [row.idx, Number(row.stat.split(" ")[0])]));
+      expect(entries.get("idx_usage_rows_window")).toBe(3);
+      for (const [index] of branches) expect(entries.get(index), index).toBe(1);
+      // Candidate reads seek these two for IS NULL rows, so they keep every row.
+      expect(entries.get("idx_usage_rows_key")).toBe(3);
+      expect(entries.get("idx_usage_rows_client")).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
   test("disjoint windows need no branch, gaps seek by timestamp, and either timestamp boundary is inclusive", async () => {
     writeFileSync(join(testDir, "usage.jsonl"), ledgerRow("late", "key-a", 300) + ledgerRow("early", "key-a", 100));
     const query = { provider: "anthropic", model: null, apiKeyId: "key-a" };

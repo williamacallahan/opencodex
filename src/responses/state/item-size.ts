@@ -42,3 +42,53 @@ export function measureResidentItemsBytes(items: readonly unknown[]): number | n
   }
   return total;
 }
+
+export interface ResidentItemsFrame {
+  /** Exact UTF-8 byte length of `JSON.stringify(items)`: the logical size budgets charge. */
+  itemsBytes: number;
+  compressedItems: Uint8Array;
+  itemCount: number;
+}
+
+/**
+ * Serialize resident items once, measure the logical JSON bytes, and keep only a level-1
+ * zstd frame so the unpacked item graph becomes garbage as soon as the caller drops it.
+ * Returns null for values JSON cannot represent (BigInt, cycles), like `serializedJsonBytes`.
+ */
+export function encodeResidentItemsFrame(items: readonly unknown[]): ResidentItemsFrame | null {
+  let itemsJson: string | undefined;
+  try {
+    itemsJson = JSON.stringify(items);
+  } catch {
+    return null;
+  }
+  if (itemsJson === undefined) return null;
+  const rawBytes = Buffer.from(itemsJson, "utf8");
+  return {
+    itemsBytes: rawBytes.byteLength,
+    compressedItems: Bun.zstdCompressSync(rawBytes, { level: 1 }),
+    itemCount: items.length,
+  };
+}
+
+interface ResidentItemsSource {
+  items?: unknown[];
+  compressedItems?: Uint8Array;
+}
+
+/** The resident items as the JSON array text they were stored from. */
+export function readResidentItemsJson(state: ResidentItemsSource): string {
+  if (state.compressedItems && !Array.isArray(state.items)) {
+    return Buffer.from(Bun.zstdDecompressSync(state.compressedItems)).toString("utf8");
+  }
+  return JSON.stringify(state.items ?? []);
+}
+
+/** The resident items, decoding the zstd frame when the entry holds no unpacked array. */
+export function readResidentItems(state: ResidentItemsSource): unknown[] {
+  if (Array.isArray(state.items)) return state.items;
+  if (!state.compressedItems) return [];
+  const decoded: unknown = JSON.parse(readResidentItemsJson(state));
+  if (!Array.isArray(decoded)) throw new TypeError("resident items frame did not decode to an array");
+  return decoded;
+}

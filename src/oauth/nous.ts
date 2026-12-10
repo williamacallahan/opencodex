@@ -38,7 +38,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { dirname, join } from "node:path";
 import type { OAuthController, OAuthCredentials } from "./types";
 import { getAuthStorePath } from "./store";
-import { atomicWriteFile, hardenConfigDir, hardenExistingSecret } from "../config";
+import { atomicWriteFileAsync, hardenConfigDir, hardenExistingSecret } from "../config";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
 import { BOUNDED_BODY_MAX_BYTES, readBoundedResponseBytes } from "../lib/bounded-body";
 
@@ -133,7 +133,7 @@ async function readOAuthJsonOrEmpty(response: Response, signal: AbortSignal): Pr
 // the auth store (same config dir) and is keyed by a hash of the refresh
 // token, so it never contains the token in cleartext.
 //
-// The mechanism reuses the repository's hardened config IO (atomicWriteFile +
+// The mechanism reuses the repository's hardened config IO (durable atomicWriteFileAsync +
 // hardenConfigDir from ../config and ./store) and is FAIL-CLOSED: if we cannot
 // durably create or read the intent, we refuse the refresh rather than silently
 // disable the guard. An unreadable/corrupt intent is treated as "uncertain"
@@ -220,7 +220,7 @@ function readRefreshIntent(refreshToken: string): RefreshIntent | undefined {
   }
 }
 
-function writeRefreshIntent(refreshToken: string, status: RefreshIntentStatus): void {
+async function writeRefreshIntent(refreshToken: string, status: RefreshIntentStatus): Promise<void> {
   // Before the mkdir/chmod below, which would otherwise touch the real home first.
   assertNotRealHomeUnderTest(dirname(getAuthStorePath()));
   const dir = refreshIntentDir();
@@ -235,7 +235,7 @@ function writeRefreshIntent(refreshToken: string, status: RefreshIntentStatus): 
   hardenConfigDir();
   const path = refreshIntentPath(refreshToken);
   try {
-    atomicWriteFile(path, JSON.stringify({ status, updatedAt: Date.now() } satisfies RefreshIntent));
+    await atomicWriteFileAsync(path, JSON.stringify({ status, updatedAt: Date.now() } satisfies RefreshIntent), undefined, undefined, { durable: true });
   } catch (error) {
     throw new RefreshIntentIOError(`Failed to durably record Nous refresh intent (${status}); refusing refresh to avoid replaying a possibly-consumed token`, error);
   }
@@ -705,7 +705,7 @@ export async function refreshNousToken(refreshToken: string, signal?: AbortSigna
   // the old token refused on replay instead of silently reused.
   // Fail-closed: if we cannot durably record the intent, refuse the refresh.
   try {
-    writeRefreshIntent(refreshToken, "submitted");
+    await writeRefreshIntent(refreshToken, "submitted");
   } catch (ioErr) {
     // The write happens BEFORE dispatch, so the credential has not been
     // rejected or consumed. Fail closed (abort the refresh) but surface a
@@ -740,7 +740,7 @@ export async function refreshNousToken(refreshToken: string, signal?: AbortSigna
     // intent uncertain so the submitted token is never replayed; the next
     // refresh will force a clean re-auth instead of risking reuse.
     try {
-      writeRefreshIntent(refreshToken, "uncertain");
+      await writeRefreshIntent(refreshToken, "uncertain");
     } catch {
       // If we cannot even mark uncertain, the worst case is a later blind
       // replay; prefer surfacing the original network error so it is retried
@@ -762,7 +762,7 @@ export async function refreshNousToken(refreshToken: string, signal?: AbortSigna
     // Fail closed: retain the durable intent as uncertain so the submitted
     // token is never automatically replayed.
     try {
-      writeRefreshIntent(refreshToken, "uncertain");
+      await writeRefreshIntent(refreshToken, "uncertain");
     } catch {
       // The pre-dispatch "submitted" intent is still on disk, which also
       // blocks replay; surface the original HTTP error below.
@@ -783,7 +783,7 @@ export async function refreshNousToken(refreshToken: string, signal?: AbortSigna
     return creds;
   } catch (e) {
     try {
-      writeRefreshIntent(refreshToken, "uncertain");
+      await writeRefreshIntent(refreshToken, "uncertain");
     } catch {
       // already throwing the parse error below; do not mask it
     }

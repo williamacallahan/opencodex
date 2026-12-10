@@ -110,29 +110,8 @@ export function withConfigMutationLockSync<T>(fn: () => T, dir?: string): T {
       configMutationLockDepth -= 1;
     }
   }
-  const path = configMutationDatabasePath(dir);
-  let database: Database | undefined;
-  let transactionOpen = false;
-  try {
-    database = new Database(path, { create: true });
-    try { chmodSync(path, 0o600); } catch { /* platform may ignore chmod */ }
-    database.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
-    transactionOpen = true;
-    initializeConfigGeneration(database);
-  } catch (cause) {
-    if (transactionOpen) {
-      try { database?.exec("ROLLBACK"); } catch { /* close below still releases the OS lock */ }
-    }
-    try { database?.close(); } catch { /* acquisition already failed */ }
-    const code = cause && typeof cause === "object" && "code" in cause
-      ? String((cause as { code?: unknown }).code)
-      : "";
-    throw new ConfigMutationLockError(
-      code === "SQLITE_BUSY" ? "Config mutation already in progress" : "Could not acquire config mutation transaction",
-      { cause },
-    );
-  }
-
+  const database = openConfigMutationTransaction(dir);
+  let transactionOpen = true;
   configMutationLockDepth = 1;
   configMutationDatabase = database;
   try {
@@ -149,6 +128,82 @@ export function withConfigMutationLockSync<T>(fn: () => T, dir?: string): T {
   } finally {
     configMutationLockDepth = 0;
     configMutationDatabase = null;
+    try { database.close(); } catch { /* the OS lock is released with the handle */ }
+  }
+}
+
+/** Open a handle holding `BEGIN IMMEDIATE` on the coordination database, or throw {@link ConfigMutationLockError}. */
+function openConfigMutationTransaction(dir?: string): Database {
+  const path = configMutationDatabasePath(dir);
+  let database: Database | undefined;
+  let transactionOpen = false;
+  try {
+    database = new Database(path, { create: true });
+    try { chmodSync(path, 0o600); } catch { /* platform may ignore chmod */ }
+    database.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+    transactionOpen = true;
+    initializeConfigGeneration(database);
+    return database;
+  } catch (cause) {
+    if (transactionOpen) {
+      try { database?.exec("ROLLBACK"); } catch { /* close below still releases the OS lock */ }
+    }
+    try { database?.close(); } catch { /* acquisition already failed */ }
+    const code = cause && typeof cause === "object" && "code" in cause
+      ? String((cause as { code?: unknown }).code)
+      : "";
+    throw new ConfigMutationLockError(
+      code === "SQLITE_BUSY" ? "Config mutation already in progress" : "Could not acquire config mutation transaction",
+      { cause },
+    );
+  }
+}
+
+const CONFIG_MUTATION_ASYNC_WAIT_MS = 5_000;
+
+/**
+ * Async form of {@link withConfigMutationLockSync} for serving-path writers whose file IO awaits, so
+ * an fsync never stalls the event loop. The transaction lives on its own handle and never sets the
+ * module-level depth or database: those describe the current synchronous stack, and publishing them
+ * across an `await` would let an unrelated request's sync lock join this open transaction. A sync
+ * lock tried meanwhile fails busy, exactly as it does against another process.
+ *
+ * Contention is retried with timers until `waitMs` runs out, because a caller that already rotated
+ * a token upstream must not lose it to another in-process commit; a native busy wait would block
+ * every request instead.
+ */
+export async function withConfigMutationLockAsync<T>(
+  fn: () => Promise<T>,
+  dir?: string,
+  waitMs = CONFIG_MUTATION_ASYNC_WAIT_MS,
+): Promise<T> {
+  if (configMutationLockDepth > 0) {
+    throw new ConfigMutationLockError("An async config mutation cannot start inside a synchronous config mutation");
+  }
+  const deadline = performance.now() + waitMs;
+  let retryDelayMs = 25;
+  let database: Database;
+  for (;;) {
+    try { database = openConfigMutationTransaction(dir); break; }
+    catch (error) {
+      const remaining = deadline - performance.now();
+      if (configGenerationFailureReason(error) !== "busy" || remaining <= 0) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(retryDelayMs, remaining)));
+      retryDelayMs = Math.min(retryDelayMs * 2, 100);
+    }
+  }
+  let transactionOpen = true;
+  try {
+    const value = await fn();
+    database.exec("COMMIT");
+    transactionOpen = false;
+    return value;
+  } catch (error) {
+    if (transactionOpen) {
+      try { database.exec("ROLLBACK"); } catch { /* close below still releases the OS lock */ }
+    }
+    throw error;
+  } finally {
     try { database.close(); } catch { /* the OS lock is released with the handle */ }
   }
 }

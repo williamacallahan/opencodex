@@ -361,7 +361,7 @@ describe("replay overlap: contracts held elsewhere", () => {
     // counter or arbitrary diagnostic may replace a permitted field unnoticed.
     expect(Object.keys(responseStateMetrics()).sort()).toEqual([
       "count", "residentCount", "spillStubCount", "tombstoneCount",
-      "totalBytes", "spillPayloadBytes", "largestBytes", "oldestAgeMs",
+      "totalBytes", "residentCompressedBytes", "spillPayloadBytes", "largestBytes", "oldestAgeMs",
       "spillWrites", "spillWriteFailures", "spillReadFailures",
       "spillWriteStatus", "spillWriteConsecutiveFailures",
       "spillLastWriteFailureCode", "spillLastWriteFailureOrigin",

@@ -538,7 +538,7 @@ totals cover the full requested interval. Snapshot-window fields describe the sc
 the time filter, so they can extend beyond the requested bounds.
 
 Provider, model, `apiKeyId`, `clientAddress`, source and custom-window queries are answered from a derived candidate
-index (`~/.opencodex/usage-filter-index-v9.sqlite`) instead of a whole-ledger scan. The index records each
+index (`~/.opencodex/usage-filter-index-v10.sqlite`) instead of a whole-ledger scan. The index records each
 complete row's byte offset with the fields those filters select on, so a new filter combination reads
 and normalizes only its matching rows. The first filtered query after the index is missing or invalid
 performs one full ingest; later queries ingest only newly appended bytes. The totals are unchanged by

@@ -24,7 +24,11 @@
 // account-scoped read.
 // Version 9 prunes 2 unqueried secondary indexes on `requests` (`user_agent`, `conversation_key`)
 // to cut B-tree write amplification and index size while keeping all health and active query indexes.
-export const HISTORY_SCHEMA_VERSION = 9;
+// Version 10 drops the `route_kind`, `total_tokens`, `user_agent` and `conversation_key` columns, which
+// no query selects or filters (readers hydrate them from `usage.jsonl`), and makes each index on a
+// nullable filter column partial (`WHERE <col> IS NOT NULL`): every filter on them is an equality, so
+// rows without the value never need an index entry.
+export const HISTORY_SCHEMA_VERSION = 10;
 export const HISTORY_DB_FILENAME = "routing-history.sqlite";
 
 export const HISTORY_META_KEYS = {
@@ -60,23 +64,19 @@ CREATE TABLE IF NOT EXISTS requests (
   inbound_protocol TEXT,
   api_key_id       TEXT,
   conversation_id  TEXT,
-  route_kind       TEXT,
   profile_id       TEXT,
   profile_revision TEXT,
   fallback         INTEGER NOT NULL DEFAULT 0,
   duration_ms      INTEGER NOT NULL,
   first_output_ms  INTEGER,
   usage_status     TEXT,
-  total_tokens     INTEGER,
   error_code       TEXT,
   terminal_status  TEXT,
   close_reason     TEXT,
   attempt_count    INTEGER NOT NULL DEFAULT 1,
-  user_agent       TEXT,
   client_address   TEXT,
   workload         TEXT,
   client_host      TEXT,
-  conversation_key TEXT,
   client           TEXT,
   workload_source  TEXT,
   harness_session_id TEXT,
@@ -90,17 +90,17 @@ CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(timestamp DESC, request_i
 CREATE INDEX IF NOT EXISTS idx_requests_provider_model_ts ON requests(provider, model, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_provider ON requests(provider, timestamp DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(model, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_requested_model ON requests(requested_model, timestamp DESC, request_id DESC);
+CREATE INDEX IF NOT EXISTS idx_requests_requested_model ON requests(requested_model, timestamp DESC, request_id DESC) WHERE requested_model IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_conversation ON requests(conversation_id, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_api_key ON requests(api_key_id, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_profile ON requests(profile_id, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_client_address ON requests(client_address, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_workload ON requests(workload, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_client_host ON requests(client_host, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_client ON requests(client, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_workload_source ON requests(workload_source, timestamp DESC, request_id DESC);
-CREATE INDEX IF NOT EXISTS idx_requests_harness_session ON requests(harness_session_id, timestamp DESC, request_id DESC);
+CREATE INDEX IF NOT EXISTS idx_requests_conversation ON requests(conversation_id, timestamp DESC, request_id DESC) WHERE conversation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_requests_api_key ON requests(api_key_id, timestamp DESC, request_id DESC) WHERE api_key_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_requests_profile ON requests(profile_id, timestamp DESC, request_id DESC) WHERE profile_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_requests_client_address ON requests(client_address, timestamp DESC, request_id DESC) WHERE client_address IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_requests_workload ON requests(workload, timestamp DESC, request_id DESC) WHERE workload IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_requests_client_host ON requests(client_host, timestamp DESC, request_id DESC) WHERE client_host IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_requests_client ON requests(client, timestamp DESC, request_id DESC) WHERE client IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_requests_workload_source ON requests(workload_source, timestamp DESC, request_id DESC) WHERE workload_source IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_requests_harness_session ON requests(harness_session_id, timestamp DESC, request_id DESC) WHERE harness_session_id IS NOT NULL;
 -- Account-scoped routing health (routing/health.ts): the direct read for one provider, model and account.
 CREATE INDEX IF NOT EXISTS idx_health_account ON requests(provider, model, api_key_id, timestamp DESC, request_id DESC) WHERE api_key_id IS NOT NULL;
 

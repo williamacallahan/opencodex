@@ -30,6 +30,7 @@ import {
 } from "./spill-failure";
 import { windowsSecretAclApplies } from "../../lib/windows-secret-acl";
 import type { ResidentResponseState, StoredResponseState } from "../state";
+import { readResidentItems } from "./item-size";
 
 const RESPONSE_SPILL_SHUTDOWN_BUDGET_MS = 5_000;
 const RESPONSE_SPILL_SHUTDOWN_FALLBACK_RESERVE_MS = 500;
@@ -201,7 +202,7 @@ function spillPayloadForResident(candidate: ResidentResponseState): Parameters<t
     createdAt: candidate.createdAt,
     ...(candidate.clientThreadId ? { clientThreadId: candidate.clientThreadId } : {}),
     ...(candidate.clientPrincipalId ? { clientPrincipalId: candidate.clientPrincipalId } : {}),
-    items: candidate.items,
+    items: readResidentItems(candidate),
     ...(candidate.providerOutputStart !== undefined ? { providerOutputStart: candidate.providerOutputStart } : {}),
     ...(candidate.providers ? { providers: candidate.providers } : {}),
     ...(candidate.unforcedStoreFalse ? { unforcedStoreFalse: candidate.unforcedStoreFalse } : {}),

@@ -32,6 +32,7 @@ import {
   rebuildRequestHistoryIndex,
   requestHistoryRowById,
   setRequestHistoryWorkerRebuildMinBytesForTests,
+  type RequestHistoryFilters,
   sourceIdentityMatches,
   REQUEST_HISTORY_MAX_RECORD_BYTES,
   REQUEST_HISTORY_MAX_PAGE_SIZE,
@@ -689,6 +690,30 @@ describe("request-history index (RI-02)", () => {
         args: ["codex", 5000, "tie-b"],
         expectedIndex: "idx_requests_client",
       },
+      {
+        name: "conversation_id+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE conversation_id = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["conv-1", 5000, "tie-b"],
+        expectedIndex: "idx_requests_conversation",
+      },
+      {
+        name: "api_key_id+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE api_key_id = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["key-1", 5000, "tie-b"],
+        expectedIndex: "idx_requests_api_key",
+      },
+      {
+        name: "workload_source+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE workload_source = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["hub", 5000, "tie-b"],
+        expectedIndex: "idx_requests_workload_source",
+      },
+      {
+        name: "harness_session_id+cursor",
+        sql: "EXPLAIN QUERY PLAN SELECT byte_offset, byte_length, request_id, timestamp FROM requests WHERE harness_session_id = ? AND (timestamp, request_id) < (?, ?) ORDER BY timestamp DESC, request_id DESC LIMIT 101",
+        args: ["session-1", 5000, "tie-b"],
+        expectedIndex: "idx_requests_harness_session",
+      },
     ];
     for (const check of plans) {
       const steps = db.query(check.sql).all(...check.args) as Array<{ detail: string }>;
@@ -727,5 +752,54 @@ describe("request-history index (RI-02)", () => {
     const narrowed = await queryRequestHistory({ provider: "win-p", from: 2000, to: 3000 }, bounded1.nextCursor, 5);
     expect(narrowed.rows.map(row => row.requestId)).toEqual(["b-3000", "b-2000"]);
     expect(narrowed.hasMore).toBe(false);
+  });
+
+  test("the index stores no unqueried ledger columns and keeps rows without a filter value out of the sparse filter indexes", async () => {
+    appendUsageEntry(entry("attributed", 3000, "p1", "m1", {
+      requestedModel: "alias-1",
+      conversationId: "conv-1",
+      apiKeyId: "key-1",
+      clientAddress: "192.0.2.10",
+      workload: "wl-1",
+      clientHost: "host-1",
+      client: "codex_cli",
+      harnessSessionId: "session-1",
+      userAgent: "agent/1.0",
+      conversationKey: "ck-1",
+      totalTokens: 42,
+    }));
+    appendUsageEntry(entry("bare-1", 2000, "p1", "m1"));
+    appendUsageEntry(entry("bare-2", 1000, "p1", "m1"));
+
+    const filterCases: RequestHistoryFilters[] = [
+      { requestedModel: "alias-1" }, { conversationId: "conv-1" }, { apiKeyId: "key-1" },
+      { clientAddress: "192.0.2.10" }, { workload: "wl-1" }, { clientHost: "host-1" },
+      { harness: "codex_cli" }, { harnessSession: "session-1" },
+    ];
+    for (const filters of filterCases) {
+      const page = await queryRequestHistory(filters, undefined, 10);
+      expect(page.rows.map(row => row.requestId), JSON.stringify(filters)).toEqual(["attributed"]);
+    }
+    // The dropped columns are still read back from the ledger.
+    const hydrated = await queryRequestHistory({ apiKeyId: "key-1" }, undefined, 10);
+    expect(hydrated.rows[0]).toMatchObject({ userAgent: "agent/1.0", conversationKey: "ck-1", totalTokens: 42 });
+
+    await openRequestHistoryIndex();
+    const db = requestHistoryDb();
+    const columns = (db.query("PRAGMA table_info(requests)").all() as Array<{ name: string }>).map(column => column.name);
+    for (const dropped of ["route_kind", "total_tokens", "user_agent", "conversation_key"]) expect(columns).not.toContain(dropped);
+
+    // ANALYZE records each index's entry count as the first number of its stat row.
+    db.run("ANALYZE");
+    const entries = new Map((db.query("SELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'requests'").all() as Array<{ idx: string; stat: string }>)
+      .map(row => [row.idx, Number(row.stat.split(" ")[0])]));
+    expect(entries.get("idx_requests_ts")).toBe(3);
+    for (const sparse of [
+      "idx_requests_requested_model", "idx_requests_conversation", "idx_requests_api_key", "idx_requests_client_address",
+      "idx_requests_workload", "idx_requests_client_host", "idx_requests_client", "idx_requests_workload_source",
+      "idx_requests_harness_session",
+    ]) expect(entries.get(sparse), sparse).toBe(1);
+    // No row carries a routing profile, so the profile index holds no entry at all.
+    expect(entries.get("idx_requests_profile")).toBe(0);
   });
 });

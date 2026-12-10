@@ -134,6 +134,7 @@ export {
   NestedConfigMutationError,
   prepareConfigMutationDatabasePathForWrite,
   withConfigMutationLockSync,
+  withConfigMutationLockAsync,
   readConfigGeneration,
   observeConfigGeneration,
   readConfigGenerationInCurrentMutationTransaction,

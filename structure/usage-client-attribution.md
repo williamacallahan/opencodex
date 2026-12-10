@@ -75,9 +75,13 @@ exactly (`scanUsageLedgerCooperatively` normalizes `clientAddress` before indexi
 accumulator re-applies the authoritative filter to every candidate, and whole-ledger invalid and
 oversized diagnostics come from the index rather than from the selected rows.
 
-The candidate index is a disposable SQLite projection (`usage-filter-index-v9.sqlite`, the schema version being part of the name) that records each
+The candidate index is a disposable SQLite projection (`usage-filter-index-v10.sqlite`, the schema version being part of the name) that records each
 complete row's byte offset, the fields above, and one attribution per provider/model the row can
-match. `src/usage/ledger-scanner.ts` supplies both halves: `scanUsageLedgerCooperatively` reports the
+match. Schema version 10 makes its three sparse row indexes partial, so each holds only the rows its
+candidate branch can select: `idx_usage_rows_client_address` (`client_address IS NOT NULL`),
+`idx_usage_rows_admission` (configured admission with a non-empty key), and
+`idx_usage_rows_unattributable` (`unattributable = 1`). `idx_usage_rows_key` and
+`idx_usage_rows_client` stay full because candidate reads seek them for `IS NULL` rows. `src/usage/ledger-scanner.ts` supplies both halves: `scanUsageLedgerCooperatively` reports the
 row offset during ingest, and `readUsageLedgerRowsAtOffsets` re-reads only the selected rows under the
 same identity, row-ceiling and torn-suffix rules. The first filtered request after a cold start (the
 index missing or invalid) gets the pending answer, a 503 with `Retry-After`, while the background

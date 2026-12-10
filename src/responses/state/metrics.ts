@@ -7,6 +7,8 @@ export interface ResponseStateMetrics {
   spillStubCount: number;
   tombstoneCount: number;
   totalBytes: number;
+  /** Resident item memory actually held: zstd frame bytes (logical bytes for an unpacked entry). */
+  residentCompressedBytes: number;
   spillPayloadBytes: number;
   largestBytes: number;
   oldestAgeMs: number;
@@ -53,12 +55,14 @@ export function computeResponseStateMetrics(params: {
   let spillStubCount = 0;
   let tombstoneCount = 0;
   let spillPayloadBytes = 0;
+  let residentCompressedBytes = 0;
   for (const state of params.states) {
     const bytes = state.sizeBytes;
     if (bytes > largestBytes) largestBytes = bytes;
     if (state.createdAt < oldestCreatedAt) oldestCreatedAt = state.createdAt;
     if (state.kind === "resident") {
       residentCount += 1;
+      residentCompressedBytes += state.compressedItemsBytes ?? state.sizeBytes;
     } else if (state.kind === "spill") {
       spillStubCount += 1;
       spillPayloadBytes += state.spill.payloadBytes;
@@ -70,6 +74,7 @@ export function computeResponseStateMetrics(params: {
     spillStubCount,
     tombstoneCount,
     totalBytes: params.totalBytes,
+    residentCompressedBytes,
     spillPayloadBytes,
     largestBytes,
     oldestAgeMs: params.stateCount > 0 ? params.now - oldestCreatedAt : 0,

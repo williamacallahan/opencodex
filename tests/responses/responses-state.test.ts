@@ -2931,6 +2931,7 @@ describe("Responses previous_response_id state", () => {
         spillStubCount: 0,
         tombstoneCount: 0,
         totalBytes: 0,
+        residentCompressedBytes: 0,
         spillPayloadBytes: 0,
         largestBytes: 0,
         oldestAgeMs: 0,
@@ -3098,6 +3099,7 @@ describe("Responses previous_response_id state", () => {
         spillStubCount: 0,
         tombstoneCount: 0,
         totalBytes: 0,
+        residentCompressedBytes: 0,
         spillPayloadBytes: 0,
         largestBytes: 0,
         oldestAgeMs: 0,
@@ -3120,6 +3122,79 @@ describe("Responses previous_response_id state", () => {
       const metrics = responseStateMetrics();
       expect(metrics.count).toBe(1);
       expect(metrics.totalBytes).toBeGreaterThan(0);
+    });
+  });
+
+  describe("zstd-compressed resident items", () => {
+    const structuredOutput = [
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "한글 ✓ 🚀 quote \" slash \\" }] },
+      { type: "function_call", call_id: "call_z", name: "inspect", arguments: "{\"nested\":[1.5,null]}" },
+    ];
+
+    test("multi-turn replay restores the exact stored items", () => {
+      const firstInput = [{ role: "user", content: "first ask" }];
+      rememberResponseState({ model: "m", input: firstInput, store: true }, fixedResponse("resp_z_1", structuredOutput));
+      const second = expandPreviousResponseInput({
+        model: "m", previous_response_id: "resp_z_1", input: [{ role: "user", content: "second ask" }],
+      }) as { input: unknown[] };
+      expect(second.input).toEqual([...firstInput, ...structuredOutput, { role: "user", content: "second ask" }]);
+
+      const reply = [{ type: "message", role: "assistant", content: "second reply" }];
+      rememberResponseState({ model: "m", input: second.input, store: true }, fixedResponse("resp_z_2", reply));
+      const third = expandPreviousResponseInput({ model: "m", previous_response_id: "resp_z_2", input: "third ask" }) as {
+        input: unknown[];
+      };
+      expect(third.input).toEqual([...second.input, ...reply, { role: "user", content: "third ask" }]);
+    });
+
+    test("metrics report compressed resident bytes while budgets keep logical JSON bytes", () => {
+      rememberLarge("resp_z_compressible", "x".repeat(8_000));
+      const metrics = responseStateMetrics();
+      expect(metrics.residentCount).toBe(1);
+      expect(getStoredResponseBytesForTests()).toBe(metrics.totalBytes);
+      expect(metrics.totalBytes).toBeGreaterThan(16_000);
+      expect(metrics.residentCompressedBytes).toBeGreaterThan(0);
+      expect(metrics.residentCompressedBytes).toBeLessThan(metrics.totalBytes / 10);
+    });
+
+    test("snapshot persistence round-trips compressed residents with their provider metadata", async () => {
+      const providers = { cursor: { conversationId: "cursor-zstd" } };
+      const input = [{ role: "user", content: "persist me" }];
+      rememberResponseState({ model: "m", input, store: false }, fixedResponse("resp_z_snap", structuredOutput), providers, {
+        force: true,
+      });
+      await flushResponseState();
+      const snapshot = JSON.parse(readFileSync(join(home, "responses-state.json"), "utf8")) as {
+        states: Array<[string, { items: unknown[]; providerOutputStart?: number; providers?: unknown }]>;
+      };
+      const row = snapshot.states.find(([id]) => id === "resp_z_snap")?.[1];
+      expect(row).toMatchObject({ items: [...input, ...structuredOutput], providerOutputStart: 1, providers });
+      expect(Object.keys(row ?? {})).not.toContain("compressedItems");
+
+      clearResponseStateMemoryForTests();
+      expect(previousResponseProviderState("resp_z_snap")).toEqual({
+        cursor: { conversationId: "cursor-zstd", checkpointUsable: false },
+      });
+      const replay = expandPreviousResponseInput({
+        model: "m", previous_response_id: "resp_z_snap", input: "after restart", store: false,
+      }) as { input: unknown[] };
+      expect(replay.input).toEqual([...input, ...structuredOutput, { role: "user", content: "after restart" }]);
+    });
+
+    test("spill demotion triggers on logical bytes and materializes the exact items", async () => {
+      setResponseStateByteCapForTests(1_024);
+      const text = `demote-${"x".repeat(2_000)}`;
+      rememberLarge("resp_z_spill", text);
+      await flushPendingResponseSpillsForTests();
+      expect(responseStateMetrics()).toMatchObject({ residentCount: 0, spillStubCount: 1, residentCompressedBytes: 0 });
+      const replay = expandPreviousResponseInput({ previous_response_id: "resp_z_spill", input: "next" }) as {
+        input: unknown[];
+      };
+      expect(replay.input).toEqual([
+        { role: "user", content: text },
+        { type: "message", role: "assistant", content: text },
+        { role: "user", content: "next" },
+      ]);
     });
   });
 });

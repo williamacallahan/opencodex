@@ -1,4 +1,4 @@
-import { publishCredentialSync } from "../local-credentials/generation";
+import { publishCredentialAsync, publishCredentialSync } from "../local-credentials/generation";
 import { classifyChatgptRefreshFailure, noteChatgptRefreshFailure, type ChatgptRefreshDiagnosticCode } from "./chatgpt-refresh-failure";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 export { classifyChatgptRefreshFailure } from "./chatgpt-refresh-failure";
@@ -10,10 +10,12 @@ import {
   ConfigMutationLockError,
   getConfigDir,
   atomicWriteFile,
+  atomicWriteFileAsync,
   backupInvalidConfig,
   hardenConfigDir,
   hardenExistingSecret,
   loadConfig,
+  withConfigMutationLockAsync,
   withConfigMutationLockSync,
 } from "../config";
 import { notifyCodexStoreLoaded } from "../lib/decision-quota-sink";
@@ -182,7 +184,13 @@ export function peekCodexAccountGenerationLive(id: string, generation: number): 
  * reader, so it must not edit what it receives. A caller that edits and persists passes `forMutation`
  * and gets its own copy read from disk: a shared copy edited before a failed write would be served.
  */
-function loadCodexAccountRecordStore(options?: { forMutation?: boolean }): CodexAccountStore {
+type CodexAccountStoreLoadOptions = {
+  forMutation?: boolean;
+  /** An async writer persists the store itself under the same lock, so the backfill must not fsync on the serving thread first. */
+  skipSyncBackfillPersist?: boolean;
+};
+
+function loadCodexAccountRecordStore(options?: CodexAccountStoreLoadOptions): CodexAccountStore {
   const result = loadCodexAccountRecordStoreResult(options);
   return result.status === "ok" ? result.records : {};
 }
@@ -192,7 +200,7 @@ type CodexAccountRecordStoreResult = { status: "ok"; records: CodexAccountStore 
 const recordStoreMemo = new FileRevisionMemo<CodexAccountStore>({ privateFile: true });
 
 /** Retain read/parse failure separately for consumers that must preserve existing evidence. */
-function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }): CodexAccountRecordStoreResult {
+function loadCodexAccountRecordStoreResult(options?: CodexAccountStoreLoadOptions): CodexAccountRecordStoreResult {
   const path = codexAccountsPath();
   if (!options?.forMutation) {
     const remembered = recordStoreMemo.recall(path);
@@ -222,7 +230,7 @@ function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }):
     notifyCodexStoreLoaded({});
     return { status: "failed" };
   }
-  if (options?.forMutation) backfillQuotaHistoryIdentities(normalized);
+  if (options?.forMutation) backfillQuotaHistoryIdentities(normalized, !options.skipSyncBackfillPersist);
   if (!options?.forMutation) {
     // Shared by every reader until the file changes, so an edit must fail here rather than be served.
     for (const record of Object.values(normalized)) Object.freeze(record.credential);
@@ -244,14 +252,14 @@ function loadCodexAccountRecordStoreResult(options?: { forMutation?: boolean }):
  * identities back out of memory: one that was never stored must not tag a turn, because the next load
  * would mint a different one.
  */
-function backfillQuotaHistoryIdentities(store: CodexAccountStore): void {
+function backfillQuotaHistoryIdentities(store: CodexAccountStore, persistNow: boolean): void {
   const assigned: CodexAccountCredentialRecord[] = [];
   for (const record of Object.values(store)) {
     if (!record.credential || record.deletedAt != null || validQuotaHistoryIdentity(record.quotaHistoryIdentity)) continue;
     record.quotaHistoryIdentity = crypto.randomUUID();
     assigned.push(record);
   }
-  if (assigned.length === 0) return;
+  if (assigned.length === 0 || !persistNow) return;
   try { persist(store); } catch { for (const record of assigned) delete record.quotaHistoryIdentity; }
 }
 
@@ -267,6 +275,21 @@ function persist(store: CodexAccountStore): void {
 
 function persistCredentialMutation(store: CodexAccountStore): void {
   persist(store);
+  advanceCodexCredentialMutationEpoch();
+}
+
+/** {@link persist} for the live refresh path: the durable write awaits instead of blocking every request on fsync. */
+async function persistAsync(store: CodexAccountStore): Promise<void> {
+  const dir = getConfigDir();
+  assertNotRealHomeUnderTest(dir);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  recordStoreMemo.forget();
+  await publishCredentialAsync(() => atomicWriteFileAsync(codexAccountsPath(), JSON.stringify(store, null, 2) + "\n", undefined, undefined, { durable: true }));
+  notifyCodexStoreLoaded(store);
+}
+
+async function persistCredentialMutationAsync(store: CodexAccountStore): Promise<void> {
+  await persistAsync(store);
   advanceCodexCredentialMutationEpoch();
 }
 
@@ -570,6 +593,31 @@ export function beginCodexAccountGenerationLiveCheck(): CodexAccountGenerationLi
   }, { snapshotStatus: result.status });
 }
 
+function applySavedCredentialIfGeneration(
+  store: CodexAccountStore,
+  id: string,
+  generation: number,
+  cred: CodexAccountCredentials,
+): boolean {
+  const current = store[id];
+  if (!current || current.generation !== generation || current.deletedAt != null || !current.credential) {
+    return false;
+  }
+  const refreshGrantFingerprint = current.credential.refreshToken === cred.refreshToken
+    ? current.refreshGrantFingerprint ?? refreshGrantFingerprintForToken(cred.refreshToken)
+    : refreshGrantFingerprintForToken(cred.refreshToken);
+  store[id] = {
+    credential: cred,
+    generation: generation + 1,
+    refreshGrantFingerprint,
+    replacedAt: current.replacedAt,
+    quotaHistoryIdentity: current.credential.chatgptAccountId === cred.chatgptAccountId
+      ? current.quotaHistoryIdentity : crypto.randomUUID(),
+    ...preservedValidationMetadata(current),
+  };
+  return true;
+}
+
 export function saveCodexAccountCredentialIfGeneration(
   id: string,
   generation: number,
@@ -577,26 +625,26 @@ export function saveCodexAccountCredentialIfGeneration(
 ): boolean {
   return withCredentialMutationLockSync(() => {
     const store = loadCodexAccountRecordStore({ forMutation: true });
-    const current = store[id];
-    if (!current || current.generation !== generation || current.deletedAt != null || !current.credential) {
-      return false;
-    }
-    const refreshGrantFingerprint = current.credential.refreshToken === cred.refreshToken
-      ? current.refreshGrantFingerprint ?? refreshGrantFingerprintForToken(cred.refreshToken)
-      : refreshGrantFingerprintForToken(cred.refreshToken);
-    store[id] = {
-      credential: cred,
-      generation: generation + 1,
-      refreshGrantFingerprint,
-      replacedAt: current.replacedAt,
-      quotaHistoryIdentity: current.credential.chatgptAccountId === cred.chatgptAccountId
-        ? current.quotaHistoryIdentity : crypto.randomUUID(),
-      ...preservedValidationMetadata(current),
-    };
+    if (!applySavedCredentialIfGeneration(store, id, generation, cred)) return false;
     persistCredentialMutation(store);
     return true;
   });
 }
+
+async function saveCodexAccountCredentialIfGenerationAsync(
+  id: string,
+  generation: number,
+  cred: CodexAccountCredentials,
+): Promise<boolean> {
+  return await withCredentialMutationLockAsync(async () => {
+    const store = loadCodexAccountRecordStore({ forMutation: true, skipSyncBackfillPersist: true });
+    if (!applySavedCredentialIfGeneration(store, id, generation, cred)) return false;
+    await persistCredentialMutationAsync(store);
+    return true;
+  });
+}
+
+type RefreshedCredentialCommit = { committed: boolean; propagatedAliases: { id: string; generation: number }[] };
 
 /**
  * Commit a refreshed credential to its owner AND to any record that is provably an untouched
@@ -629,68 +677,93 @@ export function saveCodexAccountCredentialIfGeneration(
  * One lock acquisition and one `persist` for the owner and every alias: `persist` writes the whole
  * store, so a second pass would open a window in which some records hold the dead grant.
  */
+
 export function commitRefreshedCodexCredentialWithAliases(
   id: string,
   generation: number,
   cred: CodexAccountCredentials,
-): { committed: boolean; propagatedAliases: { id: string; generation: number }[] } {
+): RefreshedCredentialCommit {
   return withCredentialMutationLockSync(() => {
     const store = loadCodexAccountRecordStore({ forMutation: true });
-    const current = store[id];
-    if (!current || current.generation !== generation || current.deletedAt != null || !current.credential || current.credential.sourceAuthPath) {
-      return { committed: false, propagatedAliases: [] };
-    }
-    const priorCredential = current.credential;
-    const priorFingerprint = recordGrantFingerprint(current);
-    const refreshGrantFingerprint = priorCredential.refreshToken === cred.refreshToken
-      ? current.refreshGrantFingerprint ?? refreshGrantFingerprintForToken(cred.refreshToken)
-      : refreshGrantFingerprintForToken(cred.refreshToken);
-    store[id] = {
-      credential: cred,
-      generation: generation + 1,
-      refreshGrantFingerprint,
-      replacedAt: current.replacedAt,
-      quotaHistoryIdentity: current.credential.chatgptAccountId === cred.chatgptAccountId
-        ? current.quotaHistoryIdentity : crypto.randomUUID(),
-      ...preservedValidationMetadata(current),
-    };
-
-    // Each alias carries its OWN committed generation: aliases need not share one, and the plan
-    // reconciliation below is generation-fenced, so an id alone would be reconciled at the wrong fence.
-    const propagatedAliases: { id: string; generation: number }[] = [];
-    // Nothing to propagate when the grant did not actually rotate: the aliases already hold it.
-    // An absent owner identity fails closed: two empty strings compare equal but prove nothing about
-    // which upstream account either record was meant to use, and a matching bearer snapshot only
-    // shows they copied the same token once. Leave those dormant records alone.
-    if (
-      priorFingerprint !== undefined
-      && priorCredential.refreshToken !== cred.refreshToken
-      && !!priorCredential.chatgptAccountId
-      && priorCredential.chatgptAccountId === cred.chatgptAccountId
-    ) {
-      for (const [aliasId, alias] of Object.entries(store)) {
-        if (aliasId === id || alias.deletedAt != null || !alias.credential || alias.credential.sourceAuthPath) continue;
-        if (recordGrantFingerprint(alias) !== priorFingerprint) continue;
-        if (alias.credential.accessToken !== priorCredential.accessToken) continue;
-        if (alias.credential.expiresAt !== priorCredential.expiresAt) continue;
-        if (!alias.credential.chatgptAccountId) continue;
-        if (alias.credential.chatgptAccountId !== priorCredential.chatgptAccountId) continue;
-        const aliasGeneration = alias.generation + 1;
-        store[aliasId] = {
-          // The alias keeps its OWN chatgptAccountId value, which the guard above proved equal.
-          credential: { ...cred, chatgptAccountId: alias.credential.chatgptAccountId },
-          generation: aliasGeneration,
-          refreshGrantFingerprint,
-          replacedAt: alias.replacedAt,
-          quotaHistoryIdentity: alias.quotaHistoryIdentity,
-          ...preservedValidationMetadata(alias),
-        };
-        propagatedAliases.push({ id: aliasId, generation: aliasGeneration });
-      }
-    }
-    persistCredentialMutation(store);
-    return { committed: true, propagatedAliases };
+    const commit = applyRefreshedCredentialWithAliases(store, id, generation, cred);
+    if (commit.committed) persistCredentialMutation(store);
+    return commit;
   });
+}
+
+/** The live refresh flight's form of {@link commitRefreshedCodexCredentialWithAliases}. */
+async function commitRefreshedCodexCredentialWithAliasesAsync(
+  id: string,
+  generation: number,
+  cred: CodexAccountCredentials,
+): Promise<RefreshedCredentialCommit> {
+  return await withCredentialMutationLockAsync(async () => {
+    const store = loadCodexAccountRecordStore({ forMutation: true, skipSyncBackfillPersist: true });
+    const commit = applyRefreshedCredentialWithAliases(store, id, generation, cred);
+    if (commit.committed) await persistCredentialMutationAsync(store);
+    return commit;
+  });
+}
+
+function applyRefreshedCredentialWithAliases(
+  store: CodexAccountStore,
+  id: string,
+  generation: number,
+  cred: CodexAccountCredentials,
+): RefreshedCredentialCommit {
+  const current = store[id];
+  if (!current || current.generation !== generation || current.deletedAt != null || !current.credential || current.credential.sourceAuthPath) {
+    return { committed: false, propagatedAliases: [] };
+  }
+  const priorCredential = current.credential;
+  const priorFingerprint = recordGrantFingerprint(current);
+  const refreshGrantFingerprint = priorCredential.refreshToken === cred.refreshToken
+    ? current.refreshGrantFingerprint ?? refreshGrantFingerprintForToken(cred.refreshToken)
+    : refreshGrantFingerprintForToken(cred.refreshToken);
+  store[id] = {
+    credential: cred,
+    generation: generation + 1,
+    refreshGrantFingerprint,
+    replacedAt: current.replacedAt,
+    quotaHistoryIdentity: current.credential.chatgptAccountId === cred.chatgptAccountId
+      ? current.quotaHistoryIdentity : crypto.randomUUID(),
+    ...preservedValidationMetadata(current),
+  };
+
+  // Each alias carries its OWN committed generation: aliases need not share one, and the plan
+  // reconciliation below is generation-fenced, so an id alone would be reconciled at the wrong fence.
+  const propagatedAliases: { id: string; generation: number }[] = [];
+  // Nothing to propagate when the grant did not actually rotate: the aliases already hold it.
+  // An absent owner identity fails closed: two empty strings compare equal but prove nothing about
+  // which upstream account either record was meant to use, and a matching bearer snapshot only
+  // shows they copied the same token once. Leave those dormant records alone.
+  if (
+    priorFingerprint !== undefined
+    && priorCredential.refreshToken !== cred.refreshToken
+    && !!priorCredential.chatgptAccountId
+    && priorCredential.chatgptAccountId === cred.chatgptAccountId
+  ) {
+    for (const [aliasId, alias] of Object.entries(store)) {
+      if (aliasId === id || alias.deletedAt != null || !alias.credential || alias.credential.sourceAuthPath) continue;
+      if (recordGrantFingerprint(alias) !== priorFingerprint) continue;
+      if (alias.credential.accessToken !== priorCredential.accessToken) continue;
+      if (alias.credential.expiresAt !== priorCredential.expiresAt) continue;
+      if (!alias.credential.chatgptAccountId) continue;
+      if (alias.credential.chatgptAccountId !== priorCredential.chatgptAccountId) continue;
+      const aliasGeneration = alias.generation + 1;
+      store[aliasId] = {
+        // The alias keeps its OWN chatgptAccountId value, which the guard above proved equal.
+        credential: { ...cred, chatgptAccountId: alias.credential.chatgptAccountId },
+        generation: aliasGeneration,
+        refreshGrantFingerprint,
+        replacedAt: alias.replacedAt,
+        quotaHistoryIdentity: alias.quotaHistoryIdentity,
+        ...preservedValidationMetadata(alias),
+      };
+      propagatedAliases.push({ id: aliasId, generation: aliasGeneration });
+    }
+  }
+  return { committed: true, propagatedAliases };
 }
 
 export function tombstoneCodexAccount(id: string): number {
@@ -790,6 +863,15 @@ function classifyCodexPoolRefreshFailureReason(error: unknown): string {
 function withCredentialMutationLockSync<T>(fn: () => T): T {
   try {
     return withConfigMutationLockSync(fn);
+  } catch (error) {
+    if (error instanceof ConfigMutationLockError) throw new CodexCredentialRefreshLockTimeoutError();
+    throw error;
+  }
+}
+
+async function withCredentialMutationLockAsync<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await withConfigMutationLockAsync(fn);
   } catch (error) {
     if (error instanceof ConfigMutationLockError) throw new CodexCredentialRefreshLockTimeoutError();
     throw error;
@@ -1225,7 +1307,7 @@ export async function getValidCodexToken(
 }
 
 /** Source credentials never join refresh flights or spend a refresh grant, including after 401. */
-function resolveOrcaSourceToken(id: string, forced?: ForcedRefreshFence): CodexRefreshResult {
+async function resolveOrcaSourceToken(id: string, forced?: ForcedRefreshFence): Promise<CodexRefreshResult> {
   const initial = readCodexAccountRecord(id);
   const initialCredential = initial?.credential;
   if (!initial || initial.deletedAt != null || !initialCredential?.sourceAuthPath || !initialCredential.sourceSubject) {
@@ -1245,8 +1327,8 @@ function resolveOrcaSourceToken(id: string, forced?: ForcedRefreshFence): CodexR
       generation: initial.generation, provenance: "external-replacement" };
   }
 
-  return withCredentialMutationLockSync(() => {
-    const store = loadCodexAccountRecordStore({ forMutation: true });
+  return await withCredentialMutationLockAsync(async () => {
+    const store = loadCodexAccountRecordStore({ forMutation: true, skipSyncBackfillPersist: true });
     const record = store[id];
     const prior = record?.credential;
     if (!record || record.deletedAt != null || !prior?.sourceAuthPath || !prior.sourceSubject) {
@@ -1265,7 +1347,7 @@ function resolveOrcaSourceToken(id: string, forced?: ForcedRefreshFence): CodexR
         quotaHistoryIdentity: record.quotaHistoryIdentity,
         ...preservedValidationMetadata(record),
       };
-      persistCredentialMutation(store);
+      await persistCredentialMutationAsync(store);
     }
     if (forced?.rejectedAccessToken === credential.accessToken) {
       throw new Error("Orca bearer was rejected; update the account in Orca and retry.");
@@ -1389,7 +1471,7 @@ async function resolveCodexToken(
         !(forced !== undefined && refreshed.credential.accessToken === forced.rejectedAccessToken) &&
         recordGrantFingerprint(current) === refreshGrantFingerprint
       ) {
-        if (!saveCodexAccountCredentialIfGeneration(id, current.generation, refreshed.credential)) {
+        if (!(await saveCodexAccountCredentialIfGenerationAsync(id, current.generation, refreshed.credential))) {
           throw new CodexCredentialGenerationConflictError();
         }
         const generation = current.generation + 1;
@@ -1482,7 +1564,7 @@ async function resolveCodexToken(
       lockedCred.chatgptAccountId,
     );
     if (sameGrantFreshCredential) {
-      if (!saveCodexAccountCredentialIfGeneration(id, startGeneration, sameGrantFreshCredential)) {
+      if (!(await saveCodexAccountCredentialIfGenerationAsync(id, startGeneration, sameGrantFreshCredential))) {
         throw new CodexCredentialGenerationConflictError();
       }
       return {
@@ -1542,7 +1624,7 @@ async function resolveCodexToken(
     // duplicate of the credential this flight started from (#2892 gap 3). Without this the rotated
     // grant reaches only the owner and live joiners, and a dormant same-grant record is left
     // holding a refresh token upstream has invalidated.
-    const commit = commitRefreshedCodexCredentialWithAliases(id, startGeneration, updated);
+    const commit = await commitRefreshedCodexCredentialWithAliasesAsync(id, startGeneration, updated);
     if (!commit.committed) {
       throw new CodexCredentialGenerationConflictError();
     }

@@ -149,7 +149,7 @@ export interface OAuthRefreshIntentMutationHooks {
   beforeClearRecheck?: () => void;
 }
 
-class OAuthRefreshIntentChangedError extends Error {}
+export class OAuthRefreshIntentChangedError extends Error {}
 
 function uncertainOAuthRefreshIntent(provider: string, accountId: string): OAuthRefreshIntent {
   return { version: 1, provider, accountId, generation: "", createdAt: 0, uncertain: true };
@@ -226,7 +226,8 @@ export function peekOAuthRefreshIntent(provider: string, accountId: string): OAu
     return uncertainOAuthRefreshIntent(provider, accountId);
   }
 }
-export function writeOAuthRefreshIntent(provider: string, accountId: string, generation: string, createdAt = Date.now(), flightId?: string): OAuthRefreshIntent {
+/** Shared with the serving-path async writers in `refresh-intent-async.ts`, which differ only in lock and file IO. */
+export function newOAuthRefreshIntent(provider: string, accountId: string, generation: string, createdAt: number, flightId?: string): OAuthRefreshIntent {
   const dir = getConfigDir();
   assertNotRealHomeUnderTest(dir);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -240,14 +241,21 @@ export function writeOAuthRefreshIntent(provider: string, accountId: string, gen
     attemptId: randomUUID(),
     ...(flightId ? { flightId } : {}),
   };
+  return intent;
+}
+
+/** Under the mutation lock: the path a new intent may take, refusing to overwrite an existing replay guard. */
+export function vacantOAuthRefreshIntentPath(provider: string, accountId: string): string {
+  if (readOAuthRefreshIntent(provider, accountId) !== undefined) {
+    throw new OAuthRefreshIntentIOError("write-intent", new Error("An OAuth refresh intent already exists; refusing to overwrite its replay guard"));
+  }
+  return getAuthRefreshIntentPath(provider, accountId);
+}
+
+export function writeOAuthRefreshIntent(provider: string, accountId: string, generation: string, createdAt = Date.now(), flightId?: string): OAuthRefreshIntent {
+  const intent = newOAuthRefreshIntent(provider, accountId, generation, createdAt, flightId);
   return withConfigMutationLockSync(() => {
-    if (readOAuthRefreshIntent(provider, accountId) !== undefined) {
-      throw new OAuthRefreshIntentIOError(
-        "write-intent",
-        new Error("An OAuth refresh intent already exists; refusing to overwrite its replay guard"),
-      );
-    }
-    atomicWriteFile(getAuthRefreshIntentPath(provider, accountId), `${JSON.stringify(intent)}\n`);
+    atomicWriteFile(vacantOAuthRefreshIntentPath(provider, accountId), `${JSON.stringify(intent)}\n`);
     return intent;
   });
 }
@@ -280,6 +288,40 @@ function exactOAuthRefreshIntentFile(
   }
 }
 
+/** Under the mutation lock: the cleanup marker to write, and the pre-rename check that the observed file is unchanged. */
+export function planOAuthRefreshIntentCleanupPending(
+  provider: string,
+  accountId: string,
+  expected: OAuthRefreshIntent,
+  cleanupPending: OAuthRefreshIntentCleanupPending,
+): { path: string; marked: OAuthRefreshIntent; validateBeforeRename: (targetPath: string) => void } | undefined {
+  const observed = exactOAuthRefreshIntentFile(provider, accountId);
+  const current = observed?.intent;
+  if (
+    !observed
+    || !current
+    || expected.attemptId === undefined
+    || current.uncertain
+    || current.staleOwner
+    || !sameOAuthRefreshIntentAttempt(current, expected)
+    || (current.cleanupPending !== undefined && current.cleanupPending !== cleanupPending)
+  ) return undefined;
+  return {
+    path: getAuthRefreshIntentPath(provider, accountId),
+    marked: { ...current, cleanupPending },
+    validateBeforeRename: targetPath => {
+      let latest: OAuthRefreshIntentFileSnapshot;
+      try { latest = snapshot(targetPath); }
+      catch (error) {
+        throw new OAuthRefreshIntentChangedError("OAuth refresh intent changed before marker commit", { cause: error });
+      }
+      if (!sameSnapshot(observed.snapshot, latest)) {
+        throw new OAuthRefreshIntentChangedError("OAuth refresh intent changed before marker commit");
+      }
+    },
+  };
+}
+
 export function markOAuthRefreshIntentCleanupPending(
   provider: string,
   accountId: string,
@@ -288,38 +330,18 @@ export function markOAuthRefreshIntentCleanupPending(
   hooks: OAuthRefreshIntentMutationHooks = {},
 ): OAuthRefreshIntent | undefined {
   return withConfigMutationLockSync(() => {
-    const path = getAuthRefreshIntentPath(provider, accountId);
-    const observed = exactOAuthRefreshIntentFile(provider, accountId);
-    const current = observed?.intent;
-    if (
-      !observed
-      || !current
-      || expected.attemptId === undefined
-      || current.uncertain
-      || current.staleOwner
-      || !sameOAuthRefreshIntentAttempt(current, expected)
-      || (current.cleanupPending !== undefined && current.cleanupPending !== cleanupPending)
-    ) return undefined;
-    const marked: OAuthRefreshIntent = { ...current, cleanupPending };
+    const plan = planOAuthRefreshIntentCleanupPending(provider, accountId, expected, cleanupPending);
+    if (!plan) return undefined;
     try {
-      atomicWriteFile(path, `${JSON.stringify(marked)}\n`, undefined, {
+      atomicWriteFile(plan.path, `${JSON.stringify(plan.marked)}\n`, undefined, {
         beforeRename: hooks.beforeMarkCommit,
-        validateBeforeRename: targetPath => {
-          let latest: OAuthRefreshIntentFileSnapshot;
-          try { latest = snapshot(targetPath); }
-          catch (error) {
-            throw new OAuthRefreshIntentChangedError("OAuth refresh intent changed before marker commit", { cause: error });
-          }
-          if (!sameSnapshot(observed.snapshot, latest)) {
-            throw new OAuthRefreshIntentChangedError("OAuth refresh intent changed before marker commit");
-          }
-        },
+        validateBeforeRename: plan.validateBeforeRename,
       });
     } catch (error) {
       if (error instanceof OAuthRefreshIntentChangedError) return undefined;
       throw error;
     }
-    return marked;
+    return plan.marked;
   });
 }
 
@@ -357,16 +379,18 @@ export function clearOAuthRefreshIntentIfMatch(
   });
 }
 
+/** Under the mutation lock: the stale-owner marker for this flight's intent, or undefined when it no longer owns the intent. */
+export function staleOwnerOAuthRefreshIntent(provider: string, accountId: string, generation: string, flightId: string): OAuthRefreshIntent | undefined {
+  const current = readOAuthRefreshIntent(provider, accountId);
+  if (current?.uncertain || current?.cleanupPending || current?.generation !== generation || current.flightId !== flightId) return undefined;
+  return { ...current, staleOwner: true };
+}
+
 export function markOAuthRefreshIntentStaleOwner(provider: string, accountId: string, generation: string, flightId: string): boolean {
   return withConfigMutationLockSync(() => {
-    const current = readOAuthRefreshIntent(provider, accountId);
-    if (
-      current?.uncertain
-      || current?.cleanupPending
-      || current?.generation !== generation
-      || current.flightId !== flightId
-    ) return false;
-    atomicWriteFile(getAuthRefreshIntentPath(provider, accountId), `${JSON.stringify({ ...current, staleOwner: true })}\n`);
+    const marked = staleOwnerOAuthRefreshIntent(provider, accountId, generation, flightId);
+    if (!marked) return false;
+    atomicWriteFile(getAuthRefreshIntentPath(provider, accountId), `${JSON.stringify(marked)}\n`);
     return true;
   });
 }

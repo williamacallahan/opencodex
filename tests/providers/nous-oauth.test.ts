@@ -1005,10 +1005,10 @@ describe("Nous HTTP refresh failure-atomicity classification", () => {
       return new Response("{}", { status: 200 });
     }) as typeof fetch;
 
-    // Force the durable intent write (atomicWriteFile) to fail, deterministically
+    // Force the durable intent write (atomicWriteFileAsync) to fail, deterministically
     // on every platform. The write happens BEFORE dispatch, so this must abort
     // the refresh with a non-terminal operational error and never reach fetch.
-    const writeSpy = spyOn(configModule, "atomicWriteFile").mockImplementation(() => {
+    const writeSpy = spyOn(configModule, "atomicWriteFileAsync").mockImplementation(async () => {
       throw new Error("forced durable write failure (disk full)");
     });
     try {
