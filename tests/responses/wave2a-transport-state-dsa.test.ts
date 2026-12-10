@@ -32,6 +32,8 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import type { OcxProviderConfig } from "../../src/types";
 
 const tempHomes: string[] = [];
+// SQLite-backed stores hold their database open; Windows refuses to remove the home until they close.
+const openStores: { resetMemory(): void }[] = [];
 let prevHome: string | undefined;
 
 function isolatedHome(): string {
@@ -47,6 +49,7 @@ afterEach(() => {
   if (prevHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = prevHome;
   prevHome = undefined;
+  for (const store of openStores.splice(0)) store.resetMemory();
   for (const dir of tempHomes.splice(0)) removeTreeWithRetry(dir);
 });
 
@@ -201,6 +204,7 @@ describe("Wave 2A transport, copy-on-write, provider diff, item sizing, and affi
       accounts: [{ id: "acc-1", credential: { access: "a", refresh: "r", expires: now + 3_600_000, accountId: "login-1" } }],
     };
     const agyStore = new AgySessionAffinityStore();
+    openStores.push(agyStore);
     const firstDigest = agySessionDigest("session-0");
     agyStore.set(firstDigest, "acc-1", agySnapshot as never, now - 10_000);
     for (let i = 1; i <= MAX_AGY_AFFINITY_ENTRIES; i += 1) {
@@ -230,6 +234,7 @@ describe("Wave 2A transport, copy-on-write, provider diff, item sizing, and affi
       accounts: [{ id: "anth-1", loginId: "login-anth-1", credential: { access: "a", refresh: "r", expires: now + 3_600_000 } }],
     };
     const anthStore = new AnthropicSessionAffinityStore("anthropic");
+    openStores.push(anthStore);
     const anthFirst = anthropicAffinityDigest("anthropic", "s-0");
     anthStore.set(anthFirst, { accountId: "anth-1", lastUsedAt: now - 10_000 }, anthSnapshot as never);
     for (let i = 1; i <= MAX_AFFINITY_ENTRIES; i += 1) {

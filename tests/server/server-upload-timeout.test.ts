@@ -112,7 +112,8 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
         expect(timeoutDisabledBeforeEnd).toBe(true);
         expect(answer.status).toBe(408);
         const parsed = JSON.parse(answer.text) as { error?: { type?: string; message?: string } };
-        expect(parsed.error?.type).toBe("request_timeout");
+        // Messages answers in Anthropic's closed type vocabulary; the OpenAI-shaped routes keep request_timeout.
+        expect(parsed.error?.type).toBe(route.label === "claude-messages" ? "timeout_error" : "request_timeout");
         const warnLine = logs.lines("warn").find(line => line.startsWith(`[${route.label}] request body upload timeout `));
         expect(warnLine).toBeDefined();
         const detail = JSON.parse(warnLine!.slice(`[${route.label}] request body upload timeout `.length)) as {
