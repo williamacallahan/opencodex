@@ -27,6 +27,7 @@ export function takeProviderEditSettings(args: string[]): Record<string, unknown
   const patch: Record<string, unknown> = {};
   const version = takeOptionWithSyntax(args, "--upstream-http-version")?.value;
   const fast = takeOptionWithSyntax(args, "--fast")?.value;
+  const autoRollover = takeOptionWithSyntax(args, "--auto-rollover")?.value;
   const context = takeOptionWithSyntax(args, "--context-window")?.value;
   if (version !== undefined) {
     if (version !== "http1.1" && version !== "-") {
@@ -35,6 +36,7 @@ export function takeProviderEditSettings(args: string[]): Record<string, unknown
     patch.upstreamHttpVersion = version === "-" ? null : version;
   }
   if (fast !== undefined) patch.fastEnabled = onOff(fast, "--fast");
+  if (autoRollover !== undefined) patch.autoRollover = onOff(autoRollover, "--auto-rollover");
   if (context !== undefined) patch.contextWindow = context === "-" ? null : positiveInteger(context, "--context-window");
   return patch;
 }

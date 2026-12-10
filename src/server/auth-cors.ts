@@ -1254,6 +1254,7 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   directGeminiWireRenames: "editor",
   googleToolSchemaPolicy: "editor",
   disabled: "editor",
+  autoRollover: "editor",
   codexAccountMode: "editor",
   apiKey: "redacted",
   apiKeyTransport: "editor",

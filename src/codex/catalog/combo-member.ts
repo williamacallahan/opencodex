@@ -1,4 +1,5 @@
 import { effectiveProviderAlias, effectiveProviderAliasDecision } from "../../providers/default-aliases";
+import { providerAllowsAutoRollover } from "../../providers/auto-rollover";
 import { initialModelSelectionPending } from "../../providers/initial-model-selection";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
@@ -203,7 +204,13 @@ function vendorMetadataComboFallback(target: { provider: string; model: string }
 
 export function enabledCatalogCombo(config: OcxConfig, id: string): NormalizedComboConfig | undefined {
   const combo = getCombo(config, id);
-  return combo && { ...combo, targets: combo.targets.filter(target => config.providers[target.provider]?.disabled !== true) };
+  return combo && {
+    ...combo,
+    targets: combo.targets.filter(target => {
+      const prov = config.providers[target.provider];
+      return prov?.disabled !== true && providerAllowsAutoRollover(prov);
+    }),
+  };
 }
 
 /**
@@ -229,9 +236,9 @@ export function resolveComboCatalogMember(
   const existing = memberByKey.get(targetKey(target));
   const prov = providers.get(target.provider);
   const fallback = callerFallback ?? vendorMetadataComboFallback(target);
-  // Disabled providers never contribute members — even a complete discovery row
-  // is unusable for catalog derivation while the provider is off.
-  if (prov?.disabled === true) return undefined;
+  // Disabled or rollover-disabled providers never contribute members — even a complete
+  // discovery row is unusable for combo catalog derivation.
+  if (prov?.disabled === true || !providerAllowsAutoRollover(prov)) return undefined;
 
   /** Preserve custom modality overrides while filling missing provider metadata. */
   const withProviderHints = (model: CatalogModel): CatalogModel => {

@@ -227,7 +227,7 @@ State-changing: yes. JSON mode: `envelope`.
 
 ### `ocx provider edit`
 
-Usage: `ocx provider edit <name> [--adapter <id>] [--base-url <url>] [--default-model <id|->] [--auth-mode <key|forward|oauth|local|->] [--note <text|->] [--api-key-transport <x-api-key|bearer|->] [--headers <json|->] [--enabled <on|off>] [--live-models <on|off>] [--retain-models <id,id|->] [--model <id> --text-only] [--xai-chat <on|off>] [--allow-private-network <on|off>] [--model-context-tier <model=default|long_context>] [--upstream-http-version <http1.1|->] [--fast <on|off>] [--context-window <tokens|->] [--json]`
+Usage: `ocx provider edit <name> [--adapter <id>] [--base-url <url>] [--default-model <id|->] [--auth-mode <key|forward|oauth|local|->] [--note <text|->] [--api-key-transport <x-api-key|bearer|->] [--headers <json|->] [--enabled <on|off>] [--auto-rollover <on|off>] [--live-models <on|off>] [--retain-models <id,id|->] [--model <id> --text-only] [--xai-chat <on|off>] [--allow-private-network <on|off>] [--model-context-tier <model=default|long_context>] [--upstream-http-version <http1.1|->] [--fast <on|off>] [--context-window <tokens|->] [--json]`
 
 Patch an existing provider through the running proxy.
 
@@ -247,6 +247,7 @@ State-changing: yes. JSON mode: `payload`.
 | `--api-key-transport` | string | x-api-key or bearer; - clears. |
 | `--headers` | string | JSON object; - or JSON null clears. |
 | `--enabled` | string | on or off. |
+| `--auto-rollover` | string | on or off for automatic failover/combo rollover. |
 | `--live-models` | string | on or off. |
 | `--retain-models` | string | Comma-separated IDs; - clears with null. |
 | `--model` | string | Requires --text-only. |

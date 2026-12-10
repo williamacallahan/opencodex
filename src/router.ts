@@ -15,6 +15,7 @@ import type { NormalizedComboConfig } from "./combos/types";
 import { hasOwnProvider } from "./config/provider-name";
 import { anthropicInstanceRowShapeMatches } from "./providers/anthropic-instance-id";
 import { isProviderApiKeyPaused } from "./providers/api-key-pause";
+import { providerAllowsAutoRollover } from "./providers/auto-rollover";
 import { reconcileRouterWarningMemos, routedProviderConfig } from "./providers/routed-config";
 import { assertProviderDestinationAllowed } from "./lib/destination-policy";
 import {
@@ -247,6 +248,7 @@ export { reconcileRouterWarningMemos, routedProviderConfig } from "./providers/r
 function activeProviderEntries(config: OcxConfig): [string, OcxProviderConfig][] {
   return Object.entries(config.providers)
     .filter(([name, provider]) => name !== LEGACY_CHATGPT_PROVIDER_ID && provider.disabled !== true
+      && providerAllowsAutoRollover(provider)
       && !(name === "anthropic2" && anthropicInstanceRowShapeMatches(name, provider))
       // A row reserved to a native CLI serves only its passthrough lane; letting it win a bare model id would refuse a
       // request another provider used to serve. Anthropic rows stay: the strict lane routes bare `claude-*`.
@@ -308,7 +310,7 @@ function crossProviderRedirectTarget(config: OcxConfig, providerName: string, va
   const targetProvider = value.slice(0, slash);
   if (targetProvider === providerName || !hasOwnProvider(config.providers, targetProvider)) return undefined;
   const configured = config.providers[targetProvider];
-  if (configured.disabled === true) return undefined;
+  if (configured.disabled === true || !providerAllowsAutoRollover(configured)) return undefined;
   try {
     const effective = routedProviderConfig(targetProvider, configured);
     const registry = providerMatchesRegistryTransportWithStaticGuards(targetProvider, configured)
@@ -775,7 +777,7 @@ function routeByKnownModelPattern(config: OcxConfig, modelId: string, redirectSt
   for (const { providerNames, prefixes } of MODEL_PROVIDER_PATTERNS) {
     if (prefixes.some(prefix => modelId.startsWith(prefix))) {
       const matchingProvider = Object.entries(config.providers).find(
-        ([name, prov]) => prov.disabled !== true && providerNames.some(providerName => name === providerName || name.startsWith(`${providerName}-`))
+        ([name, prov]) => prov.disabled !== true && providerAllowsAutoRollover(prov) && providerNames.some(providerName => name === providerName || name.startsWith(`${providerName}-`))
       );
       if (matchingProvider) {
         const [provName, prov] = matchingProvider;

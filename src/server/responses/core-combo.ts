@@ -18,6 +18,7 @@ import { codexLocalRefusalOf, isUnsentLocalAuthRefusal } from "../../codex/local
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { parseSyntheticRowId } from "../fast-row";
 import { resolveOpenAiVirtualModel } from "../../providers/openai-virtual-models";
+import { isAutoRolloverProviderEnabled } from "../../providers/auto-rollover";
 import { hasUpstreamSeatPool } from "../../providers/quota/codex-lb-url";
 import { clearComboTargetCooldownIfUnchanged, comboCooldownRetryAfterSeconds, comboTargetContinuousSince, relayFailureCooldownMs, isDefiniteContextOverflow, type CodexAccountModelRefusal } from "../../combos/failover";
 import { fallbackHopAllowed, fallbackTriggerForStatus, guardFallbackHop } from "../../routing/fallback-policy";
@@ -609,8 +610,7 @@ export async function executeComboResponses(
   const encryptedTaskRecoveryAdmitted = (options.inboundWire ?? "responses") === "responses"
     && isThreadSpawnRequest(req.headers) && !!recovery && !options.comboAttempt;
   const canDecryptUnreadableAgentTask = (target: (typeof combo.targets)[number]): boolean => {
-    const provider = config.providers[target.provider];
-    if (!provider || provider.disabled === true) return false;
+    if (!isAutoRolloverProviderEnabled(config.providers[target.provider])) return false;
     try {
       const route = routeConcreteModel(config, `${target.provider}/${target.model}`);
       return isCanonicalOpenAiForwardProvider(route.provider);
@@ -641,7 +641,7 @@ export async function executeComboResponses(
     }
   };
   const onlyMuseToolIncompatible = (): boolean => {
-    const enabled = combo.targets.filter(target => config.providers[target.provider]?.disabled !== true);
+    const enabled = combo.targets.filter(target => isAutoRolloverProviderEnabled(config.providers[target.provider]));
     return enabled.length > 0 && enabled.every(target => !museToolEligible(target));
   };
   // Recovery can replace unreadable encrypted input, but cannot relax other admission checks.
@@ -699,7 +699,7 @@ export async function executeComboResponses(
     if (unresolvedPrevious && !handleOwner) return missingPrevious();
     const target = combo.targets.find(target => targetKey(target) === boundTargetKey);
     const now = Date.now();
-    const expiry = target && !config.providers[target.provider]?.disabled && scopedRoute(target) && pinEligible(target)
+    const expiry = target && isAutoRolloverProviderEnabled(config.providers[target.provider]) && scopedRoute(target) && pinEligible(target)
       ? earliestComboCooldownExpiry(comboId, [target], now) : undefined;
     if (expiry === undefined && handleOwner) return unavailableCodexTurnOwnerResponse();
     const refusal = expiry !== undefined ? comboUnavailableResponse("The conversation owner is cooling down. No request was sent.", {

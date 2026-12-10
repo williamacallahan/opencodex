@@ -81,6 +81,8 @@ export const PROVIDER_DISPLAY_CARRY_FIELDS = [
   // cannot send either, so an unrelated save must not silently return the model to the default.
   "thinkingDisplay",
   "modelThinkingDisplay",
+  // Provider rollover opt-out is toggled separately via PATCH; an overwrite omitting it preserves `false`.
+  "autoRollover",
 ] as const satisfies readonly (keyof OcxProviderConfig)[];
 
 export type ProviderCompatCarryField = typeof PROVIDER_COMPAT_CARRY_FIELDS[number];
@@ -213,7 +215,7 @@ export function providerCompatFieldConfigError(provider: Record<string, unknown>
 
 /** Every field the PATCH field mask stores: its own branches in provider-routes.ts plus `applyProviderCompatPatchFields`. */
 const PROVIDER_PATCH_FIELDS: ReadonlySet<string> = new Set([
-  "disabled", "adapter", "baseUrl", "defaultModel", "authMode", "apiKeyTransport", "note", "allowPrivateNetwork",
+  "disabled", "autoRollover", "adapter", "baseUrl", "defaultModel", "authMode", "apiKeyTransport", "note", "allowPrivateNetwork",
   "liveModels", "annotateEmptyToolOutputs", "fastEnabled", "xaiResponsesOptIn", "requestPacing",
   "project", "location", "modelDiscovery", "thinkingDisplay", "modelThinkingDisplay", "responsesStreamOnly",
   "upstreamHttpVersion", "upstreamWebsocket", "contextWindow", "modelCapabilities", "modelContextTiers",

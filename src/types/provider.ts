@@ -602,6 +602,11 @@ export interface OcxProviderConfig {
   /** Keep provider settings on disk but exclude it from routing and model/catalog listings. */
   disabled?: boolean;
   /**
+   * Allow combos, routing profiles, and automatic fallback to roll over onto this provider
+   * (default true when omitted). Set false to reserve the provider for explicit direct use only.
+   */
+  autoRollover?: boolean;
+  /**
    * Codex account-selection mode. Valid ONLY on the canonical built-in `openai` forward provider.
    * "pool" (default) rotates main + added Codex accounts through the affinity/quota/cooldown/
    * failover engine; "direct" pins the caller's main Codex login and never touches pool state.

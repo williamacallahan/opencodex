@@ -54,6 +54,8 @@ export interface WorkspaceProvider {
   /** Free pricing (may still require an API key). */
   freeTier?: boolean;
   disabled?: boolean;
+  /** Whether combos and automatic fallback may roll over to this provider (default true). */
+  autoRollover?: boolean;
   note?: string;
   allowPrivateNetwork?: boolean;
   preserveResponsesReasoningContent?: boolean;

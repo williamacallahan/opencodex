@@ -4,6 +4,7 @@ import { hideRedundantChatGptForwardProviders } from "../provider-workspace/cata
 export type ProviderOption = {
   name: string;
   disabled?: boolean;
+  autoRollover?: boolean;
   hiddenFromPicker?: boolean;
   authMode?: string;
   adapter?: string;
@@ -24,6 +25,7 @@ export type ProviderDto = {
   adapter: string;
   baseUrl: string;
   disabled?: boolean;
+  autoRollover?: boolean;
   defaultModel?: string;
   models?: string[];
   authMode?: string;
@@ -65,6 +67,7 @@ export function buildCombosPage(combosJson: unknown, configJson: ConfigDto, mode
   const providers = Object.entries(allProviders).map(([name, p]) => ({
     name,
     disabled: !!p.disabled,
+    ...(p.autoRollover === false ? { autoRollover: false } : {}),
     hiddenFromPicker: p.adapter === "jev-decision" || !Object.hasOwn(visibleProviders, name),
     authMode: p.authMode,
     adapter: p.adapter,

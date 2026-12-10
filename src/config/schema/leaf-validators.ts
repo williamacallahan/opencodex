@@ -380,6 +380,7 @@ export const providerConfigSchema = z.object({
   fastWire: fastWireSchema.nullable().optional(),
   responseTierAuthoritative: z.boolean().optional(),
   fastEnabled: z.boolean().optional(),
+  autoRollover: z.boolean().optional(),
   supportsServiceTier: z.boolean().optional(),
   inferContextWindow: z.boolean().optional(),
   modelSupportsServiceTier: z.record(z.string().min(1), z.boolean()).optional(),

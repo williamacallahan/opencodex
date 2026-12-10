@@ -12,6 +12,7 @@ import { hasOwnProvider } from "../config";
 import { isRateLimitOrQuotaFailureMessage } from "../lib/errors";
 import type { OcxParsedRequest, OcxConfig } from "../types";
 import { slugsEquivalent } from "../providers/slug-codec";
+import { providerAllowsAutoRollover } from "../providers/auto-rollover";
 import { CODEX_HOME, getCodexHome } from "./paths";
 import { CODEX_UNKNOWN_USAGE_SCORE, getAccountQuota } from "./quota";
 import {
@@ -377,6 +378,13 @@ export function selectAvailableSubagentModel(
   const chain = resolvedChain ?? normalizedChain(primary, config, extraFallback, trailingFallback);
   const skipped: string[] = [];
   for (const candidate of chain) {
+    if (!slugsEquivalent(candidate, primary)) {
+      const route = tryRouteFallbackModel(config, candidate);
+      if (route && !providerAllowsAutoRollover(route.provider)) {
+        skipped.push(candidate);
+        continue;
+      }
+    }
     if (nativeFallbackOnly) {
       const route = tryRouteFallbackModel(config, candidate);
       if (

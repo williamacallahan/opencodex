@@ -13,6 +13,7 @@ import {
 import { codexQuotaScopeForModel } from "../../codex/routing/health-store";
 import { getEligiblePoolAccounts } from "../../codex/routing/selection";
 import { OPENAI_CODEX_PROVIDER_ID, isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import { providerAllowsAutoRollover } from "../../providers/auto-rollover";
 import { providerCodexAccountMode } from "../../providers/registry";
 import {
   FallbackRefusedError, fallbackDeviceIds, fallbackHopKind, guardFallbackHop, resolveFallbackPolicy,
@@ -182,6 +183,7 @@ export async function applyMainHardLockFallbackOverride(
     try {
       const target = resolveChosenTarget(fallback.model, model => previewRouteModel(config, model));
       if ("unavailable" in target) return null;
+      if (!providerAllowsAutoRollover(target.route.provider)) return null;
     } catch {
       // An unavailable target keeps the source lock's refusal without touching the body.
       return null;

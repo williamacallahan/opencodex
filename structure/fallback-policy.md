@@ -151,3 +151,7 @@ The opt-in [all-cooled Combo recovery](runtime.md#scoped-provider-quota-for-comb
 Local combo refusals name target indices and validated provider labels with closed exclusion reasons.
 Configured model strings and combo aliases do not enter the client message; the current contract is
 [Chat client error bodies](data-planes/error-detail.md#client-error-bodies-chat).
+
+## Provider `autoRollover` switch
+
+`providers.<name>.autoRollover?: boolean` (default `true` when omitted) controls automatic rollover independently of `disabled` via `providerAllowsAutoRollover` in `src/providers/auto-rollover.ts`. Setting `autoRollover: false` keeps the provider callable by explicit direct model selectors while excluding it from combos, routing profiles, subagent fallback, and main hard-lock fallback; `PATCH /api/providers`, CLI `ocx provider edit --auto-rollover <on|off>`, and the Providers dashboard header switch toggle it without modifying `disabled`. Coverage: `tests/server/provider-auto-rollover.test.ts`.

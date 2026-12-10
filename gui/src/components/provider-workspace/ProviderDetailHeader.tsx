@@ -8,16 +8,18 @@ import { Switch } from "../../ui";
 import { NativeHarnessBadge, ProviderIcon } from "./ProviderRail";
 
 /** Back link, provider identity and the default / remove / enable controls above the detail tabs. */
-export default function ProviderDetailHeader({ item, isDefault, onBack, onSetDefault, onRemoveProvider, onSetDisabled }: {
+export default function ProviderDetailHeader({ item, isDefault, onBack, onSetDefault, onRemoveProvider, onSetDisabled, onSetAutoRollover }: {
   item: WorkspaceItem;
   isDefault?: boolean;
   onBack: () => void;
   onSetDefault?: (name: string) => void;
   onRemoveProvider?: (name: string) => void;
   onSetDisabled?: (name: string, disabled: boolean) => void;
+  onSetAutoRollover?: (name: string, autoRollover: boolean) => void;
 }) {
   const t = useT();
   const isDisabled = item.disabled === true;
+  const autoRollover = item.autoRollover !== false;
   const free = useMemo(() => isFreeProvider(item), [item]);
   const local = useMemo(() => isLocalProvider(item), [item]);
   const displayName = formatProviderDisplayName(item.name, t);
@@ -56,6 +58,16 @@ export default function ProviderDetailHeader({ item, isDefault, onBack, onSetDef
             >
               <IconTrash style={{ width: 15, height: 15 }} aria-hidden="true" />
             </button>
+          )}
+          {onSetAutoRollover && (
+            <div className="pws-detail-toggle" title={t("pws.autoRolloverHint")}>
+              <span className="pws-detail-toggle-label">{t("pws.autoRolloverLabel")}</span>
+              <Switch
+                on={autoRollover}
+                onClick={() => onSetAutoRollover(item.name, !autoRollover)}
+                label={t("pws.autoRolloverLabel")}
+              />
+            </div>
           )}
           {onSetDisabled && (
             <div className="pws-detail-toggle">

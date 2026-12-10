@@ -140,6 +140,26 @@ export function useProvidersCrud({
     fetchProviderQuotas(true);
   }, [apiBase, fetchConfig, fetchOauth, fetchProviderQuotas, notify, renderCapture, t]);
 
+  const setProviderAutoRollover = useCallback(async (name: string, autoRollover: boolean) => {
+    const capture = renderCapture;
+    const res = await targetFetch(capture, `${apiBase}/api/providers?name=${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ autoRollover }),
+    });
+    if (!res.ok) {
+      notify(await apiErrorMessage(
+        res,
+        t("prov.autoRolloverSaveFail", { name }),
+        t("prov.targetChanged"),
+      ), false);
+      return;
+    }
+    if (!isApiTargetCaptureCurrent(capture)) return;
+    notify(autoRollover ? t("prov.autoRolloverEnabled", { name }) : t("prov.autoRolloverDisabled", { name }), true);
+    fetchConfig();
+  }, [apiBase, fetchConfig, notify, renderCapture, t]);
+
   const updateProvider = useCallback(async (
     name: string,
     patch: ProviderUpdatePatch,
@@ -203,5 +223,5 @@ export function useProvidersCrud({
     }
   }, [apiBase, fetchConfig, notify, renderCapture, t]);
 
-  return { removeProvider, confirmRemoveProvider, setProviderDisabled, setDefaultProvider, updateProvider };
+  return { removeProvider, confirmRemoveProvider, setProviderDisabled, setProviderAutoRollover, setDefaultProvider, updateProvider };
 }

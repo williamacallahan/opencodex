@@ -5,6 +5,7 @@ import type { OcxConfig } from "../types";
 import type { DecisionQuotaWindow } from "../providers/quota-decision-snapshot";
 import { readLoadedDecisionKeyQuota, readLoadedDecisionQuotaPool } from "../lib/decision-quota-sink";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers-destination";
+import { providerAllowsAutoRollover } from "../providers/auto-rollover";
 import { providerCodexAccountMode } from "../providers/registry";
 import { isAntigravityArgonIdentity } from "../providers/antigravity-quota-identity";
 import { NATIVE_RESERVE_MODEL } from "../codex/catalog/native-models";
@@ -47,7 +48,7 @@ export function jevQuotaPoolSignal(signals: readonly JevQuotaSignal[]): JevQuota
 /** Read only already-loaded evidence for a target provider and model and return its quota signal; never resolves credentials or probes upstream. */
 export function jevQuotaSignalForTarget(config: OcxConfig, provider: string, model: string, now = Date.now(), tiers: ResolvedJevQuotaTiers = JEV_QUOTA_DEFAULT_TIERS): JevQuotaSignal {
   const row = config.providers[provider];
-  if (!row || row.disabled) return unknown();
+  if (!row || row.disabled || !providerAllowsAutoRollover(row)) return unknown();
   if (provider === "anthropic" && row.authMode === "oauth" && config.anthropicAccountPool?.enabled === true) {
     const route = resolveAnthropicModelRoute(config, model);
     if (route.error) return unknown();

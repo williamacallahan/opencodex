@@ -21,6 +21,7 @@ export interface ProvidersConfig {
     anthropicOAuthInstance?: "anthropic2";
     keyOptional?: boolean;
     disabled?: boolean;
+    autoRollover?: boolean;
     initialModelSelection?: { status: "pending" | "ready" | "all-off"; modelCount?: number };
     discovery?: import("../models-groups").ProviderDiscoverySummary;
     note?: string;

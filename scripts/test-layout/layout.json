@@ -1714,6 +1714,7 @@
     "claude-messages-preparsed-budget.test.ts": "claude-integration",
     "server-combo-luna-local-refusal.test.ts": "server",
     "server-pool-refused-seat-reselect.test.ts": "server",
+    "provider-auto-rollover.test.ts": "server",
     "event-loop-stall.test.ts": "server",
     "security-hardening.test.ts": "server"
   }

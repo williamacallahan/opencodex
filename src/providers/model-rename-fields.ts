@@ -49,6 +49,7 @@ export const PROVIDER_MODEL_RENAME_ROLES = {
   upstreamWebsocket: "none",
   directGeminiWireRenames: "none",
   disabled: "none",
+  autoRollover: "none",
   codexAccountMode: "none",
   apiKey: "none",
   apiKeyTransport: "none",
