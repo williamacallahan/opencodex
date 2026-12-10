@@ -30,7 +30,7 @@ import {
 } from "./spill-failure";
 import { windowsSecretAclApplies } from "../../lib/windows-secret-acl";
 import type { ResidentResponseState, StoredResponseState } from "../state";
-import { readResidentItems } from "./item-size";
+import { readResidentItemsJson } from "./item-size";
 
 const RESPONSE_SPILL_SHUTDOWN_BUDGET_MS = 5_000;
 const RESPONSE_SPILL_SHUTDOWN_FALLBACK_RESERVE_MS = 500;
@@ -198,15 +198,18 @@ function isAclTimeout(error: unknown): boolean {
 }
 
 function spillPayloadForResident(candidate: ResidentResponseState): Parameters<typeof writeResponseSpillDurably>[1] {
-  return {
+  const base = {
     createdAt: candidate.createdAt,
     ...(candidate.clientThreadId ? { clientThreadId: candidate.clientThreadId } : {}),
     ...(candidate.clientPrincipalId ? { clientPrincipalId: candidate.clientPrincipalId } : {}),
-    items: readResidentItems(candidate),
     ...(candidate.providerOutputStart !== undefined ? { providerOutputStart: candidate.providerOutputStart } : {}),
     ...(candidate.providers ? { providers: candidate.providers } : {}),
     ...(candidate.unforcedStoreFalse ? { unforcedStoreFalse: candidate.unforcedStoreFalse } : {}),
   };
+  if (candidate.compressedItems && !Array.isArray(candidate.items)) {
+    return { ...base, itemsJson: readResidentItemsJson(candidate) };
+  }
+  return { ...base, items: candidate.items ?? [] };
 }
 
 async function runPendingResponseSpill(job: PendingResponseSpill): Promise<void> {
@@ -217,9 +220,9 @@ async function runPendingResponseSpill(job: PendingResponseSpill): Promise<void>
   let exhaustedAclRetry = false;
   let aclRetryFailureOrigin: ResponseSpillWriteFailureOrigin | null = null;
   try {
-    const state = spillPayloadForResident(candidate);
     const preSerialized = job.prepared ?? undefined;
     job.prepared = null;
+    const state = preSerialized ? { createdAt: candidate.createdAt, items: [] } : spillPayloadForResident(candidate);
     try {
       ref = await writeResponseSpillDurablyAsync(job.id, state, {
         aclBudgetMs: responseSpillAsyncAclAttemptBudgetMs(),

@@ -7,7 +7,11 @@ import {
   clearOAuthRefreshIntent, clearOAuthRefreshIntentIfMatch,
   OAuthRefreshIntentIOError, type OAuthRefreshIntent, type OAuthRefreshIntentCleanupPending,
 } from "./store";
-import { markOAuthRefreshIntentCleanupPendingAsync } from "./refresh-intent-async";
+import {
+  clearOAuthRefreshIntentAsync,
+  clearOAuthRefreshIntentIfMatchAsync,
+  markOAuthRefreshIntentCleanupPendingAsync,
+} from "./refresh-intent-async";
 
 /** Both pools use the same flow; only A may import the local Claude credential. */
 export function anthropicOAuthDefinition(instance: AnthropicInstanceId): OAuthProviderDef {
@@ -31,11 +35,11 @@ export function anthropicOAuthDefinition(instance: AnthropicInstanceId): OAuthPr
 export { AnthropicInstanceCollisionError, assertAnthropicInstanceLoginConfig } from "./store-anthropic-instance";
 
 /** Cleanup is secondary once a rotated credential has become durable. */
-export function clearAnthropicRefreshIntentBestEffort(provider: string, accountId: string, expected: OAuthRefreshIntent): boolean {
+export async function clearAnthropicRefreshIntentBestEffort(provider: string, accountId: string, expected: OAuthRefreshIntent): Promise<boolean> {
   try {
     return expected.attemptId
-      ? clearOAuthRefreshIntentIfMatch(provider, accountId, expected)
-      : clearOAuthRefreshIntent(provider, accountId, expected.generation);
+      ? await clearOAuthRefreshIntentIfMatchAsync(provider, accountId, expected)
+      : await clearOAuthRefreshIntentAsync(provider, accountId, expected.generation);
   } catch {
     console.warn("[opencodex] Anthropic refresh intent cleanup failed; preserving the durable replay guard.");
     return false;
@@ -73,7 +77,7 @@ export async function clearAnthropicRefreshIntentForKnownFailure(
     new Error("Anthropic refresh intent changed before safe cleanup"), refreshError);
   let cleared: boolean;
   try {
-    cleared = clearOAuthRefreshIntentIfMatch(provider, accountId, marked);
+    cleared = await clearOAuthRefreshIntentIfMatchAsync(provider, accountId, marked);
   } catch {
     console.warn("[opencodex] Anthropic refresh intent cleanup failed; retry-safe cleanup remains pending.");
     return false;
@@ -83,15 +87,21 @@ export async function clearAnthropicRefreshIntentForKnownFailure(
   return true;
 }
 
-export function resumeAnthropicRefreshIntentCleanup(provider: string, accountId: string, pendingIntent: OAuthRefreshIntent): void {
+export async function resumeAnthropicRefreshIntentCleanup(provider: string, accountId: string, pendingIntent: OAuthRefreshIntent): Promise<void> {
   let cleared: boolean;
   try {
-    cleared = clearOAuthRefreshIntentIfMatch(provider, accountId, pendingIntent);
+    cleared = await clearOAuthRefreshIntentIfMatchAsync(provider, accountId, pendingIntent);
   } catch (cause) {
     throw new OAuthRefreshIntentIOError("resume-cleanup", cause);
   }
   if (!cleared) throw new OAuthRefreshIntentIOError("resume-cleanup",
     new Error("Pending Anthropic refresh intent changed before cleanup"));
+}
+
+export async function clearObservedAnthropicRefreshIntentAsync(provider: string, accountId: string, pendingIntent: OAuthRefreshIntent): Promise<boolean> {
+  return pendingIntent.attemptId
+    ? await clearOAuthRefreshIntentIfMatchAsync(provider, accountId, pendingIntent)
+    : await clearOAuthRefreshIntentAsync(provider, accountId, pendingIntent.generation);
 }
 
 export function clearObservedAnthropicRefreshIntent(provider: string, accountId: string, pendingIntent: OAuthRefreshIntent): boolean {

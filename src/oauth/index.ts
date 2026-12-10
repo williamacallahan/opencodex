@@ -36,7 +36,7 @@ import { isAnthropicOAuthInstance, anthropicInstanceRowShapeMatches } from "../p
 import { captureModelsOAuthTarget, guardModelsOAuthRequest, mayResolveModelsOAuth } from "./model-discovery-auth";
 import { anthropicOAuthDefinition, assertAnthropicInstanceLoginConfig, AnthropicInstanceCollisionError,
   clearAnthropicRefreshIntentBestEffort, clearAnthropicRefreshIntentForKnownFailure,
-  resumeAnthropicRefreshIntentCleanup, clearObservedAnthropicRefreshIntent } from "./anthropic-oauth-definitions";
+  resumeAnthropicRefreshIntentCleanup, clearObservedAnthropicRefreshIntentAsync } from "./anthropic-oauth-definitions";
 import { loginKimi, refreshKimiToken } from "./kimi";
 import { loginNous, NousTokenError, refreshNousToken, clearNousRefreshIntent, RefreshIntentIOError } from "./nous";
 import { ChatGptTokenRequestError, ChatGptTokenError, loginChatGPT, refreshChatGPTToken, type ChatGPTLoginFlow } from "./chatgpt";
@@ -945,13 +945,13 @@ export async function refreshAnthropicAccountWithLock(
       });
       // A superseding write did not adopt our candidate. Its pending intent remains owned by it.
       if (outcome.superseded) throw new OAuthTokenRefreshStaleError();
-      if (pendingIntent) clearAnthropicRefreshIntentBestEffort(provider, accountId, pendingIntent);
+      if (pendingIntent) await clearAnthropicRefreshIntentBestEffort(provider, accountId, pendingIntent);
       return observed.credential.access;
     }
     // Unknown rotation may have consumed this refresh token. Refuse without replay or changing health.
     if (observed.kind === "unresolved") throw new OAuthLoginRequiredError(provider);
     if (pendingIntent?.cleanupPending && pendingIntent.generation === generation) {
-      resumeAnthropicRefreshIntentCleanup(provider, accountId, pendingIntent);
+      await resumeAnthropicRefreshIntentCleanup(provider, accountId, pendingIntent);
       pendingIntent = undefined;
     }
     if (observed.kind === "different"
@@ -963,7 +963,7 @@ export async function refreshAnthropicAccountWithLock(
           await markOAuthRefreshIntentStaleOwnerAsync(provider, accountId, generation, deps.replacedStaleFlight.flightId);
           throw new OAuthTokenRefreshStaleError();
         }
-        if (!clearObservedAnthropicRefreshIntent(provider, accountId, pendingIntent)) {
+        if (!(await clearObservedAnthropicRefreshIntentAsync(provider, accountId, pendingIntent))) {
           throw new OAuthTokenRefreshStaleError();
         }
         pendingIntent = undefined;
@@ -980,7 +980,7 @@ export async function refreshAnthropicAccountWithLock(
       }
       throw new OAuthLoginRequiredError(provider);
     }
-    if (pendingIntent && !clearObservedAnthropicRefreshIntent(provider, accountId, pendingIntent)) {
+    if (pendingIntent && !(await clearObservedAnthropicRefreshIntentAsync(provider, accountId, pendingIntent))) {
       throw new OAuthTokenRefreshStaleError();
     }
     if (account?.needsReauth) {
@@ -1009,13 +1009,13 @@ export async function refreshAnthropicAccountWithLock(
         assertOwnership: store => { if (!owns(store, undefined, true)) throw new OAuthTokenRefreshStaleError(); },
       });
       if (outcome.superseded) {
-        if (attemptIntent) clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
+        if (attemptIntent) await clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
         if (outcome.stored.expires > now() + REFRESH_SKEW_MS) return outcome.stored.access;
         throw new OAuthLoginRequiredError(provider);
       }
       // The rotated credential is durable now. A cleanup failure must not turn that committed
       // success into a refresh failure; the old-generation intent remains a conservative guard.
-      if (attemptIntent) clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
+      if (attemptIntent) await clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
       return fresh.access;
     } catch (error) {
       if (error instanceof OAuthMutationBusyError || error instanceof OAuthTokenRefreshStaleError) throw error;
@@ -1049,7 +1049,7 @@ export async function refreshAnthropicAccountWithLock(
           provider, accountId, cause: "refresh_rejected", ...refreshFailureFields(error),
         });
       }
-      if (attemptIntent) clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
+      if (attemptIntent) await clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
       throw new OAuthLoginRequiredError(provider);
     }
   } finally {

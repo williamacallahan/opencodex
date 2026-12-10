@@ -107,7 +107,6 @@ export interface ResidentResponseState {
   items?: unknown[];
   compressedItems?: Uint8Array;
   compressedItemsBytes?: number;
-  itemCount?: number;
   /** Index in `items` where provider output begins; see clientCarriedPrefixLength. */
   providerOutputStart?: number;
   providers?: OcxProviderContinuationState;
@@ -138,7 +137,7 @@ export interface SpillFailedResponseState {
 }
 
 export type StoredResponseState = ResidentResponseState | SpilledResponseState | SpillFailedResponseState;
-export type ResidentInput = Omit<ResidentResponseState, "kind" | "sizeBytes" | "items" | "compressedItems" | "compressedItemsBytes" | "itemCount"> & { items: unknown[] };
+export type ResidentInput = Omit<ResidentResponseState, "kind" | "sizeBytes" | "items" | "compressedItems" | "compressedItemsBytes"> & { items: unknown[] };
 
 export type PreviousResponseReplayFailure = {
   code: "previous_response_not_found";
@@ -314,7 +313,7 @@ export function getAccountedResponseSpillBytesForTests(): number {
   return accountedResponseSpillBytes();
 }
 
-import { encodeResidentItemsFrame, measureResidentItemsBytes, readResidentItems, serializedJsonBytes } from "./state/item-size";
+import { encodeResidentItemsFrame, measureResidentItemsBytes, readResidentItems, readResidentItemsJson, serializedJsonBytes } from "./state/item-size";
 
 function measureResidentEntry(id: string, entry: ResidentInput, ephemeral = false): ResidentResponseState | null {
   const envelopeBytes = serializedJsonBytes({
@@ -341,7 +340,6 @@ function measureResidentEntry(id: string, entry: ResidentInput, ephemeral = fals
     ...metadata,
     compressedItems: frame.compressedItems,
     compressedItemsBytes: frame.compressedItems.byteLength,
-    itemCount: frame.itemCount,
     sizeBytes: envelopeBytes - 2 + frame.itemsBytes,
   };
 }
@@ -473,7 +471,10 @@ function swapResidentForSpill(id: string, expected: ResidentResponseState, ref: 
 function exceedsSpillCap(id: string, candidate: ResidentResponseState, cap: number): boolean {
   // selfContained is snapshot metadata, not part of the versioned spill envelope.
   const payloadBase = candidate.sizeBytes - (candidate.selfContained === undefined ? 0 : Buffer.byteLength(`,"selfContained":${candidate.selfContained}`));
-  return payloadBase > cap || (payloadBase + 16 > cap && (prospectiveResponseSpillBytes(id, { ...candidate, items: readResidentItems(candidate) }) ?? Infinity) > cap);
+  const spillInput = candidate.compressedItems && !Array.isArray(candidate.items)
+    ? { ...candidate, items: undefined, itemsJson: readResidentItemsJson(candidate) }
+    : { ...candidate, items: candidate.items ?? [] };
+  return payloadBase > cap || (payloadBase + 16 > cap && (prospectiveResponseSpillBytes(id, spillInput) ?? Infinity) > cap);
 }
 
 function setResidentEntry(id: string, entry: ResidentInput): void {

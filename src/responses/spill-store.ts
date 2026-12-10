@@ -592,22 +592,42 @@ async function publishNoReplaceAsync(
   record("publish");
 }
 
+export type ResponseSpillWriteInput =
+  | Omit<ResponseSpillPayload, "version" | "responseId">
+  | (Omit<ResponseSpillPayload, "version" | "responseId" | "items"> & { items?: undefined; itemsJson: string });
+
 function serializedSpill(
   responseId: string,
-  state: Omit<ResponseSpillPayload, "version" | "responseId">,
+  state: ResponseSpillWriteInput,
 ): SerializedResponseSpill {
-  const payload: ResponseSpillPayload = {
-    version: 1,
-    responseId,
-    createdAt: state.createdAt,
-    ...(state.clientThreadId ? { clientThreadId: state.clientThreadId } : {}),
-    ...(state.clientPrincipalId ? { clientPrincipalId: state.clientPrincipalId } : {}),
-    items: state.items,
-    ...(state.providerOutputStart !== undefined ? { providerOutputStart: state.providerOutputStart } : {}),
-    ...(state.providers ? { providers: state.providers } : {}),
-    ...(state.unforcedStoreFalse ? { unforcedStoreFalse: state.unforcedStoreFalse } : {}),
-  };
-  const serialized = JSON.stringify(payload);
+  let serialized: string | undefined;
+  if (state.items === undefined && "itemsJson" in state && typeof state.itemsJson === "string") {
+    const meta = {
+      version: 1 as const,
+      responseId,
+      createdAt: state.createdAt,
+      ...(state.clientThreadId ? { clientThreadId: state.clientThreadId } : {}),
+      ...(state.clientPrincipalId ? { clientPrincipalId: state.clientPrincipalId } : {}),
+      ...(state.providerOutputStart !== undefined ? { providerOutputStart: state.providerOutputStart } : {}),
+      ...(state.providers ? { providers: state.providers } : {}),
+      ...(state.unforcedStoreFalse ? { unforcedStoreFalse: state.unforcedStoreFalse } : {}),
+    };
+    const metaJson = JSON.stringify(meta);
+    serialized = metaJson === undefined ? undefined : `${metaJson.slice(0, -1)},"items":${state.itemsJson}}`;
+  } else {
+    const payload: ResponseSpillPayload = {
+      version: 1,
+      responseId,
+      createdAt: state.createdAt,
+      ...(state.clientThreadId ? { clientThreadId: state.clientThreadId } : {}),
+      ...(state.clientPrincipalId ? { clientPrincipalId: state.clientPrincipalId } : {}),
+      items: state.items ?? [],
+      ...(state.providerOutputStart !== undefined ? { providerOutputStart: state.providerOutputStart } : {}),
+      ...(state.providers ? { providers: state.providers } : {}),
+      ...(state.unforcedStoreFalse ? { unforcedStoreFalse: state.unforcedStoreFalse } : {}),
+    };
+    serialized = JSON.stringify(payload);
+  }
   if (serialized === undefined) throw new Error("Response spill serialization failed");
   const bytes = Buffer.from(serialized, "utf8");
   const digest = sha256(bytes);
@@ -622,7 +642,7 @@ function serializedSpill(
 /** Serialize and digest once so admission sizing and durable publication share the exact bytes. */
 export function prepareSerializedResponseSpill(
   responseId: string,
-  state: Omit<ResponseSpillPayload, "version" | "responseId">,
+  state: ResponseSpillWriteInput,
 ): SerializedResponseSpill | null {
   try {
     return serializedSpill(responseId, state);
@@ -642,7 +662,7 @@ export function prepareSerializedResponseSpill(
  */
 export function prospectiveResponseSpillBytes(
   responseId: string,
-  state: Omit<ResponseSpillPayload, "version" | "responseId">,
+  state: ResponseSpillWriteInput,
 ): number | null {
   return prepareSerializedResponseSpill(responseId, state)?.bytes.byteLength ?? null;
 }
@@ -699,7 +719,7 @@ function validPayload(value: unknown, responseId: string): value is ResponseSpil
 
 export function writeResponseSpillDurably(
   responseId: string,
-  state: Omit<ResponseSpillPayload, "version" | "responseId">,
+  state: ResponseSpillWriteInput,
   options: ResponseSpillWriteOptions = {},
 ): ResponseSpillRef {
   const startedAt = performance.now();
@@ -765,7 +785,7 @@ export function writeResponseSpillDurably(
  */
 export async function writeResponseSpillDurablyAsync(
   responseId: string,
-  state: Omit<ResponseSpillPayload, "version" | "responseId">,
+  state: ResponseSpillWriteInput,
   options: ResponseSpillWriteOptions & { aclBudgetMs: number },
 ): Promise<ResponseSpillRef> {
   const startedAt = performance.now();

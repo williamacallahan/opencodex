@@ -192,7 +192,7 @@ describe("GET /api/system/memory", () => {
 	      jscHeap: { heapSize: number } | null;
 	      responseState: {
 	        count: number; residentCount: number; spillStubCount: number; tombstoneCount: number;
-	        totalBytes: number; spillPayloadBytes: number; largestBytes: number; oldestAgeMs: number;
+	        totalBytes: number; residentCompressedBytes: number; spillPayloadBytes: number; largestBytes: number; oldestAgeMs: number;
 	        spillWrites: number; spillWriteFailures: number; spillReadFailures: number;
 	        spillWriteStatus: "initial" | "healthy" | "degraded";
 	        spillWriteConsecutiveFailures: number;
@@ -231,8 +231,9 @@ describe("GET /api/system/memory", () => {
     // enum/null fields (no paths, messages, tokens, or account identifiers).
     // The exact count is pinned on purpose: a new field must be reviewed for privacy safety
     // before it reaches this surface. 20 after #3522 added failure origins and counters; 22 after
-    // #6747 added the disk-cap refusal and admission-eviction counts (cumulative integers only).
-    expect(Object.keys(body.responseState)).toHaveLength(22);
+    // #6747 added the disk-cap refusal and admission-eviction counts; 23 after adding
+    // residentCompressedBytes (zstd frame bytes held in memory; non-negative integer only).
+    expect(Object.keys(body.responseState)).toHaveLength(23);
     for (const field of ["spillCapacityRefusals", "spillHeadroomEvictions"] as const) {
       expect(Number.isSafeInteger(body.responseState[field]) && body.responseState[field] >= 0).toBe(true);
     }

@@ -31,7 +31,7 @@ import { assertNoCrossAnthropicRegistration, assertAnthropicCredentialSource, as
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { getConfigDir, atomicWriteFile, backupInvalidConfig, hardenConfigDir, hardenExistingSecret, withConfigMutationLockSync, loadConfig } from "../config";
+import { getConfigDir, atomicWriteFile, backupInvalidConfig, hardenConfigDir, hardenExistingSecret, withConfigMutationLockAsync, withConfigMutationLockSync, loadConfig } from "../config";
 import { atomicWriteFileAsync, atomicWriteFileNoFollowUnclaimed, atomicWriteFileStreamed } from "../config/atomic-write";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
 import { recordOwnedConfigPath, registerOwnedConfigPath, type OwnedPathRegistration } from "../lib/config-ownership";
@@ -345,38 +345,45 @@ export function markOAuthRefreshIntentCleanupPending(
   });
 }
 
+export function clearOAuthRefreshIntentIfMatchUnlocked(
+  provider: string,
+  accountId: string,
+  expected: OAuthRefreshIntent,
+  hooks: OAuthRefreshIntentMutationHooks = {},
+): boolean {
+  const path = getAuthRefreshIntentPath(provider, accountId);
+  const observed = exactOAuthRefreshIntentFile(provider, accountId);
+  if (!observed) return true;
+  const current = observed.intent;
+  if (
+    current.uncertain
+    || expected.uncertain
+    || current.attemptId === undefined
+    || expected.attemptId === undefined
+    || current.uncertain !== expected.uncertain
+    || current.staleOwner !== expected.staleOwner
+    || current.cleanupPending !== expected.cleanupPending
+    || !sameOAuthRefreshIntentAttempt(current, expected)
+  ) return false;
+  hooks.beforeClearRecheck?.();
+  let latest: OAuthRefreshIntentFileSnapshot;
+  try { latest = snapshot(path); }
+  catch (error) {
+    if (errorCode(error) === "ENOENT") return true;
+    throw error;
+  }
+  if (!sameSnapshot(observed.snapshot, latest)) return false;
+  try { unlinkSync(path); return true; }
+  catch (error) { if (errorCode(error) === "ENOENT") return true; throw error; }
+}
+
 export function clearOAuthRefreshIntentIfMatch(
   provider: string,
   accountId: string,
   expected: OAuthRefreshIntent,
   hooks: OAuthRefreshIntentMutationHooks = {},
 ): boolean {
-  return withConfigMutationLockSync(() => {
-    const path = getAuthRefreshIntentPath(provider, accountId);
-    const observed = exactOAuthRefreshIntentFile(provider, accountId);
-    if (!observed) return true;
-    const current = observed.intent;
-    if (
-      current.uncertain
-      || expected.uncertain
-      || current.attemptId === undefined
-      || expected.attemptId === undefined
-      || current.uncertain !== expected.uncertain
-      || current.staleOwner !== expected.staleOwner
-      || current.cleanupPending !== expected.cleanupPending
-      || !sameOAuthRefreshIntentAttempt(current, expected)
-    ) return false;
-    hooks.beforeClearRecheck?.();
-    let latest: OAuthRefreshIntentFileSnapshot;
-    try { latest = snapshot(path); }
-    catch (error) {
-      if (errorCode(error) === "ENOENT") return true;
-      throw error;
-    }
-    if (!sameSnapshot(observed.snapshot, latest)) return false;
-    try { unlinkSync(path); return true; }
-    catch (error) { if (errorCode(error) === "ENOENT") return true; throw error; }
-  });
+  return withConfigMutationLockSync(() => clearOAuthRefreshIntentIfMatchUnlocked(provider, accountId, expected, hooks));
 }
 
 /** Under the mutation lock: the stale-owner marker for this flight's intent, or undefined when it no longer owns the intent. */
@@ -394,13 +401,14 @@ export function markOAuthRefreshIntentStaleOwner(provider: string, accountId: st
     return true;
   });
 }
+export function clearOAuthRefreshIntentUnlocked(provider: string, accountId: string, generation: string): boolean {
+  const current = readOAuthRefreshIntent(provider, accountId);
+  if (!current || current.generation !== generation) return false;
+  try { unlinkSync(getAuthRefreshIntentPath(provider, accountId)); return true; }
+  catch (error) { if (errorCode(error) === "ENOENT") return false; throw error; }
+}
 export function clearOAuthRefreshIntent(provider: string, accountId: string, generation: string): boolean {
-  return withConfigMutationLockSync(() => {
-    const current = readOAuthRefreshIntent(provider, accountId);
-    if (!current || current.generation !== generation) return false;
-    try { unlinkSync(getAuthRefreshIntentPath(provider, accountId)); return true; }
-    catch (error) { if (errorCode(error) === "ENOENT") return false; throw error; }
-  });
+  return withConfigMutationLockSync(() => clearOAuthRefreshIntentUnlocked(provider, accountId, generation));
 }
 export function credentialGeneration(cred: OAuthCredentials): string {
   return createHash("sha256").update(JSON.stringify([cred.refresh, cred.access, cred.expires, ...(cred.workbuddy ? [cred.workbuddy] : [])])).digest("hex");
@@ -1088,7 +1096,7 @@ export function mutateStore<T>(fn:(store:AuthStore)=>T|Promise<T>, retainedValue
     // provisional value visible inside their callback. Finalization cannot await or mutate disk.
     options?.finalizeResult?.(result, store);
     if (options?.withConfigLock) {
-      withConfigMutationLockSync(() => { options.assertBeforePersist?.(); persist(store); });
+      await withConfigMutationLockAsync(async () => { options.assertBeforePersist?.(); await persistAsync(store); });
     } else {
       await persistAsync(store);
     }

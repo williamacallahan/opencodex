@@ -4,11 +4,13 @@ import * as fs from "node:fs";
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { armClaudeCodeBaseline, ConfigMutationLockError, deleteConfigTopLevelKey, getConfigPath, initializePersistedConfigIfMissing, loadConfig, observeInitialConfigState, readConfigGeneration, saveConfig, saveConfigPreservingClaudeCode, withConfigMutationLockSync } from "../../src/config";
+import { armClaudeCodeBaseline, ConfigMutationLockError, deleteConfigTopLevelKey, getConfigPath, initializePersistedConfigIfMissing, loadConfig, observeInitialConfigState, readConfigGeneration, saveConfig, saveConfigPreservingClaudeCode, withConfigMutationLockAsync, withConfigMutationLockSync } from "../../src/config";
 import { setCodexAccountAutoSwitchThresholdOverride } from "../../src/codex/account-auto-switch";
 import { InitialConfigPublicationError, publishInitialConfigNoReplace } from "../../src/config/initialize";
 import { nextAtomicTempSequence } from "../../src/config/atomic-write";
-import { CodexCredentialRefreshLockTimeoutError, getCodexAccountCredential, saveCodexAccountCredential } from "../../src/codex/account-store";
+import { CodexCredentialRefreshLockTimeoutError, getCodexAccountCredential, markCodexAccountValidatedAsync, markCodexAccountValidationFailedAsync, readCodexAccountRecord, saveCodexAccountCredential } from "../../src/codex/account-store";
+import { markOAuthRefreshIntentCleanupPendingAsync, writeOAuthRefreshIntentAsync } from "../../src/oauth/refresh-intent-async";
+import { getAuthRefreshIntentPath, readOAuthRefreshIntent } from "../../src/oauth/store";
 import type { OcxConfig } from "../../src/types";
 import { ManagementRequest, managementHeaders } from "../helpers/management-auth";
 import { watchdogMs } from "../helpers/ci-watchdog";
@@ -554,4 +556,84 @@ test("own-state writers honor the shared mutation lock (grok coupon ledger)", as
       expect(await waitForOwnedChild(child)).toBe(0);
     }
   }
+});
+
+test("async config lock and async validation writers serialize cleanly across in-process contention", async () => {
+  saveConfig(config());
+  const generation = saveCodexAccountCredential("acct-async", {
+    accessToken: "initial-access",
+    refreshToken: "initial-refresh",
+    expiresAt: Date.now() + 60_000,
+    chatgptAccountId: "acct-async-cgpt",
+  });
+  let releaseFirst!: () => void;
+  const firstEntered = new Promise<void>(resolve => {
+    const firstHold = withConfigMutationLockAsync(async () => {
+      resolve();
+      await new Promise<void>(done => { releaseFirst = done; });
+      return "first";
+    });
+    void firstHold;
+  });
+  await firstEntered;
+
+  // Concurrent async writers wait for the first holder rather than failing immediately as busy.
+  const validatedAt = Date.now();
+  const validationWrite = markCodexAccountValidatedAsync("acct-async", validatedAt, generation);
+  const failedWrite = markCodexAccountValidationFailedAsync("acct-async", "probe_failed", {
+    expectedGeneration: generation,
+  });
+  await Bun.sleep(60);
+  releaseFirst();
+
+  await validationWrite;
+  expect(await failedWrite).toBe(true);
+  const record = readCodexAccountRecord("acct-async");
+  expect(record?.lastCodexValidatedAt).toBe(validatedAt);
+  expect(record?.lastCodexValidationStatus).toBe("failed");
+  expect(record?.lastCodexValidationError).toBe("probe_failed");
+
+  // Stale generation fence is still refused asynchronously.
+  expect(await markCodexAccountValidationFailedAsync("acct-async", "stale", {
+    expectedGeneration: generation + 99,
+  })).toBe(false);
+});
+
+test("async refresh-intent cleanup-pending retries contention and detects pre-rename marker race", async () => {
+  saveConfig(config());
+  const gen1 = "a".repeat(64);
+  const gen2 = "b".repeat(64);
+  const intent = await writeOAuthRefreshIntentAsync("anthropic", "acct-race", gen1, Date.now(), "flight-1");
+  expect(readOAuthRefreshIntent("anthropic", "acct-race")?.generation).toBe(gen1);
+
+  // Contention retry: brief in-process holder does not fail markOAuthRefreshIntentCleanupPendingAsync.
+  let releaseHold!: () => void;
+  const entered = new Promise<void>(resolve => {
+    void withConfigMutationLockAsync(async () => {
+      resolve();
+      await new Promise<void>(done => { releaseHold = done; });
+    });
+  });
+  await entered;
+  const markPromise = markOAuthRefreshIntentCleanupPendingAsync("anthropic", "acct-race", intent, "definitive-rejection");
+  await Bun.sleep(40);
+  releaseHold();
+  const marked = await markPromise;
+  expect(marked?.cleanupPending).toBe("definitive-rejection");
+
+  // Marker-race detection: replacing the intent file right before rename returns undefined.
+  const intentPath = getAuthRefreshIntentPath("anthropic", "acct-race");
+  const raced = await markOAuthRefreshIntentCleanupPendingAsync(
+    "anthropic",
+    "acct-race",
+    marked!,
+    "definitive-rejection",
+    {
+      beforeMarkCommit: () => {
+        writeFileSync(intentPath, `${JSON.stringify({ ...marked!, generation: gen2 })}\n`);
+      },
+    },
+  );
+  expect(raced).toBeUndefined();
+  expect(readOAuthRefreshIntent("anthropic", "acct-race")?.generation).toBe(gen2);
 });

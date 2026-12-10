@@ -47,7 +47,6 @@ export interface ResidentItemsFrame {
   /** Exact UTF-8 byte length of `JSON.stringify(items)`: the logical size budgets charge. */
   itemsBytes: number;
   compressedItems: Uint8Array;
-  itemCount: number;
 }
 
 /**
@@ -67,7 +66,6 @@ export function encodeResidentItemsFrame(items: readonly unknown[]): ResidentIte
   return {
     itemsBytes: rawBytes.byteLength,
     compressedItems: Bun.zstdCompressSync(rawBytes, { level: 1 }),
-    itemCount: items.length,
   };
 }
 
@@ -79,7 +77,8 @@ interface ResidentItemsSource {
 /** The resident items as the JSON array text they were stored from. */
 export function readResidentItemsJson(state: ResidentItemsSource): string {
   if (state.compressedItems && !Array.isArray(state.items)) {
-    return Buffer.from(Bun.zstdDecompressSync(state.compressedItems)).toString("utf8");
+    const raw = Bun.zstdDecompressSync(state.compressedItems);
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8");
   }
   return JSON.stringify(state.items ?? []);
 }

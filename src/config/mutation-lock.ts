@@ -159,7 +159,9 @@ function openConfigMutationTransaction(dir?: string): Database {
   }
 }
 
-const CONFIG_MUTATION_ASYNC_WAIT_MS = 5_000;
+// Exceeds CREDENTIAL_FENCE_WRITER_WAIT_MS (10s) so an in-process post-rotation commit waits
+// behind another writer blocked on the publication fence instead of dropping a rotated token.
+const CONFIG_MUTATION_ASYNC_WAIT_MS = 15_000;
 
 /**
  * Async form of {@link withConfigMutationLockSync} for serving-path writers whose file IO awaits, so
@@ -173,7 +175,7 @@ const CONFIG_MUTATION_ASYNC_WAIT_MS = 5_000;
  * every request instead.
  */
 export async function withConfigMutationLockAsync<T>(
-  fn: () => Promise<T>,
+  fn: () => Promise<T> | T,
   dir?: string,
   waitMs = CONFIG_MUTATION_ASYNC_WAIT_MS,
 ): Promise<T> {
@@ -194,7 +196,9 @@ export async function withConfigMutationLockAsync<T>(
   }
   let transactionOpen = true;
   try {
-    const value = await fn();
+    const raw = fn();
+    const isThenable = raw !== null && (typeof raw === "object" || typeof raw === "function") && typeof (raw as PromiseLike<T>).then === "function";
+    const value = isThenable ? await (raw as PromiseLike<T>) : raw as T;
     database.exec("COMMIT");
     transactionOpen = false;
     return value;

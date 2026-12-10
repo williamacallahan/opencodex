@@ -1,4 +1,5 @@
 import { publishCredentialAsync, publishCredentialSync } from "../local-credentials/generation";
+import { CREDENTIAL_FENCE_WRITER_WAIT_MS } from "../local-credentials/publication-fence";
 import { classifyChatgptRefreshFailure, noteChatgptRefreshFailure, type ChatgptRefreshDiagnosticCode } from "./chatgpt-refresh-failure";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 export { classifyChatgptRefreshFailure } from "./chatgpt-refresh-failure";
@@ -366,28 +367,42 @@ export function saveCodexAccountCredential(
   });
 }
 
+function applyCodexAccountValidated(store: CodexAccountStore, id: string, atMs: number, generation?: number): "none" | "metadata" | "routable" {
+  const current = store[id];
+  if (!current || current.deletedAt != null || !current.credential) return "none";
+  if (current.codexValidationPending && generation === undefined) return "none";
+  if (generation !== undefined && current.generation !== generation) return "none";
+  store[id] = {
+    ...current,
+    lastCodexValidatedAt: atMs,
+    lastCodexValidationStatus: "ok",
+    lastCodexValidationError: undefined,
+    codexValidationPending: undefined,
+    lastCodexValidationAttemptFailedAt: undefined,
+    // A completed validation is the direct refutation of a terminal verdict, and this
+    // spread would otherwise carry the old marker forward.
+    lastCodexValidationTerminal: undefined,
+  };
+  return current.codexValidationPending ? "routable" : "metadata";
+}
+
 export function markCodexAccountValidated(id: string, atMs: number = Date.now(), generation?: number): void {
   withCredentialMutationLockSync(() => {
     const store = loadCodexAccountRecordStore({ forMutation: true });
-    const current = store[id];
-    if (!current || current.deletedAt != null || !current.credential) return;
-    if (current.codexValidationPending && generation === undefined) return;
-    if (generation !== undefined && current.generation !== generation) return;
-    store[id] = {
-      ...current,
-      lastCodexValidatedAt: atMs,
-      lastCodexValidationStatus: "ok",
-      lastCodexValidationError: undefined,
-      codexValidationPending: undefined,
-      lastCodexValidationAttemptFailedAt: undefined,
-      // A completed validation is the direct refutation of a terminal verdict, and this
-      // spread would otherwise carry the old marker forward.
-      lastCodexValidationTerminal: undefined,
-    };
+    const outcome = applyCodexAccountValidated(store, id, atMs, generation);
     // Becoming routable invalidates credential-derived caches; a timestamp-only
     // update on an already validated account preserves the existing epoch policy.
-    if (current.codexValidationPending) persistCredentialMutation(store);
-    else persist(store);
+    if (outcome === "routable") persistCredentialMutation(store);
+    else if (outcome === "metadata") persist(store);
+  });
+}
+
+export async function markCodexAccountValidatedAsync(id: string, atMs: number = Date.now(), generation?: number): Promise<void> {
+  await withCredentialMutationLockAsync(async () => {
+    const store = loadCodexAccountRecordStore({ forMutation: true });
+    const outcome = applyCodexAccountValidated(store, id, atMs, generation);
+    if (outcome === "routable") await persistCredentialMutationAsync(store);
+    else if (outcome === "metadata") await persistAsync(store);
   });
 }
 
@@ -406,6 +421,32 @@ export interface MarkCodexAccountValidationFailedOptions {
   terminal?: boolean;
 }
 
+function applyCodexAccountValidationFailed(
+  store: CodexAccountStore,
+  id: string,
+  reason: string,
+  options: MarkCodexAccountValidationFailedOptions,
+): boolean {
+  const current = store[id];
+  if (!current || current.deletedAt != null || !current.credential) return false;
+  // Deferred validation is settled only by a caller that names the generation it observed.
+  // An unfenced write must never resolve a pending account, whichever verdict it carries.
+  if (current.codexValidationPending && options.expectedGeneration === undefined) return false;
+  if (options.expectedGeneration !== undefined && current.generation !== options.expectedGeneration) {
+    return false;
+  }
+  store[id] = {
+    ...current,
+    lastCodexValidationStatus: "failed",
+    lastCodexValidationError: reason,
+    // Only ever set here. A transient failure must not clear a terminal marker set earlier,
+    // and it must not invent one either, so the flag is written only when the caller proves
+    // the grant is dead.
+    ...(options.terminal ? { lastCodexValidationTerminal: true } : {}),
+  };
+  return true;
+}
+
 /** Returns whether the verdict was actually persisted (false when the fence declined it). */
 export function markCodexAccountValidationFailed(
   id: string,
@@ -414,24 +455,21 @@ export function markCodexAccountValidationFailed(
 ): boolean {
   return withCredentialMutationLockSync(() => {
     const store = loadCodexAccountRecordStore({ forMutation: true });
-    const current = store[id];
-    if (!current || current.deletedAt != null || !current.credential) return false;
-    // Deferred validation is settled only by a caller that names the generation it observed.
-    // An unfenced write must never resolve a pending account, whichever verdict it carries.
-    if (current.codexValidationPending && options.expectedGeneration === undefined) return false;
-    if (options.expectedGeneration !== undefined && current.generation !== options.expectedGeneration) {
-      return false;
-    }
-    store[id] = {
-      ...current,
-      lastCodexValidationStatus: "failed",
-      lastCodexValidationError: reason,
-      // Only ever set here. A transient failure must not clear a terminal marker set earlier,
-      // and it must not invent one either, so the flag is written only when the caller proves
-      // the grant is dead.
-      ...(options.terminal ? { lastCodexValidationTerminal: true } : {}),
-    };
+    if (!applyCodexAccountValidationFailed(store, id, reason, options)) return false;
     persist(store);
+    return true;
+  });
+}
+
+export async function markCodexAccountValidationFailedAsync(
+  id: string,
+  reason: string,
+  options: MarkCodexAccountValidationFailedOptions = {},
+): Promise<boolean> {
+  return await withCredentialMutationLockAsync(async () => {
+    const store = loadCodexAccountRecordStore({ forMutation: true });
+    if (!applyCodexAccountValidationFailed(store, id, reason, options)) return false;
+    await persistAsync(store);
     return true;
   });
 }
@@ -442,6 +480,18 @@ export function isCodexValidationAuthRefused(record: CodexAccountCredentialRecor
     && (record.lastCodexValidationError === "http_status:401" || record.lastCodexValidationError === "http_status:403");
 }
 
+function applyCodexAccountValidationAttemptFailed(
+  store: CodexAccountStore,
+  id: string,
+  atMs: number,
+  expectedGeneration: number,
+): boolean {
+  const current = store[id];
+  if (!current?.codexValidationPending || current.deletedAt != null || current.generation !== expectedGeneration) return false;
+  store[id] = { ...current, lastCodexValidationAttemptFailedAt: atMs };
+  return true;
+}
+
 /**
  * Record when a pending account's warm-up failed without an auth verdict, so an unattended
  * refresh can pace its next attempt. Fenced like the verdict writers: a late failure must not
@@ -450,10 +500,18 @@ export function isCodexValidationAuthRefused(record: CodexAccountCredentialRecor
 export function markCodexAccountValidationAttemptFailed(id: string, atMs: number, expectedGeneration: number): void {
   withCredentialMutationLockSync(() => {
     const store = loadCodexAccountRecordStore({ forMutation: true });
-    const current = store[id];
-    if (!current?.codexValidationPending || current.deletedAt != null || current.generation !== expectedGeneration) return;
-    store[id] = { ...current, lastCodexValidationAttemptFailedAt: atMs };
-    persist(store);
+    if (applyCodexAccountValidationAttemptFailed(store, id, atMs, expectedGeneration)) persist(store);
+  });
+}
+
+export async function markCodexAccountValidationAttemptFailedAsync(
+  id: string,
+  atMs: number,
+  expectedGeneration: number,
+): Promise<void> {
+  await withCredentialMutationLockAsync(async () => {
+    const store = loadCodexAccountRecordStore({ forMutation: true });
+    if (applyCodexAccountValidationAttemptFailed(store, id, atMs, expectedGeneration)) await persistAsync(store);
   });
 }
 
@@ -871,7 +929,9 @@ function withCredentialMutationLockSync<T>(fn: () => T): T {
 
 async function withCredentialMutationLockAsync<T>(fn: () => Promise<T>): Promise<T> {
   try {
-    return await withConfigMutationLockAsync(fn);
+    // Outwait the longest possible in-process publication fence hold so a concurrent
+    // post-rotation commit never times out behind another account's commit.
+    return await withConfigMutationLockAsync(fn, undefined, CREDENTIAL_FENCE_WRITER_WAIT_MS + 5_000);
   } catch (error) {
     if (error instanceof ConfigMutationLockError) throw new CodexCredentialRefreshLockTimeoutError();
     throw error;
@@ -1019,25 +1079,35 @@ function isRefreshLockStale(path: string): boolean {
   }
 }
 
-function releaseCodexRefreshFileLock(path: string, fd: number): void {
-  let owned: { dev: bigint; ino: bigint } | null = null;
+function unlinkOwnedRefreshLockIfMatches(path: string, owned: { dev: bigint; ino: bigint } | null): void {
+  let current: { dev: bigint; ino: bigint } | null = null;
+  try {
+    const info = statSync(path, { bigint: true });
+    if (info.dev >= 0n && info.ino > 0n) current = { dev: info.dev, ino: info.ino };
+  } catch { /* Keep the lock and the callback outcome when the path probe fails. */ }
+  if (owned && current && current.dev === owned.dev && current.ino === owned.ino) {
+    try { unlinkSync(path); } catch (err) {
+      if (errCode(err) !== "ENOENT") throw err;
+    }
+  }
+}
+
+function ownedDescriptorIdentity(fd: number): { dev: bigint; ino: bigint } | null {
   try {
     const info = fstatSync(fd, { bigint: true });
-    if (info.dev >= 0n && info.ino > 0n) owned = { dev: info.dev, ino: info.ino };
+    if (info.dev >= 0n && info.ino > 0n) return { dev: info.dev, ino: info.ino };
   } catch { /* Unknown descriptor identity never authorizes unlink. */ }
+  return null;
+}
+
+async function releaseCodexRefreshFileLockAsync(path: string, fd: number): Promise<void> {
+  const owned = ownedDescriptorIdentity(fd);
   try {
-    withConfigMutationLockSync(() => {
-      let current: { dev: bigint; ino: bigint } | null = null;
-      try {
-        const info = statSync(path, { bigint: true });
-        if (info.dev >= 0n && info.ino > 0n) current = { dev: info.dev, ino: info.ino };
-      } catch { /* Keep the lock and the callback outcome when the path probe fails. */ }
-      if (owned && current && current.dev === owned.dev && current.ino === owned.ino) {
-        try { unlinkSync(path); } catch (err) {
-          if (errCode(err) !== "ENOENT") throw err;
-        }
-      }
-    });
+    // Wait long enough to clear a concurrent in-process fsync, while keeping an external
+    // indefinitely-held lock bounded so refresh release never stalls the completed token.
+    await withConfigMutationLockAsync(() => {
+      unlinkOwnedRefreshLockIfMatches(path, owned);
+    }, undefined, 250);
   } catch (err) {
     // Keep the descriptor alive through comparison/unlink so its inode cannot be recycled.
     // Unavailable coordination leaves the path without masking the completed refresh.
@@ -1058,7 +1128,7 @@ export async function withCodexRefreshFileLock<T>(lockKey: string, signal: Abort
     try {
       // Serialize only metadata operations, never the async refresh callback. Cooperating
       // contenders cannot reclaim a successor between stale observation and path mutation.
-      withConfigMutationLockSync(() => {
+      await withConfigMutationLockAsync(() => {
         try {
           fd = openSync(path, "wx", 0o600);
           writeFileSync(fd, JSON.stringify({ acquiredAt: Date.now(), pid: process.pid }) + "\n");
@@ -1066,7 +1136,11 @@ export async function withCodexRefreshFileLock<T>(lockKey: string, signal: Abort
           if (fd != null) {
             const failedFd = fd;
             fd = null;
-            try { releaseCodexRefreshFileLock(path, failedFd); } catch { /* Preserve write failure. */ }
+            try {
+              unlinkOwnedRefreshLockIfMatches(path, ownedDescriptorIdentity(failedFd));
+            } catch { /* Preserve write failure. */ } finally {
+              closeSync(failedFd);
+            }
             throw err;
           }
           if (errCode(err) !== "EEXIST") throw err;
@@ -1082,7 +1156,7 @@ export async function withCodexRefreshFileLock<T>(lockKey: string, signal: Abort
       if (fd != null) {
         const failedFd = fd;
         fd = null;
-        try { releaseCodexRefreshFileLock(path, failedFd); } catch { /* Preserve admission failure. */ }
+        try { await releaseCodexRefreshFileLockAsync(path, failedFd); } catch { /* Preserve admission failure. */ }
       }
       if (!(err instanceof ConfigMutationLockError)) throw err;
     }
@@ -1094,7 +1168,7 @@ export async function withCodexRefreshFileLock<T>(lockKey: string, signal: Abort
   try {
     return await fn();
   } finally {
-    releaseCodexRefreshFileLock(path, fd);
+    await releaseCodexRefreshFileLockAsync(path, fd);
   }
 }
 

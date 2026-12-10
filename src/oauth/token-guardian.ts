@@ -18,11 +18,12 @@ import { getValidAccessTokenForAccount, listOAuthProviders, OAuthAccountPausedEr
 import {
   getValidCodexToken,
   listCodexAccountIds,
-  markCodexAccountValidated,
-  markCodexAccountValidationFailed,
+  markCodexAccountValidatedAsync,
+  markCodexAccountValidationFailedAsync,
   readCodexAccountRecord,
   TokenRefreshError,
   CodexCredentialRefreshBusyError,
+  CodexCredentialRefreshLockTimeoutError,
   CodexCredentialRefreshStaleError,
 } from "../codex/account-store";
 import { codexWarmupFailureReason, warmCodexAccount } from "../codex/warmup";
@@ -247,12 +248,16 @@ export async function guardianSweep(nowMs: number = Date.now()): Promise<Guardia
               chatgptAccountId: token.chatgptAccountId,
               model: opts.codexWarmupModel,
             });
-            markCodexAccountValidated(id, Date.now(), token.generation);
+            await markCodexAccountValidatedAsync(id, Date.now(), token.generation);
             result.warmed.push(key);
           }
           backoff.delete(key);
         } catch (err) {
-          if (err instanceof CodexCredentialRefreshBusyError || err instanceof CodexCredentialRefreshStaleError) {
+          if (
+            err instanceof CodexCredentialRefreshBusyError
+            || err instanceof CodexCredentialRefreshStaleError
+            || err instanceof CodexCredentialRefreshLockTimeoutError
+          ) {
             recordFailure(key, nowMs, opts.backoffBaseSeconds, opts.backoffMaxSeconds, false, writerGeneration);
             result.skippedBackoff.push(key);
             return;
@@ -260,23 +265,27 @@ export async function guardianSweep(nowMs: number = Date.now()): Promise<Guardia
           const terminal = err instanceof TokenRefreshError && (err.reason === "revoked" || err.reason === "expired")
             ? err
             : undefined;
-          if (terminal) {
-            // A revoked or expired refresh grant is the strongest terminal evidence there is, and
-            // it used to be the one class that never reached the record: the persisted-verdict
-            // branch below requires `needsWarmup`, which is false in the default configuration,
-            // and additionally excluded every TokenRefreshError. The verdict landed only in the
-            // in-memory backoff map, which no health surface reads and no restart survives, so the
-            // account kept its login-time "ok" while every request with it 401'd (#4120).
-            markCodexAccountValidationFailed(id, `refresh_${terminal.reason}`, {
-              expectedGeneration: observedGeneration,
-              terminal: true,
-            });
-          } else if (warmupGeneration !== undefined && !(err instanceof TokenRefreshError)) {
-            // warmupGeneration is set only once the warmup actually started against a record
-            // still at the token's generation, so it is a tighter fence than the pre-sweep read.
-            markCodexAccountValidationFailed(id, codexWarmupFailureReason(err), {
-              expectedGeneration: warmupGeneration,
-            });
+          try {
+            if (terminal) {
+              // A revoked or expired refresh grant is the strongest terminal evidence there is, and
+              // it used to be the one class that never reached the record: the persisted-verdict
+              // branch below requires `needsWarmup`, which is false in the default configuration,
+              // and additionally excluded every TokenRefreshError. The verdict landed only in the
+              // in-memory backoff map, which no health surface reads and no restart survives, so the
+              // account kept its login-time "ok" while every request with it 401'd (#4120).
+              await markCodexAccountValidationFailedAsync(id, `refresh_${terminal.reason}`, {
+                expectedGeneration: observedGeneration,
+                terminal: true,
+              });
+            } else if (warmupGeneration !== undefined && !(err instanceof TokenRefreshError)) {
+              // warmupGeneration is set only once the warmup actually started against a record
+              // still at the token's generation, so it is a tighter fence than the pre-sweep read.
+              await markCodexAccountValidationFailedAsync(id, codexWarmupFailureReason(err), {
+                expectedGeneration: warmupGeneration,
+              });
+            }
+          } catch (writeErr) {
+            if (!(writeErr instanceof CodexCredentialRefreshLockTimeoutError)) throw writeErr;
           }
           recordFailure(key, nowMs, opts.backoffBaseSeconds, opts.backoffMaxSeconds, terminal !== undefined, writerGeneration);
           result.failed.push(key);

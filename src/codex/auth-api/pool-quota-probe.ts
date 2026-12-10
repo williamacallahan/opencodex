@@ -1,7 +1,7 @@
 import { parseCodexCredits, rememberCodexCredits } from "../credits";
 import { fetchCodexUsage } from "../quota-query-backoff";
 import type { CodexUsageOwner } from "../quota-query-backoff";
-import { capturePoolQuotaWriter, getValidCodexToken, isCodexAccountGenerationLive, forceRefreshCodexPoolToken, isCodexValidationAuthRefused, markCodexAccountValidated, markCodexAccountValidationAttemptFailed, markCodexAccountValidationFailed, readCodexAccountRecord, isTerminalCodexPoolRefreshFailure, CodexCredentialGenerationConflictError, CodexCredentialRefreshLockTimeoutError, CodexCredentialRefreshBusyError, CodexCredentialRefreshStaleError, TokenRefreshError } from "../account-store";
+import { capturePoolQuotaWriter, getValidCodexToken, isCodexAccountGenerationLive, forceRefreshCodexPoolToken, isCodexValidationAuthRefused, markCodexAccountValidatedAsync, markCodexAccountValidationAttemptFailedAsync, markCodexAccountValidationFailedAsync, readCodexAccountRecord, isTerminalCodexPoolRefreshFailure, CodexCredentialGenerationConflictError, CodexCredentialRefreshLockTimeoutError, CodexCredentialRefreshBusyError, CodexCredentialRefreshStaleError, TokenRefreshError } from "../account-store";
 import type { PoolQuotaWriter } from "../quota-types";
 import { isValidWhamHistoryObservation, exhaustedCodexQuotaWindows, getAccountQuota, isCodexQuotaExhausted, isCompleteCodexQuotaRecoverySnapshot, parseUsageQuota, poolWhamPolicyObservation, setAccountQuotaFromParsed } from "../quota";
 import type { StoredAccountQuota, WhamUsageResponse } from "../quota";
@@ -286,9 +286,11 @@ export async function recoverPoolQuotaFrom401(ctx: {
       // Persist the same verdict the token guardian writes: the in-memory mark dies with
       // this process, and only the stored terminal failure keeps a cached listing from
       // calling the dead grant healthy after a restart.
-      markCodexAccountValidationFailed(accountId, `refresh_${e.reason}`, {
+      await markCodexAccountValidationFailedAsync(accountId, `refresh_${e.reason}`, {
         expectedGeneration: rejectedGeneration,
         terminal: true,
+      }).catch(writeErr => {
+        if (!(writeErr instanceof CodexCredentialRefreshLockTimeoutError)) throw writeErr;
       });
       markAccountNeedsReauth(accountId, captureConfigGeneration(), rejectedGeneration);
       return { quota: existing ?? null, needsReauth: true, reauthReason: "refresh_failed", credentialGeneration: rejectedGeneration };
@@ -526,9 +528,11 @@ export async function fetchFreshPoolAccountQuota(
       // after a restart.
       if (isTerminalCodexPoolRefreshFailure(e)) {
         if (e instanceof TokenRefreshError && isTerminalRefreshError(e)) {
-          markCodexAccountValidationFailed(accountId, `refresh_${e.reason}`, {
+          await markCodexAccountValidationFailedAsync(accountId, `refresh_${e.reason}`, {
             expectedGeneration: requestCredentialGeneration,
             terminal: true,
+          }).catch(writeErr => {
+            if (!(writeErr instanceof CodexCredentialRefreshLockTimeoutError)) throw writeErr;
           });
         }
         markAccountNeedsReauth(accountId, captureConfigGeneration(), requestCredentialGeneration);
@@ -719,22 +723,30 @@ export async function fetchPoolAccountQuota(
           accessToken: sourceToken?.accessToken ?? record.credential.accessToken,
           chatgptAccountId: sourceToken?.chatgptAccountId ?? record.credential.chatgptAccountId,
         });
-        markCodexAccountValidated(accountId, Date.now(), generation);
+        await markCodexAccountValidatedAsync(accountId, Date.now(), generation);
         clearAccountNeedsReauth(accountId, generation);
         // The write is fenced on the credential the warm-up used. A credential replaced mid-test
         // leaves the account pending, and saying "completed" for it sent operators looking elsewhere.
         notePendingValidation(accountId, readCodexAccountRecord(accountId)?.codexValidationPending
           ? "unrecorded reason=credential_changed" : "completed");
       } catch (error) {
+        if (error instanceof CodexCredentialRefreshLockTimeoutError) {
+          notePendingValidation(accountId, "skipped reason=store_busy");
+          return result;
+        }
         // Keep the durable restriction on any failed/partial inference response, even
         // when WHAM just reported headroom. No raw upstream text enters diagnostics.
         const reason = codexWarmupFailureReason(error);
         notePendingValidation(accountId, `failed reason=${reason}`);
-        if (reason === "http_status:401" || reason === "http_status:403") {
-          markCodexAccountValidationFailed(accountId, reason, { expectedGeneration: generation });
-          markAccountNeedsReauth(accountId, captureConfigGeneration(), generation);
-        } else {
-          markCodexAccountValidationAttemptFailed(accountId, Date.now(), generation);
+        try {
+          if (reason === "http_status:401" || reason === "http_status:403") {
+            await markCodexAccountValidationFailedAsync(accountId, reason, { expectedGeneration: generation });
+            markAccountNeedsReauth(accountId, captureConfigGeneration(), generation);
+          } else {
+            await markCodexAccountValidationAttemptFailedAsync(accountId, Date.now(), generation);
+          }
+        } catch (writeErr) {
+          if (!(writeErr instanceof CodexCredentialRefreshLockTimeoutError)) throw writeErr;
         }
       }
     }

@@ -23,7 +23,7 @@ function snapshotEntryJson(id: string, state: StoredResponseState): string {
     return JSON.stringify([id, smallState]);
   }
   const {
-    sizeBytes: _sizeBytes, kind: _kind, compressedItems, compressedItemsBytes: _compressedBytes, itemCount: _itemCount,
+    sizeBytes: _sizeBytes, kind: _kind, compressedItems, compressedItemsBytes: _compressedBytes,
     ...resident
   } = state;
   if (!compressedItems || Array.isArray(resident.items)) return JSON.stringify([id, resident]);

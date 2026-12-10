@@ -1,5 +1,9 @@
-import { atomicWriteFileAsync, withConfigMutationLockAsync } from "../config";
+import { atomicWriteFileAsync, ConfigMutationLockError, withConfigMutationLockAsync } from "../config";
 import {
+  clearOAuthRefreshIntent,
+  clearOAuthRefreshIntentIfMatch,
+  clearOAuthRefreshIntentIfMatchUnlocked,
+  clearOAuthRefreshIntentUnlocked,
   getAuthRefreshIntentPath,
   newOAuthRefreshIntent,
   OAuthRefreshIntentChangedError,
@@ -73,4 +77,31 @@ export async function markOAuthRefreshIntentStaleOwnerAsync(
     await atomicWriteFileAsync(getAuthRefreshIntentPath(provider, accountId), `${JSON.stringify(marked)}\n`, undefined, undefined, durable);
     return true;
   });
+}
+
+export async function clearOAuthRefreshIntentIfMatchAsync(
+  provider: string,
+  accountId: string,
+  expected: OAuthRefreshIntent,
+  hooks: OAuthRefreshIntentMutationHooks = {},
+): Promise<boolean> {
+  try {
+    return clearOAuthRefreshIntentIfMatch(provider, accountId, expected, hooks);
+  } catch (error) {
+    if (!(error instanceof ConfigMutationLockError)) throw error;
+    return await withConfigMutationLockAsync(() => clearOAuthRefreshIntentIfMatchUnlocked(provider, accountId, expected, hooks));
+  }
+}
+
+export async function clearOAuthRefreshIntentAsync(
+  provider: string,
+  accountId: string,
+  generation: string,
+): Promise<boolean> {
+  try {
+    return clearOAuthRefreshIntent(provider, accountId, generation);
+  } catch (error) {
+    if (!(error instanceof ConfigMutationLockError)) throw error;
+    return await withConfigMutationLockAsync(() => clearOAuthRefreshIntentUnlocked(provider, accountId, generation));
+  }
 }
