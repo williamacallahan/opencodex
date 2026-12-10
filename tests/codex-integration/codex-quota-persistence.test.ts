@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -18,7 +18,7 @@ function advance(ms: number): void {
   jest.advanceTimersByTime(ms);
 }
 
-function snapshot(): Record<string, { weeklyPercent: number }> {
+function snapshot(): Record<string, { weeklyPercent: number; updatedAt?: number; shortPercent?: number; shortObservedAt?: number }> {
   return JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas;
 }
 
@@ -154,21 +154,66 @@ describe("Codex quota snapshot persistence", () => {
     expect(existsSync(join(home, FILE))).toBe(false);
   });
 
-  test("skips redundant disk writes for unchanged quota touches inside the touch interval", async () => {
+  test("skips redundant disk writes for unchanged quota touches inside the 5-minute touch interval", async () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25 });
     advance(2_000);
     await settleQuotaPersistenceForTests();
     const inoBefore = statSync(join(home, FILE)).ino;
 
-    advance(10_000);
+    advance(60_000);
+    const touchAt = Date.now();
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25 });
     advance(15_000);
     await settleQuotaPersistenceForTests();
     expect(statSync(join(home, FILE)).ino).toBe(inoBefore);
 
+    // Shutdown flush persists the coalesced touch without waiting for the 5-minute interval.
+    await flushQuotaPersistence(500, true);
+    expect(statSync(join(home, FILE)).ino).not.toBe(inoBefore);
+    expect(snapshot()["pool-a"]?.updatedAt).toBe(touchAt);
+    const inoAfterFlush = statSync(join(home, FILE)).ino;
+
+    advance(5 * 60_000);
+    const nextIntervalAt = Date.now();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    expect(statSync(join(home, FILE)).ino).not.toBe(inoAfterFlush);
+    expect(snapshot()["pool-a"]?.updatedAt).toBe(nextIntervalAt);
+
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 26 });
     advance(2_000);
     await settleQuotaPersistenceForTests();
     expect(snapshot()["pool-a"]?.weeklyPercent).toBe(26);
+  });
+
+  test("preserves a coalesced touch recorded while an earlier snapshot write is in flight", async () => {
+    const initialAt = Date.now();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25 });
+    advance(2_000);
+    await Promise.resolve();
+
+    advance(60_000);
+    const coalescedAt = Date.now();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25 });
+    await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.updatedAt).toBe(initialAt);
+
+    await flushQuotaPersistence(500, true);
+    expect(snapshot()["pool-a"]?.updatedAt).toBe(coalescedAt);
+  });
+
+  test("refreshes reset-less 100% short-window shortObservedAt on disk within its 5-minute TTL", async () => {
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25, shortPercent: 100 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    const initialObservedAt = snapshot()["pool-a"]?.shortObservedAt;
+    expect(typeof initialObservedAt).toBe("number");
+
+    advance(60_000);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25, shortPercent: 100 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.shortObservedAt).toBeGreaterThan(initialObservedAt!);
   });
 });

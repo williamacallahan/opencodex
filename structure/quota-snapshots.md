@@ -73,8 +73,13 @@ deferral from the first pending update, measured on the monotonic clock, and ski
 rewrites whose serialized content matches the last persisted snapshot. `src/providers/account-quota-disk.ts`
 also computes a deterministic semantic signature (sorted keys with volatile `updatedAt`,
 `observedAt`, and `passiveObservedAt` timestamps stripped) and coalesces timestamp-only
-refreshes for 5 minutes (1 minute while Kiro rows or verdicts are present), while writing
-any percentage, reset, grant, identity, or verdict change after the normal 2 s debounce.
+refreshes — plus continuous fractional percentage drift strictly inside `(0, 100)` under
+`5` percentage points from the last persisted snapshot — for 5 minutes (`1` minute while Kiro rows
+or verdicts are present), while writing any integer bar change, `0%`/`100%` boundary transition,
+fractional shift of `>= 5` percentage points, reset, grant, identity, or verdict change after the
+normal 2 s debounce. Similarly, `src/codex/quota.ts` coalesces unchanged per-account header and
+refresh touches within a 5-minute window (`CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS`), and both
+shutdown flush hooks force-flush pending coalesced timestamp touches on exit.
 Codex history observations deduplicate unchanged same-source (`wham` or `response-header`) samples
 within a 5-minute window while preserving source transitions, and startup/periodic
 temp recovery reclaims stale `codex-quota-cache` and `provider-account-quota-cache`

@@ -56,10 +56,13 @@ let persistWrite: Promise<void> = Promise.resolve();
 let queuedPersist: (() => Promise<void>) | undefined;
 /** Bumped by a full clear so a fired callback still waiting for ACL admission writes nothing. */
 let persistGeneration = 0;
-const CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS = 60_000;
+const CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS = 5 * 60_000;
+const CODEX_RESETLESS_SHORT_TOUCH_INTERVAL_MS = 60_000;
 const CODEX_HEADER_HISTORY_TOUCH_INTERVAL_MS = 5 * 60_000;
 const lastPersistedCodexQuota = new Map<string, { signature: string; updatedAt: number }>();
 let lastPersistedContent: { dir: string; content: string } | null = null;
+let coalescedCodexTouchDir: string | null = null;
+let coalescedCodexTouchEpoch = 0;
 
 function historyWindowsEqual(a: readonly QuotaHistoryWindow[], b: readonly QuotaHistoryWindow[]): boolean {
   if (a.length !== b.length) return false;
@@ -527,16 +530,31 @@ export function setAccountQuotaFromParsed(
   const previousSignature = legacyExisting
     ? codexQuotaPersistSignature(legacyExisting, previousPolicy)
     : "";
+  const isResetlessExhaustedShort = (stored: StoredAccountQuota | undefined): boolean =>
+    stored !== undefined
+    && stored.shortPercent !== undefined
+    && stored.shortPercent >= CODEX_EXHAUSTED_USAGE_PERCENT
+    && (stored.shortResetAt === undefined || stored.shortResetAt <= 0);
+  const resetlessShortRefreshed =
+    (isResetlessExhaustedShort(next) && next.shortObservedAt !== legacyExisting?.shortObservedAt)
+    || (isResetlessExhaustedShort(policyForSignature?.quota)
+      && policyForSignature?.quota.shortObservedAt !== previousPolicy?.quota.shortObservedAt);
+  const touchIntervalMs = resetlessShortRefreshed
+    ? CODEX_RESETLESS_SHORT_TOUCH_INTERVAL_MS
+    : CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS;
   const withinTouchCooldown = !historyAppended
     && legacyExisting !== undefined
     && previousSignature === signature
     && previousPersisted !== undefined
     && previousPersisted.signature === signature
     && updatedAt >= previousPersisted.updatedAt
-    && updatedAt - previousPersisted.updatedAt < CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS;
+    && updatedAt - previousPersisted.updatedAt < touchIntervalMs;
   if (!withinTouchCooldown) {
     lastPersistedCodexQuota.set(accountId, { signature, updatedAt });
     schedulePersistAccountQuotas();
+  } else {
+    coalescedCodexTouchDir = getConfigDir();
+    coalescedCodexTouchEpoch += 1;
   }
   // Credits carry the previous usage tuple; they must not refresh its observation clock.
   if (!(snapshotHasCredits(quota) && !snapshotHasUsage(quota))) {
@@ -1016,39 +1034,73 @@ function schedulePersistAccountQuotas(): void {
     const dir = getConfigDir();
     const generation = persistGeneration;
     const alreadyQueued = queuedPersist !== undefined;
-    queuedPersist = () => withConfigDirHardeningSettled(dir, () => {
-      if (generation !== persistGeneration) return;
-      const quotas: Record<string, StoredAccountQuota> = {};
-      for (const [accountId, quota] of accountQuota.entries()) {
-        quotas[accountId] = quota;
-      }
-      const body: QuotaDiskFile = {
-        version: 1,
-        quotas,
-        ...(mainPolicyQuota ? { mainPolicyQuota } : {}),
-        history: quotaHistory.serialize(),
-      };
-      const path = join(dir, QUOTA_CACHE_FILENAME);
-      const content = `${JSON.stringify(body)}\n`;
-      if (lastPersistedContent?.dir === dir && lastPersistedContent.content === content) return;
-      // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
-      if (windowsHardeningApplies()) {
-        atomicWriteFile(path, content);
-        lastPersistedContent = { dir, content };
-        return;
-      }
+    queuedPersist = () => {
+      let capturedTouchDir = coalescedCodexTouchDir;
+      let capturedTouchEpoch = coalescedCodexTouchEpoch;
+      if (capturedTouchDir === dir) coalescedCodexTouchDir = null;
       let committed = false;
-      return atomicWriteFileAsync(path, content, undefined, undefined, {
-        atomicSyncRename: true,
-        ownershipRoot: dir,
-        shouldCommit: () => {
-          committed = generation === persistGeneration;
-          return committed;
+      const restoreCapturedTouch = () => {
+        if (
+          generation === persistGeneration
+          && capturedTouchDir === dir
+          && coalescedCodexTouchEpoch === capturedTouchEpoch
+          && coalescedCodexTouchDir === null
+        ) {
+          coalescedCodexTouchDir = dir;
+        }
+      };
+      return withConfigDirHardeningSettled(dir, () => {
+        if (generation !== persistGeneration) return;
+        if (coalescedCodexTouchDir === dir) {
+          capturedTouchDir = dir;
+          capturedTouchEpoch = coalescedCodexTouchEpoch;
+          coalescedCodexTouchDir = null;
+        }
+        const quotas: Record<string, StoredAccountQuota> = {};
+        for (const [accountId, quota] of accountQuota.entries()) {
+          quotas[accountId] = quota;
+        }
+        const body: QuotaDiskFile = {
+          version: 1,
+          quotas,
+          ...(mainPolicyQuota ? { mainPolicyQuota } : {}),
+          history: quotaHistory.serialize(),
+        };
+        const path = join(dir, QUOTA_CACHE_FILENAME);
+        const content = `${JSON.stringify(body)}\n`;
+        if (lastPersistedContent?.dir === dir && lastPersistedContent.content === content) {
+          committed = true;
+          return;
+        }
+        // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
+        if (windowsHardeningApplies()) {
+          atomicWriteFile(path, content);
+          lastPersistedContent = { dir, content };
+          committed = true;
+          return;
+        }
+        return atomicWriteFileAsync(path, content, undefined, undefined, {
+          atomicSyncRename: true,
+          ownershipRoot: dir,
+          shouldCommit: () => {
+            committed = generation === persistGeneration;
+            return committed;
+          },
+        }).then(() => {
+          if (committed && generation === persistGeneration) {
+            lastPersistedContent = { dir, content };
+          }
+        });
+      }).then(
+        () => {
+          if (!committed) restoreCapturedTouch();
         },
-      }).then(() => {
-        if (committed && generation === persistGeneration) lastPersistedContent = { dir, content };
-      });
-    }).then(() => undefined);
+        (error) => {
+          restoreCapturedTouch();
+          throw error;
+        },
+      );
+    };
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
       const write = queuedPersist;
       queuedPersist = undefined;
@@ -1067,14 +1119,18 @@ function schedulePersistAccountQuotas(): void {
  * flight, would otherwise be lost to the restart. Fires the pending timer now and waits for the
  * write, bounded so a wedged filesystem cannot hold the drain.
  */
-export function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS): Promise<void> {
+export function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forceCoalesced = false): Promise<void> {
   if (persistTimer) {
     clearTimeout(persistTimer);
+    pendingPersistFire?.();
+  } else if (forceCoalesced && coalescedCodexTouchDir === getConfigDir() && queuedPersist === undefined) {
+    schedulePersistAccountQuotas();
+    if (persistTimer) clearTimeout(persistTimer);
     pendingPersistFire?.();
   }
   return boundedSettle(persistWrite, boundMs);
 }
-registerOptionalAsyncFlushHook("codex-quota-cache", () => flushQuotaPersistence());
+registerOptionalAsyncFlushHook("codex-quota-cache", () => flushQuotaPersistence(QUOTA_FLUSH_BOUND_MS, true));
 
 export function getAccountQuota(accountId: string): StoredAccountQuota | null {
   hydrateAccountQuotasFromDisk();
@@ -1143,6 +1199,8 @@ export function clearAccountQuota(accountId?: string): void {
   accountQuota.clear();
   lastPersistedCodexQuota.clear();
   lastPersistedContent = null;
+  coalescedCodexTouchDir = null;
+  coalescedCodexTouchEpoch += 1;
   forgetCodexQuotaBaseline();
   mainPolicyQuota = null;
   diskHydrated = false;

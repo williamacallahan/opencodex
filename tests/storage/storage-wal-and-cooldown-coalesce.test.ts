@@ -221,6 +221,41 @@ describe("provider account quota disk semantic coalescing", () => {
     await flushAccountQuotaPersistence(500, true);
     expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeShutdown + 1);
     expect(readPersistedAccountQuotas(shutdownTs + 1_000).get(anthKey)?.updatedAt).toBe(shutdownTs);
+
+    // Continuous fractional Antigravity drift < 5 percentage points inside (0, 100) coalesces;
+    // >= 5% shifts, 0%/100% boundaries, and shutdown flushes persist immediately.
+    const agyKey = "google-antigravity\0acct-g";
+    const countBeforeAgy = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+    const makeAgy = (percent: number, ts: number) => ({
+      customWindows: [{ label: "Gem", percent, resetAt: future }],
+      updatedAt: ts,
+    });
+    schedulePersistAccountQuotas(() => [[agyKey, makeAgy(15.994304, shutdownTs + 2_000)]]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeAgy + 1);
+
+    schedulePersistAccountQuotas(() => [[agyKey, makeAgy(15.556246, shutdownTs + 32_000)]]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeAgy + 1);
+
+    // Crossing >= 5 percentage points from last persisted snapshot writes immediately.
+    schedulePersistAccountQuotas(() => [[agyKey, makeAgy(21.1, shutdownTs + 62_000)]]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeAgy + 2);
+
+    // Hitting 100% or 0% boundary writes immediately even when delta is < 5 percentage points.
+    schedulePersistAccountQuotas(() => [[agyKey, makeAgy(99.87, shutdownTs + 92_000)]]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeAgy + 3);
+    schedulePersistAccountQuotas(() => [[agyKey, makeAgy(100, shutdownTs + 100_000)]]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeAgy + 4);
+    schedulePersistAccountQuotas(() => [[agyKey, makeAgy(0.45, shutdownTs + 110_000)]]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeAgy + 5);
+    schedulePersistAccountQuotas(() => [[agyKey, makeAgy(0, shutdownTs + 120_000)]]);
+    await flushAccountQuotaPersistence();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(countBeforeAgy + 6);
   });
 });
 

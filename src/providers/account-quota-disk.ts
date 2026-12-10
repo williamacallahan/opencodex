@@ -43,9 +43,15 @@ const FLUSH_BOUND_MS = 500;
 /** Match the Codex quota snapshot's maximum deferral under sustained quota observations. */
 const MAX_PERSIST_DEFERRAL_MS = 10_000;
 /**
+ * Continuous fractional utilization drift (e.g., Antigravity remainingFraction recovery ticks)
+ * below 5 percentage points inside (0, 100) coalesces within the 5-minute timestamp window,
+ * while exact integer steps and 0%/100% boundary transitions write immediately.
+ */
+const FRACTIONAL_PERCENT_COALESCE_DELTA = 5;
+/**
  * Coalesce snapshots whose bars, reset instants, grants, identities, and verdicts are identical
- * and only observation timestamps ticked forward. Any meaningful field change writes immediately
- * after the normal 2 s debounce.
+ * (apart from minor fractional utilization drift inside (0, 100)) and only observation timestamps
+ * ticked forward. Any meaningful field change writes immediately after the normal 2 s debounce.
  */
 export const QUOTA_TIMESTAMP_ONLY_COALESCE_MS = 5 * 60_000;
 const KIRO_TIMESTAMP_ONLY_COALESCE_MS = 60_000;
@@ -74,16 +80,27 @@ let lastPersisted: {
   dir: string;
   content: string;
   semanticSignature: string;
+  percents: readonly number[];
   timestamps: ReadonlyMap<string, number>;
 } | null = null;
 let coalescedPending: { dir: string; rows: QuotaRowsReader; verdicts: KiroVerdictsReader } | null = null;
 /** Test seam: wait for a fired persistence callback's admitted write (as settleQuotaPersistenceForTests). */
 export function settleAccountQuotaPersistForTests(): Promise<void> { return persistWrite; }
 
-function normalizeWindowsForSignature(windows: readonly ProviderQuotaWindow[] | undefined): unknown {
+function capturePercent(percents: number[], value: number | undefined): "__percent__" | number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return value;
+  percents.push(value);
+  return "__percent__";
+}
+
+function normalizeWindowsForSignature(
+  windows: readonly ProviderQuotaWindow[] | undefined,
+  percents: number[],
+): unknown {
   if (!windows) return null;
-  return windows.map(({ observedAt, passiveObservedAt, ...rest }) => ({
+  return windows.map(({ observedAt, passiveObservedAt, percent, ...rest }) => ({
     ...rest,
+    percent: capturePercent(percents, percent),
     hasObservedAt: observedAt !== undefined,
     hasPassiveObservedAt: passiveObservedAt !== undefined,
   }));
@@ -91,9 +108,13 @@ function normalizeWindowsForSignature(windows: readonly ProviderQuotaWindow[] | 
 
 function normalizeQuotaForSignature(
   quota: ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota,
+  percents: number[],
 ): unknown {
   const {
     updatedAt: _updatedAt,
+    fiveHourPercent,
+    weeklyPercent,
+    monthlyPercent,
     customWindows,
     displayWindows,
     resetGrant,
@@ -107,8 +128,11 @@ function normalizeQuotaForSignature(
     : null;
   return [
     rest,
-    normalizeWindowsForSignature(customWindows),
-    normalizeWindowsForSignature(displayWindows),
+    capturePercent(percents, fiveHourPercent),
+    capturePercent(percents, weeklyPercent),
+    capturePercent(percents, monthlyPercent),
+    normalizeWindowsForSignature(customWindows, percents),
+    normalizeWindowsForSignature(displayWindows, percents),
     normalizedGrant,
   ];
 }
@@ -116,15 +140,32 @@ function normalizeQuotaForSignature(
 function quotaSnapshotSemanticSignature(
   rows: Record<string, ProviderQuota | KiroPersistedQuota | AnthropicPersistedQuota>,
   kiroVerdicts: Record<string, KiroPersistedVerdict>,
-): string {
+): { signature: string; percents: readonly number[] } {
+  const percents: number[] = [];
   const rowKeys = Object.keys(rows).sort();
-  const normalizedRows = rowKeys.map(key => [key, normalizeQuotaForSignature(rows[key]!)]);
+  const normalizedRows = rowKeys.map(key => [key, normalizeQuotaForSignature(rows[key]!, percents)]);
   const verdictKeys = Object.keys(kiroVerdicts).sort();
   const normalizedVerdicts = verdictKeys.map(key => {
     const { observedAt: _observedAt, ...rest } = kiroVerdicts[key]!;
     return [key, rest];
   });
-  return JSON.stringify([normalizedRows, normalizedVerdicts]);
+  return { signature: JSON.stringify([normalizedRows, normalizedVerdicts]), percents };
+}
+
+function percentsCoalesceable(
+  previous: readonly number[],
+  next: readonly number[],
+): boolean {
+  if (previous.length !== next.length) return false;
+  for (let i = 0; i < next.length; i += 1) {
+    const prevVal = previous[i]!;
+    const nextVal = next[i]!;
+    if (prevVal === nextVal) continue;
+    if (Number.isInteger(prevVal) && Number.isInteger(nextVal)) return false;
+    if (prevVal <= 0 || prevVal >= 100 || nextVal <= 0 || nextVal >= 100) return false;
+    if (Math.abs(nextVal - prevVal) >= FRACTIONAL_PERCENT_COALESCE_DELTA) return false;
+  }
+  return true;
 }
 
 function collectSnapshotTimestamps(
@@ -285,7 +326,8 @@ function enqueuePersistAccountQuotas(
     const body: DiskFile = { version: 1, rows: out, kiroVerdicts };
     const path = join(dir, FILENAME);
     const content = `${JSON.stringify(body)}\n`;
-    const semanticSignature = quotaSnapshotSemanticSignature(out, kiroVerdicts);
+    const semantic = quotaSnapshotSemanticSignature(out, kiroVerdicts);
+    const semanticSignature = semantic.signature;
     const timestamps = collectSnapshotTimestamps(out, kiroVerdicts);
     if (lastPersisted?.dir === dir && existsSync(path)) {
       if (lastPersisted.content === content) {
@@ -293,6 +335,7 @@ function enqueuePersistAccountQuotas(
         return;
       }
       if (!forceWrite && lastPersisted.semanticSignature === semanticSignature
+        && percentsCoalesceable(lastPersisted.percents, semantic.percents)
         && withinPerKeyCoalesceWindow(lastPersisted.timestamps, timestamps)) {
         coalescedPending = { dir, rows, verdicts };
         return;
@@ -302,7 +345,7 @@ function enqueuePersistAccountQuotas(
     if (windowsHardeningApplies()) {
       atomicWriteFile(path, content);
       coalescedPending = null;
-      lastPersisted = { dir, content, semanticSignature, timestamps };
+      lastPersisted = { dir, content, semanticSignature, percents: semantic.percents, timestamps };
       return;
     }
     let committed = false;
@@ -316,7 +359,7 @@ function enqueuePersistAccountQuotas(
     }).then(() => {
       if (committed && generation === persistGeneration) {
         coalescedPending = null;
-        lastPersisted = { dir, content, semanticSignature, timestamps };
+        lastPersisted = { dir, content, semanticSignature, percents: semantic.percents, timestamps };
       }
     });
   }).then(() => undefined);
