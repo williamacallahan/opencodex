@@ -312,8 +312,8 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
       { type: "encrypted_content", encrypted_content: FERNET_TASK },
     ]);
     const resDisabled = await postResponses(disabledCfg, { input, stream: false }, codexHeaders("acct-caller"));
-    expect(resDisabled.status).toBe(400);
-    expect(await resDisabled.json()).toMatchObject({ error: { code: "unreadable_encrypted_agent_task" } });
+    expect(resDisabled.status).toBe(409);
+    expect(resDisabled.headers.get("x-should-retry")).toBe("false");
     expect(calls).toEqual([]);
 
     const meteredCfg = makeConfig([

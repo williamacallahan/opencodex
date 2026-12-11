@@ -718,7 +718,9 @@ export async function executeComboResponses(
   const lunaCandidate = native !== undefined || combo.strategy === "failover" && combo.targets.some(target =>
     modelHasPoolReserve(target.model) && isAutoRolloverProviderEnabled(config.providers[target.provider]) && isCanonicalOpenAiForwardProvider(config.providers[target.provider]!));
   // Name recall for readable compaction grants no right to send bound input to a replacement store.
-  const projectStore = lunaCandidate || (recorded?.store && isPlainObject(body) && Array.isArray(body.input)
+  const replayLunaCandidate = lunaCandidate || (unreadableEncryptedAgentTask && combo.strategy === "failover" && combo.targets.some(target =>
+    modelHasPoolReserve(target.model) && config.providers[target.provider] && isCanonicalOpenAiForwardProvider(config.providers[target.provider]!)));
+  const projectStore = replayLunaCandidate || (recorded?.store && isPlainObject(body) && Array.isArray(body.input)
     && body.input.some(entry => isPlainObject(entry) && entry.type === "compaction_trigger"));
   const canDecodeUnreadableAssignment = unreadableEncryptedAgentTask
     && (encryptedTaskRecoveryAdmitted
@@ -755,7 +757,7 @@ export async function executeComboResponses(
       const handleTarget = handleOwner ? (owner && handleOwner.permitsProvider(resolvedComboDestination(config, owner).provider) ? owner : combo.targets.find(t => handleOwner!.permitsProvider(resolvedComboDestination(config, t).provider))) : undefined;
       const fresh = handleOwner ? (!handleOwner.hasLiveHandle() || handleTarget !== undefined ? rebuildTurn() : undefined)
         : lunaCandidate && lunaReplay.reason === "encrypted-reasoning" ? rebuildTurn() : undefined;
-      if (fresh === undefined) return !owner && !handleOwner && lunaCandidate && lunaReplay.reason === "encrypted-reasoning"
+      if (fresh === undefined) return !owner && !handleOwner && replayLunaCandidate && lunaReplay.reason === "encrypted-reasoning"
         ? unavailableCodexTurnOwnerResponse() : unavailableOwner(!handleOwner && lunaReplay.reason !== "turn-state");
       rebuiltFromTarget = handleTarget ?? owner;
       handleOwner = undefined;
