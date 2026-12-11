@@ -341,6 +341,7 @@ test("window replacement persists without carrying its proof into later partial 
   expect(JSON.parse(persisted).mainPolicyQuota.quota.weeklyPercent).toBe(35);
   expect(persisted).not.toContain("shortWindowAbsent");
   clearAccountQuota();
+  await settleQuotaPersistenceForTests();
   writeSnapshot(JSON.parse(persisted));
   expect(getMainAccountHardLockStatus(cfg).state).toBe("ready");
   expect(getMainPolicyQuota()?.shortPercent).toBeUndefined();
@@ -817,6 +818,7 @@ test("pool history records fresh windows only and preserves identity across toke
   expect(body).not.toContain("history-token");
   expect(body).not.toContain("history-refresh");
   clearAccountQuota();
+  await settleQuotaPersistenceForTests();
   writeSnapshot(JSON.parse(body));
   expect(getAccountQuotaHistory("history-pool").observations).toHaveLength(2);
   saveCodexAccountCredential("history-pool", refreshed);

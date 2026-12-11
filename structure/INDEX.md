@@ -323,6 +323,8 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/codex/main-device-reauth.ts` | [`providers/openai-native-main-sign-in.md`](providers/openai-native-main-sign-in.md) |
 | `src/codex/provider-routing.ts` | [`codex-provider-routing.md`](codex-provider-routing.md) |
 | `src/codex/quota-history.ts` | [`quota-snapshots.md`](quota-snapshots.md) |
+| `src/codex/quota-store-client.ts` | [`quota-snapshots.md`](quota-snapshots.md) |
+| `src/codex/quota-store-worker.ts` | [`quota-snapshots.md`](quota-snapshots.md) |
 | `src/codex/quota-store.ts` | [`quota-snapshots.md`](quota-snapshots.md) |
 | `src/codex/quota.ts` | [`quota-snapshots.md`](quota-snapshots.md) |
 | `src/codex/request-owned-affinity.ts` | [`providers/codex-request-owned-affinity.md`](providers/codex-request-owned-affinity.md) |

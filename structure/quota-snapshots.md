@@ -7,10 +7,16 @@ the affinity store) with a `quota` table (display quota and main-policy evidence
 nullable) and a `sample` table of bounded observation history keyed by a stable insertion `seq`, so
 equal timestamps keep arrival order. A flush is one transaction over the rows marked changed (and
 the history inserts and evictions `CodexQuotaHistory` (`src/codex/quota-history.ts`) tracks by key); only committed changes are
-acknowledged, so a failed transaction keeps its dirty state. A legacy `codex-quota-cache.json` is
-imported once through the bounded 4 MiB reader: the rows and `PRAGMA user_version = 1` commit
-together, and only then is the file renamed to `codex-quota-cache.json.migrated`; the marker blocks
-any later replay, clear-all included. The Codex data also carries
+acknowledged, so a failed transaction keeps its dirty state. A single worker thread
+(`src/codex/quota-store-worker.ts`, driven by `src/codex/quota-store-client.ts`) owns every write
+and clear-all, so the serving thread only posts batches and awaits the acknowledgement; the one
+synchronous startup read runs read-only on the calling thread. Hydration reads the store and any
+legacy snapshot before applying either and retries after an I/O failure; a flush never runs, and
+the store is never stamped, while a read is outstanding. Failed flushes retry with a capped
+backoff and the shutdown flush retries dirty state. During the rollback window the previous
+image's `codex-quota-cache.json` is still rewritten after each flush (expand release); a store
+that holds committed rows (`PRAGMA user_version = 1`) is authoritative over that file.
+The Codex data also carries
 bounded observation history
 and separately identity-bound main-policy evidence; provider snapshots include Kiro's
 identity-bound exhaustion verdicts and Anthropic's private credential-generation digest in the

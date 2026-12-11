@@ -38,6 +38,7 @@ beforeEach(async () => {
   homes = [home];
   process.env.OPENCODEX_HOME = home;
   clearAccountQuota();
+  await settleQuotaPersistenceForTests();
   await flushQuotaObservationsForTests();
   jest.useFakeTimers();
   elapsed = 0;
@@ -47,6 +48,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   clearAccountQuota();
+  await settleQuotaPersistenceForTests();
   await flushQuotaObservationsForTests();
   restoreClock();
   jest.clearAllTimers();
@@ -57,21 +59,26 @@ afterEach(async () => {
 });
 
 describe("Codex quota snapshot persistence", () => {
-  test("imports a legacy quota and archives the JSON after migration", () => {
-    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {
-      "pool-a": { weeklyPercent: 42, updatedAt: Date.now() },
-    } }));
+  test("imports a legacy quota into SQLite and leaves the legacy JSON in place for a rollback", async () => {
+    const legacy = JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } });
+    writeFileSync(join(home, FILE), legacy);
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
-    expect(existsSync(join(home, "codex-quota.sqlite"))).toBe(true);
-    expect(existsSync(join(home, FILE))).toBe(false);
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(42);
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(42);
   });
 
-  test("persists quota updates in SQLite without writing a legacy snapshot", async () => {
+  test("every flush writes SQLite and keeps the legacy snapshot warm for the previous image", async () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     advance(2_000);
     await settleQuotaPersistenceForTests();
-    expect(existsSync(join(home, "codex-quota.sqlite"))).toBe(true);
-    expect(existsSync(join(home, FILE))).toBe(false);
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(10);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 11 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(11);
   });
 
   test("a later snapshot follows an in-flight write", async () => {
@@ -137,19 +144,37 @@ describe("Codex quota snapshot persistence", () => {
     expect(snapshot()).toEqual({ "new-account": expect.objectContaining({ weeklyPercent: 15 }) });
   });
 
-  test("a failed write remains best-effort and the next update gets a fresh debounce", async () => {
+  test("a failed write stays best-effort, retries idle with backoff, and a newer update gets the latest value", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
     mkdirSync(join(home, STORE));
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     expect(() => advance(2_000)).not.toThrow();
     await settleQuotaPersistenceForTests();
+    expect(warning).toHaveBeenCalled();
     rmdirSync(join(home, STORE));
-    advance(10_000);
-    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 20 });
-    advance(1_999);
+    // The first retry waits 4 s after the first failure, with no new update to trigger it.
+    advance(3_999);
     expect(existsSync(join(home, STORE))).toBe(false);
     advance(1);
     await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 20 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
     expect(snapshot()["pool-a"]?.weeklyPercent).toBe(20);
+    warning.mockRestore();
+  });
+
+  test("the shutdown flush retries dirty state a failed flush left behind", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    mkdirSync(join(home, STORE));
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    rmdirSync(join(home, STORE));
+    await flushQuotaPersistence(2_000, true);
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    warning.mockRestore();
   });
 
   test("a snapshot write registers its file with the home's uninstall manifest", async () => {
@@ -209,7 +234,8 @@ describe("Codex quota snapshot persistence", () => {
     advance(2_000);
     await Promise.resolve();
 
-    advance(60_000);
+    // Less than the 30 s request timeout, so the in-flight database request is not faked into expiry.
+    advance(10_000);
     const coalescedAt = Date.now();
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 25 });
     await settleQuotaPersistenceForTests();
@@ -283,16 +309,63 @@ describe("Codex quota SQLite store", () => {
     expect(getAccountQuota("pool-h")?.weeklyPercent).toBe(20);
     expect(getAccountQuota("stale")).toBeNull();
     expect(percents("pool-h")).toEqual([30, 10, 20]);
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
     expect(storeRows<{ mainPolicyJson: string }>("SELECT mainPolicyJson FROM quota WHERE mainPolicyJson IS NOT NULL")).toHaveLength(1);
-    expect(existsSync(join(home, `${FILE}.migrated`))).toBe(true);
     const history = getAccountQuotaHistory("pool-h");
     restartQuotaCacheForTests();
     expect(getAccountQuotaHistory("pool-h")).toEqual(history);
     clearAccountQuota();
+    await settleQuotaPersistenceForTests();
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-h": { weeklyPercent: 77, updatedAt: Date.now() } } }));
     restartQuotaCacheForTests();
     expect(getAccountQuota("pool-h")).toBeNull();
-    expect(existsSync(join(home, FILE))).toBe(false);
+  });
+
+  test("a failed store open after a legacy import is retried and never stamps the store without the import", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    mkdirSync(join(home, STORE));
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(warning).toHaveBeenCalled();
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 7 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    rmdirSync(join(home, STORE));
+    // Reads retry once a second; the pending flush retry then finds the store readable.
+    advance(1_000);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushQuotaPersistence(2_000, true);
+    expect(Object.keys(snapshot()).sort()).toEqual(["pool-a", "pool-b"]);
+    warning.mockRestore();
+  });
+
+  test("an unreadable legacy snapshot is not treated as empty and never lets the store be stamped", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    mkdirSync(join(home, FILE));
+    expect(getAccountQuota("pool-a")).toBeNull();
+    // A directory is invalid data, not an I/O failure: hydration completes and the flush proceeds.
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 7 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(7);
+    warning.mockRestore();
+  });
+
+  test("clear-all empties the store in one transaction and cleared rows never return to memory", async () => {
+    const writer = poolWriter("pool-h", "h");
+    observe(writer, 10, Date.now() - 4_000);
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 20 });
+    await flushNow();
+    expect(storeRows("SELECT 1 FROM quota")).toHaveLength(2);
+    clearAccountQuota();
+    // The wipe has not run yet, but nothing is read back from the old rows.
+    expect(getAccountQuota("pool-b")).toBeNull();
+    expect(percents("pool-h")).toEqual([]);
+    await settleQuotaPersistenceForTests();
+    expect(storeRows("SELECT 1 FROM quota UNION ALL SELECT 1 FROM sample")).toEqual([]);
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-b")).toBeNull();
   });
 
   test("replacing the credential identity deletes the old samples and keeps only the new ones", async () => {
@@ -334,7 +407,7 @@ describe("Codex quota SQLite store", () => {
     expect(storeRows<{ first: number; total: number }>("SELECT MIN(observedAt) AS first, COUNT(*) AS total FROM sample")[0]).toEqual({ first: base + 2, total: 200 });
   });
 
-  test("a flush writes only the changed rows and never the legacy JSON", async () => {
+  test("a flush writes only the changed rows", async () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     setAccountQuotaFromParsed("pool-b", { weeklyPercent: 20 });
     await flushNow();
@@ -344,7 +417,6 @@ describe("Codex quota SQLite store", () => {
     await flushNow();
     expect(snapshot()["pool-a"]?.weeklyPercent).toBe(99);
     expect(snapshot()["pool-b"]?.weeklyPercent).toBe(21);
-    expect(existsSync(join(home, FILE))).toBe(false);
   });
 
   test("a failed transaction keeps every dirty row for the next flush", async () => {

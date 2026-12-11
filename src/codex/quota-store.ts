@@ -67,16 +67,27 @@ function userVersion(db: Database): number {
   return db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
 }
 
-/** Every retained row, or undefined when no database exists yet. */
+/**
+ * Every retained row, or undefined when no database exists yet. The startup read runs on the
+ * calling thread (every accessor is synchronous) through a read-only handle that creates nothing;
+ * a failure to open or read is thrown, never reported as an empty store.
+ */
 export function readQuotaStore(dir: string): QuotaStoreContents | undefined {
-  const db = openStore(dir, false);
-  if (!db) return undefined;
+  const path = quotaStorePath(dir);
+  if (!assertPrivateSqliteEntryOrMissing(path)) return undefined;
+  assertPrivateSqliteSidecars(path);
+  const db = new Database(path, { readonly: true });
   try {
+    db.exec("PRAGMA busy_timeout=100");
+    const migrated = userVersion(db) >= MIGRATED_USER_VERSION;
+    // A file created but never committed has no tables yet: an empty store, not a failure.
+    const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name));
+    if (!tables.has("quota") || !tables.has("sample")) return { quotas: [], samples: [], migrated };
     return {
       quotas: db.query<QuotaRow, []>("SELECT accountId, quotaJson, mainPolicyJson FROM quota").all(),
       // Arrival order: replaying by seq reproduces equal-timestamp ordering and lets the newest identity win.
       samples: db.query<SampleRow, []>("SELECT accountId, historyIdentity, observedAt, seq, source, credentialGeneration, windowsJson FROM sample ORDER BY seq").all(),
-      migrated: userVersion(db) >= MIGRATED_USER_VERSION,
+      migrated,
     };
   } finally { db.close(); }
 }
@@ -109,9 +120,22 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void 
   } finally { db.close(); }
 }
 
-/** Empty both tables of an existing database; the migration marker stays, so a cleared store never replays old JSON. */
+/**
+ * Empty both tables in one transaction (a failure leaves them untouched). The migration marker is
+ * stamped too, so a cleared store never replays old JSON.
+ */
 export function wipeQuotaStore(dir: string): void {
   const db = openStore(dir, false);
   if (!db) return;
-  try { db.exec("DELETE FROM quota; DELETE FROM sample"); } finally { db.close(); }
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec("DELETE FROM quota; DELETE FROM sample");
+      if (userVersion(db) < MIGRATED_USER_VERSION) db.exec(`PRAGMA user_version = ${MIGRATED_USER_VERSION}`);
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* the failed statement may already have ended the transaction */ }
+      throw error;
+    }
+  } finally { db.close(); }
 }

@@ -119,17 +119,26 @@ export class CodexQuotaHistory {
     this.prune(now);
   }
 
-  /** Pending inserts and evictions after pruning to `now`. Nothing is acknowledged until the commit succeeds. */
+  /**
+   * Drain the pending inserts and evictions after pruning to `now`. A change recorded while the batch
+   * is in flight stays pending for the next one; a failed batch is handed back through `requeueChanges`.
+   */
   takeChanges(now = Date.now()): QuotaHistoryChanges {
     this.prune(now);
-    return { inserts: [...this.inserted.values()], deletes: [...this.evicted.values()] };
+    const changes = { inserts: [...this.inserted.values()], deletes: [...this.evicted.values()] };
+    this.inserted.clear();
+    this.evicted.clear();
+    return changes;
   }
 
-  /** Forget exactly the changes a transaction committed; anything recorded since stays pending. */
-  acknowledge(changes: QuotaHistoryChanges): void {
-    for (const row of changes.inserts) this.inserted.delete(rowId(row));
-    for (const key of changes.deletes) this.evicted.delete(rowId(key));
+  /** Put a batch that did not commit back. An insert evicted meanwhile never reaches the store. */
+  requeueChanges(changes: QuotaHistoryChanges): void {
+    for (const row of changes.inserts) if (!this.evicted.has(rowId(row))) this.inserted.set(rowId(row), row);
+    for (const key of changes.deletes) this.evicted.set(rowId(key), key);
   }
+
+  /** Whether any insert or eviction awaits a commit. */
+  hasChanges(): boolean { return this.inserted.size > 0 || this.evicted.size > 0; }
 
   /** Drop pending changes when the store itself was emptied. */
   discardChanges(): void { this.inserted.clear(); this.evicted.clear(); }
