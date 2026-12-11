@@ -1,7 +1,17 @@
 # Account Quota Snapshots
 
 `src/codex/quota.ts` and `src/providers/account-quota-disk.ts` persist last-known account
-quotas for restart recovery. The Codex snapshot also carries bounded observation history
+quotas for restart recovery. The Codex quota cache lives in `codex-quota.sqlite`
+(`src/codex/quota-store.ts`: WAL, `synchronous=FULL`, the private-file and sidecar protections of
+the affinity store) with a `quota` table (display quota and main-policy evidence, independently
+nullable) and a `sample` table of bounded observation history keyed by a stable insertion `seq`, so
+equal timestamps keep arrival order. A flush is one transaction over the rows marked changed (and
+the history inserts and evictions `CodexQuotaHistory` (`src/codex/quota-history.ts`) tracks by key); only committed changes are
+acknowledged, so a failed transaction keeps its dirty state. A legacy `codex-quota-cache.json` is
+imported once through the bounded 4 MiB reader: the rows and `PRAGMA user_version = 1` commit
+together, and only then is the file renamed to `codex-quota-cache.json.migrated`; the marker blocks
+any later replay, clear-all included. The Codex data also carries
+bounded observation history
 and separately identity-bound main-policy evidence; provider snapshots include Kiro's
 identity-bound exhaustion verdicts and Anthropic's private credential-generation digest in the
 existing row snapshot. Anthropic hydration strips that metadata from public quota bars, keeps its
@@ -69,8 +79,9 @@ Coverage: `tests/codex-integration/codex-pool-reserve.test.ts` and `codex-pool-r
 ## Bounded write deferral
 
 Both writers coalesce updates with a 2 s idle debounce and a 10 s maximum
-deferral from the first pending update, measured on the monotonic clock, and skip
-rewrites whose serialized content matches the last persisted snapshot. `src/providers/account-quota-disk.ts`
+deferral from the first pending update, measured on the monotonic clock. The provider writer skips
+rewrites whose serialized content matches the last persisted snapshot; the Codex writer commits only
+changed rows. `src/providers/account-quota-disk.ts`
 also computes a deterministic semantic signature (sorted keys with volatile `updatedAt`,
 `observedAt`, and `passiveObservedAt` timestamps stripped) and coalesces timestamp-only
 refreshes — plus continuous fractional percentage drift strictly inside `(0, 100)` under
@@ -82,7 +93,7 @@ refresh touches within a 5-minute window (`CODEX_HEADER_PERSIST_TOUCH_INTERVAL_M
 shutdown flush hooks force-flush pending coalesced timestamp touches on exit.
 Codex history observations deduplicate unchanged same-source (`wham` or `response-header`) samples
 within a 5-minute window while preserving source transitions, and startup/periodic
-temp recovery reclaims stale `codex-quota-cache` and `provider-account-quota-cache`
+temp recovery reclaims stale `codex-quota-cache` (legacy) and `provider-account-quota-cache`
 atomic-write temps. Continued
 observations cannot postpone the scheduled write beyond that deadline; event-loop delays
 and disk failures remain best-effort. This uses bounded deferral matching the quota
