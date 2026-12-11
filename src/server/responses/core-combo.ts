@@ -718,8 +718,7 @@ export async function executeComboResponses(
   const lunaCandidate = native !== undefined || combo.strategy === "failover" && combo.targets.some(target =>
     modelHasPoolReserve(target.model) && isAutoRolloverProviderEnabled(config.providers[target.provider]) && isCanonicalOpenAiForwardProvider(config.providers[target.provider]!));
   // Name recall for readable compaction grants no right to send bound input to a replacement store.
-  const replayLunaCandidate = lunaCandidate || (unreadableEncryptedAgentTask && combo.strategy === "failover" && combo.targets.some(target =>
-    modelHasPoolReserve(target.model) && config.providers[target.provider] && isCanonicalOpenAiForwardProvider(config.providers[target.provider]!)));
+  const replayLunaCandidate = lunaCandidate || (unreadableEncryptedAgentTask && combo.strategy === "failover" && combo.targets.some(target => modelHasPoolReserve(target.model) && config.providers[target.provider] && isCanonicalOpenAiForwardProvider(config.providers[target.provider]!)));
   const projectStore = replayLunaCandidate || (recorded?.store && isPlainObject(body) && Array.isArray(body.input)
     && body.input.some(entry => isPlainObject(entry) && entry.type === "compaction_trigger"));
   const canDecodeUnreadableAssignment = unreadableEncryptedAgentTask
