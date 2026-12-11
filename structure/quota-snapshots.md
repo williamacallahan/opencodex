@@ -20,7 +20,13 @@ JSON snapshot as authoritative: rows the JSON lacks are deleted from the store, 
 commit replaces the store whole and stamps the `authorityImported` marker. From then on only the
 store is read and a changed JSON is ignored unless `requestQuotaReimportFromLegacyJson` asks for
 a re-import. The JSON is never written, deleted or archived afterwards; it is the rollback copy,
-and a rollback image starts from that older file. Hydration retries an I/O failure (at most once a second) and merges the late read beneath live
+and a rollback image starts from that older file. Until the store is read and the process's first
+whole-state commit is acknowledged, `getMainAccountHardLockStatus` reports the existing blocked
+state, so routes a hard lock governs are held rather than admitted on missing evidence. Unsetting
+the authority switch exports a marked store with a newer commit than the JSON's last write to the
+JSON atomically before the JSON is read (an unreadable store holds those routes until a fresh main
+observation), and with the store on a shutdown flush that is not acknowledged within two seconds,
+or whose commit failed, rejects and is logged. Hydration retries an I/O failure (at most once a second) and merges the late read beneath live
 updates, explicit clears and a main policy replaced meanwhile; no flush rewrites the JSON while it
 is unread. A clear-all and a queued flush never cross: the coalesced write slot belongs to one clear
 generation. Failed flushes retry with a capped backoff and the shutdown flush retries dirty state.

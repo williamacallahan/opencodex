@@ -734,3 +734,23 @@ describe("Codex quota SQLite authority", () => {
     warning.mockRestore();
   });
 });
+
+describe("Codex quota store shutdown flush", () => {
+  test("a final save that cannot be committed rejects and is logged, never reported as success", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    const failure = spyOn(console, "error").mockImplementation(() => {});
+    mkdirSync(join(home, STORE));
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await expect(flushQuotaPersistence(2_000, true)).rejects.toThrow("final quota save not stored");
+    expect(failure).toHaveBeenCalled();
+    rmdirSync(join(home, STORE));
+    warning.mockRestore();
+    failure.mockRestore();
+  });
+
+  test("a committed final save resolves with its row stored", async () => {
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushQuotaPersistence(2_000, true);
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+  });
+});

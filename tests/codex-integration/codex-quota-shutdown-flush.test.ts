@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed } from "../../src/codex/quota";
-import { boundedSettle, runOptionalAsyncFlushHooks } from "../../src/lib/optional-shutdown-hooks";
+import { boundedAcknowledge, boundedSettle, runOptionalAsyncFlushHooks } from "../../src/lib/optional-shutdown-hooks";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const previousHome = process.env.OPENCODEX_HOME;
@@ -38,5 +38,12 @@ describe("Codex quota snapshot at shutdown", () => {
     const started = Date.now();
     await boundedSettle(new Promise(() => {}), 50);
     expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe("bounded acknowledgment", () => {
+  test("reports whether the work finished inside the bound instead of passing a timeout off as success", async () => {
+    expect(await boundedAcknowledge(new Promise(() => {}), 30)).toBe(false);
+    expect(await boundedAcknowledge(Promise.resolve(), 1_000)).toBe(true);
   });
 });

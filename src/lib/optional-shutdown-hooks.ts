@@ -137,3 +137,19 @@ export async function boundedSettle(work: Promise<unknown>, boundMs: number): Pr
     if (timer) clearTimeout(timer);
   }
 }
+
+/**
+ * Like {@link boundedSettle}, but says whether `work` finished inside `boundMs`. A flush that must not
+ * claim success without its final write being acknowledged uses it; a timeout is the caller's to report.
+ */
+export async function boundedAcknowledge(work: Promise<unknown>, boundMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.then(() => true, () => true),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), boundMs); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}

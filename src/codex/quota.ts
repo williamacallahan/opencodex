@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import { withConfigDirHardeningSettled } from "../config/paths";
-import { boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
+import { boundedAcknowledge, boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import { redactSecretString } from "../lib/redact";
 import { captureConfigGeneration, type GenerationContext } from "../lib/state-store-sweeper";
 import { isThirtyDayOnlyCodexPlan } from "./plan";
@@ -34,6 +34,8 @@ const QUOTA_CACHE_FILENAME = "codex-quota-cache.json";
 const QUOTA_DISK_MAX_AGE_MS = 6 * 60 * 60_000;
 const QUOTA_PERSIST_DEBOUNCE_MS = 2_000;
 const QUOTA_FLUSH_BOUND_MS = 500;
+/** The store commit crosses to a worker thread, so its shutdown acknowledgment gets longer than the in-process write did. */
+const QUOTA_STORE_SHUTDOWN_BOUND_MS = 2_000;
 /** Match the reset ledger's maximum deferral under sustained quota observations. */
 const QUOTA_PERSIST_MAX_DEFERRAL_MS = 10_000;
 
@@ -1406,7 +1408,7 @@ function writeLegacyQuotaSnapshot(dir: string, generation: number, onCommitted: 
  * flight, would otherwise be lost to the restart. Fires the pending timer now and waits for the
  * write, bounded so a wedged filesystem cannot hold the drain.
  */
-export function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forceCoalesced = false): Promise<void> {
+export async function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forceCoalesced = false): Promise<void> {
   if (persistTimer) {
     clearTimeout(persistTimer);
     pendingPersistFire?.();
@@ -1415,7 +1417,14 @@ export function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forceCoale
     if (persistTimer) clearTimeout(persistTimer);
     pendingPersistFire?.();
   }
-  return boundedSettle(persistWrite, boundMs);
+  if (!quotaSqliteEnabled()) return boundedSettle(persistWrite, boundMs);
+  // With the store on, a final save that was not acknowledged is reported, never passed off as success.
+  const acknowledged = await boundedAcknowledge(persistWrite, Math.max(boundMs, QUOTA_STORE_SHUTDOWN_BOUND_MS));
+  if (!acknowledged || persistFailures > 0) {
+    const reason = acknowledged ? "the commit failed" : "the commit was not acknowledged in time";
+    console.error(`[codex-quota] final quota save not stored: ${reason}`);
+    throw new Error(`final quota save not stored: ${reason}`);
+  }
 }
 registerOptionalAsyncFlushHook("codex-quota-cache", () => flushQuotaPersistence(QUOTA_FLUSH_BOUND_MS, true));
 
