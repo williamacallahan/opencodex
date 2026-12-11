@@ -251,6 +251,10 @@ branch is correct at its own head, the merge is not, and the failure lands on wh
 pushes next. One round produced ten of these, including an hour of red `dev`, so the
 classes below are worth checking before you push rather than after.
 
+### Risky runtime changes land default-off
+
+- Land a change to storage, persistence, routing, auth, or migrations only behind a runtime switch that defaults off, or leave it unlanded until its review passes: a landing is a production hub deploy, because the next `deploy-hub.sh` run by any session ships everything on `main`.
+
 ### The file-size ratchet has almost no headroom
 
 `tests/fixtures/file-size-baseline.json` records a line cap per file and
