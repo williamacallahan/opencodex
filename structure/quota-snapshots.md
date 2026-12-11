@@ -29,7 +29,7 @@ back to the JSON the same way. A missing owner store or a failed export holds th
 Until the store is read and the process's first whole-state commit is acknowledged, inference
 admission and readiness are held (`src/lib/inference-hold.ts`; routes answer the retryable
 `server_restarting` 503) and `getMainAccountHardLockStatus` reports the existing blocked state.
-With the store on, a shutdown flush that is not acknowledged within two seconds, or whose commit
+A hold left by an unreadable store lifts only on complete main-window evidence (short and long, or the proven monthly window), and a partial reading made while hydration was pending is replayed over the hydrated policy rather than replacing it. Each store commit is timed from post to acknowledgment on the existing `quota` storage-write histogram, and the first acknowledgment logs the startup-to-ready duration once. With the store on, a shutdown flush that is not acknowledged within two seconds, or whose commit
 failed, rejects and is logged. Hydration retries an I/O failure (at most once a second) and merges the late read beneath live
 updates, explicit clears and a main policy replaced meanwhile; no flush rewrites the JSON while it
 is unread. A clear-all and a queued flush never cross: the coalesced write slot belongs to one clear

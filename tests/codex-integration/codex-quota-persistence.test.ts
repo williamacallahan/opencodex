@@ -4,12 +4,13 @@ import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
+import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
 import { inferenceHoldActive } from "../../src/lib/inference-hold";
 import { inferenceGateStatus, inferenceRefused } from "../../src/server/lifecycle";
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
 import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, requestQuotaReimportFromLegacyJson, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, getMainPolicyQuota, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, requestQuotaReimportFromLegacyJson, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -29,7 +30,7 @@ function advance(ms: number): void {
 
 function storeRows<T>(sql: string): T[] {
   const db = new Database(join(home, STORE), { readonly: true });
-  try { return db.query<T, []>(sql).all(); } finally { db.close(); }
+  try { db.exec("PRAGMA busy_timeout=2000"); return db.query<T, []>(sql).all(); } finally { db.close(); }
 }
 
 function snapshot(): Record<string, { weeklyPercent: number; updatedAt?: number; shortPercent?: number; shortObservedAt?: number }> {
@@ -767,7 +768,13 @@ describe("Codex quota SQLite authority", () => {
     expect(warning).toHaveBeenCalled();
     observeMainQuotaIdentity("fixture-main-a");
     const writer = captureMainQuotaWriter("fixture-main-a")!;
-    setAccountQuotaFromParsed("__main__", { weeklyPercent: 20, weeklyResetAt: Date.now() / 1000 + 3_600 }, undefined, writer);
+    const reset = Date.now() / 1000 + 3_600;
+    // Partial evidence (one window) cannot lift the hold; the complete set can.
+    const partial = { weeklyPercent: 20, weeklyResetAt: reset };
+    setAccountQuotaFromParsed("__main__", partial, undefined, writer, partial);
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    const complete = { shortPercent: 5, shortResetAt: reset, shortWindowSeconds: 18_000, weeklyPercent: 20, weeklyResetAt: reset };
+    setAccountQuotaFromParsed("__main__", complete, undefined, writer, complete);
     expect(getMainAccountHardLockStatus(cfg).state).not.toBe("blocked");
     chmodSync(join(home, STORE), 0o600);
     warning.mockRestore();
@@ -825,5 +832,43 @@ describe("Codex quota store readiness", () => {
   test("with the authority switch unset nothing holds inference", () => {
     delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
     expect(inferenceHoldActive()).toBe(false);
+  });
+});
+
+describe("Codex main policy under partial evidence", () => {
+  test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("a partial reading made while hydration is pending is replayed over the hydrated policy, not instead of it", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    observeMainQuotaIdentity("fixture-main-a");
+    const writer = captureMainQuotaWriter("fixture-main-a")!;
+    const reset = Date.now() / 1000 + 3_600;
+    const now = Date.now();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {}, mainPolicyQuota: { identityKey: writer.identityKey, quota: {
+      weeklyPercent: 99, weeklyResetAt: reset, shortPercent: 10, shortResetAt: reset, shortWindowSeconds: 18_000, updatedAt: now } } }));
+    chmodSync(join(home, FILE), 0o000);
+    const partial = { shortPercent: 6, shortResetAt: reset, shortWindowSeconds: 18_000 };
+    setAccountQuotaFromParsed("__main__", partial, undefined, writer, partial);
+    chmodSync(join(home, FILE), 0o644);
+    advance(1_000);
+    const policy = getMainPolicyQuota();
+    expect(policy?.weeklyPercent).toBe(99);
+    expect(policy?.shortPercent).toBe(6);
+    expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true }).state).toBe("blocked");
+    warning.mockRestore();
+  });
+});
+
+describe("Codex quota store metrics", () => {
+  test("a store commit is timed from post to acknowledgment on the quota save histogram, and startup readiness is logged once", async () => {
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1";
+    restartQuotaCacheForTests();
+    const before = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+    expect(inferenceHoldActive()).toBe(true);
+    await settleQuotaPersistenceForTests();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBeGreaterThan(before);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    expect(info.mock.calls.filter(call => String(call[0]).includes("store ready"))).toHaveLength(1);
+    info.mockRestore();
   });
 });

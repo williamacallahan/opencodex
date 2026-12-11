@@ -524,7 +524,6 @@ export function setAccountQuotaFromParsed(
       ? mainPolicyQuota.quota
       : undefined;
     mainPolicyTouched = true;
-    if (mainWriter && policyQuota) quotaEvidenceHold = false;
     mainPolicyQuota = mainWriter && (policyQuota || policyExisting)
       ? {
         identityKey: mainWriter.identityKey,
@@ -533,6 +532,9 @@ export function setAccountQuotaFromParsed(
           : policyExisting!,
       }
       : null;
+    // A hold left by an unreadable store lifts only on complete main-window evidence: a partial reading
+    // could hide a window that is still blocking.
+    if (quotaEvidenceHold && mainWriter && policyQuota && mainPolicyQuota && completeMainWindowEvidence(mainPolicyQuota.quota)) quotaEvidenceHold = false;
   }
   const policyForSignature = isMain ? mainPolicyQuota : null;
   const previousPolicy = isMain ? previousPolicyBeforeSet : null;
@@ -1035,6 +1037,8 @@ function quotaSqliteAuthority(): boolean { return quotaSqliteEnabled() && proces
 
 /** The first whole-state commit of this process reached the store: until then its evidence is unconfirmed. */
 let startupCommitAcknowledged = false;
+/** When this process began reading the store, for the one startup-to-first-acknowledgment log line. */
+let hydrationStartedAt: number | undefined;
 
 /**
  * Whether quota evidence may back an admission decision. With authority on, that needs the store read
@@ -1180,6 +1184,12 @@ export function requestQuotaReimportFromLegacyJson(): void {
  */
 const clearedBeforeHydration = new Set<string>();
 let rosterBeforeHydration: ReadonlySet<string> | null = null;
+/** Both governing windows carry a valid reading (or the monthly-only plan's single proven window). */
+function completeMainWindowEvidence(quota: StoredAccountQuota): boolean {
+  const valid = (percent: number | undefined) => typeof percent === "number" && Number.isFinite(percent) && percent >= 0 && percent <= 100;
+  if (quota.monthlyIsPrimaryWindow === true) return valid(quota.monthlyPercent);
+  return valid(quota.shortPercent) && valid(quota.weeklyPercent);
+}
 /** A live observation or clear replaced the main policy before the disk read: stale disk policy must not return. */
 let mainPolicyTouched = false;
 
@@ -1197,7 +1207,17 @@ function applyLegacyQuotaSnapshot(snapshot: QuotaDiskFile): void {
     && snapshot.history.accounts && typeof snapshot.history.accounts === "object")
     for (const accountId of Object.keys(snapshot.history.accounts)) if (excluded(accountId)) skipped.add(accountId);
   quotaHistory.hydrate(snapshot.history, Date.now(), skipped);
-  if (!mainPolicyTouched && !excluded(MAIN_CODEX_ACCOUNT_ID)) mainPolicyQuota = readMainPolicyQuota(snapshot.mainPolicyQuota);
+  if (!excluded(MAIN_CODEX_ACCOUNT_ID)) {
+    const hydrated = readMainPolicyQuota(snapshot.mainPolicyQuota);
+    if (!mainPolicyTouched) mainPolicyQuota = hydrated;
+    else if (hydrated && mainPolicyQuota && mainPolicyQuota.identityKey === hydrated.identityKey) {
+      // Live readings made while the read was pending replay over the hydrated policy: a partial one
+      // updates its own windows and leaves a blocking window it did not measure in place.
+      const { updatedAt, ...live } = mainPolicyQuota.quota;
+      mainPolicyQuota = { identityKey: hydrated.identityKey, quota: structuredClone(mergeAccountQuota(live, hydrated.quota, updatedAt, true)) };
+    }
+    // A live policy for another identity, or one cleared meanwhile (null), stands: it is newer than the disk.
+  }
   const now = Date.now();
   for (const [accountId, raw] of Object.entries(snapshot.quotas)) {
     if (excluded(accountId)) continue;
@@ -1228,6 +1248,7 @@ function hydrateAccountQuotasFromDisk(force = false): void {
   }
   const attemptedAt = performance.now();
   if (!force && attemptedAt < hydrateRetryAt) return;
+  hydrationStartedAt ??= attemptedAt;
   try {
     if (quotaSqliteAuthority()) {
       loadAuthoritativeQuotaState(getConfigDir());
@@ -1363,6 +1384,8 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
           ? runQuotaStoreRequest({ op: "commit", dir, changes }).then(() => {
             if (changes.replaceAll && generation === persistGeneration) {
               if (importHandoffPending) { writeHandoff(dir, "sqlite", handoffEpoch); importHandoffPending = false; }
+              if (!startupCommitAcknowledged && quotaSqliteAuthority() && hydrationStartedAt !== undefined)
+                console.info(`[codex-quota] store ready ${Math.round(performance.now() - hydrationStartedAt)} ms after startup read began`);
               startupCommitAcknowledged = true;
             }
           }).catch((error: unknown) => {

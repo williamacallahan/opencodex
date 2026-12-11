@@ -1,3 +1,4 @@
+import { recordStorageWrite } from "../lib/runtime-telemetry-store";
 import { spawnWorker } from "../lib/worker-embed";
 import type { QuotaStoreChanges } from "./quota-store";
 
@@ -65,7 +66,11 @@ export function quotaStoreRequestInFlight(dir: string): boolean {
 
 /** Post one request to the database thread and resolve once it has committed (or failed). */
 export function runQuotaStoreRequest(request: QuotaStoreCommand): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
+  // Post to acknowledgment, on the same "quota" series the JSON saves feed, so save p99 is one measurement.
+  const postedAt = performance.now();
+  return new Promise<void>((settle, fail) => {
+    const resolve = () => { recordStorageWrite("quota", performance.now() - postedAt, false); settle(); };
+    const reject = (error: Error) => { recordStorageWrite("quota", performance.now() - postedAt, true); fail(error); };
     const id = nextId++;
     const timer = setTimeout(() => dropWorker(new Error("quota store request timed out")), requestTimeoutMs);
     pending.set(id, { dir: request.dir, resolve, reject, timer });
