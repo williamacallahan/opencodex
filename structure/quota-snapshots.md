@@ -1,21 +1,23 @@
 # Account Quota Snapshots
 
 `src/codex/quota.ts` and `src/providers/account-quota-disk.ts` persist last-known account
-quotas for restart recovery. The Codex quota cache lives in `codex-quota.sqlite`
+quotas for restart recovery. The Codex snapshot is the JSON file `codex-quota-cache.json`, the only read authority. With
+`OPENCODEX_QUOTA_SQLITE=1` a shadow copy is also written to `codex-quota.sqlite`
 (`src/codex/quota-store.ts`: WAL, `synchronous=FULL`, the private-file and sidecar protections of
-the affinity store) with a `quota` table (display quota and main-policy evidence, independently
-nullable) and a `sample` table of bounded observation history keyed by a stable insertion `seq`, so
-equal timestamps keep arrival order. A flush is one transaction over the rows marked changed (and
-the history inserts and evictions `CodexQuotaHistory` (`src/codex/quota-history.ts`) tracks by key); only committed changes are
-acknowledged, so a failed transaction keeps its dirty state. A single worker thread
-(`src/codex/quota-store-worker.ts`, driven by `src/codex/quota-store-client.ts`) owns every write
-and clear-all, so the serving thread only posts batches and awaits the acknowledgement; the one
-synchronous startup read runs read-only on the calling thread. Hydration reads the store and any
-legacy snapshot before applying either and retries after an I/O failure; a flush never runs, and
-the store is never stamped, while a read is outstanding. Failed flushes retry with a capped
-backoff and the shutdown flush retries dirty state. During the rollback window the previous
-image's `codex-quota-cache.json` is still rewritten after each flush (expand release); a store
-that holds committed rows (`PRAGMA user_version = 1`) is authoritative over that file.
+the affinity store) from the same in-memory state: a `quota` table (display quota and main-policy
+evidence, independently nullable) and a `sample` table of bounded observation history keyed by a
+stable insertion `seq`, so equal timestamps keep arrival order. The shadow is never read, so it
+cannot win over a newer JSON. It is replaced wholesale on the first commit after hydration, after a
+clear-all and after any failed commit; otherwise a flush is one transaction over the rows marked
+changed plus the history inserts and evictions `CodexQuotaHistory`
+(`src/codex/quota-history.ts`) tracks by key. A single worker thread
+(`src/codex/quota-store-worker.ts`, driven by `src/codex/quota-store-client.ts`) owns every shadow
+write; after a request timeout the worker is terminated and no replacement is spawned until the old
+one has exited, and memory keeps serving meanwhile. Unset, no database or worker exists.
+Hydration retries an I/O failure (at most once a second) and merges the late read beneath live
+updates, explicit clears and a main policy replaced meanwhile; no flush rewrites the JSON while it
+is unread. A clear-all and a queued flush never cross: the coalesced write slot belongs to one clear
+generation. Failed flushes retry with a capped backoff and the shutdown flush retries dirty state.
 The Codex data also carries
 bounded observation history
 and separately identity-bound main-policy evidence; provider snapshots include Kiro's

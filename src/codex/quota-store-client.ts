@@ -8,17 +8,30 @@ type QuotaStoreCommand = QuotaStoreRequest extends infer R ? R extends { id: num
 export interface QuotaStoreReply { id: number; error?: string }
 
 /** A hung disk must not hold a flush forever; the worker is replaced and the request fails so the dirty state is retried. */
-const QUOTA_STORE_REQUEST_TIMEOUT_MS = 30_000;
+let requestTimeoutMs = 30_000;
+/** Test seam: shorten or restore the request timeout. */
+export function setQuotaStoreRequestTimeoutForTests(ms: number | undefined): void { requestTimeoutMs = ms ?? 30_000; }
+/** Test seam: how many workers have been alive at once (it must never exceed one). */
+export function quotaStoreWorkerStatsForTests(): { live: number; maxLive: number } { return { live, maxLive }; }
 
 interface Pending { dir: string; resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 let worker: Worker | undefined;
+/** Resolves when a terminated worker has actually exited; no replacement is spawned before it does. */
+let retiring: Promise<void> | undefined;
+let live = 0;
+let maxLive = 0;
 let nextId = 1;
 const pending = new Map<number, Pending>();
 
 function dropWorker(reason: Error): void {
   const dead = worker;
   worker = undefined;
-  dead?.terminate();
+  if (dead) {
+    retiring = new Promise<void>((resolve) => {
+      dead.addEventListener("close", () => resolve(), { once: true });
+    }).then(() => { retiring = undefined; });
+    dead.terminate();
+  }
   for (const [id, entry] of pending) { clearTimeout(entry.timer); entry.reject(reason); pending.delete(id); }
 }
 
@@ -37,6 +50,9 @@ function ensureWorker(): Worker {
   // The database thread never keeps the process alive; shutdown waits for it only through the bounded flush.
   // Bun's Worker has unref(); its lib typings omit it.
   (spawned as Worker & { unref(): void }).unref();
+  live += 1;
+  maxLive = Math.max(maxLive, live);
+  spawned.addEventListener("close", () => { live -= 1; }, { once: true });
   worker = spawned;
   return spawned;
 }
@@ -51,14 +67,19 @@ export function quotaStoreRequestInFlight(dir: string): boolean {
 export function runQuotaStoreRequest(request: QuotaStoreCommand): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const id = nextId++;
-    const timer = setTimeout(() => dropWorker(new Error("quota store request timed out")), QUOTA_STORE_REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => dropWorker(new Error("quota store request timed out")), requestTimeoutMs);
     pending.set(id, { dir: request.dir, resolve, reject, timer });
-    try {
-      ensureWorker().postMessage({ ...request, id });
-    } catch (error) {
-      pending.delete(id);
-      clearTimeout(timer);
-      reject(error instanceof Error ? error : new Error(String(error)));
-    }
+    const post = () => {
+      if (!pending.has(id)) return;
+      try {
+        ensureWorker().postMessage({ ...request, id });
+      } catch (error) {
+        pending.delete(id);
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    };
+    if (retiring) void retiring.then(post);
+    else post();
   });
 }

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
@@ -531,5 +532,24 @@ describe("Codex quota store switch", () => {
     expect(existsSync(join(home, FILE))).toBe(true);
     expect(existsSync(join(home, `${FILE}.migrated`))).toBe(false);
     expect(existsSync(join(home, STORE))).toBe(false);
+  });
+});
+
+describe("Codex quota store worker", () => {
+  const empty = { quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] };
+  // Enough rows that the commit outlasts a zero-millisecond timeout.
+  const slowBatch = Array.from({ length: 3_000 }, (_, seq) => ({ accountId: "pool-a", historyIdentity: "x", observedAt: seq, seq, source: "wham", credentialGeneration: 1, windowsJson: "[]" }));
+
+  test("a timed-out request is rejected, memory keeps serving, and no replacement runs until the old worker has exited", async () => {
+    jest.useRealTimers();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await runQuotaStoreRequest({ op: "commit", dir: home, changes: empty });
+    setQuotaStoreRequestTimeoutForTests(0);
+    try {
+      await expect(runQuotaStoreRequest({ op: "commit", dir: home, changes: { ...empty, replaceAll: true, sampleInserts: slowBatch } })).rejects.toThrow("timed out");
+    } finally { setQuotaStoreRequestTimeoutForTests(undefined); jest.useFakeTimers(); }
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    await runQuotaStoreRequest({ op: "commit", dir: home, changes: empty });
+    expect(quotaStoreWorkerStatsForTests().maxLive).toBe(1);
   });
 });
