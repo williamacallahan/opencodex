@@ -1181,24 +1181,39 @@ function loadAuthoritativeQuotaState(dir: string): void {
  */
 function exportMarkedStoreToLegacyJson(dir: string): void {
   try {
-    const stored = readQuotaStore(dir);
-    const handoff = reconcileHandoff(readHandoffSafely(dir), stored);
+    const sidecar = readHandoffSafely(dir);
+    let stored: QuotaStoreContents | undefined;
+    try { stored = readQuotaStore(dir); } catch (error) {
+      // A store that cannot be read says nothing about who owns the data; only a sidecar naming SQLite makes that fatal.
+      if (sidecar?.owner === "sqlite") throw error;
+      return;
+    }
+    const handoff = reconcileHandoff(sidecar, stored);
     if (handoff?.owner !== "sqlite") return;
     if (!stored) throw new Error("the store that owns the data is missing");
     // JSON first, then the sidecar: a crash between repeats this same export, which is idempotent.
     writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
     writeHandoff(dir, "json", handoff.epoch + 1);
     try { recordQuotaStoreHandoff(dir, `json:${handoff.epoch + 1}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
+    quotaEvidenceHold = false;
+    hydrateFailures = 0;
   } catch (error) {
+    // The JSON on disk is stale: reading it would drop what the store committed, and writing it would
+    // bury that. The caller leaves the cache unhydrated, so neither writer runs until a retry succeeds.
     quotaEvidenceHold = true;
-    console.warn(`[codex-quota] committed quota store could not be exported; hard-lock routes are held until fresh evidence: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+    hydrateFailures += 1;
+    console.warn(`[codex-quota] committed quota store could not be exported; hard-lock routes are held and the export is retried: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+    throw error;
   }
 }
 function readHandoffSafely(dir: string): QuotaHandoff | undefined {
   try { return readHandoff(dir); } catch { return undefined; }
 }
-/** The store holds a newer commit than the JSON could be brought to: held until a fresh main observation. */
+/** The store holds a newer commit than the JSON could be brought to: held until the export succeeds or fresh main evidence arrives. */
 let quotaEvidenceHold = false;
+let hydrateFailures = 0;
+/** A plain read failure retries every second; consecutive failed exports back off from 1 s, doubling to a 4 s ceiling. */
+const hydrateBackoffMs = (): number => Math.min(4 * QUOTA_HYDRATE_RETRY_MS, QUOTA_HYDRATE_RETRY_MS * 2 ** Math.max(0, hydrateFailures - 1));
 
 /**
  * Operator action: hand the data back to the JSON (as a rollback that edited it would), so the next
@@ -1268,9 +1283,19 @@ function applyLegacyQuotaSnapshot(snapshot: QuotaDiskFile): void {
 function hydrateAccountQuotasFromDisk(force = false): void {
   if (diskHydrated) return;
   if (!quotaSqliteEnabled()) {
-    diskHydrated = true;
+    const attemptedAt = performance.now();
+    if (!force && attemptedAt < hydrateRetryAt) return;
     try {
       exportMarkedStoreToLegacyJson(getConfigDir());
+    } catch {
+      // A store that owns newer data than the JSON could not be exported: stay unhydrated so no writer runs.
+      hydrateRetryAt = attemptedAt + hydrateBackoffMs();
+      return;
+    }
+    hydrateFailures = 0;
+    hydrateRetryAt = 0;
+    diskHydrated = true;
+    try {
       const legacy = readLegacyQuotaSnapshot(join(getConfigDir(), QUOTA_CACHE_FILENAME));
       if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
     } catch {
@@ -1291,6 +1316,7 @@ function hydrateAccountQuotasFromDisk(force = false): void {
     }
     diskHydrated = true;
     hydrateRetryAt = 0;
+    hydrateFailures = 0;
     forgetPendingHydrationState();
     // The shadow has never seen this state: the first commit replaces it wholesale.
     shadowNeedsFullSync = true;
@@ -1301,7 +1327,7 @@ function hydrateAccountQuotasFromDisk(force = false): void {
       pendingPersistFire?.();
     }
   } catch (error) {
-    hydrateRetryAt = attemptedAt + QUOTA_HYDRATE_RETRY_MS;
+    hydrateRetryAt = attemptedAt + hydrateBackoffMs();
     console.warn(`[codex-quota] quota snapshot unreadable: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
   }
 }
@@ -1408,9 +1434,9 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
           coalescedCodexTouchDir = null;
         }
         const sqlite = quotaSqliteEnabled();
-        if (sqlite && !diskHydrated) hydrateAccountQuotasFromDisk(true);
-        // An unread store or legacy snapshot is never stamped over: this flush fails and the retry reads again.
-        if (sqlite && !diskHydrated) throw new Error("quota store has not been read yet");
+        if (!diskHydrated) hydrateAccountQuotasFromDisk(true);
+        // An unread store, an unexported store, or an unread legacy snapshot is never written over: this flush fails and the retry reads again.
+        if (!diskHydrated) throw new Error("quota store has not been read yet");
         const changes = sqlite ? collectQuotaChanges() : undefined;
         const stored = changes && (changes.replaceAll || changes.quotaUpserts.length || changes.quotaDeletes.length || changes.sampleInserts.length || changes.sampleDeletes.length)
           ? runQuotaStoreRequest({ op: "commit", dir, changes }).then(() => {
@@ -1453,7 +1479,7 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
       const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
       console.warn(`[codex-quota] quota snapshot persist failed: ${detail}`);
       // Nothing else would retry an idle failure: back off (capped) and flush the dirty state again.
-      if (!quotaSqliteEnabled()) return;
+      if (!quotaSqliteEnabled() && diskHydrated) return;
       persistFailures += 1;
       if (!persistTimer && hasUnpersistedQuotaState())
         schedulePersistAccountQuotas(Math.min(QUOTA_PERSIST_RETRY_CAP_MS, QUOTA_PERSIST_DEBOUNCE_MS * 2 ** persistFailures));
@@ -1544,6 +1570,8 @@ export function restartQuotaCacheForTests(): void {
   startupCommitAcknowledged = false;
   importHandoffPending = false;
   quotaEvidenceHold = false;
+  hydrateFailures = 0;
+  hydrateRetryAt = 0;
   forgetPendingHydrationState();
 }
 
@@ -1635,6 +1663,7 @@ export function clearAccountQuota(accountId?: string): void {
   legacySnapshotStale = false;
   persistFailures = 0;
   hydrateRetryAt = 0;
+  hydrateFailures = 0;
   shadowNeedsFullSync = false;
   const dir = getConfigDir();
   const authority = quotaSqliteAuthority();

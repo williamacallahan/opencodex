@@ -848,6 +848,29 @@ describe("Codex quota SQLite authority", () => {
     warning.mockRestore();
   });
 
+  test("a failed export retries with backoff and neither the store nor the JSON is written until it succeeds", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    await authorityRunThatMovedPast(42, 10);
+    unlinkSync(join(home, FILE));
+    mkdirSync(join(home, FILE));
+    const cfg = { codexMainAccountHardLock: true };
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 77 });
+    advance(5_000);
+    await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    expect(snapshot()["pool-b"]).toBeUndefined();
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+    rmdirSync(join(home, FILE));
+    advance(10_000);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+    expect(getMainAccountHardLockStatus(cfg).state).not.toBe("blocked");
+    warning.mockRestore();
+  });
+
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {
     const warning = spyOn(console, "warn").mockImplementation(() => {});
     await authorityRunThatMovedPast(42, 10);
