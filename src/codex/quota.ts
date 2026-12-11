@@ -5,8 +5,8 @@ import { forgetMainAccountUsage, observeMainAccountUsage, type FreshWindow } fro
 import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
-import { withConfigDirHardeningSettled } from "../config/paths";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
+import { withConfigDirHardeningSettled } from "../config/paths";
 import { boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import { redactSecretString } from "../lib/redact";
 import { captureConfigGeneration, type GenerationContext } from "../lib/state-store-sweeper";
@@ -17,6 +17,8 @@ import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import { getObservedMainQuotaIdentityKey, mainDecisionQuotaWriterGeneration, isMainQuotaWriterLive, type MainQuotaWriter } from "./main-account-cache";
 
 import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow } from "./quota-history";
+import { readQuotaStore, quotaStorePath, type QuotaRow, type QuotaStoreChanges, type SampleRow } from "./quota-store";
+import { quotaStoreRequestInFlight, runQuotaStoreRequest } from "./quota-store-client";
 import { isPoolQuotaWriterLive, poolQuotaHistoryIdentity, poolQuotaHistoryIdentityOf } from "./account-store";
 import type { CodexAccountCredentialRecord } from "../types";
 import { detectWeeklyWindowConflicts, type WeeklyWindowConflict } from "./quota-window-conflict";
@@ -26,7 +28,7 @@ import type { PoolQuotaWriter, StoredAccountQuota, WhamUsageResponse, WhamUsageW
 export type { StoredAccountQuota, WhamUsageResponse } from "./quota-types";
 export { CODEX_EXHAUSTED_USAGE_PERCENT } from "./quota-types";
 
-/** Disk snapshot: quota, private non-secret publication UUIDs and policy identity; never token-derived fingerprints. */
+/** Legacy snapshot, read once by the SQLite migration (quota, private non-secret publication UUIDs and policy identity; never token-derived fingerprints). */
 const QUOTA_CACHE_FILENAME = "codex-quota-cache.json";
 /** Keep last-known bars across restarts; WHAM still refreshes on TTL in live/prime paths. */
 const QUOTA_DISK_MAX_AGE_MS = 6 * 60 * 60_000;
@@ -39,7 +41,7 @@ type QuotaDiskFile = {
   version: 1;
   quotas: Record<string, StoredAccountQuota>;
   mainPolicyQuota?: MainPolicyQuota;
-  history?: ReturnType<CodexQuotaHistory["serialize"]>;
+  history?: unknown;
 };
 
 type MainPolicyQuota = { identityKey: string; quota: StoredAccountQuota };
@@ -60,6 +62,8 @@ const CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS = 5 * 60_000;
 const CODEX_RESETLESS_SHORT_TOUCH_INTERVAL_MS = 60_000;
 const CODEX_HEADER_HISTORY_TOUCH_INTERVAL_MS = 5 * 60_000;
 const lastPersistedCodexQuota = new Map<string, { signature: string; updatedAt: number }>();
+/** Accounts whose `quota` row (display quota and/or main policy evidence) changed since the last committed flush. */
+const dirtyQuotaAccounts = new Set<string>();
 let lastPersistedContent: { dir: string; content: string } | null = null;
 let coalescedCodexTouchDir: string | null = null;
 let coalescedCodexTouchEpoch = 0;
@@ -497,6 +501,7 @@ export function setAccountQuotaFromParsed(
   };
   const next = mergeAccountQuota(displayQuota, legacyExisting, updatedAt);
   accountQuota.set(accountId, next);
+  dirtyQuotaAccounts.add(accountId);
   if (isMain) {
     if (mainWriter && policyQuota && snapshotHasUsage(policyQuota)) {
       const windows: FreshWindow[] = [];
@@ -938,6 +943,7 @@ export function updateAccountQuota(
 
   stampCodexQuotaUsageObservation(quota, { weeklyPercent: nextWeekly, monthlyPercent: nextMonthly }, existing);
   accountQuota.set(accountId, quota);
+  dirtyQuotaAccounts.add(accountId);
   // This legacy writer has no physical credential provenance.
   if (accountId === MAIN_CODEX_ACCOUNT_ID) mainPolicyQuota = null;
   schedulePersistAccountQuotas();
@@ -994,42 +1000,136 @@ function readMainPolicyQuota(value: unknown): MainPolicyQuota | null {
   return { identityKey: entry.identityKey, quota };
 }
 
-function hydrateAccountQuotasFromDisk(): void {
+/** A failed read is retried, but at most once a second so a broken disk cannot tax every routing read. */
+const QUOTA_HYDRATE_RETRY_MS = 1_000;
+const QUOTA_PERSIST_RETRY_CAP_MS = 60_000;
+let hydrateRetryAt = 0;
+let persistFailures = 0;
+/** Directories whose clear-all wipe has not committed; their rows must not be read back into memory. */
+const pendingWipeDirs = new Set<string>();
+/** The legacy snapshot a previous image reads; it stays warm until the contract release stops writing it. */
+let legacySnapshotStale = false;
+
+/** The legacy file is malformed, oversized or not a regular file; unreadable is an I/O failure instead. */
+class LegacyQuotaCacheInvalidError extends Error {}
+type LegacyQuotaRead = { kind: "absent" } | { kind: "invalid" } | { kind: "snapshot"; snapshot: QuotaDiskFile };
+
+/**
+ * Load the store once. Everything is read before anything is applied and a failed read leaves the
+ * cache unhydrated, so the next access retries: no flush can stamp the store while a legacy import
+ * has not been read.
+ */
+function hydrateAccountQuotasFromDisk(force = false): void {
   if (diskHydrated) return;
-  diskHydrated = true;
+  const attemptedAt = performance.now();
+  if (!force && attemptedAt < hydrateRetryAt) return;
   try {
-    const path = join(getConfigDir(), QUOTA_CACHE_FILENAME);
-    if (!existsSync(path)) return;
-    const raw = readQuotaCacheBounded(path);
-    const parsed = JSON.parse(raw) as QuotaDiskFile;
-    if (!parsed || parsed.version !== 1 || !parsed.quotas || typeof parsed.quotas !== "object") return;
-    quotaHistory.hydrate(parsed.history);
-    // Policy evidence deliberately outlives the legacy six-hour rotation-cache TTL.
-    mainPolicyQuota = readMainPolicyQuota(parsed.mainPolicyQuota);
-    const now = Date.now();
-    for (const [accountId, quota] of Object.entries(parsed.quotas)) {
-      if (!quota || typeof quota !== "object" || typeof quota.updatedAt !== "number") continue;
-      if (now - quota.updatedAt > QUOTA_DISK_MAX_AGE_MS) continue;
-      const retained = withoutRetiredCodexQuota(quota);
-      if (!retained) continue;
-      if (!accountQuota.has(accountId)) accountQuota.set(accountId, retained);
+    const dir = getConfigDir();
+    if (!pendingWipeDirs.has(dir)) {
+      const stored = readQuotaStore(dir);
+      const legacy: LegacyQuotaRead = stored?.migrated ? { kind: "absent" } : readLegacyQuotaSnapshot(join(dir, QUOTA_CACHE_FILENAME));
+      if (stored) loadStoredQuotaRows(stored.quotas, stored.samples);
+      if (legacy.kind === "snapshot") importLegacyQuotaSnapshot(legacy.snapshot);
     }
-  } catch {
-    // Corrupt/missing cache must never block routing or the dashboard.
+    diskHydrated = true;
+    hydrateRetryAt = 0;
+  } catch (error) {
+    hydrateRetryAt = attemptedAt + QUOTA_HYDRATE_RETRY_MS;
+    console.warn(`[codex-quota] quota store unavailable: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
   }
 }
 
-function schedulePersistAccountQuotas(): void {
+/** Rows older than the display cutoff are not shown and are deleted by the next flush, as the old rewrite dropped them. */
+function loadStoredQuotaRows(rows: readonly QuotaRow[], samples: readonly SampleRow[]): void {
+  const now = Date.now();
+  quotaHistory.restore(samples, now);
+  for (const row of rows) {
+    const quota = row.quotaJson === null ? undefined : retainedQuota(parseJson(row.quotaJson), now);
+    if (quota && !accountQuota.has(row.accountId)) accountQuota.set(row.accountId, quota);
+    // Policy evidence deliberately outlives the legacy six-hour rotation-cache TTL.
+    if (row.accountId === MAIN_CODEX_ACCOUNT_ID && row.mainPolicyJson) mainPolicyQuota = readMainPolicyQuota(parseJson(row.mainPolicyJson));
+    if (!quota && row.quotaJson !== null) dirtyQuotaAccounts.add(row.accountId);
+  }
+}
+
+function parseJson(text: string): unknown {
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+
+function retainedQuota(raw: unknown, now: number): StoredAccountQuota | undefined {
+  const quota = raw as StoredAccountQuota | null | undefined;
+  if (!quota || typeof quota !== "object" || typeof quota.updatedAt !== "number") return undefined;
+  if (now - quota.updatedAt > QUOTA_DISK_MAX_AGE_MS) return undefined;
+  return withoutRetiredCodexQuota(quota) ?? undefined;
+}
+
+/** Bounded legacy read: invalid data imports nothing (as the old reader ignored it); an I/O failure throws. */
+function readLegacyQuotaSnapshot(path: string): LegacyQuotaRead {
+  let text: string;
+  try {
+    text = readQuotaCacheBounded(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { kind: "absent" };
+    if (error instanceof LegacyQuotaCacheInvalidError || code === "EISDIR" || code === "ELOOP") return { kind: "invalid" };
+    throw error;
+  }
+  let parsed: QuotaDiskFile;
+  try { parsed = JSON.parse(text) as QuotaDiskFile; } catch { return { kind: "invalid" }; }
+  return parsed && parsed.version === 1 && parsed.quotas && typeof parsed.quotas === "object"
+    ? { kind: "snapshot", snapshot: parsed } : { kind: "invalid" };
+}
+
+/** Everything imported is marked dirty, so the next flush carries it and stamps the store. */
+function importLegacyQuotaSnapshot(snapshot: QuotaDiskFile): void {
+  quotaHistory.hydrate(snapshot.history);
+  mainPolicyQuota = readMainPolicyQuota(snapshot.mainPolicyQuota);
+  const now = Date.now();
+  for (const [accountId, raw] of Object.entries(snapshot.quotas)) {
+    const quota = retainedQuota(raw, now);
+    if (quota && !accountQuota.has(accountId)) accountQuota.set(accountId, quota);
+  }
+  for (const accountId of accountQuota.keys()) dirtyQuotaAccounts.add(accountId);
+  if (mainPolicyQuota) dirtyQuotaAccounts.add(MAIN_CODEX_ACCOUNT_ID);
+  schedulePersistAccountQuotas();
+}
+
+/** Drain everything dirty into one batch. A batch that fails to commit goes back through `requeueQuotaChanges`. */
+function collectQuotaChanges(now = Date.now()): QuotaStoreChanges {
+  const quotaUpserts: QuotaRow[] = [];
+  const quotaDeletes: string[] = [];
+  for (const accountId of dirtyQuotaAccounts) {
+    const quota = accountQuota.get(accountId);
+    const policy = accountId === MAIN_CODEX_ACCOUNT_ID ? mainPolicyQuota : null;
+    if (!quota && !policy) quotaDeletes.push(accountId);
+    else quotaUpserts.push({ accountId, quotaJson: quota ? JSON.stringify(quota) : null, mainPolicyJson: policy ? JSON.stringify(policy) : null });
+  }
+  dirtyQuotaAccounts.clear();
+  const history = quotaHistory.takeChanges(now);
+  return { quotaUpserts, quotaDeletes, sampleInserts: history.inserts, sampleDeletes: history.deletes };
+}
+
+function requeueQuotaChanges(changes: QuotaStoreChanges): void {
+  for (const row of changes.quotaUpserts) dirtyQuotaAccounts.add(row.accountId);
+  for (const accountId of changes.quotaDeletes) dirtyQuotaAccounts.add(accountId);
+  quotaHistory.requeueChanges({ inserts: changes.sampleInserts, deletes: changes.sampleDeletes });
+}
+
+function hasUnpersistedQuotaState(): boolean {
+  return dirtyQuotaAccounts.size > 0 || quotaHistory.hasChanges() || legacySnapshotStale;
+}
+
+function schedulePersistAccountQuotas(minDelayMs = 0): void {
   const now = performance.now();
   persistStartedAt ??= now;
-  const delay = Math.max(0, Math.min(QUOTA_PERSIST_DEBOUNCE_MS,
+  const delay = Math.max(minDelayMs, Math.min(QUOTA_PERSIST_DEBOUNCE_MS,
     QUOTA_PERSIST_MAX_DEFERRAL_MS - (now - persistStartedAt)));
   if (persistTimer) clearTimeout(persistTimer);
   const fire = () => {
     persistTimer = null;
     pendingPersistFire = null;
     persistStartedAt = null;
-    // Admitted after an overlapping optional config-root ACL flight (#7815); the snapshot is
+    // Admitted after an overlapping optional config-root ACL flight (#7815); the batch is
     // taken inside the callback, and a timed-out admission skips this best-effort write.
     const dir = getConfigDir();
     const generation = persistGeneration;
@@ -1056,40 +1156,20 @@ function schedulePersistAccountQuotas(): void {
           capturedTouchEpoch = coalescedCodexTouchEpoch;
           coalescedCodexTouchDir = null;
         }
-        const quotas: Record<string, StoredAccountQuota> = {};
-        for (const [accountId, quota] of accountQuota.entries()) {
-          quotas[accountId] = quota;
-        }
-        const body: QuotaDiskFile = {
-          version: 1,
-          quotas,
-          ...(mainPolicyQuota ? { mainPolicyQuota } : {}),
-          history: quotaHistory.serialize(),
-        };
-        const path = join(dir, QUOTA_CACHE_FILENAME);
-        const content = `${JSON.stringify(body)}\n`;
-        if (lastPersistedContent?.dir === dir && lastPersistedContent.content === content) {
-          committed = true;
-          return;
-        }
-        // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
-        if (windowsHardeningApplies()) {
-          atomicWriteFile(path, content);
-          lastPersistedContent = { dir, content };
-          committed = true;
-          return;
-        }
-        return atomicWriteFileAsync(path, content, undefined, undefined, {
-          atomicSyncRename: true,
-          ownershipRoot: dir,
-          shouldCommit: () => {
-            committed = generation === persistGeneration;
-            return committed;
-          },
-        }).then(() => {
-          if (committed && generation === persistGeneration) {
-            lastPersistedContent = { dir, content };
-          }
+        if (!diskHydrated) hydrateAccountQuotasFromDisk(true);
+        // An unread store or legacy snapshot is never stamped over: this flush fails and the retry reads again.
+        if (!diskHydrated) throw new Error("quota store has not been read yet");
+        const changes = collectQuotaChanges();
+        const stored = changes.quotaUpserts.length || changes.quotaDeletes.length || changes.sampleInserts.length || changes.sampleDeletes.length
+          ? runQuotaStoreRequest({ op: "commit", dir, changes }).catch((error: unknown) => {
+            requeueQuotaChanges(changes);
+            throw error;
+          })
+          : undefined;
+        let legacy: Promise<void> | undefined;
+        try { legacy = writeLegacyQuotaSnapshot(dir, generation, () => { committed = true; }); } catch (error) { legacy = Promise.reject(error); }
+        return Promise.allSettled([stored, legacy]).then((outcomes) => {
+          for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
         });
       }).then(
         () => {
@@ -1104,14 +1184,62 @@ function schedulePersistAccountQuotas(): void {
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
       const write = queuedPersist;
       queuedPersist = undefined;
-      return write?.();
+      return write?.().then(() => { persistFailures = 0; });
     }).catch((error) => {
       const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
       console.warn(`[codex-quota] quota snapshot persist failed: ${detail}`);
+      // Nothing else would retry an idle failure: back off (capped) and flush the dirty state again.
+      persistFailures += 1;
+      if (!persistTimer && hasUnpersistedQuotaState())
+        schedulePersistAccountQuotas(Math.min(QUOTA_PERSIST_RETRY_CAP_MS, QUOTA_PERSIST_DEBOUNCE_MS * 2 ** persistFailures));
     });
   };
   pendingPersistFire = fire;
   persistTimer = setTimeout(fire, delay);
+}
+
+/**
+ * The snapshot the previous image reads, rewritten in full for as long as a rollback has to stay
+ * warm. Returns the in-flight write, or undefined when nothing needed writing.
+ */
+function writeLegacyQuotaSnapshot(dir: string, generation: number, onCommitted: () => void): Promise<void> | undefined {
+  const quotas: Record<string, StoredAccountQuota> = {};
+  for (const [accountId, quota] of accountQuota.entries()) quotas[accountId] = quota;
+  const body: QuotaDiskFile = {
+    version: 1,
+    quotas,
+    ...(mainPolicyQuota ? { mainPolicyQuota } : {}),
+    history: quotaHistory.serialize(),
+  };
+  const path = join(dir, QUOTA_CACHE_FILENAME);
+  const content = `${JSON.stringify(body)}\n`;
+  if (lastPersistedContent?.dir === dir && lastPersistedContent.content === content) {
+    onCommitted();
+    return undefined;
+  }
+  legacySnapshotStale = true;
+  // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
+  if (windowsHardeningApplies()) {
+    atomicWriteFile(path, content);
+    lastPersistedContent = { dir, content };
+    legacySnapshotStale = false;
+    onCommitted();
+    return undefined;
+  }
+  return atomicWriteFileAsync(path, content, undefined, undefined, {
+    atomicSyncRename: true,
+    ownershipRoot: dir,
+    shouldCommit: () => {
+      const committed = generation === persistGeneration;
+      if (committed) onCommitted();
+      return committed;
+    },
+  }).then(() => {
+    if (generation === persistGeneration) {
+      lastPersistedContent = { dir, content };
+      legacySnapshotStale = false;
+    }
+  });
 }
 
 /**
@@ -1123,7 +1251,7 @@ export function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forceCoale
   if (persistTimer) {
     clearTimeout(persistTimer);
     pendingPersistFire?.();
-  } else if (forceCoalesced && coalescedCodexTouchDir === getConfigDir() && queuedPersist === undefined) {
+  } else if (queuedPersist === undefined && ((forceCoalesced && coalescedCodexTouchDir === getConfigDir()) || (persistFailures > 0 && hasUnpersistedQuotaState()))) {
     schedulePersistAccountQuotas();
     if (persistTimer) clearTimeout(persistTimer);
     pendingPersistFire?.();
@@ -1131,6 +1259,17 @@ export function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forceCoale
   return boundedSettle(persistWrite, boundMs);
 }
 registerOptionalAsyncFlushHook("codex-quota-cache", () => flushQuotaPersistence(QUOTA_FLUSH_BOUND_MS, true));
+
+/** Test seam: drop the in-memory state as a restart does, leaving the store and its pending rows alone. */
+export function restartQuotaCacheForTests(): void {
+  accountQuota.clear();
+  dirtyQuotaAccounts.clear();
+  quotaHistory.clear();
+  quotaHistory.discardChanges();
+  lastPersistedCodexQuota.clear();
+  mainPolicyQuota = null;
+  diskHydrated = false;
+}
 
 export function getAccountQuota(accountId: string): StoredAccountQuota | null {
   hydrateAccountQuotasFromDisk();
@@ -1190,6 +1329,7 @@ export function clearAccountQuota(accountId?: string): void {
   if (accountId) {
     hydrateAccountQuotasFromDisk();
     accountQuota.delete(accountId);
+    dirtyQuotaAccounts.add(accountId);
     lastPersistedCodexQuota.delete(accountId);
     if (accountId === MAIN_CODEX_ACCOUNT_ID) mainPolicyQuota = null;
     schedulePersistAccountQuotas();
@@ -1197,8 +1337,9 @@ export function clearAccountQuota(accountId?: string): void {
     return;
   }
   accountQuota.clear();
+  dirtyQuotaAccounts.clear();
+  quotaHistory.discardChanges();
   lastPersistedCodexQuota.clear();
-  lastPersistedContent = null;
   coalescedCodexTouchDir = null;
   coalescedCodexTouchEpoch += 1;
   forgetCodexQuotaBaseline();
@@ -1211,11 +1352,38 @@ export function clearAccountQuota(accountId?: string): void {
   pendingPersistFire = null;
   persistStartedAt = null;
   persistGeneration += 1;
+  lastPersistedContent = null;
+  legacySnapshotStale = false;
+  persistFailures = 0;
+  hydrateRetryAt = 0;
+  const dir = getConfigDir();
   try {
-    const path = join(getConfigDir(), QUOTA_CACHE_FILENAME);
-    if (existsSync(path)) unlinkSync(path);
+    const legacy = join(dir, QUOTA_CACHE_FILENAME);
+    if (existsSync(legacy)) unlinkSync(legacy);
   } catch {
-    // Best-effort; memory is already cleared.
+    // Best-effort; memory is already cleared and the migration marker keeps this file from being replayed.
+  }
+  if (existsSync(quotaStorePath(dir)) || quotaStoreRequestInFlight(dir)) {
+    // One transaction on the database thread, queued behind any flush already posted. Until it commits the
+    // directory is not read back, so cleared rows cannot return to memory.
+    pendingWipeDirs.add(dir);
+    persistWrite = persistWrite.then(() => wipeQuotaStoreWithRetry(dir)).catch((error) => {
+      const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
+      console.warn(`[codex-quota] quota store could not be cleared: ${detail}`);
+    }).finally(() => { pendingWipeDirs.delete(dir); });
+  }
+}
+
+const QUOTA_WIPE_ATTEMPTS = 3;
+async function wipeQuotaStoreWithRetry(dir: string): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await runQuotaStoreRequest({ op: "wipe", dir });
+      return;
+    } catch (error) {
+      if (attempt >= QUOTA_WIPE_ATTEMPTS) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, 250 * 4 ** (attempt - 1)));
+    }
   }
 }
 
@@ -1226,6 +1394,7 @@ export function reconcileCodexQuotaAccounts(context: GenerationContext): number 
   for (const accountId of accountQuota.keys()) {
     if (context.codexAccountIds.has(accountId)) continue;
     accountQuota.delete(accountId);
+    dirtyQuotaAccounts.add(accountId);
     lastPersistedCodexQuota.delete(accountId);
     removed += 1;
   }
@@ -1469,7 +1638,7 @@ function readQuotaCacheBounded(path: string): string {
   const fd = openSync(path, flags);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > limit) throw new Error("quota cache exceeds bounds");
+    if (!stat.isFile() || stat.size > limit) throw new LegacyQuotaCacheInvalidError("quota cache exceeds bounds");
     const chunks: Buffer[] = [];
     let total = 0;
     while (total <= limit) {
@@ -1478,7 +1647,7 @@ function readQuotaCacheBounded(path: string): string {
       if (!size) return Buffer.concat(chunks, total).toString("utf8");
       chunks.push(chunk.subarray(0, size)); total += size;
     }
-    throw new Error("quota cache exceeds bounds");
+    throw new LegacyQuotaCacheInvalidError("quota cache exceeds bounds");
   } finally { closeSync(fd); }
 }
 

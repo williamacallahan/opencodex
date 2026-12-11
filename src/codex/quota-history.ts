@@ -1,4 +1,5 @@
 import { isValidCodexAccountId } from "./account-id";
+import type { SampleKey, SampleRow } from "./quota-store";
 import type { PoolQuotaWriter } from "./quota-types";
 
 export const QUOTA_HISTORY_LIMITS = { perAccount: 200, accounts: 64, samples: 4096, bytes: 2 * 1024 * 1024, ageMs: 30 * 86400_000 } as const;
@@ -19,7 +20,11 @@ export interface QuotaHistorySample {
 /** A stored sample handed out without a copy; the compiler, not a comment, keeps it unmodified. */
 export type ReadonlyQuotaHistorySample = Readonly<Omit<QuotaHistorySample, "windows">> & { readonly windows: readonly Readonly<QuotaHistoryWindow>[] };
 type Envelope = { identity: string; samples: QuotaHistorySample[] };
-type Bucket = Envelope & { costs: number[]; overhead: number };
+/** `seq` is the stable insertion order: equal timestamps keep arrival order and no array offset is ever stored. */
+type Bucket = Envelope & { costs: number[]; seqs: number[]; overhead: number };
+/** Accepted changes since the last acknowledged commit, for one transaction per flush. */
+export interface QuotaHistoryChanges { inserts: SampleRow[]; deletes: SampleKey[] }
+const rowId = (key: SampleKey) => `${key.accountId}\0${key.historyIdentity}\0${key.observedAt}\0${key.seq}`;
 const encoder = new TextEncoder();
 const byteSize = (value: unknown) => encoder.encode(JSON.stringify(value)).byteLength;
 const identityPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -60,18 +65,42 @@ export class CodexQuotaHistory {
   private accounts = new Map<string, Bucket>();
   private bytes = 32;
   private count = 0;
+  private nextSeq = 1;
+  private inserted = new Map<string, SampleRow>();
+  private evicted = new Map<string, SampleKey>();
 
   append(writer: PoolQuotaWriter, sample: QuotaHistorySample, now = Date.now()): void {
     if (!isValidCodexAccountId(writer.accountId) || !identityPattern.test(writer.historyIdentity)
       || sample.credentialGeneration !== writer.credentialGeneration) return;
     const parsed = parseSample(sample, now);
     if (!parsed) return;
-    let bucket = this.accounts.get(writer.accountId);
-    if (bucket && bucket.identity !== writer.historyIdentity) { this.clear(writer.accountId); bucket = undefined; }
+    this.insert(writer.accountId, writer.historyIdentity, parsed, now, this.nextSeq++, true);
+  }
+
+  /**
+   * Load persisted rows (any order) without marking them as new. A row that no longer validates or
+   * no longer fits the limits is reported as an eviction so the next commit removes it.
+   */
+  restore(rows: readonly SampleRow[], now = Date.now()): void {
+    for (const row of [...rows].sort((a, b) => a.seq - b.seq)) {
+      this.nextSeq = Math.max(this.nextSeq, row.seq + 1);
+      let windows: unknown;
+      try { windows = JSON.parse(row.windowsJson); } catch { windows = undefined; }
+      const parsed = isValidCodexAccountId(row.accountId) && identityPattern.test(row.historyIdentity)
+        ? parseSample({ observedAt: row.observedAt, source: row.source, credentialGeneration: row.credentialGeneration, windows }, now)
+        : undefined;
+      if (parsed) this.insert(row.accountId, row.historyIdentity, parsed, now, row.seq, false);
+      else this.evict(row.accountId, row.historyIdentity, row.observedAt, row.seq);
+    }
+  }
+
+  private insert(accountId: string, identity: string, parsed: QuotaHistorySample, now: number, seq: number, fresh: boolean): void {
+    let bucket = this.accounts.get(accountId);
+    if (bucket && bucket.identity !== identity) { this.clear(accountId); bucket = undefined; }
     if (!bucket) {
-      const overhead = byteSize(writer.accountId) + byteSize({ identity: writer.historyIdentity, samples: [] }) + 8;
-      bucket = { identity: writer.historyIdentity, samples: [], costs: [], overhead };
-      this.accounts.set(writer.accountId, bucket);
+      const overhead = byteSize(accountId) + byteSize({ identity, samples: [] }) + 8;
+      bucket = { identity, samples: [], costs: [], seqs: [], overhead };
+      this.accounts.set(accountId, bucket);
       this.bytes += overhead;
     }
     const index = bucket.samples.findIndex(row => row.observedAt > parsed.observedAt);
@@ -79,11 +108,40 @@ export class CodexQuotaHistory {
     const cost = byteSize(parsed) + 1;
     bucket.samples.splice(position, 0, parsed);
     bucket.costs.splice(position, 0, cost);
+    bucket.seqs.splice(position, 0, seq);
+    if (fresh) {
+      const key = { accountId, historyIdentity: identity, observedAt: parsed.observedAt, seq };
+      this.inserted.set(rowId(key), { ...key, source: parsed.source, credentialGeneration: parsed.credentialGeneration, windowsJson: JSON.stringify(parsed.windows) });
+    }
     this.bytes += cost;
     this.count++;
-    while (bucket.samples.length > QUOTA_HISTORY_LIMITS.perAccount) this.dropFirst(writer.accountId);
+    while (bucket.samples.length > QUOTA_HISTORY_LIMITS.perAccount) this.dropFirst(accountId);
     this.prune(now);
   }
+
+  /**
+   * Drain the pending inserts and evictions after pruning to `now`. A change recorded while the batch
+   * is in flight stays pending for the next one; a failed batch is handed back through `requeueChanges`.
+   */
+  takeChanges(now = Date.now()): QuotaHistoryChanges {
+    this.prune(now);
+    const changes = { inserts: [...this.inserted.values()], deletes: [...this.evicted.values()] };
+    this.inserted.clear();
+    this.evicted.clear();
+    return changes;
+  }
+
+  /** Put a batch that did not commit back. An insert evicted meanwhile never reaches the store. */
+  requeueChanges(changes: QuotaHistoryChanges): void {
+    for (const row of changes.inserts) if (!this.evicted.has(rowId(row))) this.inserted.set(rowId(row), row);
+    for (const key of changes.deletes) this.evicted.set(rowId(key), key);
+  }
+
+  /** Whether any insert or eviction awaits a commit. */
+  hasChanges(): boolean { return this.inserted.size > 0 || this.evicted.size > 0; }
+
+  /** Drop pending changes when the store itself was emptied. */
+  discardChanges(): void { this.inserted.clear(); this.evicted.clear(); }
 
   read(accountId: string, identity: string | undefined, now = Date.now(), limit: number = QUOTA_HISTORY_LIMITS.perAccount): { samples: QuotaHistorySample[]; truncated: boolean } {
     this.prune(now);
@@ -115,11 +173,13 @@ export class CodexQuotaHistory {
   clear(accountId?: string): number {
     if (accountId === undefined) {
       const count = this.accounts.size;
-      this.accounts.clear(); this.count = 0; this.bytes = 32;
+      for (const id of [...this.accounts.keys()]) this.clear(id);
+      this.bytes = 32;
       return count;
     }
     const bucket = this.accounts.get(accountId);
     if (!bucket) return 0;
+    bucket.samples.forEach((sample, offset) => this.evict(accountId, bucket.identity, sample.observedAt, bucket.seqs[offset]!));
     this.bytes -= bucket.overhead + bucket.costs.reduce((a, b) => a + b, 0);
     this.count -= bucket.samples.length;
     this.accounts.delete(accountId);
@@ -132,20 +192,11 @@ export class CodexQuotaHistory {
     return removed;
   }
 
+  /** A plain copy of the retained history in the legacy snapshot shape: the state the history tests assert. */
   serialize(now = Date.now()): { version: 1; accounts: Record<string, Envelope> } {
     this.prune(now);
     const accounts: Record<string, Envelope> = {};
-    for (const [id, bucket] of this.accounts) {
-      accounts[id] = {
-        identity: bucket.identity,
-        samples: bucket.samples.map(sample => ({
-          observedAt: sample.observedAt,
-          source: sample.source,
-          credentialGeneration: sample.credentialGeneration,
-          windows: sample.windows.map(window => ({ ...window })),
-        })),
-      };
-    }
+    for (const [id, bucket] of this.accounts) accounts[id] = { identity: bucket.identity, samples: structuredClone(bucket.samples) };
     return { version: 1, accounts };
   }
 
@@ -171,9 +222,17 @@ export class CodexQuotaHistory {
     }
   }
 
+  /** A row never committed just disappears; a committed one is queued for deletion by its key. */
+  private evict(accountId: string, historyIdentity: string, observedAt: number, seq: number): void {
+    const key = { accountId, historyIdentity, observedAt, seq };
+    if (!this.inserted.delete(rowId(key))) this.evicted.set(rowId(key), key);
+  }
+
   private dropFirst(id: string): void {
     const bucket = this.accounts.get(id)!;
+    this.evict(id, bucket.identity, bucket.samples[0]!.observedAt, bucket.seqs[0]!);
     this.bytes -= bucket.costs.shift()!;
+    bucket.seqs.shift();
     bucket.samples.shift(); this.count--;
     if (!bucket.samples.length) { this.bytes -= bucket.overhead; this.accounts.delete(id); }
   }

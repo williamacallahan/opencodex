@@ -104,7 +104,7 @@ before the tombstone can still create its file afterwards; see the last item bel
   from a full manifest): a thrown registration defers the migration so the legacy store stays for a
   later attempt, and a full manifest skips the copy rather than leave credentials uninstall cannot
   remove.
-- The two account quota snapshots (`codex-quota-cache.json`, `provider-account-quota-cache.json`) are written asynchronously outside Windows. `atomicWriteFileAsync` takes the captured home as `ownershipRoot`, registers the file there before writing, and registers again immediately before the rename, so a tombstone that appears mid-write refuses the publication ([Account Quota Snapshots](quota-snapshots.md)).
+- The Codex quota store (`codex-quota.sqlite` and its sidecars) is registered like the affinity databases before it is created, so a tombstone refuses the write; the legacy `codex-quota-cache.json` is imported once and kept warm for rollback. The provider snapshot (`provider-account-quota-cache.json`) is written asynchronously outside Windows. `atomicWriteFileAsync` takes the captured home as `ownershipRoot`, registers the file there before writing, and registers again immediately before the rename, so a tombstone that appears mid-write refuses the publication ([Account Quota Snapshots](quota-snapshots.md)).
 - The guarantee covers manifest entries. A process that recorded a path before the snapshot can still
   create that file after uninstall removed it, which is why uninstall stops the service first. A run
   removes whatever is at a listed name when it gets there, and a resumed run does the same; it keeps
