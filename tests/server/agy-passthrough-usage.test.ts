@@ -77,12 +77,15 @@ describe("agy generation usage", () => {
     removeTreeWithRetry(home);
   });
 
-  async function send(method = "streamGenerateContent", requestBody = '{"sessionId":"123"}', interrupted = false) {
+  async function send(method = "streamGenerateContent", requestBody = '{"sessionId":"123"}', interrupted = false, onBytes?: (bytes: Buffer) => void) {
     const response = await new Promise<{ bytes: Buffer; headers: import("node:http").IncomingHttpHeaders; status: number }>((resolve, reject) => {
       const outgoing = request({ host: "127.0.0.1", port: proxy.port, path: `/agy/v1internal:${method}?alt=sse`, method: "POST",
         headers: { "x-opencodex-api-key": hubKey, "content-type": "application/json", "accept-encoding": "gzip", "user-agent": "antigravity/cli/1.5.12", authorization: "Bearer caller" } }, message => {
         const chunks: Buffer[] = [];
-        message.on("data", chunk => chunks.push(Buffer.from(chunk)));
+        message.on("data", (chunk: Buffer) => {
+          chunks.push(Buffer.from(chunk));
+          onBytes?.(Buffer.concat(chunks));
+        });
         const finish = () => resolve({ bytes: Buffer.concat(chunks), headers: message.headers, status: message.statusCode ?? 0 });
         message.on("end", finish);
         if (interrupted) message.on("error", finish);
@@ -146,29 +149,44 @@ describe("agy generation usage", () => {
 
   test("reports an incomplete observation when the relay fails after a usage frame", async () => {
     const warning = spyOn(console, "warn").mockImplementation(() => {});
+    const frame = Buffer.from(event(metadata));
+    let receivedFrame = false;
+    let upstreamResponse: import("node:http").ServerResponse | undefined;
     const failingUpstream = createServer((_req, res) => {
+      upstreamResponse = res;
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(event(metadata));
-      setTimeout(() => res.destroy(), 50);
+      res.write(frame);
     });
-    await new Promise<void>(resolve => failingUpstream.listen(0, "127.0.0.1", resolve));
-    const address = failingUpstream.address();
-    if (!address || typeof address === "string") throw new Error("no fixture address");
-    const config = loadConfig();
-    config.providers["google-antigravity"]!.baseUrl = `http://127.0.0.1:${address.port}`;
-    saveConfig(config);
-    await proxy.stop(true);
-    proxy = (await import("../../src/server")).startServer(0);
     try {
-      const answer = await send("streamGenerateContent", '{"sessionId":"123"}', true);
+      await new Promise<void>(resolve => failingUpstream.listen(0, "127.0.0.1", resolve));
+      const address = failingUpstream.address();
+      if (!address || typeof address === "string") throw new Error("no fixture address");
+      const config = loadConfig();
+      config.providers["google-antigravity"]!.baseUrl = `http://127.0.0.1:${address.port}`;
+      saveConfig(config);
+      await proxy.stop(true);
+      proxy = (await import("../../src/server")).startServer(0);
+      const answer = await send("streamGenerateContent", '{"sessionId":"123"}', true, bytes => {
+        if (bytes.includes(frame)) {
+          receivedFrame = true;
+          upstreamResponse?.destroy();
+        }
+      });
+      expect(receivedFrame).toBe(true);
       expect(answer.row.status).toBe(502);
       expect(answer.row.usage).toBeUndefined();
       expect(answer.line).toContain("telemetry=missing cache_eligible=false prompt_tokens=0 cached_tokens=0");
       expect(answer.line).toContain("succeeded=false usage_status=unreported agy_usage_observation=stream_incomplete");
-      expect(warning).toHaveBeenCalled();
+      expect(warning.mock.calls.some((call: unknown[]) =>
+        String(call[0]).includes("[agy-passthrough] upstream failure") && String(call[0]).includes('"phase":"body"'),
+      )).toBe(true);
     } finally {
-      await new Promise<void>((resolve, reject) => failingUpstream.close(error => error ? reject(error) : resolve()));
-      warning.mockRestore();
+      try {
+        upstreamResponse?.destroy();
+        if (failingUpstream.listening) await new Promise<void>((resolve, reject) => failingUpstream.close(error => error ? reject(error) : resolve()));
+      } finally {
+        warning.mockRestore();
+      }
     }
   });
 
