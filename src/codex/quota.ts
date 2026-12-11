@@ -17,8 +17,7 @@ import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import { getObservedMainQuotaIdentityKey, mainDecisionQuotaWriterGeneration, isMainQuotaWriterLive, type MainQuotaWriter } from "./main-account-cache";
 
 import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow } from "./quota-history";
-import { mergeHistories, newerByUpdatedAt, type RawHistory } from "./quota-reconcile";
-import { quotaStorePath, readQuotaStore, type QuotaRow, type QuotaStoreChanges } from "./quota-store";
+import { quotaStorePath, readQuotaStore, type QuotaRow, type QuotaStoreChanges, type QuotaStoreContents } from "./quota-store";
 import { quotaStoreRequestInFlight, runQuotaStoreRequest } from "./quota-store-client";
 import { isPoolQuotaWriterLive, poolQuotaHistoryIdentity, poolQuotaHistoryIdentityOf } from "./account-store";
 import type { CodexAccountCredentialRecord } from "../types";
@@ -1030,73 +1029,59 @@ function quotaSqliteEnabled(): boolean { return process.env.OPENCODEX_QUOTA_SQLI
  */
 function quotaSqliteAuthority(): boolean { return quotaSqliteEnabled() && process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY === "1"; }
 
-/** The legacy JSON's modification time as text, or "absent": what a reconciliation records about the file it read. */
-function legacyJsonMtime(dir: string): string {
-  try {
-    return String(statSync(join(dir, QUOTA_CACHE_FILENAME)).mtimeMs);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
-    throw error;
-  }
-}
 /** Config directories whose clear-all has not committed to the store yet. */
 const pendingClearDirs = new Set<string>();
-/** Recorded with the next full commit so an unchanged JSON is not read (and cannot resurrect cleared rows) at the next start. */
-let reconciledLegacyMtime: string | undefined;
+/** An explicit re-import was requested: the next read takes the JSON snapshot as authoritative again. */
+let reimportLegacyJson = false;
 
 const parseObject = (text: string | null): Record<string, unknown> | undefined => {
   const parsed = text === null ? undefined : parseJson(text);
   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
 };
-const updatedAtOf = (row: unknown): number => {
-  const value = row && typeof row === "object" ? (row as { updatedAt?: unknown }).updatedAt : undefined;
-  return typeof value === "number" ? value : Number.NEGATIVE_INFINITY;
-};
 
-/**
- * Startup with authority on: read the store and, unless the JSON is exactly the file the last
- * reconciliation saw, the JSON too, and keep the newer side per row. A quota row and the main policy
- * compare `updatedAt` (a tie keeps the store's); history unions by observation within the limits.
- * The result loads through the ordinary snapshot path and is committed to the store as a whole.
- */
-function reconcileStoreWithLegacySnapshot(dir: string): void {
-  if (pendingClearDirs.has(dir)) {
-    // A clear-all has not committed yet: what the store still holds is what was cleared.
-    reconciledLegacyMtime = legacyJsonMtime(dir);
-    return;
-  }
-  const stored = readQuotaStore(dir);
-  const mtime = legacyJsonMtime(dir);
-  const legacy: LegacyQuotaRead = stored?.legacyJsonMtime === mtime ? { kind: "absent" } : readLegacyQuotaSnapshot(join(dir, QUOTA_CACHE_FILENAME));
+/** A committed store as the snapshot the loader takes: quotas, the main policy row, and the latest identity's history. */
+function snapshotFromStore(stored: QuotaStoreContents): QuotaDiskFile {
   const quotas: Record<string, StoredAccountQuota> = {};
-  const storeQuotas = new Map<string, unknown>();
-  let storePolicy: unknown;
-  const storeHistory: RawHistory = {};
-  for (const row of stored?.quotas ?? []) {
+  let mainPolicy: unknown;
+  for (const row of stored.quotas) {
     const quota = parseObject(row.quotaJson);
-    if (quota) storeQuotas.set(row.accountId, quota);
-    if (row.accountId === MAIN_CODEX_ACCOUNT_ID) storePolicy = parseObject(row.mainPolicyJson);
+    if (quota) quotas[row.accountId] = quota as unknown as StoredAccountQuota;
+    if (row.accountId === MAIN_CODEX_ACCOUNT_ID) mainPolicy = parseObject(row.mainPolicyJson);
   }
-  for (const row of stored?.samples ?? []) {
-    const windows = parseJson(row.windowsJson);
-    const account = storeHistory[row.accountId];
-    const sample = { observedAt: row.observedAt, source: row.source, credentialGeneration: row.credentialGeneration, windows };
+  const accounts: Record<string, { identity: string; samples: unknown[] }> = {};
+  for (const row of stored.samples) {
+    const sample = { observedAt: row.observedAt, source: row.source, credentialGeneration: row.credentialGeneration, windows: parseJson(row.windowsJson) };
+    const account = accounts[row.accountId];
     // Rows arrive in seq order: a later identity replaced the earlier one.
-    if (!account || account.identity !== row.historyIdentity) storeHistory[row.accountId] = { identity: row.historyIdentity, samples: [sample] };
+    if (!account || account.identity !== row.historyIdentity) accounts[row.accountId] = { identity: row.historyIdentity, samples: [sample] };
     else account.samples.push(sample);
   }
-  const snapshot = legacy.kind === "snapshot" ? legacy.snapshot : undefined;
-  for (const id of new Set([...storeQuotas.keys(), ...Object.keys(snapshot?.quotas ?? {})])) {
-    const chosen = newerByUpdatedAt(storeQuotas.get(id), snapshot?.quotas[id] as unknown, updatedAtOf);
-    if (chosen) quotas[id] = chosen as StoredAccountQuota;
+  return { version: 1, quotas, ...(mainPolicy ? { mainPolicyQuota: mainPolicy as MainPolicyQuota } : {}), history: { version: 1, accounts } };
+}
+
+/**
+ * Startup with authority on. The first authority start (no marker in the store) imports the complete
+ * JSON snapshot as authoritative: rows the JSON lacks are deleted from the store, because the next
+ * commit replaces it whole, and the marker is stamped with that commit. From then on the store alone
+ * is read and a changed JSON is ignored, unless a re-import is explicitly requested. A JSON that is
+ * absent or unusable leaves the store's own rows in place.
+ */
+function loadAuthoritativeQuotaState(dir: string): void {
+  if (pendingClearDirs.has(dir)) return;
+  const stored = readQuotaStore(dir);
+  if (stored?.authorityImported && !reimportLegacyJson) {
+    applyLegacyQuotaSnapshot(snapshotFromStore(stored));
+    return;
   }
-  const policyUpdatedAt = (entry: unknown) => updatedAtOf(entry && typeof entry === "object" ? (entry as { quota?: unknown }).quota : undefined);
-  const mainPolicyQuota = newerByUpdatedAt(storePolicy, snapshot?.mainPolicyQuota as unknown, policyUpdatedAt) as MainPolicyQuota | undefined;
-  const legacyHistory = snapshot?.history as { accounts?: unknown } | undefined;
-  const history = mergeHistories(storeHistory, legacyHistory && typeof legacyHistory === "object" && legacyHistory.accounts && typeof legacyHistory.accounts === "object"
-    ? legacyHistory.accounts as RawHistory : {});
-  applyLegacyQuotaSnapshot({ version: 1, quotas, ...(mainPolicyQuota ? { mainPolicyQuota } : {}), history });
-  reconciledLegacyMtime = mtime;
+  const legacy = readLegacyQuotaSnapshot(join(dir, QUOTA_CACHE_FILENAME));
+  if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
+  else if (stored) applyLegacyQuotaSnapshot(snapshotFromStore(stored));
+}
+
+/** Operator action: take the legacy JSON as the complete, authoritative snapshot again (after a rollback that changed it). */
+export function requestQuotaReimportFromLegacyJson(): void {
+  reimportLegacyJson = true;
+  restartQuotaCacheForTests();
 }
 
 /**
@@ -1154,7 +1139,8 @@ function hydrateAccountQuotasFromDisk(force = false): void {
   if (!force && attemptedAt < hydrateRetryAt) return;
   try {
     if (quotaSqliteAuthority()) {
-      reconcileStoreWithLegacySnapshot(getConfigDir());
+      loadAuthoritativeQuotaState(getConfigDir());
+      reimportLegacyJson = false;
     } else {
       const legacy = readLegacyQuotaSnapshot(join(getConfigDir(), QUOTA_CACHE_FILENAME));
       if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
@@ -1217,7 +1203,7 @@ function collectQuotaChanges(now = Date.now()): QuotaStoreChanges {
       const policy = accountId === MAIN_CODEX_ACCOUNT_ID ? mainPolicyQuota : null;
       quotaUpserts.push({ accountId, quotaJson: quota ? JSON.stringify(quota) : null, mainPolicyJson: policy ? JSON.stringify(policy) : null });
     }
-    return { replaceAll: true, ...(quotaSqliteAuthority() && reconciledLegacyMtime !== undefined ? { legacyJsonMtime: reconciledLegacyMtime } : {}), quotaUpserts, quotaDeletes, sampleInserts: quotaHistory.allRows(now), sampleDeletes: [] };
+    return { replaceAll: true, ...(quotaSqliteAuthority() ? { authorityImported: true as const } : {}), quotaUpserts, quotaDeletes, sampleInserts: quotaHistory.allRows(now), sampleDeletes: [] };
   }
   for (const accountId of dirtyQuotaAccounts) {
     const quota = accountQuota.get(accountId);
@@ -1488,7 +1474,7 @@ export function clearAccountQuota(accountId?: string): void {
   const authority = quotaSqliteAuthority();
   try {
     const legacy = join(dir, QUOTA_CACHE_FILENAME);
-    // With authority the JSON is the rollback copy: never deleted, only recorded as already reconciled.
+    // With authority the JSON is the rollback copy: never deleted or written.
     if (!authority && existsSync(legacy)) unlinkSync(legacy);
   } catch {
     // Best-effort; memory is already cleared.
@@ -1500,10 +1486,8 @@ export function clearAccountQuota(accountId?: string): void {
     pendingClearDirs.add(dir);
     let clearRequest: Parameters<typeof runQuotaStoreRequest>[0] = { op: "wipe", dir };
     if (authority) {
-      let mtime: string | undefined;
-      try { mtime = legacyJsonMtime(dir); } catch { mtime = undefined; }
-      // The cleared store records the JSON it has already accounted for, so that file cannot bring the rows back.
-      clearRequest = { op: "commit", dir, changes: { replaceAll: true, ...(mtime !== undefined ? { legacyJsonMtime: mtime } : {}), quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] } };
+      // The cleared store carries the marker, so the JSON can never be imported over it.
+      clearRequest = { op: "commit", dir, changes: { replaceAll: true, authorityImported: true, quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] } };
     }
     persistWrite = persistWrite.then(() => wipeQuotaStoreWithRetry(clearRequest)).catch((error) => {
       const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);

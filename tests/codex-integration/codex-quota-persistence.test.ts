@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, requestQuotaReimportFromLegacyJson, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -559,44 +559,46 @@ describe("Codex quota SQLite authority", () => {
   const authority = () => { process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1"; };
   const legacyBytes = () => readFileSync(join(home, FILE), "utf8");
 
-  async function seedShadow(): Promise<{ aAt: number; bAt: number }> {
+  async function seedShadow(): Promise<void> {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     setAccountQuotaFromParsed("pool-b", { weeklyPercent: 20 });
     await flushNow();
-    const rows = snapshot();
     restartQuotaCacheForTests();
-    return { aAt: rows["pool-a"]!.updatedAt!, bAt: rows["pool-b"]!.updatedAt! };
   }
 
-  test("reconciliation keeps the newer side per row in both directions and adds rows only one side has", async () => {
-    const { aAt, bAt } = await seedShadow();
-    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {
-      "pool-a": { weeklyPercent: 77, updatedAt: aAt + 1_000 }, "pool-b": { weeklyPercent: 5, updatedAt: bAt - 1_000 }, "pool-c": { weeklyPercent: 3, updatedAt: bAt },
-    } }));
+  test("the first authority start takes the complete JSON as authoritative, deleting rows it lacks and stamping the marker", async () => {
+    await seedShadow();
+    const writer = poolWriter("pool-h", "h");
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 77, updatedAt: Date.now() - 10_000 } } }));
     authority();
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(77);
-    expect(getAccountQuota("pool-b")?.weeklyPercent).toBe(20);
-    expect(getAccountQuota("pool-c")?.weeklyPercent).toBe(3);
+    expect(getAccountQuota("pool-b")).toBeNull();
+    observe(writer, 10, Date.now() - 4_000);
     await flushNow();
-    expect(Object.fromEntries(Object.entries(snapshot()).map(([id, row]) => [id, row.weeklyPercent]))).toEqual({ "pool-a": 77, "pool-b": 20, "pool-c": 3 });
+    expect(Object.keys(snapshot()).sort()).toEqual(["pool-a", "pool-h"]);
+    expect(storeRows("SELECT 1 FROM meta WHERE name = 'authorityImported'")).toHaveLength(1);
   });
 
-  test("history unions both sides for the same credential identity", async () => {
-    const writer = poolWriter("pool-h", "h");
-    const at = Date.now() - 5_000;
-    observe(writer, 10, at);
-    await flushNow();
-    restartQuotaCacheForTests();
-    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {}, history: { version: 1, accounts: { "pool-h": { identity: writer.historyIdentity, samples: [
-      { observedAt: at - 500, source: "wham", credentialGeneration: writer.credentialGeneration, windows: [{ family: "account", window: "weekly", usedPercent: 30 }] },
-    ] } } } }));
+  test("once marked, a changed JSON is ignored unless a re-import is explicitly requested", async () => {
     authority();
-    expect(percents("pool-h")).toEqual([30, 10]);
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
+    await flushNow();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 99, updatedAt: Date.now() + 5_000 } } }));
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    expect(getAccountQuota("pool-b")?.weeklyPercent).toBe(8);
+    requestQuotaReimportFromLegacyJson();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(99);
+    expect(getAccountQuota("pool-b")).toBeNull();
+    await flushNow();
+    expect(Object.keys(snapshot())).toEqual(["pool-a"]);
   });
 
   test("after startup the legacy JSON is never written again and stays byte for byte as the rollback copy", async () => {
-    const { aAt } = await seedShadow();
-    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 77, updatedAt: aAt + 1_000 } } }));
+    await seedShadow();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 77, updatedAt: Date.now() } } }));
     const before = legacyBytes();
     const mtime = statSync(join(home, FILE)).mtimeMs;
     authority();

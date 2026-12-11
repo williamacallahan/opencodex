@@ -15,10 +15,10 @@ const MIGRATED_USER_VERSION = 1;
 export interface QuotaRow { accountId: string; quotaJson: string | null; mainPolicyJson: string | null }
 export interface SampleKey { accountId: string; historyIdentity: string; observedAt: number; seq: number }
 export interface SampleRow extends SampleKey { source: string; credentialGeneration: number; windowsJson: string }
-export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; legacyJsonMtime?: string }
+export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; authorityImported?: true }
 export interface QuotaStoreChanges {
-  /** The legacy JSON's modification time as the last reconciliation saw it; an unchanged file is not read again. */
-  legacyJsonMtime?: string;
+  /** Stamp that the legacy JSON has been taken as authoritative; it is never imported again unless explicitly requested. */
+  authorityImported?: true;
   /** Delete every row first, in the same transaction: the batch is the whole state. */
   replaceAll?: true;
   quotaUpserts: QuotaRow[];
@@ -86,13 +86,12 @@ export function readQuotaStore(dir: string): QuotaStoreContents | undefined {
     db.exec("PRAGMA busy_timeout=100");
     const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name));
     if (!tables.has("quota") || !tables.has("sample")) return { quotas: [], samples: [] };
-    const legacyJsonMtime = tables.has("meta")
-      ? db.query<{ value: string }, []>("SELECT value FROM meta WHERE name = 'legacyJsonMtime'").get()?.value : undefined;
+    const authorityImported = tables.has("meta") && db.query("SELECT 1 FROM meta WHERE name = 'authorityImported'").get() !== null;
     return {
       quotas: db.query<QuotaRow, []>("SELECT accountId, quotaJson, mainPolicyJson FROM quota").all(),
       // Arrival order: replaying by seq reproduces equal-timestamp ordering.
       samples: db.query<SampleRow, []>("SELECT accountId, historyIdentity, observedAt, seq, source, credentialGeneration, windowsJson FROM sample ORDER BY seq").all(),
-      ...(legacyJsonMtime !== undefined ? { legacyJsonMtime } : {}),
+      ...(authorityImported ? { authorityImported: true as const } : {}),
     };
   } finally { db.close(); }
 }
@@ -107,8 +106,7 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void 
   try {
     db.exec("BEGIN IMMEDIATE");
     if (changes.replaceAll) db.exec("DELETE FROM quota; DELETE FROM sample");
-    if (changes.legacyJsonMtime !== undefined)
-      db.run("INSERT INTO meta(name, value) VALUES('legacyJsonMtime', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [changes.legacyJsonMtime]);
+    if (changes.authorityImported) db.exec("INSERT OR IGNORE INTO meta(name, value) VALUES('authorityImported', '1')");
     const upsertQuota = db.prepare(`INSERT INTO quota(accountId, quotaJson, mainPolicyJson) VALUES(?, ?, ?)
       ON CONFLICT(accountId) DO UPDATE SET quotaJson = excluded.quotaJson, mainPolicyJson = excluded.mainPolicyJson
       WHERE quota.quotaJson IS NOT excluded.quotaJson OR quota.mainPolicyJson IS NOT excluded.mainPolicyJson`);
