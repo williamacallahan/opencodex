@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
@@ -59,6 +59,7 @@ afterEach(async () => {
   jest.useRealTimers();
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
+  delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
   if (previousSwitch === undefined) delete process.env.OPENCODEX_QUOTA_SQLITE;
   else process.env.OPENCODEX_QUOTA_SQLITE = previousSwitch;
   for (const path of homes) removeTreeWithRetry(path);
@@ -551,5 +552,104 @@ describe("Codex quota store worker", () => {
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
     await runQuotaStoreRequest({ op: "commit", dir: home, changes: empty });
     expect(quotaStoreWorkerStatsForTests().maxLive).toBe(1);
+  });
+});
+
+describe("Codex quota SQLite authority", () => {
+  const authority = () => { process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1"; };
+  const legacyBytes = () => readFileSync(join(home, FILE), "utf8");
+
+  async function seedShadow(): Promise<{ aAt: number; bAt: number }> {
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 20 });
+    await flushNow();
+    const rows = snapshot();
+    restartQuotaCacheForTests();
+    return { aAt: rows["pool-a"]!.updatedAt!, bAt: rows["pool-b"]!.updatedAt! };
+  }
+
+  test("reconciliation keeps the newer side per row in both directions and adds rows only one side has", async () => {
+    const { aAt, bAt } = await seedShadow();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {
+      "pool-a": { weeklyPercent: 77, updatedAt: aAt + 1_000 }, "pool-b": { weeklyPercent: 5, updatedAt: bAt - 1_000 }, "pool-c": { weeklyPercent: 3, updatedAt: bAt },
+    } }));
+    authority();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(77);
+    expect(getAccountQuota("pool-b")?.weeklyPercent).toBe(20);
+    expect(getAccountQuota("pool-c")?.weeklyPercent).toBe(3);
+    await flushNow();
+    expect(Object.fromEntries(Object.entries(snapshot()).map(([id, row]) => [id, row.weeklyPercent]))).toEqual({ "pool-a": 77, "pool-b": 20, "pool-c": 3 });
+  });
+
+  test("history unions both sides for the same credential identity", async () => {
+    const writer = poolWriter("pool-h", "h");
+    const at = Date.now() - 5_000;
+    observe(writer, 10, at);
+    await flushNow();
+    restartQuotaCacheForTests();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {}, history: { version: 1, accounts: { "pool-h": { identity: writer.historyIdentity, samples: [
+      { observedAt: at - 500, source: "wham", credentialGeneration: writer.credentialGeneration, windows: [{ family: "account", window: "weekly", usedPercent: 30 }] },
+    ] } } } }));
+    authority();
+    expect(percents("pool-h")).toEqual([30, 10]);
+  });
+
+  test("after startup the legacy JSON is never written again and stays byte for byte as the rollback copy", async () => {
+    const { aAt } = await seedShadow();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 77, updatedAt: aAt + 1_000 } } }));
+    const before = legacyBytes();
+    const mtime = statSync(join(home, FILE)).mtimeMs;
+    authority();
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 21 });
+    await flushNow();
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 22 });
+    await flushNow();
+    expect(snapshot()["pool-b"]?.weeklyPercent).toBe(22);
+    expect(legacyBytes()).toBe(before);
+    expect(statSync(join(home, FILE)).mtimeMs).toBe(mtime);
+  });
+
+  test("a restart reproduces quota and history identically with no legacy JSON ever written", async () => {
+    authority();
+    const writer = poolWriter("pool-h", "h");
+    const at = Date.now() - 5_000;
+    observe(writer, 10, at);
+    observe(writer, 20, at);
+    observe(writer, 30, at - 500);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 40 });
+    await flushNow();
+    const history = getAccountQuotaHistory("pool-h");
+    const quota = getAccountQuota("pool-a");
+    expect(percents("pool-h")).toEqual([30, 10, 20]);
+    restartQuotaCacheForTests();
+    expect(getAccountQuotaHistory("pool-h")).toEqual(history);
+    expect(getAccountQuota("pool-a")).toEqual(quota);
+    expect(existsSync(join(home, FILE))).toBe(false);
+  });
+
+  test("a JSON the last reconciliation already saw cannot bring cleared rows back, and a clear never deletes it", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() }, "pool-b": { weeklyPercent: 5, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    clearAccountQuota("pool-a");
+    await flushNow();
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(getAccountQuota("pool-b")?.weeklyPercent).toBe(5);
+    clearAccountQuota();
+    await settleQuotaPersistenceForTests();
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-b")).toBeNull();
+    expect(existsSync(join(home, FILE))).toBe(true);
+  });
+
+  test("the authority switch alone, without the store switch, changes nothing", async () => {
+    delete process.env.OPENCODEX_QUOTA_SQLITE;
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    expect(existsSync(join(home, STORE))).toBe(false);
+    expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(10);
   });
 });

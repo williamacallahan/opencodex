@@ -2,7 +2,7 @@ import { bindRawCodexDecisionResets, publishCodexDecisionQuota } from "../provid
 import { clearDecisionAccountQuotas, decisionQuotaSinkActive } from "../lib/decision-quota-sink";
 import { parseCodexCredits } from "./credits";
 import { forgetMainAccountUsage, observeMainAccountUsage, type FreshWindow } from "./main-account-external-usage";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, unlinkSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
@@ -17,7 +17,8 @@ import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import { getObservedMainQuotaIdentityKey, mainDecisionQuotaWriterGeneration, isMainQuotaWriterLive, type MainQuotaWriter } from "./main-account-cache";
 
 import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow } from "./quota-history";
-import { quotaStorePath, type QuotaRow, type QuotaStoreChanges } from "./quota-store";
+import { mergeHistories, newerByUpdatedAt, type RawHistory } from "./quota-reconcile";
+import { quotaStorePath, readQuotaStore, type QuotaRow, type QuotaStoreChanges } from "./quota-store";
 import { quotaStoreRequestInFlight, runQuotaStoreRequest } from "./quota-store-client";
 import { isPoolQuotaWriterLive, poolQuotaHistoryIdentity, poolQuotaHistoryIdentityOf } from "./account-store";
 import type { CodexAccountCredentialRecord } from "../types";
@@ -1023,6 +1024,82 @@ type LegacyQuotaRead = { kind: "absent" } | { kind: "invalid" } | { kind: "snaps
 function quotaSqliteEnabled(): boolean { return process.env.OPENCODEX_QUOTA_SQLITE === "1"; }
 
 /**
+ * `OPENCODEX_QUOTA_SQLITE_AUTHORITY=1` (effective only with the store on) makes SQLite the read and
+ * write authority: startup reconciles it with the JSON snapshot, and the JSON is never written again.
+ * It stays beside the store untouched as the rollback copy, so a rollback image starts from that older file.
+ */
+function quotaSqliteAuthority(): boolean { return quotaSqliteEnabled() && process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY === "1"; }
+
+/** The legacy JSON's modification time as text, or "absent": what a reconciliation records about the file it read. */
+function legacyJsonMtime(dir: string): string {
+  try {
+    return String(statSync(join(dir, QUOTA_CACHE_FILENAME)).mtimeMs);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    throw error;
+  }
+}
+/** Config directories whose clear-all has not committed to the store yet. */
+const pendingClearDirs = new Set<string>();
+/** Recorded with the next full commit so an unchanged JSON is not read (and cannot resurrect cleared rows) at the next start. */
+let reconciledLegacyMtime: string | undefined;
+
+const parseObject = (text: string | null): Record<string, unknown> | undefined => {
+  const parsed = text === null ? undefined : parseJson(text);
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+};
+const updatedAtOf = (row: unknown): number => {
+  const value = row && typeof row === "object" ? (row as { updatedAt?: unknown }).updatedAt : undefined;
+  return typeof value === "number" ? value : Number.NEGATIVE_INFINITY;
+};
+
+/**
+ * Startup with authority on: read the store and, unless the JSON is exactly the file the last
+ * reconciliation saw, the JSON too, and keep the newer side per row. A quota row and the main policy
+ * compare `updatedAt` (a tie keeps the store's); history unions by observation within the limits.
+ * The result loads through the ordinary snapshot path and is committed to the store as a whole.
+ */
+function reconcileStoreWithLegacySnapshot(dir: string): void {
+  if (pendingClearDirs.has(dir)) {
+    // A clear-all has not committed yet: what the store still holds is what was cleared.
+    reconciledLegacyMtime = legacyJsonMtime(dir);
+    return;
+  }
+  const stored = readQuotaStore(dir);
+  const mtime = legacyJsonMtime(dir);
+  const legacy: LegacyQuotaRead = stored?.legacyJsonMtime === mtime ? { kind: "absent" } : readLegacyQuotaSnapshot(join(dir, QUOTA_CACHE_FILENAME));
+  const quotas: Record<string, StoredAccountQuota> = {};
+  const storeQuotas = new Map<string, unknown>();
+  let storePolicy: unknown;
+  const storeHistory: RawHistory = {};
+  for (const row of stored?.quotas ?? []) {
+    const quota = parseObject(row.quotaJson);
+    if (quota) storeQuotas.set(row.accountId, quota);
+    if (row.accountId === MAIN_CODEX_ACCOUNT_ID) storePolicy = parseObject(row.mainPolicyJson);
+  }
+  for (const row of stored?.samples ?? []) {
+    const windows = parseJson(row.windowsJson);
+    const account = storeHistory[row.accountId];
+    const sample = { observedAt: row.observedAt, source: row.source, credentialGeneration: row.credentialGeneration, windows };
+    // Rows arrive in seq order: a later identity replaced the earlier one.
+    if (!account || account.identity !== row.historyIdentity) storeHistory[row.accountId] = { identity: row.historyIdentity, samples: [sample] };
+    else account.samples.push(sample);
+  }
+  const snapshot = legacy.kind === "snapshot" ? legacy.snapshot : undefined;
+  for (const id of new Set([...storeQuotas.keys(), ...Object.keys(snapshot?.quotas ?? {})])) {
+    const chosen = newerByUpdatedAt(storeQuotas.get(id), snapshot?.quotas[id] as unknown, updatedAtOf);
+    if (chosen) quotas[id] = chosen as StoredAccountQuota;
+  }
+  const policyUpdatedAt = (entry: unknown) => updatedAtOf(entry && typeof entry === "object" ? (entry as { quota?: unknown }).quota : undefined);
+  const mainPolicyQuota = newerByUpdatedAt(storePolicy, snapshot?.mainPolicyQuota as unknown, policyUpdatedAt) as MainPolicyQuota | undefined;
+  const legacyHistory = snapshot?.history as { accounts?: unknown } | undefined;
+  const history = mergeHistories(storeHistory, legacyHistory && typeof legacyHistory === "object" && legacyHistory.accounts && typeof legacyHistory.accounts === "object"
+    ? legacyHistory.accounts as RawHistory : {});
+  applyLegacyQuotaSnapshot({ version: 1, quotas, ...(mainPolicyQuota ? { mainPolicyQuota } : {}), history });
+  reconciledLegacyMtime = mtime;
+}
+
+/**
  * Accounts cleared, and the roster of the latest reconcile, while the disk read was still pending.
  * The late read merges beneath live state and never undoes either; both reset once it succeeds.
  */
@@ -1076,8 +1153,12 @@ function hydrateAccountQuotasFromDisk(force = false): void {
   const attemptedAt = performance.now();
   if (!force && attemptedAt < hydrateRetryAt) return;
   try {
-    const legacy = readLegacyQuotaSnapshot(join(getConfigDir(), QUOTA_CACHE_FILENAME));
-    if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
+    if (quotaSqliteAuthority()) {
+      reconcileStoreWithLegacySnapshot(getConfigDir());
+    } else {
+      const legacy = readLegacyQuotaSnapshot(join(getConfigDir(), QUOTA_CACHE_FILENAME));
+      if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
+    }
     diskHydrated = true;
     hydrateRetryAt = 0;
     forgetPendingHydrationState();
@@ -1136,7 +1217,7 @@ function collectQuotaChanges(now = Date.now()): QuotaStoreChanges {
       const policy = accountId === MAIN_CODEX_ACCOUNT_ID ? mainPolicyQuota : null;
       quotaUpserts.push({ accountId, quotaJson: quota ? JSON.stringify(quota) : null, mainPolicyJson: policy ? JSON.stringify(policy) : null });
     }
-    return { replaceAll: true, quotaUpserts, quotaDeletes, sampleInserts: quotaHistory.allRows(now), sampleDeletes: [] };
+    return { replaceAll: true, ...(quotaSqliteAuthority() && reconciledLegacyMtime !== undefined ? { legacyJsonMtime: reconciledLegacyMtime } : {}), quotaUpserts, quotaDeletes, sampleInserts: quotaHistory.allRows(now), sampleDeletes: [] };
   }
   for (const accountId of dirtyQuotaAccounts) {
     const quota = accountQuota.get(accountId);
@@ -1204,7 +1285,9 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
           })
           : undefined;
         let legacy: Promise<void> | undefined;
-        try { legacy = writeLegacyQuotaSnapshot(dir, generation, () => { committed = true; }); } catch (error) { legacy = Promise.reject(error); }
+        // With authority the JSON is the rollback copy and is never written again.
+        if (quotaSqliteAuthority()) committed = true;
+        else try { legacy = writeLegacyQuotaSnapshot(dir, generation, () => { committed = true; }); } catch (error) { legacy = Promise.reject(error); }
         return Promise.allSettled([stored, legacy]).then((outcomes) => {
           for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
         });
@@ -1402,28 +1485,38 @@ export function clearAccountQuota(accountId?: string): void {
   hydrateRetryAt = 0;
   shadowNeedsFullSync = false;
   const dir = getConfigDir();
+  const authority = quotaSqliteAuthority();
   try {
     const legacy = join(dir, QUOTA_CACHE_FILENAME);
-    if (existsSync(legacy)) unlinkSync(legacy);
+    // With authority the JSON is the rollback copy: never deleted, only recorded as already reconciled.
+    if (!authority && existsSync(legacy)) unlinkSync(legacy);
   } catch {
-    // Best-effort; memory is already cleared and the migration marker keeps this file from being replayed.
+    // Best-effort; memory is already cleared.
   }
-  if (quotaSqliteEnabled() && (existsSync(quotaStorePath(dir)) || quotaStoreRequestInFlight(dir))) {
+  if (quotaSqliteEnabled() && (authority || existsSync(quotaStorePath(dir)) || quotaStoreRequestInFlight(dir))) {
     // One transaction on the database thread, queued behind any flush already posted. Until it commits the
     // directory is not read back, so cleared rows cannot return to memory.
     shadowNeedsFullSync = true;
-    persistWrite = persistWrite.then(() => wipeQuotaStoreWithRetry(dir)).catch((error) => {
+    pendingClearDirs.add(dir);
+    let clearRequest: Parameters<typeof runQuotaStoreRequest>[0] = { op: "wipe", dir };
+    if (authority) {
+      let mtime: string | undefined;
+      try { mtime = legacyJsonMtime(dir); } catch { mtime = undefined; }
+      // The cleared store records the JSON it has already accounted for, so that file cannot bring the rows back.
+      clearRequest = { op: "commit", dir, changes: { replaceAll: true, ...(mtime !== undefined ? { legacyJsonMtime: mtime } : {}), quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] } };
+    }
+    persistWrite = persistWrite.then(() => wipeQuotaStoreWithRetry(clearRequest)).catch((error) => {
       const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
       console.warn(`[codex-quota] quota store could not be cleared: ${detail}`);
-    });
+    }).finally(() => { pendingClearDirs.delete(dir); });
   }
 }
 
 const QUOTA_WIPE_ATTEMPTS = 3;
-async function wipeQuotaStoreWithRetry(dir: string): Promise<void> {
+async function wipeQuotaStoreWithRetry(request: Parameters<typeof runQuotaStoreRequest>[0]): Promise<void> {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      await runQuotaStoreRequest({ op: "wipe", dir });
+      await runQuotaStoreRequest(request);
       return;
     } catch (error) {
       if (attempt >= QUOTA_WIPE_ATTEMPTS) throw error;

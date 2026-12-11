@@ -15,7 +15,10 @@ const MIGRATED_USER_VERSION = 1;
 export interface QuotaRow { accountId: string; quotaJson: string | null; mainPolicyJson: string | null }
 export interface SampleKey { accountId: string; historyIdentity: string; observedAt: number; seq: number }
 export interface SampleRow extends SampleKey { source: string; credentialGeneration: number; windowsJson: string }
+export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; legacyJsonMtime?: string }
 export interface QuotaStoreChanges {
+  /** The legacy JSON's modification time as the last reconciliation saw it; an unchanged file is not read again. */
+  legacyJsonMtime?: string;
   /** Delete every row first, in the same transaction: the batch is the whole state. */
   replaceAll?: true;
   quotaUpserts: QuotaRow[];
@@ -30,7 +33,8 @@ CREATE TABLE IF NOT EXISTS sample(
   accountId TEXT NOT NULL, historyIdentity TEXT NOT NULL, observedAt INTEGER NOT NULL, seq INTEGER NOT NULL,
   source TEXT NOT NULL, credentialGeneration INTEGER NOT NULL, windowsJson TEXT NOT NULL,
   PRIMARY KEY(accountId, historyIdentity, observedAt, seq)
-) WITHOUT ROWID;`;
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT NOT NULL);`;
 
 export const quotaStorePath = (dir: string): string => join(dir, QUOTA_STORE_FILENAME);
 
@@ -69,6 +73,31 @@ function userVersion(db: Database): number {
 }
 
 /**
+ * Every retained row, or undefined when no database exists yet. The startup read runs on the calling
+ * thread through a read-only handle that creates nothing; a failure to open or read is thrown, never
+ * reported as an empty store.
+ */
+export function readQuotaStore(dir: string): QuotaStoreContents | undefined {
+  const path = quotaStorePath(dir);
+  if (!assertPrivateSqliteEntryOrMissing(path)) return undefined;
+  assertPrivateSqliteSidecars(path);
+  const db = new Database(path, { readonly: true });
+  try {
+    db.exec("PRAGMA busy_timeout=100");
+    const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name));
+    if (!tables.has("quota") || !tables.has("sample")) return { quotas: [], samples: [] };
+    const legacyJsonMtime = tables.has("meta")
+      ? db.query<{ value: string }, []>("SELECT value FROM meta WHERE name = 'legacyJsonMtime'").get()?.value : undefined;
+    return {
+      quotas: db.query<QuotaRow, []>("SELECT accountId, quotaJson, mainPolicyJson FROM quota").all(),
+      // Arrival order: replaying by seq reproduces equal-timestamp ordering.
+      samples: db.query<SampleRow, []>("SELECT accountId, historyIdentity, observedAt, seq, source, credentialGeneration, windowsJson FROM sample ORDER BY seq").all(),
+      ...(legacyJsonMtime !== undefined ? { legacyJsonMtime } : {}),
+    };
+  } finally { db.close(); }
+}
+
+/**
  * One transaction: upsert changed rows, delete evictions, and stamp the migration marker in the same
  * commit, so a crash can never leave imported rows without it, or the marker without them.
  * An existing row is rewritten only when a column differs (an unchanged touch costs no page writes).
@@ -78,6 +107,8 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void 
   try {
     db.exec("BEGIN IMMEDIATE");
     if (changes.replaceAll) db.exec("DELETE FROM quota; DELETE FROM sample");
+    if (changes.legacyJsonMtime !== undefined)
+      db.run("INSERT INTO meta(name, value) VALUES('legacyJsonMtime', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [changes.legacyJsonMtime]);
     const upsertQuota = db.prepare(`INSERT INTO quota(accountId, quotaJson, mainPolicyJson) VALUES(?, ?, ?)
       ON CONFLICT(accountId) DO UPDATE SET quotaJson = excluded.quotaJson, mainPolicyJson = excluded.mainPolicyJson
       WHERE quota.quotaJson IS NOT excluded.quotaJson OR quota.mainPolicyJson IS NOT excluded.mainPolicyJson`);
