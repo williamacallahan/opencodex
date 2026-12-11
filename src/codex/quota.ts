@@ -2,7 +2,7 @@ import { bindRawCodexDecisionResets, publishCodexDecisionQuota } from "../provid
 import { clearDecisionAccountQuotas, decisionQuotaSinkActive } from "../lib/decision-quota-sink";
 import { parseCodexCredits } from "./credits";
 import { forgetMainAccountUsage, observeMainAccountUsage, type FreshWindow } from "./main-account-external-usage";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
@@ -18,7 +18,7 @@ import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import { getObservedMainQuotaIdentityKey, mainDecisionQuotaWriterGeneration, isMainQuotaWriterLive, type MainQuotaWriter } from "./main-account-cache";
 
 import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow } from "./quota-history";
-import { quotaStorePath, readQuotaStore, type QuotaRow, type QuotaStoreChanges, type QuotaStoreContents } from "./quota-store";
+import { quotaStorePath, readQuotaStore, recordQuotaStoreHandoff, type QuotaRow, type QuotaStoreChanges, type QuotaStoreContents } from "./quota-store";
 import { quotaStoreRequestInFlight, runQuotaStoreRequest } from "./quota-store-client";
 import { isPoolQuotaWriterLive, poolQuotaHistoryIdentity, poolQuotaHistoryIdentityOf } from "./account-store";
 import type { CodexAccountCredentialRecord } from "../types";
@@ -1058,8 +1058,34 @@ registerInferenceHold(() => quotaSqliteAuthority() && !quotaEvidenceReadyForAdmi
 
 /** Config directories whose clear-all has not committed to the store yet. */
 const pendingClearDirs = new Set<string>();
-/** An explicit re-import was requested: the next read takes the JSON snapshot as authoritative again. */
-let reimportLegacyJson = false;
+/**
+ * The durable handoff between the two stores, in both directions. The sidecar file names which store
+ * owns the data (`sqlite` or `json`) and is written with fsync of the file and its directory; the
+ * SQLite meta row repeats it from inside the commit. Enabling authority imports the JSON exactly once
+ * (while the sidecar does not say `sqlite`); disabling it exports the store to the JSON exactly once
+ * and flips the sidecar to `json`; enabling again imports the JSON written since. No timestamp is read.
+ */
+const HANDOFF_FILENAME = "codex-quota-handoff.json";
+interface QuotaHandoff { owner: "sqlite" | "json"; epoch: number }
+let handoffEpoch = 0;
+/** An import happened this process and its sidecar is written once the commit carrying it is acknowledged. */
+let importHandoffPending = false;
+
+function readHandoff(dir: string): QuotaHandoff | undefined {
+  let text: string;
+  try { text = readFileSync(join(dir, HANDOFF_FILENAME), "utf8"); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const parsed = parseJson(text) as Partial<QuotaHandoff> | undefined;
+  return parsed && (parsed.owner === "sqlite" || parsed.owner === "json") && Number.isSafeInteger(parsed.epoch) && parsed.epoch! >= 0
+    ? { owner: parsed.owner, epoch: parsed.epoch! } : undefined;
+}
+
+/** atomicWriteFile syncs the file before the rename and then the directory entry. */
+function writeHandoff(dir: string, owner: QuotaHandoff["owner"], epoch: number): void {
+  atomicWriteFile(join(dir, HANDOFF_FILENAME), `${JSON.stringify({ version: 1, owner, epoch })}\n`);
+}
 
 const parseObject = (text: string | null): Record<string, unknown> | undefined => {
   const parsed = text === null ? undefined : parseJson(text);
@@ -1095,14 +1121,20 @@ function snapshotFromStore(stored: QuotaStoreContents): QuotaDiskFile {
  */
 function loadAuthoritativeQuotaState(dir: string): void {
   if (pendingClearDirs.has(dir)) return;
+  const handoff = readHandoff(dir);
+  handoffEpoch = handoff?.epoch ?? 0;
   const stored = readQuotaStore(dir);
-  if (stored?.authorityImported && !reimportLegacyJson) {
-    applyLegacyQuotaSnapshot(snapshotFromStore(stored));
+  if (handoff?.owner === "sqlite") {
+    // The store owns the data. If it has vanished the JSON is stale, so nothing is imported and the routes stay held.
+    if (stored) applyLegacyQuotaSnapshot(snapshotFromStore(stored));
+    else quotaEvidenceHold = true;
     return;
   }
   const legacy = readLegacyQuotaSnapshot(join(dir, QUOTA_CACHE_FILENAME));
   if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
   else if (stored) applyLegacyQuotaSnapshot(snapshotFromStore(stored));
+  handoffEpoch += 1;
+  importHandoffPending = true;
 }
 
 /**
@@ -1112,26 +1144,33 @@ function loadAuthoritativeQuotaState(dir: string): void {
  * A store that cannot be read holds the routes the hard lock governs until fresh main evidence arrives.
  */
 function exportMarkedStoreToLegacyJson(dir: string): void {
-  if (!existsSync(quotaStorePath(dir))) return;
   try {
+    const handoff = readHandoff(dir);
+    if (handoff?.owner !== "sqlite") return;
     const stored = readQuotaStore(dir);
-    if (!stored?.authorityImported || stored.committedAt === undefined) return;
-    const path = join(dir, QUOTA_CACHE_FILENAME);
-    let jsonWrittenAt = Number.NEGATIVE_INFINITY;
-    try { jsonWrittenAt = statSync(path).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    if (stored.committedAt <= jsonWrittenAt) return;
-    atomicWriteFile(path, `${JSON.stringify(snapshotFromStore(stored))}\n`);
+    if (!stored) throw new Error("the store that owns the data is missing");
+    // JSON first, then the sidecar: a crash between repeats this same export, which is idempotent.
+    atomicWriteFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
+    writeHandoff(dir, "json", handoff.epoch + 1);
+    try { recordQuotaStoreHandoff(dir, `json:${handoff.epoch + 1}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
   } catch (error) {
     quotaEvidenceHold = true;
     console.warn(`[codex-quota] committed quota store could not be exported; hard-lock routes are held until fresh evidence: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
   }
 }
+function readHandoffSafely(dir: string): QuotaHandoff | undefined {
+  try { return readHandoff(dir); } catch { return undefined; }
+}
 /** The store holds a newer commit than the JSON could be brought to: held until a fresh main observation. */
 let quotaEvidenceHold = false;
 
-/** Operator action: take the legacy JSON as the complete, authoritative snapshot again (after a rollback that changed it). */
+/**
+ * Operator action: hand the data back to the JSON (as a rollback that edited it would), so the next
+ * authority start imports it again, exactly once, through the same handoff.
+ */
 export function requestQuotaReimportFromLegacyJson(): void {
-  reimportLegacyJson = true;
+  const dir = getConfigDir();
+  writeHandoff(dir, "json", (readHandoff(dir)?.epoch ?? 0) + 1);
   restartQuotaCacheForTests();
 }
 
@@ -1192,7 +1231,6 @@ function hydrateAccountQuotasFromDisk(force = false): void {
   try {
     if (quotaSqliteAuthority()) {
       loadAuthoritativeQuotaState(getConfigDir());
-      reimportLegacyJson = false;
     } else {
       exportMarkedStoreToLegacyJson(getConfigDir());
       const legacy = readLegacyQuotaSnapshot(join(getConfigDir(), QUOTA_CACHE_FILENAME));
@@ -1261,7 +1299,7 @@ function collectQuotaChanges(now = Date.now()): QuotaStoreChanges {
       const policy = accountId === MAIN_CODEX_ACCOUNT_ID ? mainPolicyQuota : null;
       quotaUpserts.push({ accountId, quotaJson: quota ? JSON.stringify(quota) : null, mainPolicyJson: policy ? JSON.stringify(policy) : null });
     }
-    return { replaceAll: true, ...(quotaSqliteAuthority() ? { authorityImported: true as const } : {}), quotaUpserts, quotaDeletes, sampleInserts: quotaHistory.allRows(now), sampleDeletes: [] };
+    return { replaceAll: true, ...(quotaSqliteAuthority() ? { handoff: `sqlite:${handoffEpoch}` } : {}), quotaUpserts, quotaDeletes, sampleInserts: quotaHistory.allRows(now), sampleDeletes: [] };
   }
   for (const accountId of dirtyQuotaAccounts) {
     const quota = accountQuota.get(accountId);
@@ -1323,7 +1361,10 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
         const changes = sqlite ? collectQuotaChanges() : undefined;
         const stored = changes && (changes.replaceAll || changes.quotaUpserts.length || changes.quotaDeletes.length || changes.sampleInserts.length || changes.sampleDeletes.length)
           ? runQuotaStoreRequest({ op: "commit", dir, changes }).then(() => {
-            if (changes.replaceAll && generation === persistGeneration) startupCommitAcknowledged = true;
+            if (changes.replaceAll && generation === persistGeneration) {
+              if (importHandoffPending) { writeHandoff(dir, "sqlite", handoffEpoch); importHandoffPending = false; }
+              startupCommitAcknowledged = true;
+            }
           }).catch((error: unknown) => {
             // A batch from before a clear says nothing about the shadow of the state that followed it.
             if (generation === persistGeneration) shadowNeedsFullSync = true;
@@ -1446,6 +1487,7 @@ export function restartQuotaCacheForTests(): void {
   mainPolicyQuota = null;
   diskHydrated = false;
   startupCommitAcknowledged = false;
+  importHandoffPending = false;
   quotaEvidenceHold = false;
   forgetPendingHydrationState();
 }
@@ -1556,7 +1598,11 @@ export function clearAccountQuota(accountId?: string): void {
     let clearRequest: Parameters<typeof runQuotaStoreRequest>[0] = { op: "wipe", dir };
     if (authority) {
       // The cleared store carries the marker, so the JSON can never be imported over it.
-      clearRequest = { op: "commit", dir, changes: { replaceAll: true, authorityImported: true, quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] } };
+      const owned = readHandoffSafely(dir);
+      handoffEpoch = owned?.owner === "sqlite" ? owned.epoch : (owned?.epoch ?? 0) + 1;
+      try { if (owned?.owner !== "sqlite") writeHandoff(dir, "sqlite", handoffEpoch); } catch { /* the clear commit still carries the record */ }
+      importHandoffPending = false;
+      clearRequest = { op: "commit", dir, changes: { replaceAll: true, handoff: `sqlite:${handoffEpoch}`, quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] } };
     }
     persistWrite = persistWrite.then(() => wipeQuotaStoreWithRetry(clearRequest)).catch((error) => {
       const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);

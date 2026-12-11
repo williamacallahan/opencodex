@@ -15,10 +15,10 @@ const MIGRATED_USER_VERSION = 1;
 export interface QuotaRow { accountId: string; quotaJson: string | null; mainPolicyJson: string | null }
 import type { SampleKey, SampleRow } from "./quota-sample-types";
 export type { SampleKey, SampleRow } from "./quota-sample-types";
-export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; authorityImported?: true; committedAt?: number }
+export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; handoff?: string }
 export interface QuotaStoreChanges {
-  /** Stamp that the legacy JSON has been taken as authoritative; it is never imported again unless explicitly requested. */
-  authorityImported?: true;
+  /** The durable handoff record (`<owner>:<epoch>`) committed with this batch, in the same transaction. */
+  handoff?: string;
   /** Delete every row first, in the same transaction: the batch is the whole state. */
   replaceAll?: true;
   quotaUpserts: QuotaRow[];
@@ -86,17 +86,26 @@ export function readQuotaStore(dir: string): QuotaStoreContents | undefined {
     db.exec("PRAGMA busy_timeout=100");
     const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name));
     if (!tables.has("quota") || !tables.has("sample")) return { quotas: [], samples: [] };
-    const committedAtText = tables.has("meta")
-      ? db.query<{ value: string }, []>("SELECT value FROM meta WHERE name = 'committedAt'").get()?.value : undefined;
-    const authorityImported = tables.has("meta") && db.query("SELECT 1 FROM meta WHERE name = 'authorityImported'").get() !== null;
+    const handoff = tables.has("meta")
+      ? db.query<{ value: string }, []>("SELECT value FROM meta WHERE name = 'handoff'").get()?.value : undefined;
     return {
       quotas: db.query<QuotaRow, []>("SELECT accountId, quotaJson, mainPolicyJson FROM quota").all(),
       // Arrival order: replaying by seq reproduces equal-timestamp ordering.
       samples: db.query<SampleRow, []>("SELECT accountId, historyIdentity, observedAt, seq, source, credentialGeneration, windowsJson FROM sample ORDER BY seq").all(),
-      ...(authorityImported ? { authorityImported: true as const } : {}),
-      ...(committedAtText !== undefined ? { committedAt: Number(committedAtText) } : {}),
+      ...(handoff !== undefined ? { handoff } : {}),
     };
   } finally { db.close(); }
+}
+
+function writeHandoffMeta(db: Database, handoff: string): void {
+  db.run("INSERT INTO meta(name, value) VALUES('handoff', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [handoff]);
+}
+
+/** Record a handoff in the store's meta table on its own, for the one-off export a rollback start performs. */
+export function recordQuotaStoreHandoff(dir: string, handoff: string): void {
+  const db = openStore(dir, false);
+  if (!db) return;
+  try { writeHandoffMeta(db, handoff); } finally { db.close(); }
 }
 
 /**
@@ -109,9 +118,7 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void 
   try {
     db.exec("BEGIN IMMEDIATE");
     if (changes.replaceAll) db.exec("DELETE FROM quota; DELETE FROM sample");
-    // When the store last changed, for a rollback export to compare with the JSON's modification time.
-    db.run("INSERT INTO meta(name, value) VALUES('committedAt', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [String(Date.now())]);
-    if (changes.authorityImported) db.exec("INSERT OR IGNORE INTO meta(name, value) VALUES('authorityImported', '1')");
+    if (changes.handoff !== undefined) writeHandoffMeta(db, changes.handoff);
     const upsertQuota = db.prepare(`INSERT INTO quota(accountId, quotaJson, mainPolicyJson) VALUES(?, ?, ?)
       ON CONFLICT(accountId) DO UPDATE SET quotaJson = excluded.quotaJson, mainPolicyJson = excluded.mainPolicyJson
       WHERE quota.quotaJson IS NOT excluded.quotaJson OR quota.mainPolicyJson IS NOT excluded.mainPolicyJson`);

@@ -15,18 +15,22 @@ changed plus the history inserts and evictions `CodexQuotaHistory`
 write; after a request timeout the worker is terminated and no replacement is spawned until the old
 one has exited, and memory keeps serving meanwhile. Unset, no database or worker exists.
 With `OPENCODEX_QUOTA_SQLITE_AUTHORITY=1` as well (a second default-off switch, effective only with
-the first) the store is the read and write authority. The first authority start takes the complete
-JSON snapshot as authoritative: rows the JSON lacks are deleted from the store, and the first
-commit replaces the store whole and stamps the `authorityImported` marker. From then on only the
-store is read and a changed JSON is ignored unless `requestQuotaReimportFromLegacyJson` asks for
-a re-import. The JSON is never written, deleted or archived afterwards; it is the rollback copy,
-and a rollback image starts from that older file. Until the store is read and the process's first
-whole-state commit is acknowledged, `getMainAccountHardLockStatus` reports the existing blocked
-state, so routes a hard lock governs are held rather than admitted on missing evidence. Unsetting
-the authority switch exports a marked store with a newer commit than the JSON's last write to the
-JSON atomically before the JSON is read (an unreadable store holds those routes until a fresh main
-observation), and with the store on a shutdown flush that is not acknowledged within two seconds,
-or whose commit failed, rejects and is logged. Hydration retries an I/O failure (at most once a second) and merges the late read beneath live
+the first) the store is the read and write authority, and ownership moves between the two stores
+through a durable handoff, never by timestamps. A sidecar `codex-quota-handoff.json`
+(`{owner, epoch}`, written with fsync of the file and its directory) names the owner, and the store's
+`meta.handoff` row repeats it from inside the commit. While the owner is not `sqlite`, an authority
+start imports the complete JSON exactly once (rows the JSON lacks are removed; the first commit
+replaces the store whole and records `sqlite:<epoch>`), and the sidecar flips to `sqlite` only after
+that commit is acknowledged, so a crash before it imports again and after it never. The JSON is
+never written afterwards. Starting with authority off while the owner is `sqlite` exports the
+committed store to the JSON once, then flips the sidecar to `json` and mirrors it in meta; the next
+authority start imports the JSON written since. `requestQuotaReimportFromLegacyJson` hands ownership
+back to the JSON the same way. A missing owner store or a failed export holds the hard-lock routes.
+Until the store is read and the process's first whole-state commit is acknowledged, inference
+admission and readiness are held (`src/lib/inference-hold.ts`; routes answer the retryable
+`server_restarting` 503) and `getMainAccountHardLockStatus` reports the existing blocked state.
+With the store on, a shutdown flush that is not acknowledged within two seconds, or whose commit
+failed, rejects and is logged. Hydration retries an I/O failure (at most once a second) and merges the late read beneath live
 updates, explicit clears and a main policy replaced meanwhile; no flush rewrites the JSON while it
 is unread. A clear-all and a queued flush never cross: the coalesced write slot belongs to one clear
 generation. Failed flushes retry with a capped backoff and the shutdown flush retries dirty state.

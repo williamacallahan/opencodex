@@ -580,7 +580,7 @@ describe("Codex quota SQLite authority", () => {
     observe(writer, 10, Date.now() - 4_000);
     await flushNow();
     expect(Object.keys(snapshot()).sort()).toEqual(["pool-a", "pool-h"]);
-    expect(storeRows("SELECT 1 FROM meta WHERE name = 'authorityImported'")).toHaveLength(1);
+    expect(storeRows<{ value: string }>("SELECT value FROM meta WHERE name = 'handoff'")[0]?.value).toMatch(/^sqlite:/);
   });
 
   test("once marked, a changed JSON is ignored unless a re-import is explicitly requested", async () => {
@@ -697,9 +697,9 @@ describe("Codex quota SQLite authority", () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: storeValue });
     await flushNow();
     expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(jsonValue);
-    // The JSON's last write is older than the store's last commit.
-    const past = new Date(Date.now() - 60_000);
-    utimesSync(join(home, FILE), past, past);
+    // A clock step or a restored file must not matter: the handoff, not any timestamp, decides.
+    const future = new Date(Date.now() + 3_600_000);
+    utimesSync(join(home, FILE), future, future);
     restartQuotaCacheForTests();
     delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
   }
@@ -710,15 +710,52 @@ describe("Codex quota SQLite authority", () => {
     expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(10);
   });
 
-  test("the export also runs with every switch unset, and never overwrites a JSON written after the store's last commit", async () => {
+  test("the export runs exactly once; a later JSON edit by a rolled-back image is imported exactly once on re-enable", async () => {
     await authorityRunThatMovedPast(42, 10);
-    delete process.env.OPENCODEX_QUOTA_SQLITE;
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+    expect(storeRows<{ value: string }>("SELECT value FROM meta WHERE name = 'handoff'")[0]?.value).toMatch(/^json:/);
     restartQuotaCacheForTests();
-    const future = new Date(Date.now() + 60_000);
+    // The rolled-back image writes its own newer state to the JSON; a second start with authority off keeps it.
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 55, updatedAt: Date.now() } } }));
-    utimesSync(join(home, FILE), future, future);
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(55);
+    restartQuotaCacheForTests();
+    authority();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(55);
+    await flushNow();
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(55);
+    // Owned by SQLite now: a JSON edit is ignored, whatever its timestamp.
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 99, updatedAt: Date.now() } } }));
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(55);
+  });
+
+  test("a crash before the import commit is acknowledged imports again; after it, never", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    // Restart without letting the commit settle: no sidecar yet, so the JSON is still the owner.
+    expect(existsSync(join(home, "codex-quota-handoff.json"))).toBe(false);
+    restartQuotaCacheForTests();
+    await settleQuotaPersistenceForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+  });
+
+  test("an explicit re-import goes through the handoff and imports the JSON once", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 7, updatedAt: Date.now() } } }));
+    requestQuotaReimportFromLegacyJson();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
+    await flushNow();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 8, updatedAt: Date.now() } } }));
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
   });
 
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {
