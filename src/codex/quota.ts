@@ -55,7 +55,8 @@ let pendingPersistFire: (() => void) | null = null;
 let persistStartedAt: number | null = null;
 /** The latest admitted snapshot write; settles even when admission times out. */
 let persistWrite: Promise<void> = Promise.resolve();
-let queuedPersist: (() => Promise<void>) | undefined;
+/** The coalesced write waiting for its turn; a slot belongs to one clear generation and never serves another. */
+let queuedPersist: { generation: number; run: () => Promise<void> } | undefined;
 /** Bumped by a full clear so a fired callback still waiting for ACL admission writes nothing. */
 let persistGeneration = 0;
 const CODEX_HEADER_PERSIST_TOUCH_INTERVAL_MS = 5 * 60_000;
@@ -1166,8 +1167,9 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
     // taken inside the callback, and a timed-out admission skips this best-effort write.
     const dir = getConfigDir();
     const generation = persistGeneration;
-    const alreadyQueued = queuedPersist !== undefined;
-    queuedPersist = () => {
+    // A slot left by an earlier clear generation is not shared: this write queues behind the wipe, not ahead of it.
+    const alreadyQueued = queuedPersist !== undefined && queuedPersist.generation === generation;
+    const run = () => {
       let capturedTouchDir = coalescedCodexTouchDir;
       let capturedTouchEpoch = coalescedCodexTouchEpoch;
       if (capturedTouchDir === dir) coalescedCodexTouchDir = null;
@@ -1196,7 +1198,8 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
         const changes = sqlite ? collectQuotaChanges() : undefined;
         const stored = changes && (changes.replaceAll || changes.quotaUpserts.length || changes.quotaDeletes.length || changes.sampleInserts.length || changes.sampleDeletes.length)
           ? runQuotaStoreRequest({ op: "commit", dir, changes }).catch((error: unknown) => {
-            shadowNeedsFullSync = true;
+            // A batch from before a clear says nothing about the shadow of the state that followed it.
+            if (generation === persistGeneration) shadowNeedsFullSync = true;
             throw error;
           })
           : undefined;
@@ -1215,10 +1218,12 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
         },
       );
     };
+    queuedPersist = { generation, run };
     if (!alreadyQueued) persistWrite = persistWrite.then(() => {
       const write = queuedPersist;
+      if (write?.generation !== generation) return;
       queuedPersist = undefined;
-      return write?.().then(() => { persistFailures = 0; });
+      return write.run().then(() => { persistFailures = 0; });
     }).catch((error) => {
       const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
       console.warn(`[codex-quota] quota snapshot persist failed: ${detail}`);
@@ -1390,6 +1395,7 @@ export function clearAccountQuota(accountId?: string): void {
   pendingPersistFire = null;
   persistStartedAt = null;
   persistGeneration += 1;
+  queuedPersist = undefined;
   lastPersistedContent = null;
   legacySnapshotStale = false;
   persistFailures = 0;

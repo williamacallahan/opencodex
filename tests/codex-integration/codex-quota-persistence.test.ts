@@ -453,6 +453,22 @@ describe("Codex quota SQLite store", () => {
     expect(percents("pool-h")).toEqual([]);
   });
 
+  test("a flush queued behind an in-flight one cannot run across a clear-all and have its new rows wiped", async () => {
+    setAccountQuotaFromParsed("pool-0", { weeklyPercent: 9 });
+    await flushNow();
+    expect(Object.keys(snapshot())).toEqual(["pool-0"]);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 1 });
+    advance(2_000);
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 2 });
+    advance(2_000);
+    clearAccountQuota();
+    setAccountQuotaFromParsed("pool-c", { weeklyPercent: 3 });
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    expect(Object.keys(snapshot())).toEqual(["pool-c"]);
+    expect(Object.keys(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas)).toEqual(["pool-c"]);
+  });
+
   test("eviction past 200 samples deletes the oldest rows", async () => {
     const writer = poolWriter("pool-h", "h");
     const base = Date.now() - 10_000;
