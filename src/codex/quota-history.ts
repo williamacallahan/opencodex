@@ -1,5 +1,5 @@
 import { isValidCodexAccountId } from "./account-id";
-import type { SampleKey, SampleRow } from "./quota-store";
+import type { SampleKey, SampleRow } from "./quota-sample-types";
 import type { PoolQuotaWriter } from "./quota-types";
 
 export const QUOTA_HISTORY_LIMITS = { perAccount: 200, accounts: 64, samples: 4096, bytes: 2 * 1024 * 1024, ageMs: 30 * 86400_000 } as const;

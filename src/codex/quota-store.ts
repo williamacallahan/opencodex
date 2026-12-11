@@ -13,8 +13,8 @@ const MIGRATED_USER_VERSION = 1;
 
 /** `quotaJson` and `mainPolicyJson` are independently nullable: the main policy evidence outlives the display row. */
 export interface QuotaRow { accountId: string; quotaJson: string | null; mainPolicyJson: string | null }
-export interface SampleKey { accountId: string; historyIdentity: string; observedAt: number; seq: number }
-export interface SampleRow extends SampleKey { source: string; credentialGeneration: number; windowsJson: string }
+import type { SampleKey, SampleRow } from "./quota-sample-types";
+export type { SampleKey, SampleRow } from "./quota-sample-types";
 export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; authorityImported?: true; committedAt?: number }
 export interface QuotaStoreChanges {
   /** Stamp that the legacy JSON has been taken as authoritative; it is never imported again unless explicitly requested. */
