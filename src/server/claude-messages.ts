@@ -62,6 +62,7 @@ import { claudeCodeForIngress } from "../claude/intercept/model-bindings";
 import { classifyInterceptClient } from "../claude/intercept/client-class";
 import { analyzeClaudeCompatibility, isClaudeCompatibilityMode } from "../claude/compatibility";
 import { carriesMessageThread, messageThreadUnsupportedResponse } from "../claude/message-threads";
+import { withoutWorkflowRelay } from "../claude/workflow-relay";
 import {
   applyReplayRefusalClientHeaders,
   carryReplayRefusal,
@@ -820,6 +821,8 @@ async function handleClaudeMessagesWithBudget(
   let internalBodyMutated = false;
   let cacheKeySource: ClaudeCacheKeySource = null;
   const claudeAgentId = claudeCodeAgentId(req.headers);
+  // The bridge, the direct lane and the token estimates all read the body through this one view.
+  const bridgeBody = (): unknown => withoutWorkflowRelay(anthropicBody, claudeAgentId !== undefined);
   const admission = logIds?.admission ?? ingress.admission;
   const alias = callerSessionAlias(req.headers, admission);
   let cacheAgentId = claudeAgentId;
@@ -1032,14 +1035,14 @@ async function handleClaudeMessagesWithBudget(
     }
     // On the direct lane the core receives only the request settings; the conversation is
     // already decoded into the IR. Without a plan the translation below runs as before.
-    directPlan = ingress.hybridMessages ? undefined : planMessagesAntigravityDirect(anthropicBody, cc, config, translatorBudget, cacheAgentId);
+    directPlan = ingress.hybridMessages ? undefined : planMessagesAntigravityDirect(bridgeBody(), cc, config, translatorBudget, cacheAgentId);
     let translation = directPlan && {
       body: directPlan.settingsBody,
       cacheKeySource: directPlan.cacheKeySource,
       nativeReasoningReplay: directPlan.conversation.nativeReasoningReplay,
     };
     try {
-      translation ??= messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
+      translation ??= messagesToResponsesTranslation(bridgeBody(), cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
     } catch (err) {
       // A native Messages route can discard an undecodable proxy envelope. Keep the
       // original error for any route that ultimately translates to Responses.
@@ -1047,7 +1050,7 @@ async function handleClaudeMessagesWithBudget(
         || !isRec(anthropicBody)) throw err;
       const projected = nativeAnthropicProjection(anthropicBody, translatorBudget);
       if (projected === anthropicBody) throw err;
-      translation = messagesToResponsesTranslation(projected, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
+      translation = messagesToResponsesTranslation(withoutWorkflowRelay(projected, claudeAgentId !== undefined), cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
       nativeProjectionOnlyError = err;
     }
     internalBody = translation.body;
@@ -1112,7 +1115,7 @@ async function handleClaudeMessagesWithBudget(
     const thinking = claudeThinkingProjection();
     const key = `${thinking.text}|${thinking.signature}|${thinking.redacted}`;
     if (requestTokenFloor === undefined || requestTokenFloorKey !== key) {
-      requestTokenFloor = estimateClaudeRequestTokens(anthropicBody as Rec, requestedModel, thinking, sizes);
+      requestTokenFloor = estimateClaudeRequestTokens(bridgeBody() as Rec, requestedModel, thinking, sizes);
       requestTokenFloorKey = key;
     }
     return requestTokenFloor;
@@ -1126,7 +1129,7 @@ async function handleClaudeMessagesWithBudget(
     translatorBudget.releaseRetained(directSettingsBodyBytes, { kind: "request_copies" });
     directSettingsBodyBytes = 0;
     try {
-      const translation = messagesToResponsesTranslation(anthropicBody, cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
+      const translation = messagesToResponsesTranslation(bridgeBody(), cc, translatorBudget, cacheAgentId, servedCacheGroup?.cacheKey);
       internalBody = translation.body;
       if (fastRow) internalBody.service_tier = "priority";
       if (internalBody.stream !== true) internalBody.stream = true;
@@ -1168,7 +1171,7 @@ async function handleClaudeMessagesWithBudget(
     logCtx.routeDecision = route.routeDecision;
     settledRoute = route;
     // Before any route-specific shaping, so a request that leaves the lane is shaped as the bridge's.
-    if (directPlan && !messagesDirectPlanHolds(directPlan, route, anthropicBody as Rec, config)) directLeaveError = leaveDirectPlan();
+    if (directPlan && !messagesDirectPlanHolds(directPlan, route, bridgeBody() as Rec, config)) directLeaveError = leaveDirectPlan();
     if (directEncodersApply(config, route)) {
       clientEncoder = { protocol: "messages", stream, model: clientFacingModelText(clientModelLabel), inputTokenFloor: claudeRequestTokenFloor() };
     }
@@ -1589,7 +1592,7 @@ async function handleClaudeMessagesWithBudget(
     clientModelLabel,
     ...(clientEncoder ? { clientEncoder } : {}),
     ...(directRoute && directPlan
-      ? { directRequest: messagesDirectRequestOption(directPlan, anthropicBody, cc, translatorBudget) }
+      ? { directRequest: messagesDirectRequestOption(directPlan, bridgeBody(), cc, translatorBudget) }
       : {}),
   }).finally(() => {
     if (internalBodyBytes > 0) { translatorBudget.releaseRetained(internalBodyBytes, { kind: "request_copies" }); internalBodyBytes = 0; }
@@ -1983,7 +1986,7 @@ async function handleClaudeCountTokensInner(
     // the same unserialized content that turn's `message_start` floor does. Counting the raw
     // caller body instead reported replayed thinking this route never sends (#4857 family).
     const inputTokens = estimateClaudeRequestTokens(
-      nativeCountBody ?? raw,
+      nativeCountBody ?? withoutWorkflowRelay(raw, claudeCodeAgentId(req.headers) !== undefined),
       model,
       thinkingProjectionForPreview(config, model),
     );

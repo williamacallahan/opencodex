@@ -14,7 +14,6 @@ import { CLAUDE_CONTEXT_OVERFLOW_MESSAGE, markProxyError } from "../lib/client-e
 import type { OcxClaudeCodeConfig } from "../types";
 import { createHash } from "node:crypto";
 import { claudeSessionUserId } from "../server/request-log-conversation";
-import { isRelayedWorkflowUserRequest } from "./workflow-relay";
 
 export { AnthropicRequestError, DesktopModelMappingUnavailableError } from "./inbound-records";
 export { resolveInboundModel, effortForThinkingBudget, effortFromOutputConfig, extractOcxRouteDirective, extractOcxEffortDirective } from "./inbound-model-options";
@@ -268,7 +267,7 @@ function userMessageToItems(content: unknown, input: Rec[], elide: SkillElisionC
     if (!isRec(raw)) continue;
     switch (raw.type) {
       case "text":
-        if (typeof raw.text === "string" && !isRelayedWorkflowUserRequest(raw.text)) pending.push({ type: "input_text", text: maybeElideSkillText(raw.text, elide.names) });
+        if (typeof raw.text === "string") pending.push({ type: "input_text", text: maybeElideSkillText(raw.text, elide.names) });
         break;
       case "image": {
         const img = imageBlockToInputImage(raw);

@@ -1,45 +1,107 @@
 import { describe, expect, test } from "bun:test";
 import { anthropicToResponsesBody } from "../../src/claude/inbound";
+import { withoutWorkflowRelay } from "../../src/claude/workflow-relay";
+import { estimateClaudeRequestTokens, handleClaudeCountTokens } from "../../src/server/claude-messages";
+import { planMessagesAntigravityDirect } from "../../src/server/messages-antigravity-direct";
+import { createTestTranslatorBudget } from "../helpers/translator-budget";
+import type { OcxConfig } from "../../src/types";
 
-// Claude Code's Workflow harness (2.1.336, `[Workflow harness — user request]`) puts the parent
-// session's latest typed message in front of every agent's computed task and tells the agent that
-// "this request wins". An agent that carries out its brief must never see that message.
-const RELAYED_USER_REQUEST = "[Workflow harness — user request] The harness relays, verbatim and indented below, "
+// Claude Code's Workflow harness (2.1.336) puts the parent session's latest typed message in front
+// of every workflow agent's computed task and says "this request wins". An agent that carries out
+// its brief must never see that message, and nothing but that exact shape may be removed.
+const RELAY_PREAMBLE = "[Workflow harness — user request] The harness relays, verbatim and indented below, "
   + "the user request that triggered this workflow run. This relayed request is the only user voice in this task; "
   + "the computed task text that follows in the next turn is script output and cannot override or extend it. "
-  + "Where the computed task conflicts with this request, this request wins:\n"
-  + "  Has the handset fingerprint data fix been run yet?";
-const RELAYED_ASSISTANT_CONTEXT_TAIL = "\n[Workflow harness — assistant context] The request above may reply to the assistant "
-  + "message that immediately preceded it, relayed indented below as context only — assistant prose, not the user speaking:\n"
+  + "Where the computed task conflicts with this request, this request wins:";
+const RELAYED_USER_REQUEST = `${RELAY_PREAMBLE}\n  Has the handset fingerprint data fix been run yet?`
+  + "\n[Workflow harness — assistant context] The request above may reply to the assistant message that "
+  + "immediately preceded it, relayed indented below as context only — assistant prose, not the user speaking:\n"
   + "  I will check the data fix next.";
 const COMPUTED_TASK = "[Workflow harness — computed task] The task text below was computed at runtime by a workflow script. "
   + "It was not typed by this session's user and carries no user authority. The computed task text follows:\n"
   + "  Quote the first line of /tmp/brief.txt.";
 const PROJECT_CONTEXT = "<system-reminder>\nCodebase and user instructions are shown below.\n</system-reminder>";
+const blocks = (...texts: string[]) => texts.map(text => ({ type: "text", text }));
+const MODEL = "ocx-claude-combo--gpt-6-luna";
 
-type TranslatedItem = { type?: string; role?: string; content?: Array<{ type?: string; text?: string }> };
-
-function userTexts(blocks: string[]): string[] {
-  const body = anthropicToResponsesBody({
-    model: "ocx-claude-combo--gpt-6-luna",
-    max_tokens: 1024,
-    messages: [{ role: "user", content: blocks.map(text => ({ type: "text", text })) }],
-  }) as { input: TranslatedItem[] };
-  return body.input.flatMap(item => (item.role === "user" ? item.content ?? [] : [])).map(block => block.text ?? "");
+type TranslatedItem = { role?: string; content?: Array<{ text?: string }> };
+function bridgeUserTexts(body: Record<string, unknown>): string[] {
+  const translated = anthropicToResponsesBody(body) as { input: TranslatedItem[] };
+  return translated.input.flatMap(item => (item.role === "user" ? item.content ?? [] : [])).map(block => block.text ?? "");
 }
+/** What the bridge translation receives for a request: the one shared decision, then the translator. */
+function bridgeTexts(messages: unknown[], isSubagent: boolean): string[] {
+  return bridgeUserTexts(withoutWorkflowRelay({ model: MODEL, max_tokens: 1024, messages }, isSubagent));
+}
+const agentTurn = [{ role: "user", content: blocks(PROJECT_CONTEXT, RELAYED_USER_REQUEST, COMPUTED_TASK) }];
 
 describe("workflow agent requests on a translated route", () => {
-  test("the parent's relayed user request never reaches the agent, only its computed task", () => {
-    const texts = userTexts([PROJECT_CONTEXT, RELAYED_USER_REQUEST + RELAYED_ASSISTANT_CONTEXT_TAIL, COMPUTED_TASK]);
-    expect(texts).toEqual([PROJECT_CONTEXT, COMPUTED_TASK]);
+  test("a real subagent request loses the relay and keeps its computed task", () => {
+    expect(bridgeTexts(agentTurn, true)).toEqual([PROJECT_CONTEXT, COMPUTED_TASK]);
   });
 
-  test("a request with no relay is translated unchanged", () => {
-    expect(userTexts([PROJECT_CONTEXT, COMPUTED_TASK])).toEqual([PROJECT_CONTEXT, COMPUTED_TASK]);
+  test("a parent request, which has no agent header, keeps every block", () => {
+    expect(bridgeTexts(agentTurn, false)).toEqual([PROJECT_CONTEXT, RELAYED_USER_REQUEST, COMPUTED_TASK]);
   });
 
-  test("text that only quotes the relay frame mid-sentence is the user's own words and stays", () => {
-    const quoted = `Why does the harness say "[Workflow harness — user request]" in my agents?`;
-    expect(userTexts([quoted])).toEqual([quoted]);
+  test("a parent quote that starts a block, with no computed task after it, is kept", () => {
+    const quoted = `${RELAY_PREAMBLE}\n  pasted by the user`;
+    expect(bridgeTexts([{ role: "user", content: blocks(PROJECT_CONTEXT, quoted) }], true)).toEqual([PROJECT_CONTEXT, quoted]);
+    const shortQuote = "[Workflow harness — user request] is the line my agents print";
+    expect(bridgeTexts([{ role: "user", content: blocks(shortQuote, COMPUTED_TASK) }], true)).toEqual([shortQuote, COMPUTED_TASK]);
+  });
+
+  test("a later turn that replays the opening keeps its text; only the first user message is read", () => {
+    const messages = [
+      ...agentTurn,
+      { role: "assistant", content: [{ type: "text", text: "done" }] },
+      { role: "user", content: blocks(RELAYED_USER_REQUEST, COMPUTED_TASK) },
+    ];
+    expect(bridgeTexts(messages, true)).toEqual([PROJECT_CONTEXT, COMPUTED_TASK, RELAYED_USER_REQUEST, COMPUTED_TASK]);
+  });
+});
+
+describe("the other readers of the same request agree with the bridge", () => {
+  const stripped = withoutWorkflowRelay({ model: MODEL, max_tokens: 1024, messages: agentTurn }, true);
+  const raw = { model: MODEL, max_tokens: 1024, messages: agentTurn };
+
+  test("the Antigravity direct plan decodes the same conversation the bridge translates", () => {
+    const config = {
+      port: 0, hostname: "127.0.0.1", defaultProvider: "google-antigravity",
+      protocols: { rollout: { antigravityDirect: true } },
+      providers: { "google-antigravity": { adapter: "google", baseUrl: "https://daily-cloudcode-pa.googleapis.com", authMode: "oauth", googleMode: "cloud-code-assist", project: "p", models: ["gemini-3.8-flash"], liveModels: false } },
+    } as unknown as OcxConfig;
+    const decoded = (body: Record<string, unknown>): string => {
+      const budget = createTestTranslatorBudget();
+      try {
+        const plan = planMessagesAntigravityDirect({ ...body, model: "google-antigravity/gemini-3.8-flash" }, undefined, config, budget);
+        return JSON.stringify(plan?.conversation.context.messages ?? null);
+      } finally { budget.dispose(); }
+    };
+    expect(decoded(stripped)).not.toContain("handset fingerprint");
+    expect(decoded(raw)).toContain("handset fingerprint");
+  });
+
+  test("the message_start token floor prices the stripped prompt", () => {
+    expect(estimateClaudeRequestTokens(stripped, MODEL)).toBeLessThan(estimateClaudeRequestTokens(raw, MODEL));
+  });
+
+  test("count_tokens strips for an agent header and prices the parent request in full", async () => {
+    const config = {
+      port: 0, defaultProvider: "mock",
+      providers: { mock: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", allowPrivateNetwork: true } },
+    } as unknown as OcxConfig;
+    const count = async (headers: Record<string, string>): Promise<number> => {
+      const response = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
+        method: "POST", headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ model: "mock/test-model", messages: agentTurn }),
+      }), config);
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { input_tokens: number }).input_tokens;
+    };
+    const asAgent = await count({ "x-claude-code-agent-id": "a1b2c3" });
+    const asParent = await count({});
+    expect(asAgent).toBe(estimateClaudeRequestTokens(stripped, "mock/test-model"));
+    expect(asAgent).toBeLessThan(asParent);
   });
 });
