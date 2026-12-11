@@ -524,6 +524,10 @@ export function setAccountQuotaFromParsed(
       ? mainPolicyQuota.quota
       : undefined;
     mainPolicyTouched = true;
+    if (policyQuota) {
+      mainAbsenceBeforeHydration.short = policyQuota.shortWindowAbsent === true || (mainAbsenceBeforeHydration.short && !snapshotHasShort(policyQuota));
+      mainAbsenceBeforeHydration.monthly = policyQuota.monthlyWindowAbsent === true || (mainAbsenceBeforeHydration.monthly && !snapshotHasMonthly(policyQuota));
+    }
     mainPolicyQuota = mainWriter && (policyQuota || policyExisting)
       ? {
         identityKey: mainWriter.identityKey,
@@ -534,7 +538,7 @@ export function setAccountQuotaFromParsed(
       : null;
     // A hold left by an unreadable store lifts only on complete main-window evidence: a partial reading
     // could hide a window that is still blocking.
-    if (quotaEvidenceHold && mainWriter && policyQuota && mainPolicyQuota && completeMainWindowEvidence(mainPolicyQuota.quota)) quotaEvidenceHold = false;
+    if (quotaEvidenceHold && mainWriter && policyQuota && mainPolicyQuota && completeMainWindowEvidence(policyQuota)) quotaEvidenceHold = false;
   }
   const policyForSignature = isMain ? mainPolicyQuota : null;
   const previousPolicy = isMain ? previousPolicyBeforeSet : null;
@@ -1231,12 +1235,18 @@ export function requestQuotaReimportFromLegacyJson(): void {
  */
 const clearedBeforeHydration = new Set<string>();
 let rosterBeforeHydration: ReadonlySet<string> | null = null;
-/** Both governing windows carry a valid reading (or the monthly-only plan's single proven window). */
-function completeMainWindowEvidence(quota: StoredAccountQuota): boolean {
+/**
+ * The fresh observation itself carries the governing windows: a valid weekly and either a valid short
+ * reading or the explicit absence of a short window (or the monthly-only plan's single proven window).
+ * Windows merged in from earlier or stale evidence are not proof.
+ */
+function completeMainWindowEvidence(observation: MainPolicyQuotaObservation): boolean {
   const valid = (percent: number | undefined) => typeof percent === "number" && Number.isFinite(percent) && percent >= 0 && percent <= 100;
-  if (quota.monthlyIsPrimaryWindow === true) return valid(quota.monthlyPercent);
-  return valid(quota.shortPercent) && valid(quota.weeklyPercent);
+  if (observation.monthlyIsPrimaryWindow === true) return valid(observation.monthlyPercent);
+  return valid(observation.weeklyPercent) && (valid(observation.shortPercent) || observation.shortWindowAbsent === true);
 }
+/** Short or monthly absence a live main observation proved while the disk read was pending; the late read must not undo it. */
+const mainAbsenceBeforeHydration = { short: false, monthly: false };
 /** A live observation or clear replaced the main policy before the disk read: stale disk policy must not return. */
 let mainPolicyTouched = false;
 
@@ -1244,6 +1254,8 @@ function forgetPendingHydrationState(): void {
   clearedBeforeHydration.clear();
   rosterBeforeHydration = null;
   mainPolicyTouched = false;
+  mainAbsenceBeforeHydration.short = false;
+  mainAbsenceBeforeHydration.monthly = false;
 }
 
 /** Apply a legacy snapshot beneath whatever live state exists. */
@@ -1261,7 +1273,13 @@ function applyLegacyQuotaSnapshot(snapshot: QuotaDiskFile): void {
       // Live readings made while the read was pending replay over the hydrated policy: a partial one
       // updates its own windows and leaves a blocking window it did not measure in place.
       const { updatedAt, ...live } = mainPolicyQuota.quota;
-      mainPolicyQuota = { identityKey: hydrated.identityKey, quota: structuredClone(mergeAccountQuota(live, hydrated.quota, updatedAt, true)) };
+      // The live merge dropped the absence markers, so they are replayed or a retired window would return from disk.
+      const replayed: MainPolicyQuotaObservation = {
+        ...live,
+        ...(mainAbsenceBeforeHydration.short ? { shortWindowAbsent: true as const } : {}),
+        ...(mainAbsenceBeforeHydration.monthly ? { monthlyWindowAbsent: true as const } : {}),
+      };
+      mainPolicyQuota = { identityKey: hydrated.identityKey, quota: structuredClone(mergeAccountQuota(replayed, hydrated.quota, updatedAt, true)) };
     }
     // A live policy for another identity, or one cleared meanwhile (null), stands: it is newer than the disk.
   }

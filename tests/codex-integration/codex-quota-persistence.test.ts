@@ -871,6 +871,29 @@ describe("Codex quota SQLite authority", () => {
     warning.mockRestore();
   });
 
+  test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("a fresh short reading beside stale weekly evidence does not lift the hold; a weekly reading with the short window's explicit absence does", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    await authorityRunThatMovedPast(42, 10);
+    chmodSync(join(home, STORE), 0o000);
+    const cfg = { codexMainAccountHardLock: true };
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    observeMainQuotaIdentity("fixture-main-a");
+    const writer = captureMainQuotaWriter("fixture-main-a")!;
+    const reset = Date.now() / 1000 + 3_600;
+    const weekly = { weeklyPercent: 20, weeklyResetAt: reset };
+    setAccountQuotaFromParsed("__main__", weekly, undefined, writer, weekly);
+    const short = { shortPercent: 5, shortResetAt: reset, shortWindowSeconds: 18_000 };
+    setAccountQuotaFromParsed("__main__", short, undefined, writer, short);
+    // The merged policy now holds both windows, but the fresh reading carried only the short one.
+    expect(getMainPolicyQuota()?.weeklyPercent).toBe(20);
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    const noShort = { weeklyPercent: 21, weeklyResetAt: reset, shortWindowAbsent: true as const };
+    setAccountQuotaFromParsed("__main__", noShort, undefined, writer, noShort);
+    expect(getMainAccountHardLockStatus(cfg).state).not.toBe("blocked");
+    chmodSync(join(home, STORE), 0o600);
+    warning.mockRestore();
+  });
+
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {
     const warning = spyOn(console, "warn").mockImplementation(() => {});
     await authorityRunThatMovedPast(42, 10);
@@ -965,6 +988,26 @@ describe("Codex main policy under partial evidence", () => {
     expect(policy?.weeklyPercent).toBe(99);
     expect(policy?.shortPercent).toBe(6);
     expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true }).state).toBe("blocked");
+    warning.mockRestore();
+  });
+});
+
+describe("Codex main policy evidence that clears a hold", () => {
+  test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("a short window retired while the disk read was pending stays retired when the read replays", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    observeMainQuotaIdentity("fixture-main-a");
+    const writer = captureMainQuotaWriter("fixture-main-a")!;
+    const reset = Date.now() / 1000 + 3_600;
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {}, mainPolicyQuota: { identityKey: writer.identityKey, quota: {
+      weeklyPercent: 30, weeklyResetAt: reset, shortPercent: 99, shortResetAt: reset, shortWindowSeconds: 18_000, updatedAt: Date.now() } } }));
+    chmodSync(join(home, FILE), 0o000);
+    const noShort = { weeklyPercent: 31, weeklyResetAt: reset, shortWindowAbsent: true as const };
+    setAccountQuotaFromParsed("__main__", noShort, undefined, writer, noShort);
+    chmodSync(join(home, FILE), 0o644);
+    advance(1_000);
+    const policy = getMainPolicyQuota();
+    expect(policy?.weeklyPercent).toBe(31);
+    expect(policy?.shortPercent).toBeUndefined();
     warning.mockRestore();
   });
 });
