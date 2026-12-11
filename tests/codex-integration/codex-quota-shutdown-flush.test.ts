@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed } from "../../src/codex/quota";
 import { boundedSettle, runOptionalAsyncFlushHooks } from "../../src/lib/optional-shutdown-hooks";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { readQuotaStoreSnapshot } from "../helpers/quota-store-snapshot";
 
 const previousHome = process.env.OPENCODEX_HOME;
 let home: string;
@@ -28,9 +29,9 @@ describe("Codex quota snapshot at shutdown", () => {
   test("a snapshot still waiting on its debounce timer is on disk once the shutdown flush hooks settle", async () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 33 });
     // The 250 ms debounce has not fired, so nothing is written yet.
-    expect(existsSync(join(home, "codex-quota-cache.json"))).toBe(false);
+    expect(existsSync(join(home, "codex-quota.sqlite"))).toBe(false);
     await runOptionalAsyncFlushHooks();
-    const stored = JSON.parse(readFileSync(join(home, "codex-quota-cache.json"), "utf8")).quotas;
+    const stored = readQuotaStoreSnapshot(home).quotas;
     expect(stored["pool-a"].weeklyPercent).toBe(33);
   });
 

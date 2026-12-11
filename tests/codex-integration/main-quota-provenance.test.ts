@@ -2,7 +2,7 @@ import { capturePoolQuotaWriter, saveCodexAccountCredential, saveCodexAccountCre
 import { getAccountQuotaHistory, isValidWhamHistoryObservation, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAIN_CODEX_ACCOUNT_ID as MAIN } from "../../src/codex/account-id";
@@ -45,6 +45,7 @@ import { withNativeMainExclusiveClaim, withNativeMainSharedClaim } from "../../s
 import type { NativeProfileContext } from "../../src/codex/native-profile-store";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { readQuotaStoreSnapshot, writeQuotaStoreSnapshot } from "../helpers/quota-store-snapshot";
 import { INTERNAL_DEADLINE_MS, SPAWN_BUDGET_MS } from "../helpers/test-budget";
 
 const QUOTA_PROVENANCE_IMPORT_PROLOGUE = `
@@ -89,7 +90,7 @@ async function flushPersistence(): Promise<string> {
   pending.run();
   // The callback admits its write after any overlapping config-root ACL flight (#7815).
   await settleQuotaPersistenceForTests();
-  return readFileSync(join(testDir, "codex-quota-cache.json"), "utf8");
+  return JSON.stringify(readQuotaStoreSnapshot(testDir));
 }
 
 /** Bind a synthetic main identity and return its current generation-scoped quota writer. */
@@ -100,8 +101,10 @@ function writerFor(accountId = "fixture-main-a"): MainQuotaWriter {
   return writer;
 }
 
+/** A fixture for the next start: legacy JSON in a home without a store, replaced store rows once one exists. */
 function writeSnapshot(value: unknown): void {
-  writeFileSync(join(testDir, "codex-quota-cache.json"), JSON.stringify(value));
+  if (existsSync(join(testDir, "codex-quota.sqlite"))) writeQuotaStoreSnapshot(testDir, value as Parameters<typeof writeQuotaStoreSnapshot>[1]);
+  else writeFileSync(join(testDir, "codex-quota-cache.json"), JSON.stringify(value));
 }
 
 beforeEach(() => {
@@ -338,7 +341,7 @@ test("window replacement persists without carrying its proof into later partial 
   expect(JSON.parse(persisted).mainPolicyQuota.quota.weeklyPercent).toBe(35);
   expect(persisted).not.toContain("shortWindowAbsent");
   clearAccountQuota();
-  writeFileSync(join(testDir, "codex-quota-cache.json"), persisted);
+  writeSnapshot(JSON.parse(persisted));
   expect(getMainAccountHardLockStatus(cfg).state).toBe("ready");
   expect(getMainPolicyQuota()?.shortPercent).toBeUndefined();
   expect(getAccountQuota(MAIN)?.shortPercent).toBeUndefined();

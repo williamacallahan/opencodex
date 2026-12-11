@@ -10,6 +10,7 @@ import {
   parseUsageQuota, setAccountQuotaFromParsed, updateAccountQuota, type WhamUsageResponse,
 } from "../../src/codex/quota";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { removeQuotaStoreFiles } from "../helpers/quota-store-snapshot";
 
 let home: string;
 let previousHome: string | undefined;
@@ -314,6 +315,7 @@ describe("cold partial writers hydrate only the surviving legacy cache", () => {
 
 /** Write external disk input without priming either cache through a getter or setter. */
 function writeColdPolicy(fields: Record<string, unknown>) {
+  removeQuotaStoreFiles(home);
   clearAccountQuota();
   const writer = writerFor();
   const quota = { updatedAt: Date.now(), ...fields };
