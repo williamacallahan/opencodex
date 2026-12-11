@@ -1037,7 +1037,13 @@ function quotaSqliteEnabled(): boolean { return process.env.OPENCODEX_QUOTA_SQLI
  * write authority: startup reconciles it with the JSON snapshot, and the JSON is never written again.
  * It stays beside the store untouched as the rollback copy, so a rollback image starts from that older file.
  */
-function quotaSqliteAuthority(): boolean { return quotaSqliteEnabled() && process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY === "1"; }
+function quotaSqliteAuthority(): boolean { return quotaSqliteEnabled() && !authoritySuspended && process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY === "1"; }
+/**
+ * An operator export handed the data back to the JSON. This process then stops acting as the authority
+ * (it keeps the JSON warm and the store as a shadow) until a re-import, so the JSON a downgraded image
+ * reads is never stale.
+ */
+let authoritySuspended = false;
 
 /** The first whole-state commit of this process reached the store: until then its evidence is unconfirmed. */
 let startupCommitAcknowledged = false;
@@ -1219,14 +1225,57 @@ let hydrateFailures = 0;
 /** A plain read failure retries every second; consecutive failed exports back off from 1 s, doubling to a 4 s ceiling. */
 const hydrateBackoffMs = (): number => Math.min(4 * QUOTA_HYDRATE_RETRY_MS, QUOTA_HYDRATE_RETRY_MS * 2 ** Math.max(0, hydrateFailures - 1));
 
+export type QuotaHandoffAction = "export" | "reimport";
+export interface QuotaHandoffResult { action: QuotaHandoffAction; owner: QuotaHandoff["owner"]; epoch: number; changed: boolean }
+
 /**
- * Operator action: hand the data back to the JSON (as a rollback that edited it would), so the next
- * authority start imports it again, exactly once, through the same handoff.
+ * Operator action on the handoff, serialized behind every pending store write.
+ *
+ * `export` hands the data back to the JSON before a downgrade: an image from before the handoff ignores
+ * the sidecar and reads the JSON, which authority had left as a stale rollback copy. It writes the
+ * committed store to the JSON durably, flips the sidecar to `json`, and stops this process acting as the
+ * authority. `reimport` hands the JSON to the next authority start (as a rollback that edited it would),
+ * which then imports it exactly once, and drops this process's memory so that start is the next read.
  */
-export function requestQuotaReimportFromLegacyJson(): void {
+export function runQuotaHandoffAction(action: QuotaHandoffAction): Promise<QuotaHandoffResult> {
+  if (persistTimer) { clearTimeout(persistTimer); pendingPersistFire?.(); }
+  const run = persistWrite.then((): QuotaHandoffResult => (action === "export" ? exportStoreForDowngrade() : reimportFromLegacyJson()));
+  persistWrite = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function exportStoreForDowngrade(): QuotaHandoffResult {
+  if (!quotaSqliteEnabled()) throw new Error("the SQLite quota store is not enabled");
   const dir = getConfigDir();
-  writeHandoff(dir, "json", (readHandoff(dir)?.epoch ?? 0) + 1);
+  const stored = readQuotaStore(dir);
+  const handoff = reconcileHandoff(readHandoffSafely(dir), stored);
+  if (handoff?.owner !== "sqlite") {
+    authoritySuspended = true;
+    return { action: "export", owner: "json", epoch: handoff?.epoch ?? 0, changed: false };
+  }
+  if (!stored) throw new Error("the store that owns the data is missing");
+  const epoch = handoff.epoch + 1;
+  writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
+  writeHandoff(dir, "json", epoch);
+  try { recordQuotaStoreHandoff(dir, `json:${epoch}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
+  authoritySuspended = true;
+  handoffEpoch = epoch;
+  lastPersistedContent = null;
+  // The JSON writer is live again: the next commit replaces the shadow and rewrites the snapshot from memory.
+  shadowNeedsFullSync = true;
+  return { action: "export", owner: "json", epoch, changed: true };
+}
+
+function reimportFromLegacyJson(): QuotaHandoffResult {
+  const dir = getConfigDir();
+  let stored: QuotaStoreContents | undefined;
+  try { stored = readQuotaStore(dir); } catch { stored = undefined; }
+  const epoch = (reconcileHandoff(readHandoffSafely(dir), stored)?.epoch ?? 0) + 1;
+  writeHandoff(dir, "json", epoch);
+  try { recordQuotaStoreHandoff(dir, `json:${epoch}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
+  authoritySuspended = false;
   restartQuotaCacheForTests();
+  return { action: "reimport", owner: "json", epoch, changed: true };
 }
 
 /**
@@ -1588,6 +1637,7 @@ export function restartQuotaCacheForTests(): void {
   startupCommitAcknowledged = false;
   importHandoffPending = false;
   quotaEvidenceHold = false;
+  authoritySuspended = false;
   hydrateFailures = 0;
   hydrateRetryAt = 0;
   forgetPendingHydrationState();

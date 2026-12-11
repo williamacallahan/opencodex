@@ -11,7 +11,7 @@ import { inferenceGateStatus, inferenceRefused } from "../../src/server/lifecycl
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
 import { killQuotaStoreWorkerForTests, quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, getMainPolicyQuota, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, requestQuotaReimportFromLegacyJson, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, getMainPolicyQuota, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, restartQuotaCacheForTests, runQuotaHandoffAction, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -627,7 +627,7 @@ describe("Codex quota SQLite authority", () => {
     restartQuotaCacheForTests();
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
     expect(getAccountQuota("pool-b")?.weeklyPercent).toBe(8);
-    requestQuotaReimportFromLegacyJson();
+    await runQuotaHandoffAction("reimport");
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(99);
     expect(getAccountQuota("pool-b")).toBeNull();
     await flushNow();
@@ -784,7 +784,7 @@ describe("Codex quota SQLite authority", () => {
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
     await flushNow();
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 7, updatedAt: Date.now() } } }));
-    requestQuotaReimportFromLegacyJson();
+    await runQuotaHandoffAction("reimport");
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
     await flushNow();
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 8, updatedAt: Date.now() } } }));
@@ -892,6 +892,28 @@ describe("Codex quota SQLite authority", () => {
     expect(getMainAccountHardLockStatus(cfg).state).not.toBe("blocked");
     chmodSync(join(home, STORE), 0o600);
     warning.mockRestore();
+  });
+
+  test("an operator export hands the committed store to the JSON before a downgrade and the running process stops being the authority", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    const result = await runQuotaHandoffAction("export");
+    expect(result).toMatchObject({ action: "export", owner: "json", changed: true });
+    // The pending observation was committed first, then exported: an image that ignores the sidecar reads this.
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+    // No longer the authority: later observations keep the JSON current.
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 11 });
+    await flushNow();
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(11);
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(11);
+    // A repeated export has nothing left to hand over.
+    expect(await runQuotaHandoffAction("export")).toMatchObject({ owner: "json", changed: false });
+    // A restart is the next authority start; it leaves the export behind.
+    restartQuotaCacheForTests();
   });
 
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {
