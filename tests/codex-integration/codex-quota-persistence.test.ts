@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import * as nodeFs from "node:fs";
-import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
@@ -825,6 +825,27 @@ describe("Codex quota SQLite authority", () => {
     // the exported JSON and the flipped sidecar: two durable writes, each syncing file and directory
     expect(sync.mock.calls.length).toBeGreaterThanOrEqual(4);
     sync.mockRestore();
+  });
+
+  test("a missing database that owns the data keeps the routes held and is never replaced until it is readable", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    restartQuotaCacheForTests();
+    renameSync(join(home, STORE), join(home, `${STORE}.aside`));
+    expect(inferenceHoldActive()).toBe(true);
+    advance(5_000);
+    await settleQuotaPersistenceForTests();
+    advance(5_000);
+    expect(inferenceHoldActive()).toBe(true);
+    expect(existsSync(join(home, STORE))).toBe(false);
+    renameSync(join(home, `${STORE}.aside`), join(home, STORE));
+    advance(10_000);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+    warning.mockRestore();
   });
 
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {

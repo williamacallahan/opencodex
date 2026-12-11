@@ -1160,9 +1160,10 @@ function loadAuthoritativeQuotaState(dir: string): void {
   const handoff = reconcileHandoff(readHandoffSafely(dir), stored);
   handoffEpoch = handoff?.epoch ?? 0;
   if (handoff?.owner === "sqlite") {
-    // The store owns the data. If it has vanished the JSON is stale, so nothing is imported and the routes stay held.
-    if (stored) applyLegacyQuotaSnapshot(snapshotFromStore(stored));
-    else quotaEvidenceHold = true;
+    // The store owns the data. If it has vanished the JSON is stale: nothing is imported and nothing is
+    // written, so the failure keeps hydration retrying (and the routes held) until the owner is readable.
+    if (!stored) throw new Error("the quota store that owns the data is missing");
+    applyLegacyQuotaSnapshot(snapshotFromStore(stored));
     return;
   }
   const legacy = readLegacyQuotaSnapshot(join(dir, QUOTA_CACHE_FILENAME));
