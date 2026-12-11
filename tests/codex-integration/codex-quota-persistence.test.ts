@@ -8,7 +8,7 @@ import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetr
 import { inferenceHoldActive } from "../../src/lib/inference-hold";
 import { inferenceGateStatus, inferenceRefused } from "../../src/server/lifecycle";
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
-import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
+import { killQuotaStoreWorkerForTests, quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, getMainPolicyQuota, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, requestQuotaReimportFromLegacyJson, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
@@ -558,6 +558,38 @@ describe("Codex quota store worker", () => {
     await runQuotaStoreRequest({ op: "commit", dir: home, changes: empty });
     expect(quotaStoreWorkerStatsForTests().maxLive).toBe(1);
   });
+});
+
+describe("Codex quota store worker exit", () => {
+  const empty = { quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] };
+  const slowBatch = Array.from({ length: 3_000 }, (_, seq) => ({ accountId: "pool-a", historyIdentity: "x", observedAt: seq, seq, source: "wham", credentialGeneration: 1, windowsJson: "[]" }));
+
+  test("a worker that exits rejects every pending request, is forgotten, and the next request respawns one", async () => {
+    jest.useRealTimers();
+    try {
+      await runQuotaStoreRequest({ op: "commit", dir: home, changes: empty });
+      const inFlight = runQuotaStoreRequest({ op: "commit", dir: home, changes: { ...empty, replaceAll: true, sampleInserts: slowBatch } });
+      const settled = inFlight.then(() => "resolved", (error: Error) => error.message);
+      killQuotaStoreWorkerForTests();
+      expect(await settled).toContain("exited");
+      await runQuotaStoreRequest({ op: "commit", dir: home, changes: empty });
+      expect(quotaStoreWorkerStatsForTests().live).toBe(1);
+    } finally { jest.useFakeTimers(); }
+  });
+
+  test("a timed-out worker that never reports close does not wedge the next request", async () => {
+    jest.useRealTimers();
+    setQuotaStoreRequestTimeoutForTests(0);
+    try {
+      await expect(runQuotaStoreRequest({ op: "commit", dir: home, changes: { ...empty, replaceAll: true, sampleInserts: slowBatch } })).rejects.toThrow("timed out");
+    } finally { setQuotaStoreRequestTimeoutForTests(undefined); }
+    try {
+      await Promise.race([
+        runQuotaStoreRequest({ op: "commit", dir: home, changes: empty }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("next request wedged behind the retiring worker")), 8_000)),
+      ]);
+    } finally { jest.useFakeTimers(); }
+  }, 15_000);
 });
 
 describe("Codex quota SQLite authority", () => {

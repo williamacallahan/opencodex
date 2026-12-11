@@ -14,6 +14,8 @@ let requestTimeoutMs = 30_000;
 export function setQuotaStoreRequestTimeoutForTests(ms: number | undefined): void { requestTimeoutMs = ms ?? 30_000; }
 /** Test seam: how many workers have been alive at once (it must never exceed one). */
 export function quotaStoreWorkerStatsForTests(): { live: number; maxLive: number } { return { live, maxLive }; }
+/** Test seam: end the current worker as a crash would, without the request path knowing. */
+export function killQuotaStoreWorkerForTests(): void { const w = worker; if (w) { w.terminate(); workerEnded(w, new Error("quota store worker exited")); } }
 
 interface Pending { dir: string; resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 let worker: Worker | undefined;
@@ -24,16 +26,43 @@ let maxLive = 0;
 let nextId = 1;
 const pending = new Map<number, Pending>();
 
+/** A terminated worker that never reports `close` (Bun 1.4.4) must not hold the next spawn forever. */
+const RETIRE_GRACE_MS = 2_000;
+const retiredWorkers = new WeakSet<Worker>();
+
+/** Count a worker out exactly once, whichever of close, exit, error or the grace timer reports it first. */
+function markGone(dead: Worker): boolean {
+  if (retiredWorkers.has(dead)) return false;
+  retiredWorkers.add(dead);
+  live -= 1;
+  return true;
+}
+
+function rejectAllPending(reason: Error): void {
+  for (const [id, entry] of pending) { clearTimeout(entry.timer); pending.delete(id); entry.reject(reason); }
+}
+
 function dropWorker(reason: Error): void {
   const dead = worker;
   worker = undefined;
   if (dead) {
-    retiring = new Promise<void>((resolve) => {
-      dead.addEventListener("close", () => resolve(), { once: true });
-    }).then(() => { retiring = undefined; });
-    dead.terminate();
+    const gone = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, RETIRE_GRACE_MS);
+      dead.addEventListener("close", () => { clearTimeout(timer); resolve(); }, { once: true });
+    }).then(() => { markGone(dead); if (retiring === gone) retiring = undefined; });
+    retiring = gone;
+    try { dead.terminate(); } catch { /* already gone */ }
   }
-  for (const [id, entry] of pending) { clearTimeout(entry.timer); entry.reject(reason); pending.delete(id); }
+  rejectAllPending(reason);
+}
+
+/** The worker ended on its own (crash, exit, error): forget it so the next request spawns a fresh one. */
+function workerEnded(ended: Worker, reason: Error): void {
+  markGone(ended);
+  // A worker already replaced or dropped has nothing pending: its requests were rejected when it was dropped.
+  if (worker !== ended) return;
+  worker = undefined;
+  rejectAllPending(reason);
 }
 
 function ensureWorker(): Worker {
@@ -48,12 +77,12 @@ function ensureWorker(): Worker {
     else entry.reject(new Error(event.data.error));
   };
   spawned.onerror = (event) => { if (worker === spawned) dropWorker(new Error(event.message || "quota store worker failed")); };
+  spawned.addEventListener("close", () => workerEnded(spawned, new Error("quota store worker exited")), { once: true });
   // The database thread never keeps the process alive; shutdown waits for it only through the bounded flush.
   // Bun's Worker has unref(); its lib typings omit it.
   (spawned as Worker & { unref(): void }).unref();
   live += 1;
   maxLive = Math.max(maxLive, live);
-  spawned.addEventListener("close", () => { live -= 1; }, { once: true });
   worker = spawned;
   return spawned;
 }
