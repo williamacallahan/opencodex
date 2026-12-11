@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
 import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import { withConfigDirHardeningSettled } from "../config/paths";
+import { registerInferenceHold } from "../lib/inference-hold";
 import { boundedAcknowledge, boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import { redactSecretString } from "../lib/redact";
 import { captureConfigGeneration, type GenerationContext } from "../lib/state-store-sweeper";
@@ -1047,6 +1048,13 @@ export function quotaEvidenceReadyForAdmission(): boolean {
   if (!quotaSqliteAuthority()) return true;
   return diskHydrated && startupCommitAcknowledged;
 }
+
+/**
+ * With authority on, inference waits until the quota store is read and its first commit acknowledged:
+ * a main-bound turn released earlier can meet a real usage-limit refusal the held lock would have
+ * prevented. Evaluating it starts hydration, so readiness polling alone brings the store up.
+ */
+registerInferenceHold(() => quotaSqliteAuthority() && !quotaEvidenceReadyForAdmission());
 
 /** Config directories whose clear-all has not committed to the store yet. */
 const pendingClearDirs = new Set<string>();

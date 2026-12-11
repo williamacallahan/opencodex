@@ -66,6 +66,7 @@ import {
   registerDefaultAppOwnedMemoryStores,
   registerDefaultAppOwnedObservedBuffers,
 } from "../lib/app-owned-memory-stores";
+import { inferenceHoldActive } from "../lib/inference-hold";
 import { acquireServerBackgroundLifecycle } from "./background-lifecycle";
 import { startPackageRefresh, stopPackageRefresh } from "../update/refresh-scheduler";
 import { activateAdvisor } from "../lib/advisor-activation";
@@ -479,7 +480,7 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   // Drain and busy run BEFORE auth/origin checks: use the receiving listener's policy
   // (#1102), because shared public `config` could echo a rebinding origin on loopback.
   function drainingResponse(req: Request, policy: RequestPolicyView): Response {
-    if (!isDraining()) {
+    if (!isDraining() && !inferenceHoldActive()) {
       // Refused only because the usage ledger is unproved: not a restart, so no restart code, wording or replay marker.
       const status = usageLedgerAdmissionStatus();
       // A fenced ledger is terminal whatever its journal holds: no "retry" advice.

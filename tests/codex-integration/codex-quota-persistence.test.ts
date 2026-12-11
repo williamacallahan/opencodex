@@ -4,6 +4,8 @@ import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
+import { inferenceHoldActive } from "../../src/lib/inference-hold";
+import { inferenceGateStatus, inferenceRefused } from "../../src/server/lifecycle";
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
 import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
@@ -752,5 +754,39 @@ describe("Codex quota store shutdown flush", () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     await flushQuotaPersistence(2_000, true);
     expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+  });
+});
+
+describe("Codex quota store readiness", () => {
+  beforeEach(() => { restartQuotaCacheForTests(); });
+  test("with authority on, inference is held and readiness pending until the first commit is acknowledged", async () => {
+    process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1";
+    expect(inferenceHoldActive()).toBe(true);
+    expect(inferenceRefused()).toBe(true);
+    expect(inferenceGateStatus()).toBe("pending");
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+  });
+
+  test("an unreadable store keeps the hold until a read and commit succeed", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1";
+    mkdirSync(join(home, STORE));
+    expect(inferenceHoldActive()).toBe(true);
+    advance(3_000);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(true);
+    rmdirSync(join(home, STORE));
+    advance(5_000);
+    // The poll that finds the store readable starts its first commit; the hold lifts once that is acknowledged.
+    expect(inferenceHoldActive()).toBe(true);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+    warning.mockRestore();
+  });
+
+  test("with the authority switch unset nothing holds inference", () => {
+    delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
+    expect(inferenceHoldActive()).toBe(false);
   });
 });
