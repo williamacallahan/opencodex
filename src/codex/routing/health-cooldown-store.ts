@@ -222,6 +222,8 @@ class CodexHealthCooldownStore {
   private revision = 0;
   private asyncWriteChain: Promise<void> = Promise.resolve();
   private asyncFlushQueued = false;
+  /** Set by the shutdown flush, which must write every deferred advance. */
+  private shuttingDown = false;
 
   hasAnyPersistedRows(): boolean {
     if (this.persistedKeys.size > 0) return true;
@@ -274,12 +276,16 @@ class CodexHealthCooldownStore {
     (this.timer as { unref?: () => void }).unref?.();
   }
 
-  private maybeDeferReserveSuccessTouch(accountId: string, scope: CodexQuotaScope, key: string): boolean {
-    if (scope !== "reserve" || this.dirty.has(key) || this.tombstones.has(key) || this.clearedAccounts.has(accountId)) {
-      return false;
-    }
-    const liveRow = this.boundMaps?.scoped.get(accountId)?.get(scope);
-    if (!isMinorReserveSuccessAdvance(this.persistedRows.get(key), liveRow, scope, Date.now())) return false;
+  /** True when the live row differs from the persisted one only by a minor `reserveSuccess.at` advance. */
+  private isDeferrableReserveTouch(key: string, now: number): boolean {
+    const parsed = parseStoreKey(key);
+    if (parsed?.kind !== "scoped" || this.clearedAccounts.has(parsed.accountId)) return false;
+    const liveRow = this.boundMaps?.scoped.get(parsed.accountId)?.get(parsed.scope);
+    return isMinorReserveSuccessAdvance(this.persistedRows.get(key), liveRow, parsed.scope, now);
+  }
+
+  private maybeDeferReserveSuccessTouch(key: string): boolean {
+    if (this.dirty.has(key) || this.tombstones.has(key) || !this.isDeferrableReserveTouch(key, Date.now())) return false;
     this.deferredReserveTouches.add(key);
     return true;
   }
@@ -308,7 +314,7 @@ class CodexHealthCooldownStore {
 
   markScopedDirty(accountId: string, scope: CodexQuotaScope): void {
     const key = scopedStoreKey(accountId, scope);
-    if (this.maybeDeferReserveSuccessTouch(accountId, scope, key)) return;
+    if (this.maybeDeferReserveSuccessTouch(key)) return;
     this.deferredReserveTouches.delete(key);
     this.dirty.add(key);
     this.revision += 1;
@@ -317,7 +323,7 @@ class CodexHealthCooldownStore {
 
   markScopedReplaced(accountId: string, scope: CodexQuotaScope): void {
     const key = scopedStoreKey(accountId, scope);
-    if (this.maybeDeferReserveSuccessTouch(accountId, scope, key)) return;
+    if (this.maybeDeferReserveSuccessTouch(key)) return;
     this.deferredReserveTouches.delete(key);
     this.tombstones.add(key);
     this.dirty.add(key);
@@ -394,14 +400,26 @@ class CodexHealthCooldownStore {
           const deferredSnap = new Set(this.deferredReserveTouches);
           const tombstonesSnap = new Set(this.tombstones);
           const clearedSnap = new Set(this.clearedAccounts);
+          const now = Date.now();
+          // A probe lease marks its Reserve row dirty by moving lastProbeAt, and its release restores it.
+          // A row left differing only by a minor success-time advance is deferred like an unmarked touch.
+          for (const key of dirtySnap) {
+            if (this.shuttingDown || !this.isDeferrableReserveTouch(key, now)) continue;
+            dirtySnap.delete(key); tombstonesSnap.delete(key);
+            deferredSnap.add(key); this.deferredReserveTouches.add(key);
+          }
           const { rows: file, raw } = await readStoredRowsAsync(path);
           if (generation !== this.writeGeneration) return;
-          const out = mergeCooldownRows(
-            file, Date.now(), dirtySnap, deferredSnap, tombstonesSnap, clearedSnap, maps.upstream, maps.scoped,
+          const unchanged = (text: string) => raw === text || (raw === undefined && text === "{}");
+          const merge = (deferred: ReadonlySet<string>) => mergeCooldownRows(
+            file, now, dirtySnap, deferred, tombstonesSnap, clearedSnap, maps.upstream, maps.scoped,
           );
+          // Deferred advances ride along with a real change but never cause a write on their own.
+          const onlyDeferred = deferredSnap.size > 0 && unchanged(JSON.stringify(merge(new Set())));
+          const out = merge(deferredSnap);
           const serialized = JSON.stringify(out);
           let committed = true;
-          if (raw !== serialized && !(raw === undefined && serialized === "{}")) {
+          if (!onlyDeferred && !unchanged(serialized)) {
             await mkdir(dir, { recursive: true });
             committed = false;
             await atomicWriteFileAsync(path, serialized, undefined, undefined, {
@@ -411,13 +429,15 @@ class CodexHealthCooldownStore {
             });
           }
           if (!committed || generation !== this.writeGeneration) return;
-          this.recordPersistedSnapshot(out);
-          for (const key of deferredSnap) {
-            const parsed = parseStoreKey(key);
-            const liveAt = parsed?.kind === "scoped"
-              ? maps.scoped.get(parsed.accountId)?.get(parsed.scope)?.reserveSuccess?.at
-              : undefined;
-            if (liveAt === out[key]?.reserveSuccess?.at) this.deferredReserveTouches.delete(key);
+          if (!onlyDeferred) {
+            this.recordPersistedSnapshot(out);
+            for (const key of deferredSnap) {
+              const parsed = parseStoreKey(key);
+              const liveAt = parsed?.kind === "scoped"
+                ? maps.scoped.get(parsed.accountId)?.get(parsed.scope)?.reserveSuccess?.at
+                : undefined;
+              if (liveAt === out[key]?.reserveSuccess?.at) this.deferredReserveTouches.delete(key);
+            }
           }
           if (this.revision === snapshotRevision) {
             this.dirty.clear(); this.tombstones.clear(); this.clearedAccounts.clear();
@@ -440,7 +460,8 @@ class CodexHealthCooldownStore {
   flushAsyncForShutdown(): Promise<void> {
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     this.promoteDeferredReserveTouches();
-    return this.flushAsync();
+    this.shuttingDown = true;
+    return this.flushAsync().finally(() => { this.shuttingDown = false; });
   }
 
   flush(upstream: UpstreamMap, scoped: ScopedMap): boolean {

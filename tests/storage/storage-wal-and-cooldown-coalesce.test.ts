@@ -10,6 +10,8 @@ import {
   flushCodexHealthCooldowns,
   noteScopedCodexSuccess,
   reloadCodexHealthCooldownsForTests,
+  scopedHealthFor,
+  setScopedHealth,
 } from "../../src/codex/routing/health-store";
 import {
   cancelPendingAccountQuotaPersist,
@@ -116,6 +118,39 @@ describe("Codex health cooldown async persistence and reserveSuccess coalescing"
     expect((await settleBackgroundWork({ timeoutMs: 5_000 })).settled).toBe(true);
     expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBeGreaterThanOrEqual(1);
     expect(JSON.parse(readFileSync(cooldownPath, "utf8"))[key].reserveSuccess.at).toBe(tLater);
+  }, 10_000);
+
+  test("does not rewrite when a probe lease moved lastProbeAt and restored it before the flush", async () => {
+    const now = Date.now();
+    const t0 = now - 20 * 60_000;
+    const accountId = "seat-reserve-lease-revert";
+    const credGen = saveCodexAccountCredential(accountId, {
+      accessToken: "fixture-codex-access",
+      refreshToken: "fixture-codex-refresh",
+      expiresAt: now + 3_600_000,
+      chatgptAccountId: accountId,
+    });
+    noteScopedCodexSuccess(accountId, "reserve", t0, credGen);
+    expect(flushCodexHealthCooldowns()).toBe(true);
+    const cooldownPath = join(home, "codex-health-cooldowns.json");
+    const initialIno = statSync(cooldownPath).ino;
+    const key = `s\0${accountId}\0reserve`;
+
+    // A probe lease sets lastProbeAt (a real change that marks the row dirty) and its release
+    // restores the prior value, leaving only the Reserve success time advanced at flush time.
+    const persisted = scopedHealthFor(accountId, "reserve")!;
+    resetRuntimeTelemetryForTests();
+    setScopedHealth(accountId, "reserve", { ...persisted, lastProbeAt: now });
+    setScopedHealth(accountId, "reserve", persisted);
+    noteScopedCodexSuccess(accountId, "reserve", t0 + 10_000, credGen);
+    await new Promise(resolve => setTimeout(resolve, 1_150));
+    expect((await settleBackgroundWork({ timeoutMs: 5_000 })).settled).toBe(true);
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBe(0);
+    expect(statSync(cooldownPath).ino).toBe(initialIno);
+
+    // The deferred advance is still saved by the clean shutdown flush.
+    await runOptionalAsyncFlushHooks();
+    expect(JSON.parse(readFileSync(cooldownPath, "utf8"))[key].reserveSuccess.at).toBe(t0 + 10_000);
   }, 10_000);
 });
 
