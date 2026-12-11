@@ -304,7 +304,7 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
     expect(JSON.stringify(calls[0]!.body)).toContain(FERNET_TASK);
   });
 
-  test("still blocks Fernet spawn when canonical OpenAI target is disabled or metered without consent", async () => {
+  test("still blocks Fernet spawn when canonical OpenAI target is disabled", async () => {
     const disabledCfg = makeConfig();
     disabledCfg.providers.openai!.disabled = true;
     const input = agentMessage([
@@ -314,14 +314,6 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
     const resDisabled = await postResponses(disabledCfg, { input, stream: false }, codexHeaders("acct-caller"));
     expect(resDisabled.status).toBe(409);
     expect(resDisabled.headers.get("x-should-retry")).toBe("false");
-    expect(calls).toEqual([]);
-
-    const meteredCfg = makeConfig([
-      { provider: "relay", model: "gpt-6-luna" },
-      { provider: "openai", model: "gpt-6-luna", metered: true },
-    ]);
-    const resMetered = await postResponses(meteredCfg, { input, stream: false }, codexHeaders("acct-caller"));
-    expect(resMetered.status).toBe(409);
     expect(calls).toEqual([]);
 
     // Combo without any canonical OpenAI target cannot decode FERNET_TASK and must not forward it to relay.
@@ -346,6 +338,44 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
     const resCooldown = await postResponses(cooldownCfg, { input, stream: false }, codexHeaders("acct-caller"));
     expect([400, 409, 429, 503]).toContain(resCooldown.status);
     expect(calls.slice(callsAfterSeed)).toEqual([]);
+  });
+
+  test("requires consent for a metered Fernet target with usable turn state", async () => {
+    const headers = codexHeaders("acct-caller");
+    wsSendHandler = (frame, emit) => {
+      const message = { type: "message", id: "msg_seed", role: "assistant", status: "completed", content: [{ type: "output_text", text: "seeded", annotations: [] }] };
+      emit({ type: "response.created", response: { id: "resp_seed", object: "response", status: "in_progress", model: frame.model } });
+      emit({ type: "response.output_item.done", output_index: 0, item: message });
+      emit({ type: "response.completed", response: { id: "resp_seed", object: "response", status: "completed", model: frame.model, output: [message] } });
+    };
+    const seed = await postResponses(makeConfig([{ provider: "openai", model: "gpt-6-luna" }], { upstreamWebsocket: true }), {
+      input: [{ role: "user", content: "seed turn state" }], stream: true,
+    }, headers);
+    expect(seed.status).toBe(200);
+    const turnState = seed.headers.get("x-codex-turn-state");
+    await seed.text();
+    expect(turnState).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
+    headers.set("x-codex-turn-state", turnState!);
+    calls = [];
+
+    const cfg = makeConfig([
+      { provider: "relay", model: "gpt-6-luna" },
+      { provider: "openai", model: "gpt-6-luna", metered: true },
+    ]);
+    const input = agentMessage([
+      { type: "input_text", text: ROUTING_ENVELOPE },
+      { type: "encrypted_content", encrypted_content: FERNET_TASK },
+    ]);
+    const refused = await postResponses(cfg, { input, stream: false }, headers);
+    expect(refused.status).toBe(409);
+    expect(await refused.text()).toContain("The credential for this send does not own a usable turn state");
+    expect(calls).toEqual([]);
+
+    cfg.combos!.luna!.allowMeteredTargets = true;
+    const allowed = await postResponses(cfg, { input, stream: false }, headers);
+    expect(allowed.status, await allowed.clone().text()).toBe(200);
+    expect(calls.map(call => call.target)).toEqual(["openai"]);
+    expect(JSON.stringify(calls[0]!.body)).toContain(FERNET_TASK);
   });
 
   test("still blocks Fernet spawn when an earlier foreign encrypted reasoning item lacks a summary", async () => {
