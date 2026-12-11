@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, writeFileSync } from "node:fs";
+import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
 import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
@@ -685,5 +686,51 @@ describe("Codex quota SQLite authority", () => {
   test("without authority the hard lock never waits on the store", () => {
     delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
     expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true }).state).toBe("unknown");
+  });
+
+  async function authorityRunThatMovedPast(jsonValue: number, storeValue: number): Promise<void> {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: jsonValue, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(jsonValue);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: storeValue });
+    await flushNow();
+    expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(jsonValue);
+    // The JSON's last write is older than the store's last commit.
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(join(home, FILE), past, past);
+    restartQuotaCacheForTests();
+    delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
+  }
+
+  test("rolling back by unsetting authority exports the committed store to the JSON before it is read", async () => {
+    await authorityRunThatMovedPast(42, 10);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(10);
+  });
+
+  test("the export also runs with every switch unset, and never overwrites a JSON written after the store's last commit", async () => {
+    await authorityRunThatMovedPast(42, 10);
+    delete process.env.OPENCODEX_QUOTA_SQLITE;
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    restartQuotaCacheForTests();
+    const future = new Date(Date.now() + 60_000);
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 55, updatedAt: Date.now() } } }));
+    utimesSync(join(home, FILE), future, future);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(55);
+  });
+
+  test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    await authorityRunThatMovedPast(42, 10);
+    chmodSync(join(home, STORE), 0o000);
+    const cfg = { codexMainAccountHardLock: true };
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    expect(warning).toHaveBeenCalled();
+    observeMainQuotaIdentity("fixture-main-a");
+    const writer = captureMainQuotaWriter("fixture-main-a")!;
+    setAccountQuotaFromParsed("__main__", { weeklyPercent: 20, weeklyResetAt: Date.now() / 1000 + 3_600 }, undefined, writer);
+    expect(getMainAccountHardLockStatus(cfg).state).not.toBe("blocked");
+    chmodSync(join(home, STORE), 0o600);
+    warning.mockRestore();
   });
 });

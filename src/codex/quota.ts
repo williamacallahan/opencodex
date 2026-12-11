@@ -521,6 +521,7 @@ export function setAccountQuotaFromParsed(
       ? mainPolicyQuota.quota
       : undefined;
     mainPolicyTouched = true;
+    if (mainWriter && policyQuota) quotaEvidenceHold = false;
     mainPolicyQuota = mainWriter && (policyQuota || policyExisting)
       ? {
         identityKey: mainWriter.identityKey,
@@ -1039,8 +1040,9 @@ let startupCommitAcknowledged = false;
  * is unchanged and always ready.
  */
 export function quotaEvidenceReadyForAdmission(): boolean {
-  if (!quotaSqliteAuthority()) return true;
   hydrateAccountQuotasFromDisk();
+  if (quotaEvidenceHold) return false;
+  if (!quotaSqliteAuthority()) return true;
   return diskHydrated && startupCommitAcknowledged;
 }
 
@@ -1093,6 +1095,30 @@ function loadAuthoritativeQuotaState(dir: string): void {
   else if (stored) applyLegacyQuotaSnapshot(snapshotFromStore(stored));
 }
 
+/**
+ * Rollback by unsetting the authority switch: the JSON is a stale rollback copy, and reading it would
+ * drop what the store committed since (a hard lock included). When a marked store holds a newer commit
+ * than the JSON's last write, its snapshot is written to the JSON atomically before the JSON is read.
+ * A store that cannot be read holds the routes the hard lock governs until fresh main evidence arrives.
+ */
+function exportMarkedStoreToLegacyJson(dir: string): void {
+  if (!existsSync(quotaStorePath(dir))) return;
+  try {
+    const stored = readQuotaStore(dir);
+    if (!stored?.authorityImported || stored.committedAt === undefined) return;
+    const path = join(dir, QUOTA_CACHE_FILENAME);
+    let jsonWrittenAt = Number.NEGATIVE_INFINITY;
+    try { jsonWrittenAt = statSync(path).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    if (stored.committedAt <= jsonWrittenAt) return;
+    atomicWriteFile(path, `${JSON.stringify(snapshotFromStore(stored))}\n`);
+  } catch (error) {
+    quotaEvidenceHold = true;
+    console.warn(`[codex-quota] committed quota store could not be exported; hard-lock routes are held until fresh evidence: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+  }
+}
+/** The store holds a newer commit than the JSON could be brought to: held until a fresh main observation. */
+let quotaEvidenceHold = false;
+
 /** Operator action: take the legacy JSON as the complete, authoritative snapshot again (after a rollback that changed it). */
 export function requestQuotaReimportFromLegacyJson(): void {
   reimportLegacyJson = true;
@@ -1143,6 +1169,7 @@ function hydrateAccountQuotasFromDisk(force = false): void {
   if (!quotaSqliteEnabled()) {
     diskHydrated = true;
     try {
+      exportMarkedStoreToLegacyJson(getConfigDir());
       const legacy = readLegacyQuotaSnapshot(join(getConfigDir(), QUOTA_CACHE_FILENAME));
       if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
     } catch {
@@ -1157,6 +1184,7 @@ function hydrateAccountQuotasFromDisk(force = false): void {
       loadAuthoritativeQuotaState(getConfigDir());
       reimportLegacyJson = false;
     } else {
+      exportMarkedStoreToLegacyJson(getConfigDir());
       const legacy = readLegacyQuotaSnapshot(join(getConfigDir(), QUOTA_CACHE_FILENAME));
       if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
     }
@@ -1401,6 +1429,7 @@ export function restartQuotaCacheForTests(): void {
   mainPolicyQuota = null;
   diskHydrated = false;
   startupCommitAcknowledged = false;
+  quotaEvidenceHold = false;
   forgetPendingHydrationState();
 }
 
