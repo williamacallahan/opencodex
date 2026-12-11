@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, writeFileSync } from "node:fs";
+import * as nodeFs from "node:fs";
+import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
@@ -789,6 +790,41 @@ describe("Codex quota SQLite authority", () => {
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 8, updatedAt: Date.now() } } }));
     restartQuotaCacheForTests();
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
+  });
+
+  test("a handoff sidecar lost or malformed after a power cut never lets stale JSON overwrite committed SQLite", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    for (const damage of ["missing", "malformed"] as const) {
+      if (damage === "missing") unlinkSync(join(home, "codex-quota-handoff.json"));
+      else writeFileSync(join(home, "codex-quota-handoff.json"), "{\"owner\":");
+      restartQuotaCacheForTests();
+      expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+      await flushNow();
+      expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    }
+  });
+
+  test("the handoff sidecar and an exported JSON are written with fsync of the file and of its directory", async () => {
+    const sync = spyOn(nodeFs, "fsyncSync");
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    sync.mockClear();
+    await flushNow();
+    // the temp file and its directory entry
+    expect(sync.mock.calls.length).toBeGreaterThanOrEqual(2);
+    sync.mockClear();
+    restartQuotaCacheForTests();
+    delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
+    getAccountQuota("pool-a");
+    // the exported JSON and the flipped sidecar: two durable writes, each syncing file and directory
+    expect(sync.mock.calls.length).toBeGreaterThanOrEqual(4);
+    sync.mockRestore();
   });
 
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {

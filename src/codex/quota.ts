@@ -2,10 +2,10 @@ import { bindRawCodexDecisionResets, publishCodexDecisionQuota } from "../provid
 import { clearDecisionAccountQuotas, decisionQuotaSinkActive } from "../lib/decision-quota-sink";
 import { parseCodexCredits } from "./credits";
 import { forgetMainAccountUsage, observeMainAccountUsage, type FreshWindow } from "./main-account-external-usage";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, unlinkSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
-import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
+import { atomicWriteFileAsync, atomicWriteFileStreamed, windowsHardeningApplies } from "../config/atomic-write";
 import { withConfigDirHardeningSettled } from "../config/paths";
 import { registerInferenceHold } from "../lib/inference-hold";
 import { boundedAcknowledge, boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
@@ -1086,9 +1086,40 @@ function readHandoff(dir: string): QuotaHandoff | undefined {
     ? { owner: parsed.owner, epoch: parsed.epoch! } : undefined;
 }
 
-/** atomicWriteFile syncs the file before the rename and then the directory entry. */
+/**
+ * The string writer fsyncs neither the file nor its directory, and the handoff decides which store
+ * wins after a power loss. The streamed form fsyncs the temp file before the rename and the parent
+ * directory after it.
+ */
+function writeDurableFile(path: string, content: string): void {
+  const bytes = Buffer.from(content, "utf8");
+  atomicWriteFileStreamed(path, (descriptor) => {
+    let written = 0;
+    while (written < bytes.length) written += writeSync(descriptor, bytes, written, bytes.length - written);
+  });
+}
+
 function writeHandoff(dir: string, owner: QuotaHandoff["owner"], epoch: number): void {
-  atomicWriteFile(join(dir, HANDOFF_FILENAME), `${JSON.stringify({ version: 1, owner, epoch })}\n`);
+  writeDurableFile(join(dir, HANDOFF_FILENAME), `${JSON.stringify({ version: 1, owner, epoch })}\n`);
+}
+
+/** The store's own record of the handoff, parsed. */
+function parseStoreHandoff(value: string | undefined): QuotaHandoff | undefined {
+  const match = value === undefined ? null : /^(sqlite|json):(\d+)$/.exec(value);
+  if (!match) return undefined;
+  const epoch = Number(match[2]);
+  return Number.isSafeInteger(epoch) ? { owner: match[1] as QuotaHandoff["owner"], epoch } : undefined;
+}
+
+/**
+ * The sidecar and the store's committed record, reconciled: the higher epoch wins. A sidecar lost or
+ * left unreadable by a power cut therefore never lets the stale JSON override what SQLite committed.
+ */
+function reconcileHandoff(sidecar: QuotaHandoff | undefined, stored: QuotaStoreContents | undefined): QuotaHandoff | undefined {
+  const committed = parseStoreHandoff(stored?.handoff);
+  if (!sidecar) return committed;
+  if (!committed) return sidecar;
+  return committed.epoch > sidecar.epoch ? committed : sidecar;
 }
 
 const parseObject = (text: string | null): Record<string, unknown> | undefined => {
@@ -1125,9 +1156,9 @@ function snapshotFromStore(stored: QuotaStoreContents): QuotaDiskFile {
  */
 function loadAuthoritativeQuotaState(dir: string): void {
   if (pendingClearDirs.has(dir)) return;
-  const handoff = readHandoff(dir);
-  handoffEpoch = handoff?.epoch ?? 0;
   const stored = readQuotaStore(dir);
+  const handoff = reconcileHandoff(readHandoffSafely(dir), stored);
+  handoffEpoch = handoff?.epoch ?? 0;
   if (handoff?.owner === "sqlite") {
     // The store owns the data. If it has vanished the JSON is stale, so nothing is imported and the routes stay held.
     if (stored) applyLegacyQuotaSnapshot(snapshotFromStore(stored));
@@ -1149,12 +1180,12 @@ function loadAuthoritativeQuotaState(dir: string): void {
  */
 function exportMarkedStoreToLegacyJson(dir: string): void {
   try {
-    const handoff = readHandoff(dir);
-    if (handoff?.owner !== "sqlite") return;
     const stored = readQuotaStore(dir);
+    const handoff = reconcileHandoff(readHandoffSafely(dir), stored);
+    if (handoff?.owner !== "sqlite") return;
     if (!stored) throw new Error("the store that owns the data is missing");
     // JSON first, then the sidecar: a crash between repeats this same export, which is idempotent.
-    atomicWriteFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
+    writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
     writeHandoff(dir, "json", handoff.epoch + 1);
     try { recordQuotaStoreHandoff(dir, `json:${handoff.epoch + 1}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
   } catch (error) {
