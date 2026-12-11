@@ -255,7 +255,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["cache_write_tokens", input.usage?.cacheCreationInputTokens ?? 0],
     ["succeeded", input.succeeded],
     ["usage_status", input.usageStatus],
-    ["agy_usage_observation", input.succeeded ? logCtx?.agyUsageObservation : undefined],
+    ["agy_usage_observation", logCtx?.agyUsageObservation],
     ["reuse_schema", 1],
     ["reuse_expectation", reuse.reuse_expectation],
     ["reuse_reason", reuse.reuse_reason],

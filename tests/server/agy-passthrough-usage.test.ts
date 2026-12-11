@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { saveConfig } from "../../src/config";
+import { loadConfig, saveConfig } from "../../src/config";
 import { saveCredential } from "../../src/oauth/store";
 import { clearGenericFailoverHealth } from "../../src/oauth/generic-account-failover";
 import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
@@ -77,21 +77,23 @@ describe("agy generation usage", () => {
     removeTreeWithRetry(home);
   });
 
-  async function send(method = "streamGenerateContent", requestBody = '{"sessionId":"123"}') {
+  async function send(method = "streamGenerateContent", requestBody = '{"sessionId":"123"}', interrupted = false) {
     const response = await new Promise<{ bytes: Buffer; headers: import("node:http").IncomingHttpHeaders; status: number }>((resolve, reject) => {
       const outgoing = request({ host: "127.0.0.1", port: proxy.port, path: `/agy/v1internal:${method}?alt=sse`, method: "POST",
         headers: { "x-opencodex-api-key": hubKey, "content-type": "application/json", "accept-encoding": "gzip", "user-agent": "antigravity/cli/1.5.12", authorization: "Bearer caller" } }, message => {
         const chunks: Buffer[] = [];
         message.on("data", chunk => chunks.push(Buffer.from(chunk)));
-        message.on("end", () => resolve({ bytes: Buffer.concat(chunks), headers: message.headers, status: message.statusCode ?? 0 }));
+        const finish = () => resolve({ bytes: Buffer.concat(chunks), headers: message.headers, status: message.statusCode ?? 0 });
+        message.on("end", finish);
+        if (interrupted) message.on("error", finish);
       });
-      outgoing.on("error", reject);
+      outgoing.on("error", error => interrupted ? resolve({ bytes: Buffer.alloc(0), headers: {}, status: 0 }) : reject(error));
       outgoing.end(`{"project":"synthetic-project","request":${requestBody}}`);
     });
     for (let wait = 0; wait < 200 && getRequestLogEntries().length === 0; wait++) await Bun.sleep(10);
     const row = getRequestLogEntries()[0];
     if (!row) throw new Error("no finished request log");
-    const line = info.mock.calls.map(call => String(call[0])).find(text => text.includes("event=prompt_cache.outcome"));
+    const line = info.mock.calls.map((call: unknown[]) => String(call[0])).find((text: string) => text.includes("event=prompt_cache.outcome"));
     return { ...response, row, line };
   }
 
@@ -140,6 +142,34 @@ describe("agy generation usage", () => {
     expect(answer.line).toContain(`succeeded=${status === 200} usage_status=unreported`);
     if (diagnostic) expect(answer.line).toContain(diagnostic);
     else expect(answer.line).not.toContain("agy_usage_observation=");
+  });
+
+  test("reports an incomplete observation when the relay fails after a usage frame", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    const failingUpstream = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(event(metadata));
+      setTimeout(() => res.destroy(), 50);
+    });
+    await new Promise<void>(resolve => failingUpstream.listen(0, "127.0.0.1", resolve));
+    const address = failingUpstream.address();
+    if (!address || typeof address === "string") throw new Error("no fixture address");
+    const config = loadConfig();
+    config.providers["google-antigravity"]!.baseUrl = `http://127.0.0.1:${address.port}`;
+    saveConfig(config);
+    await proxy.stop(true);
+    proxy = (await import("../../src/server")).startServer(0);
+    try {
+      const answer = await send("streamGenerateContent", '{"sessionId":"123"}', true);
+      expect(answer.row.status).toBe(502);
+      expect(answer.row.usage).toBeUndefined();
+      expect(answer.line).toContain("telemetry=missing cache_eligible=false prompt_tokens=0 cached_tokens=0");
+      expect(answer.line).toContain("succeeded=false usage_status=unreported agy_usage_observation=stream_incomplete");
+      expect(warning).toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve, reject) => failingUpstream.close(error => error ? reject(error) : resolve()));
+      warning.mockRestore();
+    }
   });
 
   test("records usage without a cache counter as a measured zero", async () => {

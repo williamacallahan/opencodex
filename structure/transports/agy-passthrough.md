@@ -85,7 +85,7 @@ an unread usage block or a cache count larger than the inclusive prompt count le
 unknown. Partial or zeroed trailing SSE updates keep the largest counts reported so far, and a cache count
 that contradicted its prompt stays unknown until a later update reports a cache count again. Successful
 generation replies without
-usable usage carry `agy_usage_observation` with one typed cause: `unsupported_media_type`,
+usable usage and failed relays with a recorded observer result carry `agy_usage_observation` with one typed cause: `unsupported_media_type`,
 `unsupported_encoding`, `sse_line_too_large` (at least one SSE line exceeded 64 KiB and no
 normal-sized line supplied `usageMetadata`), `json_body_too_large` (non-SSE JSON exceeded 512 KiB),
 `backpressure`, `drain_timeout`, `decoder_error`, `stream_incomplete`, or `no_usage_observed`. The last case
