@@ -16,12 +16,13 @@ export interface QuotaRow { accountId: string; quotaJson: string | null; mainPol
 export interface SampleKey { accountId: string; historyIdentity: string; observedAt: number; seq: number }
 export interface SampleRow extends SampleKey { source: string; credentialGeneration: number; windowsJson: string }
 export interface QuotaStoreChanges {
+  /** Delete every row first, in the same transaction: the batch is the whole state. */
+  replaceAll?: true;
   quotaUpserts: QuotaRow[];
   quotaDeletes: string[];
   sampleInserts: SampleRow[];
   sampleDeletes: SampleKey[];
 }
-export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; migrated: boolean }
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS quota(accountId TEXT PRIMARY KEY, quotaJson TEXT, mainPolicyJson TEXT);
@@ -68,31 +69,6 @@ function userVersion(db: Database): number {
 }
 
 /**
- * Every retained row, or undefined when no database exists yet. The startup read runs on the
- * calling thread (every accessor is synchronous) through a read-only handle that creates nothing;
- * a failure to open or read is thrown, never reported as an empty store.
- */
-export function readQuotaStore(dir: string): QuotaStoreContents | undefined {
-  const path = quotaStorePath(dir);
-  if (!assertPrivateSqliteEntryOrMissing(path)) return undefined;
-  assertPrivateSqliteSidecars(path);
-  const db = new Database(path, { readonly: true });
-  try {
-    db.exec("PRAGMA busy_timeout=100");
-    const migrated = userVersion(db) >= MIGRATED_USER_VERSION;
-    // A file created but never committed has no tables yet: an empty store, not a failure.
-    const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name));
-    if (!tables.has("quota") || !tables.has("sample")) return { quotas: [], samples: [], migrated };
-    return {
-      quotas: db.query<QuotaRow, []>("SELECT accountId, quotaJson, mainPolicyJson FROM quota").all(),
-      // Arrival order: replaying by seq reproduces equal-timestamp ordering and lets the newest identity win.
-      samples: db.query<SampleRow, []>("SELECT accountId, historyIdentity, observedAt, seq, source, credentialGeneration, windowsJson FROM sample ORDER BY seq").all(),
-      migrated,
-    };
-  } finally { db.close(); }
-}
-
-/**
  * One transaction: upsert changed rows, delete evictions, and stamp the migration marker in the same
  * commit, so a crash can never leave imported rows without it, or the marker without them.
  * An existing row is rewritten only when a column differs (an unchanged touch costs no page writes).
@@ -101,6 +77,7 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void 
   const db = openStore(dir, true)!;
   try {
     db.exec("BEGIN IMMEDIATE");
+    if (changes.replaceAll) db.exec("DELETE FROM quota; DELETE FROM sample");
     const upsertQuota = db.prepare(`INSERT INTO quota(accountId, quotaJson, mainPolicyJson) VALUES(?, ?, ?)
       ON CONFLICT(accountId) DO UPDATE SET quotaJson = excluded.quotaJson, mainPolicyJson = excluded.mainPolicyJson
       WHERE quota.quotaJson IS NOT excluded.quotaJson OR quota.mainPolicyJson IS NOT excluded.mainPolicyJson`);

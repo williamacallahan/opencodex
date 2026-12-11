@@ -300,7 +300,7 @@ describe("Codex quota SQLite store", () => {
     expect(latestCodexQuotaObservationSource("pool-h")).toBe("wham");
   });
 
-  test("a legacy JSON import yields the same history as a restart and never replays after clear-all", async () => {
+  test("the JSON is the read authority: an import yields the same history after a restart and a newer JSON beats a stale shadow", async () => {
     const writer = poolWriter("pool-h", "h");
     const at = Date.now() - 5_000;
     const sample = (usedPercent: number, observedAt: number) => ({ observedAt, source: "wham", credentialGeneration: writer.credentialGeneration,
@@ -320,27 +320,26 @@ describe("Codex quota SQLite store", () => {
     const history = getAccountQuotaHistory("pool-h");
     restartQuotaCacheForTests();
     expect(getAccountQuotaHistory("pool-h")).toEqual(history);
-    clearAccountQuota();
-    await settleQuotaPersistenceForTests();
+    // A rollback-era or newer JSON wins over what the shadow holds; the shadow is then replaced from it.
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-h": { weeklyPercent: 77, updatedAt: Date.now() } } }));
     restartQuotaCacheForTests();
-    expect(getAccountQuota("pool-h")).toBeNull();
-  });
-
-  test("a failed store open after a legacy import is retried and never stamps the store without the import", async () => {
-    const warning = spyOn(console, "warn").mockImplementation(() => {});
-    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
-    mkdirSync(join(home, STORE));
-    expect(getAccountQuota("pool-a")).toBeNull();
-    expect(warning).toHaveBeenCalled();
-    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 7 });
+    expect(getAccountQuota("pool-h")?.weeklyPercent).toBe(77);
     advance(2_000);
     await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-h"]?.weeklyPercent).toBe(77);
+    expect(storeRows("SELECT 1 FROM sample")).toEqual([]);
+  });
+
+  test("a failed shadow commit never touches the JSON authority and the next commit replaces the shadow wholesale", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    mkdirSync(join(home, STORE));
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(10);
     rmdirSync(join(home, STORE));
-    // Reads retry once a second; the pending flush retry then finds the store readable.
-    advance(1_000);
-    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
-    await flushQuotaPersistence(2_000, true);
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 20 });
+    advance(10_000);
+    await settleQuotaPersistenceForTests();
     expect(Object.keys(snapshot()).sort()).toEqual(["pool-a", "pool-b"]);
     warning.mockRestore();
   });

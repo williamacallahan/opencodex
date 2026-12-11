@@ -74,27 +74,10 @@ export class CodexQuotaHistory {
       || sample.credentialGeneration !== writer.credentialGeneration) return;
     const parsed = parseSample(sample, now);
     if (!parsed) return;
-    this.insert(writer.accountId, writer.historyIdentity, parsed, now, this.nextSeq++, true);
+    this.insert(writer.accountId, writer.historyIdentity, parsed, now, this.nextSeq++);
   }
 
-  /**
-   * Load persisted rows (any order) without marking them as new. A row that no longer validates or
-   * no longer fits the limits is reported as an eviction so the next commit removes it.
-   */
-  restore(rows: readonly SampleRow[], now = Date.now()): void {
-    for (const row of [...rows].sort((a, b) => a.seq - b.seq)) {
-      this.nextSeq = Math.max(this.nextSeq, row.seq + 1);
-      let windows: unknown;
-      try { windows = JSON.parse(row.windowsJson); } catch { windows = undefined; }
-      const parsed = isValidCodexAccountId(row.accountId) && identityPattern.test(row.historyIdentity)
-        ? parseSample({ observedAt: row.observedAt, source: row.source, credentialGeneration: row.credentialGeneration, windows }, now)
-        : undefined;
-      if (parsed) this.insert(row.accountId, row.historyIdentity, parsed, now, row.seq, false);
-      else this.evict(row.accountId, row.historyIdentity, row.observedAt, row.seq);
-    }
-  }
-
-  private insert(accountId: string, identity: string, parsed: QuotaHistorySample, now: number, seq: number, fresh: boolean): void {
+  private insert(accountId: string, identity: string, parsed: QuotaHistorySample, now: number, seq: number): void {
     let bucket = this.accounts.get(accountId);
     if (bucket && bucket.identity !== identity) { this.clear(accountId); bucket = undefined; }
     if (!bucket) {
@@ -109,10 +92,8 @@ export class CodexQuotaHistory {
     bucket.samples.splice(position, 0, parsed);
     bucket.costs.splice(position, 0, cost);
     bucket.seqs.splice(position, 0, seq);
-    if (fresh) {
-      const key = { accountId, historyIdentity: identity, observedAt: parsed.observedAt, seq };
-      this.inserted.set(rowId(key), { ...key, source: parsed.source, credentialGeneration: parsed.credentialGeneration, windowsJson: JSON.stringify(parsed.windows) });
-    }
+    const key = { accountId, historyIdentity: identity, observedAt: parsed.observedAt, seq };
+    this.inserted.set(rowId(key), { ...key, source: parsed.source, credentialGeneration: parsed.credentialGeneration, windowsJson: JSON.stringify(parsed.windows) });
     this.bytes += cost;
     this.count++;
     while (bucket.samples.length > QUOTA_HISTORY_LIMITS.perAccount) this.dropFirst(accountId);
@@ -131,10 +112,14 @@ export class CodexQuotaHistory {
     return changes;
   }
 
-  /** Put a batch that did not commit back. An insert evicted meanwhile never reaches the store. */
-  requeueChanges(changes: QuotaHistoryChanges): void {
-    for (const row of changes.inserts) if (!this.evicted.has(rowId(row))) this.inserted.set(rowId(row), row);
-    for (const key of changes.deletes) this.evicted.set(rowId(key), key);
+  /** Every retained sample as a store row, for a full replacement of the shadow. */
+  allRows(now = Date.now()): SampleRow[] {
+    this.prune(now);
+    const rows: SampleRow[] = [];
+    for (const [accountId, bucket] of this.accounts) bucket.samples.forEach((sample, offset) => rows.push({
+      accountId, historyIdentity: bucket.identity, observedAt: sample.observedAt, seq: bucket.seqs[offset]!,
+      source: sample.source, credentialGeneration: sample.credentialGeneration, windowsJson: JSON.stringify(sample.windows) }));
+    return rows;
   }
 
   /** Whether any insert or eviction awaits a commit. */

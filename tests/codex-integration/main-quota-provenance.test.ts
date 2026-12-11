@@ -2,7 +2,7 @@ import { capturePoolQuotaWriter, saveCodexAccountCredential, saveCodexAccountCre
 import { getAccountQuotaHistory, isValidWhamHistoryObservation, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAIN_CODEX_ACCOUNT_ID as MAIN } from "../../src/codex/account-id";
@@ -45,7 +45,7 @@ import { withNativeMainExclusiveClaim, withNativeMainSharedClaim } from "../../s
 import type { NativeProfileContext } from "../../src/codex/native-profile-store";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { readQuotaStoreSnapshot, writeQuotaStoreSnapshot } from "../helpers/quota-store-snapshot";
+import { readQuotaStoreSnapshot } from "../helpers/quota-store-snapshot";
 import { INTERNAL_DEADLINE_MS, SPAWN_BUDGET_MS } from "../helpers/test-budget";
 
 const QUOTA_PROVENANCE_IMPORT_PROLOGUE = `
@@ -102,10 +102,9 @@ function writerFor(accountId = "fixture-main-a"): MainQuotaWriter {
   return writer;
 }
 
-/** A fixture for the next start: legacy JSON in a home without a store, replaced store rows once one exists. */
+/** The JSON snapshot is the read authority, so a fixture for the next start is that file. */
 function writeSnapshot(value: unknown): void {
-  if (existsSync(join(testDir, "codex-quota.sqlite"))) writeQuotaStoreSnapshot(testDir, value as Parameters<typeof writeQuotaStoreSnapshot>[1]);
-  else writeFileSync(join(testDir, "codex-quota-cache.json"), JSON.stringify(value));
+  writeFileSync(join(testDir, "codex-quota-cache.json"), JSON.stringify(value));
 }
 
 beforeEach(() => {

@@ -1,7 +1,5 @@
 import { Database } from "bun:sqlite";
-import { unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { commitQuotaStore, wipeQuotaStore } from "../../src/codex/quota-store";
 
 /** The committed quota store as the retired JSON snapshot looked, so assertions read the same evidence. */
 export function readQuotaStoreSnapshot(home: string): {
@@ -25,29 +23,4 @@ export function readQuotaStoreSnapshot(home: string): {
     }
     return snapshot;
   } finally { db.close(); }
-}
-
-/** Replace the store's rows with a snapshot of the same shape, as a restart that found different evidence would see them. */
-export function writeQuotaStoreSnapshot(home: string, snapshot: Omit<ReturnType<typeof readQuotaStoreSnapshot>, "history"> & Partial<Pick<ReturnType<typeof readQuotaStoreSnapshot>, "history">>): void {
-  wipeQuotaStore(home);
-  const quotaUpserts = Object.entries(snapshot.quotas).map(([accountId, quota]) => ({
-    accountId, quotaJson: JSON.stringify(quota),
-    mainPolicyJson: accountId === "__main__" && snapshot.mainPolicyQuota ? JSON.stringify(snapshot.mainPolicyQuota) : null,
-  }));
-  if (snapshot.mainPolicyQuota && !snapshot.quotas.__main__) quotaUpserts.push({ accountId: "__main__", quotaJson: null, mainPolicyJson: JSON.stringify(snapshot.mainPolicyQuota) });
-  let seq = 1;
-  const sampleInserts = Object.entries(snapshot.history?.accounts ?? {}).flatMap(([accountId, account]) => account.samples.map(sample => ({
-    accountId, historyIdentity: account.identity, observedAt: sample.observedAt as number, seq: seq++, source: sample.source as string,
-    credentialGeneration: sample.credentialGeneration as number, windowsJson: JSON.stringify(sample.windows),
-  })));
-  commitQuotaStore(home, { quotaUpserts, quotaDeletes: [], sampleInserts, sampleDeletes: [] });
-}
-
-/** Return a home to its pre-migration state (no store), so a legacy JSON fixture written next is imported. */
-export function removeQuotaStoreFiles(home: string): void {
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) unlinkIfPresent(join(home, `codex-quota.sqlite${suffix}`));
-}
-
-function unlinkIfPresent(path: string): void {
-  try { unlinkSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 }
