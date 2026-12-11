@@ -61,6 +61,7 @@ const KEYRING_QUOTA_RESTART_IMPORTS = `${QUOTA_PROVENANCE_IMPORT_PROLOGUE}
 
 let testDir: string;
 let previousHome: string | undefined;
+let previousSwitch: string | undefined;
 let previousCodexHome: string | undefined;
 let pendingPersist: { run: () => void; timer: ReturnType<typeof setTimeout> } | undefined;
 let timerSpy: ReturnType<typeof installPersistenceClock>;
@@ -109,6 +110,9 @@ function writeSnapshot(value: unknown): void {
 
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
+  previousSwitch = process.env.OPENCODEX_QUOTA_SQLITE;
+  // These tests assert the SQLite store, which only runs behind its switch.
+  process.env.OPENCODEX_QUOTA_SQLITE = "1";
   previousCodexHome = process.env.CODEX_HOME;
   testDir = mkdtempSync(join(tmpdir(), "ocx-main-provenance-"));
   process.env.OPENCODEX_HOME = testDir;
@@ -129,6 +133,8 @@ afterEach(() => {
   timerSpy.mockRestore();
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
+  if (previousSwitch === undefined) delete process.env.OPENCODEX_QUOTA_SQLITE;
+  else process.env.OPENCODEX_QUOTA_SQLITE = previousSwitch;
   if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
   else process.env.CODEX_HOME = previousCodexHome;
   removeTreeWithRetry(testDir);

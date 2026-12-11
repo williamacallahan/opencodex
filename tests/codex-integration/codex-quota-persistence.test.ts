@@ -9,6 +9,7 @@ import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const previousHome = process.env.OPENCODEX_HOME;
+const previousSwitch = process.env.OPENCODEX_QUOTA_SQLITE;
 const FILE = "codex-quota-cache.json";
 const STORE = "codex-quota.sqlite";
 let homes: string[];
@@ -34,6 +35,8 @@ function snapshot(): Record<string, { weeklyPercent: number; updatedAt?: number;
 }
 
 beforeEach(async () => {
+  // These tests cover the SQLite store, which only runs behind its switch; the last test covers the switch unset.
+  process.env.OPENCODEX_QUOTA_SQLITE = "1";
   home = mkdtempSync(join(tmpdir(), "ocx-codex-quota-persist-"));
   homes = [home];
   process.env.OPENCODEX_HOME = home;
@@ -55,6 +58,8 @@ afterEach(async () => {
   jest.useRealTimers();
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
+  if (previousSwitch === undefined) delete process.env.OPENCODEX_QUOTA_SQLITE;
+  else process.env.OPENCODEX_QUOTA_SQLITE = previousSwitch;
   for (const path of homes) removeTreeWithRetry(path);
 });
 
@@ -430,5 +435,32 @@ describe("Codex quota SQLite store", () => {
     await flushNow();
     expect(Object.keys(snapshot()).sort()).toEqual(["pool-a", "pool-b"]);
     warning.mockRestore();
+  });
+});
+
+describe("Codex quota store switch", () => {
+  test("with OPENCODEX_QUOTA_SQLITE unset there is no database, the legacy JSON is the only store, and history is unchanged", async () => {
+    delete process.env.OPENCODEX_QUOTA_SQLITE;
+    const writer = poolWriter("pool-h", "h");
+    observe(writer, 10, Date.now() - 4_000);
+    observe(writer, 20, Date.now() - 3_000);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    expect(existsSync(join(home, STORE))).toBe(false);
+    const legacy = JSON.parse(readFileSync(join(home, FILE), "utf8"));
+    expect(legacy.quotas["pool-a"].weeklyPercent).toBe(10);
+    expect(legacy.history.accounts["pool-h"].samples.map((row: { windows: { usedPercent: number }[] }) => row.windows[0]!.usedPercent)).toEqual([10, 20]);
+    const history = getAccountQuotaHistory("pool-h");
+    restartQuotaCacheForTests();
+    expect(getAccountQuotaHistory("pool-h")).toEqual(history);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-z": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-z")?.weeklyPercent).toBe(42);
+    advance(2_000);
+    await settleQuotaPersistenceForTests();
+    expect(existsSync(join(home, FILE))).toBe(true);
+    expect(existsSync(join(home, `${FILE}.migrated`))).toBe(false);
+    expect(existsSync(join(home, STORE))).toBe(false);
   });
 });

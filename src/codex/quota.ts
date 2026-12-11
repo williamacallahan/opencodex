@@ -1019,8 +1019,36 @@ type LegacyQuotaRead = { kind: "absent" } | { kind: "invalid" } | { kind: "snaps
  * cache unhydrated, so the next access retries: no flush can stamp the store while a legacy import
  * has not been read.
  */
+/**
+ * The SQLite store ships dark: only `OPENCODEX_QUOTA_SQLITE=1` enables it, because re-review found it
+ * can discard newer quota (SQLite/JSON divergence across a failure or rollback), overwrite a fresh
+ * main-account observation on a hydration retry, cross clear and flush queues, and leave a timed-out
+ * worker running. Unset, the legacy JSON file is the only read and write path: no database, worker or migration.
+ */
+function quotaSqliteEnabled(): boolean { return process.env.OPENCODEX_QUOTA_SQLITE === "1"; }
+
+/** The pre-SQLite reader: one latched read of the legacy snapshot; a missing or corrupt file never blocks routing. */
+function hydrateLegacyQuotaOnly(): void {
+  if (diskHydrated) return;
+  diskHydrated = true;
+  try {
+    const legacy = readLegacyQuotaSnapshot(join(getConfigDir(), QUOTA_CACHE_FILENAME));
+    if (legacy.kind !== "snapshot") return;
+    quotaHistory.hydrate(legacy.snapshot.history);
+    mainPolicyQuota = readMainPolicyQuota(legacy.snapshot.mainPolicyQuota);
+    const now = Date.now();
+    for (const [accountId, raw] of Object.entries(legacy.snapshot.quotas)) {
+      const quota = retainedQuota(raw, now);
+      if (quota && !accountQuota.has(accountId)) accountQuota.set(accountId, quota);
+    }
+  } catch {
+    // Corrupt/missing cache must never block routing or the dashboard.
+  }
+}
+
 function hydrateAccountQuotasFromDisk(force = false): void {
   if (diskHydrated) return;
+  if (!quotaSqliteEnabled()) { hydrateLegacyQuotaOnly(); return; }
   const attemptedAt = performance.now();
   if (!force && attemptedAt < hydrateRetryAt) return;
   try {
@@ -1156,11 +1184,12 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
           capturedTouchEpoch = coalescedCodexTouchEpoch;
           coalescedCodexTouchDir = null;
         }
-        if (!diskHydrated) hydrateAccountQuotasFromDisk(true);
+        const sqlite = quotaSqliteEnabled();
+        if (sqlite && !diskHydrated) hydrateAccountQuotasFromDisk(true);
         // An unread store or legacy snapshot is never stamped over: this flush fails and the retry reads again.
-        if (!diskHydrated) throw new Error("quota store has not been read yet");
-        const changes = collectQuotaChanges();
-        const stored = changes.quotaUpserts.length || changes.quotaDeletes.length || changes.sampleInserts.length || changes.sampleDeletes.length
+        if (sqlite && !diskHydrated) throw new Error("quota store has not been read yet");
+        const changes = sqlite ? collectQuotaChanges() : undefined;
+        const stored = changes && (changes.quotaUpserts.length || changes.quotaDeletes.length || changes.sampleInserts.length || changes.sampleDeletes.length)
           ? runQuotaStoreRequest({ op: "commit", dir, changes }).catch((error: unknown) => {
             requeueQuotaChanges(changes);
             throw error;
@@ -1189,6 +1218,7 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
       const detail = redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200);
       console.warn(`[codex-quota] quota snapshot persist failed: ${detail}`);
       // Nothing else would retry an idle failure: back off (capped) and flush the dirty state again.
+      if (!quotaSqliteEnabled()) return;
       persistFailures += 1;
       if (!persistTimer && hasUnpersistedQuotaState())
         schedulePersistAccountQuotas(Math.min(QUOTA_PERSIST_RETRY_CAP_MS, QUOTA_PERSIST_DEBOUNCE_MS * 2 ** persistFailures));
@@ -1363,7 +1393,7 @@ export function clearAccountQuota(accountId?: string): void {
   } catch {
     // Best-effort; memory is already cleared and the migration marker keeps this file from being replayed.
   }
-  if (existsSync(quotaStorePath(dir)) || quotaStoreRequestInFlight(dir)) {
+  if (quotaSqliteEnabled() && (existsSync(quotaStorePath(dir)) || quotaStoreRequestInFlight(dir))) {
     // One transaction on the database thread, queued behind any flush already posted. Until it commits the
     // directory is not read back, so cleared rows cannot return to memory.
     pendingWipeDirs.add(dir);
