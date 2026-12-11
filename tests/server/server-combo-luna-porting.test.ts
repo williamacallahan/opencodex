@@ -161,7 +161,7 @@ async function post(cfg: OcxConfig, raw: Record<string, unknown>, sessionId: str
     method: "POST",
     headers: { "content-type": "application/json", "thread-id": sessionId },
     body: JSON.stringify({ model: "combo/luna", input: "hello", stream: false, ...raw }),
-  }), cfg, { model: "", provider: "" }, { admission: { kind: "loopback" } });
+  }), cfg, { model: "", provider: "" }, { admission: { kind: "loopback", source: "loopback" } });
   return { status: response.status, text: await response.text() };
 }
 

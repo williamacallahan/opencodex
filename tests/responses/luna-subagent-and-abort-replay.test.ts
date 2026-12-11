@@ -187,7 +187,7 @@ async function postResponses(
     }),
     cfg,
     { model: "", provider: "" },
-    { admission: { kind: "loopback" }, abortSignal },
+    { admission: { kind: "loopback", source: "loopback" }, abortSignal },
   );
 }
 
