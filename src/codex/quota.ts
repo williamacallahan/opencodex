@@ -519,6 +519,7 @@ export function setAccountQuotaFromParsed(
     const policyExisting = mainWriter && mainPolicyQuota?.identityKey === mainWriter.identityKey
       ? mainPolicyQuota.quota
       : undefined;
+    mainPolicyTouched = true;
     mainPolicyQuota = mainWriter && (policyQuota || policyExisting)
       ? {
         identityKey: mainWriter.identityKey,
@@ -945,7 +946,7 @@ export function updateAccountQuota(
   accountQuota.set(accountId, quota);
   dirtyQuotaAccounts.add(accountId);
   // This legacy writer has no physical credential provenance.
-  if (accountId === MAIN_CODEX_ACCOUNT_ID) mainPolicyQuota = null;
+  if (accountId === MAIN_CODEX_ACCOUNT_ID) { mainPolicyTouched = true; mainPolicyQuota = null; }
   schedulePersistAccountQuotas();
   // Observed like the other committed write. This function has no in-repo caller today, but it
   // is re-exported as public API through src/codex/auth-api.ts, so a future caller would
@@ -1020,12 +1021,33 @@ type LegacyQuotaRead = { kind: "absent" } | { kind: "invalid" } | { kind: "snaps
  */
 function quotaSqliteEnabled(): boolean { return process.env.OPENCODEX_QUOTA_SQLITE === "1"; }
 
+/**
+ * Accounts cleared, and the roster of the latest reconcile, while the disk read was still pending.
+ * The late read merges beneath live state and never undoes either; both reset once it succeeds.
+ */
+const clearedBeforeHydration = new Set<string>();
+let rosterBeforeHydration: ReadonlySet<string> | null = null;
+/** A live observation or clear replaced the main policy before the disk read: stale disk policy must not return. */
+let mainPolicyTouched = false;
+
+function forgetPendingHydrationState(): void {
+  clearedBeforeHydration.clear();
+  rosterBeforeHydration = null;
+  mainPolicyTouched = false;
+}
+
 /** Apply a legacy snapshot beneath whatever live state exists. */
 function applyLegacyQuotaSnapshot(snapshot: QuotaDiskFile): void {
-  quotaHistory.hydrate(snapshot.history);
-  mainPolicyQuota = readMainPolicyQuota(snapshot.mainPolicyQuota);
+  const excluded = (accountId: string) => clearedBeforeHydration.has(accountId) || (rosterBeforeHydration !== null && !rosterBeforeHydration.has(accountId));
+  const skipped = new Set(Object.keys(snapshot.quotas).filter(excluded));
+  if (snapshot.history && typeof snapshot.history === "object" && "accounts" in snapshot.history
+    && snapshot.history.accounts && typeof snapshot.history.accounts === "object")
+    for (const accountId of Object.keys(snapshot.history.accounts)) if (excluded(accountId)) skipped.add(accountId);
+  quotaHistory.hydrate(snapshot.history, Date.now(), skipped);
+  if (!mainPolicyTouched && !excluded(MAIN_CODEX_ACCOUNT_ID)) mainPolicyQuota = readMainPolicyQuota(snapshot.mainPolicyQuota);
   const now = Date.now();
   for (const [accountId, raw] of Object.entries(snapshot.quotas)) {
+    if (excluded(accountId)) continue;
     const quota = retainedQuota(raw, now);
     if (quota && !accountQuota.has(accountId)) accountQuota.set(accountId, quota);
   }
@@ -1057,6 +1079,7 @@ function hydrateAccountQuotasFromDisk(force = false): void {
     if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
     diskHydrated = true;
     hydrateRetryAt = 0;
+    forgetPendingHydrationState();
     // The shadow has never seen this state: the first commit replaces it wholesale.
     shadowNeedsFullSync = true;
     schedulePersistAccountQuotas();
@@ -1281,6 +1304,7 @@ export function restartQuotaCacheForTests(): void {
   lastPersistedCodexQuota.clear();
   mainPolicyQuota = null;
   diskHydrated = false;
+  forgetPendingHydrationState();
 }
 
 export function getAccountQuota(accountId: string): StoredAccountQuota | null {
@@ -1343,7 +1367,8 @@ export function clearAccountQuota(accountId?: string): void {
     accountQuota.delete(accountId);
     dirtyQuotaAccounts.add(accountId);
     lastPersistedCodexQuota.delete(accountId);
-    if (accountId === MAIN_CODEX_ACCOUNT_ID) mainPolicyQuota = null;
+    if (!diskHydrated) clearedBeforeHydration.add(accountId);
+    if (accountId === MAIN_CODEX_ACCOUNT_ID) { mainPolicyTouched = true; mainPolicyQuota = null; }
     schedulePersistAccountQuotas();
     forgetCodexQuotaBaseline(accountId);
     return;
@@ -1357,6 +1382,7 @@ export function clearAccountQuota(accountId?: string): void {
   forgetCodexQuotaBaseline();
   mainPolicyQuota = null;
   diskHydrated = false;
+  forgetPendingHydrationState();
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -1411,6 +1437,7 @@ export function reconcileCodexQuotaAccounts(context: GenerationContext): number 
     lastPersistedCodexQuota.delete(accountId);
     removed += 1;
   }
+  if (!diskHydrated) rosterBeforeHydration = new Set(context.codexAccountIds);
   liveAccountIds = new Set(context.codexAccountIds);
   lastReconciledGeneration = context.generation;
   if (removed > 0) schedulePersistAccountQuotas();

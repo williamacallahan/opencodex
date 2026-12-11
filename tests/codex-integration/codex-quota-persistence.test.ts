@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -342,6 +342,60 @@ describe("Codex quota SQLite store", () => {
     await settleQuotaPersistenceForTests();
     expect(Object.keys(snapshot()).sort()).toEqual(["pool-a", "pool-b"]);
     warning.mockRestore();
+  });
+
+  describe.skipIf(process.getuid?.() === 0 || process.platform === "win32")("a disk read that failed and is retried", () => {
+    const writeLocked = (body: object) => {
+      writeFileSync(join(home, FILE), JSON.stringify(body));
+      chmodSync(join(home, FILE), 0o000);
+    };
+    const unlock = () => chmodSync(join(home, FILE), 0o644);
+
+    test("merges beneath live updates, so a newer observation beats stale disk quota and policy, and nothing is written meanwhile", async () => {
+      const warning = spyOn(console, "warn").mockImplementation(() => {});
+      writeLocked({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() }, "pool-z": { weeklyPercent: 5, updatedAt: Date.now() } },
+        mainPolicyQuota: { identityKey: "a".repeat(64), quota: { weeklyPercent: 12, updatedAt: Date.now() } } });
+      setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+      updateAccountQuota("__main__", 3);
+      advance(2_000);
+      await settleQuotaPersistenceForTests();
+      unlock();
+      // Still unread: nothing may have replaced the file the disk holds.
+      expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(42);
+      advance(1_000);
+      expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+      expect(getAccountQuota("pool-z")?.weeklyPercent).toBe(5);
+      await flushQuotaPersistence(2_000, true);
+      const written = JSON.parse(readFileSync(join(home, FILE), "utf8"));
+      expect(written.quotas["pool-a"].weeklyPercent).toBe(10);
+      expect(written.mainPolicyQuota).toBeUndefined();
+      warning.mockRestore();
+    });
+
+    test("an explicit clear while the read is pending is not undone by it", async () => {
+      const warning = spyOn(console, "warn").mockImplementation(() => {});
+      writeLocked({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() }, "pool-z": { weeklyPercent: 5, updatedAt: Date.now() } } });
+      clearAccountQuota("pool-a");
+      unlock();
+      advance(1_000);
+      expect(getAccountQuota("pool-a")).toBeNull();
+      expect(getAccountQuota("pool-z")?.weeklyPercent).toBe(5);
+      warning.mockRestore();
+    });
+
+    test("history already observed for an account is kept over the disk copy", async () => {
+      const warning = spyOn(console, "warn").mockImplementation(() => {});
+      const writer = poolWriter("pool-h", "h");
+      const at = Date.now() - 5_000;
+      writeLocked({ version: 1, quotas: {}, history: { version: 1, accounts: { "pool-h": { identity: writer.historyIdentity, samples: [
+        { observedAt: at - 1_000, source: "wham", credentialGeneration: writer.credentialGeneration, windows: [{ family: "account", window: "weekly", usedPercent: 99 }] },
+      ] } } } });
+      observe(writer, 10, at);
+      unlock();
+      advance(1_000);
+      expect(percents("pool-h")).toEqual([10]);
+      warning.mockRestore();
+    });
   });
 
   test("an unreadable legacy snapshot is not treated as empty and never lets the store be stamped", async () => {

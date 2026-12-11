@@ -185,8 +185,11 @@ export class CodexQuotaHistory {
     return { version: 1, accounts };
   }
 
-  hydrate(value: unknown, now = Date.now()): void {
-    this.clear();
+  /**
+   * Load a snapshot beneath live state: an account that already has live samples, or is listed in
+   * `skip` (cleared while the disk read was pending), keeps what it has.
+   */
+  hydrate(value: unknown, now = Date.now(), skip: ReadonlySet<string> = new Set()): void {
     if (!record(value) || value.version !== 1 || !record(value.accounts) || byteSize(value) > QUOTA_HISTORY_LIMITS.bytes) return;
     const entries = Object.entries(value.accounts);
     if (entries.length > QUOTA_HISTORY_LIMITS.accounts) return;
@@ -199,6 +202,7 @@ export class CodexQuotaHistory {
       if (count > QUOTA_HISTORY_LIMITS.samples) return;
     }
     for (const [accountId, raw] of entries) {
+      if (skip.has(accountId) || this.accounts.has(accountId)) continue;
       const envelope = raw as Envelope;
       for (const sample of envelope.samples) {
         const parsed = parseSample(sample, now);
