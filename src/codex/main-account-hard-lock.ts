@@ -2,7 +2,7 @@ import type { OcxConfig } from "../types";
 import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import { codexAccountUsesRemainingQuota } from "./account-use-remaining";
 import { isDeclaredReasoningEffort } from "../reasoning-effort";
-import { getMainPolicyQuota } from "./quota";
+import { getMainPolicyQuota, quotaEvidenceReadyForAdmission } from "./quota";
 import { MAIN_ACCOUNT_HARD_LOCK_PERCENT, MAIN_ACCOUNT_HARD_LOCK_SHORT_PERCENT, MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT } from "./quota-types";
 
 export { MAIN_ACCOUNT_HARD_LOCK_PERCENT };
@@ -101,6 +101,8 @@ export function getMainAccountHardLockStatus(
 ): MainAccountHardLockStatus {
   const thresholds = resolveMainAccountHardLockThresholds(config);
   if (!isMainAccountHardLockEnabled(config)) return { enabled: false, state: "off", thresholds };
+  // Without confirmed evidence the lock cannot be known to be clear: hold the routes it governs as a held lock does.
+  if (!quotaEvidenceReadyForAdmission()) return { enabled: true, state: "blocked", thresholds, window: "short" };
   const quota = getMainPolicyQuota();
   if (!quota) return { enabled: true, state: "unknown", thresholds };
   const windows = governingWindows(quota);

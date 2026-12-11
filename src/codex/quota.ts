@@ -1029,6 +1029,21 @@ function quotaSqliteEnabled(): boolean { return process.env.OPENCODEX_QUOTA_SQLI
  */
 function quotaSqliteAuthority(): boolean { return quotaSqliteEnabled() && process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY === "1"; }
 
+/** The first whole-state commit of this process reached the store: until then its evidence is unconfirmed. */
+let startupCommitAcknowledged = false;
+
+/**
+ * Whether quota evidence may back an admission decision. With authority on, that needs the store read
+ * successfully and the first commit acknowledged: a hub that cannot read or write its store would
+ * otherwise treat a lost hard lock as unknown, and unknown admits. Without authority the JSON path
+ * is unchanged and always ready.
+ */
+export function quotaEvidenceReadyForAdmission(): boolean {
+  if (!quotaSqliteAuthority()) return true;
+  hydrateAccountQuotasFromDisk();
+  return diskHydrated && startupCommitAcknowledged;
+}
+
 /** Config directories whose clear-all has not committed to the store yet. */
 const pendingClearDirs = new Set<string>();
 /** An explicit re-import was requested: the next read takes the JSON snapshot as authoritative again. */
@@ -1151,6 +1166,11 @@ function hydrateAccountQuotasFromDisk(force = false): void {
     // The shadow has never seen this state: the first commit replaces it wholesale.
     shadowNeedsFullSync = true;
     schedulePersistAccountQuotas();
+    // Admission waits on that commit, so it is not left to the debounce.
+    if (quotaSqliteAuthority() && !startupCommitAcknowledged && persistTimer) {
+      clearTimeout(persistTimer);
+      pendingPersistFire?.();
+    }
   } catch (error) {
     hydrateRetryAt = attemptedAt + QUOTA_HYDRATE_RETRY_MS;
     console.warn(`[codex-quota] quota snapshot unreadable: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
@@ -1264,7 +1284,9 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
         if (sqlite && !diskHydrated) throw new Error("quota store has not been read yet");
         const changes = sqlite ? collectQuotaChanges() : undefined;
         const stored = changes && (changes.replaceAll || changes.quotaUpserts.length || changes.quotaDeletes.length || changes.sampleInserts.length || changes.sampleDeletes.length)
-          ? runQuotaStoreRequest({ op: "commit", dir, changes }).catch((error: unknown) => {
+          ? runQuotaStoreRequest({ op: "commit", dir, changes }).then(() => {
+            if (changes.replaceAll && generation === persistGeneration) startupCommitAcknowledged = true;
+          }).catch((error: unknown) => {
             // A batch from before a clear says nothing about the shadow of the state that followed it.
             if (generation === persistGeneration) shadowNeedsFullSync = true;
             throw error;
@@ -1378,6 +1400,7 @@ export function restartQuotaCacheForTests(): void {
   lastPersistedCodexQuota.clear();
   mainPolicyQuota = null;
   diskHydrated = false;
+  startupCommitAcknowledged = false;
   forgetPendingHydrationState();
 }
 

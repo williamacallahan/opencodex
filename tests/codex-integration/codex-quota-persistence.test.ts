@@ -3,9 +3,10 @@ import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
 import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, requestQuotaReimportFromLegacyJson, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, requestQuotaReimportFromLegacyJson, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -653,5 +654,36 @@ describe("Codex quota SQLite authority", () => {
     await flushNow();
     expect(existsSync(join(home, STORE))).toBe(false);
     expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(10);
+  });
+
+  test("admission the hard lock governs is held until the store is read and the first commit is acknowledged", async () => {
+    const cfg = { codexMainAccountHardLock: true };
+    authority();
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    expect(quotaEvidenceReadyForAdmission()).toBe(false);
+    await settleQuotaPersistenceForTests();
+    expect(quotaEvidenceReadyForAdmission()).toBe(true);
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("unknown");
+  });
+
+  test("an unreadable store keeps the hard-lock routes held until a read and commit succeed", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    const cfg = { codexMainAccountHardLock: true };
+    authority();
+    mkdirSync(join(home, STORE));
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    advance(3_000);
+    await settleQuotaPersistenceForTests();
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    rmdirSync(join(home, STORE));
+    advance(5_000);
+    await settleQuotaPersistenceForTests();
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("unknown");
+    warning.mockRestore();
+  });
+
+  test("without authority the hard lock never waits on the store", () => {
+    delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
+    expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true }).state).toBe("unknown");
   });
 });
