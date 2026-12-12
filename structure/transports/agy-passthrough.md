@@ -124,9 +124,13 @@ rides beside the row on disk (the cache entry's `identity`), and `observedAntigr
 returns a row only while it matches the slot's current sign-in, so a probe-era row or another login's
 row is never shown as an observation. A models answer never replaces a kept reading that has family
 windows, however old, because only the summary reports the 5-hour and weekly buckets that balancing ranks by. `hasPassiveAccountQuota` treats `google-antigravity` as observed while the switch
-is on: the Accounts tab shows each account's last observation (or "not observed yet"), and the quota
-bar's provider row (`fetchObservedAntigravityQuota`) is the freshest observation with family windows,
-since agy rotates across the pool; reset detection skips that display row. An observation is persisted with its sign-in and kept on disk for 8 days rather than the account cache's 6 hours (`src/providers/account-quota-disk.ts`), because an account agy is not using gets no newer reading. That retention is for display: `getCachedProviderAccountQuota`, which routing ranking and the quota pool read, ignores an agy observation older than 6 hours, so a days-old reading never ranks accounts or reports an account as exhausted; the agy chooser keeps a spent bucket until it resets or a newer reading replaces it, and only a 429 or quota answer from Google turns an older spent reading into a hold (Account choice, and the 429 rule above). The Accounts tab shows its age, and its note (`pws.agyAccountPolicy`) explains the account policy below. The hub's own probe
+is on: the Accounts tab shows each account's last observation (or "not observed yet"). The
+Providers overview and quota bar reuse the [passive quota pool](../quota-pool.md#capacity-left)
+instead of treating the freshest account as the whole provider. An observation is persisted with its
+sign-in and kept on disk for 8 days (`src/providers/account-quota-disk.ts`), because an account agy
+is not using gets no newer reading. Pool estimates apply the pool's shorter freshness bound. A
+partial answer carries a previously spent bucket until its reset without advancing that bucket's
+observation time. The chooser retains its existing hold behavior. The hub's own probe
 rechecks the switch before every physical send, so turning it on mid-probe stops the retry and the
 fallback. `tests/server/agy-passthrough.test.ts` and
 `tests/providers/provider-antigravity-quota-retry.test.ts` cover it.

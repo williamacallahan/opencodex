@@ -3277,6 +3277,7 @@ export const zhTW: Record<TKey, string> = {
   "pws.capacity.estimate": "依設定權重的帳號池估算",
   "pws.capacity.currentAccount": "目前有效帳號",
   "pws.capacity.nextRecovery": "下一次容量復原",
+  "pws.capacity.nextAccountReset": "下一個重設限額的帳戶",
   "pws.capacity.recoveryShare": "+{percent}% 帳號池容量",
   "pws.capacity.incomplete": "覆蓋不完整：已排除 {excluded} 個帳號",
   "pws.capacity.uncalibratedPlan": "{count} 個帳號使用未校準方案，以基準席次權重計入，因此此估算可能偏保守",

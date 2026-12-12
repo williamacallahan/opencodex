@@ -5,9 +5,107 @@
  * the Fable chip's value. Both come from the pool this Home already assembles (`headroom.ts`), on the
  * dashboard's existing quota read: nothing here sends a request.
  */
-import type { QuotaPool } from "./contract";
+import { isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
+import type { CodexCapacityWindowAggregation } from "../providers/codex-capacity";
+import { providerLabel, type ProviderQuotaReport } from "../providers/quota/report-cache";
+import type { QuotaPool, QuotaPoolProvider } from "./contract";
+import { current } from "./pooled";
 
 const FABLE_SCOPE = "family:fable";
+
+/** Project the same Gemini pool Herdr reads into the existing dashboard capacity shape. */
+export function antigravityDashboardReport(entry: QuotaPoolProvider, now: number): ProviderQuotaReport | undefined {
+  if (entry.accounts.length === 0) return undefined;
+  const windows = entry.pooled.windows.filter(window => window.usedPercent !== undefined && isAntigravityGeminiWindow(window));
+  const contributions = new Map<string, { count: number; resetAt?: string; resetsUsage: number }>(
+    windows.map(window => [window.id, { count: 0, resetsUsage: 0 }]),
+  );
+  let pausedAccounts = 0;
+  let reauthAccounts = 0;
+  let missingQuotaAccounts = 0;
+  let partialWindowAccounts = 0;
+  let includedAccounts = 0;
+  let nextAccount: ProviderQuotaReport["nextAccount"];
+  for (const account of entry.accounts) {
+    if (account.state === "paused") { pausedAccounts++; continue; }
+    if (account.state === "reauth") { reauthAccounts++; continue; }
+    let includedWindows = 0;
+    let lastBlockingReset = 0;
+    for (const window of account.windows) {
+      const aggregate = contributions.get(window.id);
+      if (!aggregate || window.usedPercent === undefined || !current(window, now)) continue;
+      if (!window.scopeModel && window.exhausted === true) {
+        lastBlockingReset = Math.max(lastBlockingReset, window.resetsAt ? Date.parse(window.resetsAt) : Infinity);
+      }
+      includedWindows++;
+      aggregate.count++;
+      if (!window.resetsAt || window.usedPercent <= 0) continue;
+      if (aggregate.resetAt === undefined || window.resetsAt < aggregate.resetAt) {
+        aggregate.resetAt = window.resetsAt;
+        aggregate.resetsUsage = window.usedPercent;
+      } else if (window.resetsAt === aggregate.resetAt) {
+        aggregate.resetsUsage += window.usedPercent;
+      }
+    }
+    const label = account.displayLabel ?? account.label;
+    if (label && Number.isFinite(lastBlockingReset) && lastBlockingReset > now
+      && (!nextAccount || lastBlockingReset < nextAccount.resetAt
+        || (lastBlockingReset === nextAccount.resetAt && label < nextAccount.label))) {
+      nextAccount = { label, resetAt: lastBlockingReset };
+    }
+    if (includedWindows === 0) missingQuotaAccounts++;
+    else {
+      includedAccounts++;
+      if (includedWindows < windows.length) partialWindowAccounts++;
+    }
+  }
+  const eligibleAccounts = includedAccounts + missingQuotaAccounts;
+  if (eligibleAccounts === 0) return undefined;
+  const customWindows = windows.flatMap((window): Array<CodexCapacityWindowAggregation & { label: string }> => {
+    const aggregate = contributions.get(window.id);
+    if (!aggregate?.count || window.usedPercent === undefined) return [];
+    return [{
+      label: window.label,
+      usedPercent: window.usedPercent,
+      includedAccounts: aggregate.count,
+      excludedAccounts: eligibleAccounts - aggregate.count,
+      incomplete: aggregate.count < eligibleAccounts,
+      updatedAt: Date.parse(window.observedAt),
+      ...(aggregate.resetAt ? {
+        nextRecoveryAt: Date.parse(aggregate.resetAt),
+        nextRecoveryPercent: aggregate.resetsUsage / aggregate.count,
+      } : {}),
+    }];
+  });
+  const updatedAt = customWindows.reduce((oldest, window) => Math.min(oldest, window.updatedAt), now);
+  return {
+    provider: entry.provider,
+    label: providerLabel(entry.provider),
+    source: `${entry.provider}:agy-pool`,
+    updatedAt,
+    observed: true,
+    ...(nextAccount ? { nextAccount } : {}),
+    quota: { updatedAt, customWindows: windows.flatMap(window => window.usedPercent === undefined ? [] : [{
+      label: window.label, percent: window.usedPercent,
+      ...(window.scopeModel ? { modelId: window.scopeModel } : {}),
+    }]) },
+    aggregation: {
+      kind: "capacity-weighted-v1",
+      scope: "routable-known",
+      presentation: customWindows.length ? "aggregate" : "coverage-only",
+      includedAccounts,
+      excludedAccounts: missingQuotaAccounts,
+      unknownPlanAccounts: 0,
+      pausedAccounts,
+      reauthAccounts,
+      staleQuotaAccounts: 0,
+      missingQuotaAccounts,
+      partialWindowAccounts,
+      incomplete: missingQuotaAccounts > 0 || partialWindowAccounts > 0,
+      customWindows,
+    },
+  };
+}
 
 export interface ReportAccountHeadroom {
   label: string;

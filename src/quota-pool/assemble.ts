@@ -35,6 +35,8 @@ import { listCodexAuthAccountsSnapshot } from "../codex/auth-api";
 import { latestCodexQuotaObservationSource } from "../codex/quota";
 import { ACCOUNT_LOG_LABEL_RE, oauthAccountLogLabel } from "../codex/account-label";
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers-destination";
+import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../providers/antigravity-quota-identity";
+import { ARGON_POOL_MODEL_ID } from "../providers/quota/antigravity";
 import { hasCodexPoolProvider, heldProviderQuotaReports, type ProviderQuotaReport } from "../providers/quota/report-cache";
 import { CODEX_LB_USAGE_SOURCE } from "../providers/quota-types";
 import {
@@ -42,6 +44,7 @@ import {
   accountQuotaCache,
   getCachedProviderAccountQuota,
   hasPassiveAccountQuota,
+  observedAntigravityAccountQuota,
   supportsPerAccountQuota,
 } from "../providers/quota/account-cache";
 import { parseQuotaFailureCode } from "../providers/quota-types";
@@ -152,29 +155,30 @@ export function codexQuotaWindows(quota: StoredAccountQuota, source: QuotaPoolSo
   return out;
 }
 
-function customWindow(window: ProviderQuotaWindow, source: QuotaPoolSource, updatedAt: number, now: number): QuotaPoolWindow | null {
+function customWindow(window: ProviderQuotaWindow, source: QuotaPoolSource, updatedAt: number, now: number, agyOnly: boolean): QuotaPoolWindow | null {
   if (typeof window?.label !== "string" || !window.label.trim()) return null;
   // An exact-model row (Antigravity diagnostics, CCA fallback) restates the pool its family
   // window already reports and carries no proven scope; reporting it unscoped would let it gate
   // every model.
-  if (window.modelId !== undefined && window.scope !== "model") return null;
-  const scoped = window.scope === "model";
+  const argon = agyOnly && window.modelId === ARGON_POOL_MODEL_ID
+    && (window.label === "Argon" || window.label === "Argon (Weekly)");
+  if (window.modelId !== undefined && window.scope !== "model" && !argon) return null;
+  const scopeModel = argon ? ARGON_POOL_MODEL_ID : window.scope === "model" ? `family:${window.label.toLowerCase()}` : undefined;
   const passive = finite(window.passiveObservedAt);
   const observedMs = passive ? window.passiveObservedAt! : (finite(window.observedAt) ? window.observedAt : updatedAt);
   return finish({
-    id: scoped ? `family:${window.label.toLowerCase()}` : `custom:${window.label}`,
+    id: argon || !scopeModel ? `custom:${window.label}` : scopeModel,
     kind: "custom",
     label: window.label,
     ...(percent(window.percent) !== undefined ? { usedPercent: percent(window.percent) } : {}),
-    // GOAT's placement reads `family:<name>` as every versioned model in that Claude family.
-    ...(scoped ? { scopeModel: `family:${window.label.toLowerCase()}` } : {}),
+    ...(scopeModel ? { scopeModel } : {}),
     ...(window.rejected === true ? { exhausted: true } : {}),
     resetMs: resetMs(window.resetAt),
   }, passive ? "header" : source, observedMs, now);
 }
 
 /** A `ProviderQuota` (provider report or per-account cache row). */
-export function providerQuotaWindows(quota: ProviderQuota, source: QuotaPoolSource, now: number): QuotaPoolWindow[] {
+export function providerQuotaWindows(quota: ProviderQuota, source: QuotaPoolSource, now: number, agyOnly = false): QuotaPoolWindow[] {
   // Display-only readings (Mistral budgets) never become pool capacity or exhaustion evidence.
   if (isDisplayOnlyQuota(quota)) return [];
   const out: QuotaPoolWindow[] = [];
@@ -210,7 +214,7 @@ export function providerQuotaWindows(quota: ProviderQuota, source: QuotaPoolSour
       ...(unlimited ? { exhausted: false } : finite(usd.remaining) ? { exhausted: usd.remaining <= 0 } : {}),
     }, source, at, now));
   }
-  for (const custom of quota.customWindows ?? []) push(customWindow(custom, source, at, now));
+  for (const custom of quota.customWindows ?? []) push(customWindow(custom, source, at, now, agyOnly));
   return out;
 }
 
@@ -275,10 +279,12 @@ function codexAccounts(identity: QuotaPoolIdentity, accounts: Awaited<ReturnType
 function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: number): TrackedAccount[] {
   const set = getAccountSet(provider);
   if (!set) return [];
+  const agyOnly = provider === ANTIGRAVITY_OAUTH_STORE_KEY && hasPassiveAccountQuota(provider);
   return set.accounts.map(row => {
-    const quota = getCachedProviderAccountQuota(provider, row.id);
+    const cached = getCachedProviderAccountQuota(provider, row.id);
+    const quota = cached && agyOnly ? observedAntigravityAccountQuota(row.id, row.credential) : cached;
     const entry = accountQuotaCache.get(accountCacheKey(provider, row.id));
-    const windows = quota ? providerQuotaWindows(quota, "measured", now) : [];
+    const windows = quota ? providerQuotaWindows(quota, "measured", now, agyOnly) : [];
     const shown = displayLabel(row.alias, row.credential.email, false);
     const account: QuotaPoolAccount = {
       provider,

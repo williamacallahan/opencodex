@@ -2123,6 +2123,7 @@ export const tr: Record<TKey, string> = {
   "pws.capacity.estimate": "Havuz kapasite tahmini",
   "pws.capacity.currentAccount": "Mevcut geçerli hesap",
   "pws.capacity.nextRecovery": "Sonraki kapasite yenilenmesi",
+  "pws.capacity.nextAccountReset": "Sıradaki hesap kotası sıfırlaması",
   "pws.capacity.recoveryShare": "+%{percent} havuz kapasitesi",
   "pws.capacity.incomplete": "Kısmi pencere kapsamı ({excluded} hariç tutuldu)",
   "pws.capacity.uncalibratedPlan": "Kalibre edilmemiş plandaki {count} hesap temel koltuk ağırlığıyla sayılır; bu tahmin ihtiyatlı olabilir",

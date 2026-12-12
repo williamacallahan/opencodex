@@ -166,9 +166,16 @@
 .pws-rail-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
   overflow-y: auto;
   min-height: 0;
+  max-height: var(--provider-list-height, none);
+}
+
+.pws-rail-list[data-expanded="true"] { max-height: none; }
+.pws-rail .pws-rail-expand {
+  display: var(--provider-list-expand, none);
+  align-self: start;
+  min-height: 44px;
 }
 
 .pws-rail-empty {
@@ -176,33 +183,8 @@
   padding: 8px 4px;
 }
 
-.pws-rail-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.pws-rail-group-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  color: var(--muted);
-  padding: var(--space-2) var(--space-2) var(--space-1);
-}
-
-.pws-rail-group-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pws-rail-group-count {
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
+.pws-rail-row-wrap + .pws-rail-row-wrap {
+  border-top: 1px solid var(--border-soft);
 }
 
 /* Rail rows keep the verbatim source class names (WP080a exception). */
@@ -499,9 +481,9 @@
     border-bottom: 1px solid var(--border);
     padding-right: 0;
     padding-bottom: var(--space-3);
-    max-height: 320px;
-    overflow-y: auto;
   }
+
+  .pws-rail { --provider-list-height: 11rem; --provider-list-expand: inline-flex; }
 
   .pws-main {
     padding: var(--space-2) 0 0;
@@ -519,9 +501,8 @@
     padding-right: 0;
     border-bottom: 1px solid var(--border);
     padding-bottom: 12px;
-    max-height: 320px;
-    overflow-y: auto;
   }
+  .pws-rail { --provider-list-height: 11rem; --provider-list-expand: inline-flex; }
   .pws-main {
     padding-top: 8px;
   }

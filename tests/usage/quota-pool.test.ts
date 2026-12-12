@@ -13,7 +13,7 @@ import type { StoredAccountQuota } from "../../src/codex/quota-types";
 import { codexQuotaWindows, providerQuotaWindows, readQuotaPool } from "../../src/quota-pool/assemble";
 import { pooledWindows, type PooledAccountInput } from "../../src/quota-pool/pooled";
 import { accountHeadroom, pooledFamilyHeadroom } from "../../src/quota-pool/headroom";
-import { reportHeadroom } from "../../src/quota-pool/report-headroom";
+import { antigravityDashboardReport, reportHeadroom } from "../../src/quota-pool/report-headroom";
 import type { QuotaPool, QuotaPoolAccount } from "../../src/quota-pool/contract";
 import { aggregateCodexPoolCapacity, codexCapacityWeight } from "../../src/providers/codex-capacity";
 import {
@@ -540,6 +540,35 @@ describe("pooled windows", () => {
         ["family:opus", "family:opus", false, "2026-10-24T12:00:00.000Z"],
         ["availability:family:opus", "family:opus", true, "2026-10-21T13:00:00.000Z"],
       ]);
+  });
+});
+
+test("the dashboard reuses fresh Gemini pool usage and shows the first positive reset gain", () => {
+  const provider = "google-antigravity";
+  const readings = [
+    { used: 0, reset: NOW + HOUR },
+    { used: 60, reset: NOW + 2 * HOUR },
+    { used: 30, reset: NOW + 2 * HOUR },
+    { used: 100, reset: NOW + HOUR, observedAt: NOW - HOUR },
+  ];
+  const accounts: QuotaPoolAccount[] = readings.map(({ used, reset, observedAt }, index) => ({
+    provider, accountRef: `acct_${index}`, state: "available",
+    windows: providerQuotaWindows({ updatedAt: NOW - 60_000, customWindows: [
+      { label: "Gem (Weekly)", percent: used, resetAt: reset, observedAt },
+      { label: "Cla (Weekly)", percent: 100, resetAt: reset },
+    ] }, "measured", NOW),
+  }));
+  accounts[1]!.label = "Account B";
+  accounts[1]!.windows.push(...providerQuotaWindows({ updatedAt: NOW - 60_000, customWindows: [
+    { label: "Gem", percent: 100, resetAt: NOW + 3 * HOUR },
+  ] }, "measured", NOW));
+  const pooled = { windows: pooledWindows(accounts.map(account => ({ eligible: true, weight: 1, windows: account.windows })), NOW) };
+  const report = antigravityDashboardReport({ provider, accounts, pooled }, NOW);
+  expect(report?.quota.customWindows?.find(window => window.label === "Gem (Weekly)")?.percent).toBe(30);
+  expect(report?.nextAccount).toEqual({ label: "Account B", resetAt: NOW + 3 * HOUR });
+  expect(report?.aggregation?.customWindows?.find(window => window.label === "Gem (Weekly)")).toEqual({
+    label: "Gem (Weekly)", usedPercent: 30, includedAccounts: 3, excludedAccounts: 1, incomplete: true,
+    updatedAt: NOW - 60_000, nextRecoveryAt: NOW + 2 * HOUR, nextRecoveryPercent: 30,
   });
 });
 

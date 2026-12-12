@@ -2,7 +2,8 @@ import { contextTierRecordConfigError, modelCapabilitiesConfigError, mergeModelC
 import { applyProviderSamplingPatch, applyProviderWindowsPatch } from "./provider-sampling-patch";
 import { computeProviderBatchDiff } from "./provider-batch-diff";
 import { readQuotaPool } from "../../quota-pool/assemble";
-import { reportHeadroom } from "../../quota-pool/report-headroom";
+import { antigravityDashboardReport, reportHeadroom } from "../../quota-pool/report-headroom";
+import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../../providers/antigravity-quota-identity";
 import { DECLARABLE_HOSTED_TOOL_TYPES } from "../../responses/hosted-tool-policy";
 import { randomUUID } from "node:crypto";
 import { cleanupRemovedGcpCredentials, providerGcpCredentialMarkers, snapshotProviderGcpCredentialMarkers } from "../../providers/gcp-credential-cleanup";
@@ -878,11 +879,18 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const pool = await readQuotaPool(config);
     const heldPool = pool.ok ? pool.pool : undefined;
     const now = Date.now();
+    const agyPool = nativeHarnessOnly() && config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.authMode === "oauth";
+    const reports = agyPool ? snapshot.reports.filter(report => report.provider !== ANTIGRAVITY_OAUTH_STORE_KEY) : snapshot.reports;
+    if (agyPool && heldPool) {
+      const antigravity = heldPool.providers.find(provider => provider.provider === ANTIGRAVITY_OAUTH_STORE_KEY);
+      const report = antigravity && antigravityDashboardReport(antigravity, Date.parse(heldPool.generatedAt));
+      if (report) reports.push(report);
+    }
     const muse = config.providers["meta-muse"];
     return jsonResponse({
       ...snapshot,
       museOAuthConfigured: Boolean(muse && muse.disabled !== true && muse.authMode === "oauth" && publicProviderBaseUrl(muse.baseUrl) === "https://api.meta.ai/v1"),
-      reports: snapshot.reports.map(({ quota: { codexCredits, ...quota }, ...report }) => {
+      reports: reports.map(({ quota: { codexCredits, ...quota }, ...report }) => {
         const credits = shownCodexCredits(config, codexCredits);
         return {
           ...report,

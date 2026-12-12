@@ -31,10 +31,3 @@ export function authModeLabel(item: WorkspaceItem, t: TFn): string {
     default: return item.authMode ?? (item.keyOptional ? t("pws.auth.noKey") : t("modal.badge.apiKey"));
   }
 }
-
-export function railStatusCls(item: WorkspaceItem): string {
-  const s = binProviderStatus(item);
-  if (s === "disabled") return "providers-workspace-rail-status providers-workspace-rail-status--inactive";
-  if (s === "ready") return "providers-workspace-rail-status providers-workspace-rail-status--active";
-  return "providers-workspace-rail-status providers-workspace-rail-status--warning";
-}

@@ -173,15 +173,21 @@ function pickHeadline(windows: QuotaSummaryWindow[], now: number, antigravity = 
       : window.modelId === undefined && window.scope === undefined));
   const current = measured.filter(window => window.resetAt === undefined || window.resetAt > now);
   const pool = current.length > 0 ? current : measured;
-  const credits = pool.find(window => window.labelKey === "quotaSummary.credits");
-  // Array.prototype.sort is stable, so equally full windows of equal preference keep report order.
-  const fullest = pool.filter(window => window !== credits)
-    .sort((a, b) => (b.percent ?? 0) - (a.percent ?? 0) || headlinePreference(a) - headlinePreference(b))[0];
+  let credits: QuotaSummaryWindow | undefined;
+  let fullest: QuotaSummaryWindow | undefined;
+  for (const window of pool) {
+    if (window.labelKey === "quotaSummary.credits" && credits === undefined) {
+      credits = window;
+    } else if (!fullest || (window.percent ?? 0) > (fullest.percent ?? 0)
+      || (window.percent === fullest.percent && headlinePreference(window) < headlinePreference(fullest))) {
+      fullest = window;
+    }
+  }
   const headline = credits && (!fullest || credits.severity === "critical" && fullest.severity !== "critical") ? credits : fullest;
   return headline ?? windows.find(window => window.unknownBudget);
 }
 
-function accountsAbove(accounts: ProviderQuotaAccountHeadroom[] | undefined, left: (row: ProviderQuotaAccountHeadroom) => number | undefined):
+export function accountsAbove(accounts: ProviderQuotaAccountHeadroom[] | undefined, left: (row: ProviderQuotaAccountHeadroom) => number | undefined):
   QuotaSummaryAccount[] | undefined {
   if (!accounts) return undefined;
   return accounts.flatMap(row => {

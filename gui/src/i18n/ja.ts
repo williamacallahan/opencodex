@@ -2000,6 +2000,7 @@ export const ja: Record<TKey, string> = {
   "pws.capacity.estimate": "設定済み重みによるプール推定",
   "pws.capacity.currentAccount": "現在の有効アカウント",
   "pws.capacity.nextRecovery": "次の容量回復",
+  "pws.capacity.nextAccountReset": "次に上限がリセットされるアカウント",
   "pws.capacity.recoveryShare": "+{percent}% のプール容量",
   "pws.capacity.incomplete": "対象範囲が不完全です: {excluded} 件を除外",
   "pws.capacity.uncalibratedPlan": "未校正プランの {count} 件は基準シート重みで計上されるため、この推定値は控えめになる場合があります",

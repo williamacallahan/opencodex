@@ -16,6 +16,7 @@ import {
   type ProviderQuotaReportView,
 } from "../../provider-workspace/report";
 import { type QuotaWindowKey } from "../../quota-display";
+import { accountsAbove, formatQuotaPercent } from "../../quota-summary";
 import QuotaBars from "../QuotaBars";
 import { WorkBuddyCredits } from "./WorkBuddyCredits";
 import CodexCreditsRow from "../CodexCreditsRow";
@@ -58,6 +59,8 @@ export function ProviderCapacityQuota({ report, pending }: { report: ProviderQuo
   const observedAt = observedAtFromReport(report);
   const credits = primaryQuota?.creditsUsd;
   const showsAggregate = aggregation?.presentation === "aggregate";
+  const accounts = showsAggregate && !aggregation?.currentAccount?.quota
+    ? accountsAbove(report.accounts, account => account.remainingPercent) : undefined;
   const incompleteWindowKeys = new Set<QuotaWindowKey>();
   const incompleteCustomWindowLabels = new Set<string>();
   if (showsAggregate && aggregation) {
@@ -92,11 +95,13 @@ export function ProviderCapacityQuota({ report, pending }: { report: ProviderQuo
     return date === null ? null : cachedDateFormatter(localeTag, { dateStyle: "medium" }).format(date);
   };
   const periodEnd = credits?.expiresAt === undefined ? null : formatPeriodEnd(credits.expiresAt);
+  const nextAccount = report.nextAccount;
+  const nextAccountReset = nextAccount ? formatRecoveryAt(nextAccount.resetAt) : null;
 
   return (
     <>
       {primaryQuota?.workbuddyCredits && <WorkBuddyCredits credits={primaryQuota.workbuddyCredits} updatedAt={primaryQuota.updatedAt} />}
-      {showsAggregate && <div className="pws-capacity-label">{t("pws.capacity.estimate")}</div>}
+      {showsAggregate && report.source !== "google-antigravity:agy-pool" && <div className="pws-capacity-label">{t("pws.capacity.estimate")}</div>}
       {(primaryQuota || pending) && (
         <QuotaBars
           quota={primaryQuota}
@@ -132,6 +137,23 @@ export function ProviderCapacityQuota({ report, pending }: { report: ProviderQuo
                 </div>]
               : [];
           })}
+          {nextAccount && nextAccountReset && (
+            <div className="pws-capacity-recovery">
+              <span>{t("pws.capacity.nextAccountReset")}: {nextAccount.label}</span>
+              <strong>{nextAccountReset}</strong>
+            </div>
+          )}
+          {!!accounts?.length && (
+            <div className="pws-capacity-accounts">
+              <div className="pws-capacity-label">{t("quotaSummary.accountsLeft")}</div>
+              <ul>
+                {accounts.map((account, index) => <li key={`${account.label}:${index}`} className="pws-capacity-recovery">
+                  <span>{account.label}</span>
+                  <strong>{t("quotaSummary.accountLeft", { percent: formatQuotaPercent(account.remainingPercent) })}</strong>
+                </li>)}
+              </ul>
+            </div>
+          )}
           {showsAggregate && aggregation && aggregation.currentAccount?.quota && (
             <div className="pws-capacity-current">
               <span className="pws-capacity-label">

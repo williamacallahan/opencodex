@@ -3263,6 +3263,7 @@ export const zh: Record<TKey, string> = {
   "pws.capacity.estimate": "按配置权重估算的账户池",
   "pws.capacity.currentAccount": "当前有效账户",
   "pws.capacity.nextRecovery": "下一次容量恢复",
+  "pws.capacity.nextAccountReset": "下一个重置限额的账号",
   "pws.capacity.recoveryShare": "+{percent}% 账户池容量",
   "pws.capacity.incomplete": "覆盖不完整：已排除 {excluded} 个账户",
   "pws.capacity.uncalibratedPlan": "{count} 个账户使用未校准套餐，按基准席位权重计入，因此该估算可能偏保守",

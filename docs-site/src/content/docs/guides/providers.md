@@ -61,6 +61,12 @@ The overview estimates enabled Anthropic OAuth pools by weighting measured accou
 Setup-token accounts contribute only from response headers. The Usage tab shows the selected
 account's reading, not the pool estimate.
 
+In native-only mode, Google Antigravity uses fresh quota readings from agy to estimate Gemini
+usage across its accounts. When the readings provide reset times, the overview shows the first
+account whose limits are due to clear and how much capacity the next reset adds to each measured
+window. It also lists accounts with more than 10% left. Opening the overview does not request quota
+from Google.
+
 A **partial window coverage** warning means some included accounts reported one quota window but
 not another. The overview keeps those windows separate and marks each affected window incomplete
 instead of treating the missing reading as usage for that window.

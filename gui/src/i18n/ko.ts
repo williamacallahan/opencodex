@@ -3290,6 +3290,7 @@ export const ko: Record<TKey, string> = {
   "pws.capacity.estimate": "설정 가중치 기반 풀 추정치",
   "pws.capacity.currentAccount": "현재 유효 계정",
   "pws.capacity.nextRecovery": "다음 용량 회복",
+  "pws.capacity.nextAccountReset": "다음 계정 한도 초기화",
   "pws.capacity.recoveryShare": "+{percent}% 풀 용량",
   "pws.capacity.incomplete": "불완전한 범위: {excluded}개 계정 제외",
   "pws.capacity.uncalibratedPlan": "보정되지 않은 요금제 {count}개는 기본 좌석 가중치로 계산되어, 이 추정치가 실제보다 낮을 수 있습니다",

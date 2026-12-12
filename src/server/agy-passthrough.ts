@@ -892,8 +892,10 @@ async function observeRelayedAnswer(copy: ReadableStream<Uint8Array>, contentEnc
   const heldBefore = remainingAgyHoldSeconds(accountId) !== undefined || agySpentHoldSeconds(accountId) !== undefined;
   // An answer that leaves out a spent bucket says nothing about it: keep that bucket until it resets or an answer
   // reports it, so repeated partial answers can never wear the evidence away and release the account.
-  const omitted = (kept?.customWindows ?? [])
-    .filter(window => spentBefore.has(window.label) && !(quota.customWindows ?? []).some(fresh => fresh.label === window.label));
+  const freshLabels = new Set(quota.customWindows?.map(window => window.label));
+  const omitted = kept ? (kept.customWindows ?? [])
+    .filter(window => spentBefore.has(window.label) && !freshLabels.has(window.label))
+    .map(window => ({ ...window, observedAt: window.observedAt ?? kept.updatedAt })) : [];
   const merged = omitted.length > 0 ? { ...quota, customWindows: [...(quota.customWindows ?? []), ...omitted] } : quota;
   recordPassiveAccountQuota(ANTIGRAVITY_OAUTH_STORE_KEY, accountId, merged, writerGeneration, login);
   // agy just read this account spent: hold it now, so its caller moves at the next turn instead of meeting a 429.

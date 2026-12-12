@@ -5,9 +5,9 @@
  */
 import { useT, type TFn } from "../../i18n/shared";
 import { IconStar } from "../../icons";
-import { isFreeProvider, type WorkspaceItem } from "../../provider-workspace/catalog";
+import { binProviderStatus, isFreeProvider, type WorkspaceItem } from "../../provider-workspace/catalog";
 import { isLocalProvider } from "../../provider-workspace/kind";
-import { railStatusCls, statusLabel } from "../../provider-workspace/rail-labels";
+import { statusLabel } from "../../provider-workspace/rail-labels";
 import { formatProviderDisplayName, providerIconPaint, providerIconSrc } from "../../provider-icons";
 
 export function ProviderIcon({ name, adapter, baseUrl, cls }: {
@@ -104,7 +104,8 @@ export function RailRow({ item, selected, tabbable, modelCount, isDefault, showC
   const countLabel = modelCount !== undefined && modelCount > 0
     ? (modelCount === 1 ? t("pws.modelCountOne") : t("pws.modelCount", { count: modelCount }))
     : "";
-  const secondaryLabel = [showConfigId ? item.name : "", countLabel].filter(Boolean).join(" · ");
+  const secondaryLabel = [binProviderStatus(item) !== "ready" ? status : "", showConfigId ? item.name : "", countLabel]
+    .filter(Boolean).join(", ");
   return (
     <button
       type="button"
@@ -134,22 +135,11 @@ export function RailRow({ item, selected, tabbable, modelCount, isDefault, showC
           ) : null}
           <NativeHarnessBadge harness={item.nativeHarness} t={t} />
         </span>
-        <span className="providers-workspace-rail-secondary" title={secondaryLabel || undefined}>
-          {secondaryLabel || "\u00a0"}
-        </span>
+        {secondaryLabel && <span className="providers-workspace-rail-secondary">{secondaryLabel}</span>}
       </span>
-      <span className="providers-workspace-rail-trail">
-        {isDefault && (
-          <span
-            className="pwi-default-star"
-            title={t("prov.defaultBadge")}
-            aria-label={t("prov.defaultBadge")}
-          >
-            <IconStar width={17} height={17} aria-hidden="true" />
-          </span>
-        )}
-        <span className={railStatusCls(item)} title={status} aria-hidden="true" />
-      </span>
+      {isDefault && <span className="providers-workspace-rail-trail pwi-default-star" title={t("prov.defaultBadge")} aria-hidden="true">
+        <IconStar width={17} height={17} />
+      </span>}
     </button>
   );
 }

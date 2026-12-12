@@ -2096,6 +2096,7 @@ export const ru: Record<TKey, string> = {
   "pws.capacity.estimate": "Оценка пула по настроенным весам",
   "pws.capacity.currentAccount": "Текущая активная учётная запись",
   "pws.capacity.nextRecovery": "Следующее восстановление ёмкости",
+  "pws.capacity.nextAccountReset": "Следующий сброс лимита аккаунта",
   "pws.capacity.recoveryShare": "+{percent}% ёмкости пула",
   "pws.capacity.incomplete": "Неполное покрытие: исключено аккаунтов: {excluded}",
   "pws.capacity.uncalibratedPlan": "Аккаунтов с некалиброванным планом: {count}. Они учитываются с базовым весом места, поэтому оценка может быть заниженной",

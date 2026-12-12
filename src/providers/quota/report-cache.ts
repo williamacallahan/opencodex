@@ -130,6 +130,8 @@ export interface ProviderQuotaReport {
    */
   observed?: boolean;
   aggregation?: CodexCapacityAggregation;
+  /** First known reset that clears all of one account's measured shared Gemini limits. */
+  nextAccount?: { label: string; resetAt: number };
 }
 
 export interface ProviderQuotaResponse {

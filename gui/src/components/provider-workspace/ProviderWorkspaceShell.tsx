@@ -4,7 +4,7 @@
  * empty state, and a render-prop `detail` slot. Detail/Overview panel bodies
  * arrive in WP090/091; until then the slot renders a real placeholder message.
  */
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { UsageIncompleteNotice } from "../usage-incomplete-notice";
 import { useT } from "../../i18n/shared";
 import { IconSearch } from "../../icons";
@@ -17,7 +17,6 @@ import {
   type ProviderSortMode,
   type WorkspaceItem,
   type WorkspaceProvider,
-  type WorkspaceSections,
 } from "../../provider-workspace/catalog";
 import { providerKind } from "../../provider-workspace/kind";
 import { type ProviderQuotaReportView } from "../../provider-workspace/report";
@@ -133,6 +132,14 @@ export default function ProviderWorkspaceShell({
   const [typeFilter, setTypeFilter] = useState<TypeFilter>({ cloud: true, local: true, selfHosted: true, login: true });
   const [sortMode, setSortMode] = useState<ProviderSortMode>("az");
   const [railFocusName, setRailFocusName] = useState<string | null>(null);
+  const detailRef = useRef<HTMLElement>(null);
+  const openProvider = (name: string) => {
+    onSelect(name);
+    const detail = detailRef.current;
+    if (detail && detail.getBoundingClientRect().top > window.innerHeight * 0.6) {
+      detail.scrollIntoView({ block: "start", behavior: "instant" });
+    }
+  };
   const cacheTarget = targetKey ?? apiBase;
   const {
     modelSnapshot, modelsLoading, modelsLoadFailed, modelRevision, modelRowsReady, modelCounts, retryModels,
@@ -158,25 +165,18 @@ export default function ProviderWorkspaceShell({
     return counts;
   }, [allItems]);
 
-  const filteredSections = useMemo((): WorkspaceSections => {
-    const q = search.trim().toLowerCase();
-    const byQueryAndFacets = (items: WorkspaceItem[]) => {
-      const filtered = items.filter(p => {
-        if (q && !p.name.toLowerCase().includes(q) && !p.adapter.toLowerCase().includes(q)) return false;
-        const free = isFreeProvider(p);
-        if (free && !pricingFilter.free) return false;
-        if (!free && !pricingFilter.paid) return false;
-        if (!typeFilter[providerKind(p)]) return false;
-        return true;
-      });
-      return sortWorkspaceItems(filtered, sortMode);
-    };
-    return {
-      ready: statusFilter.ready ? byQueryAndFacets(sections.ready) : [],
-      needsSetup: statusFilter.needsSetup ? byQueryAndFacets(sections.needsSetup) : [],
-      unverified: statusFilter.unverified ? byQueryAndFacets(sections.unverified) : [],
-      disabled: statusFilter.disabled ? byQueryAndFacets(sections.disabled) : [],
-    };
+  const visibleProviders = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    const filtered: WorkspaceItem[] = [];
+    for (const section of ["ready", "needsSetup", "unverified", "disabled"] as const) {
+      if (!statusFilter[section]) continue;
+      for (const provider of sections[section]) {
+        if (query && !provider.name.toLowerCase().includes(query) && !provider.adapter.toLowerCase().includes(query)) continue;
+        if (!pricingFilter[isFreeProvider(provider) ? "free" : "paid"] || !typeFilter[providerKind(provider)]) continue;
+        filtered.push(provider);
+      }
+    }
+    return sortWorkspaceItems(filtered, sortMode);
   }, [sections, search, statusFilter, pricingFilter, typeFilter, sortMode]);
 
   const filterActive =
@@ -220,18 +220,9 @@ export default function ProviderWorkspaceShell({
     { key: "unverified" as const, label: t("pws.vertexUnverified"), count: sections.unverified.length },
     { key: "disabled" as const, label: t("prov.disabledBadge"), count: sections.disabled.length },
   ];
-  const railGroups = [
-    { id: "ready", label: t("pws.status.ready"), count: filteredSections.ready.length, ariaLabel: t("pws.groupReady", { count: filteredSections.ready.length }), items: filteredSections.ready },
-    { id: "needs-setup", label: t("pws.status.needsSetup"), count: filteredSections.needsSetup.length, ariaLabel: t("pws.groupNeedsSetup", { count: filteredSections.needsSetup.length }), items: filteredSections.needsSetup },
-    { id: "unverified", label: t("pws.vertexUnverified"), count: filteredSections.unverified.length, ariaLabel: `${t("pws.vertexUnverified")} (${filteredSections.unverified.length})`, items: filteredSections.unverified },
-    { id: "disabled", label: t("prov.disabledBadge"), count: filteredSections.disabled.length, ariaLabel: t("pws.groupDisabled", { count: filteredSections.disabled.length }), items: filteredSections.disabled },
-  ];
-  const visibleRailNames = railGroups.flatMap(group => group.items.map(item => item.name));
-  const railTabbableName = railFocusName && visibleRailNames.includes(railFocusName)
-    ? railFocusName
-    : selectedName && visibleRailNames.includes(selectedName)
-      ? selectedName
-      : visibleRailNames[0] ?? null;
+  const railTabbableName = (railFocusName && visibleProviders.find(provider => provider.name === railFocusName)?.name)
+    || (selectedName && visibleProviders.find(provider => provider.name === selectedName)?.name)
+    || visibleProviders[0]?.name || null;
 
   return (
     <div className="pws-shell-container">
@@ -267,8 +258,8 @@ export default function ProviderWorkspaceShell({
           />
         </div>
         <ProviderRailList
-          railGroups={railGroups}
-          emptyMessage={Object.values(filteredSections).every(items => items.length === 0)
+          providers={visibleProviders}
+          emptyMessage={visibleProviders.length === 0
             ? (search ? t("pws.noSearchResults") : filterActive ? t("pws.noMatchFilters") : t("pws.noProvidersConfigured"))
             : null}
           selectedName={selectedName}
@@ -277,12 +268,12 @@ export default function ProviderWorkspaceShell({
           modelCountsReady={modelSnapshot !== null}
           defaultProvider={defaultProvider}
           duplicateDisplayNames={duplicateDisplayNames}
-          onSelect={onSelect}
+          onSelect={openProvider}
           onFocusName={setRailFocusName}
           onRemoveProvider={onRemoveProvider}
         />
         </aside>
-        <main className="pws-main" aria-label={t("pws.workspaceMainAria")}>
+        <main ref={detailRef} className="pws-main" aria-label={t("pws.workspaceMainAria")}>
         {!jsonEditor?.open && <UsageIncompleteNotice data={usageMetadata} />}
         {jsonEditor?.open ? (
           <ProviderJsonEditor

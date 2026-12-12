@@ -34,8 +34,8 @@ every caller, and reads only caches other paths filled:
   response headers and `measured` otherwise (`latestCodexQuotaObservationSource`, a read that never
   prunes or clears history).
 - Per-account OAuth quota (Anthropic instances, Kiro, Antigravity, xAI, Cursor, Kimi, Command Code,
-  Devin, DSH, Meta): the last-good per-account cache. A current `QuotaFailureCode` becomes
-  `failure`.
+  Devin, DSH, Meta): the last-good per-account cache. In native-only mode, Antigravity uses only
+  observations bound to the account's current agy sign-in. A current `QuotaFailureCode` becomes `failure`.
 - Claude CLI: `peekClaudeUsageObservation` in `src/providers/claude-cli-usage-state.ts`, which
   reads the admission snapshot from memory or its file without resolving the sign-in. Only the
   snapshot of the identity the last sign-in read recorded (`claudeSignedInIdentity`) produces a row.
@@ -118,7 +118,14 @@ reset counts.
 `GET /api/provider-quotas` attaches the same figures to each report for the dashboard header
 (`src/quota-pool/report-headroom.ts`): `accounts` (routable accounts by `displayLabel`, else
 `label`) and, for Anthropic, `fable` (`usedPercent` and the pooled Fable reset preferring `availability:family:fable`, then `family:fable`, then the earliest future eligible account `family:fable` reset). It reads
-the pool with `readQuotaPool`, a passive read, on the dashboard's existing quota request.
+the pool with `readQuotaPool`, a passive read, on the dashboard's existing quota request. Native-only
+Antigravity's overview and header use the same measured Gemini windows exposed to other clients.
+For each window the overview estimates the capacity restored at the earliest reset of a contributing
+account with nonzero use, grouping resets at the same time and excluding missing readings from the
+weight. It also names the account whose known blocking Gemini windows clear first: the last reset
+within one account must pass before that account is a candidate. An exhausted window without a
+known reset leaves that account's timing unknown. A reset on one account does not expire the whole
+pooled reading.
 
 ## Window mapping
 

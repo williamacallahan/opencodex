@@ -221,11 +221,8 @@ export function providerTier(name: string, p: WorkspaceProvider): ProviderTier {
   return "paid";
 }
 
-/**
- * Providers listed first, in this order, in the provider rail and the quota bar: both Claude account
- * pools, Google Antigravity, then the `openai` row (the Codex login), pinned by provider id.
- */
-const PINNED_PROVIDERS: readonly string[] = ["anthropic", "anthropic2", "google-antigravity", "openai"];
+/** Keep Codex login third when both primary pools are present; alternate Claude follows it. */
+const PINNED_PROVIDERS: readonly string[] = ["anthropic", "google-antigravity", "openai", "anthropic2"];
 
 /** Position among the pinned providers; every other provider ranks after them, in its own order. */
 export function pinnedProviderRank(provider: string): number {
@@ -236,44 +233,22 @@ export function pinnedProviderRank(provider: string): number {
 /** Rail / list sort modes for the providers workspace. */
 export type ProviderSortMode = "az" | "za" | "free-paid" | "paid-free" | "accounts-first";
 
-/** Pinned providers lead in every mode; the mode orders the rest (the sort is stable). */
-export function sortWorkspaceItems(items: WorkspaceItem[], mode: ProviderSortMode): WorkspaceItem[] {
-  return sortByMode(items, mode).sort((a, b) => pinnedProviderRank(a.name) - pinnedProviderRank(b.name));
-}
+const providerNameOrder = new Intl.Collator(undefined, { sensitivity: "base" });
 
-function sortByMode(items: WorkspaceItem[], mode: ProviderSortMode): WorkspaceItem[] {
-  const copy = [...items];
-  const byName = (a: WorkspaceItem, b: WorkspaceItem) =>
-    a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-  const tierOf = (i: WorkspaceItem): ProviderTier => i.tier ?? providerTier(i.name, i);
-  switch (mode) {
-    case "az":
-      return copy.sort(byName);
-    case "za":
-      return copy.sort((a, b) => byName(b, a));
-    case "free-paid":
-      return copy.sort((a, b) => {
-        const af = tierOf(a) === "free" ? 0 : 1;
-        const bf = tierOf(b) === "free" ? 0 : 1;
-        return af - bf || byName(a, b);
-      });
-    case "paid-free":
-      return copy.sort((a, b) => {
-        const af = tierOf(a) === "free" ? 1 : 0;
-        const bf = tierOf(b) === "free" ? 1 : 0;
-        return af - bf || byName(a, b);
-      });
-    case "accounts-first":
-      return copy.sort((a, b) => {
-        const rank = (i: WorkspaceItem) => {
-          const tier = tierOf(i);
-          return tier === "accounts" ? 0 : tier === "free" ? 1 : 2;
-        };
-        return rank(a) - rank(b) || byName(a, b);
-      });
-    default:
-      return copy;
-  }
+/** Pinned providers lead in every mode; the mode orders the rest. */
+export function sortWorkspaceItems(items: WorkspaceItem[], mode: ProviderSortMode): WorkspaceItem[] {
+  const direction = mode === "za" ? -1 : 1;
+  return items.map(item => {
+    const pin = pinnedProviderRank(item.name);
+    let rank = 0;
+    if (pin === PINNED_PROVIDERS.length && mode !== "az" && mode !== "za") {
+      const tier = item.tier ?? providerTier(item.name, item);
+      rank = mode === "accounts-first" ? (tier === "accounts" ? 0 : tier === "free" ? 1 : 2)
+        : mode === "free-paid" ? Number(tier !== "free") : Number(tier === "free");
+    }
+    return { item, pin, rank };
+  }).sort((a, b) => a.pin - b.pin || a.rank - b.rank
+    || direction * providerNameOrder.compare(a.item.name, b.item.name)).map(({ item }) => item);
 }
 
 /**

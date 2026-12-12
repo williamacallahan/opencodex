@@ -2107,6 +2107,7 @@ export const vi: Record<TKey, string> = {
   "pws.capacity.estimate": "Ước tính pool theo trọng số đã định cấu hình",
   "pws.capacity.currentAccount": "Tài khoản đang có hiệu lực hiện tại",
   "pws.capacity.nextRecovery": "Lần phục hồi năng lực tiếp theo",
+  "pws.capacity.nextAccountReset": "Lần đặt lại hạn mức tài khoản tiếp theo",
   "pws.capacity.recoveryShare": "+{percent}% năng lực của pool",
   "pws.capacity.incomplete": "Độ phủ không đầy đủ: Đã loại trừ {excluded} tài khoản",
   "pws.capacity.uncalibratedPlan": "{count} tài khoản thuộc gói chưa được hiệu chuẩn sẽ được tính ở mức trọng số ghế tiêu chuẩn, do đó ước tính này có thể là bảo thủ",

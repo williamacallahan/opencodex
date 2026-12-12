@@ -6,7 +6,7 @@
 import { useMemo, useState } from "react";
 import { useT, useI18n } from "../../i18n/shared";
 import { IconAlert, IconChevron, IconRefresh } from "../../icons";
-import type { WorkspaceSections, WorkspaceItem } from "../../provider-workspace/catalog";
+import { pinnedProviderRank, type WorkspaceSections, type WorkspaceItem } from "../../provider-workspace/catalog";
 import {
   accountQuotaFromReport,
   capacityAggregationFromReport,
@@ -91,15 +91,8 @@ export default function ProviderOverviewDashboard({
   const knownNames = useMemo(() => new Set(allItems.map(p => p.name)), [allItems]);
 
   const attention = useMemo(() => buildAttentionItems(sections, {}), [sections]);
-  const attentionCount = attention.length;
-  const readyReauthCount = useMemo(
-    () => sections.ready.filter(p => p.activeNeedsReauth).length,
-    [sections],
-  );
-  const readyCount = sections.ready.length - readyReauthCount;
-  const needsAttentionCount = sections.needsSetup.length + readyReauthCount;
 
-  /* Rate-limit rows: urgency first (highest utilisation), then name */
+  /* Match the provider menu's pinned order; surface other limits by urgency. */
   const quotaProviders = useMemo(() => {
     const result: Array<{ item: WorkspaceItem; report: ProviderQuotaReportView; urgency: number }> = [];
     for (const item of allItems) {
@@ -110,7 +103,8 @@ export default function ProviderOverviewDashboard({
         result.push({ item, report, urgency: quota ? maxQuotaUtilisation(quota, { provider: item.name }) : -1 });
       }
     }
-    return result.sort((a, b) => b.urgency - a.urgency || a.item.name.localeCompare(b.item.name));
+    return result.sort((a, b) => pinnedProviderRank(a.item.name) - pinnedProviderRank(b.item.name)
+      || b.urgency - a.urgency || a.item.name.localeCompare(b.item.name));
   }, [allItems, quotaReports]);
 
   /* Recently-used: filter to known provider names and cap at 4 (PR #139 parity) */
@@ -161,20 +155,7 @@ export default function ProviderOverviewDashboard({
         </div>
       </div>
 
-      {/* A calm stat strip (one surface, hairline dividers): the numbers stay neutral, a
-          small dot carries the tone so colour never has to shout. */}
-      <dl className={`pws-dashboard-summary${sections.unverified.length ? " pws-dashboard-summary--unverified" : ""}`}>
-        <SummaryCard count={readyCount} label={t("pws.status.ready")} tone="ok" />
-        <SummaryCard
-          count={needsAttentionCount}
-          label={readyReauthCount > 0 ? t("pws.status.needsAttention") : t("pws.status.needsSetup")}
-          tone="warn"
-        />
-        {sections.unverified.length > 0 && <SummaryCard count={sections.unverified.length} label={t("pws.vertexUnverified")} tone="warn" />}
-        <SummaryCard count={sections.disabled.length} label={t("prov.disabledBadge")} tone="muted" />
-      </dl>
-
-      {attentionCount > 0 && (
+      {attention.length > 0 && (
         <section className="pws-dashboard-section pws-dashboard-attention" aria-label={t("pws.attentionTitle")}>
           <h3 className="pws-dashboard-section-title">
             {t("pws.attentionTitle")}
@@ -211,24 +192,19 @@ export default function ProviderOverviewDashboard({
           {quotaProviders.length > 0 ? (
             <div className="pws-dashboard-rows">
               {quotaProviders.map(({ item, report }) => (
-                <button
-                  key={item.name}
-                  type="button"
-                  className="pws-dashboard-row"
-                  onClick={() => onSelectProvider(item.name)}
-                >
-                  <ProviderIcon name={item.name} adapter={item.adapter} baseUrl={item.baseUrl} cls="pws-dashboard-row-icon" />
-                  <div className="pws-dashboard-row-info">
+                <div key={item.name} className="pws-dashboard-quota-row">
+                  <button type="button" className="pws-dashboard-row" onClick={() => onSelectProvider(item.name)}>
+                    <ProviderIcon name={item.name} adapter={item.adapter} baseUrl={item.baseUrl} cls="pws-dashboard-row-icon" />
                     <span className="pws-dashboard-row-name">{formatProviderDisplayName(item.name, t)}</span>
-                    <span className="pws-dashboard-row-meta muted">
+                    {!report.observed && <span className="pws-dashboard-row-meta muted">
                       {t("pws.dashboard.checkedAgo", { time: formatRelativeTime(report.updatedAt, timeLabels) })}
-                    </span>
-                  </div>
-                  <IconChevron className="pws-dashboard-row-chevron" aria-hidden="true" />
+                    </span>}
+                    <IconChevron className="pws-dashboard-row-chevron" aria-hidden="true" />
+                  </button>
                   <div className="pws-dashboard-row-bars">
                     <ProviderCapacityQuota report={report} pending={quotasLoading && !report.quota} />
                   </div>
-                </button>
+                </div>
               ))}
             </div>
           ) : quotasLoading ? (
@@ -292,15 +268,6 @@ export default function ProviderOverviewDashboard({
         </details>
         </section>
       </div>
-    </div>
-  );
-}
-
-function SummaryCard({ count, label, tone }: { count: number; label: string; tone: "ok" | "warn" | "muted" }) {
-  return (
-    <div className={`pws-dashboard-card pws-dashboard-card--${tone}${count > 0 ? " has-count" : ""}`}>
-      <dt className="pws-dashboard-card-label"><span className="pws-dashboard-card-dot" aria-hidden="true" />{label}</dt>
-      <dd className="pws-dashboard-card-count">{count}</dd>
     </div>
   );
 }

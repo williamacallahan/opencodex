@@ -48,46 +48,10 @@
   font-size: 0.82rem;
 }
 
-/* Summary cards */
-.pws-dashboard-summary {
-  display: flex;
-  gap: 10px;
-}
-
-.pws-dashboard-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 10px 20px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg-secondary, var(--bg));
-  min-width: 80px;
-}
-
-.pws-dashboard-card-count {
-  font-size: 1.25rem;
-  font-weight: 700;
-  line-height: 1;
-}
-
-.pws-dashboard-card--ok .pws-dashboard-card-count { color: var(--green, #22c55e); }
-.pws-dashboard-card--warn .pws-dashboard-card-count { color: var(--yellow, #eab308); }
-.pws-dashboard-card--muted .pws-dashboard-card-count { color: var(--fg-muted, #888); }
-
-.pws-dashboard-card-label {
-  font-size: 0.7rem;
-  color: var(--fg-muted, #888);
-  letter-spacing: 0.02em;
-}
-
-/* Rate Limits | Recently Used side-by-side (no vertical stack / scroll) */
 .pws-dashboard-columns {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
+  gap: var(--space-4);
+  min-width: 0;
 }
 
 /* Sections (Rate Limits / Recently Used) */
@@ -175,9 +139,7 @@
 .pws-dashboard-row-name {
   font-weight: 500;
   font-size: 0.85rem;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .pws-dashboard-row-meta {
@@ -196,13 +158,21 @@
   flex-shrink: 0;
 }
 
-/* QuotaBars inside the rate-limit rows */
+/* Only the heading opens the provider. Usage and reset text stays readable on its own. */
+.pws-dashboard-quota-row + .pws-dashboard-quota-row {
+  border-top: 1px solid var(--border-soft);
+}
+.pws-dashboard-quota-row .pws-dashboard-row {
+  grid-template-columns: 22px minmax(0, 1fr) minmax(0, auto) auto;
+  min-height: 44px;
+}
+.pws-dashboard-quota-row .pws-dashboard-row-chevron { grid-column: -2; }
 .pws-dashboard-row-bars {
   grid-column: 1 / -1;
-  padding-left: 30px;
-  padding-top: 1px;
-  min-height: 64px;
+  padding: 0 var(--space-2) var(--space-2);
 }
+.pws-dashboard-row-bars .quota-stacked { gap: var(--space-2); }
+.pws-capacity-accounts ul { list-style: none; margin: 0; padding: 0; }
 
 .pws-capacity-label,
 .pws-capacity-recovery,
@@ -320,28 +290,24 @@
   opacity: 0.35;
 }
 
-/* Narrow main pane / mobile: stack columns */
-@container provider-workspace (max-width: 920px) {
-  .pws-dashboard-columns {
-    grid-template-columns: 1fr;
-    gap: 14px;
+@container provider-workspace (min-width: 880px) {
+  .pws-dashboard-row-bars .quota-stacked-row:has(.quota-stacked-bar-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    column-gap: var(--space-3);
+    align-items: center;
   }
+  .pws-dashboard-row-bars .quota-stacked-bar-row { grid-column: 2; grid-row: 1; }
+  .pws-dashboard-row-bars .quota-window-share,
+  .pws-dashboard-row-bars .quota-stacked-limit-reached { grid-column: 1 / -1; }
 }
 
-@media (max-width: 900px) {
-  .pws-dashboard-columns {
-    grid-template-columns: 1fr;
-    gap: 14px;
+@container provider-workspace (max-width: 680px) {
+  .pws-dashboard-quota-row .pws-dashboard-row {
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    column-gap: var(--space-2);
+    row-gap: 0;
   }
-}
-
-@media (max-width: 600px) {
-  .pws-dashboard-summary {
-    flex-direction: column;
-  }
-  .pws-dashboard-card {
-    flex-direction: row;
-    justify-content: space-between;
-    min-width: 0;
-  }
+  .pws-dashboard-quota-row .pws-dashboard-row-meta { grid-column: 2; grid-row: 2; }
+  .pws-dashboard-quota-row .pws-dashboard-row-chevron { grid-row: 1; }
 }

@@ -2110,6 +2110,7 @@ export const fr: Record<TKey, string> = {
   "pws.capacity.estimate": "Estimation du groupe pondérée selon la configuration",
   "pws.capacity.currentAccount": "Compte effectif actuel",
   "pws.capacity.nextRecovery": "Prochaine récupération de capacité",
+  "pws.capacity.nextAccountReset": "Prochaine réinitialisation du quota d’un compte",
   "pws.capacity.recoveryShare": "+{percent}% de capacité du groupe",
   "pws.capacity.incomplete": "Couverture incomplète : {excluded} compte(s) exclus",
   "pws.capacity.uncalibratedPlan": "{count} compte(s) sur un forfait non calibré sont comptés au poids de siège de base ; cette estimation peut donc être prudente",

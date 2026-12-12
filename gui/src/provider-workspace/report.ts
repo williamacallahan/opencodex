@@ -21,6 +21,7 @@ export interface ProviderQuotaReportView {
   aggregation?: unknown;
   /** Routable accounts with their capacity left, from the hub's quota pool. */
   accounts?: ProviderQuotaAccountHeadroom[];
+  nextAccount?: { label: string; resetAt: number };
   /** Anthropic only: the Fable sub-limit across those accounts. */
   fable?: { usedPercent: number; resetAt?: number };
 }
@@ -91,6 +92,11 @@ export function freshQuotaReport(value: unknown, now: number): ProviderQuotaRepo
   if (row.source !== undefined && typeof row.source !== "string") return null;
   const accounts = narrowAccounts(row.accounts);
   const fable = narrowFable(row.fable);
+  const account = row.nextAccount;
+  const nextAccount = account && typeof account === "object" && "label" in account && "resetAt" in account
+    && typeof account.label === "string" && account.label.trim() && typeof account.resetAt === "number"
+    && dateTimestamp(account.resetAt) !== undefined && account.resetAt > now
+    ? { label: account.label, resetAt: account.resetAt } : undefined;
   return {
     ...(typeof row.label === "string" ? { label: row.label } : {}),
     ...(typeof row.source === "string" ? { source: row.source } : {}),
@@ -102,6 +108,7 @@ export function freshQuotaReport(value: unknown, now: number): ProviderQuotaRepo
     ...(row.aggregation !== undefined ? { aggregation: row.aggregation } : {}),
     ...(accounts ? { accounts } : {}),
     ...(fable ? { fable } : {}),
+    ...(nextAccount ? { nextAccount } : {}),
   };
 }
 

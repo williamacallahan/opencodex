@@ -2138,6 +2138,7 @@ export const en = {
   "pws.capacity.estimate": "Configured-weight pool estimate",
   "pws.capacity.currentAccount": "Current effective account",
   "pws.capacity.nextRecovery": "Next capacity recovery",
+  "pws.capacity.nextAccountReset": "Next account reset",
   "pws.capacity.recoveryShare": "+{percent}% pool capacity",
   "pws.capacity.incomplete": "Incomplete coverage: {excluded} account(s) excluded",
   "pws.capacity.uncalibratedPlan": "{count} account(s) on an uncalibrated plan are counted at the baseline seat weight, so this estimate may be conservative",

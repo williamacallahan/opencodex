@@ -3,9 +3,9 @@ import { sortWorkspaceItems, type ProviderSortMode, type WorkspaceItem } from ".
 import { freshQuotaReportsFromResponse } from "../src/provider-workspace/report";
 import { buildQuotaSummary } from "../src/quota-summary";
 
-const pinned = ["anthropic", "anthropic2", "google-antigravity", "openai"];
+const pinned = ["anthropic", "google-antigravity", "openai", "anthropic2"];
 
-test("both Claude pools, Antigravity and OpenAI lead the provider rail in every sort mode", () => {
+test("Codex login is third even when the alternate Claude pool is configured", () => {
   const items = ["zai", "openai", "devin", "anthropic2", "google-antigravity", "codex-lb", "anthropic", "kimi-code"]
     .map((name): WorkspaceItem => ({ name, adapter: "openai-chat", baseUrl: "https://example.test/v1", tier: "paid" }));
   const modes: ProviderSortMode[] = ["az", "za", "free-paid", "paid-free", "accounts-first"];

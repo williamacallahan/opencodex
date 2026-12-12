@@ -2121,6 +2121,7 @@ export const pt: Record<TKey, string> = {
   "pws.capacity.estimate": "Estimativa do pool por pesos configurados",
   "pws.capacity.currentAccount": "Conta efetiva atual",
   "pws.capacity.nextRecovery": "Próxima recuperação de capacidade",
+  "pws.capacity.nextAccountReset": "Próxima renovação da cota de uma conta",
   "pws.capacity.recoveryShare": "+{percent}% de capacidade do pool",
   "pws.capacity.incomplete": "Cobertura incompleta: {excluded} conta(s) excluída(s)",
   "pws.capacity.uncalibratedPlan": "{count} conta(s) em um plano não calibrado são contadas com o peso de assento de referência, portanto esta estimativa pode ser conservadora",

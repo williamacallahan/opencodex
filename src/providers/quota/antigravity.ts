@@ -54,7 +54,7 @@ function quotaInfoEntries(modelInfo: Record<string, unknown>): Record<string, un
 const GEMINI_TOKEN = /(?:^|[^a-z0-9])gemini(?:[^a-z0-9]|$)/i;
 const CLAUDE_FAMILY_TOKEN = /(?:^|[^a-z0-9])(?:claude|3p|gpt|opus|sonnet)(?:[^a-z0-9]|$)/i;
 /** Canonical model of the Argon summary pool; tagging keeps the window out of routing. */
-const ARGON_POOL_MODEL_ID = "gemini-4-argon";
+export const ARGON_POOL_MODEL_ID = "gemini-4-argon";
 
 type AntigravitySummaryFamily = "argon" | "gem" | "cla";
 

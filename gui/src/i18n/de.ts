@@ -3243,6 +3243,7 @@ export const de: Record<TKey, string> = {
   "pws.capacity.estimate": "Pool-Schätzung anhand konfigurierter Gewichtungen",
   "pws.capacity.currentAccount": "Aktuelles effektives Konto",
   "pws.capacity.nextRecovery": "Nächste Kapazitätswiederherstellung",
+  "pws.capacity.nextAccountReset": "Nächste Rücksetzung eines Kontolimits",
   "pws.capacity.recoveryShare": "+{percent} % Pool-Kapazität",
   "pws.capacity.incomplete": "Unvollständige Abdeckung: {excluded} Konten ausgeschlossen",
   "pws.capacity.uncalibratedPlan": "{count} Konten mit unkalibriertem Tarif werden mit dem Basisgewicht gezählt; diese Schätzung kann daher konservativ sein",
