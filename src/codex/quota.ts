@@ -19,7 +19,7 @@ import { getObservedMainQuotaIdentityKey, mainDecisionQuotaWriterGeneration, isM
 
 import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow } from "./quota-history";
 import { quotaStorePath, readQuotaStore, type QuotaRow, type QuotaStoreChanges, type QuotaStoreContents } from "./quota-store";
-import { quotaStoreRequestInFlight, runQuotaStoreRequest } from "./quota-store-client";
+import { closeQuotaStoreWorkerHandle, quotaStoreRequestInFlight, runQuotaStoreRequest } from "./quota-store-client";
 import { isPoolQuotaWriterLive, poolQuotaHistoryIdentity, poolQuotaHistoryIdentityOf } from "./account-store";
 import type { CodexAccountCredentialRecord } from "../types";
 import { detectWeeklyWindowConflicts, type WeeklyWindowConflict } from "./quota-window-conflict";
@@ -1436,6 +1436,8 @@ export async function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forc
     acknowledged = await boundedAcknowledge(persistWrite, storeBoundMs);
   }
   if (acknowledged && quotaSqliteAuthority() && ownedStore && !exportedToJson && !markerWritePending) writeHighWaterNow(getConfigDir());
+  // The last commit is in: closing the write handle checkpoints the log, so the next start reads a settled database.
+  await boundedSettle(closeQuotaStoreWorkerHandle(), boundMs);
   if (!acknowledged || persistFailures > 0) {
     const reason = acknowledged ? "the commit failed" : "the commit was not acknowledged in time";
     console.error(`[codex-quota] final quota save not stored: ${reason}`);

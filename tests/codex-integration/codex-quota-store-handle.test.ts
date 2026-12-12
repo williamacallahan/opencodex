@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeQuotaStoreHandle, commitQuotaStore, quotaStoreHandleStatsForTests, type QuotaStoreChanges } from "../../src/codex/quota-store";
+import { closeQuotaStoreHandle, commitQuotaStore, quotaStoreHandleStatsForTests, setQuotaStoreAfterOpenHookForTests, type QuotaStoreChanges } from "../../src/codex/quota-store";
 import { runQuotaStoreRequest } from "../../src/codex/quota-store-client";
 import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -101,5 +101,45 @@ describe("Codex quota store write handle", () => {
     expect((await runQuotaStoreRequest({ op: "stats" })).handle).toMatchObject({ opens: 0, open: false });
     await commit(14);
     expect(meta(join(home, STORE), "commit_seq")).toBe("14");
+  });
+});
+
+describe("Codex quota store write handle: open race, contention and shutdown", () => {
+  test("a rename-over between the open and the identity stat is retried, so the handle never lives on an unlinked file", () => {
+    commitQuotaStore(home, importing("a".repeat(32)));
+    closeQuotaStoreHandle();
+    const path = join(home, STORE);
+    const fold = new Database(path);
+    fold.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    fold.close();
+    let swapped = false;
+    setQuotaStoreAfterOpenHookForTests(() => {
+      if (swapped) return;
+      swapped = true;
+      renameSync(path, `${path}.old`);
+      copyFileSync(`${path}.old`, path);
+      chmodSync(path, 0o600);
+      for (const suffix of ["-wal", "-shm"]) if (existsSync(path + suffix)) unlinkSync(path + suffix);
+    });
+    try { commitQuotaStore(home, owned("a".repeat(32), 2)); } finally { setQuotaStoreAfterOpenHookForTests(undefined); }
+    // The commit landed in the file the path names now, not in the one that was set aside mid-open.
+    expect(meta(path, "commit_seq")).toBe("2");
+    expect(meta(`${path}.old`, "commit_seq")).not.toBe("2");
+  });
+
+  test("SQLITE_BUSY rolls back and keeps the handle; any other failure drops it", () => {
+    commitQuotaStore(home, importing("a".repeat(32)));
+    const opens = quotaStoreHandleStatsForTests().opens;
+    const rival = new Database(join(home, STORE));
+    rival.run("PRAGMA busy_timeout=10");
+    rival.run("BEGIN IMMEDIATE");
+    try {
+      expect(() => commitQuotaStore(home, owned("a".repeat(32), 2))).toThrow();
+    } finally { rival.run("ROLLBACK"); rival.close(); }
+    expect(quotaStoreHandleStatsForTests()).toMatchObject({ open: true, opens });
+    commitQuotaStore(home, owned("a".repeat(32), 3));
+    expect(quotaStoreHandleStatsForTests().opens).toBe(opens);
+    expect(() => commitQuotaStore(home, owned("z".repeat(32), 4))).toThrow("identity changed");
+    expect(quotaStoreHandleStatsForTests().open).toBe(false);
   });
 });

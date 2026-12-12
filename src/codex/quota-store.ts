@@ -161,17 +161,46 @@ function acquireStore(dir: string, create: boolean): Database | undefined {
     }
     closeQuotaStoreHandle();
   }
-  const db = openStore(dir, create);
-  if (!db) return undefined;
-  const stat = statSync(path, { bigint: true });
-  writeHandle = { dir, db, dev: stat.dev, ino: stat.ino };
-  handleOpens += 1;
-  return db;
+  // The identity recorded must be the file actually opened: stat before and after the open, and retry
+  // when a rename-over landed in between (the handle would otherwise live on an unlinked inode).
+  for (let attempt = 1; ; attempt += 1) {
+    const before = statOrUndefined(path);
+    const db = openStore(dir, create);
+    if (!db) return undefined;
+    afterOpenHookForTests?.();
+    const after = statSync(path, { bigint: true });
+    const moved = before !== undefined && (before.dev !== after.dev || before.ino !== after.ino);
+    if (!moved) {
+      writeHandle = { dir, db, dev: after.dev, ino: after.ino };
+      handleOpens += 1;
+      return db;
+    }
+    db.close();
+    if (attempt >= OPEN_ATTEMPTS) throw new Error("quota store file kept changing while it was being opened");
+  }
 }
 
-/** Rollback and drop the handle after any failure, so the next request starts from a clean open. */
-function failTransaction(db: Database): void {
+const OPEN_ATTEMPTS = 3;
+let afterOpenHookForTests: (() => void) | undefined;
+/** Test seam: runs between the open and the identity stat, where a rename-over would race. */
+export function setQuotaStoreAfterOpenHookForTests(hook: (() => void) | undefined): void { afterOpenHookForTests = hook; }
+
+function statOrUndefined(path: string): { dev: bigint; ino: bigint } | undefined {
+  try { return statSync(path, { bigint: true }); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Rollback after a failure. The handle is dropped so the next request starts from a clean open, except for
+ * SQLITE_BUSY and SQLITE_LOCKED: contention says nothing about the handle, so a reopen would only cost time.
+ */
+function failTransaction(db: Database, error: unknown): void {
   try { db.exec("ROLLBACK"); } catch { /* the failed statement may already have ended the transaction */ }
+  const code = (error as { code?: unknown; errno?: unknown }).code;
+  const errno = (error as { errno?: unknown }).errno;
+  if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || errno === 5 || errno === 6) return;
   closeQuotaStoreHandle();
 }
 
@@ -209,7 +238,7 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): numbe
     db.exec("COMMIT");
     return performance.now() - startedAt;
   } catch (error) {
-    failTransaction(db);
+    failTransaction(db, error);
     throw error;
   }
 }
@@ -230,7 +259,7 @@ export function wipeQuotaStore(dir: string): number | undefined {
     db.exec("COMMIT");
     return performance.now() - startedAt;
   } catch (error) {
-    failTransaction(db);
+    failTransaction(db, error);
     throw error;
   }
 }

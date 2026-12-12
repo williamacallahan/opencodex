@@ -93,6 +93,11 @@ function ensureWorker(): Worker {
   return spawned;
 }
 
+/** Close the worker's write handle so the database is checkpointed; resolves at once when no worker exists. */
+export function closeQuotaStoreWorkerHandle(): Promise<void> {
+  return worker ? runQuotaStoreRequest({ op: "close" }).then(() => undefined) : Promise.resolve();
+}
+
 /** Whether a request for this config directory has been posted and not yet answered. */
 export function quotaStoreRequestInFlight(dir: string): boolean {
   for (const entry of pending.values()) if (entry.dir === dir) return true;

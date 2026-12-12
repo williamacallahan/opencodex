@@ -607,3 +607,19 @@ describe("Codex quota ownership: shutdown with a clear-all owed to the store", (
     expect(inferenceHoldActive()).toBe(false);
   });
 });
+
+describe("Codex quota ownership: shutdown closes the write handle", () => {
+  test("the shutdown flush closes the worker's handle after the last commit, and the next start reads the settled store", async () => {
+    quietLogs();
+    await firstEnable();
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
+    expect((await runQuotaStoreRequest({ op: "stats" })).handle?.open).toBe(true);
+    await flushQuotaPersistence(2_000, true);
+    expect((await runQuotaStoreRequest({ op: "stats" })).handle?.open).toBe(false);
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-b")?.weeklyPercent).toBe(8);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+  });
+});
