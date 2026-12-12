@@ -64,6 +64,7 @@ beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), "ocx-codex-quota-own-"));
   process.env.OPENCODEX_HOME = home;
   clearAccountQuota();
+  restartQuotaCacheForTests();
   await settleQuotaPersistenceForTests();
   await flushQuotaObservationsForTests();
   jest.useFakeTimers();
