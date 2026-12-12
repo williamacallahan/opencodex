@@ -1237,11 +1237,27 @@ export interface QuotaHandoffResult { action: QuotaHandoffAction; owner: QuotaHa
  * authority. `reimport` hands the JSON to the next authority start (as a rollback that edited it would),
  * which then imports it exactly once, and drops this process's memory so that start is the next read.
  */
-export function runQuotaHandoffAction(action: QuotaHandoffAction): Promise<QuotaHandoffResult> {
+export async function runQuotaHandoffAction(action: QuotaHandoffAction): Promise<QuotaHandoffResult> {
   if (persistTimer) { clearTimeout(persistTimer); pendingPersistFire?.(); }
+  // The queue swallows a failed save, so a settled queue proves nothing: the export checks below that
+  // every pending write committed. A failed one is flushed once more here, so a transient failure heals.
+  if (action === "export" && quotaSqliteEnabled()) {
+    await persistWrite;
+    if (storeWritesUnacknowledged()) {
+      schedulePersistAccountQuotas();
+      if (persistTimer) clearTimeout(persistTimer);
+      pendingPersistFire?.();
+    }
+  }
   const run = persistWrite.then((): QuotaHandoffResult => (action === "export" ? exportStoreForDowngrade() : reimportFromLegacyJson()));
   persistWrite = run.then(() => undefined, () => undefined);
   return run;
+}
+
+/** A store write is queued, retrying, or failed: the store may not hold what memory does. */
+function storeWritesUnacknowledged(): boolean {
+  return persistFailures > 0 || persistTimer !== null || queuedPersist !== undefined
+    || dirtyQuotaAccounts.size > 0 || quotaHistory.hasChanges() || shadowNeedsFullSync;
 }
 
 function exportStoreForDowngrade(): QuotaHandoffResult {
@@ -1254,6 +1270,8 @@ function exportStoreForDowngrade(): QuotaHandoffResult {
     return { action: "export", owner: "json", epoch: handoff?.epoch ?? 0, changed: false };
   }
   if (!stored) throw new Error("the store that owns the data is missing");
+  // Exporting memory the store never committed would publish the previous snapshot and give up ownership of the newer lock.
+  if (storeWritesUnacknowledged()) throw new Error("pending quota writes are not committed to the store; the export was refused and the store still owns the data");
   const epoch = handoff.epoch + 1;
   writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
   writeHandoff(dir, "json", epoch);

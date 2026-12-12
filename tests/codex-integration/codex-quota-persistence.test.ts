@@ -916,6 +916,29 @@ describe("Codex quota SQLite authority", () => {
     restartQuotaCacheForTests();
   });
 
+  test("an export refuses while a pending hard-lock update cannot be committed, and ownership stays SQLite", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    const jsonBefore = legacyBytes();
+    jest.useRealTimers();
+    try {
+      // A request that times out is the commit failure the queue swallows; the export must not read it as success.
+      setQuotaStoreRequestTimeoutForTests(0);
+      setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+      await expect(runQuotaHandoffAction("export")).rejects.toThrow("not committed");
+      expect(legacyBytes()).toBe(jsonBefore);
+      expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+      // Once the store acknowledges the write, the same export succeeds and carries the newer value.
+      setQuotaStoreRequestTimeoutForTests(undefined);
+      expect(await runQuotaHandoffAction("export")).toMatchObject({ owner: "json", changed: true });
+      expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(10);
+      expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+    } finally { setQuotaStoreRequestTimeoutForTests(undefined); jest.useFakeTimers(); warning.mockRestore(); restartQuotaCacheForTests(); }
+  });
+
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {
     const warning = spyOn(console, "warn").mockImplementation(() => {});
     await authorityRunThatMovedPast(42, 10);
