@@ -71,6 +71,11 @@ generation advances once. The handoff route sits under the existing management a
 no CLI verb. Coming back to SQLite after an export is a new first enable: stop the hub, remove
 `codex-quota-handoff.json`, `codex-quota-highwater.json`, `codex-quota.sqlite`, `-wal` and `-shm`,
 then start with both switches set; the JSON written by the export is imported once.
+A first-start clear-all that commits an empty store owes its marker exactly like an import (hold,
+saves paused, retry every five seconds); a clear-all that arrives while a marker is owed empties the
+store as soon as the marker lands, so cleared rows cannot return; a shutdown flush makes one last
+marker attempt; and while a marker is owed the process does not re-read the store, because a file
+left behind by a failed durable write is not ownership.
 Until the store is read and the process's first whole-state commit is acknowledged, inference
 admission and readiness are held (`src/lib/inference-hold.ts`; routes answer the retryable
 `server_restarting` 503) and `getMainAccountHardLockStatus` reports the existing blocked state.

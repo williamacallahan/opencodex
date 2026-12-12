@@ -904,6 +904,8 @@ let importMarkerPending = false;
 /** The import committed but its marker is not durable yet: saves stay paused and the write is retried in place. */
 let markerWritePending = false;
 let markerRetryTimer: ReturnType<typeof setTimeout> | null = null;
+/** A clear-all arrived while the marker was owed: the store is emptied as soon as the marker lands, so the cleared rows cannot return. */
+let clearAfterMarker = false;
 /** An export failed part way: the hold stays, but the operator may repeat the action. */
 let exportRetryable = false;
 let exportInFlight: Promise<QuotaHandoffResult> | undefined;
@@ -1103,6 +1105,8 @@ function hydrateAccountQuotasFromDisk(force = false): void {
   const dir = getConfigDir();
   // The clear in flight owns the database; hydration resumes once it has committed.
   if (quotaSqliteAuthority() && pendingClearDirs.has(dir)) return;
+  // An owed marker keeps its hold until it has landed durably: a file left behind by a failed write must not read as ownership.
+  if (markerWritePending && storeWritesPaused) return;
   const sqlite = quotaSqliteEnabled();
   if (sqlite) hydrationStartedAt ??= attemptedAt;
   try {
@@ -1234,13 +1238,7 @@ function writePendingMarker(dir: string): boolean {
     if (!markerRetryTimer) {
       markerRetryTimer = setTimeout(() => {
         markerRetryTimer = null;
-        if (!markerWritePending) return;
-        if (!writePendingMarker(getConfigDir())) return;
-        storeWritesPaused = false;
-        ownershipHold = undefined;
-        ownershipHoldLoggedAt = undefined;
-        startupCommitAcknowledged = true;
-        schedulePersistAccountQuotas();
+        if (markerWritePending) landPendingMarker(getConfigDir());
       }, QUOTA_OWNERSHIP_RETRY_MS);
       (markerRetryTimer as { unref?: () => void }).unref?.();
     }
@@ -1248,6 +1246,25 @@ function writePendingMarker(dir: string): boolean {
   }
   markerWritePending = false;
   writeHighWaterNow(dir);
+  return true;
+}
+
+/** Retry the owed marker now; once it lands the hold lifts and any clear-all that arrived during the hold is applied to the store first. */
+function landPendingMarker(dir: string): boolean {
+  if (!writePendingMarker(dir)) return false;
+  storeWritesPaused = false;
+  ownershipHold = undefined;
+  ownershipHoldLoggedAt = undefined;
+  startupCommitAcknowledged = true;
+  if (clearAfterMarker && ownedStore) {
+    clearAfterMarker = false;
+    const storeId = ownedStore.storeId;
+    pendingClearDirs.add(dir);
+    persistWrite = persistWrite.then(() => wipeQuotaStoreWithRetry({ op: "commit", dir, changes: { replaceAll: true, expectStoreId: storeId, quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] } })).catch((error) => {
+      console.warn(`[codex-quota] quota store could not be cleared: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+    }).finally(() => { pendingClearDirs.delete(dir); });
+  }
+  schedulePersistAccountQuotas();
   return true;
 }
 
@@ -1409,6 +1426,8 @@ export async function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forc
   if (!quotaSqliteEnabled()) return boundedSettle(persistWrite, boundMs);
   // With the store on, a final save that was not acknowledged is reported, never passed off as success.
   const acknowledged = await boundedAcknowledge(persistWrite, Math.max(boundMs, QUOTA_STORE_SHUTDOWN_BOUND_MS));
+  // A shutdown with the marker still owed makes one last attempt, so the next start loads instead of holding.
+  if (markerWritePending && quotaSqliteAuthority()) landPendingMarker(getConfigDir());
   if (acknowledged && quotaSqliteAuthority() && ownedStore && !exportedToJson && !markerWritePending) writeHighWaterNow(getConfigDir());
   if (!acknowledged || persistFailures > 0) {
     const reason = acknowledged ? "the commit failed" : "the commit was not acknowledged in time";
@@ -1431,6 +1450,7 @@ export function restartQuotaCacheForTests(): void {
   ownedStore = undefined;
   importMarkerPending = false;
   markerWritePending = false;
+  clearAfterMarker = false;
   if (markerRetryTimer) clearTimeout(markerRetryTimer);
   markerRetryTimer = null;
   exportRetryable = false;
@@ -1536,7 +1556,12 @@ export function clearAccountQuota(accountId?: string): void {
   const dir = getConfigDir();
   const authority = quotaSqliteAuthority();
   // Held ownership, or a marker naming SQLite with authority off, means neither store may be touched.
-  if (ownershipHold !== undefined || (!authority && !jsonMayWrite(dir))) return;
+  if (ownershipHold !== undefined || (!authority && !jsonMayWrite(dir))) {
+    // Nothing is written while held, so the cleared state must still reach the store once the hold lifts.
+    if (authority && markerWritePending) clearAfterMarker = true;
+    shadowNeedsFullSync = quotaSqliteEnabled();
+    return;
+  }
   try {
     const legacy = join(dir, QUOTA_CACHE_FILENAME);
     // With authority the JSON is the rollback copy: never deleted or written.
@@ -1570,7 +1595,11 @@ async function clearOwnedStore(dir: string): Promise<void> {
   if (ownership.kind !== "import") return;
   const identity = newStoreIdentity();
   await wipeQuotaStoreWithRetry({ op: "commit", dir, changes: { ...empty, identity } });
-  writeOwnerMarker(dir, { owner: "sqlite", ...identity });
+  // The identity is committed: the marker is owed, with the same hold and in-place retry as an import's.
+  ownedStore = { ...identity, commitSeq: 1 };
+  importMarkerPending = false;
+  markerWritePending = true;
+  writePendingMarker(dir);
 }
 
 const QUOTA_WIPE_ATTEMPTS = 3;

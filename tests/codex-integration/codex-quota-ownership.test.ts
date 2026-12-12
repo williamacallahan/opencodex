@@ -5,7 +5,7 @@ import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, unlinkS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
-import { quotaEvidenceReadyForAdmission, clearAccountQuota, flushQuotaObservationsForTests, getAccountQuota, restartQuotaCacheForTests, runQuotaHandoffAction, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import { quotaEvidenceReadyForAdmission, clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, restartQuotaCacheForTests, runQuotaHandoffAction, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest } from "../../src/codex/quota-store-client";
 import { inferenceHoldActive } from "../../src/lib/inference-hold";
 import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
@@ -522,4 +522,64 @@ describe("Codex quota ownership: review hardening", () => {
       expect(existsSync(join(home, STORE))).toBe(false);
     });
   }
+});
+
+describe("Codex quota ownership: owed marker follow-ups", () => {
+  test.skipIf(process.platform === "win32")("a clear-all on the first start owes its marker with the same hold and in-place retry as an import", async () => {
+    quietLogs();
+    writeLegacy({ "pool-a": 42 });
+    const sync = failDirectorySync();
+    try {
+      authorityOn();
+      clearAccountQuota();
+      await settleQuotaPersistenceForTests();
+      expect(inferenceHoldActive()).toBe(true);
+    } finally { sync.mockRestore(); }
+    advance(5_000);
+    await settleQuotaPersistenceForTests();
+    expect(marker()).toMatchObject({ owner: "sqlite", store_id: meta("store_id") });
+    advance(10_000);
+    await settleQuotaPersistenceForTests();
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(inferenceHoldActive()).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("a clear-all during the marker-retry hold empties the store once the marker lands, so cleared rows never return", async () => {
+    quietLogs();
+    writeLegacy({ "pool-a": 42 });
+    const sync = failDirectorySync();
+    try {
+      authorityOn();
+      expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+      await flushNow();
+      expect(inferenceHoldActive()).toBe(true);
+      clearAccountQuota();
+      await settleQuotaPersistenceForTests();
+    } finally { sync.mockRestore(); }
+    advance(5_000);
+    await settleQuotaPersistenceForTests();
+    advance(10_000);
+    await settleQuotaPersistenceForTests();
+    expect(storeRows<{ n: number }>("SELECT count(*) AS n FROM quota")[0]?.n).toBe(0);
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")).toBeNull();
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("a shutdown flush with the marker still owed makes a last attempt", async () => {
+    quietLogs();
+    writeLegacy({ "pool-a": 42 });
+    const sync = failDirectorySync();
+    try {
+      authorityOn();
+      expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+      await flushNow();
+      expect(inferenceHoldActive()).toBe(true);
+      // The failed write may have left a file behind; the shutdown attempt has to produce it itself.
+      unlinkSync(join(home, MARKER));
+    } finally { sync.mockRestore(); }
+    await flushQuotaPersistence(2_000, true).catch(() => undefined);
+    expect(marker()).toMatchObject({ owner: "sqlite", store_id: meta("store_id") });
+  });
 });
