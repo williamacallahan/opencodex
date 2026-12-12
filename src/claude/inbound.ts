@@ -436,17 +436,19 @@ export interface ClaudeInboundTranslation {
  * copy of the body plus twice each replayed blob, so a body under the replay cap can still overflow
  * once images or long tool results share the turn. Each deleted item hands back its body bytes and
  * its blob charge. Returns the replay map for the blobs that remain. A body that still does not fit
- * is left to the caller's reservation, which answers 413 as before.
+ * is left to the caller's reservation, which answers 413 as before. `bodyBytes` is the caller's
+ * current `jsonUtf8Bytes(body)`, passed in so the body is not walked again.
  */
 export function fitNativeReasoningReplayToBudget(
   body: Rec,
   replay: ReadonlyMap<string, string>,
   budget: TranslatorBudget,
   copies: number,
+  bodyBytes: number,
 ): ReadonlyMap<string, string> {
   const input = body.input;
   if (replay.size === 0 || !Array.isArray(input)) return replay;
-  let shortfall = copies * jsonUtf8Bytes(body) - budget.snapshot().admissionHeadroomBytes;
+  let shortfall = copies * bodyBytes - budget.snapshot().admissionHeadroomBytes;
   if (shortfall <= 0) return replay;
   // Advance past the cutoff by the same quantized char step used in nativeReasoningReplayPlan so subsequent turns stay cache-stable.
   const minDropChars = quantizedNativeReasoningPruneChars(Math.max(1, Math.ceil(shortfall / (copies + 3))));

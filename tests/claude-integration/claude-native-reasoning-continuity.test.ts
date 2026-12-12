@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { sanitizeReasoningInputContent } from "../../src/adapters/openai-responses/reasoning";
-import { anthropicToResponsesBody } from "../../src/claude/inbound";
+import { anthropicToResponsesBody, fitNativeReasoningReplayToBudget } from "../../src/claude/inbound";
+import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
 import { responsesJsonToAnthropicMessage, responsesSseToAnthropicSse } from "../../src/claude/outbound";
 import {
   decodeReasoningEnvelope,
@@ -280,5 +281,93 @@ describe("Claude route carries a provider's own encrypted reasoning", () => {
     const three = reasoningIds(3);
     expect(two.length).toBeGreaterThan(0);
     expect(three.slice(0, two.length)).toEqual(two);
+  });
+
+  describe("fitting the replay to the turn budget from the caller's measured body size", () => {
+    const BLOB_CHARS = 4_000;
+    const replayBlobs = [0, 1, 2].map(i => `${i}`.padEnd(BLOB_CHARS, "q"));
+    const replayMap = (): ReadonlyMap<string, string> => new Map(replayBlobs.map(blob => [blob, TAG]));
+    const buildBody = (): Record<string, unknown> => ({
+      model: MODEL,
+      stream: true,
+      reasoning: { effort: "high", summary: "auto" },
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "first question" }] },
+        ...replayBlobs.flatMap((blob, i) => [
+          { type: "reasoning", id: `rs_${i}`, summary: [], encrypted_content: blob },
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: `answer ${i}` }] },
+        ]),
+        { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
+      ],
+    });
+    /** A budget already holding the request copy and the replay blobs, with `slackBytes` to spare beyond one more copy. */
+    function budgetFor(bodyBytes: number, slackBytes: number) {
+      const charge = (target: ReturnType<typeof createTestTranslatorBudget>) => {
+        target.chargeRetained(bodyBytes, { kind: "request_copies" });
+        target.chargeRetained(2 * BLOB_CHARS * replayBlobs.length, { kind: "reasoning" });
+      };
+      const huge = 1 << 30;
+      const probe = createTestTranslatorBudget({ maxTurnBytes: huge });
+      charge(probe);
+      const budget = createTestTranslatorBudget({ maxTurnBytes: huge - probe.snapshot().admissionHeadroomBytes + bodyBytes + slackBytes });
+      charge(budget);
+      return budget;
+    }
+
+    test("a body that exactly fills the headroom keeps every replayed item and releases nothing", () => {
+      const body = buildBody();
+      const bodyBytes = jsonUtf8Bytes(body);
+      const budget = budgetFor(bodyBytes, 0);
+      const before = budget.snapshot();
+      expect(before.admissionHeadroomBytes).toBe(bodyBytes);
+      const replay = replayMap();
+      expect(fitNativeReasoningReplayToBudget(body, replay, budget, 1, bodyBytes)).toBe(replay);
+      expect(body).toEqual(buildBody());
+      expect(budget.snapshot()).toEqual(before);
+    });
+
+    test("one byte short prunes the oldest replayed items, releases their charges, and leaves the measured remainder", () => {
+      const body = buildBody();
+      const bodyBytes = jsonUtf8Bytes(body);
+      const budget = budgetFor(bodyBytes, -1);
+      const before = budget.snapshot();
+      const replay = replayMap();
+      const fitted = fitNativeReasoningReplayToBudget(body, replay, budget, 1, bodyBytes);
+      const kept = [...fitted.keys()];
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.length).toBeLessThan(replayBlobs.length);
+      // Oldest first: what remains is the newest suffix, in order.
+      expect(kept).toEqual(replayBlobs.slice(replayBlobs.length - kept.length));
+      const input = body.input as Record<string, unknown>[];
+      expect(input.filter(item => item.type === "reasoning").map(item => item.encrypted_content)).toEqual(kept);
+      const removed = replayBlobs.length - kept.length;
+      const removedItemBytes = (buildBody().input as Record<string, unknown>[])
+        .filter(item => item.type === "reasoning" && !kept.includes(item.encrypted_content as string))
+        .reduce((sum, item) => sum + jsonUtf8Bytes(item) + 1, 0);
+      expect(budget.snapshot().currentBytes).toBe(before.currentBytes - removedItemBytes - 2 * BLOB_CHARS * removed);
+      expect(jsonUtf8Bytes(body)).toBe(bodyBytes - removedItemBytes);
+    });
+
+    test("a route edit before fitting is measured fresh: the edited body fits exactly while its pre-edit size would prune", () => {
+      const edited = buildBody();
+      const preEditBytes = jsonUtf8Bytes(edited);
+      delete edited.reasoning;
+      const editedBytes = jsonUtf8Bytes(edited);
+      expect(editedBytes).toBeLessThan(preEditBytes);
+
+      const fitsExactly = budgetFor(editedBytes, 0);
+      const before = fitsExactly.snapshot();
+      const replay = replayMap();
+      expect(fitNativeReasoningReplayToBudget(edited, replay, fitsExactly, 1, editedBytes)).toBe(replay);
+      expect(fitsExactly.snapshot()).toEqual(before);
+
+      expect(fitNativeReasoningReplayToBudget(structuredClone(edited), replayMap(), budgetFor(editedBytes, 0), 1, preEditBytes).size)
+        .toBeLessThan(replayBlobs.length);
+
+      const oneShort = budgetFor(editedBytes, -1);
+      const pruned = fitNativeReasoningReplayToBudget(edited, replayMap(), oneShort, 1, editedBytes);
+      expect(pruned.size).toBeLessThan(replayBlobs.length);
+      expect(jsonUtf8Bytes(edited)).toBeLessThan(editedBytes);
+    });
   });
 });
