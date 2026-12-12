@@ -59,6 +59,7 @@ export interface RequestMetricsRuntimeSnapshot {
   readonly responseSpillEvents: Readonly<Record<ResponseSpillOutcome, number>>;
   readonly storageWriteDuration: Readonly<Record<StorageWriteStore, BoundedHistogramSnapshot>>;
   readonly storageWriteFailures: Readonly<Record<StorageWriteStore, number>>;
+  readonly quotaStoreCommitDuration: BoundedHistogramSnapshot;
   readonly usageLedgerUnderPressure: 0 | 1;
   readonly poolAccounts: Readonly<Record<PoolMetricName, Readonly<Record<PoolAccountState, number>>>>;
   readonly upstreamFailures: readonly UpstreamFailureCounterRow[];
@@ -137,6 +138,7 @@ const ZERO_RUNTIME_SNAPSHOT: RequestMetricsRuntimeSnapshot = {
   responseSpillEvents: { spilled: 0, reloaded: 0, evicted: 0, failed: 0 },
   storageWriteDuration: Object.fromEntries(STORAGE_WRITE_STORES.map(store => [store, emptyBoundedHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS)])) as Record<StorageWriteStore, BoundedHistogramSnapshot>,
   storageWriteFailures: Object.fromEntries(STORAGE_WRITE_STORES.map(store => [store, 0])) as Record<StorageWriteStore, number>,
+  quotaStoreCommitDuration: emptyBoundedHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS),
   usageLedgerUnderPressure: 0,
   poolAccounts: Object.fromEntries(POOL_METRIC_NAMES.map(pool => [pool, emptyPoolStates()])) as Record<PoolMetricName, Record<PoolAccountState, number>>,
   upstreamFailures: [],
@@ -302,6 +304,17 @@ function appendRuntimeMetrics(lines: string[], runtime: RequestMetricsRuntimeSna
     lines.push(`opencodex_storage_write_duration_seconds_sum{store="${store}"} ${safeScalar(cell.sum)}`);
     lines.push(`opencodex_storage_write_duration_seconds_count{store="${store}"} ${safeScalar(cell.count)}`);
   }
+  lines.push(
+    "# HELP opencodex_quota_store_commit_seconds Quota store transaction time inside its worker thread, BEGIN to COMMIT, in seconds.",
+    "# TYPE opencodex_quota_store_commit_seconds histogram",
+  );
+  const commit = runtime.quotaStoreCommitDuration;
+  for (let i = 0; i < STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length; i += 1) {
+    lines.push(`opencodex_quota_store_commit_seconds_bucket{le="${STORAGE_WRITE_DURATION_BUCKETS_SECONDS[i]}"} ${safeScalar(commit.buckets[i] ?? 0)}`);
+  }
+  lines.push(`opencodex_quota_store_commit_seconds_bucket{le="+Inf"} ${safeScalar(commit.buckets[STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length] ?? commit.count)}`);
+  lines.push(`opencodex_quota_store_commit_seconds_sum ${safeScalar(commit.sum)}`);
+  lines.push(`opencodex_quota_store_commit_seconds_count ${safeScalar(commit.count)}`);
   lines.push(
     "# HELP opencodex_storage_write_failures_total Local state storage write failures by store.",
     "# TYPE opencodex_storage_write_failures_total counter",

@@ -43,6 +43,7 @@
   "codex-catalog-heal-reanchor.test.ts": "codex-integration",
   "codex-catalog-readonly-windows.test.ts": "codex-integration",
   "codex-quota-persistence.test.ts": "codex-integration",
+  "codex-quota-store-handle.test.ts": "codex-integration",
   "codex-quota-ownership.test.ts": "codex-integration",
   "codex-quota-shutdown-flush.test.ts": "codex-integration",
   "codex-sync-user-edits.test.ts": "codex-integration",

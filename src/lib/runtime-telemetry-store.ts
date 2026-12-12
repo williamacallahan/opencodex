@@ -93,6 +93,8 @@ export interface RuntimeTelemetryCountersSnapshot {
   readonly eventLoopStallsTotal: number;
   readonly storageWriteDuration: Readonly<Record<StorageWriteStore, BoundedHistogramSnapshot>>;
   readonly storageWriteFailures: Readonly<Record<StorageWriteStore, number>>;
+  /** Time inside the quota store worker from BEGIN to COMMIT, apart from queueing and thread hops. */
+  readonly quotaStoreCommitDuration: BoundedHistogramSnapshot;
   readonly upstreamFailures: readonly UpstreamFailureCounterRow[];
 }
 
@@ -152,6 +154,7 @@ let eventLoopDelay = createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length);
 let eventLoopStallsTotal = 0;
 let storageWriteDuration = createStorageDurationMap();
 let storageWriteFailures = createStorageFailureMap();
+let quotaStoreCommitDuration = createHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length);
 const upstreamFailures = new Map<string, {
   provider: UpstreamFailureProvider;
   statusClass: UpstreamFailureStatusClass;
@@ -209,6 +212,10 @@ export function recordStorageWrite(store: StorageWriteStore, durationMs: number,
   if (failed) storageWriteFailures[store] += 1;
 }
 
+export function recordQuotaStoreCommit(durationMs: number): void {
+  observeMutableHistogram(quotaStoreCommitDuration, STORAGE_WRITE_DURATION_BUCKETS_SECONDS, Math.max(0, durationMs) / 1000);
+}
+
 /** A failure with no write to time (a store refused before any write): only the failure counter moves. */
 export function recordStorageFailure(store: StorageWriteStore): void { storageWriteFailures[store] += 1; }
 
@@ -259,6 +266,7 @@ export function snapshotRuntimeTelemetryCounters(): RuntimeTelemetryCountersSnap
     eventLoopStallsTotal,
     storageWriteDuration: durationCopy,
     storageWriteFailures: { ...storageWriteFailures },
+    quotaStoreCommitDuration: cloneHistogram(quotaStoreCommitDuration),
     upstreamFailures: rows,
   };
 }
@@ -268,5 +276,6 @@ export function resetRuntimeTelemetryForTests(): void {
   eventLoopStallsTotal = 0;
   storageWriteDuration = createStorageDurationMap();
   storageWriteFailures = createStorageFailureMap();
+  quotaStoreCommitDuration = createHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length);
   upstreamFailures.clear();
 }

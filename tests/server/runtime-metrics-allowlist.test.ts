@@ -65,7 +65,7 @@ import { createRequestMetricsOwner, REQUEST_METRICS_PROTOCOLS } from "../../src/
 import { createRuntimeMetricsCollector } from "../../src/server/runtime-metrics-collector";
 import type { AdapterEvent, OcxConfig } from "../../src/types";
 
-const ALLOY_METRIC_ALLOWLIST = /^(up|opencodex_(logical_requests|physical_sends|recoveries|request_failures|ttft_missing|upstream_failures|body_admission_rejections|event_loop_stalls|response_spill_events|storage_write_failures)_total|opencodex_(request_duration|ttft|event_loop_delay|storage_write_duration)_seconds_(bucket|count|sum)|opencodex_metrics_process_start_time_seconds|opencodex_gate_(available|waiting|oldest_wait_seconds)|opencodex_active_(turns|turns_limit|session_lanes|session_lanes_limit)|opencodex_body_admission_(in_use|limit)_bytes|opencodex_memory_bytes|opencodex_response_state_(entries|bytes)|opencodex_usage_ledger_under_pressure|opencodex_pool_accounts)$/;
+const ALLOY_METRIC_ALLOWLIST = /^(up|opencodex_(logical_requests|physical_sends|recoveries|request_failures|ttft_missing|upstream_failures|body_admission_rejections|event_loop_stalls|response_spill_events|storage_write_failures)_total|opencodex_(request_duration|ttft|event_loop_delay|storage_write_duration|quota_store_commit)_seconds_(bucket|count|sum)|opencodex_metrics_process_start_time_seconds|opencodex_gate_(available|waiting|oldest_wait_seconds)|opencodex_active_(turns|turns_limit|session_lanes|session_lanes_limit)|opencodex_body_admission_(in_use|limit)_bytes|opencodex_memory_bytes|opencodex_response_state_(entries|bytes)|opencodex_usage_ledger_under_pressure|opencodex_pool_accounts)$/;
 const ALLOY_LABEL_ALLOWLIST = new Set([
   "protocol",
   "result",

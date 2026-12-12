@@ -1,14 +1,18 @@
-import { recordStorageWrite } from "../lib/runtime-telemetry-store";
+import { recordQuotaStoreCommit, recordStorageWrite } from "../lib/runtime-telemetry-store";
 import { spawnWorker } from "../lib/worker-embed";
 import type { QuotaStoreChanges } from "./quota-store";
 
 export type QuotaStoreRequest =
   | { id: number; op: "commit"; dir: string; changes: QuotaStoreChanges }
   | { id: number; op: "wipe"; dir: string }
+  /** Close the worker's write handle (a clean stop; the next commit reopens). */
+  | { id: number; op: "close" }
+  /** Test seam: the worker's handle open and close counts. */
+  | { id: number; op: "stats" }
   /** Test seam: the worker thread ends itself, as a crash or an OOM kill does, so the client's real exit path runs. */
   | { id: number; op: "exit" };
 type QuotaStoreCommand = QuotaStoreRequest extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never;
-export interface QuotaStoreReply { id: number; error?: string }
+export interface QuotaStoreReply { id: number; error?: string; /** BEGIN to COMMIT inside the worker, in milliseconds. */ commitMs?: number; handle?: { opens: number; closes: number; open: boolean } }
 
 /** A hung disk must not hold a flush forever; the worker is replaced and the request fails so the dirty state is retried. */
 let requestTimeoutMs = 30_000;
@@ -19,7 +23,7 @@ export function quotaStoreWorkerStatsForTests(): { live: number; maxLive: number
 /** Test seam: end the current worker as a crash would, without the request path knowing. */
 export function killQuotaStoreWorkerForTests(): void { const w = worker; if (w) { w.terminate(); workerEnded(w, new Error("quota store worker exited")); } }
 
-interface Pending { dir: string; resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+interface Pending { dir: string; resolve(reply: QuotaStoreReply): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 let worker: Worker | undefined;
 /** Resolves when a terminated worker has actually exited; no replacement is spawned before it does. */
 let retiring: Promise<void> | undefined;
@@ -75,7 +79,7 @@ function ensureWorker(): Worker {
     if (!entry) return;
     pending.delete(event.data.id);
     clearTimeout(entry.timer);
-    if (event.data.error === undefined) entry.resolve();
+    if (event.data.error === undefined) entry.resolve(event.data);
     else entry.reject(new Error(event.data.error));
   };
   spawned.onerror = (event) => { if (worker === spawned) dropWorker(new Error(event.message || "quota store worker failed")); };
@@ -96,11 +100,16 @@ export function quotaStoreRequestInFlight(dir: string): boolean {
 }
 
 /** Post one request to the database thread and resolve once it has committed (or failed). */
-export function runQuotaStoreRequest(request: QuotaStoreCommand): Promise<void> {
+export function runQuotaStoreRequest(request: QuotaStoreCommand): Promise<QuotaStoreReply> {
   // Post to acknowledgment, on the same "quota" series the JSON saves feed, so save p99 is one measurement.
   const postedAt = performance.now();
-  return new Promise<void>((settle, fail) => {
-    const resolve = () => { recordStorageWrite("quota", performance.now() - postedAt, false); settle(); };
+  return new Promise<QuotaStoreReply>((settle, fail) => {
+    const resolve = (reply: QuotaStoreReply) => {
+      recordStorageWrite("quota", performance.now() - postedAt, false);
+      // Time inside the worker, apart from the queue and the thread hops the series above also holds.
+      if (reply.commitMs !== undefined) recordQuotaStoreCommit(reply.commitMs);
+      settle(reply);
+    };
     const reject = (error: Error) => { recordStorageWrite("quota", performance.now() - postedAt, true); fail(error); };
     const id = nextId++;
     const timer = setTimeout(() => dropWorker(new Error("quota store request timed out")), requestTimeoutMs);
