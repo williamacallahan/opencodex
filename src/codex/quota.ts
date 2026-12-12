@@ -1122,14 +1122,29 @@ function parseStoreHandoff(value: string | undefined): QuotaHandoff | undefined 
 }
 
 /**
- * The sidecar and the store's committed record, reconciled: the higher epoch wins. A sidecar lost or
- * left unreadable by a power cut therefore never lets the stale JSON override what SQLite committed.
+ * The sidecar marker and the store's committed record, reconciled. A marker naming SQLite is honored
+ * only by a database whose committed epoch equals it, so a replacement database (restored, recreated,
+ * or one with no quota tables) can never stand in for the one that holds the hard lock. The one
+ * legitimate gap is a crash between an import's acknowledged commit (`sqlite:<epoch + 1>`) and its
+ * sidecar write. A sidecar lost or left unreadable by a power cut still lets the committed record
+ * decide. A mismatch throws, so the caller holds inference and never writes the database.
  */
 function reconcileHandoff(sidecar: QuotaHandoff | undefined, stored: QuotaStoreContents | undefined): QuotaHandoff | undefined {
   const committed = parseStoreHandoff(stored?.handoff);
   if (!sidecar) return committed;
-  if (!committed) return sidecar;
-  return committed.epoch > sidecar.epoch ? committed : sidecar;
+  if (sidecar.owner === "sqlite") {
+    if (committed?.owner === "sqlite" && committed.epoch === sidecar.epoch) return sidecar;
+    throw quotaOwnershipMismatch(sidecar, stored === undefined ? "the database is missing" : stored.handoff === undefined ? "the database carries no ownership epoch" : `the database committed ${stored.handoff}`);
+  }
+  if (!committed || committed.epoch <= sidecar.epoch) return sidecar;
+  if (committed.owner === "sqlite" && committed.epoch === sidecar.epoch + 1) return committed;
+  throw quotaOwnershipMismatch(sidecar, `the database committed ${stored?.handoff}`);
+}
+
+function quotaOwnershipMismatch(sidecar: QuotaHandoff, reason: string): Error {
+  const message = `quota store ownership epoch does not match the marker (${sidecar.owner}:${sidecar.epoch}; ${reason}); inference stays held and the database is left untouched`;
+  console.error(`[codex-quota] ${message}`);
+  return new Error(message);
 }
 
 const parseObject = (text: string | null): Record<string, unknown> | undefined => {
@@ -1288,7 +1303,11 @@ function reimportFromLegacyJson(): QuotaHandoffResult {
   const dir = getConfigDir();
   let stored: QuotaStoreContents | undefined;
   try { stored = readQuotaStore(dir); } catch { stored = undefined; }
-  const epoch = (reconcileHandoff(readHandoffSafely(dir), stored)?.epoch ?? 0) + 1;
+  const sidecar = readHandoffSafely(dir);
+  // The operator is handing ownership to the JSON: a database that disagrees with the marker is what this replaces.
+  let owned: QuotaHandoff | undefined;
+  try { owned = reconcileHandoff(sidecar, stored); } catch { owned = sidecar; }
+  const epoch = Math.max(owned?.epoch ?? 0, parseStoreHandoff(stored?.handoff)?.epoch ?? 0) + 1;
   writeHandoff(dir, "json", epoch);
   try { recordQuotaStoreHandoff(dir, `json:${epoch}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
   authoritySuspended = false;

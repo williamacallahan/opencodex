@@ -848,6 +848,44 @@ describe("Codex quota SQLite authority", () => {
     warning.mockRestore();
   });
 
+  test("a replacement database under a SQLite ownership marker holds inference and is never read or re-stamped", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    const failure = spyOn(console, "error").mockImplementation(() => {});
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    restartQuotaCacheForTests();
+    for (const suffix of ["", "-wal", "-shm"]) if (existsSync(join(home, STORE + suffix))) renameSync(join(home, STORE + suffix), join(home, `${STORE}.original${suffix}`));
+    // Readable, with the quota tables, but not the database whose commit the marker names.
+    const replacement = new Database(join(home, STORE));
+    replacement.exec("CREATE TABLE quota(accountId TEXT PRIMARY KEY, quotaJson TEXT, mainPolicyJson TEXT); INSERT INTO quota VALUES('pool-a', '{\"weeklyPercent\":99,\"updatedAt\":" + Date.now() + "}', NULL)");
+    replacement.close();
+    chmodSync(join(home, STORE), 0o600);
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(inferenceHoldActive()).toBe(true);
+    advance(10_000);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(true);
+    expect(failure).toHaveBeenCalled();
+    expect(storeRows<{ n: number }>("SELECT count(*) AS n FROM sqlite_master WHERE name = 'meta'")[0]?.n).toBe(0);
+    warning.mockRestore();
+    failure.mockRestore();
+  });
+
+  test("an export refuses a database whose committed epoch differs from the marker, and ownership stays SQLite", async () => {
+    const failure = spyOn(console, "error").mockImplementation(() => {});
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    const stamped = new Database(join(home, STORE));
+    stamped.exec("UPDATE meta SET value = 'sqlite:99' WHERE name = 'handoff'");
+    stamped.close();
+    await expect(runQuotaHandoffAction("export")).rejects.toThrow("ownership epoch does not match");
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+    expect(storeRows<{ value: string }>("SELECT value FROM meta WHERE name = 'handoff'")[0]?.value).toBe("sqlite:99");
+    failure.mockRestore();
+  });
+
   test("a failed export retries with backoff and neither the store nor the JSON is written until it succeeds", async () => {
     const warning = spyOn(console, "warn").mockImplementation(() => {});
     await authorityRunThatMovedPast(42, 10);
