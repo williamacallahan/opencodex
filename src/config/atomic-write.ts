@@ -228,13 +228,15 @@ function carryHardenAcrossContentWrite(path: string): void {
  * worse than reporting it. The throw that matters is the temp's own `fsync`, which runs before
  * the rename and stops it.
  */
-function syncParentDirectory(target: string): void {
+function syncParentDirectory(target: string, strict: boolean): void {
   if (process.platform === "win32") return;
   let descriptor: number | undefined;
   try {
     descriptor = openSync(dirname(target), "r");
     fsyncSync(descriptor);
-  } catch {
+  } catch (error) {
+    // A caller whose next step depends on the entry surviving a power cut (an ownership handoff) must hear about the failure.
+    if (strict) throw error;
     /* the rename already landed; a directory that cannot be synced is not a reason to undo it */
   } finally {
     if (descriptor !== undefined) { try { closeSync(descriptor); } catch { /* already closed */ } }
@@ -370,6 +372,7 @@ function atomicWriteFileToTarget(
   hooks: AtomicWriteHooks = {},
   recordOwnership = true,
   exclusive = false,
+  strictDirectorySync = false,
 ): void {
   if (recordOwnership) recordOwnedConfigPath(getConfigDir(), path);
   assertResolvedTargetAllowed(path, target);
@@ -449,7 +452,7 @@ function atomicWriteFileToTarget(
     // replacement is not an append, and losing it can lose the rows it was meant to keep -- and
     // adding a directory sync to the string form would charge every config write for a promise
     // its callers have never been given.
-    if (typeof content === "function") syncParentDirectory(target);
+    if (typeof content === "function") syncParentDirectory(target, strictDirectorySync);
     forgetEphemeralSecretPath(tmp);
     if (storageStore) recordStorageWrite(storageStore, performance.now() - writeStartedAt, false);
   } catch (cause) {
@@ -523,9 +526,9 @@ export function atomicWriteFileStreamed(
   path: string,
   write: (descriptor: number) => void,
   hooks: AtomicWriteHooks = {},
-  options: { recordOwnership?: boolean } = {},
+  options: { recordOwnership?: boolean; strictDirectorySync?: boolean } = {},
 ): void {
-  atomicWriteFileToTarget(path, write, resolveWriteTarget(path), undefined, hooks, options.recordOwnership ?? true);
+  atomicWriteFileToTarget(path, write, resolveWriteTarget(path), undefined, hooks, options.recordOwnership ?? true, false, options.strictDirectorySync ?? false);
 }
 
 /**

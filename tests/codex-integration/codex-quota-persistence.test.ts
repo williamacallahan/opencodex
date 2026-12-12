@@ -886,6 +886,37 @@ describe("Codex quota SQLite authority", () => {
     failure.mockRestore();
   });
 
+  test.skipIf(process.platform === "win32")("an export fails when the directory entry cannot be synced, leaving ownership with SQLite", async () => {
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    const sync = spyOn(nodeFs, "fsyncSync").mockImplementation(((descriptor: number) => {
+      if (nodeFs.fstatSync(descriptor).isDirectory()) throw Object.assign(new Error("EIO: directory sync"), { code: "EIO" });
+    }) as typeof nodeFs.fsyncSync);
+    try {
+      await expect(runQuotaHandoffAction("export")).rejects.toThrow("EIO");
+    } finally { sync.mockRestore(); }
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+  });
+
+  test("every JSON save after an export fsyncs the file and its directory while the JSON owns the data", async () => {
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    await runQuotaHandoffAction("export");
+    const handle = await nodeFs.promises.open(join(home, FILE), "r");
+    const syncs = spyOn(Object.getPrototypeOf(handle), "sync");
+    await handle.close();
+    try {
+      setAccountQuotaFromParsed("pool-a", { weeklyPercent: 11 });
+      await flushNow();
+      expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(11);
+      // the temp file's content and the directory entry that publishes it
+      expect(syncs.mock.calls.length).toBeGreaterThanOrEqual(2);
+    } finally { syncs.mockRestore(); }
+    restartQuotaCacheForTests();
+  });
+
   test("a failed export retries with backoff and neither the store nor the JSON is written until it succeeds", async () => {
     const warning = spyOn(console, "warn").mockImplementation(() => {});
     await authorityRunThatMovedPast(42, 10);

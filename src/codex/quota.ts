@@ -1084,6 +1084,8 @@ interface QuotaHandoff { owner: "sqlite" | "json"; epoch: number }
 let handoffEpoch = 0;
 /** An import happened this process and its sidecar is written once the commit carrying it is acknowledged. */
 let importHandoffPending = false;
+/** The JSON owns the data after an export: every save of it is then fsynced (file and directory), as the export itself was. */
+let jsonOwnsAfterExport = false;
 
 function readHandoff(dir: string): QuotaHandoff | undefined {
   let text: string;
@@ -1106,7 +1108,7 @@ function writeDurableFile(path: string, content: string): void {
   atomicWriteFileStreamed(path, (descriptor) => {
     let written = 0;
     while (written < bytes.length) written += writeSync(descriptor, bytes, written, bytes.length - written);
-  });
+  }, {}, { strictDirectorySync: true });
 }
 
 function writeHandoff(dir: string, owner: QuotaHandoff["owner"], epoch: number): void {
@@ -1214,11 +1216,13 @@ function exportMarkedStoreToLegacyJson(dir: string): void {
       return;
     }
     const handoff = reconcileHandoff(sidecar, stored);
+    if (handoff?.owner === "json") jsonOwnsAfterExport = true;
     if (handoff?.owner !== "sqlite") return;
     if (!stored) throw new Error("the store that owns the data is missing");
     // JSON first, then the sidecar: a crash between repeats this same export, which is idempotent.
     writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
     writeHandoff(dir, "json", handoff.epoch + 1);
+    jsonOwnsAfterExport = true;
     try { recordQuotaStoreHandoff(dir, `json:${handoff.epoch + 1}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
     quotaEvidenceHold = false;
     hydrateFailures = 0;
@@ -1290,6 +1294,7 @@ function exportStoreForDowngrade(): QuotaHandoffResult {
   const epoch = handoff.epoch + 1;
   writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
   writeHandoff(dir, "json", epoch);
+  jsonOwnsAfterExport = true;
   try { recordQuotaStoreHandoff(dir, `json:${epoch}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
   authoritySuspended = true;
   handoffEpoch = epoch;
@@ -1615,7 +1620,8 @@ function writeLegacyQuotaSnapshot(dir: string, generation: number, onCommitted: 
   legacySnapshotStale = true;
   // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
   if (windowsHardeningApplies()) {
-    atomicWriteFile(path, content);
+    if (jsonOwnsAfterExport) writeDurableFile(path, content);
+    else atomicWriteFile(path, content);
     lastPersistedContent = { dir, content };
     legacySnapshotStale = false;
     onCommitted();
@@ -1624,6 +1630,7 @@ function writeLegacyQuotaSnapshot(dir: string, generation: number, onCommitted: 
   return atomicWriteFileAsync(path, content, undefined, undefined, {
     atomicSyncRename: true,
     ownershipRoot: dir,
+    durable: jsonOwnsAfterExport,
     shouldCommit: () => {
       const committed = generation === persistGeneration;
       if (committed) onCommitted();
@@ -1673,6 +1680,7 @@ export function restartQuotaCacheForTests(): void {
   diskHydrated = false;
   startupCommitAcknowledged = false;
   importHandoffPending = false;
+  jsonOwnsAfterExport = false;
   quotaEvidenceHold = false;
   authoritySuspended = false;
   hydrateFailures = 0;
