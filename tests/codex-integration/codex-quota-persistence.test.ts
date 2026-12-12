@@ -796,10 +796,10 @@ describe("Codex quota store metrics", () => {
     const info = spyOn(console, "info").mockImplementation(() => {});
     process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1";
     restartQuotaCacheForTests();
-    const before = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+    const before = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota_store.count;
     expect(inferenceHoldActive()).toBe(true);
     await settleQuotaPersistenceForTests();
-    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBeGreaterThan(before);
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota_store.count).toBeGreaterThan(before);
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     await flushNow();
     expect(info.mock.calls.filter(call => String(call[0]).includes("store ready"))).toHaveLength(1);

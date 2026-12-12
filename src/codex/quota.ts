@@ -922,14 +922,14 @@ let exportedToJson = false;
 /**
  * Ambiguous ownership is never resolved by picking a side: inference stays held and neither store is
  * written. It is logged at most once a minute with the exact reason and counted on the existing
- * `opencodex_storage_write_failures_total{store="quota"}` series, so an alert on its rate fires while it lasts.
+ * `opencodex_storage_write_failures_total{store="quota_store"}` series, so an alert on its rate fires while it lasts.
  */
 function holdOwnership(reason: string): void {
   ownershipHold = reason;
   const now = performance.now();
   if (ownershipHoldLoggedAt !== undefined && now - ownershipHoldLoggedAt < OWNERSHIP_LOG_INTERVAL_MS) return;
   ownershipHoldLoggedAt = now;
-  recordStorageFailure("quota");
+  recordStorageFailure("quota_store");
   console.error(`[codex-quota] quota ownership is held: ${reason}; inference stays held and neither store is written`);
 }
 

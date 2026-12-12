@@ -45,6 +45,7 @@ export const STORAGE_WRITE_STORES = Object.freeze([
   "routing_history",
   "affinity",
   "quota",
+  "quota_store",
 ] as const);
 
 export const STORAGE_WRITE_DURATION_BUCKETS_SECONDS = Object.freeze([
@@ -134,6 +135,7 @@ function createStorageDurationMap(): Record<StorageWriteStore, MutableHistogram>
     routing_history: createHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length),
     affinity: createHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length),
     quota: createHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length),
+    quota_store: createHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS.length),
   };
 }
 
@@ -147,6 +149,7 @@ function createStorageFailureMap(): Record<StorageWriteStore, number> {
     routing_history: 0,
     affinity: 0,
     quota: 0,
+    quota_store: 0,
   };
 }
 

@@ -106,16 +106,16 @@ export function quotaStoreRequestInFlight(dir: string): boolean {
 
 /** Post one request to the database thread and resolve once it has committed (or failed). */
 export function runQuotaStoreRequest(request: QuotaStoreCommand): Promise<QuotaStoreReply> {
-  // Post to acknowledgment, on the same "quota" series the JSON saves feed, so save p99 is one measurement.
+  // Post to acknowledgment, on its own `quota_store` series: the JSON files that classify as `quota` are whole-file rewrites on the main thread and would hide the store's tail.
   const postedAt = performance.now();
   return new Promise<QuotaStoreReply>((settle, fail) => {
     const resolve = (reply: QuotaStoreReply) => {
-      recordStorageWrite("quota", performance.now() - postedAt, false);
+      recordStorageWrite("quota_store", performance.now() - postedAt, false);
       // Time inside the worker, apart from the queue and the thread hops the series above also holds.
       if (reply.commitMs !== undefined) recordQuotaStoreCommit(reply.commitMs);
       settle(reply);
     };
-    const reject = (error: Error) => { recordStorageWrite("quota", performance.now() - postedAt, true); fail(error); };
+    const reject = (error: Error) => { recordStorageWrite("quota_store", performance.now() - postedAt, true); fail(error); };
     const id = nextId++;
     const timer = setTimeout(() => dropWorker(new Error("quota store request timed out")), requestTimeoutMs);
     pending.set(id, { dir: "dir" in request ? request.dir : "", resolve, reject, timer });

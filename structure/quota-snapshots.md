@@ -36,7 +36,7 @@ Ambiguity never writes either store and never picks a side: inference admission 
 held (`src/lib/inference-hold.ts`; routes answer the retryable `server_restarting` 503;
 `getMainAccountHardLockStatus` reports the existing blocked state), the exact reason is logged once
 a minute (`quota ownership is held: ...`), and each log line also increments
-`opencodex_storage_write_failures_total{store="quota"}`, so an alert on that rate fires while the
+`opencodex_storage_write_failures_total{store="quota_store"}`, so an alert on that rate fires while the
 hold lasts. The hold is re-evaluated every five seconds, so an operator repair (restoring the
 matching database, or removing a stray marker and database to start over) takes effect without
 a restart; fresh main-account observations never lift it.
@@ -79,7 +79,7 @@ left behind by a failed durable write is not ownership.
 Until the store is read and the process's first whole-state commit is acknowledged, inference
 admission and readiness are held (`src/lib/inference-hold.ts`; routes answer the retryable
 `server_restarting` 503) and `getMainAccountHardLockStatus` reports the existing blocked state.
-The retired short or monthly window a live main observation proved while the disk read was pending stays retired when the late read replays, and a partial reading made while hydration was pending is replayed over the hydrated policy rather than replacing it. Each store commit is timed from post to acknowledgment on the existing `quota` storage-write histogram, and the first acknowledgment logs the startup-to-ready duration once. With the store on, a shutdown flush that is not acknowledged within two seconds, or whose commit
+The retired short or monthly window a live main observation proved while the disk read was pending stays retired when the late read replays, and a partial reading made while hydration was pending is replayed over the hydrated policy rather than replacing it. Each store commit is timed from post to acknowledgment on its own `store="quota_store"` storage-write series (the in-worker BEGIN to COMMIT time is `opencodex_quota_store_commit_seconds`; the JSON files whose names contain quota, cooldown or reset-seen stay on `store="quota"`), and the first acknowledgment logs the startup-to-ready duration once. With the store on, a shutdown flush that is not acknowledged within two seconds, or whose commit
 failed, rejects and is logged. Hydration retries an I/O failure (at most once a second; held ownership every five seconds) and merges the late read beneath live
 updates, explicit clears and a main policy replaced meanwhile; no flush rewrites the JSON while it
 is unread. A clear-all and a queued flush never cross: the coalesced write slot belongs to one clear
